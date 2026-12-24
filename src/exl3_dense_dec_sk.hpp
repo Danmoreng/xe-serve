@@ -82,6 +82,7 @@ struct Exl3DecSk {
     ze_kernel_handle_t pair_sk_rot_b8 = nullptr, sh_sk_silu_down_b8 = nullptr;
     ze_kernel_handle_t lmhead_b12_ha = nullptr, sk_b8_ha = nullptr;
     ze_kernel_handle_t pair_dec_b10_m16 = nullptr, sk_b10_ha = nullptr;
+    ze_kernel_handle_t pair_dec_b12_m16 = nullptr, sk_b12_ha = nullptr;
     void* pair_asum = nullptr;                                     // [3, 16, 64] FP32 partial row sums (12 KiB)
     bool pair_b8_enabled = false;
     bool sh_b8_fused_enabled = false;
@@ -125,6 +126,8 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
     s.sk_b8_ha = l0.try_get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_b8_ha");
     s.pair_dec_b10_m16 = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b10_m16");
     s.sk_b10_ha = l0.try_get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_b10_ha");
+    s.pair_dec_b12_m16 = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b12_m16");
+    s.sk_b12_ha = l0.try_get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_b12_ha");
     const char* no_pair_b8 = std::getenv("XE_EXL3_NO_PAIR_B8");
     const bool disable_pair_b8 = (no_pair_b8 != nullptr && std::string(no_pair_b8) == "1");
     if (!disable_pair_b8 && s.pair_rot_asum != nullptr && s.pair_rot_asum_mwg != nullptr && s.pair_dec_b8 != nullptr) {
@@ -323,6 +326,61 @@ inline bool exl3_b10_ha_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Pa
     l0.launch(s.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, 1u, 16u, 1u, 1u,
               x, a.suh, a.suh, a.suh, a_f16, s.pair_asum, M, a.K);
     l0.launch(s.pair_dec_b10_m16, (uint32_t)(a.N / 128), 1u, 1u, 512u, 1u, 1u,
+              a_f16, s.pair_asum, a.w_pack, a.w_pack, a.w_pack,
+              a.svh, a.svh, a.svh, out_a, out_a, out_a,
+              M, a.N, 0, 0, a.K, apply_h128, 0, n_part);
+    return true;
+}
+
+// 3-load hoisted-Asum EXL3 b12 (6.0 bpw) launcher for 1, 2, or 3 projections sharing input X[M, K], M=1..16.
+// Automatically uses single-pass exl3_pair_dec_b12_m16 for multi-proj or full-wave single-proj, and sk_b12_ha otherwise.
+inline bool exl3_b12_ha_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part& a, const Q4Exl3Part* b,
+                               const void* x, void* a_f16, size_t a_f16_bytes, void* out_a, void* out_b,
+                               int M, int apply_h128 = 1,
+                               const Q4Exl3Part* c = nullptr, void* out_c = nullptr) {
+    if (!s.pair_b8_enabled || s.pair_rot_asum_mwg == nullptr || s.pair_asum == nullptr || a_f16 == nullptr) return false;
+    if (M < 1 || M > 16 || a.bits2 != 12 || a.K <= 0 || (a.K % 128) != 0 || a.N <= 0 || (a.N % 128) != 0) return false;
+    const bool has_b = (b != nullptr);
+    const bool has_c = (c != nullptr);
+    if (has_c && !has_b) return false;
+    if (has_b) {
+        if (b->bits2 != 12 || b->K != a.K || b->N <= 0 || (b->N % 128) != 0 || out_b == nullptr) return false;
+        if (has_c && (c->bits2 != 12 || c->K != a.K || c->N <= 0 || (c->N % 128) != 0 || out_c == nullptr)) return false;
+        if (s.pair_dec_b12_m16 == nullptr) return false;
+        const size_t n_proj = has_c ? 3u : 2u;
+        if (n_proj * (size_t)M * (size_t)a.K * sizeof(uint16_t) > a_f16_bytes) return false;
+        const int n_part = exl3_rot_asum_n_part(a.K);
+        const void* suh2 = has_c ? c->suh : a.suh;
+        const void* w2   = has_c ? c->w_pack : a.w_pack;
+        const void* svh2 = has_c ? c->svh : a.svh;
+        void*       o2   = has_c ? out_c : out_a;
+        const int   n2   = has_c ? c->N : 0;
+        l0.launch(s.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, (uint32_t)n_proj, 16u, 1u, 1u,
+                  x, a.suh, b->suh, suh2, a_f16, s.pair_asum, M, a.K);
+        l0.launch(s.pair_dec_b12_m16, (uint32_t)((a.N + b->N + n2) / 128), 1u, 1u, 512u, 1u, 1u,
+                  a_f16, s.pair_asum, a.w_pack, b->w_pack, w2,
+                  a.svh, b->svh, svh2, out_a, out_b, o2,
+                  M, a.N, b->N, n2, a.K, apply_h128, 0, n_part);
+        return true;
+    }
+    if ((size_t)M * (size_t)a.K * sizeof(uint16_t) > a_f16_bytes) return false;
+    const int n_part = exl3_rot_asum_n_part(a.K);
+    const int sk = s.enabled ? exl3_dec_sk_split(a.N, a.K, s.target_wgs) : 1;
+    if (sk > 1) {
+        if (s.sk_b12_ha == nullptr || s.reduce == nullptr || s.part == nullptr ||
+            exl3_dec_sk_part_bytes(sk, M, a.N) > exl3_dec_sk_max_part_bytes(s.target_wgs)) return false;
+        l0.launch(s.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, 1u, 16u, 1u, 1u,
+                  x, a.suh, a.suh, a.suh, a_f16, s.pair_asum, M, a.K);
+        l0.launch(s.sk_b12_ha, (uint32_t)(a.N / 128), (uint32_t)sk, 1u, 512u, 1u, 1u,
+                  a_f16, s.pair_asum, a.w_pack, s.part, M, a.N, a.K, apply_h128, n_part);
+        l0.launch(s.reduce, (uint32_t)(a.N / 128), (uint32_t)M, 1u, 128u, 1u, 1u,
+                  s.part, a.svh, out_a, M, a.N, sk, apply_h128);
+        return true;
+    }
+    if (s.pair_dec_b12_m16 == nullptr) return false;
+    l0.launch(s.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, 1u, 16u, 1u, 1u,
+              x, a.suh, a.suh, a.suh, a_f16, s.pair_asum, M, a.K);
+    l0.launch(s.pair_dec_b12_m16, (uint32_t)(a.N / 128), 1u, 1u, 512u, 1u, 1u,
               a_f16, s.pair_asum, a.w_pack, a.w_pack, a.w_pack,
               a.svh, a.svh, a.svh, out_a, out_a, out_a,
               M, a.N, 0, 0, a.K, apply_h128, 0, n_part);

@@ -461,8 +461,20 @@ private:
     void* d_moe_y_ = nullptr;
 };
 
+inline Q4Exl3Part hy41_exl3_to_q4_part(const Hy41Exl3DenseLinear& lin) noexcept {
+    Q4Exl3Part p{};
+    p.w_pack = lin.w_pack;
+    p.suh = lin.suh;
+    p.svh = lin.svh;
+    p.N = lin.N;
+    p.K = lin.K;
+    p.bits2 = lin.bits2;
+    p.col_offset = 0;
+    return p;
+}
+
 // Launches one EXL3 dense linear projection (x_bf16 [M, K] -> out_bf16 [M, N]).
-// Automatically routes M <= 16 through 128-GRF decode/Split-K (M-invariant ndiff=0) and
+// Automatically routes M <= 16 through 128-GRF hoisted-Asum / Split-K decode (M-invariant ndiff=0) and
 // M > 16 through L2-strip DPAS (when loaded & eligible) or 256-GRF prefill.
 inline void hy41_exl3_dense_linear(L0Runtime& rt,
                                    const Hy41Exl3Kernels& k,
@@ -485,6 +497,24 @@ inline void hy41_exl3_dense_linear(L0Runtime& rt,
     }
 
     if (M <= 16) {
+        const size_t a_f16_bytes =
+            static_cast<size_t>(s.max_rows()) * static_cast<size_t>(s.max_dense_k()) * sizeof(uint16_t);
+        const Q4Exl3Part pa = hy41_exl3_to_q4_part(lin);
+        if (lin.bits2 == 10 &&
+            exl3_b10_ha_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
+                               M, lin.apply_h128)) {
+            return;
+        }
+        if (lin.bits2 == 12 &&
+            exl3_b12_ha_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
+                               M, lin.apply_h128)) {
+            return;
+        }
+        if (lin.bits2 == 8 &&
+            exl3_pair_b8_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
+                                M, lin.apply_h128)) {
+            return;
+        }
         rt.launch(k.dense_in_f16, static_cast<uint32_t>(lin.K / 128), static_cast<uint32_t>(M), 1u,
                   16u, 1u, 1u, x_bf16, lin.suh, s.dense_a_f16(), M, lin.K);
         exl3_dense_dec_launch(rt, k.sk, k.dense_dec[static_cast<size_t>(slot)], lin.bits2,
@@ -535,6 +565,47 @@ inline void hy41_exl3_dense_linear(L0Runtime& rt,
               M, lin.N, lin.K, lin.apply_h128);
 }
 
+// Paired/tripled EXL3 dense linear projections sharing the same input X[M, K] (M <= 16 hoisted-Asum fusion).
+// Returns true if launched as a single fused pass; false if caller should fall back to individual launches.
+inline bool hy41_exl3_dense_linear_multi(L0Runtime& rt,
+                                         const Hy41Exl3Kernels& k,
+                                         const Hy41Exl3Scratch& s,
+                                         const Hy41Exl3DenseLinear& a,
+                                         const Hy41Exl3DenseLinear& b,
+                                         const Hy41Exl3DenseLinear* c,
+                                         const void* x_bf16,
+                                         void* out_a,
+                                         void* out_b,
+                                         void* out_c,
+                                         int M) {
+    if (M < 1 || M > 16 || !k.ready() || !s.ready() || !a.valid() || !b.valid()) return false;
+    if (b.bits2 != a.bits2 || b.K != a.K || b.apply_h128 != a.apply_h128) return false;
+    if (c != nullptr) {
+        if (!c->valid() || c->bits2 != a.bits2 || c->K != a.K || c->apply_h128 != a.apply_h128 || out_c == nullptr) {
+            return false;
+        }
+    }
+    const size_t a_f16_bytes =
+        static_cast<size_t>(s.max_rows()) * static_cast<size_t>(s.max_dense_k()) * sizeof(uint16_t);
+    const Q4Exl3Part pa = hy41_exl3_to_q4_part(a);
+    const Q4Exl3Part pb = hy41_exl3_to_q4_part(b);
+    Q4Exl3Part pc{};
+    if (c != nullptr) pc = hy41_exl3_to_q4_part(*c);
+    if (a.bits2 == 12) {
+        return exl3_b12_ha_launch(rt, k.sk, pa, &pb, x_bf16, s.dense_a_f16(), a_f16_bytes,
+                                  out_a, out_b, M, a.apply_h128, c != nullptr ? &pc : nullptr, out_c);
+    }
+    if (a.bits2 == 10 && c == nullptr) {
+        return exl3_b10_ha_launch(rt, k.sk, pa, &pb, x_bf16, s.dense_a_f16(), a_f16_bytes,
+                                  out_a, out_b, M, a.apply_h128);
+    }
+    if (a.bits2 == 8) {
+        return exl3_pair_b8_launch(rt, k.sk, pa, &pb, x_bf16, s.dense_a_f16(), a_f16_bytes,
+                                   out_a, out_b, M, a.apply_h128, false, c != nullptr ? &pc : nullptr, out_c);
+    }
+    return false;
+}
+
 // Launches EXL3 lm_head (x_bf16 [M, K] -> logits_f32 [M, N]) for M = 1..16 (M-invariant).
 inline void hy41_exl3_lm_head(L0Runtime& rt,
                               const Hy41Exl3Kernels& k,
@@ -553,6 +624,18 @@ inline void hy41_exl3_lm_head(L0Runtime& rt,
     if (M <= 0 || M > 16 || M > s.max_rows() || head.K > s.max_dense_k()) {
         hy41_exl3_fail("hy41_exl3_lm_head supports M in 1..16 within scratch bounds (got M=" +
                        std::to_string(M) + ")");
+    }
+    const size_t a_f16_bytes =
+        static_cast<size_t>(s.max_rows()) * static_cast<size_t>(s.max_dense_k()) * sizeof(uint16_t);
+    if (head.bits2 == 12 && k.sk.pair_b8_enabled && k.sk.pair_rot_asum != nullptr &&
+        k.sk.lmhead_b12_ha != nullptr && k.sk.pair_asum != nullptr &&
+        static_cast<size_t>(M) * static_cast<size_t>(head.K) * sizeof(uint16_t) <= a_f16_bytes) {
+        rt.launch(k.sk.pair_rot_asum, static_cast<uint32_t>(M), 1u, 1u, 512u, 1u, 1u,
+                  x_bf16, head.suh, head.suh, s.dense_a_f16(), k.sk.pair_asum, M, head.K);
+        rt.launch(k.sk.lmhead_b12_ha, static_cast<uint32_t>((head.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                  s.dense_a_f16(), k.sk.pair_asum, head.w_pack, head.svh, logits_f32, M, head.N, head.K,
+                  head.apply_h128);
+        return;
     }
     rt.launch(k.dense_in_f16, static_cast<uint32_t>(head.K / 128), static_cast<uint32_t>(M), 1u,
               16u, 1u, 1u, x_bf16, head.suh, s.dense_a_f16(), M, head.K);

@@ -148,6 +148,10 @@ void Hy41Engine::free_all() {
         l0_.free_device(d_expert_slab_);
         d_expert_slab_ = nullptr;
     }
+    if (d_expert_slab_hi_) {
+        l0_.free_device(d_expert_slab_hi_);
+        d_expert_slab_hi_ = nullptr;
+    }
     if (d_stream_ring_) {
         l0_.free_device(d_stream_ring_);
         d_stream_ring_ = nullptr;
@@ -167,6 +171,7 @@ void Hy41Engine::free_all() {
     if (h_exl3_ord_) { l0_.free_host(h_exl3_ord_); h_exl3_ord_ = nullptr; }
     if (h_exl3_slot_) { l0_.free_host(h_exl3_slot_); h_exl3_slot_ = nullptr; }
     if (h_exl3_grp_) { l0_.free_host(h_exl3_grp_); h_exl3_grp_ = nullptr; }
+    if (h_exl3_vslot_map_) { l0_.free_host(h_exl3_vslot_map_); h_exl3_vslot_map_ = nullptr; }
     for (int i = 0; i < 2; ++i) {
         if (h_exl3_ptab_[i]) { l0_.free_host(h_exl3_ptab_[i]); h_exl3_ptab_[i] = nullptr; }
         if (d_exl3_ptab_[i]) { l0_.free_device(d_exl3_ptab_[i]); d_exl3_ptab_[i] = nullptr; }
@@ -1070,12 +1075,19 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
 
     exl3_e2local_.assign((size_t)E, -1);
     for (int i = 0; i < local_E; ++i) exl3_e2local_[(size_t)owned_eids[(size_t)i]] = i;
+    exl3_local2eid_ = owned_eids;
     exl3_local_E_ = local_E;
     exl3_layer_bits2_.assign((size_t)cfg_.num_hidden_layers, {0, 0, 0});
+    exl3_hi_layer_base_.assign((size_t)cfg_.num_hidden_layers, -1);
+    exl3_lo_moe_idx_.assign((size_t)cfg_.num_hidden_layers, -1);
+    exl3_n_lo_layers_ = 0;
 
     // High-performance Exclusive Global-LRU VRAM Slab + Full-Duplex BCS0/BCS1 + 367-TOPS INT8 XMX Prefill path
     if (!is_fused && exl3_k_.slab_ready()) {
         int max_g_b2 = 0, max_u_b2 = 0, max_d_b2 = 0;
+        std::vector<size_t> layer_sb((size_t)cfg_.num_hidden_layers, 0);
+        size_t min_sb = std::numeric_limits<size_t>::max();
+        size_t max_sb = 0;
         for (int L = layer_start_; L < layer_end_; ++L) {
             if (!layers_[(size_t)L].is_moe) continue;
             const std::string e0 = "model.layers." + std::to_string(L) + ".mlp.experts.0.";
@@ -1089,15 +1101,11 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
             max_g_b2 = std::max(max_g_b2, lg_b2);
             max_u_b2 = std::max(max_u_b2, lu_b2);
             max_d_b2 = std::max(max_d_b2, ld_b2);
+            const size_t sb_l = Hy41Exl3ExpertLayout::from_bits2(lg_b2, lu_b2, ld_b2, false, Ldim, Idim).slot_bytes_4k;
+            layer_sb[(size_t)L] = sb_l;
+            min_sb = std::min(min_sb, sb_l);
+            max_sb = std::max(max_sb, sb_l);
         }
-
-        exl3_slab_layout_ = Hy41Exl3ExpertLayout::from_bits2(max_g_b2, max_u_b2, max_d_b2, false, Ldim, Idim);
-        expert_slot_bytes_ = exl3_slab_layout_.slot_bytes_4k;
-        exl3_slab_off_ = {
-            exl3_slab_layout_.gate.trellis_off, exl3_slab_layout_.gate.suh_off, exl3_slab_layout_.gate.svh_off,
-            exl3_slab_layout_.up.trellis_off,   exl3_slab_layout_.up.suh_off,   exl3_slab_layout_.up.svh_off,
-            exl3_slab_layout_.down.trellis_off, exl3_slab_layout_.down.suh_off, exl3_slab_layout_.down.svh_off,
-        };
 
         const int max_rows = std::max(max_chunk_, kHy41MaxVerifyK);
         const int max_pairs = std::max(kHy41Exl3MaxSmallPairs, max_rows * cfg_.num_experts_per_tok);
@@ -1147,14 +1155,97 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
             l0_.sync();
         }
 
+        // Compact 2-slab mixed-bitrate packing: when rare high-bpw layers (e.g. 3/41 layers at 6/6/7) would pad
+        // the majority (38/41 layers at 6/6/6), place the high-bpw layers in a dedicated static VRAM slab so
+        // the main global-LRU slab packs tightly at the majority slot size (reclaims ~1.34 GiB/GPU on 2x B70!).
+        // Activated only when >= 75% of total exact expert bytes fit in VRAM (e.g. 2x B70; keeps 1x B70 100% LRU).
+        int n_hi_layers = 0, n_lo_layers = 0;
+        int lo_g_b2 = 0, lo_u_b2 = 0, lo_d_b2 = 0;
+        int hi_g_b2 = 0, hi_u_b2 = 0, hi_d_b2 = 0;
+        if (max_sb > min_sb && !env_flag_on("XE_HY41_NO_2SLAB") && opt_.expert_vram_slots <= 0) {
+            for (int L = layer_start_; L < layer_end_; ++L) {
+                if (!layers_[(size_t)L].is_moe) continue;
+                const auto& b2 = exl3_layer_bits2_[(size_t)L];
+                if (layer_sb[(size_t)L] > min_sb) {
+                    ++n_hi_layers;
+                    hi_g_b2 = std::max(hi_g_b2, b2[0]);
+                    hi_u_b2 = std::max(hi_u_b2, b2[1]);
+                    hi_d_b2 = std::max(hi_d_b2, b2[2]);
+                } else {
+                    ++n_lo_layers;
+                    lo_g_b2 = std::max(lo_g_b2, b2[0]);
+                    lo_u_b2 = std::max(lo_u_b2, b2[1]);
+                    lo_d_b2 = std::max(lo_d_b2, b2[2]);
+                }
+            }
+        }
+
         const uint64_t total_vram = l0_.total_vram_bytes_;
         const uint64_t used_vram = l0_.alloc_device_bytes_.load();
         // alloc_scratch(), KV caches, DFly2.1, TP comm, and EXL3 prefill buffers are already accounted for in used_vram;
         // match L0Runtime's exact driver reserve (+64 MiB alignment cushion) so every spare MiB becomes an expert slot!
         const uint64_t vram_headroom = vram_reserve_bytes() + (64ull << 20);
         const uint64_t avail_vram = (total_vram > used_vram + vram_headroom) ? (total_vram - used_vram - vram_headroom) : 0;
-        const int total_keys = n_moe_stage * local_E;
-        int raw_slots = (int)(avail_vram / expert_slot_bytes_);
+
+        bool use_2slab = false;
+        Hy41Exl3ExpertLayout hi_layout{};
+        Hy41Exl3ExpertLayout lo_layout{};
+        uint64_t hi_vram_bytes = 0;
+        if (n_hi_layers > 0 && n_lo_layers > 0) {
+            hi_layout = Hy41Exl3ExpertLayout::from_bits2(hi_g_b2, hi_u_b2, hi_d_b2, false, Ldim, Idim);
+            lo_layout = Hy41Exl3ExpertLayout::from_bits2(lo_g_b2, lo_u_b2, lo_d_b2, false, Ldim, Idim);
+            hi_vram_bytes = (uint64_t)n_hi_layers * (uint64_t)local_E * (uint64_t)hi_layout.slot_bytes_4k;
+            const uint64_t lo_full_bytes = (uint64_t)n_lo_layers * (uint64_t)local_E * (uint64_t)lo_layout.slot_bytes_4k;
+            if (lo_layout.slot_bytes_4k < hi_layout.slot_bytes_4k &&
+                avail_vram > hi_vram_bytes &&
+                avail_vram * 4ull >= (hi_vram_bytes + lo_full_bytes) * 3ull) {
+                use_2slab = true;
+            }
+        }
+
+        int hi_slots = 0;
+        if (use_2slab) {
+            exl3_slab_layout_ = lo_layout;
+            expert_slot_bytes_ = lo_layout.slot_bytes_4k;
+            exl3_hi_slot_bytes_ = hi_layout.slot_bytes_4k;
+            exl3_hi_slab_off_ = {
+                hi_layout.gate.trellis_off, hi_layout.gate.suh_off, hi_layout.gate.svh_off,
+                hi_layout.up.trellis_off,   hi_layout.up.suh_off,   hi_layout.up.svh_off,
+                hi_layout.down.trellis_off, hi_layout.down.suh_off, hi_layout.down.svh_off,
+            };
+            int hi_idx = 0, lo_idx = 0;
+            for (int L = layer_start_; L < layer_end_; ++L) {
+                if (!layers_[(size_t)L].is_moe) continue;
+                if (layer_sb[(size_t)L] > min_sb) {
+                    exl3_hi_layer_base_[(size_t)L] = hi_idx++ * local_E;
+                } else {
+                    exl3_lo_moe_idx_[(size_t)L] = lo_idx++;
+                }
+            }
+            exl3_n_lo_layers_ = lo_idx;
+            hi_slots = hi_idx * local_E;
+            d_expert_slab_hi_ = l0_.alloc_device((size_t)hi_slots * exl3_hi_slot_bytes_, 4096);
+        } else {
+            exl3_slab_layout_ = Hy41Exl3ExpertLayout::from_bits2(max_g_b2, max_u_b2, max_d_b2, false, Ldim, Idim);
+            expert_slot_bytes_ = exl3_slab_layout_.slot_bytes_4k;
+            int lo_idx = 0;
+            for (int L = layer_start_; L < layer_end_; ++L) {
+                if (!layers_[(size_t)L].is_moe) continue;
+                exl3_lo_moe_idx_[(size_t)L] = lo_idx++;
+            }
+            exl3_n_lo_layers_ = lo_idx;
+        }
+        exl3_slab_off_ = {
+            exl3_slab_layout_.gate.trellis_off, exl3_slab_layout_.gate.suh_off, exl3_slab_layout_.gate.svh_off,
+            exl3_slab_layout_.up.trellis_off,   exl3_slab_layout_.up.suh_off,   exl3_slab_layout_.up.svh_off,
+            exl3_slab_layout_.down.trellis_off, exl3_slab_layout_.down.suh_off, exl3_slab_layout_.down.svh_off,
+        };
+
+        const uint64_t avail_lo_vram = use_2slab
+            ? ((avail_vram > hi_vram_bytes) ? (avail_vram - hi_vram_bytes) : 0)
+            : avail_vram;
+        const int total_keys = exl3_n_lo_layers_ * local_E;
+        int raw_slots = (int)(avail_lo_vram / expert_slot_bytes_);
         if (opt_.expert_vram_slots > 0) raw_slots = std::min(raw_slots, opt_.expert_vram_slots);
 
         int total_slab_slots = 0;
@@ -1178,6 +1269,12 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
         d_expert_slab_ = l0_.alloc_device((size_t)total_slab_slots * expert_slot_bytes_, 4096);
         vram_lru_ = std::make_unique<MoeHostTier>(total_keys, vram_slots_);
 
+        // Dynamic per-layer VRAM slot map [exl3_n_lo_layers_, E] (enables zero-H2D GPU planner on n_miss==0!)
+        const size_t vmap_elems = (size_t)exl3_n_lo_layers_ * (size_t)E;
+        h_exl3_vslot_map_ = static_cast<int32_t*>(l0_.alloc_host(vmap_elems * sizeof(int32_t), 64));
+        std::fill(h_exl3_vslot_map_, h_exl3_vslot_map_ + vmap_elems, -1);
+        d_exl3_vslot_map_ = alloc_dev(vmap_elems * sizeof(int32_t));
+
         if (host_slots > 0) {
             slots_per_host_chunk_ = std::max(1, (int)((2ULL << 30) / expert_slot_bytes_));
             int rem_hs = host_slots;
@@ -1197,6 +1294,16 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
             return static_cast<uint8_t*>(host_chunks_[(size_t)(hs / slots_per_host_chunk_)]) +
                    (size_t)(hs % slots_per_host_chunk_) * expert_slot_bytes_;
         };
+
+        // Map full moe_idx -> lo_idx (-1 if static-hi layer) for hot-profile seeding compatibility across 1x & 2x
+        std::vector<int> moe_to_lo((size_t)n_moe_stage, -1);
+        {
+            int full_ml = 0;
+            for (int L = layer_start_; L < layer_end_; ++L) {
+                if (!layers_[(size_t)L].is_moe) continue;
+                moe_to_lo[(size_t)full_ml++] = exl3_lo_moe_idx_[(size_t)L];
+            }
+        }
 
         // Optional persistent hot-expert profile (--moe-hot-profile <path>): shared across 1x and 2x (--tp 2).
         std::vector<uint8_t> want_vram;
@@ -1224,7 +1331,7 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
                 for (int32_t gk : ranked) {
                     const int ml = gk / E;
                     const int e = gk % E;
-                    if (exl3_e2local_[(size_t)e] >= 0) {
+                    if (exl3_e2local_[(size_t)e] >= 0 && moe_to_lo[(size_t)ml] >= 0) {
                         max_cnt = std::max<uint32_t>(1u, hot_profile_->count(ml, e));
                         break;
                     }
@@ -1235,9 +1342,10 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
                 for (int32_t gk : ranked) {
                     const int ml = gk / E;
                     const int e = gk % E;
+                    const int lo_ml = moe_to_lo[(size_t)ml];
                     const int lsl = exl3_e2local_[(size_t)e];
-                    if (lsl < 0) continue;
-                    const int pkey = ml * local_E + lsl;
+                    if (lo_ml < 0 || lsl < 0) continue;
+                    const int pkey = lo_ml * local_E + lsl;
                     if (vram_planned < vram_slots_) {
                         const uint32_t cnt = hot_profile_->count(ml, e);
                         const uint16_t sf = std::max<uint16_t>(
@@ -1248,11 +1356,11 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
                         ++seeded_hot;
                     }
                 }
-                // Fill any remaining VRAM slots evenly across layers so all vram_slots_ are utilized.
-                std::vector<int> layer_cursor((size_t)n_moe_stage, 0);
+                // Fill any remaining VRAM slots evenly across lo layers so all vram_slots_ are utilized.
+                std::vector<int> layer_cursor((size_t)exl3_n_lo_layers_, 0);
                 while (vram_planned < vram_slots_) {
                     bool progressed = false;
-                    for (int ml = 0; ml < n_moe_stage && vram_planned < vram_slots_; ++ml) {
+                    for (int ml = 0; ml < exl3_n_lo_layers_ && vram_planned < vram_slots_; ++ml) {
                         while (layer_cursor[(size_t)ml] < local_E) {
                             const int lsl = layer_cursor[(size_t)ml]++;
                             const int pkey = ml * local_E + lsl;
@@ -1278,15 +1386,18 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
         }
 
         const int n_thr = std::max(1, std::min(16, (int)std::thread::hardware_concurrency() / std::max(1, tp_plan_.tp_size)));
-        std::vector<uint8_t> h_layer_buf((size_t)local_E * expert_slot_bytes_, 0);
+        const size_t max_pack_sb = std::max(expert_slot_bytes_, exl3_hi_slot_bytes_);
+        std::vector<uint8_t> h_layer_buf((size_t)local_E * max_pack_sb, 0);
         int vram_cur = 0;
         int host_cur = 0;
-        int moe_idx = 0;
         std::vector<int> vram_keys_l;
         vram_keys_l.reserve((size_t)local_E);
 
         for (int L = layer_start_; L < layer_end_; ++L) {
             if (!layers_[(size_t)L].is_moe) continue;
+            const bool is_hi = (exl3_hi_layer_base_[(size_t)L] >= 0);
+            const size_t sb_l = is_hi ? exl3_hi_slot_bytes_ : expert_slot_bytes_;
+            const auto& off_l = is_hi ? exl3_hi_slab_off_ : exl3_slab_off_;
             const std::string ep = "model.layers." + std::to_string(L) + ".mlp.experts.";
             const auto b2 = exl3_layer_bits2_[(size_t)L];
             const size_t g_w_words = exl3_supertile_words(Ldim, Idim, b2[0]);
@@ -1306,25 +1417,25 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
                         if (sl >= local_E) break;
                         const int eid = owned_eids[(size_t)sl];
                         const std::string p = ep + std::to_string(eid) + ".";
-                        uint8_t* dst = h_layer_buf.data() + (size_t)sl * expert_slot_bytes_;
+                        uint8_t* dst = h_layer_buf.data() + (size_t)sl * sb_l;
 
                         store.read_tensor(store.get(p + "gate_proj.trellis"), raw_g.data());
                         exl3_pack_supertile_into(raw_g.data(), Ldim, Idim, b2[0],
-                                                 reinterpret_cast<uint32_t*>(dst + exl3_slab_off_[0]), 1);
-                        store.read_tensor(store.get(p + "gate_proj.suh"), dst + exl3_slab_off_[1]);
-                        store.read_tensor(store.get(p + "gate_proj.svh"), dst + exl3_slab_off_[2]);
+                                                 reinterpret_cast<uint32_t*>(dst + off_l[0]), 1);
+                        store.read_tensor(store.get(p + "gate_proj.suh"), dst + off_l[1]);
+                        store.read_tensor(store.get(p + "gate_proj.svh"), dst + off_l[2]);
 
                         store.read_tensor(store.get(p + "up_proj.trellis"), raw_u.data());
                         exl3_pack_supertile_into(raw_u.data(), Ldim, Idim, b2[1],
-                                                 reinterpret_cast<uint32_t*>(dst + exl3_slab_off_[3]), 1);
-                        store.read_tensor(store.get(p + "up_proj.suh"), dst + exl3_slab_off_[4]);
-                        store.read_tensor(store.get(p + "up_proj.svh"), dst + exl3_slab_off_[5]);
+                                                 reinterpret_cast<uint32_t*>(dst + off_l[3]), 1);
+                        store.read_tensor(store.get(p + "up_proj.suh"), dst + off_l[4]);
+                        store.read_tensor(store.get(p + "up_proj.svh"), dst + off_l[5]);
 
                         store.read_tensor(store.get(p + "down_proj.trellis"), raw_d.data());
                         exl3_pack_supertile_into(raw_d.data(), Idim, Ldim, b2[2],
-                                                 reinterpret_cast<uint32_t*>(dst + exl3_slab_off_[6]), 1);
-                        store.read_tensor(store.get(p + "down_proj.suh"), dst + exl3_slab_off_[7]);
-                        store.read_tensor(store.get(p + "down_proj.svh"), dst + exl3_slab_off_[8]);
+                                                 reinterpret_cast<uint32_t*>(dst + off_l[6]), 1);
+                        store.read_tensor(store.get(p + "down_proj.suh"), dst + off_l[7]);
+                        store.read_tensor(store.get(p + "down_proj.svh"), dst + off_l[8]);
                     }
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(err_mu);
@@ -1337,11 +1448,20 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
             for (auto& th : pool) th.join();
             if (err_ptr) std::rethrow_exception(err_ptr);
 
+            if (is_hi) {
+                const int hi_base = exl3_hi_layer_base_[(size_t)L];
+                l0_.h2d(static_cast<uint8_t*>(d_expert_slab_hi_) + (size_t)hi_base * exl3_hi_slot_bytes_,
+                        h_layer_buf.data(), (size_t)local_E * exl3_hi_slot_bytes_);
+                l0_.sync();
+                continue;
+            }
+
+            const int lo_idx = exl3_lo_moe_idx_[(size_t)L];
             if (use_hot_layout) {
                 vram_keys_l.clear();
                 int pack_v = 0;
                 for (int i = 0; i < local_E; ++i) {
-                    const int key = moe_idx * local_E + i;
+                    const int key = lo_idx * local_E + i;
                     uint8_t* src_p = h_layer_buf.data() + (size_t)i * expert_slot_bytes_;
                     if (want_vram[(size_t)key]) {
                         if (pack_v != i) {
@@ -1360,30 +1480,35 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
                             h_layer_buf.data(), (size_t)pack_v * expert_slot_bytes_);
                     l0_.sync();
                     for (int key : vram_keys_l) {
-                        vram_lru_->assign(vram_cur++, key);
+                        const int vs = vram_cur++;
+                        vram_lru_->assign(vs, key);
+                        h_exl3_vslot_map_[(size_t)lo_idx * (size_t)E + (size_t)owned_eids[(size_t)(key % local_E)]] = vs;
                     }
                 }
             } else {
-                // Distribute VRAM slots evenly round-robin across all MoE layers (linear when 100% VRAM!)
-                const int n_vram_l = ((moe_idx + 1) * vram_slots_) / n_moe_stage - (moe_idx * vram_slots_) / n_moe_stage;
+                // Distribute VRAM slots evenly round-robin across all lo MoE layers (linear when 100% VRAM!)
+                const int n_vram_l = ((lo_idx + 1) * vram_slots_) / exl3_n_lo_layers_ - (lo_idx * vram_slots_) / exl3_n_lo_layers_;
                 if (n_vram_l > 0) {
                     l0_.h2d(static_cast<uint8_t*>(d_expert_slab_) + (size_t)vram_cur * expert_slot_bytes_,
                             h_layer_buf.data(), (size_t)n_vram_l * expert_slot_bytes_);
                     l0_.sync();
                     for (int i = 0; i < n_vram_l; ++i) {
-                        const int key = moe_idx * local_E + i;
-                        vram_lru_->assign(vram_cur++, key);
+                        const int key = lo_idx * local_E + i;
+                        const int vs = vram_cur++;
+                        vram_lru_->assign(vs, key);
+                        h_exl3_vslot_map_[(size_t)lo_idx * (size_t)E + (size_t)owned_eids[(size_t)i]] = vs;
                     }
                 }
                 for (int i = n_vram_l; i < local_E; ++i) {
-                    const int key = moe_idx * local_E + i;
+                    const int key = lo_idx * local_E + i;
                     std::memcpy(host_slot_ptr(host_cur), h_layer_buf.data() + (size_t)i * expert_slot_bytes_,
                                 expert_slot_bytes_);
                     host_lru_->assign(host_cur++, key);
                 }
             }
-            ++moe_idx;
         }
+        l0_.h2d(d_exl3_vslot_map_, h_exl3_vslot_map_, vmap_elems * sizeof(int32_t));
+        l0_.sync();
 
         exl3_e_count_.assign((size_t)local_E, 0);
         exl3_lsl_to_idx_.assign((size_t)local_E, -1);
@@ -1398,11 +1523,15 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
 
         exl3_slab_active_ = true;
         exl3_moe_active_ = true;
+        const int total_all_keys = n_moe_stage * local_E;
+        const int total_vram_experts = vram_slots_ + hi_slots;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr,
-                     "[Hy4.1-EXL3-SLAB] rank=%d global-LRU %d/%d VRAM slots (%.1f%%) + %d exclusive Host-RAM slots "
+                     "[Hy4.1-EXL3-SLAB] rank=%d global-LRU %d/%d VRAM slots (%.1f%%%s) + %d exclusive Host-RAM slots "
                      "(slot=%.2f MiB, bcs1=%d, avg=%.2f bpw) in %.1f ms (VRAM %.2f GiB)\n",
-                     tp_plan_.tp_rank, vram_slots_, total_keys, 100.0 * (double)vram_slots_ / (double)total_keys,
+                     tp_plan_.tp_rank, total_vram_experts, total_all_keys,
+                     100.0 * (double)total_vram_experts / (double)total_all_keys,
+                     use_2slab ? (", 2-slab hi=" + std::to_string(hi_slots)).c_str() : "",
                      host_cur, (double)expert_slot_bytes_ / (1024.0 * 1024.0), bcs_mover_.using_bcs1() ? 1 : 0,
                      exl3_det_.expert_bpw, ms,
                      (double)l0_.alloc_device_bytes_.load() / (1024.0 * 1024.0 * 1024.0));
@@ -1802,6 +1931,28 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
     }
 }
 
+void Hy41Engine::launch_linear_pair(const Hy41Linear& a, const Hy41Linear& b,
+                                    void* x, void* ya, void* yb, int M) {
+    if (M <= 16 && a.exl3.valid() && b.exl3.valid() &&
+        hy41_exl3_dense_linear_multi(l0_, exl3_k_, exl3_scratch_, a.exl3, b.exl3, nullptr,
+                                     x, ya, yb, nullptr, M)) {
+        return;
+    }
+    launch_linear(a, x, ya, M);
+    launch_linear(b, x, yb, M);
+}
+
+void Hy41Engine::launch_linear_triple(const Hy41Linear& a, const Hy41Linear& b, const Hy41Linear& c,
+                                      void* x, void* ya, void* yb, void* yc, int M) {
+    if (M <= 16 && a.exl3.valid() && b.exl3.valid() && c.exl3.valid() &&
+        hy41_exl3_dense_linear_multi(l0_, exl3_k_, exl3_scratch_, a.exl3, b.exl3, &c.exl3,
+                                     x, ya, yb, yc, M)) {
+        return;
+    }
+    launch_linear(a, x, ya, M);
+    launch_linear_pair(b, c, x, yb, yc, M);
+}
+
 void Hy41Engine::launch_lm_head(void* x, void* logits_out, int M) {
     const int V = tp_plan_.local_vocab;
     const int H = cfg_.hidden_size;
@@ -2138,8 +2289,14 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
     for (int l = layer_start_; l < layer_idx; ++l) {
         if (layers_[(size_t)l].is_moe) ++moe_idx;
     }
+    const int hi_base = exl3_hi_layer_base_[(size_t)layer_idx];
+    const bool is_hi = (hi_base >= 0);
+    const int lo_idx = exl3_lo_moe_idx_[(size_t)layer_idx];
+    void* active_slab = is_hi ? d_expert_slab_hi_ : d_expert_slab_;
+    const uint64_t sb = is_hi ? exl3_hi_slot_bytes_ : expert_slot_bytes_;
+    const auto& off = is_hi ? exl3_hi_slab_off_ : exl3_slab_off_;
 
-    // 1. Router top-16 + latent down_proj + shared expert
+    // 1. Router top-16 + fused latent down_proj + shared expert
     if (k_router_logits_ && k_router_topk_fast_) {
         l0_.launch(k_router_logits_, (uint32_t)((E + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                    d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
@@ -2152,10 +2309,12 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                    d_norm_, lw.router_w, lw.router_bias, d_moe_topk_ids_, d_moe_topk_w_,
                    H, E, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
     }
+    bool dense_launched = false;
     auto launch_dense_and_shared = [&]() {
-        launch_linear(lw.routed_down_proj, d_norm_, d_moe_latent_in_, M);
-        launch_linear(lw.shared_gate, d_norm_, d_dense_g_, M);
-        launch_linear(lw.shared_up, d_norm_, d_dense_u_, M);
+        if (dense_launched) return;
+        dense_launched = true;
+        launch_linear_triple(lw.routed_down_proj, lw.shared_gate, lw.shared_up,
+                             d_norm_, d_moe_latent_in_, d_dense_g_, d_dense_u_, M);
         const int sh_tot = M * tsp.shared_inter_local;
         l0_.launch(k_swiglu_, (uint32_t)((sh_tot + 127) / 128), 1, 1, 128, 1, 1,
                    d_dense_g_, d_dense_u_, d_dense_act_, sh_tot);
@@ -2164,14 +2323,15 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                    d_moe_latent_acc_, lat_tot);
     };
 
-    // 100% VRAM-resident fast path (e.g. 2x B70 @ 2.5 bpw): ZERO host syncs / ZERO d2h / ZERO h2d across all 41 layers!
-    if (!host_lru_ && !hot_profile_ && M <= 16 && M * top_k <= 256 && k_exl3_plan_slab_small_) {
+    // 100% static VRAM-resident fast path (all layers when !host_lru_, OR static-hi 2-slab layers 1/2/41):
+    // ZERO host syncs / ZERO d2h / ZERO h2d!
+    const bool static_vram_layer = is_hi || !host_lru_;
+    if (static_vram_layer && (!hot_profile_ || tp_plan_.tp_rank != 0) &&
+        M <= 16 && M * top_k <= 256 && k_exl3_plan_slab_small_) {
         launch_dense_and_shared();
         const int P = M * top_k;
-        const int moe_base_slot = moe_idx * exl3_local_E_;
+        const int moe_base_slot = is_hi ? hi_base : (lo_idx * exl3_local_E_);
         const auto b2 = exl3_layer_bits2_[(size_t)layer_idx];
-        const uint64_t sb = expert_slot_bytes_;
-        const auto& off = exl3_slab_off_;
         const Dsv41MoePrefillKernels kp = exl3_k_.make_prefill_kernels();
         void* yp = exl3_pre_bufs_.q8;
 
@@ -2180,25 +2340,25 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                    d_exl3_tok_, d_exl3_pw_, d_exl3_ord_, d_exl3_slot_, d_exl3_grp_,
                    moe_base_slot, M, top_k, E);
         l0_.launch(kp.rot, (uint32_t)(Ldim / 128), (uint32_t)P, 2u, 16u, 1u, 1u,
-                   d_moe_latent_in_, d_exl3_tok_, d_exl3_slot_, d_expert_slab_,
+                   d_moe_latent_in_, d_exl3_tok_, d_exl3_slot_, active_slab,
                    exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_u, sb, off[1], off[4], P, Ldim);
         if (b2[0] == b2[1]) {
             l0_.launch(kp.dec_kernel(b2[0]), (uint32_t)((Idim + 127) / 128), (uint32_t)P, 2u, 512u, 1u, 1u,
-                       exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_u, d_expert_slab_, d_exl3_grp_,
+                       exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_u, active_slab, d_exl3_grp_,
                        exl3_pre_bufs_.gp, exl3_pre_bufs_.up, sb, off[0], off[2], off[3], off[5], Idim, Ldim, 1);
         } else {
             l0_.launch(kp.dec_kernel(b2[0]), (uint32_t)((Idim + 127) / 128), (uint32_t)P, 1u, 512u, 1u, 1u,
-                       exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_g, d_expert_slab_, d_exl3_grp_,
+                       exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_g, active_slab, d_exl3_grp_,
                        exl3_pre_bufs_.gp, exl3_pre_bufs_.gp, sb, off[0], off[2], off[0], off[2], Idim, Ldim, 1);
             l0_.launch(kp.dec_kernel(b2[1]), (uint32_t)((Idim + 127) / 128), (uint32_t)P, 1u, 512u, 1u, 1u,
-                       exl3_pre_bufs_.a_u, exl3_pre_bufs_.a_u, d_expert_slab_, d_exl3_grp_,
+                       exl3_pre_bufs_.a_u, exl3_pre_bufs_.a_u, active_slab, d_exl3_grp_,
                        exl3_pre_bufs_.up, exl3_pre_bufs_.up, sb, off[3], off[5], off[3], off[5], Idim, Ldim, 1);
         }
         l0_.launch(exl3_k_.dsv41_swiglu_rot_slab, (uint32_t)(Idim / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
-                   exl3_pre_bufs_.gp, exl3_pre_bufs_.up, d_exl3_pw_, d_exl3_slot_, d_expert_slab_,
+                   exl3_pre_bufs_.gp, exl3_pre_bufs_.up, d_exl3_pw_, d_exl3_slot_, active_slab,
                    exl3_pre_bufs_.a_d, sb, off[7], P, Idim, cfg_.swiglu_limit, 1);
         l0_.launch(kp.dec_kernel(b2[2]), (uint32_t)((Ldim + 127) / 128), (uint32_t)P, 1u, 512u, 1u, 1u,
-                   exl3_pre_bufs_.a_d, exl3_pre_bufs_.a_d, d_expert_slab_, d_exl3_grp_,
+                   exl3_pre_bufs_.a_d, exl3_pre_bufs_.a_d, active_slab, d_exl3_grp_,
                    yp, yp, sb, off[6], off[8], off[6], off[8], Ldim, Idim, 1);
         l0_.launch(kp.accum, (uint32_t)((Ldim + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                    yp, d_exl3_ord_, d_exl3_all_toks_, d_moe_latent_acc_, Ldim, top_k, 0, P);
@@ -2217,14 +2377,23 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
         return;
     }
 
-    // Read top-k routing ids & weights into pinned host USM BEFORE dense/shared GEMVs
-    // so BCS0 H2D starts ~250 us earlier and overlaps 100% with routed_down + shared_mlp + Wave 0!
+    // Read top-k routing ids & weights into pinned host USM.
+    // For M <= 16 with copy engine: signal non-draining ev_topk and IMMEDIATELY launch dense/shared on CCS
+    // so the GPU stays 100% busy executing routed_down + shared_mlp while the host checks LRU & submits BCS!
     int32_t* topk_ids_ptr = h_exl3_topk_ids_ ? h_exl3_topk_ids_ : h_topk_ids_.data();
     float* topk_w_ptr = h_exl3_topk_w_ ? h_exl3_topk_w_ : h_topk_w_.data();
     l0_.d2h(topk_ids_ptr, d_moe_topk_ids_, (size_t)(M * top_k) * sizeof(int32_t));
     l0_.d2h(topk_w_ptr, d_moe_topk_w_, (size_t)(M * top_k) * sizeof(float));
-    l0_.sync();
-    // CCS is now idle: prior layer's prefill table uploads and ring reads have completed.
+    if (M <= 16 && l0_.has_copy_engine()) {
+        ze_event_handle_t ev_topk = l0_.copy_event(14);
+        l0_.event_host_reset(ev_topk);
+        l0_.ccs_barrier_signal(ev_topk);
+        launch_dense_and_shared();
+        l0_.event_host_sync_spin(ev_topk, 50u);
+    } else {
+        l0_.sync();
+    }
+    // Prior layer's prefill table uploads and ring reads have completed (CCS is strictly in-order).
     exl3_ptab_live_[0] = false;
     exl3_ptab_live_[1] = false;
 
@@ -2287,9 +2456,13 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
     miss_lsl.clear();
     for (int lsl = 0; lsl < exl3_local_E_; ++lsl) {
         if (e_count[(size_t)lsl] == 0) continue;
-        const int key = moe_idx * exl3_local_E_ + lsl;
-        if (vram_lru_->lookup(key) >= 0) hit_lsl.push_back(lsl);
-        else miss_lsl.push_back(lsl);
+        if (is_hi) {
+            hit_lsl.push_back(lsl);
+        } else {
+            const int key = lo_idx * exl3_local_E_ + lsl;
+            if (vram_lru_->lookup(key) >= 0) hit_lsl.push_back(lsl);
+            else miss_lsl.push_back(lsl);
+        }
     }
 
     const int n_hit = (int)hit_lsl.size();
@@ -2314,12 +2487,10 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
         const int P = first[(size_t)n_exp];
 
         const auto b2 = exl3_layer_bits2_[(size_t)layer_idx];
-        const uint64_t sb = expert_slot_bytes_;
-        const auto& off = exl3_slab_off_;
         const Dsv41MoePrefillKernels kp = exl3_k_.make_prefill_kernels();
 
         if (M <= 16) {
-            // 5-launch 128-GRF slab decode / DFly2.1 verify with early BCS0 H2D overlapped against dense/shared + Wave 0!
+            // 5-launch 128-GRF slab decode / DFly2.1 verify with zero-drain overlap & zero-H2D hit fast path!
             auto build_and_upload_meta = [&]() {
                 auto& cur = exl3_cur_;
                 cur.assign(first.begin(), first.end());
@@ -2375,26 +2546,26 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
 
                 l0_.launch(kp.rot, (uint32_t)(Ldim / 128), (uint32_t)np, 2u, 16u, 1u, 1u,
                            d_moe_latent_in_, static_cast<uint8_t*>(d_exl3_tok_) + (size_t)pa * 4,
-                           d_slot_w, d_expert_slab_, a_g_w, a_u_w, sb, off[1], off[4], np, Ldim);
+                           d_slot_w, active_slab, a_g_w, a_u_w, sb, off[1], off[4], np, Ldim);
                 if (b2[0] == b2[1]) {
                     l0_.launch(kp.dec_kernel(b2[0]), (uint32_t)((Idim + 127) / 128), (uint32_t)ng, 2u, 512u, 1u, 1u,
-                               exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_u, d_expert_slab_, d_grp_w,
+                               exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_u, active_slab, d_grp_w,
                                exl3_pre_bufs_.gp, exl3_pre_bufs_.up, sb, off[0], off[2], off[3], off[5], Idim, Ldim, 1);
                 } else {
                     l0_.launch(kp.dec_kernel(b2[0]), (uint32_t)((Idim + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
-                               exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_g, d_expert_slab_, d_grp_w,
+                               exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_g, active_slab, d_grp_w,
                                exl3_pre_bufs_.gp, exl3_pre_bufs_.gp, sb, off[0], off[2], off[0], off[2], Idim, Ldim, 1);
                     l0_.launch(kp.dec_kernel(b2[1]), (uint32_t)((Idim + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
-                               exl3_pre_bufs_.a_u, exl3_pre_bufs_.a_u, d_expert_slab_, d_grp_w,
+                               exl3_pre_bufs_.a_u, exl3_pre_bufs_.a_u, active_slab, d_grp_w,
                                exl3_pre_bufs_.up, exl3_pre_bufs_.up, sb, off[3], off[5], off[3], off[5], Idim, Ldim, 1);
                 }
                 l0_.launch(exl3_k_.dsv41_swiglu_rot_slab, (uint32_t)(Idim / 128), (uint32_t)np, 1u, 16u, 1u, 1u,
                            static_cast<uint8_t*>(exl3_pre_bufs_.gp) + (size_t)pa * (size_t)Idim * 2,
                            static_cast<uint8_t*>(exl3_pre_bufs_.up) + (size_t)pa * (size_t)Idim * 2,
                            static_cast<uint8_t*>(d_exl3_pw_) + (size_t)pa * 4,
-                           d_slot_w, d_expert_slab_, a_d_w, sb, off[7], np, Idim, cfg_.swiglu_limit, 1);
+                           d_slot_w, active_slab, a_d_w, sb, off[7], np, Idim, cfg_.swiglu_limit, 1);
                 l0_.launch(kp.dec_kernel(b2[2]), (uint32_t)((Ldim + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
-                           exl3_pre_bufs_.a_d, exl3_pre_bufs_.a_d, d_expert_slab_, d_grp_w,
+                           exl3_pre_bufs_.a_d, exl3_pre_bufs_.a_d, active_slab, d_grp_w,
                            yp, yp, sb, off[6], off[8], off[6], off[8], Ldim, Idim, 1);
             };
 
@@ -2402,18 +2573,55 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
             auto& hit_vslots = exl3_hit_vslots_;
             hit_vslots.resize((size_t)n_hit);
             for (int i = 0; i < n_hit; ++i) {
-                const int key = moe_idx * exl3_local_E_ + hit_lsl[(size_t)i];
-                const int vs = vram_lru_->lookup(key);
-                vram_lru_->note_hit(key);
-                vram_lru_->touch(vs);
-                vram_lru_->pin(vs, epoch);
-                hit_vslots[(size_t)i] = vs;
+                if (is_hi) {
+                    hit_vslots[(size_t)i] = hi_base + hit_lsl[(size_t)i];
+                } else {
+                    const int key = lo_idx * exl3_local_E_ + hit_lsl[(size_t)i];
+                    const int vs = vram_lru_->lookup(key);
+                    vram_lru_->note_hit(key);
+                    vram_lru_->touch(vs);
+                    vram_lru_->pin(vs, epoch);
+                    hit_vslots[(size_t)i] = vs;
+                }
             }
 
             if (n_miss == 0) {
                 launch_dense_and_shared();
-                build_and_upload_meta();
-                launch_dec_wave(0, n_hit, hit_vslots);
+                if (M * top_k <= 256 && k_exl3_plan_slab_small_ && (is_hi || d_exl3_vslot_map_ != nullptr)) {
+                    // Zero-H2D GPU-side planning using live d_exl3_vslot_map_ (exact gy = P / n_hit, ndiff=0!)
+                    void* vmap_ptr = is_hi
+                        ? d_exl3_slot_map_
+                        : (void*)(static_cast<int32_t*>(d_exl3_vslot_map_) + (size_t)lo_idx * (size_t)E);
+                    const int base_sl = is_hi ? hi_base : 0;
+                    l0_.launch(k_exl3_plan_slab_small_, 1u, 1u, 1u, 128u, 1u, 1u,
+                               d_moe_topk_ids_, d_moe_topk_w_, vmap_ptr,
+                               d_exl3_tok_, d_exl3_pw_, d_exl3_ord_, d_exl3_slot_, d_exl3_grp_,
+                               base_sl, M, top_k, E);
+                    l0_.launch(kp.rot, (uint32_t)(Ldim / 128), (uint32_t)P, 2u, 16u, 1u, 1u,
+                               d_moe_latent_in_, d_exl3_tok_, d_exl3_slot_, active_slab,
+                               exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_u, sb, off[1], off[4], P, Ldim);
+                    if (b2[0] == b2[1]) {
+                        l0_.launch(kp.dec_kernel(b2[0]), (uint32_t)((Idim + 127) / 128), (uint32_t)n_hit, 2u, 512u, 1u, 1u,
+                                   exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_u, active_slab, d_exl3_grp_,
+                                   exl3_pre_bufs_.gp, exl3_pre_bufs_.up, sb, off[0], off[2], off[3], off[5], Idim, Ldim, 1);
+                    } else {
+                        l0_.launch(kp.dec_kernel(b2[0]), (uint32_t)((Idim + 127) / 128), (uint32_t)n_hit, 1u, 512u, 1u, 1u,
+                                   exl3_pre_bufs_.a_g, exl3_pre_bufs_.a_g, active_slab, d_exl3_grp_,
+                                   exl3_pre_bufs_.gp, exl3_pre_bufs_.gp, sb, off[0], off[2], off[0], off[2], Idim, Ldim, 1);
+                        l0_.launch(kp.dec_kernel(b2[1]), (uint32_t)((Idim + 127) / 128), (uint32_t)n_hit, 1u, 512u, 1u, 1u,
+                                   exl3_pre_bufs_.a_u, exl3_pre_bufs_.a_u, active_slab, d_exl3_grp_,
+                                   exl3_pre_bufs_.up, exl3_pre_bufs_.up, sb, off[3], off[5], off[3], off[5], Idim, Ldim, 1);
+                    }
+                    l0_.launch(exl3_k_.dsv41_swiglu_rot_slab, (uint32_t)(Idim / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                               exl3_pre_bufs_.gp, exl3_pre_bufs_.up, d_exl3_pw_, d_exl3_slot_, active_slab,
+                               exl3_pre_bufs_.a_d, sb, off[7], P, Idim, cfg_.swiglu_limit, 1);
+                    l0_.launch(kp.dec_kernel(b2[2]), (uint32_t)((Ldim + 127) / 128), (uint32_t)n_hit, 1u, 512u, 1u, 1u,
+                               exl3_pre_bufs_.a_d, exl3_pre_bufs_.a_d, active_slab, d_exl3_grp_,
+                               yp, yp, sb, off[6], off[8], off[6], off[8], Ldim, Idim, 1);
+                } else {
+                    build_and_upload_meta();
+                    launch_dec_wave(0, n_hit, hit_vslots);
+                }
                 moe_vram_hits_ += (uint64_t)n_hit;
             } else {
                 // Frequency-gated admission + zero-CCS-barrier early BCS0 H2D overlapped with dense/shared + Wave 0!
@@ -2453,11 +2661,14 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                     std::vector<Xfer> d2h_xfers, h2d_xfers;
                     d2h_xfers.reserve((size_t)mwn);
                     h2d_xfers.reserve((size_t)mwn);
+                    std::vector<size_t> vmap_patches;
+                    vmap_patches.reserve((size_t)(2 * mwn));
                     auto& miss_vslots = exl3_miss_vslots_;
                     miss_vslots.resize((size_t)mwn);
 
                     for (int i = 0; i < mwn; ++i) {
-                        const int key = moe_idx * exl3_local_E_ + miss_lsl[(size_t)(mw0 + i)];
+                        const int cur_lsl = miss_lsl[(size_t)(mw0 + i)];
+                        const int key = lo_idx * exl3_local_E_ + cur_lsl;
                         const int src_hs = host_lru_->lookup(key);
                         if (src_hs < 0) throw std::runtime_error("Hy41 EXL3 exclusive invariant violated: key missing from host_lru");
 
@@ -2485,6 +2696,13 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                             d2h_xfers.push_back({host_slot_ptr(dst_hs), stage_ptr, sb});
                             host_lru_->assign(dst_hs, evicted_k);
                             host_lru_->pin(dst_hs, host_epoch);
+                            if (h_exl3_vslot_map_) {
+                                const int ev_lo = evicted_k / exl3_local_E_;
+                                const int ev_e = exl3_local2eid_[(size_t)(evicted_k % exl3_local_E_)];
+                                const size_t idx_ev = (size_t)ev_lo * (size_t)E + (size_t)ev_e;
+                                h_exl3_vslot_map_[idx_ev] = -1;
+                                vmap_patches.push_back(idx_ev);
+                            }
                         }
                         h2d_xfers.push_back({slab_u8 + (size_t)vs * sb, host_slot_ptr(src_hs), sb});
                         vram_lru_->assign(vs, key);
@@ -2493,7 +2711,21 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                         host_lru_->pin(src_hs, host_epoch);
                         exl3_pending_evict_host_keys_.push_back(key);
                         miss_vslots[(size_t)i] = vs;
+                        if (h_exl3_vslot_map_) {
+                            const int cur_e = exl3_local2eid_[(size_t)cur_lsl];
+                            const size_t idx_cur = (size_t)lo_idx * (size_t)E + (size_t)cur_e;
+                            h_exl3_vslot_map_[idx_cur] = vs;
+                            vmap_patches.push_back(idx_cur);
+                        }
                     }
+
+                    auto apply_vmap_patches = [&]() {
+                        if (!d_exl3_vslot_map_ || !h_exl3_vslot_map_ || vmap_patches.empty()) return;
+                        auto* d_vm = static_cast<int32_t*>(d_exl3_vslot_map_);
+                        for (size_t idx : vmap_patches) {
+                            l0_.h2d(d_vm + idx, h_exl3_vslot_map_ + idx, sizeof(int32_t));
+                        }
+                    };
 
                     if (l0_.has_copy_engine()) {
                         ze_event_handle_t ev_ccs = l0_.copy_event(0);
@@ -2524,6 +2756,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                             if (ring_bank == 0) exl3_bcs1_live_ = true;
                             else exl3_bcs_bank1_live_ = true;
 
+                            apply_vmap_patches();
                             // Overlap routed_down + shared_mlp + metadata + Wave 0 VRAM hits 100% with BCS H2D!
                             if (mw0 == 0) {
                                 launch_dense_and_shared();
@@ -2543,6 +2776,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                             if (ring_bank == 0) exl3_bcs1_live_ = true;
                             else exl3_bcs_bank1_live_ = true;
 
+                            apply_vmap_patches();
                             if (mw0 == 0) {
                                 launch_dense_and_shared();
                                 build_and_upload_meta();
@@ -2560,6 +2794,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                             }
                         }
                     } else {
+                        apply_vmap_patches();
                         if (mw0 == 0) {
                             launch_dense_and_shared();
                             build_and_upload_meta();
@@ -2605,7 +2840,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                 xfers.reserve((size_t)mwn);
                 for (int i = 0; i < mwn; ++i) {
                     const int rslot = exl3_ring_base_ + bank * 16 + i;
-                    const int key = moe_idx * exl3_local_E_ + experts[(size_t)(mw0 + i)];
+                    const int key = lo_idx * exl3_local_E_ + experts[(size_t)(mw0 + i)];
                     const int hs = host_lru_->lookup(key);
                     if (hs < 0) throw std::runtime_error("Hy41 EXL3 prefill miss key missing from host_lru");
                     slot_of[(size_t)(mw0 + i)] = rslot;
@@ -2672,7 +2907,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
             l0_.h2d(d_exl3_ord_, h_exl3_ord_, (size_t)(M * top_k) * sizeof(int32_t));
 
             Dsv41ExpertSlab es;
-            es.slab = d_expert_slab_;
+            es.slab = active_slab;
             es.slot_bytes = sb;
             es.off = off;
             es.bits2 = b2;
@@ -2703,8 +2938,12 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
 
                 if (is_hit_wave) {
                     for (int i = 0; i < wn; ++i) {
-                        const int key = moe_idx * exl3_local_E_ + experts[(size_t)(w0 + i)];
-                        slot_of[(size_t)(w0 + i)] = vram_lru_->lookup(key);
+                        if (is_hi) {
+                            slot_of[(size_t)(w0 + i)] = hi_base + experts[(size_t)(w0 + i)];
+                        } else {
+                            const int key = lo_idx * exl3_local_E_ + experts[(size_t)(w0 + i)];
+                            slot_of[(size_t)(w0 + i)] = vram_lru_->lookup(key);
+                        }
                     }
                     moe_vram_hits_ += (uint64_t)wn;
                 } else {
@@ -2774,7 +3013,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M) {
                 }
                 w0 = w1;
             }
-            // No end-of-layer ring host sync needed: next layer's top-of-MoE l0_.sync() guarantees all prior ring reads completed!
+            // No end-of-layer ring host sync needed: next layer's top-of-MoE sync guarantees all prior ring reads completed!
         }
     }
 
@@ -3444,8 +3683,7 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
                d_collapsed_, lw.post_attention_layernorm, d_norm_, H, H, H, cfg_.rms_norm_eps);
 
     if (!lw.is_moe) {
-        launch_linear(lw.dense_gate, d_norm_, d_dense_g_, M);
-        launch_linear(lw.dense_up, d_norm_, d_dense_u_, M);
+        launch_linear_pair(lw.dense_gate, lw.dense_up, d_norm_, d_dense_g_, d_dense_u_, M);
         const int tot = M * tsp.dense_inter_local;
         l0_.launch(k_swiglu_, (uint32_t)((tot + 127) / 128), 1, 1, 128, 1, 1,
                    d_dense_g_, d_dense_u_, d_dense_act_, tot);
@@ -3483,6 +3721,19 @@ int Hy41Engine::sample_from_logits(const SamplingParams& sp, std::mt19937& rng, 
 
     const bool is_greedy = (sp.temperature <= 0.0f || opt_.greedy);
     if (is_greedy && !sp.has_penalties() && sp.suppressed_token_id < 0) {
+        if (tp_plan_.tp_size > 1) {
+            const int n_wg = (V + 255) / 256;
+            l0_.launch(k_topk_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
+                       d_logits_, d_topk_val_, d_topk_idx_, V, 1, n_wg);
+            l0_.launch(k_topk_s2_, 1, 1, 1, 256, 1, 1,
+                       d_topk_val_, d_topk_idx_, d_wg_max_val_, d_wg_max_idx_, n_wg, 1, V);
+            float local_val = -std::numeric_limits<float>::infinity();
+            int32_t local_tok = 0;
+            l0_.d2h(&local_val, d_wg_max_val_, sizeof(float));
+            l0_.d2h(&local_tok, d_wg_max_idx_, sizeof(int32_t));
+            l0_.sync();
+            return tp_comm_->gather_argmax(tp_plan_.tp_rank, local_val, tp_plan_.vocab_offset + local_tok);
+        }
         const int n_wg = (V + 1023) / 1024;
         l0_.launch(k_argmax_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
                    d_logits_, d_wg_max_val_, d_wg_max_idx_, V, n_wg);
@@ -3491,11 +3742,7 @@ int Hy41Engine::sample_from_logits(const SamplingParams& sp, std::mt19937& rng, 
         int32_t local_tok = 0;
         l0_.d2h(&local_tok, d_out_tok_, sizeof(int32_t));
         l0_.sync();
-        if (tp_plan_.tp_size == 1) return local_tok;
-        float local_val = -std::numeric_limits<float>::infinity();
-        l0_.d2h(&local_val, (float*)d_logits_ + local_tok, sizeof(float));
-        l0_.sync();
-        return tp_comm_->gather_argmax(tp_plan_.tp_rank, local_val, tp_plan_.vocab_offset + local_tok);
+        return local_tok;
     }
 
     // Fast GPU top-64 sampling (zero full-vocab D2H!) when top_k in [1..64] and no penalties
@@ -3649,8 +3896,7 @@ int Hy41Engine::run_stage_chunk(const int32_t* cur_toks, const uint16_t* in_stre
             l0_.sync();
             double t3 = now_ms();
             if (!lw.is_moe) {
-                launch_linear(lw.dense_gate, d_norm_, d_dense_g_, chunk);
-                launch_linear(lw.dense_up, d_norm_, d_dense_u_, chunk);
+                launch_linear_pair(lw.dense_gate, lw.dense_up, d_norm_, d_dense_g_, d_dense_u_, chunk);
                 const int tot = chunk * tsp.dense_inter_local;
                 l0_.launch(k_swiglu_, (uint32_t)((tot + 127) / 128), 1, 1, 128, 1, 1,
                            d_dense_g_, d_dense_u_, d_dense_act_, tot);
@@ -3876,12 +4122,12 @@ Hy41TpGroup::Hy41TpGroup(std::array<L0Runtime*, 2> runtimes, const std::string& 
 
 Hy41TpGroup::~Hy41TpGroup() {
     if (worker1_.joinable()) {
-        {
+        cur_cmd_ = Cmd::Stop;
+        cmd_gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (cmd_waiters_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(cmd_mu_);
-            cur_cmd_ = Cmd::Stop;
-            ++cmd_gen_;
+            cmd_cv_.notify_one();
         }
-        cmd_cv_.notify_one();
         worker1_.join();
     }
 }
@@ -3889,13 +4135,18 @@ Hy41TpGroup::~Hy41TpGroup() {
 void Hy41TpGroup::worker_loop() {
     uint64_t seen = 0;
     for (;;) {
-        Cmd cmd = Cmd::None;
-        {
-            std::unique_lock<std::mutex> lk(cmd_mu_);
-            cmd_cv_.wait(lk, [&] { return cmd_gen_ != seen; });
-            seen = cmd_gen_;
-            cmd = cur_cmd_;
-        }
+        (void)spin_then_block_batched<std::chrono::steady_clock, 32, bool>(
+            false, std::chrono::microseconds(50), std::chrono::microseconds(200),
+            [&] { return cmd_gen_.load(std::memory_order_acquire) != seen; },
+            [&] {
+                std::unique_lock<std::mutex> lk(cmd_mu_);
+                cmd_waiters_.fetch_add(1, std::memory_order_seq_cst);
+                cmd_cv_.wait(lk, [&] { return cmd_gen_.load(std::memory_order_seq_cst) != seen; });
+                cmd_waiters_.fetch_sub(1, std::memory_order_relaxed);
+                return true;
+            });
+        seen = cmd_gen_.load(std::memory_order_acquire);
+        const Cmd cmd = cur_cmd_;
         if (cmd == Cmd::Stop) return;
         std::exception_ptr ex;
         try {
@@ -3913,29 +4164,43 @@ void Hy41TpGroup::worker_loop() {
             ex = std::current_exception();
             comm_->notify_failure();
         }
-        {
+        worker_err_ = ex;
+        worker_busy_.store(false, std::memory_order_seq_cst);
+        if (done_waiters_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(cmd_mu_);
-            worker_err_ = ex;
-            worker_busy_ = false;
+            done_cv_.notify_one();
         }
-        done_cv_.notify_one();
     }
 }
 
 void Hy41TpGroup::dispatch_rank1(Cmd cmd) {
-    std::lock_guard<std::mutex> lk(cmd_mu_);
     cur_cmd_ = cmd;
-    worker_busy_ = true;
     worker_err_ = nullptr;
-    ++cmd_gen_;
-    cmd_cv_.notify_one();
+    worker_busy_.store(true, std::memory_order_relaxed);
+    cmd_gen_.fetch_add(1, std::memory_order_seq_cst);
+    if (cmd_waiters_.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(cmd_mu_);
+        cmd_cv_.notify_one();
+    }
+}
+
+void Hy41TpGroup::wait_rank1() {
+    (void)spin_then_block_batched<std::chrono::steady_clock, 32, bool>(
+        false, std::chrono::microseconds(50), std::chrono::microseconds(200),
+        [&] { return !worker_busy_.load(std::memory_order_acquire); },
+        [&] {
+            std::unique_lock<std::mutex> lk(cmd_mu_);
+            done_waiters_.fetch_add(1, std::memory_order_seq_cst);
+            done_cv_.wait(lk, [&] { return !worker_busy_.load(std::memory_order_seq_cst); });
+            done_waiters_.fetch_sub(1, std::memory_order_relaxed);
+            return true;
+        });
 }
 
 void Hy41TpGroup::reset() {
     dispatch_rank1(Cmd::Reset);
     ranks_[0]->reset();
-    std::unique_lock<std::mutex> lk(cmd_mu_);
-    done_cv_.wait(lk, [&] { return !worker_busy_; });
+    wait_rank1();
     if (worker_err_) std::rethrow_exception(worker_err_);
 }
 
@@ -3962,8 +4227,7 @@ int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp,
         err0 = std::current_exception();
         comm_->notify_failure();
     }
-    std::unique_lock<std::mutex> lk(cmd_mu_);
-    done_cv_.wait(lk, [&] { return !worker_busy_; });
+    wait_rank1();
     if (err0) std::rethrow_exception(err0);
     if (worker_err_) std::rethrow_exception(worker_err_);
     return tok;
@@ -3991,8 +4255,7 @@ void Hy41TpGroup::verify_block(const int32_t* block_tokens, int K, std::vector<f
         err0 = std::current_exception();
         comm_->notify_failure();
     }
-    std::unique_lock<std::mutex> lk(cmd_mu_);
-    done_cv_.wait(lk, [&] { return !worker_busy_; });
+    wait_rank1();
     if (err0) std::rethrow_exception(err0);
     if (worker_err_) std::rethrow_exception(worker_err_);
 
@@ -4014,8 +4277,7 @@ void Hy41TpGroup::rollback_to(int new_pos, int commit_row_idx) {
     cmd_commit_row_ = commit_row_idx;
     dispatch_rank1(Cmd::Rollback);
     ranks_[0]->rollback_to(new_pos, commit_row_idx);
-    std::unique_lock<std::mutex> lk(cmd_mu_);
-    done_cv_.wait(lk, [&] { return !worker_busy_; });
+    wait_rank1();
     if (worker_err_) std::rethrow_exception(worker_err_);
 }
 

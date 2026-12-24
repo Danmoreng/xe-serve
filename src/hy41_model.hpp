@@ -231,6 +231,9 @@ private:
     void free_all();
 
     void launch_linear(const Hy41Linear& lin, void* x, void* y, int M);
+    void launch_linear_pair(const Hy41Linear& a, const Hy41Linear& b, void* x, void* ya, void* yb, int M);
+    void launch_linear_triple(const Hy41Linear& a, const Hy41Linear& b, const Hy41Linear& c,
+                              void* x, void* ya, void* yb, void* yc, int M);
     void launch_lm_head(void* x, void* logits_out, int M);
     void run_layer(int layer_idx, int M, int start_pos, const int32_t* tok_ids, const int64_t* engram_rows);
     void run_engram(int layer_idx, int M, const int32_t* tok_ids, const int64_t* engram_rows);
@@ -357,7 +360,18 @@ private:
     std::array<uint64_t, 9> exl3_slab_off_{};
     std::vector<std::array<int, 3>> exl3_layer_bits2_; // [num_hidden_layers] -> {g_b2, u_b2, d_b2}
     std::vector<int> exl3_e2local_;                    // [E] -> [0, exl3_local_E_) or -1
+    std::vector<int> exl3_local2eid_;                  // [exl3_local_E_] -> global eid
     int exl3_local_E_ = 0;
+    // Compact 2-slab mixed-bitrate packing (static VRAM hi-bpw slab + compact global-LRU lo-bpw slab)
+    void* d_expert_slab_hi_ = nullptr;
+    size_t exl3_hi_slot_bytes_ = 0;
+    std::array<uint64_t, 9> exl3_hi_slab_off_{};
+    std::vector<int> exl3_hi_layer_base_;              // [num_hidden_layers] -> base slot in d_expert_slab_hi_, or -1
+    std::vector<int> exl3_lo_moe_idx_;                 // [num_hidden_layers] -> [0, exl3_n_lo_layers_), or -1
+    int exl3_n_lo_layers_ = 0;
+    // Dynamic per-layer VRAM slot map [exl3_n_lo_layers_ * E] (zero-H2D GPU planner on n_miss==0!)
+    int32_t* h_exl3_vslot_map_ = nullptr;
+    void* d_exl3_vslot_map_ = nullptr;
     int exl3_ring_base_ = 0;                           // ping-pong prefill ring start slot in d_expert_slab_ (32 slots)
     int exl3_demote_base_ = 0;                         // BCS0 D2H victim staging start slot in d_expert_slab_ (16 slots)
     bool exl3_demote_live_ = false;
@@ -534,6 +548,7 @@ private:
     enum class Cmd : int { None = 0, Prefill, Verify, Rollback, Reset, Stop };
     void worker_loop();
     void dispatch_rank1(Cmd cmd);
+    void wait_rank1();
 
     std::unique_ptr<Hy41TpComm> comm_;
     std::array<std::unique_ptr<Hy41Engine>, 2> ranks_;
@@ -542,8 +557,10 @@ private:
     std::condition_variable cmd_cv_, done_cv_;
     std::thread worker1_;
     Cmd cur_cmd_ = Cmd::None;
-    uint64_t cmd_gen_ = 0;
-    bool worker_busy_ = false;
+    std::atomic<uint64_t> cmd_gen_{0};
+    std::atomic<bool> worker_busy_{false};
+    std::atomic<int> cmd_waiters_{0};
+    std::atomic<int> done_waiters_{0};
     std::exception_ptr worker_err_;
 
     // Shared command payload for rank 1
