@@ -12479,7 +12479,7 @@ static int run_main(int argc, char** original_argv) {
         pp_size = plan.pp();
         if (plan.moe_cache) moe_cache.enabled = true;   // slots stay auto (0) and --moe-host-gb stays auto unless the user set them
         selected = plan.devices;
-        if (pp_size > 1) {
+        if (pp_size > 1 && !hy41_type) {
             pp_split_arg = xe2::topology_ids(std::vector<int>(plan.bounds.begin() + 1, plan.bounds.end() - 1));
         }
         auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
@@ -13726,7 +13726,7 @@ static int run_main(int argc, char** original_argv) {
         return serve_qwen4_group(ep_engine, chunk, "EP", ep_size);
     }
 
-    if (pp_size > 1) {
+    if (pp_size > 1 && !hy41_type) {
         if (!qwen4_moe_type) {
             std::fprintf(stderr, "Error: --pp > 1 is currently supported on Qwen4 MoE model types (got %s)\n", model_type.c_str());
             return 1;
@@ -14421,14 +14421,14 @@ static int run_main(int argc, char** original_argv) {
         std::vector<std::unique_ptr<xe2::L0Runtime>> extra_rts;
         std::vector<xe2::L0Runtime*> rts;
         rts.push_back(&l0);
-        const int want_pp = pp_auto ? (int)device_ids.size() : std::max(1, pp_size);
+        const int want_pp = pp_auto ? (int)selected.size() : std::max(1, pp_size);
         if (want_pp > 1) {
-            if ((int)device_ids.size() < want_pp) {
+            if ((int)selected.size() < want_pp) {
                 throw std::runtime_error("Hy4.1-flash --pp " + std::to_string(want_pp) + " needs at least " +
                                          std::to_string(want_pp) + " visible GPUs");
             }
             for (int i = 1; i < want_pp; ++i) {
-                auto rt = std::make_unique<xe2::L0Runtime>(device_ids[(size_t)i]);
+                auto rt = std::make_unique<xe2::L0Runtime>(selected[(size_t)i]);
                 rts.push_back(rt.get());
                 extra_rts.push_back(std::move(rt));
             }
