@@ -4033,6 +4033,10 @@ int run_openai_http_server(
         socklen_t clen = sizeof(caddr);
         int cfd = ::accept(srv_fd, (sockaddr*)&caddr, &clen);
         if (cfd < 0) continue;
+        {
+            int one = 1;
+            (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        }
         if (stop_requested()) {
             xe_close_socket(cfd);
             continue;
