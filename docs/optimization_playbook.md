@@ -90,15 +90,13 @@ Full-layer 2-microbatch BCS/CCS overlap (`src/qwen4_tp_pipeline.hpp`) is enabled
 
 Experts live in VRAM slots, then pinned host slots (least recently used), then the checkpoint files. The host code is `src/qwen4_moe_tiers.hpp`, which has CPU tests.
 
-1. Read a 4 KiB-aligned superset and leave the expert at `region + skew`, so `O_DIRECT` works at any file offset.
+1. Read a 4 KiB-aligned superset, then slide the expert to the 4 KiB-aligned region start, so `O_DIRECT` works at any file offset and any per-expert byte size.
 2. Pin the host slots that the current decode step reads. A queued copy must never lose its source.
 3. Warm the host tier from prefill. `resolve_prefill` reads admitted misses straight into free slots, up to a fair share per layer. `XE_NO_TIER2_PREFILL_WARM` turns it off.
 4. Upload on the copy engine (`h2d_bcs`) with events, so compute runs during the upload.
 5. Touch every page of the pinned buffers at load, not on the first miss.
 
-Check the `[moe-cache] tiers:` startup line when you quantize a new MoE. `O_DIRECT` currently also needs a per-expert byte size that is a multiple of 4096. Otherwise tier 3 falls back to buffered reads: `Qwen3.8-Flash-Next-XeBit3` read 20.08 GiB in 10.1 s that way, about 2.1 GB/s.
-
-**Open:** aligning each tensor's region start inside a slot should remove the size requirement (not implemented).
+Check the `[moe-cache] tiers:` startup line when you quantize a new MoE. Unpacked slots keep every tensor at a 4 KiB-aligned region start after the aligned `O_DIRECT` read, so a per-expert size that is not a multiple of 4096 no longer forces buffered reads. Non-imported host tiers default to anonymous bounce staging: `O_DIRECT` into `zeMemAllocHost` serializes on the Xe GTT. Rollback: `XE_MOE_IO_MODE=direct`.
 
 ## Replay recorded command lists
 

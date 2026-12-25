@@ -124,8 +124,8 @@ public:
         if (demand_.exchange(on) && !on) { { std::lock_guard<std::mutex> g(m_); } cv_.notify_all(); }
     }
 
-    template <class Fn>
-    void reap(Fn&& commit) {
+    template <class Fn, class FailFn>
+    void reap(Fn&& commit, FailFn&& on_fail) {
         if (items_.empty() || n_done_.load(std::memory_order_acquire) == 0) return;
         std::vector<std::shared_ptr<Item>> fin;
         std::string err;
@@ -137,8 +137,16 @@ public:
             error_.clear();
         }
         for (const auto& it : fin) pending_[(size_t)it->key] = 0;
+        // Commit or release every finished item before reporting a sibling I/O error, so holds never leak.
+        for (const auto& it : fin) {
+            if (it->ok) { commit(it->key, it->slot); ++landed_; }
+            else on_fail(it->key, it->slot);
+        }
         if (!err.empty()) throw std::runtime_error("MoE union backfill: " + err);
-        for (const auto& it : fin) { commit(it->key, it->slot); ++landed_; }
+    }
+    template <class Fn>
+    void reap(Fn&& commit) {
+        reap(std::forward<Fn>(commit), [](int, int) {});
     }
     // Key not started: forget it and return its slot. Key being read: wait until it lands (reap() commits it). Else -1.
     int cancel_or_wait(int key) {
@@ -177,7 +185,7 @@ public:
 
 private:
     enum class State : uint8_t { Queued, Running, Done };
-    struct Item { int key = -1, slot = -1; std::vector<MoeReadJobDesc> jobs; State state = State::Queued; };
+    struct Item { int key = -1, slot = -1; std::vector<MoeReadJobDesc> jobs; State state = State::Queued; bool ok = false; };
     std::vector<std::thread> workers_;
     std::mutex m_;
     std::condition_variable cv_, done_cv_;
@@ -212,6 +220,7 @@ private:
             try { for (const auto& j : it->jobs) MoePreadPool::do_job(j, bounce); } catch (const std::exception& ex) { err = ex.what(); }
             lk.lock();
             if (!err.empty() && error_.empty()) error_ = err;
+            it->ok = err.empty();
             it->state = State::Done;
             --running_;
             n_done_.fetch_add(1, std::memory_order_release);

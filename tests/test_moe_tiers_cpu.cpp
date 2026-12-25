@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstdint>
 #include <fstream>
 #include <map>
 #include <new>
@@ -203,6 +204,7 @@ static void check_expert(const Shard& s, int layer, int e, const uint8_t* const*
     for (int t = 0; t < s.T; ++t) {
         const auto& row = s.cold[layer][t];
         const uint64_t off = row.base_off + (uint64_t)e * row.per_expert;
+        CHECK((reinterpret_cast<uintptr_t>(src[t]) % kMoeIoAlign) == 0);
         CHECK(std::memcmp(src[t], s.bytes.data() + off, row.per_expert) == 0);
     }
 }
@@ -274,14 +276,14 @@ static void test_probe_and_failures(const std::string& dir) {
     {
         MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc, sh.bytes.data() + sh.cold[0][0].base_off, 2);
         std::printf("  probe chose %s: %s\n", moe_io_mode_name(st.mode()), st.mode_note().c_str());
-        CHECK(st.mode() == (o_direct_ok(sh.path) ? MoeIoMode::Direct : MoeIoMode::Buffered));
+        CHECK(st.mode() == (o_direct_ok(sh.path) ? MoeIoMode::Bounce : MoeIoMode::Buffered));
     }
     std::remove(sh.path.c_str());
     Shard un = make_shard(dir, 2, 8, {4096, 8192}, 777, false);
     {
         const bool direct = o_direct_ok(un.path);
         MoeTierStore st(8, un.cold, {un.path}, 4, 4, heap_alloc, un.bytes.data() + un.cold[0][0].base_off, 2);
-        CHECK(st.mode() == (direct ? MoeIoMode::Direct : MoeIoMode::Buffered));   // unaligned rows no longer force buffered mode
+        CHECK(st.mode() == (direct ? MoeIoMode::Bounce : MoeIoMode::Buffered));   // unaligned rows no longer force buffered mode
         const int ex[1] = {5};
         std::vector<const uint8_t*> out((size_t)un.T);
         st.resolve_decode(1, ex, 1, out.data());
@@ -544,6 +546,8 @@ static void test_unaligned_direct_and_eof(const std::string& dir, bool direct_av
                 const int ex[1] = {e};
                 st.resolve_decode(l, ex, 1, out.data());
                 check_expert(sh, l, e, out.data());
+                for (int t = 0; t < sh.T; ++t)
+                    CHECK((reinterpret_cast<uintptr_t>(out[(size_t)t]) % kMoeIoAlign) == 0);
             }
         }
         std::remove(sh.path.c_str());

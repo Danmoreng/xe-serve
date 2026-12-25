@@ -90,6 +90,7 @@ static void check_expert_bytes(const TestShard& sh, int layer, int e, const uint
         const auto& row = sh.cold[(size_t)layer][(size_t)t];
         const uint64_t off = row.base_off + (uint64_t)e * row.per_expert;
         CHECK(ptrs[t] != nullptr);
+        CHECK((reinterpret_cast<uintptr_t>(ptrs[t]) % kMoeIoAlign) == 0);
         CHECK(std::memcmp(ptrs[t], sh.bytes.data() + off, row.per_expert) == 0);
     }
 }
@@ -243,7 +244,7 @@ static void test_iouring_parity_and_fallback(const std::string& dir) {
         TrackedPool pool;
         MoeTierStore st(8, tsh.cold, {tsh.path}, 8, 4, [&](size_t n) { return pool.alloc(n); },
                         tsh.bytes.data() + tsh.cold[0][0].base_off, 2, nullptr, nullptr, nullptr, {}, true, false);
-        CHECK(st.mode() == (shm_direct ? MoeIoMode::Direct : MoeIoMode::Buffered));
+        CHECK(st.mode() == (shm_direct ? MoeIoMode::Bounce : MoeIoMode::Buffered));
         std::vector<const uint8_t*> out((size_t)tsh.T);
         const int e = 3;
         st.resolve_decode(1, &e, 1, out.data());
@@ -365,6 +366,36 @@ static void test_pre_cold_predictor_and_ingest(const std::string& dir) {
     CHECK(st.stats_decode().t3_reads == t3_before + 1); // only expert 4 hit Tier 3!
     for (int i = 0; i < 3; ++i) check_expert_bytes(sh, 1, demand[i], &out[(size_t)i * sh.T]);
     std::remove(sh.path.c_str());
+
+    // Unaligned PRE_COLD: O_DIRECT/bounce lands at region+skew; ingest must compact to the aligned region start.
+    {
+        TestShard ush = make_test_shard(dir, "xe_q38_precold_unaligned.bin", L, E, {4097, 8191}, false);
+        TrackedPool pool2;
+        MoeTierStore st2(E, ush.cold, {ush.path}, 8, 4, [&](size_t n) { return pool2.alloc(n); },
+                         ush.bytes.data() + ush.cold[0][0].base_off, 2, nullptr, nullptr, nullptr, {}, true, false);
+        CHECK(st2.mode() == (fs_o_direct_ok(ush.path) ? MoeIoMode::Bounce : MoeIoMode::Buffered));
+        MoePreColdStage stg2;
+        stg2.init(4, st2.slot_bytes());
+        stg2.target_layer = 1;
+        stg2.experts = {2, 6};
+        for (size_t i = 0; i < stg2.experts.size(); ++i) {
+            stg2.job_begin.push_back(stg2.jobs.size());
+            st2.fill_read_jobs(1, stg2.experts[i], stg2.slot_ptrs[i], stg2.jobs);
+            stg2.job_end.push_back(stg2.jobs.size());
+        }
+        MoeIoUringBackend ring2(16, true);
+        if (!ring2.run(stg2.jobs.data(), stg2.jobs.size())) {
+            MoePreadPool pp(2);
+            pp.run(stg2.jobs.data(), stg2.jobs.size());
+        }
+        const int demand2[3] = {2, 4, 6};
+        const size_t hits2 = st2.ingest_pre_cold_batch(1, demand2, 3, stg2, [](int) { return false; });
+        CHECK(hits2 == 2);
+        std::vector<const uint8_t*> out2((size_t)3 * ush.T);
+        st2.resolve_decode(1, demand2, 3, out2.data());
+        for (int i = 0; i < 3; ++i) check_expert_bytes(ush, 1, demand2[i], &out2[(size_t)i * ush.T]);
+        std::remove(ush.path.c_str());
+    }
     std::puts("  [PASS] PRE_COLD lookahead predictor, staging & adaptive cooldown");
 }
 

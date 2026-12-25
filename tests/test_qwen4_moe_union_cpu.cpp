@@ -174,6 +174,7 @@ static int test_backfill() {
     try { st->backfill_commit(); } catch (const std::exception&) { threw = true; }
     CHECK(threw, "a failed background read is reported, never mapped");
     CHECK(st->host().lookup(50) < 0, "no mapping after the failure");
+    CHECK(st->host().unheld_free() == 16, "a failed background read releases its hold");
     st->reset();
     return 0;
 }
