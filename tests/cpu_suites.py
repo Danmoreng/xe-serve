@@ -371,6 +371,7 @@ SUITES = [
     py("test_collapse_qwen4_moe_lora"),
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
+    py("test_exact_parity_harness_cpu"),  # universal 11-family byte-exact parity harness unit tests
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy

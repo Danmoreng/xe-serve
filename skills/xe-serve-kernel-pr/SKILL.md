@@ -51,9 +51,9 @@ xe-serve ... --kernels "$SCRATCH"
 
 ## 4. Prove equality
 
-- **Lossless change:** run old and new kernels on the same inputs and compare **output bytes**, with the output buffer filled with a sentinel first so a missing store shows. Cover each `M` branch, partial tiles, at least 3 seeds, and for decoders every code in every lane.
+- **Lossless change & `M=1` vs `M>1` raw-bit invariance:** compare **output bytes** (raw FP32 partials and BF16 stores) between old and new kernels with dual-sentinel OOB guards (`0xdead`/`0xbabe`) so missing or OOB stores show. Whenever a `.cl` kernel has `M==1` vs `M>1` or split-KV/tree-mask branches, test `M=1,2,4,8,16`, cancellation impulses (`#462`), partial tiles, `pos0 % 16` boundaries, at least 3 seeds, and for decoders every code in every lane.
 - **Lossy change:** KL or `rel_l2` against BF16, plus `ndiff = 0` against a CPU reference of the same format.
-- **Model level:** greedy token IDs against `main`, serial and with each drafter that dispatches the kernel, and once after a long prompt. Compare IDs, not text.
+- **Model level (20-case gate):** **never claim `ndiff = 0` from 1–4 short 64-token greedy prompts alone.** Run `python3 tests/xe_exact_parity_harness.py --family <fam> --model <dir> --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both` (`9` greedy + `11` real `T>0` sampled, `96–256` tokens, checking `reasoning_content`, `content`, `completion_tokens`, `finish_reason`, and cold `cached_tokens == 0`), plus `base_vs_candidate` against `main`.
 
 ## 5. Benchmark
 
