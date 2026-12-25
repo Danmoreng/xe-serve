@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "../src/auto_profile.hpp"
+#include "../src/qwen4_prefill_checkpoint.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -290,6 +291,21 @@ int main() {
         assert(!contains_arg(plan.applied_args, "--mtp-weights"));
         assert(!contains_arg(plan.applied_args, "--mtp-k"));
         assert(!contains_arg(plan.applied_args, "--dflash"));
+        // 128K cold fit on one 32 GiB card: single-card INT8 KV @ 262144 must keep prefix-cache
+        // ON (no --no-prefix-cache / --prefix-cache 0 override) and must not inherit 2-GPU 1M BF16.
+        assert(!contains_arg(plan.applied_args, "--no-prefix-cache"));
+        assert(!contains_pair(plan.applied_args, "--kv-quant", "bf16"));
+        assert(!contains_pair(plan.applied_args, "--max-seq", "1048576"));
+    }
+
+    // 11b. Long-prompt mid-prefill host snapshots are capped so cold 128K prefill does not serialise
+    //      multiple large snapshot copies; small system/ladder checkpoints stay enabled.
+    {
+        assert(xe2::q4_allow_midprompt_snapshot(8192));
+        assert(xe2::q4_allow_midprompt_snapshot(16384));
+        assert(!xe2::q4_allow_midprompt_snapshot(32768));
+        assert(!xe2::q4_allow_midprompt_snapshot(65536));
+        assert(!xe2::q4_allow_midprompt_snapshot(0));
     }
 
     // 12. Muse plan substitutes the discovered assistant directory for <assistant-dir>.
