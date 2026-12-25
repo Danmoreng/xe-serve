@@ -1429,6 +1429,12 @@ void test_model_residency(const Tokenizer& tok) {
     cfg.model_id = "stub";
     cfg.model_family = "qwen4";
     cfg.default_thinking = false;
+    std::atomic<int> idle_begins{0}, idle_ends{0};
+    cfg.prefix_idle_request_begin = [&] { idle_begins.fetch_add(1); };
+    cfg.prefix_idle_request_end = [&] { idle_ends.fetch_add(1); };
+    cfg.prefix_cache_idle_persist = [] {
+        return HttpServerConfig::PrefixIdlePersistStats{9, 1, 4096};
+    };
     g_backend.reset();
     std::atomic<int> loads{0}, releases{0};
     std::atomic<bool> pause{true}, hold_teardown{true};
@@ -1484,6 +1490,10 @@ void test_model_residency(const Tokenizer& tok) {
     g_backend.blocked.notify_all();
     active.join();
     check(has(status_of(first), " 200 "), "active generation completes");
+    check(idle_begins.load() > 0 && idle_begins.load() == idle_ends.load(),
+          "loaded residency request pauses idle persist");
+    check(metric(cfg.port, "xe_serve_prefix_cache_idle_persisted_total") == 9,
+          "loaded residency reports idle persist metrics");
     const auto saved = completed_response(stream_to_end(cfg.port, "/v1/responses",
         R"({"input":"a","stream":true,"store":true})"));
     const auto tokens = metric(cfg.port, "xe_serve_generation_tokens_total");
@@ -1499,8 +1509,12 @@ void test_model_residency(const Tokenizer& tok) {
     check(has(body_of(unloaded), "sleeping") && releases == 1, "release acknowledged after teardown");
     check(has(status_of(control("/v1/unload")), " 200 ") && releases == 1, "idempotent unload");
     check(has(status_of(generate()), " 503 ") && g_backend.calls == 2, "sleeping refuses inference");
+    const int begins_asleep = idle_begins.load();
     check(has(status_of(request(cfg.port, "/tokenize", R"({"prompt":"a"})")), " 200 "), "tokenizer survives unload");
+    check(idle_begins.load() == begins_asleep, "unload drops idle persist hooks");
     check(metric(cfg.port, "xe_serve_kv_pool_exhausted_total") == 1, "sleep retains counters");
+    check(metric(cfg.port, "xe_serve_prefix_cache_idle_persisted_total") == 0,
+          "sleeping metrics do not call unloaded idle persist stats");
     check(has(status_of(control("/v1/load")), " 503 "), "reload failure reported");
     check(has(status_of(generate()), " 503 "), "failed reload leaves inference unavailable");
     std::string result;
@@ -1524,9 +1538,15 @@ void test_model_residency(const Tokenizer& tok) {
     probe.send(health);
     check(has(body_of(probe.response()), R"("vram_gib":3.00)"), "health uses the current model callbacks");
     check(has(status_of(generate()), " 200 "), "inference after reload");
-    check(has(status_of(control("/v1/unload")), " 503 ") && has(body_of(state()), "failed"),
-          "unconfirmed release fails closed");
-    check(has(status_of(control("/v1/load")), " 503 ") && loads == 3, "unsafe reload refused");
+    check(metric(cfg.port, "xe_serve_prefix_cache_idle_persisted_total") == 9,
+          "reloaded residency reports idle persist metrics");
+    const std::string last_unload = control("/v1/unload");
+    const std::string last_state = state();
+    check(has(status_of(last_unload), " 503 ") && has(body_of(last_state), "failed"),
+          "unconfirmed release fails closed", status_of(last_unload) + " " + body_of(last_state));
+    const std::string last_load = control("/v1/load");
+    check(has(status_of(last_load), " 503 ") && loads == 3, "unsafe reload refused",
+          status_of(last_load) + " loads=" + std::to_string(loads.load()));
     assert(::kill(getpid(), SIGINT) == 0);
     server.join();
     check(exit_code == 0, "residency server exits cleanly");

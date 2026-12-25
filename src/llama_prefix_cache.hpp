@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -156,6 +157,30 @@ public:
     size_t num_entries() const { return entries_.size(); }
     const std::vector<std::shared_ptr<LlamaT2Entry>>& entries() const { return entries_; }
 
+    std::vector<std::shared_ptr<const LlamaT2Entry>> ram_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return {entries_.begin(), entries_.end()};
+    }
+
+    bool insert_loaded(std::shared_ptr<LlamaT2Entry> entry) {
+        if (!entry) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!(entry->id == id_)) return false;
+        if (!why_not_restorable(*entry, id_, entry->len()).empty()) return false;
+        if (!verify_blocks(*entry, entry->len()).empty()) return false;
+        for (const auto& e : entries_) {
+            if (e->tokens == entry->tokens) {
+                e->lru_tick = ++tick_;
+                return true;
+            }
+        }
+        if ((size_t)entry->len() * bytes_per_position() > budget_) return false;
+        entry->lru_tick = ++tick_;
+        entries_.push_back(std::move(entry));
+        evict_to_budget(entries_.back().get());
+        return true;
+    }
+
     static size_t plane_row_bytes(const LlamaT2Identity& id, int plane) {
         const size_t dim = (size_t)id.num_kv_heads * (size_t)id.head_dim;
         switch (plane) {
@@ -174,15 +199,8 @@ public:
     size_t bytes_per_position() const { return (size_t)id_.num_layers * layer_bytes_per_position(id_); }
 
     size_t resident_bytes() const {
-        size_t total = 0;
-        std::vector<const LlamaT2Block*> seen;
-        for (const auto& e : entries_)
-            for (const auto& b : e->blocks)
-                if (std::find(seen.begin(), seen.end(), b.get()) == seen.end()) {
-                    seen.push_back(b.get());
-                    total += b->bytes.size();
-                }
-        return total;
+        std::lock_guard<std::mutex> lk(mu_);
+        return resident_bytes_unlocked();
     }
 
     static std::string why_not_restorable(const LlamaT2Entry& e, const LlamaT2Identity& target, int len) {
@@ -196,6 +214,7 @@ public:
 
     // Longest restorable prefix of `prompt`, always leaving >= 1 token to prefill. Touches the entry's LRU tick.
     std::pair<std::shared_ptr<const LlamaT2Entry>, int> find_best(const std::vector<int>& prompt) {
+        std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<LlamaT2Entry> best;
         int best_len = 0;
         const int lim_prompt = (int)prompt.size() - 1;
@@ -222,6 +241,7 @@ public:
     // are reused (copy-on-write), not read from the device.
     template <class Dev>
     bool capture(Dev& dev, const std::vector<int>& tokens, int slot = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
         const int len = (int)tokens.size();
         if (len < min_capture_) return false;
         if ((uint32_t)len > id_.max_seq) return refuse_capture();
@@ -296,6 +316,7 @@ public:
     // {0} is returned with `why` set.
     template <class Dev>
     LlamaT2Hit restore(Dev& dev, const LlamaT2Entry& e, int len, int slot, std::string& why) {
+        std::lock_guard<std::mutex> lk(mu_);
         why = why_not_restorable(e, id_, len);
         if (why.empty()) why = verify_blocks(e, len);
         if (!why.empty()) {
@@ -330,6 +351,7 @@ private:
     uint64_t tick_ = 0;
     LlamaT2Stats stats_;
     std::vector<std::shared_ptr<LlamaT2Entry>> entries_;
+    mutable std::mutex mu_;
 
     bool refuse_capture() {
         ++stats_.capture_refusals;
@@ -363,8 +385,20 @@ private:
         std::erase_if(entries_, [e](const auto& p) { return p.get() == e; });
     }
 
+    size_t resident_bytes_unlocked() const {
+        size_t total = 0;
+        std::vector<const LlamaT2Block*> seen;
+        for (const auto& e : entries_)
+            for (const auto& b : e->blocks)
+                if (std::find(seen.begin(), seen.end(), b.get()) == seen.end()) {
+                    seen.push_back(b.get());
+                    total += b->bytes.size();
+                }
+        return total;
+    }
+
     void evict_to_budget(const LlamaT2Entry* keep) {
-        while (resident_bytes() > budget_ && entries_.size() > 1) {
+        while (resident_bytes_unlocked() > budget_ && entries_.size() > 1) {
             size_t victim = entries_.size();
             for (size_t i = 0; i < entries_.size(); ++i) {
                 if (entries_[i].get() == keep) continue;

@@ -162,6 +162,15 @@ struct HttpServerConfig {
     std::function<uint64_t()> prefix_cache_bytes;
     // Capture-refusal telemetry. Null when the backend has no Tier-2 cache to report on.
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
+    // Idle Tier-3 write-behind: pause background NVMe checkpointing while a request is in flight.
+    std::function<void()> prefix_idle_request_begin;
+    std::function<void()> prefix_idle_request_end;
+    struct PrefixIdlePersistStats {
+        uint64_t idle_persisted = 0;
+        uint64_t idle_skipped_dedup = 0;
+        uint64_t idle_write_bytes = 0;
+    };
+    std::function<PrefixIdlePersistStats()> prefix_cache_idle_persist;
     // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
     std::function<uint64_t()> kv_pool_exhausted;
     struct MoeMetricsSnapshot {

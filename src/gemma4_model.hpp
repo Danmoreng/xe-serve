@@ -8,6 +8,7 @@
 #include "gemma4_exl3.hpp"
 #include "gemma4_ple_residency.hpp"
 #include "gemma4_prefix_cache.hpp"
+#include "nvme_host_blob_store.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
@@ -504,6 +505,7 @@ public:
     // Set XE_GEMMA4_PREFIX_CACHE=0 (or --no-prefix-cache) to disable. Host budget XE_GEMMA4_PREFIX_CACHE_MB
     // (default min(4096 MiB, 25% of MemAvailable)). nullptr when off, and then nothing below runs.
     std::unique_ptr<Gemma4PrefixCache> t2_cache_;
+    std::shared_ptr<NvmeHostBlobStore> t2_nvme_;
     std::string t2_model_dir_;
     size_t t2_budget_bytes_ = 0;
     uint64_t t2_model_fp_ = 0;
@@ -516,6 +518,8 @@ public:
     Gemma4T2Hit t2_restore(const std::vector<int>& prompt, int min_len);
     // Snapshots the KV of positions [0, tokens.size()) right after `tokens` were prefilled.
     void t2_capture(const std::vector<int>& tokens, bool dflash_ready = false);
+    Gemma4PrefixCache* t2_cache() { return t2_cache_.get(); }
+    void attach_t2_nvme(std::shared_ptr<NvmeHostBlobStore> store) { t2_nvme_ = std::move(store); }
 
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,

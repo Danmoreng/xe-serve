@@ -407,6 +407,142 @@ void engine_guards_and_all_vetoed() {
     }
     assert(threw);
 }
+
+struct DoubleBufRt {
+    using Kernel = const char*;
+    int active_cl_ = 2, cmdlist_ = 1; // graph-recording state!
+    int launches = 0, frees_h = 0, frees_d = 0, syncs = 0;
+    int fail_alloc_at = -1, allocs = 0;
+    size_t h2d_bytes = 0, d2h_bytes = 0;
+    std::vector<std::unique_ptr<std::byte[]>> slabs;
+    std::vector<std::string> launched_names;
+
+    Kernel try_get_kernel(int mod, Kernel name) const { return mod == 2 ? name : nullptr; }
+    void* alloc_host(size_t n) {
+        if (fail_alloc_at >= 0 && allocs++ == fail_alloc_at) throw std::runtime_error("oom");
+        slabs.push_back(std::make_unique<std::byte[]>(n));
+        return slabs.back().get();
+    }
+    void* alloc_device(size_t n) {
+        if (fail_alloc_at >= 0 && allocs++ == fail_alloc_at) throw std::runtime_error("oom");
+        slabs.push_back(std::make_unique<std::byte[]>(n));
+        return slabs.back().get();
+    }
+    void free_host(void*) { ++frees_h; }
+    void free_device(void*, size_t) { ++frees_d; }
+    void sync() { ++syncs; }
+    void h2d(void* dst, const void* src, size_t n) {
+        h2d_bytes += n;
+        std::memcpy(dst, src, n);
+    }
+    void d2h(void* dst, const void* src, size_t n) {
+        d2h_bytes += n;
+        std::memcpy(dst, src, n);
+    }
+    template <class... Args>
+    void launch(Kernel name, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const Args&...) {
+        ++launches;
+        launched_names.emplace_back(name);
+    }
+};
+
+void double_buffer_and_zero_wait_sampler() {
+    // 1. Double-buffered GpuLogitFilterDevice works during graph recording (active_cl_ != cmdlist_)
+    //    and allows slot 1 to be uploaded while slot 0 is still pending.
+
+    {
+        constexpr int V = 128;
+        DoubleBufRt rt;
+        GpuLogitFilterDevice<DoubleBufRt, int> dev(rt, 1, 2, V);
+        assert(dev.available() && dev.slot_stride_bytes() >= 64 && (dev.slot_stride_bytes() & 63u) == 0u);
+        SamplingParams sp;
+        sp.logit_bias = {{3, 1.5f}, {7, -100.f}};
+        GpuLogitFilterPlan plan(sp, V);
+        std::vector<float> logits(V, 0.0f);
+        // Legacy apply() refuses during graph recording (active_cl_ != cmdlist_),
+        // while split prepare_upload_slot + launch_slot succeeds on both slots 0 and 1!
+        assert(!dev.apply(logits.data(), V, 0, plan));
+        GpuLogitFilterDevice<DoubleBufRt, int>::PreparedSlot ps0{}, ps1{};
+        assert(dev.prepare_upload_slot(0, plan, {}, ps0) && ps0.slot == 0 && dev.slot_pending(0) && !dev.slot_pending(1));
+        assert(!dev.prepare_upload_slot(0, plan, {}, ps1)); // slot 0 still pending
+        assert(dev.prepare_upload_slot(1, plan, {}, ps1) && ps1.slot == 1 && dev.slot_pending(1));
+        assert(dev.launch_slot(logits.data(), V, 0, ps0));
+        assert(dev.launch_slot(logits.data(), V, 0, ps1));
+        assert(rt.launches == 2);
+        dev.after_sync_slot(0);
+        assert(!dev.slot_pending(0) && dev.slot_pending(1));
+        dev.after_sync_all();
+        assert(!dev.slot_pending(0) && !dev.slot_pending(1));
+    }
+
+    // 2. top64_draw_cpu_ref: greedy, top-K, min-p, top-p, top-64 miss fallback, NaN fallback.
+    {
+        const float top_v[4] = {4.0f, 3.5f, 1.0f, -2.0f};
+        const int32_t top_i[4] = {10, 20, 30, 40};
+        const auto g = top64_draw_cpu_ref(top_v, top_i, 4, 0, false, 0.f, 0.f, 0.0f, 0.95f, 0.0f, 7ULL, 1ULL);
+        assert(g.token_id == 10 && g.flags == 0u && g.accepted_prob == 1.0f);
+
+        const auto tk1 = top64_draw_cpu_ref(top_v, top_i, 4, 1, false, 0.f, 0.f, 0.8f, 0.95f, 0.0f, 7ULL, 2ULL);
+        assert(tk1.token_id == 10 && tk1.flags == 0u);
+
+        // min_p = 0.99 filters out everything except top_v[0] (exp((3.5-4.0)/1.0) = 0.6065 < 0.99)
+        const auto mp = top64_draw_cpu_ref(top_v, top_i, 4, 0, false, 0.f, 0.f, 1.0f, 1.0f, 0.99f, 7ULL, 3ULL);
+        assert(mp.token_id == 10 && mp.flags == 0u);
+
+        // top_p with full mass much larger than top-K sum triggers FallbackCpu
+        const auto miss = top64_draw_cpu_ref(top_v, top_i, 4, 0, true, 100.0f, 0.f, 1.0f, 0.95f, 0.0f, 7ULL, 4ULL);
+        assert((miss.flags & core::kXeSampleOutFlagFallbackCpu) != 0u &&
+               (miss.flags & core::kXeSampleOutFlagNonFinite) == 0u);
+
+        // NaN flag from mass kernel triggers FallbackCpu | NonFinite
+        const auto nf = top64_draw_cpu_ref(top_v, top_i, 4, 0, true, 1.0f, 1.0f, 1.0f, 0.95f, 0.0f, 7ULL, 5ULL);
+        assert((nf.flags & core::kXeSampleOutFlagFallbackCpu) != 0u &&
+               (nf.flags & core::kXeSampleOutFlagNonFinite) != 0u);
+    }
+
+    // 3. GpuZeroWaitSamplerDevice: kernel launches, 64B/row readback, partial-alloc RAII, XE_GPU_SAMPLE_DRAW=0 rollback.
+    {
+        ::unsetenv("XE_GPU_SAMPLE_DRAW");
+        DoubleBufRt rt;
+        {
+            GpuZeroWaitSamplerDevice<DoubleBufRt, int> samp(rt, 1, 2, 8, 32);
+            assert(samp.available() && samp.max_rows() == 8 && samp.dev_packets() && samp.host_packets());
+            float dummy_logits[64]{};
+            float dummy_topv[64]{};
+            int32_t dummy_topi[64]{};
+            assert(samp.enqueue_mass_rows(dummy_logits, dummy_topv, 2, 64, 64, 64, 0.8f));
+            assert(samp.enqueue_coupled_gumbel_rows(dummy_logits, 2, 64, 64, 0.8f, 123ULL, 5ULL));
+            assert(samp.enqueue_top64_draw_rows(dummy_topv, dummy_topi, 2, 64, 64, 40, true, 0.8f, 0.95f, 0.05f, 123ULL, 5ULL));
+            samp.enqueue_readback_packets(2);
+            assert(rt.launches == 5 && rt.d2h_bytes == 2u * sizeof(core::XeSamplerOutDev));
+            assert(rt.launched_names[0] == "xe2_sample_mass_rows_s1");
+            assert(rt.launched_names[1] == "xe2_sample_mass_rows_s2");
+            assert(rt.launched_names[2] == "xe2_sample_gumbel_argmax_s1");
+            assert(rt.launched_names[3] == "xe2_sample_gumbel_argmax_s2");
+            assert(rt.launched_names[4] == "xe2_sample_top64_draw");
+        }
+        assert(rt.frees_h == 1 && rt.frees_d == 5);
+
+        // Partial allocation OOM in constructor must free all earlier allocations (zero leak).
+        DoubleBufRt oom_rt;
+        oom_rt.fail_alloc_at = 3; // 4th allocation throws
+        bool caught = false;
+        try {
+            GpuZeroWaitSamplerDevice<DoubleBufRt, int> samp(oom_rt, 1, 2, 4, 16);
+            (void)samp;
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        assert(caught && oom_rt.frees_d == 3 && oom_rt.frees_h == 0);
+
+        // Rollback flag XE_GPU_SAMPLE_DRAW=0 cleanly disables device draw path with zero allocations.
+        ::setenv("XE_GPU_SAMPLE_DRAW", "0", 1);
+        DoubleBufRt off_rt;
+        GpuZeroWaitSamplerDevice<DoubleBufRt, int> off_samp(off_rt, 1, 2, 4, 16);
+        assert(!off_samp.available() && off_rt.allocs == 0);
+        ::unsetenv("XE_GPU_SAMPLE_DRAW");
+    }
+}
 } // namespace
 
 int main() {
@@ -414,5 +550,6 @@ int main() {
     limits_and_fallback();
     grammar_masks();
     engine_guards_and_all_vetoed();
+    double_buffer_and_zero_wait_sampler();
     std::puts("GPU logit filter: CPU reference, packed kernel simulation, grammar and RNG parity passed (0 ULP)");
 }

@@ -158,6 +158,14 @@ ze_result_t zeCommandListHostSynchronize(ze_command_list_handle_t, uint64_t) {
     return fault_now(fail_sync_in) ? ZE_RESULT_ERROR_DEVICE_LOST : ok;
 }
 ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t, uint64_t) { return ok; }
+ze_result_t zeFenceCreate(ze_command_queue_handle_t, const ze_fence_desc_t*, ze_fence_handle_t* f) {
+    *f = reinterpret_cast<ze_fence_handle_t>(fresh_handle());
+    return ok;
+}
+ze_result_t zeFenceDestroy(ze_fence_handle_t) { return ok; }
+ze_result_t zeFenceReset(ze_fence_handle_t) { return ok; }
+ze_result_t zeFenceQueryStatus(ze_fence_handle_t) { return ok; }
+ze_result_t zeFenceHostSynchronize(ze_fence_handle_t, uint64_t) { return ok; }
 ze_result_t zeCommandListDestroy(ze_command_list_handle_t) { return ok; }
 ze_result_t zeCommandQueueDestroy(ze_command_queue_handle_t) { return ok; }
 ze_result_t zeKernelDestroy(ze_kernel_handle_t) { return ok; }
