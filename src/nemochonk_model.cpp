@@ -1723,7 +1723,7 @@ struct NemoChonkModel::Impl {
     int*   argmax_tok_pinned = nullptr; // [kMaxVerify] I32 pinned host readback
     float* argmax_val_pinned = nullptr; // [kMaxVerify] F32 pinned host readback
     void* emb_pinned_host = nullptr;    // [kMaxVerify, D] BF16 pinned host staging for zero-sync decode embed
-    void* emb_prefill_pinned[2] = {nullptr, nullptr}; // [4096, D] BF16 double-buffered pinned host staging for zero-stall prefill embed
+    void* emb_prefill_pinned[2] = {nullptr, nullptr}; // [kTpArMaxRows, D] BF16 double-buffered pinned host staging for zero-stall prefill embed
     bool  emb_prefill_busy[2] = {false, false};
     int   emb_prefill_slot = 0;
     std::vector<std::pair<void*, size_t>> scratch_allocs;
@@ -4600,11 +4600,11 @@ struct NemoChonkModel::Impl {
             rt->h2d(dst_dev, emb_pinned_host, (size_t)M * (size_t)D * sizeof(uint16_t));
             return;
         }
-        if (M <= 4096) {
+        if (M <= kTpArMaxRows) {
             const int sl = emb_prefill_slot;
             emb_prefill_slot ^= 1;
             if (!emb_prefill_pinned[sl]) {
-                emb_prefill_pinned[sl] = rt->alloc_host(4096ULL * (size_t)D * sizeof(uint16_t), 4096);
+                emb_prefill_pinned[sl] = rt->alloc_host((size_t)kTpArMaxRows * (size_t)D * sizeof(uint16_t), 4096);
             }
             if (emb_prefill_busy[sl]) {
                 rt->sync();
@@ -5343,7 +5343,7 @@ struct NemoChonkModel::Impl {
 
         const auto ts_t0 = std::chrono::steady_clock::now();
         const bool ts_prefill = env_flag_on("XE_NC_TS_PREFILL");
-        const bool do_ts = rt->ts_enabled_ && (ts_prefill ? (M <= 4096) : ((M <= 16) && (start_pos > 0)));
+        const bool do_ts = rt->ts_enabled_ && (ts_prefill ? (M <= kTpArMaxRows) : ((M <= 16) && (start_pos > 0)));
         if (do_ts) rt->ts_begin();
         // XE_NC_STEP_PROF=1: one line per decode step with its wall time, RAM experts, transfer wait and host phases
         static const bool step_prof = env_flag_on("XE_NC_STEP_PROF");
