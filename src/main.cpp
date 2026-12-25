@@ -305,7 +305,8 @@ static xe2::SamplingParams load_model_card_sampling(const std::string& model_dir
     if (do_sample) {
         sp.temperature = j.has("temperature") ? (float)j.at("temperature").as_double() : 1.0f;
         sp.top_p = j.has("top_p") ? (float)j.at("top_p").as_double() : 1.0f;
-        sp.top_k = j.has("top_k") ? (int)j.at("top_k").as_int() : 0;
+        const int gc_top_k = j.has("top_k") ? (int)j.at("top_k").as_int() : 0;
+        sp.top_k = (gc_top_k < 0) ? 0 : gc_top_k;  // HF generation_config uses -1 for disabled
     } else {
         sp.temperature = 0.0f;
     }
