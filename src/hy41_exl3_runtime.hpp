@@ -146,10 +146,18 @@ public:
     ze_kernel_handle_t moe_rot_asum_gu_slab = nullptr;
     ze_kernel_handle_t moe_swiglu_rot_asum_slab = nullptr;
     ze_kernel_handle_t moe_dec_slab_ha256_b6 = nullptr;
+    ze_kernel_handle_t moe_dec_slab_ha256_b6_fast = nullptr;
     ze_kernel_handle_t moe_dec_slab_ha256_b7 = nullptr;
 
     ze_kernel_handle_t moe_dec_slab_ha256(int bits2) const noexcept {
-        if (bits2 == 6) return moe_dec_slab_ha256_b6;
+        if (bits2 == 6) {
+            static const bool no_b6_fast = []() {
+                const char* e = std::getenv("XE_HY41_NO_EXL3_MOE_B6_FAST");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
+            if (!no_b6_fast && moe_dec_slab_ha256_b6_fast != nullptr) return moe_dec_slab_ha256_b6_fast;
+            return moe_dec_slab_ha256_b6;
+        }
         if (bits2 == 7) return moe_dec_slab_ha256_b7;
         return nullptr;
     }
@@ -220,6 +228,7 @@ public:
         moe_rot_asum_gu_slab = nullptr;
         moe_swiglu_rot_asum_slab = nullptr;
         moe_dec_slab_ha256_b6 = nullptr;
+        moe_dec_slab_ha256_b6_fast = nullptr;
         moe_dec_slab_ha256_b7 = nullptr;
     }
 
@@ -298,6 +307,10 @@ public:
                 if (ze_kernel_handle_t k6 = rt.try_get_kernel(mod_exl3_128, "exl3_mul1_moe_dec_slab_b6_ha256")) {
                     assert_kernel_zero_spill(k6, "exl3_mul1_moe_dec_slab_b6_ha256");
                     moe_dec_slab_ha256_b6 = k6;
+                }
+                if (ze_kernel_handle_t k6f = rt.try_get_kernel(mod_exl3_128, "exl3_mul1_moe_dec_slab_b6_ha256_fast")) {
+                    assert_kernel_zero_spill(k6f, "exl3_mul1_moe_dec_slab_b6_ha256_fast");
+                    moe_dec_slab_ha256_b6_fast = k6f;
                 }
                 if (ze_kernel_handle_t k7 = rt.try_get_kernel(mod_exl3_128, "exl3_mul1_moe_dec_slab_b7_ha256")) {
                     assert_kernel_zero_spill(k7, "exl3_mul1_moe_dec_slab_b7_ha256");

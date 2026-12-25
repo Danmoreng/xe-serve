@@ -6,6 +6,8 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
+#include "dg2_block_io.h"
+
 // ============================================================================================================
 // Hy4.1-flash DFly2.1 5-layer speculative drafter Xe2 OpenCL kernels.
 // Target: bmg_g21 / bmg_g31 / portable SPIR-V, 0 B register spill, zero FP64, SG=16 everywhere.
@@ -1552,3 +1554,229 @@ kernel void hy41_dfly_fp8_xmx_m8_bf16(
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------------------------
+// 20. Zero-SLM 128-GRF Native FP16-DPAS FP8 E4M3 [128,128] GEMM tailored for M <= 8 (DFly2.1 B=7/8).
+//     Uses pure integer bit-shift E4M3 -> FP16 (exact E4M3 * 2^-8 for all 256 byte values incl. subnormals
+//     and zeros!) feeding hardware FP16 DPAS (`intel_sub_group_f16_f16_matrix_mad_k16`), eliminating all
+//     128 FP16->FP32 weight conversions per K=128 block. Only 16 BF16->FP16 activation conversions per K=32.
+//     Supports out_f32==0 (BF16 output) and out_f32!=0 (FP32 logits output).
+//     Grid: (ceil(N / 64), ceil(M / 8), 1), Local: (64, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+inline uint dfly_e4m3x2_to_f16x2(uint two_bytes) {
+    return ((two_bytes & 0x007Fu) << 7) | ((two_bytes & 0x0080u) << 8)
+         | ((two_bytes & 0x7F00u) << 15) | ((two_bytes & 0x8000u) << 16);
+}
+
+inline int8 dfly_unpack16_e4m3_to_f16_b(uint4 wv) {
+    return (int8)(
+        (int)dfly_e4m3x2_to_f16x2(wv.s0),
+        (int)dfly_e4m3x2_to_f16x2(wv.s0 >> 16),
+        (int)dfly_e4m3x2_to_f16x2(wv.s1),
+        (int)dfly_e4m3x2_to_f16x2(wv.s1 >> 16),
+        (int)dfly_e4m3x2_to_f16x2(wv.s2),
+        (int)dfly_e4m3x2_to_f16x2(wv.s2 >> 16),
+        (int)dfly_e4m3x2_to_f16x2(wv.s3),
+        (int)dfly_e4m3x2_to_f16x2(wv.s3 >> 16));
+}
+
+inline short dfly_bf16_to_f16_bits(ushort b) {
+    return as_short(convert_half(as_float(((uint)b) << 16)));
+}
+
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_fp8_xmx_f16_m8_bf16(
+    const global ushort* restrict x,       // [M, K] BF16
+    const global uchar*  restrict w,       // [N, K] FP8 E4M3
+    const global float*  restrict scales,  // [ceil(N/128), ceil(K/128)] FP32 scale_inv
+    global ushort*       restrict y,       // [M, N] BF16 (or FP32 when out_f32 != 0)
+    const int M, const int N, const int K, const int out_f32
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n_base = (int)get_group_id(0) << 6;
+    const int m0     = (int)get_group_id(1) << 3;
+    const int n0     = n_base + (sg << 4);
+    const int col    = n0 + lane;
+    if (n_base >= N || m0 >= M) return;
+
+    const int ksb = (K + 127) >> 7;
+    const global float* sc_row = scales + (size_t)(n_base >> 7) * (size_t)ksb;
+
+    float8 acc = (float8)(0.0f);
+
+    if ((K & 127) == 0 && (((ulong)x | (ulong)w) & 63ul) == 0ul) {
+        const int x_pitch = K << 1;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int kb = 0; kb < ksb; ++kb) {
+            const float sc = sc_row[kb] * 256.0f;
+            float8 blk = (float8)(0.0f);
+            const int k_base = kb << 7;
+            #pragma unroll 4
+            for (int ks = 0; ks < 4; ++ks) {
+                const int k0 = k_base + (ks << 5);
+                ushort ab[16];
+                uint   wb[8];
+                intel_sub_group_2d_block_read_16b_8r16x2c((global void*)x, x_pitch, M, x_pitch, (int2)(k0, m0), ab);
+                intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)w, K, N, K, (int2)(k0 >> 2, n0), wb);
+
+                const short8 a0 = (short8)(
+                    dfly_bf16_to_f16_bits(ab[0]), dfly_bf16_to_f16_bits(ab[1]),
+                    dfly_bf16_to_f16_bits(ab[2]), dfly_bf16_to_f16_bits(ab[3]),
+                    dfly_bf16_to_f16_bits(ab[4]), dfly_bf16_to_f16_bits(ab[5]),
+                    dfly_bf16_to_f16_bits(ab[6]), dfly_bf16_to_f16_bits(ab[7]));
+                const int8 b0 = dfly_unpack16_e4m3_to_f16_b((uint4)(wb[0], wb[1], wb[2], wb[3]));
+                blk = intel_sub_group_f16_f16_matrix_mad_k16(a0, b0, blk);
+
+                const short8 a1 = (short8)(
+                    dfly_bf16_to_f16_bits(ab[8]),  dfly_bf16_to_f16_bits(ab[9]),
+                    dfly_bf16_to_f16_bits(ab[10]), dfly_bf16_to_f16_bits(ab[11]),
+                    dfly_bf16_to_f16_bits(ab[12]), dfly_bf16_to_f16_bits(ab[13]),
+                    dfly_bf16_to_f16_bits(ab[14]), dfly_bf16_to_f16_bits(ab[15]));
+                const int8 b1 = dfly_unpack16_e4m3_to_f16_b((uint4)(wb[4], wb[5], wb[6], wb[7]));
+                blk = intel_sub_group_f16_f16_matrix_mad_k16(a1, b1, blk);
+            }
+            acc = fma(blk, (float8)(sc), acc);
+        }
+    } else {
+        const int wcol = min(col, N - 1);
+        const global uchar* wrow = w + (size_t)wcol * (size_t)K;
+        const global ushort* x0 = x + (size_t)min(m0 + 0, M - 1) * (size_t)K;
+        const global ushort* x1 = x + (size_t)min(m0 + 1, M - 1) * (size_t)K;
+        const global ushort* x2 = x + (size_t)min(m0 + 2, M - 1) * (size_t)K;
+        const global ushort* x3 = x + (size_t)min(m0 + 3, M - 1) * (size_t)K;
+        const global ushort* x4 = x + (size_t)min(m0 + 4, M - 1) * (size_t)K;
+        const global ushort* x5 = x + (size_t)min(m0 + 5, M - 1) * (size_t)K;
+        const global ushort* x6 = x + (size_t)min(m0 + 6, M - 1) * (size_t)K;
+        const global ushort* x7 = x + (size_t)min(m0 + 7, M - 1) * (size_t)K;
+        for (int kb = 0; kb < ksb; ++kb) {
+            const float sc = sc_row[kb] * 256.0f;
+            float8 blk = (float8)(0.0f);
+            const int k_base = kb << 7;
+            for (int ks = 0; ks < 8; ++ks) {
+                const int k0 = k_base + (ks << 4);
+                if (k0 >= K) break;
+                const int kl = k0 + lane;
+                const short8 a = (kl < K)
+                    ? (short8)(dfly_bf16_to_f16_bits(x0[kl]), dfly_bf16_to_f16_bits(x1[kl]),
+                               dfly_bf16_to_f16_bits(x2[kl]), dfly_bf16_to_f16_bits(x3[kl]),
+                               dfly_bf16_to_f16_bits(x4[kl]), dfly_bf16_to_f16_bits(x5[kl]),
+                               dfly_bf16_to_f16_bits(x6[kl]), dfly_bf16_to_f16_bits(x7[kl]))
+                    : (short8)(0);
+                uint bp[8];
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    const int kk = k0 + (p << 1);
+                    const uint b0 = (kk < K) ? (uint)wrow[kk] : 0u;
+                    const uint b1 = (kk + 1 < K) ? (uint)wrow[kk + 1] : 0u;
+                    bp[p] = dfly_e4m3x2_to_f16x2(b0 | (b1 << 8));
+                }
+                const int8 b = (int8)((int)bp[0], (int)bp[1], (int)bp[2], (int)bp[3],
+                                      (int)bp[4], (int)bp[5], (int)bp[6], (int)bp[7]);
+                blk = intel_sub_group_f16_f16_matrix_mad_k16(a, b, blk);
+            }
+            acc = fma(blk, (float8)(sc), acc);
+        }
+    }
+
+    if (col < N) {
+        const float av[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
+        if (out_f32) {
+            global float* yf = (global float*)y;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (m0 + r < M) yf[(size_t)(m0 + r) * (size_t)N + (size_t)col] = av[r];
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (m0 + r < M) y[(size_t)(m0 + r) * (size_t)N + (size_t)col] = dfly_f2bf(av[r]);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 21. Fused Native FP16-DPAS FP8 E4M3 [128,128] gate_proj + up_proj + plain SwiGLU for M <= 8 (DFly2.1 MLP).
+//     Hardware 2D LSC block reads for x, w_gate, w_up; converts x to FP16 once per K=32, runs FP16 DPAS for
+//     both gate & up, applies silu(gate) * up in registers, and writes BF16 y directly (zero d_mlp_g/u traffic
+//     and eliminates 10 kernel launches per DFly propose!). Requires (K & 127) == 0 and 64B-aligned pointers.
+//     Grid: (ceil(N / 64), ceil(M / 8), 1), Local: (64, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_fp8_gu_swiglu_xmx_f16_m8_bf16(
+    const global ushort* restrict x,          // [M, K] BF16
+    const global uchar*  restrict w_gate,     // [N, K] FP8 E4M3
+    const global float*  restrict sc_gate,    // [ceil(N/128), K/128] FP32 scale_inv
+    const global uchar*  restrict w_up,       // [N, K] FP8 E4M3
+    const global float*  restrict sc_up,      // [ceil(N/128), K/128] FP32 scale_inv
+    global ushort*       restrict y,          // [M, N] BF16 = silu(x @ w_gate^T) * (x @ w_up^T)
+    const int M, const int N, const int K
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n_base = (int)get_group_id(0) << 6;
+    const int m0     = (int)get_group_id(1) << 3;
+    const int n0     = n_base + (sg << 4);
+    const int col    = n0 + lane;
+    if (n_base >= N || m0 >= M) return;
+
+    const int ksb     = K >> 7;
+    const int x_pitch = K << 1;
+    const global float* scg_r = sc_gate + (size_t)(n_base >> 7) * (size_t)ksb;
+    const global float* scu_r = sc_up   + (size_t)(n_base >> 7) * (size_t)ksb;
+
+    float8 acc_g = (float8)(0.0f);
+    float8 acc_u = (float8)(0.0f);
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int kb = 0; kb < ksb; ++kb) {
+        const float scg = scg_r[kb] * 256.0f;
+        const float scu = scu_r[kb] * 256.0f;
+        float8 blk_g = (float8)(0.0f);
+        float8 blk_u = (float8)(0.0f);
+        const int k_base = kb << 7;
+        #pragma unroll 4
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k0 = k_base + (ks << 5);
+            ushort ab[16];
+            uint   wg[8];
+            uint   wu[8];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)x, x_pitch, M, x_pitch, (int2)(k0, m0), ab);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)w_gate, K, N, K, (int2)(k0 >> 2, n0), wg);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)w_up,   K, N, K, (int2)(k0 >> 2, n0), wu);
+
+            const short8 a0 = (short8)(
+                dfly_bf16_to_f16_bits(ab[0]), dfly_bf16_to_f16_bits(ab[1]),
+                dfly_bf16_to_f16_bits(ab[2]), dfly_bf16_to_f16_bits(ab[3]),
+                dfly_bf16_to_f16_bits(ab[4]), dfly_bf16_to_f16_bits(ab[5]),
+                dfly_bf16_to_f16_bits(ab[6]), dfly_bf16_to_f16_bits(ab[7]));
+            blk_g = intel_sub_group_f16_f16_matrix_mad_k16(a0, dfly_unpack16_e4m3_to_f16_b((uint4)(wg[0], wg[1], wg[2], wg[3])), blk_g);
+            blk_u = intel_sub_group_f16_f16_matrix_mad_k16(a0, dfly_unpack16_e4m3_to_f16_b((uint4)(wu[0], wu[1], wu[2], wu[3])), blk_u);
+
+            const short8 a1 = (short8)(
+                dfly_bf16_to_f16_bits(ab[8]),  dfly_bf16_to_f16_bits(ab[9]),
+                dfly_bf16_to_f16_bits(ab[10]), dfly_bf16_to_f16_bits(ab[11]),
+                dfly_bf16_to_f16_bits(ab[12]), dfly_bf16_to_f16_bits(ab[13]),
+                dfly_bf16_to_f16_bits(ab[14]), dfly_bf16_to_f16_bits(ab[15]));
+            blk_g = intel_sub_group_f16_f16_matrix_mad_k16(a1, dfly_unpack16_e4m3_to_f16_b((uint4)(wg[4], wg[5], wg[6], wg[7])), blk_g);
+            blk_u = intel_sub_group_f16_f16_matrix_mad_k16(a1, dfly_unpack16_e4m3_to_f16_b((uint4)(wu[4], wu[5], wu[6], wu[7])), blk_u);
+        }
+        acc_g = fma(blk_g, (float8)(scg), acc_g);
+        acc_u = fma(blk_u, (float8)(scu), acc_u);
+    }
+
+    if (col < N) {
+        const float gv[8] = {acc_g.s0, acc_g.s1, acc_g.s2, acc_g.s3, acc_g.s4, acc_g.s5, acc_g.s6, acc_g.s7};
+        const float uv[8] = {acc_u.s0, acc_u.s1, acc_u.s2, acc_u.s3, acc_u.s4, acc_u.s5, acc_u.s6, acc_u.s7};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (m0 + r < M) {
+                y[(size_t)(m0 + r) * (size_t)N + (size_t)col] = dfly_f2bf(dfly_silu_f(gv[r]) * uv[r]);
+            }
+        }
+    }
+}
+

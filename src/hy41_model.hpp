@@ -316,6 +316,8 @@ private:
     ze_kernel_handle_t k_mla_absorb_q_rope_t_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_mr_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_mr_dynpos_ = nullptr;
+    ze_kernel_handle_t k_mla_absorb_q_rope_t_xmx_m8_ = nullptr;
+    ze_kernel_handle_t k_mla_absorb_q_rope_t_xmx_m8_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_split_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_split_dynpos_ = nullptr;
@@ -335,10 +337,12 @@ private:
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_linear_ = nullptr;
     ze_kernel_handle_t k_bf16_xmx_ = nullptr;
+    ze_kernel_handle_t k_bf16_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_i8_gemv_ = nullptr;
     ze_kernel_handle_t k_i8_lm_head_ = nullptr;
     ze_kernel_handle_t k_i8_xmx_ = nullptr;
     ze_kernel_handle_t k_i8_xmx_m8_ = nullptr;
+    ze_kernel_handle_t k_i8_xmx_m8_k4_ = nullptr;
     ze_kernel_handle_t k_lm_head_ = nullptr;
     ze_kernel_handle_t k_swiglu_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;
@@ -361,6 +365,7 @@ private:
     ze_kernel_handle_t k_tp2_ar_p2p_ = nullptr;
     ze_kernel_handle_t k_tp2_barrier_ = nullptr;
     ze_kernel_handle_t k_router_logits_ = nullptr;
+    ze_kernel_handle_t k_router_logits_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_router_topk_fast_ = nullptr;
     ze_kernel_handle_t k_ihc_dot_ = nullptr;
     ze_kernel_handle_t k_ihc_apply_ = nullptr;

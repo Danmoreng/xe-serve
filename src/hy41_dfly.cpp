@@ -322,7 +322,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
         }
     }
 
-    // All 19 DFly2.1 kernels in hy41_dfly_ops.cl
+    // All 21 DFly2.1 kernels in hy41_dfly_ops.cl
     k_embed_block_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_embed_block_bf16");
     k_fuse012_prep_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fuse012_prep_bf16");
     k_fuse012_apply_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fuse012_apply_bf16");
@@ -335,6 +335,8 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_dfly_fp8_linear_mr_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fp8_linear_mr_bf16");
     k_dfly_fp8_lm_head_mr_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fp8_lm_head_mr_f32");
     k_dfly_fp8_xmx_m8_ = l0_.try_get_kernel(mod_dfly_, "hy41_dfly_fp8_xmx_m8_bf16");
+    k_dfly_fp8_xmx_f16_m8_ = l0_.try_get_kernel(mod_dfly_, "hy41_dfly_fp8_xmx_f16_m8_bf16");
+    k_dfly_fp8_gu_swiglu_xmx_f16_m8_ = l0_.try_get_kernel(mod_dfly_, "hy41_dfly_fp8_gu_swiglu_xmx_f16_m8_bf16");
     k_argmax_val_s2_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_argmax_val_s2_f32");
     k_verify_from_argmax_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_verify_from_argmax");
     k_build_idx_table_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_build_idx_table");
@@ -348,6 +350,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_kv_norm_rope_store_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_dynpos_bf16");
     k_mla_absorb_q_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_bf16");
     k_mla_absorb_q_rope_t_mr_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_rope_t_mr_dynpos_bf16");
+    k_mla_absorb_q_rope_t_xmx_m8_dynpos_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_mla_absorb_q_rope_t_xmx_m8_dynpos_bf16");
     k_mla_attn_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_bf16");
     k_mla_attn_h1_single_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_attn_h1_single_dynpos_bf16");
     k_mla_attn_g8_reduce_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_reduce_bf16");
@@ -357,6 +360,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_fp8_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_fp8_b128_linear_bf16");
     k_fp8_xmx_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16");
     k_bf16_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_linear_bf16");
+    k_bf16_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_bf16_xmx_m8_bf16");
     k_bf16_xmx_ = l0_.get_kernel(mod_mg_, "mg_bf16_gemm_xmx_bf16");
     k_bf16_lm_head_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_lm_head_f32");
     k_swiglu_ = l0_.get_kernel(mod_hy41_128_, "hy41_swiglu_bf16");
@@ -826,12 +830,19 @@ void Hy41DflyDrafter::alloc_scratch() {
 
 void Hy41DflyDrafter::launch_linear(const Hy41DflyLinear& lin, void* x, void* y, int M) {
     static const bool no_dfly_xmx_m8 = env_flag_on("XE_HY41_NO_DFLY_XMX_M8");
+    static const bool use_dfly_f16_dpas = !env_flag_on("XE_HY41_NO_DFLY_F16_DPAS");
     if (lin.is_fp8) {
         if (M > 16 && lin.scale_f32) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;
             l0_.launch(k_fp8_xmx_, gx, gy, 1, 128, 1, 1,
+                       x, lin.w, lin.scale_f32, y, M, lin.N, lin.K, out_f32);
+        } else if (M >= 4 && lin.scale_f32 && use_dfly_f16_dpas && k_dfly_fp8_xmx_f16_m8_ != nullptr && !no_dfly_xmx_m8) {
+            const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
+            const uint32_t gy = (uint32_t)((M + 7) / 8);
+            const int out_f32 = 0;
+            l0_.launch(k_dfly_fp8_xmx_f16_m8_, gx, gy, 1, 64, 1, 1,
                        x, lin.w, lin.scale_f32, y, M, lin.N, lin.K, out_f32);
         } else if (M >= 4 && lin.scale_f32 && k_dfly_fp8_xmx_m8_ != nullptr && !no_dfly_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
@@ -850,7 +861,15 @@ void Hy41DflyDrafter::launch_linear(const Hy41DflyLinear& lin, void* x, void* y,
                        x, lin.w, lin.scale, y, M, lin.N, lin.K);
         }
     } else {
-        if (M > 16 && (lin.K & 31) == 0) {
+        static const bool no_bf16_xmx_m8 = env_flag_on("XE_HY41_NO_BF16_XMX_M8");
+        if (M >= 2 && M <= 16 && k_bf16_xmx_m8_ != nullptr && !no_bf16_xmx_m8) {
+            const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
+            const uint32_t gy = (uint32_t)((M + 7) / 8);
+            const int has_b = 0;
+            const int out_f32 = 0;
+            l0_.launch(k_bf16_xmx_m8_, gx, gy, 1, 64, 1, 1,
+                       x, lin.w, d_dummy_, y, M, lin.N, lin.K, has_b, out_f32);
+        } else if (M > 1 && (lin.K & 31) == 0) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             l0_.launch(k_bf16_xmx_, gx, gy, 1, 64, 1, 1,
@@ -884,6 +903,8 @@ void Hy41DflyDrafter::run_layer(int layer_idx,
     const float eps = cfg_.dfly.rms_norm_eps;
     void* step_meta = graph_cache_.meta();
     static const bool no_h1_mla = env_flag_on("XE_HY41_NO_H1_MLA");
+    static const bool no_dfly_xmx = env_flag_on("XE_HY41_NO_DFLY_XMX");
+    static const bool no_mla_absorb_xmx_m8 = env_flag_on("XE_HY41_NO_MLA_ABSORB_XMX_M8");
 
     // 1. Attention sub-layer: input_layernorm -> Gated Absorbed MLA (reusing target DSA KV cache)
     l0_.launch(k_rmsnorm_, (uint32_t)B, 1, 1, 128, 1, 1,
@@ -914,8 +935,14 @@ void Hy41DflyDrafter::run_layer(int layer_idx,
     }
 
     launch_linear(lw.linear_gate, d_norm_, d_attn_gate_, B);
-    // Fused multi-row coalesced W_k^T absorb + Q RoPE (reads W_k^T ONCE across all B rows!)
-    if (k_mla_absorb_q_rope_t_mr_dynpos_ != nullptr) {
+    // Fused multi-row coalesced W_k^T absorb + Q RoPE (Zero-SLM M<=8 XMX DPAS when B>=4, else scalar MR!)
+    if (B >= 4 && B <= 16 && k_mla_absorb_q_rope_t_xmx_m8_dynpos_ != nullptr && !no_dfly_xmx && !no_mla_absorb_xmx_m8) {
+        const uint32_t gx = (uint32_t)((cfg_.kv_lora_rank + 31) / 32);
+        const uint32_t gy = (uint32_t)((B + 7) / 8);
+        l0_.launch(k_mla_absorb_q_rope_t_xmx_m8_dynpos_, gx, gy, (uint32_t)n_heads, 32, 1, 1,
+                   d_q_b_, lw.kv_b_wk_t, d_inv_freq_dsa_, d_q_full_, step_meta, B, n_heads,
+                   cfg_.qk_nope_head_dim, cfg_.qk_rope_head_dim, cfg_.kv_lora_rank);
+    } else if (k_mla_absorb_q_rope_t_mr_dynpos_ != nullptr) {
         const uint32_t gx = (uint32_t)((cfg_.kv_lora_rank + 31) / 32);
         const uint32_t gz = (uint32_t)((B + 7) / 8);
         l0_.launch(k_mla_absorb_q_rope_t_mr_dynpos_, gx, (uint32_t)n_heads, gz, 128, 1, 1,
@@ -958,7 +985,6 @@ void Hy41DflyDrafter::run_layer(int layer_idx,
     }
 
     const int zero_nope_dim = 0;
-    static const bool no_dfly_xmx = env_flag_on("XE_HY41_NO_DFLY_XMX");
     static const bool no_mla_out_xmx_m8 = env_flag_on("XE_HY41_NO_MLA_OUT_XMX_M8");
     if (B > 16 && k_mla_out_gate_xmx_ != nullptr && !no_dfly_xmx) {
         l0_.launch(k_mla_out_gate_xmx_,
@@ -1003,11 +1029,25 @@ void Hy41DflyDrafter::run_layer(int layer_idx,
     // 2. Dense FP8 SwiGLU MLP sub-layer (local_inter = 9216 / tp_size, plain unclamped SwiGLU)
     l0_.launch(k_rmsnorm_, (uint32_t)B, 1, 1, 128, 1, 1,
                d_hidden_, lw.post_attention_layernorm, d_norm_, H, H, H, eps);
-    launch_linear(lw.mlp_gate, d_norm_, d_mlp_g_, B);
-    launch_linear(lw.mlp_up, d_norm_, d_mlp_u_, B);
-    const int bi = B * local_inter_;
-    l0_.launch(k_swiglu_, (uint32_t)((bi + 127) / 128), 1, 1, 128, 1, 1,
-               d_mlp_g_, d_mlp_u_, d_mlp_act_, bi);
+    static const bool use_dfly_f16_dpas = !env_flag_on("XE_HY41_NO_DFLY_F16_DPAS");
+    static const bool no_dfly_xmx_m8_mlp = env_flag_on("XE_HY41_NO_DFLY_XMX_M8");
+    if (use_dfly_f16_dpas && !no_dfly_xmx_m8_mlp && k_dfly_fp8_gu_swiglu_xmx_f16_m8_ != nullptr &&
+        B >= 4 && B <= 16 && lw.mlp_gate.is_fp8 && lw.mlp_up.is_fp8 &&
+        lw.mlp_gate.scale_f32 && lw.mlp_up.scale_f32 &&
+        lw.mlp_gate.N == local_inter_ && lw.mlp_up.N == local_inter_ &&
+        lw.mlp_gate.K == H && lw.mlp_up.K == H && (H & 127) == 0) {
+        const uint32_t gx = (uint32_t)((local_inter_ + 63) / 64);
+        const uint32_t gy = (uint32_t)((B + 7) / 8);
+        l0_.launch(k_dfly_fp8_gu_swiglu_xmx_f16_m8_, gx, gy, 1, 64, 1, 1,
+                   d_norm_, lw.mlp_gate.w, lw.mlp_gate.scale_f32,
+                   lw.mlp_up.w, lw.mlp_up.scale_f32, d_mlp_act_, B, local_inter_, H);
+    } else {
+        launch_linear(lw.mlp_gate, d_norm_, d_mlp_g_, B);
+        launch_linear(lw.mlp_up, d_norm_, d_mlp_u_, B);
+        const int bi = B * local_inter_;
+        l0_.launch(k_swiglu_, (uint32_t)((bi + 127) / 128), 1, 1, 128, 1, 1,
+                   d_mlp_g_, d_mlp_u_, d_mlp_act_, bi);
+    }
     launch_linear(lw.mlp_down, d_mlp_act_, d_sub_out_, B);
     if (tp_size_ > 1) {
         opt_.tp_comm->allreduce_bf16_l0(l0_, tp_rank_, *opt_.tp_state, d_sub_out_, B, H,
@@ -1062,12 +1102,21 @@ void Hy41DflyDrafter::enqueue_backbone_and_lm_head(int B,
     const int row_base = cfg_.dfly.sample_from_anchor ? 0 : 1;
     void* draft_hidden_base = static_cast<uint16_t*>(d_norm_) + (size_t)row_base * (size_t)H;
     static const bool no_dfly_xmx_m8 = env_flag_on("XE_HY41_NO_DFLY_XMX_M8");
+    static const bool use_dfly_f16_dpas = !env_flag_on("XE_HY41_NO_DFLY_F16_DPAS");
     if (dfly_lm_head_.w) {
         if (dfly_lm_head_.is_fp8 && n_drafts > 16 && dfly_lm_head_.scale_f32) {
             const uint32_t gx = (uint32_t)((V + 63) / 64);
             const uint32_t gy = (uint32_t)((n_drafts + 31) / 32);
             const int out_f32 = 1;
             l0_.launch(k_fp8_xmx_, gx, gy, 1, 128, 1, 1,
+                       draft_hidden_base, dfly_lm_head_.w, dfly_lm_head_.scale_f32, d_base_logits_,
+                       n_drafts, V, H, out_f32);
+        } else if (dfly_lm_head_.is_fp8 && n_drafts >= 4 && dfly_lm_head_.scale_f32 &&
+                   use_dfly_f16_dpas && k_dfly_fp8_xmx_f16_m8_ != nullptr && !no_dfly_xmx_m8) {
+            const uint32_t gx = (uint32_t)((V + 63) / 64);
+            const uint32_t gy = (uint32_t)((n_drafts + 7) / 8);
+            const int out_f32 = 1;
+            l0_.launch(k_dfly_fp8_xmx_f16_m8_, gx, gy, 1, 64, 1, 1,
                        draft_hidden_base, dfly_lm_head_.w, dfly_lm_head_.scale_f32, d_base_logits_,
                        n_drafts, V, H, out_f32);
         } else if (dfly_lm_head_.is_fp8 && n_drafts >= 4 && dfly_lm_head_.scale_f32 &&
