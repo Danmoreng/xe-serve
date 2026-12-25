@@ -3335,6 +3335,287 @@ kernel void mg_top64_s2_f32(
     }
 }
 
+// 21e. Strided 2-Stage Parallel Top-64 Stage 1: reads padded rows (stride_in >= V) directly so EXL3 lm_head
+//      skips the full-vocab mg_logit_scale_softcap_f32 copy pass on top64-only verify/decode steps.
+// Grid: (n_parts, M, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_top64_s1_strided_f32(
+    const global float* restrict logits,
+    global int*         restrict part_ids,
+    global float*       restrict part_vals,
+    const int M, const int V, const int stride_in, const int n_parts
+) {
+    const int p = (int)get_group_id(0);
+    const int m = (int)get_group_id(1);
+    if (p >= n_parts || m >= M) return;
+    const int sg   = (int)get_sub_group_id();       // 0..15
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const global float* row = logits + (size_t)m * (size_t)stride_in;
+
+    const int n_blocks = (V + 63) >> 6;
+    const int b_per_p  = (n_blocks + n_parts - 1) / n_parts;
+    const int p_start  = min(V, p * b_per_p * 64);
+    const int p_end    = min(V, (p + 1) * b_per_p * 64);
+
+    float lv[4];
+    int   li[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+
+    for (int b0 = p_start + sg * 64; b0 < p_end; b0 += 16 * 64) {
+        const int i0 = b0 + 4 * lane;
+        float bv[4];
+        int   bi[4];
+        if (i0 + 3 < p_end) {
+            const float4 x = vload4(0, row + i0);
+            bv[0] = x.s0; bv[1] = x.s1; bv[2] = x.s2; bv[3] = x.s3;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                bi[j] = i0 + j;
+                if (!isfinite(bv[j])) bv[j] = -INFINITY;
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (i0 + j < p_end) {
+                    const float v = row[i0 + j];
+                    bv[j] = isfinite(v) ? v : -INFINITY;
+                    bi[j] = i0 + j;
+                } else {
+                    bv[j] = -INFINITY;
+                    bi[j] = INT_MAX;
+                }
+            }
+        }
+        const float tv = sub_group_broadcast(lv[3], 15);
+        const int   ti = sub_group_broadcast(li[3], 15);
+        const bool enters = mg_tk_better(bv[0], bi[0], tv, ti) || mg_tk_better(bv[1], bi[1], tv, ti) ||
+                            mg_tk_better(bv[2], bi[2], tv, ti) || mg_tk_better(bv[3], bi[3], tv, ti);
+        if (sub_group_any(enters)) {
+            mg_tk_sort64(bv, bi, lane);
+            mg_tk_merge64(lv, li, bv, bi, lane);
+        }
+    }
+
+    local float s_v[8][64];
+    local int   s_i[8][64];
+    for (int step = 1; step < 16; step <<= 1) {
+        if ((sg & (2 * step - 1)) == step) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s_v[sg >> 1][4 * lane + j] = lv[j];
+                s_i[sg >> 1][4 * lane + j] = li[j];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((sg & (2 * step - 1)) == 0) {
+            const int src = (sg + step) >> 1;
+            float bv[4];
+            int   bi[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                bv[j] = s_v[src][4 * lane + j];
+                bi[j] = s_i[src][4 * lane + j];
+            }
+            mg_tk_merge64(lv, li, bv, bi, lane);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (sg == 0) {
+        const size_t base = ((size_t)m * (size_t)n_parts + (size_t)p) * 64ULL;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int pos = 4 * lane + j;
+            part_vals[base + (size_t)pos] = lv[j];
+            part_ids[base + (size_t)pos]  = li[j];
+        }
+    }
+}
+
+// 21f. 2-Stage Parallel Top-64 Stage 2 with fused monotonic out_mult + softcap transform on the 64 winners only.
+//      Exact for out_mult > 0, softcap >= 0 (eliminates full-vocab DRAM R/W + 3.2M tanh() per verify step!).
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_top64_s2_scaled_f32(
+    const global int*   restrict part_ids,
+    const global float* restrict part_vals,
+    global int*         restrict out_ids,
+    global float*       restrict out_vals,
+    const int M, const int n_parts,
+    const float out_mult, const float softcap
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+    const int sg   = (int)get_sub_group_id();       // 0..15
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+
+    float lv[4];
+    int   li[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+
+    for (int p = sg; p < n_parts; p += 16) {
+        const size_t base = ((size_t)m * (size_t)n_parts + (size_t)p) * 64ULL + (size_t)(4 * lane);
+        const float4 xv = vload4(0, part_vals + base);
+        const int4   xi = vload4(0, part_ids  + base);
+        float bv[4];
+        int   bi[4];
+        bv[0] = xv.s0; bv[1] = xv.s1; bv[2] = xv.s2; bv[3] = xv.s3;
+        bi[0] = xi.s0; bi[1] = xi.s1; bi[2] = xi.s2; bi[3] = xi.s3;
+        if (p == sg) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) { lv[j] = bv[j]; li[j] = bi[j]; }
+        } else {
+            mg_tk_merge64(lv, li, bv, bi, lane);
+        }
+    }
+
+    local float s_v[8][64];
+    local int   s_i[8][64];
+    for (int step = 1; step < 16; step <<= 1) {
+        if ((sg & (2 * step - 1)) == step) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s_v[sg >> 1][4 * lane + j] = lv[j];
+                s_i[sg >> 1][4 * lane + j] = li[j];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((sg & (2 * step - 1)) == 0) {
+            const int src = (sg + step) >> 1;
+            float bv[4];
+            int   bi[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                bv[j] = s_v[src][4 * lane + j];
+                bi[j] = s_i[src][4 * lane + j];
+            }
+            mg_tk_merge64(lv, li, bv, bi, lane);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (sg == 0) {
+        const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int pos = 4 * lane + j;
+            float v = lv[j];
+            if (v > -INFINITY) {
+                v *= out_mult;
+                if (softcap > 0.0f) v = softcap * tanh(v * inv_sc);
+            }
+            out_vals[(size_t)m * 64ULL + (size_t)pos] = v;
+            out_ids[(size_t)m * 64ULL + (size_t)pos]  = (lv[j] > -INFINITY) ? li[j] : 0;
+        }
+    }
+}
+
+// 21g. General Top-64 Pair-List Merger: reduces n_pairs (val, idx) outputs from muse_xedraft_v2_head_w4_top16_m16
+//      into sorted top-64 (out_ids, out_vals) per row with optional out_mult + softcap transform.
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_top64_merge_pairs_f32(
+    const global float* restrict in_vals,
+    const global int*   restrict in_ids,
+    global int*         restrict out_ids,
+    global float*       restrict out_vals,
+    const int M, const int n_pairs,
+    const float out_mult, const float softcap
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+    const int sg   = (int)get_sub_group_id();       // 0..15
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const global float* rv = in_vals + (size_t)m * (size_t)n_pairs;
+    const global int*   ri = in_ids  + (size_t)m * (size_t)n_pairs;
+
+    float lv[4];
+    int   li[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+
+    for (int b0 = sg * 64; b0 < n_pairs; b0 += 16 * 64) {
+        const int i0 = b0 + 4 * lane;
+        float bv[4];
+        int   bi[4];
+        if (i0 + 3 < n_pairs) {
+            const float4 xv = vload4(0, rv + i0);
+            const int4   xi = vload4(0, ri + i0);
+            bv[0] = xv.s0; bv[1] = xv.s1; bv[2] = xv.s2; bv[3] = xv.s3;
+            bi[0] = xi.s0; bi[1] = xi.s1; bi[2] = xi.s2; bi[3] = xi.s3;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (!isfinite(bv[j])) { bv[j] = -INFINITY; bi[j] = INT_MAX; }
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (i0 + j < n_pairs) {
+                    const float v = rv[i0 + j];
+                    if (isfinite(v)) { bv[j] = v; bi[j] = ri[i0 + j]; }
+                    else             { bv[j] = -INFINITY; bi[j] = INT_MAX; }
+                } else {
+                    bv[j] = -INFINITY;
+                    bi[j] = INT_MAX;
+                }
+            }
+        }
+        const float tv = sub_group_broadcast(lv[3], 15);
+        const int   ti = sub_group_broadcast(li[3], 15);
+        const bool enters = mg_tk_better(bv[0], bi[0], tv, ti) || mg_tk_better(bv[1], bi[1], tv, ti) ||
+                            mg_tk_better(bv[2], bi[2], tv, ti) || mg_tk_better(bv[3], bi[3], tv, ti);
+        if (sub_group_any(enters)) {
+            mg_tk_sort64(bv, bi, lane);
+            mg_tk_merge64(lv, li, bv, bi, lane);
+        }
+    }
+
+    local float s_v[8][64];
+    local int   s_i[8][64];
+    for (int step = 1; step < 16; step <<= 1) {
+        if ((sg & (2 * step - 1)) == step) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s_v[sg >> 1][4 * lane + j] = lv[j];
+                s_i[sg >> 1][4 * lane + j] = li[j];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((sg & (2 * step - 1)) == 0) {
+            const int src = (sg + step) >> 1;
+            float bv[4];
+            int   bi[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                bv[j] = s_v[src][4 * lane + j];
+                bi[j] = s_i[src][4 * lane + j];
+            }
+            mg_tk_merge64(lv, li, bv, bi, lane);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (sg == 0) {
+        const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int pos = 4 * lane + j;
+            float v = lv[j];
+            if (v > -INFINITY) {
+                v *= out_mult;
+                if (softcap > 0.0f) v = softcap * tanh(v * inv_sc);
+            }
+            out_vals[(size_t)m * 64ULL + (size_t)pos] = v;
+            out_ids[(size_t)m * 64ULL + (size_t)pos]  = (lv[j] > -INFINITY) ? li[j] : 0;
+        }
+    }
+}
+
 // 22a. Elementwise in-place BF16 add: a[i] += b[i].
 // Grid: (ceil(n / 256), 1, 1), Local: (256, 1, 1)
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -6755,7 +7036,7 @@ kernel void mg_tp2_ar_p2p_post_pre_norm_bf16(
     global const ulong*  restrict peer_flags,
     global uint*         restrict sync,
     const int rank, const int M, const int D, const int slot_stride,
-    const float post_eps, const float pre_eps
+    const float post_eps, const float pre_eps, const int pre_centered
 ) {
     const int m = (int)get_group_id(0);
     if (m >= M) return;
@@ -6863,17 +7144,18 @@ kernel void mg_tp2_ar_p2p_post_pre_norm_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     const float inv_pre = sg_res[1];
 
-    // Pass 3: norm_out = centered_rmsnorm(s_ar, pre_w)
+    // Pass 3: norm_out = rmsnorm(s_ar, pre_w) (pre_centered=1 -> 1+w, pre_centered=0 -> w for final_norm)
     for (int v = lid; v < n8; v += 256) {
         const float8 r  = mg_unpack_bf16_8(s_ar[v]);
         const float8 pw = mg_unpack_bf16_8(prw[v]);
-        nv[v] = mg_pack_bf16_8(r * inv_pre * ((float8)(1.0f) + pw));
+        const float8 w  = pre_centered ? ((float8)(1.0f) + pw) : pw;
+        nv[v] = mg_pack_bf16_8(r * inv_pre * w);
     }
 }
 
-// M11. Fused INT8-g32 P2P AllReduce (-46.9% PCIe traffic!) + Sandwich Post/Pre RMSNorm.
-//      Symmetric rank-identical reconstruction: both ranks sum dequant(quant(local)) + dequant(peer) in rank-0 order
-//      so rank 0 and rank 1 stay 100% bit-identical across all 52 layers! Opt-in via XE_MUSE_TP_WIRE_I8=1.
+// M11. Fused INT8-g32 P2P AllReduce (-46.9% PCIe bytes AND -46.9% PCIe TLPs via coalesced uint4 SLM staging!)
+//      + Sandwich Post/Pre RMSNorm. Symmetric rank-identical reconstruction: both ranks sum
+//      dequant(quant(local)) + dequant(peer) in rank-0 order so ranks stay 100% bit-identical.
 // Grid: (M, 1, 1), Local: (256, 1, 1); requires D <= 8192 and D % 32 == 0.
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(MG_SG)))
@@ -6887,7 +7169,7 @@ kernel void mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16(
     global const ulong*  restrict peer_flags,
     global uint*         restrict sync,
     const int rank, const int M, const int D, const int slot_stride,
-    const float post_eps, const float pre_eps
+    const float post_eps, const float pre_eps, const int pre_centered
 ) {
     const int m = (int)get_group_id(0);
     if (m >= M) return;
@@ -6902,8 +7184,11 @@ kernel void mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16(
     local int   bail_slm;
     local float sg_red[16];
     local float sg_res[2];
-    local uint4 s_ar[1024]; // 16 KiB SLM (reused as local ushort2[4096] for g32 pack/unpack)
+    local uint4 s_ar[1024];  // 16 KiB SLM (reused as local ushort2[4096] for g32 pack/unpack)
+    local uint4 s_wire[544]; // 8704 B SLM: [D bytes INT8 q | n32*2 bytes FP16 scales] -> 100% coalesced uint4 PCIe bursts!
     local ushort2* s_ar2 = (local ushort2*)s_ar;
+    local ushort*  sw_q  = (local ushort*)s_wire;
+    local half*    sw_sc = (local half*)(((local uchar*)s_wire) + D);
 
     if (lid == 0) ep_slm = sync[0] + 1u;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -6912,14 +7197,14 @@ kernel void mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16(
     const long row_off  = (long)m * (long)D;
     const long slot_off_bytes = (long)slot * (long)slot_stride * 2L;
     const long wire_row_bytes = (((long)D + (long)n32 * 2L + 15L) & ~15L);
+    const int  wire_n16       = (int)(wire_row_bytes >> 4);
     const long my_wire_off    = slot_off_bytes + (long)m * wire_row_bytes;
 
-    const global ushort2* src2 = (const global ushort2*)(sub_out + row_off);
-    global uchar* peer_base = ((global uchar*)(uintptr_t)peer_bufs[peer]) + my_wire_off;
-    global ushort* peer_q   = (global ushort*)peer_base;
-    global half*   peer_sc  = (global half*)(peer_base + (long)D);
+    if (lid == 0) s_wire[wire_n16 - 1] = (uint4)(0u);
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Quantize local row per gs=32 (1 SG = 16 lanes x 2 elems = 32 dims, 0 barriers!) and push over P2P
+    // Stage 1: quantize local row per gs=32 into SLM s_wire (0 PCIe scalar writes!)
+    const global ushort2* src2 = (const global ushort2*)(sub_out + row_off);
     for (int g = sg; g < n32; g += 16) {
         const int idx2 = (g << 4) + lane;
         const ushort2 raw = src2[idx2];
@@ -6931,11 +7216,16 @@ kernel void mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16(
         const float inv  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
         const int q0 = clamp((int)rint(x0 * inv), -127, 127);
         const int q1 = clamp((int)rint(x1 * inv), -127, 127);
-        peer_q[idx2] = (ushort)(((uint)(uchar)(char)q0) | (((uint)(uchar)(char)q1) << 8));
-        if (lane == 0) peer_sc[g] = sc_h;
+        sw_q[idx2] = (ushort)(((uint)(uchar)(char)q0) | (((uint)(uchar)(char)q1) << 8));
+        if (lane == 0) sw_sc[g] = sc_h;
         // Cache symmetric local dequant in SLM so both ranks sum identical quantized values
         s_ar2[idx2] = (ushort2)(mg_f2bf((float)q0 * sc), mg_f2bf((float)q1 * sc));
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Stage 2: blast wire payload to peer VRAM using ONLY 16-byte coalesced uint4 PCIe bursts!
+    global uint4* peer_v = (global uint4*)(((global uchar*)(uintptr_t)peer_bufs[peer]) + my_wire_off);
+    for (int v = lid; v < wire_n16; v += 256) peer_v[v] = s_wire[v];
 
     work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
     if (lid == 0) {
@@ -6960,15 +7250,17 @@ kernel void mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16(
     if (bail_slm) return;
     atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
 
-    // Pass 1: dequant peer INT8-g32 + ordered BF16 add with cached local dequant + accumulate RMS
-    const global uchar* my_base = ((const global uchar*)(uintptr_t)peer_bufs[rank]) + my_wire_off;
-    const global ushort* my_q   = (const global ushort*)my_base;
-    const global half*   my_sc  = (const global half*)(my_base + (long)D);
+    // Stage 3: pull peer wire payload from local VRAM into SLM via coalesced 16-byte uint4 reads
+    const global uint4* my_v = (const global uint4*)(((const global uchar*)(uintptr_t)peer_bufs[rank]) + my_wire_off);
+    for (int v = lid; v < wire_n16; v += 256) s_wire[v] = my_v[v];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Pass 1: dequant peer INT8-g32 from SLM + ordered BF16 add with cached local dequant + accumulate RMS
     float sum2_s = 0.0f;
     for (int g = sg; g < n32; g += 16) {
         const int idx2 = (g << 4) + lane;
-        const float psc = (float)my_sc[g];
-        const ushort pq = my_q[idx2];
+        const float psc = (float)sw_sc[g];
+        const ushort pq = sw_q[idx2];
         const float p0  = (float)(char)(pq & 0xFFu) * psc;
         const float p1  = (float)(char)(pq >> 8)    * psc;
         const ushort2 la = s_ar2[idx2];
@@ -7031,7 +7323,192 @@ kernel void mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16(
     for (int v = lid; v < n8; v += 256) {
         const float8 r  = mg_unpack_bf16_8(s_ar[v]);
         const float8 pw = mg_unpack_bf16_8(prw[v]);
-        nv[v] = mg_pack_bf16_8(r * inv_pre * ((float8)(1.0f) + pw));
+        const float8 w  = pre_centered ? ((float8)(1.0f) + pw) : pw;
+        nv[v] = mg_pack_bf16_8(r * inv_pre * w);
+    }
+}
+
+// ============================================================================================================
+// Device-Meta Async Post-Verify Graph Kernels (128-GRF, 0 B spill):
+//   post_meta layout (36 int32 = 144 B): [0]=pos0, [1]=n_commit, [2]=do_compact, [3]=0, [4..35]=path_nodes[0..31]
+//   Enables recording compact_kv_tree + dflash_ingest_tree_path into ONE async replay-queue graph (zero imm_dirty!).
+// ============================================================================================================
+
+// M12. Device-meta multi-layer ascending-depth BF16 KV tree compaction (no-op early return when do_compact==0).
+// Grid: (n_layers, H_kv, 1), Local: (16, 1, 1)
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_kv_compact_bf16_all_meta(
+    const global ulong* restrict k_ptrs,
+    const global ulong* restrict v_ptrs,
+    const global int*   restrict ring_caps,
+    const global int*   restrict post_meta,
+    const int n_layers, const int H_kv
+) {
+    if (post_meta[2] == 0) return;
+    const int pos0     = post_meta[0];
+    const int n_commit = post_meta[1];
+    if (n_commit <= 1) return;
+    const int li   = (int)get_group_id(0);
+    const int hkv  = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
+    if (li >= n_layers || hkv >= H_kv) return;
+
+    global ushort* kc = (global ushort*)(uintptr_t)k_ptrs[li];
+    global ushort* vc = (global ushort*)(uintptr_t)v_ptrs[li];
+    const int rc = ring_caps[li];
+    const global int* path_nodes = post_meta + 4;
+    for (int d = 1; d < n_commit; ++d) {
+        const int src_node = path_nodes[d];
+        if (src_node == d) continue;
+        const int src_pos = pos0 + src_node;
+        const int dst_pos = pos0 + d;
+        const int src_sl  = (rc > 0) ? (src_pos % rc) : src_pos;
+        const int dst_sl  = (rc > 0) ? (dst_pos % rc) : dst_pos;
+        const size_t src_off = ((size_t)src_sl * (size_t)H_kv + (size_t)hkv) * 128ULL;
+        const size_t dst_off = ((size_t)dst_sl * (size_t)H_kv + (size_t)hkv) * 128ULL;
+        ((global uint4*)(kc + dst_off))[lane] = ((const global uint4*)(kc + src_off))[lane];
+        ((global uint4*)(vc + dst_off))[lane] = ((const global uint4*)(vc + src_off))[lane];
+    }
+}
+
+// M13. Device-meta multi-layer ascending-depth Q4 Global KV tree compaction (D=128, gs=32).
+// Grid: (n_layers, H_kv, 1), Local: (16, 1, 1)
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_kv_compact_q4_all_meta(
+    const global ulong* restrict kq_ptrs,
+    const global ulong* restrict ksc_ptrs,
+    const global ulong* restrict koff_ptrs,
+    const global ulong* restrict vq_ptrs,
+    const global ulong* restrict vsc_ptrs,
+    const global ulong* restrict voff_ptrs,
+    const global int*   restrict post_meta,
+    const int n_layers, const int H_kv
+) {
+    if (post_meta[2] == 0) return;
+    const int pos0     = post_meta[0];
+    const int n_commit = post_meta[1];
+    if (n_commit <= 1) return;
+    const int li   = (int)get_group_id(0);
+    const int hkv  = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
+    if (li >= n_layers || hkv >= H_kv) return;
+
+    global uchar* kq   = (global uchar*)(uintptr_t)kq_ptrs[li];
+    global half*  ksc  = (global half*) (uintptr_t)ksc_ptrs[li];
+    global half*  koff = (global half*) (uintptr_t)koff_ptrs[li];
+    global uchar* vq   = (global uchar*)(uintptr_t)vq_ptrs[li];
+    global half*  vsc  = (global half*) (uintptr_t)vsc_ptrs[li];
+    global half*  voff = (global half*) (uintptr_t)voff_ptrs[li];
+    const global int* path_nodes = post_meta + 4;
+
+    for (int d = 1; d < n_commit; ++d) {
+        const int src_node = path_nodes[d];
+        if (src_node == d) continue;
+        const int src_pos = pos0 + src_node;
+        const int dst_pos = pos0 + d;
+        const size_t src_q = ((size_t)src_pos * (size_t)H_kv + (size_t)hkv) * 64ULL;
+        const size_t dst_q = ((size_t)dst_pos * (size_t)H_kv + (size_t)hkv) * 64ULL;
+        ((global uint*)(kq + dst_q))[lane] = ((const global uint*)(kq + src_q))[lane];
+        ((global uint*)(vq + dst_q))[lane] = ((const global uint*)(vq + src_q))[lane];
+        if (lane < 4) {
+            const size_t src_s = ((size_t)src_pos * (size_t)H_kv + (size_t)hkv) * 4ULL + (size_t)lane;
+            const size_t dst_s = ((size_t)dst_pos * (size_t)H_kv + (size_t)hkv) * 4ULL + (size_t)lane;
+            ksc[dst_s]  = ksc[src_s];
+            koff[dst_s] = koff[src_s];
+            vsc[dst_s]  = vsc[src_s];
+            voff[dst_s] = voff[src_s];
+        }
+    }
+}
+
+// M14. Device-meta indexed tap gather for committed path: dst[m, 5*D] = concat_t(tap_t[post_meta[4 + m], :]).
+// Grid: (ceil(D / 256), n_rows, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_pack_taps_indexed_meta_bf16(
+    const global ushort* restrict tap0,
+    const global ushort* restrict tap1,
+    const global ushort* restrict tap2,
+    const global ushort* restrict tap3,
+    const global ushort* restrict tap4,
+    const global int*    restrict post_meta,
+    global ushort*       restrict dst,
+    const int D
+) {
+    const int d = (int)get_global_id(0);
+    const int m = (int)get_group_id(1);
+    const int n_commit = post_meta[1];
+    if (d >= D || m >= n_commit) return;
+    const int src_m = post_meta[4 + m];
+    const size_t src_off = (size_t)src_m * (size_t)D + (size_t)d;
+    const size_t dst_row = (size_t)m * 5ULL * (size_t)D + (size_t)d;
+    dst[dst_row + 0ULL * (size_t)D] = tap0[src_off];
+    dst[dst_row + 1ULL * (size_t)D] = tap1[src_off];
+    dst[dst_row + 2ULL * (size_t)D] = tap2[src_off];
+    dst[dst_row + 3ULL * (size_t)D] = tap3[src_off];
+    dst[dst_row + 4ULL * (size_t)D] = tap4[src_off];
+}
+
+// M15. Device-meta fused DFlash-2 context K RMSNorm + precomputed-table RoPE + direct SWA ring KV write.
+//      Eliminates both pow() in k_df_qk_norm_rope AND all per-layer host-scheduled d2d ring scatter copies!
+// Grid: (H_kv, n_rows, 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_dflash_ctx_kv_write_meta_bf16(
+    const global ushort* restrict ctx_k,
+    const global ushort* restrict ctx_v,
+    const global ushort* restrict k_w,
+    global ushort*       restrict k_cache,
+    global ushort*       restrict v_cache,
+    const global int*    restrict post_meta,
+    const global float*  restrict rope_inv_freq,
+    const int H_kv, const int D, const int ring_cap,
+    const float eps
+) {
+    const int hkv = (int)get_group_id(0);
+    const int m   = (int)get_group_id(1);
+    const int n_commit = post_meta[1];
+    if (hkv >= H_kv || m >= n_commit) return;
+
+    const int tid    = (int)get_local_id(0);
+    const int sg     = tid >> 4;
+    const int lane   = tid & 15;
+    const int half_d = D >> 1;
+    const int pos    = post_meta[0] + m;
+    const int slot   = pos % ring_cap;
+
+    const size_t src_off = ((size_t)m    * (size_t)H_kv + (size_t)hkv) * (size_t)D;
+    const size_t dst_off = ((size_t)slot * (size_t)H_kv + (size_t)hkv) * (size_t)D;
+    const global ushort* kr = ctx_k   + src_off;
+    const global ushort* vr = ctx_v   + src_off;
+    global ushort*       kd = k_cache + dst_off;
+    global ushort*       vd = v_cache + dst_off;
+
+    float sum2 = 0.0f;
+    for (int i = tid; i < half_d; i += 64) {
+        const float x0 = mg_bf2f(kr[i]);
+        const float x1 = mg_bf2f(kr[i + half_d]);
+        sum2 = fma(x0, x0, fma(x1, x1, sum2));
+    }
+    local float sg_red[4];
+    const float sgs = sub_group_reduce_add(sum2);
+    if (lane == 0) sg_red[sg] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float tot = (sg_red[0] + sg_red[1]) + (sg_red[2] + sg_red[3]);
+    const float inv = rsqrt(tot / (float)D + eps);
+
+    for (int i = tid; i < half_d; i += 64) {
+        const float x0  = mg_bf2f(kr[i])          * inv * mg_bf2f(k_w[i]);
+        const float x1  = mg_bf2f(kr[i + half_d]) * inv * mg_bf2f(k_w[i + half_d]);
+        const float ang = (float)pos * rope_inv_freq[i];
+        const float c = cos(ang);
+        const float s = sin(ang);
+        kd[i]          = mg_f2bf(fma(x0, c, -x1 * s));
+        kd[i + half_d] = mg_f2bf(fma(x1, c,  x0 * s));
+        vd[i]          = vr[i];
+        vd[i + half_d] = vr[i + half_d];
     }
 }
 

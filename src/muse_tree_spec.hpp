@@ -56,6 +56,32 @@ struct MuseStepMeta {
 static_assert(sizeof(MuseStepMeta) == (2 + 2 * MuseStepMeta::kMaxNodes) * sizeof(int32_t),
               "MuseStepMeta layout must match OpenCL int* step_meta offsets");
 
+// Shared host/device metadata for async post-verify recorded graph replay
+// (compact_kv_tree + indexed tap pack + DFlash-2 context KV ingest; 144 bytes, 36 int32 slots).
+struct MusePostMeta {
+    static constexpr int kMaxNodes = 32;
+    int32_t pos0 = 0;
+    int32_t n_commit = 0;
+    int32_t do_compact = 0;
+    int32_t reserved = 0;
+    int32_t path_nodes[kMaxNodes] = {};
+
+    void fill(int p0, int nc, bool compact, const int32_t* path) noexcept {
+        pos0 = static_cast<int32_t>(p0);
+        n_commit = static_cast<int32_t>(std::min(std::max(nc, 0), kMaxNodes));
+        do_compact = compact ? 1 : 0;
+        reserved = 0;
+        for (int i = 0; i < n_commit; ++i) {
+            path_nodes[i] = (path != nullptr) ? path[i] : i;
+        }
+        for (int i = n_commit; i < kMaxNodes; ++i) {
+            path_nodes[i] = i;
+        }
+    }
+};
+static_assert(sizeof(MusePostMeta) == (4 + MusePostMeta::kMaxNodes) * sizeof(int32_t),
+              "MusePostMeta layout must match OpenCL int* post_meta offsets");
+
 inline uint64_t muse_splitmix64(uint64_t x) noexcept {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -359,7 +385,8 @@ inline void muse_build_dflash_tree(int anchor_tok, int anchor_pos,
                                    const SamplingParams& sp,
                                    float tree_temp, bool use_tree_noise,
                                    uint64_t seed_key,
-                                   MuseTreePlan& out_plan) {
+                                   MuseTreePlan& out_plan,
+                                   float tree_slope = 0.0f) {
     out_plan.init_root(anchor_tok);
     if (k_depth <= 0 || tree_width <= 0 || top_k <= 0) return;
 
@@ -367,6 +394,9 @@ inline void muse_build_dflash_tree(int anchor_tok, int anchor_pos,
     const float t_tree = std::max(tree_temp, 0.05f);
     const bool noisy = (sp.temperature > 0.0f) && use_tree_noise;
     const float t_draft = std::max(sp.temperature, 0.05f);
+    // Only apply top_p truncation when top_k covers the sampler's full top_k (or >= 64) to avoid
+    // over-truncating a 16-candidate shortlist whose probability mass is already renormalized.
+    const bool can_filter_nuc = (sp.top_k > 0 && sp.top_k <= top_k) || (top_k >= 64);
 
     struct FrontierItem {
         float prio;
@@ -384,6 +414,8 @@ inline void muse_build_dflash_tree(int anchor_tok, int anchor_pos,
     std::vector<float> ph(static_cast<size_t>(std::max(rank, 1)), 0.0f);
     std::vector<float> raw(static_cast<size_t>(top_k), 0.0f);
     std::vector<float> sc(static_cast<size_t>(top_k), 0.0f);
+    std::vector<std::pair<int, float>> sup;
+    sup.reserve(static_cast<size_t>(top_k));
     std::vector<uint64_t> pos_keys(static_cast<size_t>(k_depth), 0ULL);
     if (noisy) {
         for (int d = 0; d < k_depth; ++d) {
@@ -421,37 +453,56 @@ inline void muse_build_dflash_tree(int anchor_tok, int anchor_pos,
             if (raw[static_cast<size_t>(c)] > max_raw) max_raw = raw[static_cast<size_t>(c)];
         }
 
+        const float t_d = std::clamp(t_tree + tree_slope * static_cast<float>(dslot), 0.05f, 10.0f);
+        const float inv_tt = 1.0f / t_d;
+
         if (noisy) {
-            // Exact temperature-matched log q(c) + coupled Gumbel(0, 1) noise, then branch softmax / t_tree.
+            // Filter to exact target nucleus support (when un-truncated) BEFORE adding coupled Gumbel(0, 1)
+            // noise so zero-probability tail tokens outside top_p/top_k cannot steal tree nodes.
+            sup.clear();
+            float mx_sup = max_raw;
+            if (can_filter_nuc) {
+                muse_filter_topk_support(raw.data(), cid_row, top_k, sp, sup, mx_sup);
+            } else {
+                for (int c = 0; c < top_k; ++c) {
+                    if (cid_row[c] >= 0 && std::isfinite(raw[static_cast<size_t>(c)])) {
+                        sup.emplace_back(cid_row[c], raw[static_cast<size_t>(c)]);
+                    }
+                }
+            }
+            if (sup.empty()) return;
+            if (sup.size() == 1) {
+                if (sup[0].first >= 0) pq.push({parent_logp, parent_idx, dslot, sup[0].first});
+                return;
+            }
             const float inv_td = 1.0f / t_draft;
             float sum_q = 0.0f;
-            for (int c = 0; c < top_k; ++c) {
-                sum_q += std::exp((raw[static_cast<size_t>(c)] - max_raw) * inv_td);
+            for (const auto& kv : sup) {
+                sum_q += std::exp((kv.second - mx_sup) * inv_td);
             }
             const float log_z_q = std::log(std::max(sum_q, 1e-30f));
             const uint64_t pkey = pos_keys[static_cast<size_t>(dslot)];
+            const size_t n_sup = sup.size();
             float max_g = -std::numeric_limits<float>::infinity();
-            for (int c = 0; c < top_k; ++c) {
-                const float log_q = (raw[static_cast<size_t>(c)] - max_raw) * inv_td - log_z_q;
-                const float g = log_q + muse_gumbel_noise(pkey, cid_row[c]);
-                sc[static_cast<size_t>(c)] = g;
+            for (size_t i = 0; i < n_sup; ++i) {
+                const float log_q = (sup[i].second - mx_sup) * inv_td - log_z_q;
+                const float g = log_q + muse_gumbel_noise(pkey, sup[i].first);
+                sc[i] = g;
                 if (g > max_g) max_g = g;
             }
-            const float inv_tt = 1.0f / t_tree;
             float sum_b = 0.0f;
-            for (int c = 0; c < top_k; ++c) sum_b += std::exp((sc[static_cast<size_t>(c)] - max_g) * inv_tt);
+            for (size_t i = 0; i < n_sup; ++i) sum_b += std::exp((sc[i] - max_g) * inv_tt);
             const float log_z_b = std::log(std::max(sum_b, 1e-30f));
-            for (int c = 0; c < top_k; ++c) {
-                const int cid = cid_row[c];
+            for (size_t i = 0; i < n_sup; ++i) {
+                const int cid = sup[i].first;
                 if (cid < 0) continue;
                 bool dup = false;
-                for (int j = 0; j < c; ++j) if (cid_row[j] == cid) { dup = true; break; }
+                for (size_t j = 0; j < i; ++j) if (sup[j].first == cid) { dup = true; break; }
                 if (dup) continue;
-                const float lp = (sc[static_cast<size_t>(c)] - max_g) * inv_tt - log_z_b;
+                const float lp = (sc[i] - max_g) * inv_tt - log_z_b;
                 pq.push({parent_logp + lp, parent_idx, dslot, cid});
             }
         } else {
-            const float inv_tt = 1.0f / t_tree;
             float sum_b = 0.0f;
             for (int c = 0; c < top_k; ++c) sum_b += std::exp((raw[static_cast<size_t>(c)] - max_raw) * inv_tt);
             const float log_z_b = std::log(std::max(sum_b, 1e-30f));

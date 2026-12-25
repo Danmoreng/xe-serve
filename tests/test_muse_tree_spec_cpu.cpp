@@ -309,18 +309,91 @@ static void test_end_to_end_serial_vs_tree_ndiff0() {
         return static_cast<double>(STEPS) / static_cast<double>(rounds);
     };
 
-    const double tpr_tw1_off  = run_tree(1, false);
-    const double tpr_tw15_off = run_tree(15, false);
-    const double tpr_tw15_on  = run_tree(15, true);
-    const double tpr_tw23_on  = run_tree(23, true);
+    auto run_tree_tuned = [&](int tw, float t_tree, float slope) -> double {
+        std::vector<int> out;
+        out.reserve(STEPS);
+        int anchor = 7;
+        int pos = 0;
+        int rounds = 0;
+        while (pos < STEPS) {
+            std::vector<int> cand_id(K_DEPTH * TOPK);
+            std::vector<float> unary(K_DEPTH * TOPK);
+            int d_tok = anchor;
+            for (int d = 0; d < K_DEPTH; ++d) {
+                auto lg = target_logits(d_tok, pos + d);
+                std::vector<std::pair<float, int>> pvec;
+                pvec.reserve(V);
+                for (int v = 0; v < V; ++v) {
+                    const uint64_t h = muse_splitmix64(static_cast<uint64_t>(pos + d) * 97ULL + static_cast<uint64_t>(v) * 31ULL);
+                    const float eps = (static_cast<float>((h >> 40) & 0xFFFFu) / 65536.0f - 0.5f) * 0.6f;
+                    pvec.emplace_back(lg[v] + eps, v);
+                }
+                std::sort(pvec.begin(), pvec.end(), [](const auto& a, const auto& b) {
+                    return a.first > b.first;
+                });
+                for (int c = 0; c < TOPK; ++c) {
+                    unary[d * TOPK + c] = pvec[c].first;
+                    cand_id[d * TOPK + c] = pvec[c].second;
+                }
+                d_tok = pvec[0].second;
+            }
+            MuseTreePlan plan;
+            muse_build_dflash_tree(anchor, pos, K_DEPTH, tw,
+                                   cand_id.data(), unary.data(), TOPK,
+                                   nullptr, nullptr, nullptr, 0, V,
+                                   sp, t_tree, /*use_tree_noise=*/true, seed_key, plan, slope);
+            const auto vr = muse_verify_tree_walk(plan, pos, [&](int node, int abs_pos) {
+                return sample_target_at(plan.tokens[node], abs_pos);
+            });
+            for (int i = 0; i < vr.n_acc && static_cast<int>(out.size()) < STEPS; ++i) {
+                out.push_back(vr.accepted_tokens[i]);
+                ++pos;
+            }
+            if (static_cast<int>(out.size()) < STEPS) {
+                out.push_back(vr.bonus);
+                ++pos;
+            }
+            anchor = out.back();
+            ++rounds;
+        }
+        CHECK(out == ref_seq);
+        return static_cast<double>(STEPS) / static_cast<double>(rounds);
+    };
+
+    const double tpr_tw1_off   = run_tree(1, false);
+    const double tpr_tw15_off  = run_tree(15, false);
+    const double tpr_tw15_on   = run_tree(15, true);
+    const double tpr_tw15_w2   = run_tree_tuned(15, 0.45f, 0.025f);
+    const double tpr_tw23_on   = run_tree(23, true);
     CHECK(tpr_tw15_on > tpr_tw1_off);
+    CHECK(tpr_tw15_w2 > tpr_tw15_off);
     CHECK(tpr_tw23_on >= tpr_tw15_off);
-    std::printf("[ok] E2E ndiff=0 (200 tok @ T=1.0,P=0.95,K=16): tw1=%.2f, tw15(off)=%.2f, tw15(Gumbel)=%.2f, tw23(Gumbel)=%.2f tok/round\n",
-                tpr_tw1_off, tpr_tw15_off, tpr_tw15_on, tpr_tw23_on);
+    std::printf("[ok] E2E ndiff=0 (200 tok @ T=1.0,P=0.95,K=16): tw1=%.2f, tw15(off)=%.2f, tw15(G1.0)=%.2f, tw15(W2-0.45)=%.2f, tw23(G1.0)=%.2f tok/round\n",
+                tpr_tw1_off, tpr_tw15_off, tpr_tw15_on, tpr_tw15_w2, tpr_tw23_on);
+}
+
+static void test_post_meta_layout() {
+    static_assert(sizeof(MusePostMeta) == 144, "MusePostMeta must be 144 bytes to match OpenCL C struct");
+    static_assert(offsetof(MusePostMeta, pos0) == 0);
+    static_assert(offsetof(MusePostMeta, n_commit) == 4);
+    static_assert(offsetof(MusePostMeta, do_compact) == 8);
+    static_assert(offsetof(MusePostMeta, reserved) == 12);
+    static_assert(offsetof(MusePostMeta, path_nodes) == 16);
+
+    const int32_t path[4] = {0, 2, 5, 9};
+    MusePostMeta pm{};
+    pm.fill(321, 4, true, path);
+    CHECK(pm.pos0 == 321);
+    CHECK(pm.n_commit == 4);
+    CHECK(pm.do_compact == 1);
+    CHECK(pm.path_nodes[0] == 0 && pm.path_nodes[1] == 2 && pm.path_nodes[2] == 5 && pm.path_nodes[3] == 9);
+    CHECK(pm.path_nodes[4] == 4);
+    std::printf("[ok] MusePostMeta layout & fill\n");
 }
 
 int main() {
     test_step_meta_layout();
+    test_post_meta_layout();
     test_gumbel_moments_and_determinism();
     test_coupled_gumbel_exact_distribution();
     test_tree_builder_invariants();
