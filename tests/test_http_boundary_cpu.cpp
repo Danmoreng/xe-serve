@@ -114,8 +114,55 @@ struct Backend {
 };
 
 Backend g_backend;
+std::string request(int port, std::string_view path, std::string_view json);
 
 // Runs `body(port)` against a fresh server. SIGINT is the server's own shutdown path.
+void test_schema_hardening_http(int port) {
+    const std::string user = R"("messages":[{"role":"user","content":"a"}])";
+    auto schema_body = [&](const std::string& schema) {
+        return "{" + user + R"(,"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":)" + schema + "}}}";
+    };
+    const auto cyclic = request(port, "/v1/chat/completions",
+        schema_body(R"({"type":"object","properties":{"x":{"$ref":"#/$defs/loop"}},"$defs":{"loop":{"$ref":"#/$defs/loop"}}})"));
+    check(status_of(cyclic) == "HTTP/1.1 400 Bad Request" &&
+              has(body_of(cyclic), "cyclic") && has(body_of(cyclic), "recursive"),
+          "HTTP cyclic $ref schema -> clean 400", body_of(cyclic));
+    const auto unresolved = request(port, "/v1/chat/completions",
+        schema_body(R"({"type":"object","properties":{"x":{"$ref":"#/$defs/missing"}}})"));
+    check(status_of(unresolved) == "HTTP/1.1 400 Bad Request",
+          "HTTP unresolved $ref schema -> clean 400", body_of(unresolved));
+
+    std::string deep;
+    for (int i = 0; i < 65; ++i) deep += R"({"type":"object","properties":{"x":)";
+    deep += R"({"type":"string"})";
+    for (int i = 0; i < 65; ++i) deep += "}}";
+    const auto deep_resp = request(port, "/v1/chat/completions", schema_body(deep));
+    check(status_of(deep_resp) == "HTTP/1.1 400 Bad Request" && has(body_of(deep_resp), "depth"),
+          "HTTP schema nesting depth > 64 -> clean 400", body_of(deep_resp));
+
+    const std::string tool_cyclic = "{" + user + R"(,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"$ref":"#/$defs/loop"}},"$defs":{"loop":{"$ref":"#/$defs/loop"}}}}}]})";
+    const auto tool_resp = request(port, "/v1/chat/completions", tool_cyclic);
+    check(status_of(tool_resp) == "HTTP/1.1 400 Bad Request" && has(body_of(tool_resp), "parameters"),
+          "HTTP cyclic tool schema -> clean 400", body_of(tool_resp));
+
+    const auto max_len_ok = request(port, "/v1/chat/completions",
+        schema_body(R"({"type":"object","properties":{"s":{"type":"string","maxLength":1024}},"required":["s"],"additionalProperties":false})"));
+    check(status_of(max_len_ok) == "HTTP/1.1 200 OK", "HTTP maxLength 1024 schema is accepted", status_of(max_len_ok));
+    g_backend.reset();
+
+    const std::string multi_think = R"({"max_tokens":2,"messages":[
+      {"role":"user","content":"a"},
+      {"role":"assistant","content":[
+        {"type":"thinking","thinking":"first"},
+        {"type":"text","text":"middle"},
+        {"type":"thinking","thinking":"second"},
+        {"type":"tool_use","id":"t1","name":"lookup","input":{"q":"a"}}
+      ]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a"}]}]})";
+    const auto anth = request(port, "/v1/messages", multi_think);
+    check(status_of(anth) == "HTTP/1.1 200 OK", "HTTP Anthropic multi-thinking-block request accepted", body_of(anth));
+}
+
 void with_server(const Tokenizer& tok, HttpServerConfig cfg, const std::function<void(int)>& body) {
     cfg.port = test_port();
     cfg.model_id = "stub";
@@ -1573,6 +1620,10 @@ int main() {
     assert(tok.load(temp.string()));
     std::filesystem::remove_all(temp);
     test_model_residency(tok);
+    with_server(tok, HttpServerConfig{}, [](int port) {
+        test_schema_hardening_http(port);
+        g_backend.reset();
+    });
 
     with_server(tok, HttpServerConfig{}, [](int port) {
         test_scalar_types(port);

@@ -15,6 +15,7 @@
 #include "json_mini.hpp"
 #include "qwen4_exl3.hpp"
 #include "webp_dynload.hpp"
+#include "vision_sidecar.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -54,6 +55,17 @@ float bf16_to_f32_host(uint16_t b) {
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+VisionSidecar::ImageSpec qwen4_sidecar_spec(const Qwen4VisionConfig& cfg) {
+    VisionSidecar::ImageSpec spec;
+    spec.model = VisionSidecar::ImageSpec::Model::Qwen4;
+    spec.patch_size = cfg.patch_size;
+    spec.merge_size = cfg.spatial_merge_size;
+    spec.temporal_patch_size = cfg.temporal_patch_size;
+    spec.min_pixels = cfg.min_pixels;
+    spec.max_pixels = cfg.max_pixels;
+    return spec;
 }
 
 bool decode_image_rgb(const uint8_t* bytes, size_t len, int& out_w, int& out_h,
@@ -2230,6 +2242,18 @@ void Qwen4VisionEncoder::encode_patches_cpu(const uint16_t* patches_bf16, int gr
 bool Qwen4VisionEncoder::probe_image_tokens(const uint8_t* bytes, size_t len,
                                             int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                             std::string& err) const {
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::ProbeResult probe;
+        std::string sidecar_err;
+        if (!sidecar->probe(bytes, len, vision::qwen4_sidecar_spec(cfg_), probe, sidecar_err)) {
+            err = "Vision sidecar: " + sidecar_err;
+            return false;
+        }
+        out_grid_h = probe.grid_h;
+        out_grid_w = probe.grid_w;
+        out_num_tokens = probe.num_tokens;
+        return true;
+    }
     if (!bytes || len == 0 || len > (size_t)INT32_MAX) {
         err = "Empty or oversized image buffer";
         return false;
@@ -2259,6 +2283,27 @@ bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
                                       int& out_grid_h, int& out_grid_w,
                                       std::vector<uint16_t>& out_embeds_bf16,
                                       std::string& err) {
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::PreprocessResult pre;
+        std::string sidecar_err;
+        if (!sidecar->preprocess(bytes, len, vision::qwen4_sidecar_spec(cfg_), pre, sidecar_err)) {
+            err = "Vision sidecar: " + sidecar_err;
+            return false;
+        }
+        if (pre.patches_bf16.empty() || pre.grid_h <= 0 || pre.grid_w <= 0) {
+            err = "Vision sidecar: empty patch payload";
+            return false;
+        }
+        out_grid_h = pre.grid_h;
+        out_grid_w = pre.grid_w;
+        try {
+            encode_patches(pre.patches_bf16.data(), pre.grid_h, pre.grid_w, out_embeds_bf16);
+        } catch (const std::exception& ex) {
+            err = std::string("Vision sidecar encode failed: ") + ex.what();
+            return false;
+        }
+        return true;
+    }
     int src_w = 0, src_h = 0;
     std::vector<uint8_t> rgb;
     if (!vision::decode_image_rgb(bytes, len, src_w, src_h, rgb, err)) return false;

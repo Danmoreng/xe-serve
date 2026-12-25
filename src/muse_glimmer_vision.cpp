@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "muse_glimmer_vision.hpp"
+#include "vision_sidecar.hpp"
 #include "json_mini.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
@@ -1053,8 +1054,34 @@ static bool valid_image_size(int w, int h) {
     return w > 0 && h > 0 && w <= 16384 && h <= 16384 && int64_t(w) * h <= 64LL * 1024 * 1024;
 }
 
+static VisionSidecar::ImageSpec muse_sidecar_spec(const MuseVisionConfig& cfg) {
+    VisionSidecar::ImageSpec spec;
+    spec.model = VisionSidecar::ImageSpec::Model::Muse;
+    spec.patch_size = cfg.patch_size;
+    spec.merge_size = cfg.merge_size;
+    spec.temporal_patch_size = cfg.patch_temporal;
+    spec.max_image_tokens = cfg.max_image_tokens;
+    for (int i = 0; i < 3; ++i) {
+        spec.mean[i] = cfg.image_mean[(size_t)i];
+        spec.stddev[i] = cfg.image_std[(size_t)i];
+    }
+    return spec;
+}
+
 bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w,
                                            int& num_tokens, std::string& err) const {
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::ProbeResult probe;
+        std::string serr;
+        if (!sidecar->probe(bytes, len, muse_sidecar_spec(impl_->cfg), probe, serr)) {
+            err = "Vision sidecar: " + serr;
+            return false;
+        }
+        grid_h = probe.grid_h;
+        grid_w = probe.grid_w;
+        num_tokens = probe.num_tokens;
+        return true;
+    }
     if (!bytes || len == 0 || len > static_cast<size_t>(INT32_MAX)) {
         err = "Empty or oversized image buffer";
         return false;
@@ -1090,6 +1117,17 @@ MusePreparedImage MuseGlimmerVisionEncoder::prepare_image(const uint8_t* bytes, 
     image.digest = sha256_bytes({bytes, len});
     image.cached = impl_->cache.find(image.digest);
     if (image.cached) return image;
+
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::PreprocessResult pre;
+        std::string serr;
+        if (!sidecar->preprocess(bytes, len, muse_sidecar_spec(impl_->cfg), pre, serr))
+            throw std::runtime_error("MuseGlimmerVision: " + serr);
+        if (pre.grid_h != image.grid_h || pre.grid_w != image.grid_w || pre.num_tokens != image.num_tokens)
+            throw std::invalid_argument("MuseGlimmerVision: sidecar geometry disagrees with probe");
+        image.patches = std::move(pre.patches_bf16);
+        return image;
+    }
 
     int src_w = 0, src_h = 0, src_comp = 0;
     unsigned char* raw_rgb = stbi_load_from_memory(bytes, static_cast<int>(len), &src_w, &src_h, &src_comp, 3);
