@@ -3338,7 +3338,7 @@ struct NemoChonkModel::Impl {
                                s_idx_scores, s_idx_bmax, tk_ptr, row_sp, seq_len, topk, pos_p);
                 } else {
                     const int max_bm_blocks = ((active_pos_dev ? opt.max_seq_len : seq_len) + 7) / 8;
-                    const bool use_dec_bm_topk = (!slot_step && !active_tree && nm <= 16 && seq_len > topk * 8 &&
+                    const bool use_dec_bm_topk = (!active_tree && nm <= 16 && seq_len > topk * 8 &&
                                                   k_dsa_idx_score_fp8_bm != nullptr &&
                                                   k_dsa_topk_blockmax_dec != nullptr && s_idx_bmax != nullptr &&
                                                   (size_t)nm * (size_t)max_bm_blocks <= idx_bmax_cap_elems &&
@@ -4448,12 +4448,12 @@ struct NemoChonkModel::Impl {
         } else if (x3) {
             x3_run_resident_small(moe, M, layer_tag);
         } else if (((M >= 2 && M <= 4 && (M * TK <= 64)) ||
-                    (slot_step && M >= 5 && M <= 16 && (M * TK <= 256) && k_moe_group_m16 != nullptr &&
+                    (M >= 5 && M <= 16 && (M * TK <= 256) && k_moe_group_m16 != nullptr &&
                      !env_flag_on("XE_NC_NO_M16_KERNELS"))) && small_group_on) {
             const uint32_t mk = (uint32_t)(M * TK);
             const uint32_t smg_gy = (M > 4)
                                   ? ((ep_sz > 1) ? std::min<uint32_t>(mk, 64u) : std::min<uint32_t>(mk, 96u))
-                                  : ((ep_sz > 1) ? std::min<uint32_t>(mk, 24u) : std::min<uint32_t>(mk, 36u));
+                                  : ((ep_sz > 1) ? std::min<uint32_t>(mk, 32u) : std::min<uint32_t>(mk, 36u));
             ze_kernel_handle_t k_grp = (M > 4) ? k_moe_group_m16 : k_moe_group_small_m;
             const uint32_t grp_lsz = (M > 4) ? 256u : 64u;
             rt->ts_project(M, layer_tag, "moe_routed_mxfp4",
@@ -6025,7 +6025,10 @@ struct NemoChonkModel::Impl {
                            E, TK, cfg.routed_scale, cfg.router_bias_on_logits ? 1 : 0);
                 run_linear(moe.down_proj, s_sc_x, s_moe_u, M, D, L, 0, false, sp.block_idx, "moe_down");
 
-                const bool use_small_grp = (M > 1) && (M <= 4) && !env_flag_on("XE_NC_NO_SMALL_GROUP");
+                const bool use_small_grp = ((M >= 2 && M <= 4 && (M * TK <= 64)) ||
+                                            (M >= 5 && M <= 16 && (M * TK <= 256) && k_moe_group_m16 != nullptr &&
+                                             !env_flag_on("XE_NC_NO_M16_KERNELS"))) &&
+                                           !env_flag_on("XE_NC_NO_SMALL_GROUP");
                 if (x3) x3_run_resident_small(moe, M, sp.block_idx);
                 else rt->ts_project(
                     M, sp.block_idx, "moe_routed_mxfp4",
@@ -6035,8 +6038,13 @@ struct NemoChonkModel::Impl {
                     },
                     [&]() {
                         if (use_small_grp) {
-                            const uint32_t max_t = (uint32_t)std::min(M * TK, (eff_ep_size() > 1) ? 32 : 36);
-                            rt->launch(k_moe_group_small_m, 1, 1, 1, 64, 1, 1,
+                            const uint32_t mk = (uint32_t)(M * TK);
+                            const uint32_t max_t = (M > 4)
+                                                       ? ((eff_ep_size() > 1) ? std::min<uint32_t>(mk, 64u) : std::min<uint32_t>(mk, 96u))
+                                                       : ((eff_ep_size() > 1) ? std::min<uint32_t>(mk, 32u) : std::min<uint32_t>(mk, 36u));
+                            ze_kernel_handle_t k_grp = (M > 4) ? k_moe_group_m16 : k_moe_group_small_m;
+                            const uint32_t grp_lsz = (M > 4) ? 256u : 64u;
+                            rt->launch(k_grp, 1, 1, 1, grp_lsz, 1, 1,
                                        s_moe_ids, moe.slot_map_dev, s_moe_tiles, s_moe_ptok, s_moe_pmk, s_moe_tile_cnt, M, TK);
                             rt->launch(k_moe_w1_small_grouped, (uint32_t)((I + 15) / 16), max_t, 1, 128, 1, 1,
                                        s_moe_u, s_moe_tiles, s_moe_ptok, s_moe_pmk, s_moe_tile_cnt, moe.w1_u8, moe.w1_sc_u8, s_moe_h,
@@ -7485,9 +7493,10 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const int tr = d.tp_rank();
     if (opt.verify_rows < 1 || opt.verify_rows > kMaxVerify)
         throw std::runtime_error("NemoChonk: verify_rows must be in 1..16");
+    const bool valid_ext_tp = (tp == 1 && opt.ep_size <= 1) || (tp == 2 && opt.ep_size == 2);
     if (opt.verify_rows > GdpWeights::kVerifySnapCap &&
-        (!opt.rollback || opt.slots != 1 || tp != 1 || opt.ep_size != 1 || d.bb != 0 || d.be != cfg.num_blocks()))
-        throw std::runtime_error("NemoChonk: extended verification requires rollback and one sequence on one GPU");
+        (!opt.rollback || opt.slots != 1 || !valid_ext_tp || d.bb != 0 || d.be != cfg.num_blocks()))
+        throw std::runtime_error("NemoChonk: extended verification requires rollback and one sequence on 1x GPU or --tp 2");
     if (tp > 1) {
         if (tp != 2 || (cfg.gdp_n_v_heads % tp) != 0 || (cfg.n_heads % tp) != 0 ||
             (cfg.hidden_dim % tp) != 0 || (cfg.expert_hidden_dim % tp) != 0 ||
@@ -8007,10 +8016,11 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         } else {
             d.draft_floor = .20f;
         }
-        if (opt.slots != 1 || tp != 1 || opt.ep_size > 1 || d.bb != 0 || !is_last ||
-            !opt.mtp_disable || !opt.rollback || !cfg.exl3_mul1 || cfg.dim != 3072 ||
+        const bool valid_tp = (tp == 1 && opt.ep_size <= 1) || (tp == 2 && opt.ep_size == 2);
+        if (opt.slots != 1 || !valid_tp || d.bb != 0 || !is_last ||
+            !opt.mtp_disable || !opt.rollback || cfg.dim != 3072 ||
             cfg.num_blocks() != 40 || cfg.vocab_size != 262144)
-            throw std::invalid_argument("NemoChonk DFlash2 requires one complete Nano EXL3 target, one slot and MTP off");
+            throw std::invalid_argument("NemoChonk DFlash2 requires one complete Nano target (1x or --tp 2), one slot and MTP off");
         d.draft_proj_check = env_flag_on("XE_NC_DFLASH_PROJ_CHECK");
         const char* raw_proj = std::getenv("XE_NC_DFLASH_FUSED_PROJ");
         const bool proj_explicit = raw_proj != nullptr && raw_proj[0] != '\0' && env_bool("XE_NC_DFLASH_FUSED_PROJ");
@@ -8659,8 +8669,7 @@ int NemoChonkModel::dflash_propose(int anchor, int pos, int k, std::vector<int32
     return plan.count;
 }
 
-NcDFlashTree NemoChonkModel::dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
-                                        const NcDFlashDraw& draw) {
+void NemoChonkModel::dflash_predict_candidates(int anchor, int pos, int k, std::vector<NemoChonkTopKRow>& out_candidates) {
     auto& d = *impl_;
     if (!d.dflash || k >= opt_.verify_rows || k < 1)
         throw std::logic_error("NemoChonk DFlash2: invalid proposal size");
@@ -8679,23 +8688,39 @@ NcDFlashTree NemoChonkModel::dflash_plan(int anchor, int pos, int k, bool branch
     // before another request can reuse the pinned staging buffers.
     L0Runtime::DmaUnwindGuard guard(*rt_);
     void* hidden = d.dflash->predict(pos, anchor, k, d.tok_emb_host_ptr->data());
-    std::vector<NemoChonkTopKRow> candidates;
     // The pair selector needs all 32 candidates, even when Min-P would drop some.
-    d.run_lm_head_and_topk(hidden, k, true, candidates, false, true);
+    d.run_lm_head_and_topk(hidden, k, true, out_candidates, false, true);
     if (profile) {
         char label[80];
         std::snprintf(label, sizeof(label), "nc_dflash K=%d pos=%d", k, pos);
         rt_->ts_dump(label, std::chrono::duration<double, std::milli>(Clock::now() - begin).count());
-        begin = Clock::now();
     }
+}
+
+NcDFlashTree NemoChonkModel::dflash_propose_from_candidates(int anchor, int k,
+                                                            const std::vector<NemoChonkTopKRow>& candidates,
+                                                            bool branch, float temperature, const NcDFlashDraw& draw) {
+    auto& d = *impl_;
+    if (!d.dflash || k >= opt_.verify_rows || k < 1)
+        throw std::logic_error("NemoChonk DFlash2: invalid proposal size");
+    using Clock = std::chrono::steady_clock;
+    const bool profile = rt_->ts_enabled_;
+    const Clock::time_point begin = profile ? Clock::now() : Clock::time_point{};
     auto plan = d.dflash->propose(anchor, k, candidates, branch, d.draft_floor, temperature, draw);
     if (profile) {
         const double us = std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
-        std::fprintf(stderr, "[nc-dflash2] selector K=%d pos=%d us=%.2f\n", k, pos, us);
+        std::fprintf(stderr, "[nc-dflash2] selector K=%d us=%.2f\n", k, us);
     }
     if (branch && plan.count && plan.probs[0] < d.draft_floor && env_flag_on("XE_NC_DFLASH_SKIP_ROOT"))
         plan.count = 0;
     return plan;
+}
+
+NcDFlashTree NemoChonkModel::dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
+                                        const NcDFlashDraw& draw) {
+    std::vector<NemoChonkTopKRow> candidates;
+    dflash_predict_candidates(anchor, pos, k, candidates);
+    return dflash_propose_from_candidates(anchor, k, candidates, branch, temperature, draw);
 }
 
 void NemoChonkModel::tree_forward(int anchor, int pos, const NcDFlashTree& plan,
@@ -9981,6 +10006,10 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
             if (!do_skip) {
                 tok = (stages_[1]->last_argmax_val() > stages_[0]->last_argmax_val()) ? tok1 : tok0;
             }
+            if (has_dflash()) {
+                if (abort_fn && abort_fn()) return -1;
+                dflash_commit(p, n);
+            }
         } else if (ep_mode_) {
             NcRankAbort both(abort_fn);
             int tok0 = -1;
@@ -10063,10 +10092,68 @@ const NemoChonkConfig& NemoChonkPipeline::config() const { return stages_.front(
 int NemoChonkPipeline::max_seq_len() const { return stages_.front()->max_seq_len(); }
 bool NemoChonkPipeline::has_dflash() const { return stages_[0]->has_dflash(); }
 
-void NemoChonkPipeline::dflash_commit(int pos, int count) { stages_[0]->dflash_commit(pos, count); }
+void NemoChonkPipeline::dflash_sampling(float temperature, float min_p) {
+    if (tp_mode_) {
+        for (int r = 0; r < 2; ++r) stages_[(size_t)r]->dflash_sampling(temperature, min_p);
+        return;
+    }
+    stages_[0]->dflash_sampling(temperature, min_p);
+}
+
+void NemoChonkPipeline::dflash_commit(int pos, int count) {
+    if (tp_mode_) {
+        ep_parallel([&] { stages_[0]->dflash_commit(pos, count); },
+                    [&] { stages_[1]->dflash_commit(pos, count); });
+        return;
+    }
+    stages_[0]->dflash_commit(pos, count);
+}
 
 int NemoChonkPipeline::dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out) {
-    return stages_[0]->dflash_propose(anchor, pos, k, out);
+    const auto plan = dflash_plan(anchor, pos, k, false, 1.f);
+    out.assign(plan.tokens.begin(), plan.tokens.begin() + plan.count);
+    return plan.count;
+}
+
+NcDFlashTree NemoChonkPipeline::dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
+                                            const NcDFlashDraw& draw) {
+    if (!tp_mode_) {
+        return stages_[0]->dflash_plan(anchor, pos, k, branch, temperature, draw);
+    }
+    std::vector<NemoChonkTopKRow> c0, c1;
+    ep_parallel([&] { stages_[0]->dflash_predict_candidates(anchor, pos, k, c0); },
+                [&] { stages_[1]->dflash_predict_candidates(anchor, pos, k, c1); });
+    if (c0.size() != c1.size())
+        throw std::logic_error("NemoChonk DFlash2: TP-2 candidate row mismatch");
+    std::vector<NemoChonkTopKRow> merged(c0.size());
+    for (size_t i = 0; i < c0.size(); ++i) {
+        merged[i] = merge_tp2_topk_row(c0[i], c1[i]);
+        merged[i].count = std::min(merged[i].count, nc_dflash_detail::kTop);
+    }
+    return stages_[0]->dflash_propose_from_candidates(anchor, k, merged, branch, temperature, draw);
+}
+
+void NemoChonkPipeline::tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows) {
+    if (!tp_mode_) {
+        stages_[0]->tree_forward(anchor, pos, plan, rows);
+        return;
+    }
+    std::vector<NemoChonkTopKRow> r0, r1;
+    ep_parallel([&] { stages_[0]->tree_forward(anchor, pos, plan, r0); },
+                [&] { stages_[1]->tree_forward(anchor, pos, plan, r1); });
+    if (r0.size() != r1.size())
+        throw std::logic_error("NemoChonk DFlash2: TP-2 tree verify row mismatch");
+    rows.resize(r0.size());
+    for (size_t i = 0; i < r0.size(); ++i) rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+}
+
+void NemoChonkPipeline::tree_commit(int pos, const NcDFlashTree& plan, int last) {
+    if (tp_mode_) {
+        ep_parallel([&] { stages_[0]->tree_commit(pos, plan, last); },
+                    [&] { stages_[1]->tree_commit(pos, plan, last); });
+        return;
+    }
+    stages_[0]->tree_commit(pos, plan, last);
 }
 
 bool NemoChonkPipeline::has_mtp() const { return (ep_mode_ || tp_mode_) ? stages_[0]->has_mtp() : stages_.back()->has_mtp(); }

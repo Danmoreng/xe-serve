@@ -13142,9 +13142,10 @@ static int run_main(int argc, char** original_argv) {
         const xe2::NemoChonkConfig nc_cfg = xe2::NemoChonkConfig::from_dir(model_dir);
         const bool nc_df = !dflash2_dir.empty();
         if (nc_df) {
-            if (max_concurrent > 1 || tp_size > 1 || ep_size > 1 || po.pp > 1 || selected.size() > 1 ||
+            const bool valid_gpu_cfg = (tp_size == 1 && selected.size() <= 1) || (tp_size == 2 && selected.size() == 2);
+            if (max_concurrent > 1 || !valid_gpu_cfg || ep_size > 1 || po.pp > 1 ||
                 !dflash2_lmhead_path.empty() || !dflash_vocab_map.empty() || (mtp_k_set && mtp_k > 0))
-                throw std::invalid_argument("NemoChonk --dflash2 needs one GPU, one slot, the target head and no --mtp-k > 0");
+                throw std::invalid_argument("NemoChonk --dflash2 needs 1x GPU or --tp 2 (2 GPUs), one slot, the target head and no --mtp-k > 0");
             if (!set_draft_k) draft_k = 7;
             po.model.dflash2_dir = dflash2_dir;
             po.model.verify_rows = draft_k + 1;
