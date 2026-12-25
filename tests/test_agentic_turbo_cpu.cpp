@@ -299,17 +299,39 @@ int main() {
         CHECK(probe_one(before_close, tiny_eos) == 1);
         CHECK(mask_forced(before_close, TV, {7, 1}) == -2 && probe_one(before_close, {7, 1}) == -1);
 
-        // Schema checks on the current text: in the same DFA state, '}' closes {"a":null} but not a document
-        // with a duplicate key, so ',' becomes forced. The per-state summary must not cache that verdict.
+        // Schema checks on the current text:
+        // (a) Open-object duplicate key rejection (#421): in the same key-start DFA state after ',',
+        //     {"a":null, blocks "a" at key-close time (forcing "b"), while {"b":null, forces "a".
         const auto nulls = schema(R"({"type":"object","additionalProperties":{"type":"null"}})");
         StructuredOutput dup(nulls, tiny, tiny_vocab, false);
         for (const int t : {0, 2, 3, 4}) dup.accept(t);
         CHECK(mask_forced(dup, TV, tiny_eos) == -1 && probe_one(dup, tiny_eos) == -1);
-        for (const int t : {5, 2, 3, 4}) dup.accept(t);
-        CHECK(mask_forced(dup, TV, tiny_eos) == 5 && probe_one(dup, tiny_eos) == 5);
+        dup.accept(5);
+        CHECK(mask_forced(dup, TV, tiny_eos) == 6 && probe_one(dup, tiny_eos) == 6);
+        bool dup_threw = false;
+        try { dup.accept(2); } catch (const std::runtime_error&) { dup_threw = true; }
+        CHECK(dup_threw);
+        StructuredOutput swap(nulls, tiny, tiny_vocab, false);
+        for (const int t : {0, 6, 3, 4, 5}) swap.accept(t);
+        CHECK(mask_forced(swap, TV, tiny_eos) == 2 && probe_one(swap, tiny_eos) == 2);
         StructuredOutput other(nulls, tiny, tiny_vocab, false);
         for (const int t : {0, 2, 3, 4, 5, 6, 3, 4}) other.accept(t);
         CHECK(mask_forced(other, TV, tiny_eos) == -1 && probe_one(other, tiny_eos) == -1);
+
+        // (b) Whole-document schema check at '}' (status 2): under oneOf, '}' closes {"a":null} and {"b":null}
+        //     (matching 1 branch) but not {"a":null,"b":null} (matching both branches), so ',' becomes forced.
+        //     The per-state summary must not cache that verdict.
+        const auto one_of = schema(
+            R"({"oneOf":[{"type":"object","required":["a"],"additionalProperties":{"type":"null"}},)"
+            R"({"type":"object","required":["b"],"additionalProperties":{"type":"null"}}]})");
+        StructuredOutput one_ok(one_of, tiny, tiny_vocab, false);
+        for (const int t : {0, 2, 3, 4}) one_ok.accept(t);
+        CHECK(mask_forced(one_ok, TV, tiny_eos) == -1 && probe_one(one_ok, tiny_eos) == -1);
+        for (const int t : {5, 6, 3, 4}) one_ok.accept(t);
+        CHECK(mask_forced(one_ok, TV, tiny_eos) == 5 && probe_one(one_ok, tiny_eos) == 5);
+        StructuredOutput one_other(one_of, tiny, tiny_vocab, false);
+        for (const int t : {0, 6, 3, 4}) one_other.accept(t);
+        CHECK(mask_forced(one_other, TV, tiny_eos) == -1 && probe_one(one_other, tiny_eos) == -1);
 
         // Escapes, 2/3/4-byte UTF-8 and partial keys, on the synthetic BPE vocabulary: every position agrees
         // with mask(), and forced runs follow the document's own tokens.
