@@ -3272,7 +3272,8 @@ struct NemoChonkModel::Impl {
                 void* w_ptr = static_cast<uint8_t*>(s_idx_w_sc) + (size_t)m0 * (size_t)n_idx_heads * 4;
                 void* tk_ptr = static_cast<uint8_t*>(s_idx_topk) + (size_t)(dense_m + my_m0 + m0) * (size_t)topk * 4;
                 const bool use_bm_topk = (!slot_step && !active_pos_dev && !active_tree && (n_idx_heads % 4 == 0) &&
-                                          nm >= 8 && k_dsa_idx_score_fp8_xmx_bm != nullptr &&
+                                          nm >= 8 && seq_len > topk * 8 &&
+                                          k_dsa_idx_score_fp8_xmx_bm != nullptr &&
                                           k_dsa_topk_blockmax != nullptr && s_idx_bmax != nullptr &&
                                           (size_t)nm * (size_t)n_blocks <= idx_bmax_cap_elems &&
                                           !env_flag_on("XE_NC_NO_IDX_XMX") && !env_flag_on("XE_NC_NO_BLOCKMAX_TOPK"));
@@ -3360,13 +3361,15 @@ struct NemoChonkModel::Impl {
                            qkv_p, kv_c, attn_p, M, start_pos, H, qkv_stride, attn_scale, dsa.kv_blk);
             }
         } else if (fp8_kv && (H % 8 == 0)) {
-            const bool use_fp8_v2 = (k_dsa_attn_fp8_xmx_v2 != nullptr && !env_flag_on("XE_NC_NO_FP8_ATTN_V2"));
-            const int deq_rows = use_fp8_v2 ? std::min(seq_len, start_pos + dense_m) : seq_len;
-            const bool use_deq_kv = (deq_rows > 0 && s_w_bf16 != nullptr &&
-                                     (size_t)deq_rows * 512ULL <= s_w_bf16_elems && !env_flag_on("XE_NC_NO_KV_DEQUANT"));
-            if (use_deq_kv && (dense_m > 0 || !use_fp8_v2)) {
-                rt->launch(k_dsa_kv_dequant_bf16, (uint32_t)deq_rows, 1, 1, 64, 1, 1,
-                           kv_c, s_w_bf16, deq_rows, dsa.kv_blk);
+            // Below the s_w_bf16 capacity (~80K rows), amortizing one BF16 KV dequant across all M queries
+            // avoids inline FP8 unpack in the 2048-key loop; above the cap, k_dsa_attn_fp8_xmx_v2 replaces the
+            // legacy 4-SG K_slm kernel with an 8-SG 32-key/iter direct-FP8 XMX kernel (eliminating the 80K cliff).
+            const bool use_deq_kv = (s_w_bf16 != nullptr && (size_t)seq_len * 512ULL <= s_w_bf16_elems &&
+                                     !env_flag_on("XE_NC_NO_KV_DEQUANT"));
+            const bool use_fp8_v2 = (!use_deq_kv && k_dsa_attn_fp8_xmx_v2 != nullptr && !env_flag_on("XE_NC_NO_FP8_ATTN_V2"));
+            if (use_deq_kv) {
+                rt->launch(k_dsa_kv_dequant_bf16, (uint32_t)seq_len, 1, 1, 64, 1, 1,
+                           kv_c, s_w_bf16, seq_len, dsa.kv_blk);
             }
             if (dense_m > 0) {
                 if (use_deq_kv) {
@@ -3381,14 +3384,14 @@ struct NemoChonkModel::Impl {
                 void* q_sp = static_cast<uint8_t*>(qkv_p) + (size_t)dense_m * (size_t)qkv_stride * 2;
                 void* tk_sp = static_cast<uint8_t*>(s_idx_topk) + (size_t)dense_m * (size_t)topk * 4;
                 void* o_sp = static_cast<uint8_t*>(attn_p) + (size_t)dense_m * (size_t)H256 * 2;
-                if (use_fp8_v2) {
-                    rt->launch(k_dsa_attn_fp8_xmx_v2, (uint32_t)(H / 8), (uint32_t)sparse_m, 1, 128, 1, 1,
-                               q_sp, kv_c, tk_sp, o_sp,
-                               start_pos + dense_m, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, dsa.kv_blk);
-                } else if (use_deq_kv) {
+                if (use_deq_kv) {
                     rt->launch(k_dsa_attn_bf16_xmx, (uint32_t)(H / 8), (uint32_t)sparse_m, 1, 128, 1, 1,
                                q_sp, s_w_bf16, tk_sp, o_sp,
                                start_pos + dense_m, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale);
+                } else if (use_fp8_v2) {
+                    rt->launch(k_dsa_attn_fp8_xmx_v2, (uint32_t)(H / 8), (uint32_t)sparse_m, 1, 128, 1, 1,
+                               q_sp, kv_c, tk_sp, o_sp,
+                               start_pos + dense_m, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, dsa.kv_blk);
                 } else {
                     rt->launch(k_dsa_attn_fp8_xmx, (uint32_t)(H / 8), (uint32_t)sparse_m, 1, 64, 1, 1,
                                q_sp, kv_c, tk_sp, o_sp,
