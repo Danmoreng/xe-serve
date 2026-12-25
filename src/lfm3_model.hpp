@@ -84,7 +84,12 @@ public:
     ze_kernel_handle_t k_linear_m16_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_ = nullptr;
+    ze_kernel_handle_t k_bf16_actq_i8_ = nullptr;
+    ze_kernel_handle_t k_bf16_w_strip_i8_ = nullptr;
+    ze_kernel_handle_t k_i8_gemm_s8s8_ = nullptr;
     ze_kernel_handle_t k_copy_taps_ = nullptr;
+    bool use_int8_prefill_ = false;
+    size_t pre_wi8_bytes_ = 0;
 
     void* embed_tokens_ = nullptr;
     void* lm_head_ = nullptr;
@@ -113,6 +118,10 @@ public:
     void* d_attn_gate_ = nullptr;
     void* d_conv_bcx_ = nullptr;
     void* d_conv_y_ = nullptr;
+    void* d_pre_ai8_ = nullptr;
+    void* d_pre_sx_ = nullptr;
+    void* d_pre_wi8_ = nullptr;
+    void* d_pre_wsc_ = nullptr;
     void* d_wg_max_val_ = nullptr;
     void* d_wg_max_idx_ = nullptr;
     void* d_out_tok_ = nullptr;

@@ -10311,6 +10311,10 @@ static void print_usage() {
         "                                env alias XE_PREFILL_LAYER_SLICE=N) so concurrent decode interleaves between\n"
         "                                layer slices (<= 15 ms p99 TBT target during long prefill; bit-exact ndiff = 0).\n"
         "                                Rejects --pp, --tp > 1, and --loop.\n"
+        "  --prefill-precision auto|bf16|int8|int4  Global prefill (M > 16) compute precision policy (env: XE_PREFILL_PRECISION).\n"
+        "                                auto (default): engine native default. bf16: exact BF16/FP16 everywhere.\n"
+        "                                int8: 367 TOPS s8 x s8 INT8 prefill (L2-strip on BF16 models, direct s8 x s8 on native INT8, W8A8 on EXL3).\n"
+        "                                int4: 734 TOPS H128 s4 x s4 INT4 prefill on EXL3 dense projections (INT8 fallback where INT4 is unsupported).\n"
         "  --exl3-prefill-dtype auto|int8|int4|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (env: XE_EXL3_PREFILL_DTYPE).\n"
         "                                auto (default): Zero-Bias W8 x g128 A8 for <=5 bpw Qwen4 routed MoE and INT8 L2-strip dequant-once DPAS\n"
         "                                for <=5 bpw Qwen3.5/3.8 hybrid & Llama (XE_EXL3_DENSE_STRIP=0 disables strips); exact FP16 DPAS for Gemma-4\n"
@@ -10874,7 +10878,8 @@ static int run_main(int argc, char** original_argv) {
     bool moe_host_off = false;                   // deepseek_v41: --moe-host-gb off (disables persistent host tier)
     std::optional<xe2::TpRatio> tp_ratio;   // --tp-ratio A:B|auto
     std::optional<std::string> tp_collective_dtype_arg; // --tp-collective-dtype bf16|int8
-    std::optional<std::string> exl3_prefill_dtype_arg;  // --exl3-prefill-dtype auto|int8|fp16
+    std::optional<std::string> prefill_precision_arg;   // --prefill-precision auto|bf16|int8|int4
+    std::optional<std::string> exl3_prefill_dtype_arg;  // --exl3-prefill-dtype auto|int8|int4|fp16
     int max_concurrent = 1;
     int decode_steps_per_prefill = 1;
     std::optional<int> prefill_layer_slice_arg; // --prefill-layer-slice N (0 = off, 1..num_layers up to 64); env XE_PREFILL_LAYER_SLICE
@@ -11046,6 +11051,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
         else if (a == "--tp-ratio") tp_ratio = xe2::q4_parse_tp_ratio(next_val(a, i));
         else if (a == "--tp-collective-dtype") tp_collective_dtype_arg = next_val(a, i);
+        else if (a == "--prefill-precision") prefill_precision_arg = next_val(a, i);
         else if (a == "--exl3-prefill-dtype") exl3_prefill_dtype_arg = next_val(a, i);
         else if (a == "--pp") {
             const std::string v = next_val(a, i);
@@ -11558,11 +11564,35 @@ static int run_main(int argc, char** original_argv) {
     if (tp_prefill_int8 && tp_size != 2)
         throw std::runtime_error("--tp-collective-dtype int8 (or XE_TP_PREFILL_INT8=1) requires --tp 2 (got --tp " +
                                  std::to_string(tp_size) + ")");
+    const bool has_prefill_prec_cli = prefill_precision_arg.has_value();
+    const char* prefill_prec_env = std::getenv("XE_PREFILL_PRECISION");
+    const bool has_prefill_prec_env = (prefill_prec_env != nullptr && prefill_prec_env[0] != '\0');
+    const xe2::PrefillPrecision prefill_prec = has_prefill_prec_cli
+        ? xe2::parse_prefill_precision(prefill_precision_arg->c_str())
+        : (has_prefill_prec_env ? xe2::parse_prefill_precision(prefill_prec_env) : xe2::PrefillPrecision::Auto);
+    if (has_prefill_prec_cli) {
+        setenv("XE_PREFILL_PRECISION", xe2::prefill_precision_name(prefill_prec), 1);
+    }
     if (exl3_prefill_dtype_arg) {
         const xe2::Exl3PrefillDtype d = xe2::parse_exl3_prefill_dtype(exl3_prefill_dtype_arg->c_str());
+        if (has_prefill_prec_cli && prefill_prec != xe2::PrefillPrecision::Auto &&
+            d != xe2::Exl3PrefillDtype::Auto && xe2::prefill_precision_to_exl3_dtype(prefill_prec) != d) {
+            throw std::runtime_error(
+                "Fail-closed: conflicting --prefill-precision " + std::string(xe2::prefill_precision_name(prefill_prec)) +
+                " and --exl3-prefill-dtype " + std::string(xe2::exl3_prefill_dtype_name(d)));
+        }
         setenv("XE_EXL3_PREFILL_DTYPE", xe2::exl3_prefill_dtype_name(d), 1);
     } else if (const char* ev = std::getenv("XE_EXL3_PREFILL_DTYPE"); ev && ev[0] != '\0') {
-        (void)xe2::parse_exl3_prefill_dtype(ev);
+        const xe2::Exl3PrefillDtype d = xe2::parse_exl3_prefill_dtype(ev);
+        if (has_prefill_prec_cli && prefill_prec != xe2::PrefillPrecision::Auto) {
+            setenv("XE_EXL3_PREFILL_DTYPE",
+                   xe2::exl3_prefill_dtype_name(xe2::prefill_precision_to_exl3_dtype(prefill_prec)), 1);
+        } else {
+            (void)d;
+        }
+    } else if ((has_prefill_prec_cli || has_prefill_prec_env) && prefill_prec != xe2::PrefillPrecision::Auto) {
+        setenv("XE_EXL3_PREFILL_DTYPE",
+               xe2::exl3_prefill_dtype_name(xe2::prefill_precision_to_exl3_dtype(prefill_prec)), 1);
     }
     if ((want_vision || !vision_path.empty()) && no_vision) throw std::runtime_error("--vision and --no-vision cannot both be specified");
     auto vision_residency_env_or_device = [](bool consult_device) -> const char* {
