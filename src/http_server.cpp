@@ -3095,7 +3095,8 @@ int run_openai_http_server(
 
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
-                                                              cfg.kv_pool_exhausted, cfg.queue_wait, cfg.moe_metrics);
+                                                              cfg.kv_pool_exhausted, cfg.queue_wait, cfg.moe_metrics,
+                                                              cfg.prefix_cache_idle_persist);
     const auto& listener = cfg;
     xe2::GpuRequestGate gpu_gate;
     const auto& history_limits = cfg.response_history;
@@ -3209,6 +3210,21 @@ int run_openai_http_server(
             }
             const auto& cfg = model ? model.config() : listener;
             const auto& generate_fn = model ? model.generate() : initial_generate;
+            // Arm against the live session, after the residency lease pins the owner stack.
+            // The long-lived listener must not keep idle-persist hooks into an unloaded model.
+            struct IdleRequestGuard {
+                const HttpServerConfig& cfg;
+                bool armed = false;
+                void arm() {
+                    if (armed || !cfg.prefix_idle_request_begin) return;
+                    cfg.prefix_idle_request_begin();
+                    armed = true;
+                }
+                ~IdleRequestGuard() {
+                    if (armed && cfg.prefix_idle_request_end) cfg.prefix_idle_request_end();
+                }
+            } idle_guard{cfg};
+            if (!is_probe_path(req.path)) idle_guard.arm();
             if (req.method == "GET" && is_health) {
                 const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
                 const double kv_pool_gib = cfg.kv_pool_vram_bytes ? (double)cfg.kv_pool_vram_bytes() / 1073741824.0 : 0.0;

@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "gemma4_model.hpp"
+#include "host_prefix_nvme.hpp"
 #include "host_util.hpp"
 #include "loader_common.hpp"
 #include "gemma4_xmx_policy.hpp"
@@ -704,6 +705,12 @@ void Gemma4Engine::attach_t2_drafter_owners(const std::vector<Gemma4T2OwnerLayou
 Gemma4T2Hit Gemma4Engine::t2_restore(const std::vector<int>& prompt, int min_len) {
     if (!t2_cache_) return {};
     auto [entry, len] = t2_cache_->find_best(prompt);
+    if ((!entry || len <= min_len) && t2_nvme_) {
+        gemma4_promote_from_nvme(*t2_cache_, *t2_nvme_, prompt);
+        auto again = t2_cache_->find_best(prompt);
+        entry = again.first;
+        len = again.second;
+    }
     if (!entry || len <= min_len) return {};
     Gemma4T2L0Device dev{l0_, t2_cache_->identity().owners, t2_planes_};
     std::string why;

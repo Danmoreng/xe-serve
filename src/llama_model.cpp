@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "llama_model.hpp"
+#include "host_prefix_nvme.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "loader_common.hpp"
 #include "hadamard_signs.hpp"
@@ -2181,6 +2182,12 @@ LlamaT2Hit LlamaDenseEngine::restore_t2_prefix(const std::vector<int>& prompt, i
     if (!t2_cache_) return {};
     if (slot < 0 || slot >= num_slots_) throw std::runtime_error("Llama restore_t2_prefix slot out of range");
     auto [entry, common] = t2_cache_->find_best(prompt);
+    if ((!entry || common < min_len) && t2_nvme_) {
+        llama_promote_from_nvme(*t2_cache_, *t2_nvme_, prompt);
+        auto again = t2_cache_->find_best(prompt);
+        entry = again.first;
+        common = again.second;
+    }
     if (!entry || common < min_len) return {};
     LlamaT2KvDev dev{l0_, layers_, cfg_.num_kv_heads, cfg_.head_dim, max_seq_, kv_int8_};
     std::string why;

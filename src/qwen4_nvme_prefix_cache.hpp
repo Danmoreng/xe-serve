@@ -13,6 +13,7 @@
 #include "json_mini.hpp"
 #include "qwen4_gdn_state.hpp"
 #include "qwen4_kv_layout.hpp"
+#include "nvme_parallel_io.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_xep3_io.hpp"
 
@@ -1397,6 +1398,11 @@ public:
         return cfg_.dir + "/" + key + ".xep3";
     }
 
+    bool has_persisted_key(const std::string& key) const {
+        std::lock_guard<std::mutex> lk(index_mu_);
+        return index_.find(key) != index_.end();
+    }
+
     std::vector<std::string> list_indexed_paths() const {
         std::lock_guard<std::mutex> lk(index_mu_);
         std::vector<std::string> out;
@@ -1495,6 +1501,18 @@ public:
         }
 
         nvme_prefix_detail::AlignedPayloadReader reader(fd, hdr.payload_bytes, hdr.disk_bytes - kXep3Align);
+        nvme_prefix_detail::AlignedBuf preload;
+        if (hdr.payload_bytes >= nvme_io::kParallelMinBytes) {
+            preload.alloc(static_cast<size_t>(hdr.disk_bytes - kXep3Align));
+            int perr = 0;
+            if (!nvme_io::parallel_pread_file(path, kXep3Align, hdr.disk_bytes - kXep3Align, preload.ptr,
+                                              used_direct, perr)) {
+                close_fd(fd, used_direct);
+                return fail(NvmeLoadStatus::IoError);
+            }
+            reader.set_preload(preload.ptr);
+            reader.set_crc(xe_crc32c(preload.ptr, static_cast<size_t>(hdr.payload_bytes), 0));
+        }
         auto entry = std::make_shared<Q4PrefixEntry>();
         entry->has_mtp = file_mtp;
         entry->mtp_next_token = nvme_prefix_detail::mtp_lookahead(hdr, file_layout);

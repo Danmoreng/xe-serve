@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -219,14 +220,37 @@ public:
     size_t num_entries() const { return entries_.size(); }
     const std::vector<std::shared_ptr<Gemma4T2Entry>>& entries() const { return entries_; }
 
+    std::vector<std::shared_ptr<const Gemma4T2Entry>> ram_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return {entries_.begin(), entries_.end()};
+    }
+
+    // Insert a snapshot loaded from NVMe. Fails closed on identity, layout, or checksum errors.
+    bool insert_loaded(std::shared_ptr<Gemma4T2Entry> entry) {
+        if (!entry) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!(entry->id == id_)) return false;
+        if (!why_not_restorable(*entry, id_, entry->len()).empty()) return false;
+        if (!verify_blocks(*entry, entry->len()).empty()) return false;
+        for (const auto& e : entries_) {
+            if (e->tokens == entry->tokens) {
+                e->lru_tick = ++tick_;
+                return true;
+            }
+        }
+        size_t bytes = 0;
+        for (const auto& o : entry->owners)
+            for (const auto& b : o.blocks) bytes += b ? b->bytes.size() : 0;
+        if (bytes > budget_) return false;
+        entry->lru_tick = ++tick_;
+        entries_.push_back(std::move(entry));
+        evict_to_budget(entries_.back().get());
+        return true;
+    }
+
     size_t resident_bytes() const {
-        std::unordered_set<const Gemma4T2Block*> seen;
-        size_t total = 0;
-        for (const auto& e : entries_)
-            for (const auto& o : e->owners)
-                for (const auto& b : o.blocks)
-                    if (seen.insert(b.get()).second) total += b->bytes.size();
-        return total;
+        std::lock_guard<std::mutex> lk(mu_);
+        return resident_bytes_unlocked();
     }
 
     // Host bytes one position of every owner occupies (K + V + scale over all owners).
@@ -255,6 +279,7 @@ public:
 
     // Longest restorable prefix of `prompt`, always leaving >= 1 token to prefill. Touches the entry's LRU tick.
     std::pair<std::shared_ptr<const Gemma4T2Entry>, int> find_best(const std::vector<int>& prompt) {
+        std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<Gemma4T2Entry> best;
         int best_len = 0;
         const int lim_prompt = (int)prompt.size() - 1;
@@ -280,6 +305,7 @@ public:
     // over budget). Blocks already held by the entry sharing the longest token prefix are reused, not read.
     template <class Dev>
     bool capture(Dev& dev, const std::vector<int>& tokens, bool dflash_ready = false) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (id_.drafter_fingerprint != 0 && !dflash_ready) return refuse_capture();
         const int len = (int)tokens.size();
         if (len < min_capture_) return false;
@@ -368,6 +394,7 @@ public:
     // write; on any failure nothing is written, the entry is dropped and {0, 0} is returned with `why` set.
     template <class Dev>
     Gemma4T2Hit restore(Dev& dev, const Gemma4T2Entry& e, int len, std::string& why) {
+        std::lock_guard<std::mutex> lk(mu_);
         why = why_not_restorable(e, id_, len);
         if (why.empty()) why = verify_blocks(e, len);
         if (!why.empty()) {
@@ -406,6 +433,7 @@ private:
     uint64_t tick_ = 0;
     Gemma4T2Stats stats_;
     std::vector<std::shared_ptr<Gemma4T2Entry>> entries_;
+    mutable std::mutex mu_;
 
     bool refuse_capture() {
         ++stats_.capture_refusals;
@@ -453,8 +481,18 @@ private:
         std::erase_if(entries_, [e](const auto& p) { return p.get() == e; });
     }
 
+    size_t resident_bytes_unlocked() const {
+        std::unordered_set<const Gemma4T2Block*> seen;
+        size_t total = 0;
+        for (const auto& e : entries_)
+            for (const auto& o : e->owners)
+                for (const auto& b : o.blocks)
+                    if (seen.insert(b.get()).second) total += b->bytes.size();
+        return total;
+    }
+
     void evict_to_budget(const Gemma4T2Entry* keep) {
-        while (resident_bytes() > budget_ && entries_.size() > 1) {
+        while (resident_bytes_unlocked() > budget_ && entries_.size() > 1) {
             size_t victim = entries_.size();
             for (size_t i = 0; i < entries_.size(); ++i) {
                 if (entries_[i].get() == keep) continue;
