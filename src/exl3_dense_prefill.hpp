@@ -44,7 +44,8 @@ struct Exl3DpKernels {
     ze_kernel_handle_t prep_silu_i4_g512     = nullptr;  // exl3_dp_silu_mul_actq_i4_g512 (split Gate/Up)
     ze_kernel_handle_t prep_silu_gu_i4_g512  = nullptr;  // exl3_dp_silu_mul_actq_i4_g512_gu
     ze_kernel_handle_t prep_i4_row           = nullptr;  // exl3_input_had128_actq_i4_row (128-GRF) or exl3_dp_actq_i4_row
-    ze_kernel_handle_t prep_silu_i4_row      = nullptr;  // exl3_dp_silu_mul_actq_i4_row (split Gate/Up)
+    ze_kernel_handle_t prep_i4_row_pair      = nullptr;  // exl3_input_had128_actq_i4_row_pair (128-GRF dual Suh)
+    ze_kernel_handle_t prep_silu_i4_row      = nullptr;  // exl3_input_had128_silu_mul_actq_i4_row (128-GRF, Local=512) or exl3_dp_silu_mul_actq_i4_row (Local=512)
     ze_kernel_handle_t prep_silu_gu_i4_row   = nullptr;  // exl3_dp_silu_mul_actq_i4_row_gu_reg
     ze_kernel_handle_t prep_i8_row           = nullptr;  // exl3_input_had128_actq_row (128-GRF) or exl3_dp_actq_i8_row
     ze_kernel_handle_t prep_silu_i8_row      = nullptr;  // exl3_dp_silu_mul_actq_i8_row (256-GRF fallback)
@@ -275,6 +276,12 @@ inline void exl3_dp_attach_decode128_prep(L0Runtime& l0, Exl3DpKernels& k, ze_mo
         }
         if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_i4_row")) {
             k.prep_i4_row = check0(h, "exl3_input_had128_actq_i4_row");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_i4_row_pair")) {
+            k.prep_i4_row_pair = check0(h, "exl3_input_had128_actq_i4_row_pair");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_i4_row")) {
+            k.prep_silu_i4_row = check0(h, "exl3_input_had128_silu_mul_actq_i4_row");
         }
     }
 }

@@ -55,6 +55,7 @@ struct MuseGlimmerStageState {
     size_t hidden_pinned_elems = 0;
     bool via_p2p = false;
     bool allow_p2p = true;
+    int p2p_slot = 0; // double-buffered PP P2P slot (0 or 1)
     // Optional target tap capture across multi-stage PP (pair of (layer_id, [M, H] BF16)).
     std::vector<std::pair<int, std::vector<uint16_t>>> taps_host;
 };
@@ -267,11 +268,18 @@ public:
                             uint64_t seed_key, MuseTreePlan& out_plan, float tree_slope = 0.0f);
     std::string dflash_stats() const;
 
-    // Multi-GPU PP/TP linking
-    void link_producer(MuseGlimmerModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev);
-    void link_consumer(const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev);
+    // Multi-GPU PP/TP linking (2 double-buffered P2P slots for async pipelined prefill + decode)
+    void link_producer(MuseGlimmerModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev) {
+        link_producer_slot(0, next, ready, free_ev);
+    }
+    void link_consumer(const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev) {
+        link_consumer_slot(0, peer, ready, free_ev);
+    }
+    void link_producer_slot(int slot, MuseGlimmerModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev);
+    void link_consumer_slot(int slot, const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev);
+    bool ensure_link_inbox(size_t bytes);
     void link_reset();
-    bool link_inbox_ready(size_t bytes) const;
+    bool link_inbox_ready(size_t bytes, int slot = 0) const;
     void link_tp_peers();
     bool tp2() const { return opt_.tp_size > 1; }
     float last_argmax_val() const;
