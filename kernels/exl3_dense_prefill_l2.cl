@@ -1637,6 +1637,21 @@ kernel void exl3_dp_gemm_i8_row(
     const int n_grp = rm0 < M ? K >> 7 : 0;
     const bool sx_full = (rm0 + 32 <= M);
 
+#ifdef EXL3_DP_PREFETCH
+    if (n_grp > 0) {
+        if (sgn == 0) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(0, rm0));
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(32, rm0));
+        }
+        if (sgm == 0) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, 0));
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, 16));
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, 0));
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, 16));
+        }
+    }
+#endif
+
     for (int g = 0; g < n_grp; ++g) {
         const int kb = g * 4;
 #ifdef EXL3_DP_PREFETCH
@@ -1659,15 +1674,24 @@ kernel void exl3_dp_gemm_i8_row(
             const exl3_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
                 (long)A_i8, K - 1, M - 1, K - 1, (int2)((kb + 2 * h) * 16, rm0));
             const int8 b00 = EXL3_DP_LDB(wt0, kb + 2 * h),     b01 = EXL3_DP_LDB(wt1, kb + 2 * h);
-            const int8 b10 = EXL3_DP_LDB(wt0, kb + 2 * h + 1), b11 = EXL3_DP_LDB(wt1, kb + 2 * h + 1);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b01, d0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b01, d1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b01, d2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b01, d3);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b11, d0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b11, d1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b11, d2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b11, d3);
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b00, c0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b00, c1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b00, c2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b00, c3);
+            const int8 b10 = EXL3_DP_LDB(wt0, kb + 2 * h + 1);
+            d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b01, d0);
+            d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b01, d1);
+            d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b01, d2);
+            d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b01, d3);
+            const int8 b11 = EXL3_DP_LDB(wt1, kb + 2 * h + 1);
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b10, c0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b10, c1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b10, c2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b10, c3);
+            d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b11, d0);
+            d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b11, d1);
+            d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b11, d2);
+            d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b11, d3);
         }
     }
     global const float* sxg = Sx + rm0;
