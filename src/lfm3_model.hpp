@@ -164,6 +164,8 @@ public:
     void enable_aux_taps(const std::vector<int>& layer_ids);
     void reset_state();
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
+    // One row of the last forward's logits (D2H + sync); used only when a GPU top-K row cannot certify the penalties.
+    void read_logits_row(int row, float* dst);
     void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_top64_and_mass_row(int row, float temperature, GpuTop64Mass& out);
     void read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out);

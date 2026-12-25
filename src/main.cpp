@@ -2499,7 +2499,10 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
+    const bool gpu_pen = !gpu_tk && !io.structured && xe2::PenalizedTopK::eligible(sp) &&
+                         !xe2::env_flag_on("XE_LFM3_NO_PEN_TOPK");
     const bool gpu_nucleus = !gpu_tk && !io.structured && xe2::Sampler::nucleus_from_topk_ok(sp);
+    const bool gpu_readback = gpu_tk || gpu_pen || gpu_nucleus;
     xe2::Sampler sampler(sp, prompt);
     int nucleus_fallbacks = 0;
     Lfm3LivePrefixGuard live_guard{live};
@@ -2549,10 +2552,10 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
         const int chunk = std::min(prefill_chunk, n_prompt - pos);
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
-        const bool need_full = is_last && ((do_sample && !gpu_tk && !gpu_nucleus) || !dump_logits_path.empty());
+        const bool need_full = is_last && ((do_sample && !gpu_readback) || !dump_logits_path.empty());
         engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
                              is_last ? prefill_out.data() : nullptr, is_last,
-                             need_full ? logits_host.data() : nullptr, is_last && gpu_tk);
+                             need_full ? logits_host.data() : nullptr, is_last && gpu_readback);
         if (drafter) drafter->ingest_context(pos, chunk);
         if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         if (is_last) {
@@ -2576,6 +2579,18 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
                     engine.read_all_logits(logits_host.data(), lm_rows);
                     first_tok = xe2::sample_structured_target(sampler, logits_host.data() + (size_t)row * vocab_size,
                                                               vocab_size, sp, io.structured, eos_ids);
+                }
+            } else if (gpu_pen) {
+                const int lm_rows = chunk <= engine.max_decode_batch_ ? chunk : 1;
+                const int row = (chunk <= engine.max_decode_batch_) ? chunk - 1 : 0;
+                std::vector<float> tv((size_t)lm_rows * 64);
+                std::vector<int> ti((size_t)lm_rows * 64);
+                engine.read_topk_logits(lm_rows, 64, tv.data(), ti.data());
+                const float* vals = tv.data() + (size_t)row * 64;
+                if (!sampler.sample_penalized_topk(vals, ti.data() + (size_t)row * 64, 64, vals[63], sp, first_tok)) {
+                    engine.read_logits_row(row, logits_host.data());
+                    first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp,
+                                                              io.structured, eos_ids);
                 }
             } else {
                 first_tok = xe2::sample_structured_target(sampler, logits_host.data(),
@@ -2629,6 +2644,14 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
             if (sampler.sample_nucleus_from_topk(batch_nuc[(size_t)r], vocab_size, sp, tok)) return tok;
             ++nucleus_fallbacks;
         }
+        if (gpu_pen) {
+            if (!batch_ready) engine.read_topk_logits(r + 1, 64, batch_tk_v.data(), batch_tk_i.data());
+            const float* vals = batch_tk_v.data() + (size_t)r * 64;
+            int tok = 0;
+            if (sampler.sample_penalized_topk(vals, batch_tk_i.data() + (size_t)r * 64, 64, vals[63], sp, tok)) return tok;
+            engine.read_logits_row(r, logits_host.data());
+            return sampler.sample_one(logits_host.data(), vocab_size, sp);
+        }
         if (!full_rows_ready) {
             engine.read_all_logits(logits_host.data(), verify_rows_current);
             full_rows_ready = true;
@@ -2669,9 +2692,9 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
         }
         const int m_ver = 1 + k;
         const auto tv = now();
-        const bool need_full = do_sample && !gpu_tk && !gpu_nucleus;
+        const bool need_full = do_sample && !gpu_readback;
         engine.forward_batch(v_toks.data(), v_pos.data(), m_ver, next_toks.data(), true,
-                             nullptr, gpu_tk || gpu_nucleus);
+                             nullptr, gpu_readback);
         batch_ready = false;
         verify_rows_current = m_ver;
         full_rows_ready = false;
@@ -2684,6 +2707,9 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
             batch_ready = true;
         } else if (gpu_nucleus) {
             engine.read_top64_and_mass_batch(m_ver, sp.temperature, batch_nuc.data());
+            batch_ready = true;
+        } else if (gpu_pen) {
+            engine.read_topk_logits(m_ver, 64, batch_tk_v.data(), batch_tk_i.data());
             batch_ready = true;
         }
         const auto vr = xe2::core::xe_verify_choice_match(

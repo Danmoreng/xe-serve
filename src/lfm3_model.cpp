@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -328,6 +329,17 @@ void Lfm3Engine::enable_aux_taps(const std::vector<int>& layer_ids) {
 }
 
 void Lfm3Engine::launch_dense_linear(const Lfm3Linear& lin, void* x, void* out, int M) {
+    static const bool m16_fast = [] {
+        const char* v = std::getenv("XE_LFM3_M16_FAST");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (M <= 16 && m16_fast) {
+        // 64N x 128-thread XMX tile: 2x the active work-groups/threads of the 128N x 64-thread PLE tile for
+        // M <= 16 decode/verify, same k-ascending BF16 DPAS order (M-invariant across M=1..16).
+        l0_.launch(k_bf16_gemm_fast_, (uint32_t)((lin.N + 63) / 64), (uint32_t)((M + 63) / 64), 1,
+                   128u, 1, 1, x, lin.bf16_w, out, M, lin.N, lin.K);
+        return;
+    }
     if (M <= 16) {
         // One XMX reduction shape for every serial/verify row count: this is the M-invariance contract.
         l0_.launch(k_linear_m16_, (uint32_t)((lin.N + 127) / 128), (uint32_t)((M + 15) / 16), 1,
@@ -580,6 +592,13 @@ void Lfm3Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx)
             out_idx[(size_t)r * K + k] = h_topk_idx_[(size_t)r * 64 + k];
         }
     }
+}
+
+void Lfm3Engine::read_logits_row(int row, float* dst) {
+    if (row < 0 || row >= max_logits_rows_) throw std::runtime_error("LFM3 read_logits_row out of range");
+    l0_.d2h(dst, static_cast<const float*>(d_logits_) + (size_t)row * (size_t)cfg_.vocab_size,
+            (size_t)cfg_.vocab_size * sizeof(float));
+    l0_.sync();
 }
 
 void Lfm3Engine::read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out) {
