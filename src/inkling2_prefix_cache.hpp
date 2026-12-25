@@ -17,11 +17,14 @@
 
 #include "dense_batch_scheduler.hpp"
 #include "inkling2_model.hpp"
+#include "nvme_host_blob_store.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -50,10 +53,12 @@ public:
 
     bool enabled() const { return enabled_; }
     size_t budget_bytes() const { return budget_bytes_; }
+    void set_nvme_promote(std::function<void(const std::vector<int32_t>&)> fn) { nvme_promote_ = std::move(fn); }
 
     int restore(int slot, const std::vector<int32_t>& prompt, double* restore_ms = nullptr) override {
         if (!enabled_ || prompt.empty()) return 0;
         const Clock::time_point t0 = Clock::now();
+        if (nvme_promote_) nvme_promote_(prompt);
         std::lock_guard<std::mutex> lk(mu_);
         auto best = lru_.end();
         size_t best_len = 0;
@@ -139,6 +144,44 @@ public:
         return cur_bytes_;
     }
 
+    struct RamSnap {
+        std::vector<int32_t> tokens;
+        Ink2SlotPrefix snap;
+        size_t bytes = 0;
+    };
+
+    std::vector<RamSnap> ram_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<RamSnap> out;
+        out.reserve(lru_.size());
+        for (const auto& e : lru_) out.push_back(RamSnap{e.tokens, e.snap, e.bytes});
+        return out;
+    }
+
+    bool insert_loaded(std::vector<int32_t> tokens, Ink2SlotPrefix snap) {
+        if (!enabled_ || tokens.size() < 2 || snap.n_tokens != (int)tokens.size()) return false;
+        const size_t entry_bytes = snap.bytes() + tokens.size() * sizeof(int32_t) + 64;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (entry_bytes > budget_bytes_) return false;
+        for (const auto& e : lru_) {
+            if (e.tokens == tokens) return true;
+        }
+        while (cur_bytes_ + entry_bytes > budget_bytes_ && !lru_.empty()) {
+            cur_bytes_ -= lru_.back().bytes;
+            lru_.pop_back();
+        }
+        Entry e;
+        e.tokens = std::move(tokens);
+        e.hash = ink2_prefix_hash(e.tokens, e.tokens.size());
+        e.n_tokens = e.tokens.size();
+        e.snap = std::move(snap);
+        e.bytes = entry_bytes;
+        e.lru = ++lru_tick_;
+        cur_bytes_ += e.bytes;
+        lru_.push_front(std::move(e));
+        return true;
+    }
+
 private:
     using Clock = std::chrono::steady_clock;
 
@@ -180,6 +223,7 @@ private:
     uint64_t lru_tick_ = 0;
     std::list<Entry> lru_;      // front = most recent
     mutable std::mutex mu_;
+    std::function<void(const std::vector<int32_t>&)> nvme_promote_;
 };
 
 } // namespace xe2

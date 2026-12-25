@@ -117,8 +117,11 @@ class AlignedPayloadReader {
     uint64_t payload_total_ = 0;
     uint64_t payload_consumed_ = 0;
     uint64_t disk_remaining_ = 0;
+    uint64_t disk_total_ = 0;
     uint64_t file_off_ = 0;
+    const uint8_t* preload_ = nullptr;
     uint32_t crc_ = 0;
+    bool skip_crc_ = false;
     AlignedBuf buf_[2];
     int cur_ = 0;
     size_t pos_ = 0;
@@ -221,7 +224,8 @@ class AlignedPayloadReader {
 
 public:
     AlignedPayloadReader(int fd, uint64_t payload_bytes, uint64_t disk_payload_bytes)
-        : fd_(fd), payload_total_(payload_bytes), disk_remaining_(disk_payload_bytes) {
+        : fd_(fd), payload_total_(payload_bytes), disk_remaining_(disk_payload_bytes),
+          disk_total_(disk_payload_bytes) {
         const off_t cur = ::lseek(fd, 0, SEEK_CUR);
         file_off_ = cur >= 0 ? static_cast<uint64_t>(cur) : kXep3Align;
         const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
@@ -240,6 +244,12 @@ public:
     ~AlignedPayloadReader() { stop_worker(); }
     AlignedPayloadReader(const AlignedPayloadReader&) = delete;
     AlignedPayloadReader& operator=(const AlignedPayloadReader&) = delete;
+    void set_preload(const uint8_t* p) {
+        stop_worker();
+        prefetch_on_ = false;
+        preload_ = p;
+    }
+    void set_crc(uint32_t crc) { crc_ = crc; skip_crc_ = true; }
 
     uint64_t remaining_payload() const { return payload_total_ - payload_consumed_; }
     uint64_t consumed_payload() const { return payload_consumed_; }
@@ -252,6 +262,13 @@ public:
             corrupt_ = true;
             return false;
         }
+        if (preload_) {
+            const uint8_t* src = preload_ + payload_consumed_;
+            if (!skip_crc_) crc_ = xe_crc32c(src, n, crc_);
+            if (dst) std::memcpy(dst, src, n);
+            payload_consumed_ += n;
+            return true;
+        }
         size_t off = 0;
         while (off < n) {
             if (pos_ == avail_) {
@@ -259,7 +276,7 @@ public:
             }
             const size_t take = std::min(n - off, avail_ - pos_);
             const uint8_t* src = cur_ptr() + pos_;
-            crc_ = xe_crc32c(src, take, crc_);
+            if (!skip_crc_) crc_ = xe_crc32c(src, take, crc_);
             if (dst) std::memcpy(dst + off, src, take);
             pos_ += take;
             off += take;
@@ -344,6 +361,15 @@ public:
         if (payload_consumed_ != payload_total_) {
             corrupt_ = true;
             return false;
+        }
+        if (preload_) {
+            for (uint64_t i = payload_total_; i < disk_total_; ++i) {
+                if (preload_[i] != 0) {
+                    corrupt_ = true;
+                    return false;
+                }
+            }
+            return true;
         }
         while (pos_ < avail_) {
             if (cur_ptr()[pos_++] != 0) {

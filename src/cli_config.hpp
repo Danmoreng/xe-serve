@@ -28,13 +28,13 @@ inline CliValue cli_value(std::string_view flag) {
     constexpr std::string_view integers[]{
         "port", "device", "tp", "pp", "max-concurrent", "max-seq", "max-tokens", "default-max-tokens", "suffix-draft",
         "dspark", "dflash-k", "draft-k", "ngram-cache-mb", "mtp-k", "bench-depth",
-        "prefill-chunk", "prefix-cache-mb", "prefix-cache-nvme-gb", "prefix-cache-system-map", "top-k", "seed", "max-body-mb", "sse-keep-alive-interval", "loop-depth",
+        "prefill-chunk", "prefix-cache-mb", "prefix-cache-nvme-gb", "prefix-cache-system-map", "kv-cache-idle-persist-ms", "top-k", "seed", "max-body-mb", "sse-keep-alive-interval", "loop-depth",
         "decode-steps-per-prefill", "thinking-token-budget", "penalty-last-n", "solospec-k", "repetition-guard-window"
     };
     constexpr std::string_view numbers[]{"temp", "top-p", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "max-generation-seconds", "vram-cap"};
     constexpr std::string_view flags[]{
         "serve", "repl", "verify-w4a8", "dpas-m1", "bf16-head", "bf16-hc", "bf16-lmh",
-        "no-bf16-hc", "no-bf16-lmh", "prefix-cache", "no-prefix-cache", "update-check",
+        "no-bf16-hc", "no-bf16-lmh", "prefix-cache", "no-prefix-cache", "no-kv-cache-idle-persist", "update-check",
         "no-update-check", "think", "no-think", "greedy", "no-greedy", "no-graph",
         "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens", "log-requests", "solospec",
         "repetition-guard", "no-repetition-guard"
