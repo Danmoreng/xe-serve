@@ -1010,38 +1010,40 @@ kernel void hy41_mla_out_gate_xmx_bf16(
 
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        const short8 a00 = (short8)(
-            (short)a_slm[bank][r0 + 0][lane], (short)a_slm[bank][r0 + 1][lane],
-            (short)a_slm[bank][r0 + 2][lane], (short)a_slm[bank][r0 + 3][lane],
-            (short)a_slm[bank][r0 + 4][lane], (short)a_slm[bank][r0 + 5][lane],
-            (short)a_slm[bank][r0 + 6][lane], (short)a_slm[bank][r0 + 7][lane]);
-        const short8 a01 = (short8)(
-            (short)a_slm[bank][r0 + 0][16 + lane], (short)a_slm[bank][r0 + 1][16 + lane],
-            (short)a_slm[bank][r0 + 2][16 + lane], (short)a_slm[bank][r0 + 3][16 + lane],
-            (short)a_slm[bank][r0 + 4][16 + lane], (short)a_slm[bank][r0 + 5][16 + lane],
-            (short)a_slm[bank][r0 + 6][16 + lane], (short)a_slm[bank][r0 + 7][16 + lane]);
+        if (m_base + r0 < M) {
+            const short8 a00 = (short8)(
+                (short)a_slm[bank][r0 + 0][lane], (short)a_slm[bank][r0 + 1][lane],
+                (short)a_slm[bank][r0 + 2][lane], (short)a_slm[bank][r0 + 3][lane],
+                (short)a_slm[bank][r0 + 4][lane], (short)a_slm[bank][r0 + 5][lane],
+                (short)a_slm[bank][r0 + 6][lane], (short)a_slm[bank][r0 + 7][lane]);
+            const short8 a01 = (short8)(
+                (short)a_slm[bank][r0 + 0][16 + lane], (short)a_slm[bank][r0 + 1][16 + lane],
+                (short)a_slm[bank][r0 + 2][16 + lane], (short)a_slm[bank][r0 + 3][16 + lane],
+                (short)a_slm[bank][r0 + 4][16 + lane], (short)a_slm[bank][r0 + 5][16 + lane],
+                (short)a_slm[bank][r0 + 6][16 + lane], (short)a_slm[bank][r0 + 7][16 + lane]);
 
-        const global uint4* wp = (const global uint4*)(wv_row + k0);
-        const int8 w0 = as_int8((uint8)(wp[0], wp[1]));
-        const int8 w1 = as_int8((uint8)(wp[2], wp[3]));
+            const global uint4* wp = (const global uint4*)(wv_row + k0);
+            const int8 w0 = as_int8((uint8)(wp[0], wp[1]));
+            const int8 w1 = as_int8((uint8)(wp[2], wp[3]));
 
-        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, w0, acc0);
-        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, w1, acc0);
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, w0, acc0);
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, w1, acc0);
 
-        if (two_m) {
-            const int r1 = r0 + 8;
-            const short8 a10 = (short8)(
-                (short)a_slm[bank][r1 + 0][lane], (short)a_slm[bank][r1 + 1][lane],
-                (short)a_slm[bank][r1 + 2][lane], (short)a_slm[bank][r1 + 3][lane],
-                (short)a_slm[bank][r1 + 4][lane], (short)a_slm[bank][r1 + 5][lane],
-                (short)a_slm[bank][r1 + 6][lane], (short)a_slm[bank][r1 + 7][lane]);
-            const short8 a11 = (short8)(
-                (short)a_slm[bank][r1 + 0][16 + lane], (short)a_slm[bank][r1 + 1][16 + lane],
-                (short)a_slm[bank][r1 + 2][16 + lane], (short)a_slm[bank][r1 + 3][16 + lane],
-                (short)a_slm[bank][r1 + 4][16 + lane], (short)a_slm[bank][r1 + 5][16 + lane],
-                (short)a_slm[bank][r1 + 6][16 + lane], (short)a_slm[bank][r1 + 7][16 + lane]);
-            acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, w0, acc1);
-            acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a11, w1, acc1);
+            if (two_m) {
+                const int r1 = r0 + 8;
+                const short8 a10 = (short8)(
+                    (short)a_slm[bank][r1 + 0][lane], (short)a_slm[bank][r1 + 1][lane],
+                    (short)a_slm[bank][r1 + 2][lane], (short)a_slm[bank][r1 + 3][lane],
+                    (short)a_slm[bank][r1 + 4][lane], (short)a_slm[bank][r1 + 5][lane],
+                    (short)a_slm[bank][r1 + 6][lane], (short)a_slm[bank][r1 + 7][lane]);
+                const short8 a11 = (short8)(
+                    (short)a_slm[bank][r1 + 0][16 + lane], (short)a_slm[bank][r1 + 1][16 + lane],
+                    (short)a_slm[bank][r1 + 2][16 + lane], (short)a_slm[bank][r1 + 3][16 + lane],
+                    (short)a_slm[bank][r1 + 4][16 + lane], (short)a_slm[bank][r1 + 5][16 + lane],
+                    (short)a_slm[bank][r1 + 6][16 + lane], (short)a_slm[bank][r1 + 7][16 + lane]);
+                acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, w0, acc1);
+                acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a11, w1, acc1);
+            }
         }
     }
 

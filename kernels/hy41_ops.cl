@@ -1763,108 +1763,189 @@ kernel void hy41_exl3_plan_slab_small(const global int* topk_ids,
     const int P = M * top_k;
     if (P <= 0 || P > 256 || M <= 0 || M > 16 || top_k <= 0 || top_k > 16) return;
 
-    const int lid = (int)get_local_id(0);
-    local int s_eid[256];
-    local int s_sl[256];
-    local int sorted_eid[256];
-    local int sorted_sl[256];
-    local int sorted_tok[256];
-    local int s_head[256];
+    const int lid  = (int)get_local_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n_sort = (P <= 128) ? 128 : 256;
 
-    for (int i = lid; i < 256; i += 128) {
+    local uint  s_key[256];
+    local int   s_orig_sl[256];
+    local float s_orig_w[256];
+    local int   s_sorted_eid[256];
+    local int   s_sorted_sl[256];
+    local int   s_sorted_tok[256];
+    local int   s_grp_first[257];
+    local int   s_sg_own[8];
+    local int   s_gsum0[8];
+    local int   s_gsum1[8];
+
+    int my_owned = 0;
+    for (int i = lid; i < n_sort; i += 128) {
         int sl = -1;
-        int eid = 0x7FFFFFFF;
+        uint key = 0xFFFFFFFFu;
+        float w = 0.0f;
         if (i < P) {
             const int e = topk_ids[i];
+            w = topk_w[i];
             if (e >= 0 && e < E) {
                 const int lsl = e2local[e];
                 if (lsl >= 0) {
                     sl = moe_base_slot + lsl;
-                    eid = e;
+                    key = (((uint)e) << 8) | (uint)i;
+                    ++my_owned;
                 }
             }
         }
-        s_eid[i] = eid;
-        s_sl[i] = sl;
+        s_key[i] = key;
+        s_orig_sl[i] = sl;
+        s_orig_w[i] = w;
     }
+    const int sg_o = sub_group_reduce_add(my_owned);
+    if (lane == 0) s_sg_own[sg] = sg_o;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     int owned_cnt = 0;
-    for (int p = 0; p < P; ++p) {
-        owned_cnt += (s_sl[p] >= 0) ? 1 : 0;
-    }
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) owned_cnt += s_sg_own[s];
 
-    for (int i = lid; i < P; i += 128) {
-        const int sl = s_sl[i];
-        if (sl >= 0) {
-            const int my_eid = s_eid[i];
-            int rank = 0;
-            for (int p = 0; p < P; ++p) {
-                const int pe = s_eid[p];
-                if (pe < my_eid || (pe == my_eid && p < i)) ++rank;
+    // Parallel stable bitonic sort on packed key = (eid << 8) | orig_idx (0xFFFFFFFFu sentinel).
+    if (n_sort == 128) {
+        uint v = s_key[lid];
+        for (int k = 2; k <= 128; k <<= 1) {
+            const bool asc = ((lid & k) == 0);
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                uint pv;
+                if (j < 16) {
+                    pv = sub_group_shuffle_xor(v, (uint)j);
+                } else {
+                    s_key[lid] = v;
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    pv = s_key[lid ^ j];
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+                const bool is_lo = ((lid & j) == 0);
+                v = (is_lo == asc) ? min(v, pv) : max(v, pv);
             }
-            const int t = i / top_k;
-            out_tok[rank] = t;
-            out_pw[rank] = topk_w[i];
-            out_slot[rank] = sl;
-            sorted_eid[rank] = my_eid;
-            sorted_sl[rank] = sl;
-            sorted_tok[rank] = t;
         }
-    }
-    for (int i = lid; i < P; i += 128) {
-        if (i >= owned_cnt) {
-            out_tok[i] = 0;
-            out_pw[i] = 0.0f;
-            out_slot[i] = -1;
-            sorted_eid[i] = -1;
-            sorted_sl[i] = -1;
-            sorted_tok[i] = -1;
+        if (lid < P) {
+            if (lid < owned_cnt) {
+                const int eid  = (int)(v >> 8);
+                const int orig = (int)(v & 0xFFu);
+                const int t    = orig / top_k;
+                const int sl   = s_orig_sl[orig];
+                out_tok[lid] = t;
+                out_pw[lid] = s_orig_w[orig];
+                out_slot[lid] = sl;
+                s_sorted_eid[lid] = eid;
+                s_sorted_sl[lid] = sl;
+                s_sorted_tok[lid] = t;
+            } else {
+                out_tok[lid] = 0;
+                out_pw[lid] = 0.0f;
+                out_slot[lid] = -1;
+                s_sorted_eid[lid] = -1;
+                s_sorted_sl[lid] = -1;
+                s_sorted_tok[lid] = -1;
+            }
+        }
+    } else {
+        for (int k = 2; k <= 256; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int low_mask = j - 1;
+                const int a = ((lid & ~low_mask) << 1) | (lid & low_mask);
+                const int b = a | j;
+                const uint va = s_key[a];
+                const uint vb = s_key[b];
+                const bool asc = ((a & k) == 0);
+                if ((va > vb) == asc) {
+                    s_key[a] = vb;
+                    s_key[b] = va;
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        for (int rank = lid; rank < P; rank += 128) {
+            if (rank < owned_cnt) {
+                const uint v   = s_key[rank];
+                const int eid  = (int)(v >> 8);
+                const int orig = (int)(v & 0xFFu);
+                const int t    = orig / top_k;
+                const int sl   = s_orig_sl[orig];
+                out_tok[rank] = t;
+                out_pw[rank] = s_orig_w[orig];
+                out_slot[rank] = sl;
+                s_sorted_eid[rank] = eid;
+                s_sorted_sl[rank] = sl;
+                s_sorted_tok[rank] = t;
+            } else {
+                out_tok[rank] = 0;
+                out_pw[rank] = 0.0f;
+                out_slot[rank] = -1;
+                s_sorted_eid[rank] = -1;
+                s_sorted_sl[rank] = -1;
+                s_sorted_tok[rank] = -1;
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (int i = lid; i < 256; i += 128) {
-        int h = 0;
-        if (i < owned_cnt) {
-            h = (i == 0 || sorted_eid[i] != sorted_eid[i - 1]) ? 1 : 0;
-        }
-        s_head[i] = h;
-    }
+    // Parallel O(1) group head detection + subgroup exclusive prefix sum across [0..255].
+    const int h0 = (lid < owned_cnt && (lid == 0 || s_sorted_eid[lid] != s_sorted_eid[lid - 1])) ? 1 : 0;
+    const int exc0 = sub_group_scan_exclusive_add(h0);
+    const int tot0 = sub_group_broadcast(exc0 + h0, 15);
+    if (lane == 0) s_gsum0[sg] = tot0;
+
+    const int i1 = lid + 128;
+    const int h1 = (i1 < owned_cnt && s_sorted_eid[i1] != s_sorted_eid[i1 - 1]) ? 1 : 0;
+    const int exc1 = sub_group_scan_exclusive_add(h1);
+    const int tot1 = sub_group_broadcast(exc1 + h1, 15);
+    if (lane == 0) s_gsum1[sg] = tot1;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    int ng = 0;
-    for (int p = 0; p < owned_cnt; ++p) ng += s_head[p];
+    int off0 = 0, ng0 = 0, off1 = 0, ng1 = 0;
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (s < sg) {
+            off0 += s_gsum0[s];
+            off1 += s_gsum1[s];
+        }
+        ng0 += s_gsum0[s];
+        ng1 += s_gsum1[s];
+    }
+    const int ng = ng0 + ng1;
+    if (h0 != 0) s_grp_first[off0 + exc0] = lid;
+    if (h1 != 0) s_grp_first[ng0 + off1 + exc1] = i1;
+    if (lid == 0) s_grp_first[ng] = owned_cnt;
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (int i = lid; i < P; i += 128) {
-        if (i < owned_cnt && s_head[i] != 0) {
-            int g_idx = 0;
-            for (int p = 0; p < i; ++p) g_idx += s_head[p];
-            int end = i + 1;
-            const int eid = sorted_eid[i];
-            while (end < owned_cnt && sorted_eid[end] == eid) ++end;
-            out_grp[3 * g_idx + 0] = sorted_sl[i];
-            out_grp[3 * g_idx + 1] = i;
-            out_grp[3 * g_idx + 2] = end - i;
+    for (int g = lid; g < P; g += 128) {
+        if (g < ng) {
+            const int first = s_grp_first[g];
+            const int cnt = s_grp_first[g + 1] - first;
+            out_grp[3 * g + 0] = s_sorted_sl[first];
+            out_grp[3 * g + 1] = first;
+            out_grp[3 * g + 2] = cnt;
+        } else {
+            out_grp[3 * g + 0] = -1;
+            out_grp[3 * g + 1] = 0;
+            out_grp[3 * g + 2] = 0;
         }
     }
-    for (int i = lid; i < P; i += 128) {
-        if (i >= ng) {
-            out_grp[3 * i + 0] = -1;
-            out_grp[3 * i + 1] = 0;
-            out_grp[3 * i + 2] = 0;
-        }
-    }
 
-    if (lid < M) {
-        int j = 0;
-        for (int p = 0; p < owned_cnt; ++p) {
-            if (sorted_tok[p] == lid && j < top_k) {
-                out_ord[lid * top_k + j++] = p;
+    // Parallel 1-SG-per-token sorted rank gather (8 tokens simultaneously in <= 8 iterations!).
+    for (int t = sg; t < M; t += 8) {
+        int j_base = 0;
+        for (int p0 = 0; p0 < owned_cnt; p0 += 16) {
+            const int p = p0 + lane;
+            const int match = (p < owned_cnt && s_sorted_tok[p] == t) ? 1 : 0;
+            const int off = sub_group_scan_exclusive_add(match);
+            if (match != 0 && (j_base + off) < top_k) {
+                out_ord[t * top_k + j_base + off] = p;
             }
+            j_base += sub_group_broadcast(off + match, 15);
         }
-        for (; j < top_k; ++j) {
-            out_ord[lid * top_k + j] = -1;
+        for (int j = j_base + lane; j < top_k; j += 16) {
+            out_ord[t * top_k + j] = -1;
         }
     }
 }

@@ -2531,7 +2531,8 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
 
     // 7. V up-projection (pure W_v with nope_dim=0) * sigmoid(gate) -> o_proj (+ optional TP=2 P2P AllReduce)
     const int zero_nope_dim = 0;
-    if (M > 16) {
+    static const bool no_mla_out_xmx = env_flag_on("XE_HY41_NO_MLA_OUT_XMX");
+    if (M > 16 || (!no_mla_out_xmx && M >= 4 && k_mla_out_gate_xmx_ != nullptr)) {
         l0_.launch(k_mla_out_gate_xmx_,
                    (uint32_t)((cfg_.v_head_dim + 63) / 64), (uint32_t)((M + 31) / 32), (uint32_t)n_heads,
                    128, 1, 1,

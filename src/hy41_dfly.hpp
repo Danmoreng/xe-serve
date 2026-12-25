@@ -257,6 +257,7 @@ private:
     // Modules & kernels
     ze_module_handle_t mod_dfly_ = nullptr;
     ze_module_handle_t mod_hy41_128_ = nullptr;
+    ze_module_handle_t mod_hy41_xmx_ = nullptr;
     ze_module_handle_t mod_glm5_ = nullptr;
     ze_module_handle_t mod_mg_ = nullptr;
     ze_module_handle_t mod_mg_128_ = nullptr;
@@ -290,6 +291,7 @@ private:
     ze_kernel_handle_t k_mla_attn_h1_single_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_reduce_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_ = nullptr;
+    ze_kernel_handle_t k_mla_out_gate_xmx_ = nullptr;
     ze_kernel_handle_t k_fp8_linear_ = nullptr;
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_linear_ = nullptr;

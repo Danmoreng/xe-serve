@@ -297,7 +297,12 @@ void Hy41DflyDrafter::free_all() noexcept {
 void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     mod_dfly_ = l0_.load_module(kernel_dir, "hy41_dfly_ops");
     mod_hy41_128_ = l0_.load_module(kernel_dir, "hy41_ops_decode128");
-    mod_glm5_ = l0_.load_module(kernel_dir, "glm5_next_ops");
+    mod_hy41_xmx_ = l0_.load_module(kernel_dir, "hy41_xmx_ops");
+    try {
+        mod_glm5_ = l0_.load_module(kernel_dir, "glm5_next_ops_decode128");
+    } catch (...) {
+        mod_glm5_ = l0_.load_module(kernel_dir, "glm5_next_ops");
+    }
     mod_mg_ = l0_.load_module(kernel_dir, "muse_glimmer_ops");
     mod_xe2_ = l0_.load_module(kernel_dir, "xe2_ops");
 
@@ -312,7 +317,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
         }
     }
 
-    // All 16 DFly2.1 kernels in hy41_dfly_ops.cl
+    // All 18 DFly2.1 kernels in hy41_dfly_ops.cl
     k_embed_block_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_embed_block_bf16");
     k_fuse012_prep_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fuse012_prep_bf16");
     k_fuse012_apply_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fuse012_apply_bf16");
@@ -341,6 +346,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_mla_attn_h1_single_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_attn_h1_single_dynpos_bf16");
     k_mla_attn_g8_reduce_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_reduce_bf16");
     k_mla_out_gate_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_out_gate_bf16");
+    k_mla_out_gate_xmx_ = l0_.try_get_kernel(mod_hy41_xmx_, "hy41_mla_out_gate_xmx_bf16");
     k_fp8_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_fp8_b128_linear_bf16");
     k_fp8_xmx_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16");
     k_bf16_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_linear_bf16");
@@ -938,9 +944,18 @@ void Hy41DflyDrafter::run_layer(int layer_idx,
     }
 
     const int zero_nope_dim = 0;
-    l0_.launch(k_mla_out_gate_, (uint32_t)((cfg_.v_head_dim + 7) / 8), (uint32_t)(B * n_heads), 1, 128, 1, 1,
-               d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
-               B, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
+    static const bool no_dfly_xmx = env_flag_on("XE_HY41_NO_DFLY_XMX");
+    if (B >= 4 && k_mla_out_gate_xmx_ != nullptr && !no_dfly_xmx) {
+        l0_.launch(k_mla_out_gate_xmx_,
+                   (uint32_t)((cfg_.v_head_dim + 63) / 64), (uint32_t)((B + 31) / 32), (uint32_t)n_heads,
+                   128, 1, 1,
+                   d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
+                   B, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
+    } else {
+        l0_.launch(k_mla_out_gate_, (uint32_t)((cfg_.v_head_dim + 7) / 8), (uint32_t)(B * n_heads), 1, 128, 1, 1,
+                   d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
+                   B, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
+    }
     launch_linear(lw.o_proj, d_attn_out_, d_sub_out_, B);
 
     if (tp_size_ > 1) {
