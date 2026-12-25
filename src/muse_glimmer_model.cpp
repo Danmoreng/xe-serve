@@ -1335,6 +1335,13 @@ struct MuseGlimmerModel::Impl {
     int tp_max_rows = 0;
     size_t tp_slot_bytes = 0;
     size_t tp_pack_local_bytes = 0;
+    // Per-epoch-slot recv size. The recv slab is double-buffered by allreduce epoch
+    // (ep & 1). Each epoch slot must hold the LARGEST wire format — the INT8 BCS pack
+    // is align16(rows*H) int8 bytes + rows*4 per-row float scales (H = 6656, so
+    // 6660 * rows, ~half of tp_slot_bytes = 13312 * rows), so the bf16 payload
+    // (tp_slot_bytes) is the binding size. tp_epoch_bytes rounds that up to a
+    // 64 KiB boundary for CCS tail headroom (see init_tp2_buffers).
+    size_t tp_epoch_bytes = 0;
     uint64_t tp_ar_seq = 0;
 
     // PP P2P handoff (2 double-buffered slots for async pipelined prefill + single-slot decode)
@@ -2023,17 +2030,34 @@ struct MuseGlimmerModel::Impl {
         if (opt.tp_peer->p2p && !rt->has_copy_engine()) rt->init_copy_engine(10);
         tp_max_rows = std::max(kMaxVerify, prefill_chunk_cap);
         tp_slot_bytes = (size_t)tp_max_rows * (size_t)cfg.hidden_size * sizeof(uint16_t);
-        void* recv_slab = rt->alloc_device_peer(2 * tp_slot_bytes, 4096);
+        // Per-epoch-slot size: the bf16 payload (tp_slot_bytes = rows * H * 2) is
+        // the binding wire format. The INT8 BCS pack is align16(rows*H) int8 bytes
+        // + rows*4 per-row float scales (6660 * rows for H = 6656, ~half of
+        // tp_slot_bytes), so max(tp_slot_bytes, pack_b_full) == tp_slot_bytes for
+        // every row count. The 64 KiB round-up is pure CCS tail headroom
+        // (intel-xpu gotchas: exact-sized dynamic buffers trigger intermittent
+        // `EngineClass: 5 ccs` page faults when the write length lands within
+        // ~a page of a GPU page boundary). It is NOT a no-op: the default caps
+        // (2048/4096) happen to be exact 64 KiB multiples, but
+        // XE_MG_PREFILL_CHUNK accepts any 64..4096, and a non-multiple cap
+        // (e.g. 1000 rows -> 13,312,000 bytes) would otherwise leave the slot
+        // tail unpadded. The fail-closed check in tp2_allreduce_inplace guards
+        // any future format that outgrows the slot.
+        const size_t sc_per_row = std::max<size_t>(
+            sizeof(float), ((size_t)cfg.hidden_size / 128ULL + 1ULL) * sizeof(uint16_t));
+        const size_t pack_b_g128 = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 63ULL) & ~63ULL) +
+                                   (size_t)tp_max_rows * sc_per_row + 512ULL;
+        const size_t pack_b_full = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 15ULL) & ~15ULL) +
+                                    (size_t)tp_max_rows * sizeof(float);
+        const size_t pack_b_max = std::max(pack_b_full, pack_b_g128);
+        tp_epoch_bytes = ((std::max(tp_slot_bytes, pack_b_max) + (64ULL << 10) - 1) & ~((64ULL << 10) - 1));
+        void* recv_slab = rt->alloc_device_peer(2 * tp_epoch_bytes, 4096);
         tp_recv_dev[0] = recv_slab;
-        tp_recv_dev[1] = static_cast<uint8_t*>(recv_slab) + tp_slot_bytes;
+        tp_recv_dev[1] = static_cast<uint8_t*>(recv_slab) + tp_epoch_bytes;
         void* host_slab = nullptr;
         if (opt.tp_peer->p2p) {
-            const size_t sc_per_row = std::max<size_t>(
-                sizeof(float), ((size_t)cfg.hidden_size / 128ULL + 1ULL) * sizeof(uint16_t));
-            const size_t pack_b = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 63ULL) & ~63ULL) +
-                                  (size_t)tp_max_rows * sc_per_row + 512ULL;
-            tp_pack_local_bytes = pack_b;
-            tp_pack_local_dev = rt->alloc_device_peer(pack_b, 4096);
+            tp_pack_local_bytes = pack_b_max;
+            tp_pack_local_dev = rt->alloc_device_peer(pack_b_max, 4096);
             tp_flags_dev      = rt->alloc_device_peer(64, 64);
             tp_sync_dev       = rt->alloc_device_peer(256, 64);
             tp_peer_bufs_dev  = rt->alloc_device_peer(2 * sizeof(uint64_t), 64);
@@ -2041,12 +2065,16 @@ struct MuseGlimmerModel::Impl {
             rt->memset_zero(tp_flags_dev, 64);
             rt->memset_zero(tp_sync_dev, 256);
         } else {
-            host_slab = rt->alloc_host(2 * tp_slot_bytes);
+            // Non-P2P relay moves bf16 only (bytes = nr * D * 2 <= tp_slot_bytes),
+            // but the host slab must use the same per-epoch stride as the device
+            // recv slab and tp_peer_host[] (tp_epoch_bytes), or odd epochs read
+            // past the slab end / from the wrong offset.
+            host_slab = rt->alloc_host(2 * tp_epoch_bytes);
             tp_host_buf[0] = host_slab;
-            tp_host_buf[1] = static_cast<uint8_t*>(host_slab) + tp_slot_bytes;
+            tp_host_buf[1] = static_cast<uint8_t*>(host_slab) + tp_epoch_bytes;
         }
         opt.tp_peer->publish_rank(opt.tp_rank, recv_slab, tp_flags_dev, host_slab,
-                                  tp_slot_bytes, tp_max_rows,
+                                  2 * tp_epoch_bytes, tp_max_rows,
                                   (size_t)tp_max_rows * (size_t)cfg.hidden_size, opt.tp_size);
     }
 
@@ -2056,7 +2084,7 @@ struct MuseGlimmerModel::Impl {
         if (opt.tp_peer->p2p) {
             void* pr = opt.tp_peer->rank_recv[peer];
             tp_peer_recv[0] = pr;
-            tp_peer_recv[1] = static_cast<uint8_t*>(pr) + tp_slot_bytes;
+            tp_peer_recv[1] = static_cast<uint8_t*>(pr) + tp_epoch_bytes;
             const uint64_t bufs[2] = {
                 reinterpret_cast<uint64_t>(opt.tp_peer->rank_recv[0]),
                 reinterpret_cast<uint64_t>(opt.tp_peer->rank_recv[1])
@@ -2073,7 +2101,7 @@ struct MuseGlimmerModel::Impl {
             }
             for (int r = 0; r < 2; ++r) {
                 ze_check(zeContextMakeMemoryResident(rt->context_, rt->device_,
-                                                     opt.tp_peer->rank_recv[r], 2 * tp_slot_bytes),
+                                                     opt.tp_peer->rank_recv[r], 2 * tp_epoch_bytes),
                          "zeContextMakeMemoryResident(mg_tp_recv)");
                 ze_check(zeContextMakeMemoryResident(rt->context_, rt->device_,
                                                      opt.tp_peer->rank_flags[r], 64),
@@ -2082,7 +2110,7 @@ struct MuseGlimmerModel::Impl {
         } else {
             void* ph = opt.tp_peer->rank_host[peer];
             tp_peer_host[0] = ph;
-            tp_peer_host[1] = static_cast<uint8_t*>(ph) + tp_slot_bytes;
+            tp_peer_host[1] = static_cast<uint8_t*>(ph) + tp_epoch_bytes;
         }
         opt.tp_peer->mark_linked(opt.tp_rank);
     }
@@ -2093,7 +2121,10 @@ struct MuseGlimmerModel::Impl {
             // Fast path M <= 16: single-kernel zero-host-sync GPU P2P BF16 AllReduce (0 rt->sync(), 0 host_barrier!).
             if (M <= kMaxVerify && (D % 8) == 0) {
                 ++tp_ar_seq;
-                const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
+                // Epoch-slot stride must match the recv region layout (tp_epoch_bytes
+                // per slot, not tp_slot_bytes) so the kernel's slot_off = slot*slot_stride
+                // lands inside the double-buffered region.
+                const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                 rt->launch(k_tp2_ar_p2p_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
                            local_dev, tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
                            opt.tp_rank, M, D, slot_bf16_stride);
@@ -2112,7 +2143,11 @@ struct MuseGlimmerModel::Impl {
                 const int slot = (int)(ep & 1ULL);
                 if (use_g128) {
                     const size_t pb = (size_t)nr * (size_t)D + (size_t)nr * (size_t)(D / 128) * sizeof(uint16_t);
-                    if (bcs_ok && pb <= tp_pack_local_bytes && pb <= tp_slot_bytes) {
+                    if (pb > tp_epoch_bytes) {
+                        throw std::runtime_error("Fail-closed: TP i8_g128 pack exceeds epoch slot (" +
+                                                 std::to_string(pb) + " > " + std::to_string(tp_epoch_bytes) + ")");
+                    }
+                    if (bcs_ok && pb <= tp_pack_local_bytes && pb <= tp_epoch_bytes) {
                         ze_event_handle_t ev0 = rt->copy_event(0);
                         ze_event_handle_t ev_done = rt->copy_event(4);
                         rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
@@ -2133,6 +2168,13 @@ struct MuseGlimmerModel::Impl {
                     rt->launch(k_tp2_ar_unpack_add_i8_g128, (uint32_t)nr, 1, 1, 256, 1, 1,
                                src, tp_recv_dev[slot], nr, D);
                 } else if (use_i8) {
+                    const size_t packed_bytes = ((((size_t)nr * (size_t)D) + 15ULL) & ~15ULL) +
+                                                (size_t)nr * sizeof(float);
+                    // Fail-closed (contracts §3): the packed shard must fit the epoch slot.
+                    if (packed_bytes > tp_epoch_bytes) {
+                        throw std::runtime_error("Fail-closed: TP i8 pack exceeds epoch slot (" +
+                                                 std::to_string(packed_bytes) + " > " + std::to_string(tp_epoch_bytes) + ")");
+                    }
                     rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
                                src, tp_peer_recv[slot], nr, D);
                     rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
@@ -4129,7 +4171,7 @@ struct MuseGlimmerModel::Impl {
                 h_i8_valid = false;
             } else if (tp_can_fuse && !next_mlp_i8) {
                 if (!recording) ++tp_ar_seq;
-                const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
+                const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                 if (can_fuse_mlp_rot && !use_tp_wire_i8 && k_tp2_ar_p2p_post_pre_norm_exl3_rot_asum != nullptr) {
                     const auto& pg = lw.mlp_gate.exl3_parts[0];
                     const auto& pu = lw.mlp_up.exl3_parts[0];
@@ -4328,7 +4370,7 @@ struct MuseGlimmerModel::Impl {
                                                (D <= 8192) && ((D % 128) == 0) && can_exl3_quad_qkvg(next_lw);
                 if (tp_can_fuse && !next_qkv_i8) {
                     if (!recording) ++tp_ar_seq;
-                    const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
+                    const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                     if (can_fuse_qkvg_rot && !use_tp_wire_i8 && k_tp2_ar_p2p_post_pre_norm_exl3_rot_asum != nullptr) {
                         rt->launch(k_tp2_ar_p2p_post_pre_norm_exl3_rot_asum, (uint32_t)M, 1, 1, 512, 1, 1,
                                    d_sub_out, d_res, lw.post_ffn_ln, next_lw.input_ln, d_h,
@@ -4378,7 +4420,7 @@ struct MuseGlimmerModel::Impl {
             } else {
                 if (tp_can_fuse && le == cfg.num_hidden_layers && final_norm != nullptr) {
                     if (!recording) ++tp_ar_seq;
-                    const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
+                    const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                     ze_kernel_handle_t k_ar_fuse = (use_tp_wire_i8 && k_tp2_ar_p2p_i8_g32_post_pre_norm)
                                                        ? k_tp2_ar_p2p_i8_g32_post_pre_norm
                                                        : k_tp2_ar_p2p_post_pre_norm;
