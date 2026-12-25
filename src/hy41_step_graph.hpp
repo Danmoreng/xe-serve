@@ -7,7 +7,9 @@
 
 #include "env_flag.hpp"
 #include "hy41_tp.hpp"
+#ifndef XE_HY41_STEP_GRAPH_NO_L0
 #include "l0_runtime.hpp"
+#endif
 #include "spin_wait.hpp"
 
 #include <atomic>
@@ -99,6 +101,7 @@ struct Hy41StepGraphKeyHash {
     }
 };
 
+#ifndef XE_HY41_STEP_GRAPH_NO_L0
 // RAII cache of Level-Zero recorded command lists + pinned Host USM `Hy41StepMeta`.
 class Hy41StepGraphCache {
 public:
@@ -292,6 +295,7 @@ private:
     uint64_t misses_ = 0;
     uint64_t records_ = 0;
 };
+#endif  // XE_HY41_STEP_GRAPH_NO_L0
 
 // 2-phase TP=2 graph recording & replay coordinator.
 // Prevents the classic TP=2 P2P graph-record deadlock where Rank 0 replays a cached graph containing
@@ -314,6 +318,7 @@ public:
     void set_comm(Hy41TpComm* comm) noexcept { comm_ = comm; }
 
     void reset_abort() noexcept {
+        arrived_.store(0, std::memory_order_seq_cst);
         abort_.store(false, std::memory_order_seq_cst);
     }
 
@@ -363,6 +368,7 @@ public:
         }
     }
 
+#ifndef XE_HY41_STEP_GRAPH_NO_L0
     // Complete 2-phase record-or-lookup + simultaneous replay helper.
     // On tp_size <= 1, skips host barriers entirely.
     template <class RecordFn>
@@ -402,6 +408,7 @@ public:
         }
         return g;
     }
+#endif  // XE_HY41_STEP_GRAPH_NO_L0
 
 private:
     Hy41TpComm* comm_ = nullptr;

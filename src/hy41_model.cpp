@@ -39,7 +39,7 @@ static constexpr int kHy41MaxVerifyK = 16;
 
 Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::string& kernel_dir,
                        const Hy41Options& opt)
-    : l0_(l0), model_dir_(model_dir), opt_(opt), tp_comm_(opt.tp_comm) {
+    : l0_(l0), model_dir_(model_dir), opt_(opt), tp_comm_(opt.tp_comm), tp_graph_coord_(opt.tp_graph_coord) {
     cfg_ = Hy41Config::from_file(model_dir + "/config.json");
     tp_plan_ = Hy41TpPlan::build(cfg_, opt_.tp_rank, opt_.tp_size);
     max_seq_ = std::min(opt_.max_seq > 0 ? opt_.max_seq : 32768, cfg_.max_position_embeddings);
@@ -55,22 +55,33 @@ Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::s
     }
 
     load_kernels(kernel_dir);
+    target_graph_.init(l0_, !opt_.no_graph);
 
     SafetensorsStore store;
     store.open_dir(model_dir);
 
     load_weights(store);
 
-    // Load DFly2.1 built-in drafter before MoE tier auto-sizing so VRAM accounting includes DFly2.1 (~1.0 GiB).
+    // Load DFly2.1 built-in drafter before MoE tier auto-sizing so VRAM accounting includes DFly2.1 (~0.65-1.0 GiB).
     // Supports bundled drafter tensors or an external sidecar directory via XE_HY41_DFLY_DIR (for community EXL3 repos).
+    // On TP=2 with P2P, shards DFly2.1 across both GPUs (~650 MiB/GPU, 2x BW) unless XE_HY41_NO_DFLY_TP2=1.
     const char* dfly_dir_env = std::getenv("XE_HY41_DFLY_DIR");
     const bool has_dfly_sidecar = (dfly_dir_env != nullptr && dfly_dir_env[0] != '\0');
+    const bool dfly_tp2 = (tp_plan_.tp_size == 2 && tp_comm_ != nullptr && tp_comm_->p2p_enabled() &&
+                           !env_flag_on("XE_HY41_NO_DFLY_TP2"));
     if (opt_.enable_dfly && (cfg_.dfly.enabled || has_dfly_sidecar) &&
-        is_first_stage() && is_last_stage() && tp_plan_.tp_rank == 0) {
+        is_first_stage() && is_last_stage() && (tp_plan_.tp_rank == 0 || dfly_tp2)) {
         try {
             Hy41DflyOptions dopt;
             dopt.use_graph = !opt_.no_graph;
             dopt.offload_lm_head_host = env_flag_on("XE_HY41_DFLY_HOST_LMHEAD");
+            if (dfly_tp2) {
+                dopt.tp_rank = tp_plan_.tp_rank;
+                dopt.tp_size = 2;
+                dopt.tp_comm = tp_comm_;
+                dopt.tp_state = &tp_state_;
+                dopt.tp_graph_coord = tp_graph_coord_;
+            }
             if (has_dfly_sidecar && !store.has("draft_model.fc.weight")) {
                 const Hy41Config dcfg = Hy41Config::from_file(std::string(dfly_dir_env) + "/config.json");
                 SafetensorsStore dstore;
@@ -102,11 +113,13 @@ Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::s
     }
 
     std::fprintf(stderr,
-                 "[Hy4.1] rank=%d/%d stage=[%d..%d) ready: max_seq=%d int8_dense=%d dfly=%d exl3=%.1f "
-                 "vram_slots=%d host_slots=%d bcs=%d\n",
+                 "[Hy4.1] rank=%d/%d stage=[%d..%d) ready: max_seq=%d int8_dense=%d dfly=%d(tp=%d) exl3=%.1f "
+                 "vram_slots=%d host_slots=%d bcs=%d graph=%d\n",
                  tp_plan_.tp_rank, tp_plan_.tp_size, layer_start_, layer_end_, max_seq_,
-                 opt_.int8_dense ? 1 : 0, has_dfly() ? 1 : 0, exl3_moe_active_ ? exl3_det_.expert_bpw : 0.0,
-                 vram_slots_, host_lru_ ? host_lru_->slots() : 0, bcs_mover_.active() ? 1 : 0);
+                 opt_.int8_dense ? 1 : 0, has_dfly() ? 1 : 0, has_dfly() ? dfly_->tp_size() : 0,
+                 exl3_moe_active_ ? exl3_det_.expert_bpw : 0.0,
+                 vram_slots_, host_lru_ ? host_lru_->slots() : 0, bcs_mover_.active() ? 1 : 0,
+                 target_graph_.enabled() ? 1 : 0);
 }
 
 Hy41Engine::~Hy41Engine() {
@@ -160,6 +173,7 @@ void Hy41Engine::free_all() {
         if (exl3_bcs_bank1_live_) { l0_.event_host_sync(l0_.copy_event(3)); exl3_bcs_bank1_live_ = false; }
         if (exl3_demote_live_) { l0_.event_host_sync(l0_.copy_event(1)); exl3_demote_live_ = false; }
     }
+    target_graph_.destroy();
     dfly_.reset();
     exl3_scratch_.reset();
     exl3_k_.reset();
@@ -312,9 +326,14 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_add_bf16_ = l0_.get_kernel(mod_hy41_128_, "hy41_add_bf16");
     k_f32_to_bf16_ = l0_.get_kernel(mod_hy41_128_, "hy41_f32_to_bf16");
 
-    // Wave-2 128-GRF fused bridge, coalesced W_k^T MLA+RoPE, KV norm+RoPE+store, SG16 top-K & dynpos kernels
+    // Wave-2/3 128-GRF fused & split multi-WG bridges, coalesced W_k^T MLA+RoPE, KV norm+RoPE+store, fast top-K & dynpos kernels
     k_post_norm_ihc_bridge_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_post_norm_ihc_bridge_bf16");
     k_tp2_ar_post_ihc_pre_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_tp2_ar_post_ihc_pre_bf16");
+    k_post_norm_ihc_expand_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_post_norm_ihc_expand_bf16");
+    k_tp2_ar_post_expand_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_tp2_ar_post_expand_bf16");
+    k_ihc_dot_multiwg_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_ihc_dot_multiwg_f32");
+    k_ihc_reduce_collapse_rmsnorm_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_ihc_reduce_collapse_rmsnorm_bf16");
+    k_rmsnorm_at_pos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_rmsnorm_at_pos_bf16");
     k_rope_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_interleaved_rope_dynpos_bf16");
     k_kv_norm_rope_store_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_bf16");
     k_kv_norm_rope_store_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_dynpos_bf16");
@@ -688,12 +707,16 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
 
     if (is_first_stage()) {
         const char* dfly_env = std::getenv("XE_HY41_DFLY_DIR");
-        const bool need_gpu_embed = opt_.enable_dfly && (cfg_.dfly.enabled || (dfly_env && dfly_env[0] != '\0')) &&
-                                    is_last_stage() && tp_plan_.tp_rank == 0;
+        const bool dfly_tp2 = (tp_plan_.tp_size == 2 && tp_comm_ != nullptr && tp_comm_->p2p_enabled() &&
+                               !env_flag_on("XE_HY41_NO_DFLY_TP2"));
+        const bool need_gpu_embed =
+            (opt_.enable_dfly && (cfg_.dfly.enabled || (dfly_env && dfly_env[0] != '\0')) &&
+             is_last_stage() && (tp_plan_.tp_rank == 0 || dfly_tp2)) ||
+            (is_last_stage() && target_graph_.enabled());
         const bool use_host_embed = (exl3_det_.is_exl3 || env_flag_on("XE_HY41_HOST_EMBED"));
         if (use_host_embed && need_gpu_embed) {
-            // GPU-readable pinned Host USM embed_tokens: zero VRAM (saves 708 MiB on Rank 0 for EXL3 experts!)
-            // while remaining directly readable by both k_embed_ and Hy41DflyDrafter (42 KiB/step = ~1.8 us).
+            // GPU-readable pinned Host USM embed_tokens: zero VRAM (saves 708 MiB/GPU for EXL3 experts!)
+            // while remaining directly readable by k_embed_ (inside L0 graphs) and Hy41DflyDrafter (~1.8 us).
             const auto& etv = store.get("model.embed_tokens.weight");
             h_embed_tokens_pinned_ = l0_.alloc_host(etv.nbytes, 4096);
             store.read_tensor(etv, h_embed_tokens_pinned_);
@@ -703,7 +726,7 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
                 for (size_t i = 0; i < n; ++i) ptr[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(ptr[i]));
             }
             embed_tokens_ = h_embed_tokens_pinned_;
-            std::fprintf(stderr, "[Hy4.1] rank=%d using pinned Host-USM embed_tokens for DFly (saved %.2f GiB VRAM)\n",
+            std::fprintf(stderr, "[Hy4.1] rank=%d using pinned Host-USM embed_tokens (saved %.2f GiB VRAM)\n",
                          tp_plan_.tp_rank, (double)etv.nbytes / (1024.0 * 1024.0 * 1024.0));
         } else if (use_host_embed) {
             const auto& etv = store.get("model.embed_tokens.weight");
@@ -1442,10 +1465,16 @@ void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string&
             bcs_mover_.init(l0_, true, 0);
             bcs_ring_[0].init(l0_, true, 4);
             bcs_ring_[1].init(l0_, true, 8);
-            const int default_cpu_cold = (tp_plan_.tp_size > 1) ? 2 : 3;
+            // GPU BCS1 full-duplex streaming beats CPU AVX2 cold-expert execution on B70 (29.91 vs 27.89 tok/s on 1x)
+            // and guarantees 100% deterministic BF16 hidden states (eliminating EMA-driven k_cpu drift in DFly2.1).
+            // Keep CPU-cold opt-in via XE_HY41_EXL3_CPU_COLD=N (or legacy XE_DSV41_CPU_COLD=N) for low-PCIe hosts.
+            const int default_cpu_cold = 0;
+            const char* hy41_cold_env = std::getenv("XE_HY41_EXL3_CPU_COLD");
             const int parsed_cold = env_flag_on("XE_HY41_NO_CPU_COLD")
                 ? 0
-                : exl3_cpu_cold_parse_max("XE_DSV41_CPU_COLD", std::getenv("XE_DSV41_CPU_COLD"), default_cpu_cold);
+                : (hy41_cold_env != nullptr
+                       ? exl3_cpu_cold_parse_max("XE_HY41_EXL3_CPU_COLD", hy41_cold_env, default_cpu_cold)
+                       : exl3_cpu_cold_parse_max("XE_DSV41_CPU_COLD", std::getenv("XE_DSV41_CPU_COLD"), default_cpu_cold));
             if (parsed_cold > 0 && (Ldim % 128 == 0) && (Idim % 128 == 0)) {
                 const int n_thr = (tp_plan_.tp_size > 1)
                     ? std::max(2, exl3_cpu_cold_default_threads() / tp_plan_.tp_size)
@@ -1999,6 +2028,7 @@ void Hy41Engine::alloc_scratch() {
     d_router_probs_ = alloc_dev((size_t)M * (size_t)cfg_.n_routed_experts * sizeof(float));
     d_router_scores_ = alloc_dev((size_t)M * (size_t)cfg_.n_routed_experts * sizeof(float));
     d_ihc_dots_ = alloc_dev((size_t)M * (size_t)(2 * cfg_.hc_mult + 1) * sizeof(float));
+    d_ihc_part_ = alloc_dev((size_t)M * 32ULL * 9ULL * sizeof(float));
     d_moe_grp_tids_ = alloc_dev((size_t)M * (size_t)cfg_.num_experts_per_tok * sizeof(int32_t));
     d_moe_grp_tw_ = alloc_dev((size_t)M * (size_t)cfg_.num_experts_per_tok * sizeof(float));
 
@@ -2313,6 +2343,10 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
     const int kv_dim = cfg_.kv_latent_dim();
     void* inv_freq = lw.is_swa ? d_inv_freq_swa_ : d_inv_freq_dsa_;
     const bool use_fused_q_absorb = (M <= 16 && k_mla_absorb_q_rope_t_ != nullptr);
+    void* pos_buf = static_cast<void*>(target_graph_.meta());
+    if (!graph_recording_ && target_graph_.meta()) {
+        target_graph_.meta()->pos = start_pos;
+    }
 
     // 1. Q low-rank + Output gate (paired EXL3 sharing input d_norm_) -> norm -> Q up-proj (-> RoPE for prefill)
     launch_linear_pair(lw.q_a_proj, lw.linear_gate, d_norm_, d_q_a_, d_attn_gate_, M);
@@ -2331,7 +2365,11 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
     launch_linear(lw.kv_a_proj_with_mqa, d_norm_, d_kv_a_, M);
     {
         const int ring_cap = lw.is_swa ? swa_ring_cap_ : 0;
-        if (k_kv_norm_rope_store_ != nullptr) {
+        if (graph_recording_ && k_kv_norm_rope_store_dynpos_ != nullptr && pos_buf != nullptr) {
+            l0_.launch(k_kv_norm_rope_store_dynpos_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_kv_a_, lw.kv_a_layernorm, inv_freq, lw.kv_cache, pos_buf,
+                       cfg_.kv_lora_rank, cfg_.qk_rope_head_dim, ring_cap, cfg_.rms_norm_eps);
+        } else if (k_kv_norm_rope_store_ != nullptr) {
             l0_.launch(k_kv_norm_rope_store_, (uint32_t)M, 1, 1, 128, 1, 1,
                        d_kv_a_, lw.kv_a_layernorm, inv_freq, lw.kv_cache, start_pos,
                        cfg_.kv_lora_rank, cfg_.qk_rope_head_dim, ring_cap, cfg_.rms_norm_eps);
@@ -2348,10 +2386,17 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
 
     // 3. Absorb coalesced W_k^T into Q (+ fused Q RoPE when M <= 16!) -> q_full [M, n_heads, 576]
     if (use_fused_q_absorb) {
-        l0_.launch(k_mla_absorb_q_rope_t_,
-                   (uint32_t)((cfg_.kv_lora_rank + 31) / 32), (uint32_t)(M * n_heads), 1, 128, 1, 1,
-                   d_q_b_, lw.kv_b_wk_t, inv_freq, d_q_full_, start_pos, M, n_heads,
-                   cfg_.qk_nope_head_dim, cfg_.qk_rope_head_dim, cfg_.kv_lora_rank);
+        if (graph_recording_ && k_mla_absorb_q_rope_t_dynpos_ != nullptr && pos_buf != nullptr) {
+            l0_.launch(k_mla_absorb_q_rope_t_dynpos_,
+                       (uint32_t)((cfg_.kv_lora_rank + 31) / 32), (uint32_t)(M * n_heads), 1, 128, 1, 1,
+                       d_q_b_, lw.kv_b_wk_t, inv_freq, d_q_full_, pos_buf, M, n_heads,
+                       cfg_.qk_nope_head_dim, cfg_.qk_rope_head_dim, cfg_.kv_lora_rank);
+        } else {
+            l0_.launch(k_mla_absorb_q_rope_t_,
+                       (uint32_t)((cfg_.kv_lora_rank + 31) / 32), (uint32_t)(M * n_heads), 1, 128, 1, 1,
+                       d_q_b_, lw.kv_b_wk_t, inv_freq, d_q_full_, start_pos, M, n_heads,
+                       cfg_.qk_nope_head_dim, cfg_.qk_rope_head_dim, cfg_.kv_lora_rank);
+        }
     } else {
         const int zero_v_dim = 0;
         l0_.launch(k_mla_absorb_q_xmx_,
@@ -2362,27 +2407,34 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
     }
 
     // 5. Compressed Indexer for DSA layers
+    //    `group_keys_cache` is only read once `start_pos + M > cfg_.index_topk`, so pooling is deferred lazily
+    //    until sparse attention actually engages (bit-exact ndiff=0, saves 11 launches/4 tok, 100% L0 graph hit rate!).
     int use_indices = 0;
     if (!lw.is_swa) {
         auto& ix = lw.indexer;
         launch_linear(ix.token_key_proj, d_norm_, d_idx_tk_, M);
-        void* tk_dst = (uint16_t*)ix.token_keys_cache + (size_t)start_pos * (size_t)cfg_.index_head_dim;
-        l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 128, 1, 1,
-                   d_idx_tk_, ix.token_key_norm, tk_dst, cfg_.index_head_dim, cfg_.index_head_dim,
-                   cfg_.index_head_dim, cfg_.rms_norm_eps);
-
-        const int total_complete_groups = (start_pos + M) / cfg_.index_kpool;
-        if (total_complete_groups > ix.pooled_groups) {
-            const int new_g = total_complete_groups - ix.pooled_groups;
-            l0_.launch(k_idx_pool_, (uint32_t)new_g, 1, 1, 128, 1, 1,
-                       ix.token_keys_cache, ix.key_val_proj, ix.key_gate_proj, ix.intra_group_ape,
-                       ix.key_norm, d_inv_freq_dsa_, ix.group_keys_cache,
-                       ix.pooled_groups, cfg_.index_kpool, cfg_.index_head_dim, cfg_.qk_rope_head_dim,
-                       cfg_.rms_norm_eps);
-            ix.pooled_groups = total_complete_groups;
+        if (graph_recording_ && k_rmsnorm_at_pos_ != nullptr && pos_buf != nullptr) {
+            l0_.launch(k_rmsnorm_at_pos_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_idx_tk_, ix.token_key_norm, ix.token_keys_cache, pos_buf,
+                       cfg_.index_head_dim, cfg_.index_head_dim, cfg_.index_head_dim, cfg_.rms_norm_eps);
+        } else {
+            void* tk_dst = (uint16_t*)ix.token_keys_cache + (size_t)start_pos * (size_t)cfg_.index_head_dim;
+            l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_idx_tk_, ix.token_key_norm, tk_dst, cfg_.index_head_dim, cfg_.index_head_dim,
+                       cfg_.index_head_dim, cfg_.rms_norm_eps);
         }
 
         if (start_pos + M > cfg_.index_topk) {
+            const int total_complete_groups = (start_pos + M) / cfg_.index_kpool;
+            if (total_complete_groups > ix.pooled_groups) {
+                const int new_g = total_complete_groups - ix.pooled_groups;
+                l0_.launch(k_idx_pool_, (uint32_t)new_g, 1, 1, 128, 1, 1,
+                           ix.token_keys_cache, ix.key_val_proj, ix.key_gate_proj, ix.intra_group_ape,
+                           ix.key_norm, d_inv_freq_dsa_, ix.group_keys_cache,
+                           ix.pooled_groups, cfg_.index_kpool, cfg_.index_head_dim, cfg_.qk_rope_head_dim,
+                           cfg_.rms_norm_eps);
+                ix.pooled_groups = total_complete_groups;
+            }
             use_indices = 1;
             launch_linear(ix.query_proj, d_q_a_norm_, d_idx_q_, M);
             const int nope_i = cfg_.index_head_dim - cfg_.qk_rope_head_dim;
@@ -2419,20 +2471,36 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
     // 6. Absorbed MLA Attention with Learnable Sink
     const float attn_scale = 1.0f / std::sqrt((float)qk_dim);
     const int ring_cap = lw.is_swa ? swa_ring_cap_ : 0;
+    const int kv_len = start_pos + M;
     if (M > 16) {
         l0_.launch(k_mla_attn_prefill_, (uint32_t)((n_heads + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                    d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
                    start_pos, M, n_heads, cfg_.kv_lora_rank, cfg_.qk_rope_head_dim,
                    ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk, attn_scale);
     } else if (cfg_.kv_lora_rank == 512 && cfg_.qk_rope_head_dim == 64 && (n_heads % 8) == 0) {
-        const int n_splits = lw.is_swa ? 8 : 16;
-        l0_.launch(k_mla_attn_g8_split_, (uint32_t)(n_heads / 8), (uint32_t)n_splits, (uint32_t)M, 128, 1, 1,
-                   d_q_full_, lw.kv_cache, d_idx_table_, d_idx_lens_, d_mla_split_meta_, d_mla_split_acc_,
-                   start_pos, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
-                   n_splits, attn_scale);
-        l0_.launch(k_mla_attn_g8_reduce_, (uint32_t)(M * n_heads), 1, 1, 128, 1, 1,
-                   d_mla_split_meta_, d_mla_split_acc_, lw.learnable_sink, d_attn_latent_,
-                   n_heads, n_splits);
+        if (!use_indices && kv_len <= 128 && k_mla_attn_g8_single_dynpos_ != nullptr && pos_buf != nullptr) {
+            l0_.launch(k_mla_attn_g8_single_dynpos_, (uint32_t)(n_heads / 8), (uint32_t)M, 1, 128, 1, 1,
+                       d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
+                       pos_buf, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
+                       attn_scale);
+        } else {
+            const int n_splits = use_indices ? (lw.is_swa ? 8 : 16)
+                                             : hy41_mla_splits(kv_len, cfg_.index_topk, lw.is_swa);
+            if (graph_recording_ && k_mla_attn_g8_split_dynpos_ != nullptr && pos_buf != nullptr) {
+                l0_.launch(k_mla_attn_g8_split_dynpos_, (uint32_t)(n_heads / 8), (uint32_t)n_splits, (uint32_t)M, 128, 1, 1,
+                           d_q_full_, lw.kv_cache, d_idx_table_, d_idx_lens_, d_mla_split_meta_, d_mla_split_acc_,
+                           pos_buf, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
+                           n_splits, attn_scale);
+            } else {
+                l0_.launch(k_mla_attn_g8_split_, (uint32_t)(n_heads / 8), (uint32_t)n_splits, (uint32_t)M, 128, 1, 1,
+                           d_q_full_, lw.kv_cache, d_idx_table_, d_idx_lens_, d_mla_split_meta_, d_mla_split_acc_,
+                           start_pos, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
+                           n_splits, attn_scale);
+            }
+            l0_.launch(k_mla_attn_g8_reduce_, (uint32_t)(M * n_heads), 1, 1, 128, 1, 1,
+                       d_mla_split_meta_, d_mla_split_acc_, lw.learnable_sink, d_attn_latent_,
+                       n_heads, n_splits);
+        }
     } else {
         l0_.launch(k_mla_attn_, (uint32_t)(M * n_heads), 1, 1, 128, 1, 1,
                    d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
@@ -2481,13 +2549,13 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
     const uint64_t sb = is_hi ? exl3_hi_slot_bytes_ : expert_slot_bytes_;
     const auto& off = is_hi ? exl3_hi_slab_off_ : exl3_slab_off_;
 
-    // 1. Router top-16 (zero-barrier SG16 fast top-K when available) + fused latent down_proj + shared expert
+    // 1. Router top-16 (128-WI 8-SG 4-reg parallel top-K) + fused latent down_proj + shared expert
     if (k_router_logits_ && (k_router_topk_fast_sg16_ || k_router_topk_fast_)) {
         l0_.launch(k_router_logits_, (uint32_t)((E + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                    d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                    M, H, E);
         if (k_router_topk_fast_sg16_ && E <= 512 && top_k <= 16) {
-            l0_.launch(k_router_topk_fast_sg16_, (uint32_t)M, 1, 1, 16, 1, 1,
+            l0_.launch(k_router_topk_fast_sg16_, (uint32_t)M, 1, 1, 128, 1, 1,
                        d_router_probs_, d_router_scores_, d_moe_topk_ids_, d_moe_topk_w_,
                        E, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
         } else {
@@ -3433,8 +3501,8 @@ void Hy41Engine::run_moe(int layer_idx, int M, bool skip_allreduce) {
             l0_.launch(k_router_logits_, (uint32_t)((cfg_.n_routed_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, cfg_.n_routed_experts);
-            if (k_router_topk_fast_sg16_) {
-                l0_.launch(k_router_topk_fast_sg16_, (uint32_t)M, 1, 1, 16, 1, 1,
+            if (k_router_topk_fast_sg16_ && cfg_.n_routed_experts <= 512 && top_k <= 16) {
+                l0_.launch(k_router_topk_fast_sg16_, (uint32_t)M, 1, 1, 128, 1, 1,
                            d_router_probs_, d_router_scores_, d_moe_topk_ids_, d_moe_topk_w_,
                            cfg_.n_routed_experts, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
             } else {
@@ -3663,8 +3731,8 @@ void Hy41Engine::run_moe(int layer_idx, int M, bool skip_allreduce) {
         l0_.launch(k_router_logits_, (uint32_t)((cfg_.n_routed_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                    d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                    M, H, cfg_.n_routed_experts);
-        if (k_router_topk_fast_sg16_) {
-            l0_.launch(k_router_topk_fast_sg16_, (uint32_t)M, 1, 1, 16, 1, 1,
+        if (k_router_topk_fast_sg16_ && cfg_.n_routed_experts <= 512 && top_k <= 16) {
+            l0_.launch(k_router_topk_fast_sg16_, (uint32_t)M, 1, 1, 128, 1, 1,
                        d_router_probs_, d_router_scores_, d_moe_topk_ids_, d_moe_topk_w_,
                        cfg_.n_routed_experts, top_k, cfg_.routed_scaling_factor, cfg_.norm_topk_prob ? 1 : 0);
         } else {
@@ -4041,13 +4109,47 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
     const auto& lw = layers_[(size_t)layer_idx];
     const auto& tsp = tp_plan_.layers[(size_t)layer_idx];
     const int H = cfg_.hidden_size;
+    const bool engram_active = (!opt_.disable_engram && engram_store_ != nullptr);
 
-    if (lw.engram_idx >= 0 && !opt_.disable_engram) {
+    if (lw.engram_idx >= 0 && engram_active) {
         run_engram(layer_idx, M, tok_ids, engram_rows);
         pre_norm_ready = false;
     }
 
-    auto launch_ihc_collapse = [&](const Hy41HcWeights& hc) {
+    static const bool no_bridge = env_flag_on("XE_HY41_NO_BRIDGE");
+    static const bool force_fused_bridge = []() {
+        const char* v = std::getenv("XE_HY41_BRIDGE_MODE");
+        return v != nullptr && std::strcmp(v, "fused") == 0;
+    }();
+    const bool ihc_dims_ok = (H > 0 && H <= 4096 && (H & 7) == 0 && cfg_.hc_mult > 0 && cfg_.hc_mult <= 4);
+    const int n_ihc_parts = std::min(32, std::max(1, ((cfg_.hc_mult * H) / 8 + 63) / 64));
+    const bool can_split_bridge = !no_bridge && !force_fused_bridge && ihc_dims_ok &&
+                                  k_post_norm_ihc_expand_ != nullptr &&
+                                  k_ihc_dot_multiwg_ != nullptr &&
+                                  k_ihc_reduce_collapse_rmsnorm_ != nullptr &&
+                                  d_ihc_part_ != nullptr;
+    const bool can_tp2_split = can_split_bridge && tp_plan_.tp_size > 1 && tp_comm_ &&
+                               tp_comm_->p2p_enabled() && M <= kHy41TpSmallMaxRows &&
+                               k_tp2_ar_post_expand_ != nullptr;
+    const bool can_fused_bridge = !no_bridge && !can_split_bridge && ihc_dims_ok &&
+                                  k_post_norm_ihc_bridge_ != nullptr && d_post_alt_ != nullptr;
+    const bool can_tp2_fused = can_fused_bridge && tp_plan_.tp_size > 1 && tp_comm_ &&
+                               tp_comm_->p2p_enabled() && M <= kHy41TpSmallMaxRows &&
+                               k_tp2_ar_post_ihc_pre_ != nullptr;
+    const bool skip_ar = can_tp2_split || can_tp2_fused;
+    const int slot_stride = skip_ar ? static_cast<int>(tp_state_.slot_bytes / sizeof(uint16_t)) : 0;
+    void* const null_ptr = nullptr;
+
+    auto launch_ihc_collapse_norm = [&](const Hy41HcWeights& hc, void* pre_norm_w, void* norm_out) {
+        if (can_split_bridge) {
+            l0_.launch(k_ihc_dot_multiwg_, (uint32_t)n_ihc_parts, (uint32_t)M, 1, 64, 1, 1,
+                       d_streams_, hc.fn, d_ihc_part_, H, cfg_.hc_mult, n_ihc_parts);
+            l0_.launch(k_ihc_reduce_collapse_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_streams_, d_ihc_part_, hc.base, hc.scale, d_post_, null_ptr,
+                       pre_norm_w, norm_out, H, cfg_.hc_mult, n_ihc_parts,
+                       cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+            return;
+        }
         if (k_ihc_dot_ && k_ihc_apply_) {
             l0_.launch(k_ihc_dot_, (uint32_t)(2 * cfg_.hc_mult), (uint32_t)M, 1, 128, 1, 1,
                        d_streams_, hc.fn, d_ihc_dots_, H, cfg_.hc_mult);
@@ -4059,29 +4161,32 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
                        d_streams_, hc.fn, hc.base, hc.scale, d_post_, d_collapsed_,
                        H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
         }
+        l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 128, 1, 1,
+                   d_collapsed_, pre_norm_w, norm_out, H, H, H, cfg_.rms_norm_eps);
     };
-
-    static const bool no_bridge = env_flag_on("XE_HY41_NO_BRIDGE");
-    const bool can_bridge = !no_bridge && H > 0 && H <= 4096 && (H & 7) == 0 &&
-                            cfg_.hc_mult > 0 && cfg_.hc_mult <= 4 &&
-                            k_post_norm_ihc_bridge_ != nullptr && d_post_alt_ != nullptr;
-    const bool can_tp2_bridge = can_bridge && tp_plan_.tp_size > 1 && tp_comm_ &&
-                                tp_comm_->p2p_enabled() && M <= kHy41TpSmallMaxRows &&
-                                k_tp2_ar_post_ihc_pre_ != nullptr;
-    const int slot_stride = can_tp2_bridge ? static_cast<int>(tp_state_.slot_bytes / sizeof(uint16_t)) : 0;
-    void* const null_ptr = nullptr;
 
     // Attention sub-layer
     if (!pre_norm_ready) {
-        launch_ihc_collapse(lw.hc_attn);
-        l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 128, 1, 1,
-                   d_collapsed_, lw.input_layernorm, d_norm_, H, H, H, cfg_.rms_norm_eps);
+        launch_ihc_collapse_norm(lw.hc_attn, lw.input_layernorm, d_norm_);
     }
 
-    run_attention(layer_idx, M, start_pos, /*skip_allreduce=*/can_tp2_bridge);
+    run_attention(layer_idx, M, start_pos, /*skip_allreduce=*/skip_ar);
 
     // Bridge 1: (TP2 P2P AllReduce +) post_proj_norm + iHC expand + MLP iHC collapse + post_attention_layernorm
-    if (can_tp2_bridge) {
+    if (can_tp2_split) {
+        ++tp_state_.seq;
+        l0_.launch(k_tp2_ar_post_expand_, (uint32_t)M, 1, 1, 256, 1, 1,
+                   d_sub_out_, tp_state_.peer_bufs_dev, tp_state_.peer_flags_dev, tp_state_.sync_dev,
+                   tp_plan_.tp_rank, slot_stride,
+                   lw.post_proj_norm, d_post_, d_streams_,
+                   H, cfg_.hc_mult, cfg_.rms_norm_eps);
+        launch_ihc_collapse_norm(lw.hc_mlp, lw.post_attention_layernorm, d_norm_);
+    } else if (can_split_bridge) {
+        l0_.launch(k_post_norm_ihc_expand_, (uint32_t)M, 1, 1, 256, 1, 1,
+                   d_sub_out_, lw.post_proj_norm, d_post_, d_streams_,
+                   H, cfg_.hc_mult, cfg_.rms_norm_eps);
+        launch_ihc_collapse_norm(lw.hc_mlp, lw.post_attention_layernorm, d_norm_);
+    } else if (can_tp2_fused) {
         ++tp_state_.seq;
         l0_.launch(k_tp2_ar_post_ihc_pre_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_sub_out_, tp_state_.peer_bufs_dev, tp_state_.peer_flags_dev, tp_state_.sync_dev,
@@ -4091,7 +4196,7 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
                    null_ptr, lw.post_attention_layernorm, d_norm_,
                    H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
         std::swap(d_post_, d_post_alt_);
-    } else if (can_bridge) {
+    } else if (can_fused_bridge) {
         l0_.launch(k_post_norm_ihc_bridge_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_sub_out_, lw.post_proj_norm, d_post_, d_streams_,
                    lw.hc_mlp.fn, lw.hc_mlp.base, lw.hc_mlp.scale, d_post_alt_,
@@ -4106,9 +4211,7 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
             l0_.launch(k_ihc_expand_, (uint32_t)((tot + 127) / 128), 1, 1, 128, 1, 1,
                        d_post_, d_sub_norm_, d_streams_, H, cfg_.hc_mult, M);
         }
-        launch_ihc_collapse(lw.hc_mlp);
-        l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 128, 1, 1,
-                   d_collapsed_, lw.post_attention_layernorm, d_norm_, H, H, H, cfg_.rms_norm_eps);
+        launch_ihc_collapse_norm(lw.hc_mlp, lw.post_attention_layernorm, d_norm_);
     }
 
     // MLP sub-layer
@@ -4118,44 +4221,63 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
         l0_.launch(k_swiglu_, (uint32_t)((tot + 127) / 128), 1, 1, 128, 1, 1,
                    d_dense_g_, d_dense_u_, d_dense_act_, tot);
         launch_linear(lw.dense_down, d_dense_act_, d_sub_out_, M);
-        if (!can_tp2_bridge && tp_plan_.tp_size > 1 && tp_comm_) {
+        if (!skip_ar && tp_plan_.tp_size > 1 && tp_comm_) {
             tp_comm_->allreduce_bf16_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H,
                                         k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_);
         }
     } else {
-        run_moe(layer_idx, M, /*skip_allreduce=*/can_tp2_bridge);
+        run_moe(layer_idx, M, /*skip_allreduce=*/skip_ar);
     }
 
     // Bridge 2: (TP2 P2P AllReduce +) post_mlp_norm + iHC expand (+ next layer Attn iHC collapse + input_layernorm!)
     const bool fuse_next = (out_next_pre_norm_ready != nullptr) &&
                            (layer_idx + 1 < layer_end_) &&
-                           (layers_[(size_t)(layer_idx + 1)].engram_idx < 0 || opt_.disable_engram);
-    void* next_fn = fuse_next ? layers_[(size_t)(layer_idx + 1)].hc_attn.fn : null_ptr;
-    void* next_base = fuse_next ? layers_[(size_t)(layer_idx + 1)].hc_attn.base : null_ptr;
-    void* next_scale = fuse_next ? layers_[(size_t)(layer_idx + 1)].hc_attn.scale : null_ptr;
-    void* next_pre_w = fuse_next ? layers_[(size_t)(layer_idx + 1)].input_layernorm : null_ptr;
-    void* next_post_out = fuse_next ? d_post_alt_ : null_ptr;
-    void* next_x_out = fuse_next ? d_norm_ : null_ptr;
+                           (layers_[(size_t)(layer_idx + 1)].engram_idx < 0 || !engram_active);
 
-    if (can_tp2_bridge) {
+    if (can_tp2_split) {
         ++tp_state_.seq;
-        l0_.launch(k_tp2_ar_post_ihc_pre_, (uint32_t)M, 1, 1, 256, 1, 1,
+        l0_.launch(k_tp2_ar_post_expand_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_sub_out_, tp_state_.peer_bufs_dev, tp_state_.peer_flags_dev, tp_state_.sync_dev,
                    tp_plan_.tp_rank, slot_stride,
                    lw.post_mlp_norm, d_post_, d_streams_,
-                   next_fn, next_base, next_scale, next_post_out,
-                   null_ptr, next_pre_w, next_x_out,
-                   H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+                   H, cfg_.hc_mult, cfg_.rms_norm_eps);
         if (fuse_next) {
-            std::swap(d_post_, d_post_alt_);
+            const auto& nlw = layers_[(size_t)(layer_idx + 1)];
+            launch_ihc_collapse_norm(nlw.hc_attn, nlw.input_layernorm, d_norm_);
             *out_next_pre_norm_ready = true;
         }
-    } else if (can_bridge) {
-        l0_.launch(k_post_norm_ihc_bridge_, (uint32_t)M, 1, 1, 256, 1, 1,
+    } else if (can_split_bridge) {
+        l0_.launch(k_post_norm_ihc_expand_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_sub_out_, lw.post_mlp_norm, d_post_, d_streams_,
-                   next_fn, next_base, next_scale, next_post_out,
-                   null_ptr, next_pre_w, next_x_out,
-                   H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+                   H, cfg_.hc_mult, cfg_.rms_norm_eps);
+        if (fuse_next) {
+            const auto& nlw = layers_[(size_t)(layer_idx + 1)];
+            launch_ihc_collapse_norm(nlw.hc_attn, nlw.input_layernorm, d_norm_);
+            *out_next_pre_norm_ready = true;
+        }
+    } else if (can_tp2_fused || can_fused_bridge) {
+        void* next_fn = fuse_next ? layers_[(size_t)(layer_idx + 1)].hc_attn.fn : null_ptr;
+        void* next_base = fuse_next ? layers_[(size_t)(layer_idx + 1)].hc_attn.base : null_ptr;
+        void* next_scale = fuse_next ? layers_[(size_t)(layer_idx + 1)].hc_attn.scale : null_ptr;
+        void* next_pre_w = fuse_next ? layers_[(size_t)(layer_idx + 1)].input_layernorm : null_ptr;
+        void* next_post_out = fuse_next ? d_post_alt_ : null_ptr;
+        void* next_x_out = fuse_next ? d_norm_ : null_ptr;
+        if (can_tp2_fused) {
+            ++tp_state_.seq;
+            l0_.launch(k_tp2_ar_post_ihc_pre_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_sub_out_, tp_state_.peer_bufs_dev, tp_state_.peer_flags_dev, tp_state_.sync_dev,
+                       tp_plan_.tp_rank, slot_stride,
+                       lw.post_mlp_norm, d_post_, d_streams_,
+                       next_fn, next_base, next_scale, next_post_out,
+                       null_ptr, next_pre_w, next_x_out,
+                       H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+        } else {
+            l0_.launch(k_post_norm_ihc_bridge_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_sub_out_, lw.post_mlp_norm, d_post_, d_streams_,
+                       next_fn, next_base, next_scale, next_post_out,
+                       null_ptr, next_pre_w, next_x_out,
+                       H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps, cfg_.hc_magnitude);
+        }
         if (fuse_next) {
             std::swap(d_post_, d_post_alt_);
             *out_next_pre_norm_ready = true;
@@ -4263,11 +4385,106 @@ int Hy41Engine::sample_from_logits(const SamplingParams& sp, std::mt19937& rng, 
     return sampler.sample_one(logits.data(), V, sp);
 }
 
+bool Hy41Engine::can_use_target_graph(int M, int cur_pos, bool sample_last) const noexcept {
+    (void)sample_last;
+    if (!target_graph_.enabled()) return false;
+    if (!is_first_stage() || !is_last_stage()) return false;
+    if (M <= 0 || M > 16 || M > kHy41MaxVerifyK) return false;
+    if (M * cfg_.num_experts_per_tok > 256) return false;
+    if (embed_tokens_ == nullptr) return false;
+    if (!opt_.disable_engram && engram_store_ != nullptr) return false;
+    if (cur_pos + M > cfg_.index_topk) return false;
+    if (tp_plan_.tp_size > 1 && (!tp_comm_ || !tp_comm_->p2p_enabled())) return false;
+    if (env_flag_on("XE_HY41_PROFILE")) return false;
+    // Require Wave-3A split bridge (zero d_post_ swap) or no bridge; Wave-2 fused bridge swaps d_post_ 83x (odd).
+    const char* bmode = std::getenv("XE_HY41_BRIDGE_MODE");
+    const bool forced_fused = (bmode != nullptr && std::strcmp(bmode, "fused") == 0);
+    if (forced_fused && !env_flag_on("XE_HY41_NO_BRIDGE")) return false;
+    if (!k_kv_norm_rope_store_dynpos_ || !k_mla_absorb_q_rope_t_dynpos_ ||
+        !k_rmsnorm_at_pos_ || !k_mla_attn_g8_single_dynpos_ || !k_mla_attn_g8_split_dynpos_) {
+        return false;
+    }
+    if (!(cfg_.kv_lora_rank == 512 && cfg_.qk_rope_head_dim == 64)) return false;
+    // Require 100% VRAM-resident EXL3 MoE with zero host syncs (symmetric across TP ranks).
+    if (!opt_.moe_hot_profile.empty()) return false;
+    if (exl3_slab_active_) {
+        if (host_lru_ != nullptr || k_exl3_plan_slab_small_ == nullptr) return false;
+    } else if (exl3_moe_active_) {
+        if (M > kHy41Exl3MaxSmallM) return false;
+        for (int L = layer_start_; L < layer_end_; ++L) {
+            if (layers_[(size_t)L].is_moe && !layers_[(size_t)L].exl3_moe.valid()) return false;
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
 int Hy41Engine::run_stage_chunk(const int32_t* cur_toks, const uint16_t* in_streams_host,
                                 uint16_t* out_streams_host, int chunk, int cur_pos, bool sample_last,
                                 const SamplingParams& sp, std::mt19937& rng, std::vector<float>* out_logits) {
     const int H = cfg_.hidden_size;
     const size_t stream_bytes = (size_t)chunk * (size_t)cfg_.hc_mult * (size_t)H * sizeof(uint16_t);
+
+    if (can_use_target_graph(chunk, cur_pos, sample_last)) {
+        Hy41StepMeta* meta = target_graph_.meta();
+        const int kv_len = cur_pos + chunk;
+        const int n_splits = hy41_mla_splits(kv_len, cfg_.index_topk, /*is_swa=*/false);
+        meta->pos = cur_pos;
+        meta->kv_len = kv_len;
+        meta->n_splits = n_splits;
+        meta->commit_row = chunk - 1;
+        std::memcpy(meta->tok_ids, cur_toks, (size_t)chunk * sizeof(int32_t));
+
+        Hy41StepGraphKey key;
+        key.M = chunk;
+        key.kv_bucket = hy41_kv_bucket(kv_len, cfg_.index_topk);
+        key.n_splits = n_splits;
+        key.lm_head = sample_last;
+        key.verify = false;
+        key.all_vram = true;
+        key.layout_gen = target_graph_.layout_gen();
+
+        Hy41TpGraphCoordinator local_coord(tp_comm_);
+        Hy41TpGraphCoordinator& coord = tp_graph_coord_ ? *tp_graph_coord_ : local_coord;
+        coord.record_and_replay(
+            target_graph_, key, tp_plan_.tp_size,
+            [&] {
+                struct RecordGuard {
+                    bool& flag;
+                    explicit RecordGuard(bool& f) : flag(f) { flag = true; }
+                    ~RecordGuard() { flag = false; }
+                } rg(graph_recording_);
+                const int emb_tot = chunk * H;
+                l0_.launch(k_embed_, (uint32_t)((emb_tot + 127) / 128), 1, 1, 128, 1, 1,
+                           static_cast<void*>(meta->tok_ids), embed_tokens_, d_streams_, H, cfg_.hc_mult, chunk);
+                bool pre_norm_ready = false;
+                for (int L = layer_start_; L < layer_end_; ++L) {
+                    bool next_ready = false;
+                    run_layer(L, chunk, cur_pos, cur_toks, h_engram_rows_.data(), pre_norm_ready, &next_ready);
+                    pre_norm_ready = next_ready;
+                }
+                if (sample_last) {
+                    void* last_streams = (uint16_t*)d_streams_ + (size_t)(chunk - 1) * (size_t)cfg_.hc_mult * (size_t)H;
+                    l0_.launch(k_ihc_head_, 1, 1, 1, 128, 1, 1,
+                               last_streams, hc_head_.fn, hc_head_.base, hc_head_.scale, d_collapsed_,
+                               H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps);
+                    l0_.launch(k_rmsnorm_, 1, 1, 1, 128, 1, 1,
+                               d_collapsed_, final_norm_, d_norm_, H, H, H, cfg_.rms_norm_eps);
+                    if (dfly_) {
+                        l0_.d2d(d_last_hidden_, d_norm_, (size_t)H * sizeof(uint16_t));
+                    }
+                    launch_lm_head(d_norm_, d_logits_, 1);
+                }
+            },
+            /*sync_imm_first=*/true, /*sync_after_submit=*/true);
+
+        pos_ = cur_pos + chunk;
+        if (sample_last) {
+            return sample_from_logits(sp, rng, out_logits);
+        }
+        return -1;
+    }
 
     engram_prefetch_active_ = false;
     engram_chunk_id_ = 0;
@@ -4462,6 +4679,57 @@ void Hy41Engine::verify_block_forward(const int32_t* block_tokens, int K) {
     const int H = cfg_.hidden_size;
     const int cur_pos = pos_;
 
+    if (can_use_target_graph(K, cur_pos, /*sample_last=*/true)) {
+        Hy41StepMeta* meta = target_graph_.meta();
+        const int kv_len = cur_pos + K;
+        const int n_splits = hy41_mla_splits(kv_len, cfg_.index_topk, /*is_swa=*/false);
+        meta->pos = cur_pos;
+        meta->kv_len = kv_len;
+        meta->n_splits = n_splits;
+        meta->commit_row = K - 1;
+        std::memcpy(meta->tok_ids, block_tokens, (size_t)K * sizeof(int32_t));
+
+        Hy41StepGraphKey key;
+        key.M = K;
+        key.kv_bucket = hy41_kv_bucket(kv_len, cfg_.index_topk);
+        key.n_splits = n_splits;
+        key.lm_head = true;
+        key.verify = true;
+        key.all_vram = true;
+        key.layout_gen = target_graph_.layout_gen();
+
+        Hy41TpGraphCoordinator local_coord(tp_comm_);
+        Hy41TpGraphCoordinator& coord = tp_graph_coord_ ? *tp_graph_coord_ : local_coord;
+        coord.record_and_replay(
+            target_graph_, key, tp_plan_.tp_size,
+            [&] {
+                struct RecordGuard {
+                    bool& flag;
+                    explicit RecordGuard(bool& f) : flag(f) { flag = true; }
+                    ~RecordGuard() { flag = false; }
+                } rg(graph_recording_);
+                const int emb_tot = K * H;
+                l0_.launch(k_embed_, (uint32_t)((emb_tot + 127) / 128), 1, 1, 128, 1, 1,
+                           static_cast<void*>(meta->tok_ids), embed_tokens_, d_streams_, H, cfg_.hc_mult, K);
+                bool pre_norm_ready = false;
+                for (int L = layer_start_; L < layer_end_; ++L) {
+                    bool next_ready = false;
+                    run_layer(L, K, cur_pos, block_tokens, h_engram_rows_.data(), pre_norm_ready, &next_ready);
+                    pre_norm_ready = next_ready;
+                }
+                l0_.launch(k_ihc_head_, (uint32_t)K, 1, 1, 128, 1, 1,
+                           d_streams_, hc_head_.fn, hc_head_.base, hc_head_.scale, d_collapsed_,
+                           H, cfg_.hc_mult, cfg_.rms_norm_eps, cfg_.hc_eps);
+                l0_.launch(k_rmsnorm_, (uint32_t)K, 1, 1, 128, 1, 1,
+                           d_collapsed_, final_norm_, d_norm_, H, H, H, cfg_.rms_norm_eps);
+                launch_lm_head(d_norm_, d_logits_, K);
+            },
+            /*sync_imm_first=*/true, /*sync_after_submit=*/true);
+
+        pos_ = cur_pos + K;
+        return;
+    }
+
     engram_prefetch_active_ = false;
     engram_chunk_id_ = 0;
     const bool external_engram = (external_engram_chunk_id_ > 0);
@@ -4571,7 +4839,7 @@ void Hy41Engine::rollback_to(int new_pos, int commit_row_idx) {
     pos_ = new_pos;
     engram_hash_.truncate_history(new_pos);
     for (auto& lw : layers_) {
-        if (!lw.is_swa) lw.indexer.pooled_groups = new_pos / cfg_.index_kpool;
+        if (!lw.is_swa) lw.indexer.pooled_groups = std::min(lw.indexer.pooled_groups, new_pos / cfg_.index_kpool);
     }
     if (dfly_ && commit_row_idx >= 0) {
         const int H = cfg_.hidden_size;
@@ -4610,6 +4878,8 @@ Hy41TpGroup::Hy41TpGroup(std::array<L0Runtime*, 2> runtimes, const std::string& 
                      L0Runtime::can_access_peer(*runtimes[0], *runtimes[1]) &&
                      L0Runtime::can_access_peer(*runtimes[1], *runtimes[0]);
     comm_ = std::make_unique<Hy41TpComm>(p2p);
+    graph_coord_ = std::make_unique<Hy41TpGraphCoordinator>(comm_.get());
+    const bool dfly_tp2 = p2p && !env_flag_on("XE_HY41_NO_DFLY_TP2");
 
     std::exception_ptr err0, err1;
     auto build_rank = [&](int r, std::exception_ptr& err_out) {
@@ -4618,9 +4888,10 @@ Hy41TpGroup::Hy41TpGroup(std::array<L0Runtime*, 2> runtimes, const std::string& 
             ropt.tp_rank = r;
             ropt.tp_size = 2;
             ropt.tp_comm = comm_.get();
+            ropt.tp_graph_coord = graph_coord_.get();
             ropt.layer_start = 0;
             ropt.layer_end = -1;
-            ropt.enable_dfly = (r == 0) && opt.enable_dfly;
+            ropt.enable_dfly = opt.enable_dfly && (r == 0 || dfly_tp2);
             if (ropt.moe_host_gb > 0.0) ropt.moe_host_gb = opt.moe_host_gb * 0.5;
             ranks_[(size_t)r] = std::make_unique<Hy41Engine>(*runtimes[(size_t)r], model_dir, kernel_dir, ropt);
         } catch (...) {
@@ -4636,8 +4907,10 @@ Hy41TpGroup::Hy41TpGroup(std::array<L0Runtime*, 2> runtimes, const std::string& 
     ranks_[0]->link_tp();
     ranks_[1]->link_tp();
     ranks_[1]->attach_shared_engram(ranks_[0]->engram_store_shared(), ranks_[0]->engram_prefetch_shared());
-    std::fprintf(stderr, "[Hy4.1] TP=2 + EP=2 ready (p2p=%d, dfly=%d, shared_engram=%d)\n",
-                 p2p ? 1 : 0, has_dfly() ? 1 : 0, ranks_[0]->engram_store_shared() ? 1 : 0);
+    std::fprintf(stderr, "[Hy4.1] TP=2 + EP=2 ready (p2p=%d, dfly=%d(tp=%d), shared_engram=%d)\n",
+                 p2p ? 1 : 0, has_dfly() ? 1 : 0,
+                 (has_dfly() && ranks_[1]->has_dfly()) ? 2 : (has_dfly() ? 1 : 0),
+                 ranks_[0]->engram_store_shared() ? 1 : 0);
 
     worker1_ = std::thread([this] { worker_loop(); });
 }
@@ -4680,6 +4953,8 @@ void Hy41TpGroup::worker_loop() {
                 std::mt19937 r1(cmd_seed_);
                 (void)ranks_[1]->run_stage_chunk(cmd_tokens_, nullptr, nullptr, cmd_n_, cmd_cur_pos_,
                                                  cmd_sample_last_, cmd_sp_, r1, nullptr);
+            } else if (cmd == Cmd::ProposeDfly) {
+                (void)ranks_[1]->propose_dfly(cmd_anchor_tok_);
             } else if (cmd == Cmd::Verify) {
                 ranks_[1]->verify_block(cmd_tokens_, cmd_n_, rank1_logits_);
             } else if (cmd == Cmd::VerifyArgmax) {
@@ -4789,6 +5064,22 @@ int Hy41TpGroup::decode_step(int32_t token_id, const SamplingParams& sp, std::mt
 }
 
 std::vector<int32_t> Hy41TpGroup::propose_dfly(int32_t anchor_tok) {
+    if (ranks_[0]->has_dfly() && ranks_[1]->has_dfly() && ranks_[0]->dfly()->tp_size() == 2) {
+        cmd_anchor_tok_ = anchor_tok;
+        dispatch_rank1(Cmd::ProposeDfly);
+        std::vector<int32_t> drafts;
+        std::exception_ptr err0;
+        try {
+            drafts = ranks_[0]->propose_dfly(anchor_tok);
+        } catch (...) {
+            err0 = std::current_exception();
+            comm_->notify_failure();
+        }
+        wait_rank1();
+        if (err0) std::rethrow_exception(err0);
+        if (worker_err_) std::rethrow_exception(worker_err_);
+        return drafts;
+    }
     return ranks_[0]->propose_dfly(anchor_tok);
 }
 

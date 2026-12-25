@@ -8,13 +8,17 @@
 //  4. Exact multi-threaded BF16 AllReduce math & 3-phase adaptive Dekker barrier (plus abort wakeup).
 //  5. Fail-closed validation on bad tp_size / indivisible dimensions.
 
+#define XE_HY41_STEP_GRAPH_NO_L0
+#include "hy41_step_graph.hpp"
 #include "hy41_tp.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 using namespace xe2;
@@ -283,12 +287,155 @@ static void test_l0_p2p_and_host_fallback_paths() {
     }
 }
 
+static void test_step_graph_keys_and_buckets() {
+    // 1. hy41_kv_bucket boundary checks (index_topk = 2048)
+    assert(hy41_kv_bucket(0, 2048) == 0);
+    assert(hy41_kv_bucket(1, 2048) == 0);
+    assert(hy41_kv_bucket(128, 2048) == 0);
+    assert(hy41_kv_bucket(129, 2048) == 1);
+    assert(hy41_kv_bucket(512, 2048) == 1);
+    assert(hy41_kv_bucket(2048, 2048) == 1);
+    assert(hy41_kv_bucket(2049, 2048) == 2);
+    assert(hy41_kv_bucket(32768, 2048) == 2);
+
+    // 2. hy41_mla_splits boundary checks (DSA vs SWA)
+    assert(hy41_mla_splits(1, 2048, false) == 1);
+    assert(hy41_mla_splits(128, 2048, false) == 1);
+    assert(hy41_mla_splits(129, 2048, false) == 4);
+    assert(hy41_mla_splits(512, 2048, false) == 4);
+    assert(hy41_mla_splits(513, 2048, false) == 8);
+    assert(hy41_mla_splits(2048, 2048, false) == 8);
+    assert(hy41_mla_splits(4096, 2048, false) == 8);
+
+    assert(hy41_mla_splits(1, 2048, true) == 1);
+    assert(hy41_mla_splits(128, 2048, true) == 1);
+    assert(hy41_mla_splits(129, 2048, true) == 8);
+    assert(hy41_mla_splits(512, 2048, true) == 8);
+
+    // 3. Hy41StepGraphKey equality & hash distinctness across all control-plane fields
+    std::unordered_set<Hy41StepGraphKey, Hy41StepGraphKeyHash> seen;
+    const int Ms[3] = {1, 8, 9};
+    const int buckets[3] = {0, 1, 2};
+    const int splits[3] = {1, 4, 8};
+    for (int M : Ms) {
+        for (int b : buckets) {
+            for (int s : splits) {
+                for (int lm = 0; lm <= 1; ++lm) {
+                    for (int ver = 0; ver <= 1; ++ver) {
+                        for (int vram = 0; vram <= 1; ++vram) {
+                            for (uint32_t gen = 0; gen <= 1; ++gen) {
+                                Hy41StepGraphKey k;
+                                k.M = M;
+                                k.kv_bucket = b;
+                                k.n_splits = s;
+                                k.lm_head = (lm != 0);
+                                k.verify = (ver != 0);
+                                k.all_vram = (vram != 0);
+                                k.layout_gen = gen;
+                                auto [it, inserted] = seen.insert(k);
+                                assert(inserted);
+                                assert(*it == k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(seen.size() == 3u * 3u * 3u * 2u * 2u * 2u * 2u);
+
+    // 4. Hy41StepMeta ABI runtime sanity
+    Hy41StepMeta meta{};
+    meta.pos = 42;
+    meta.kv_len = 43;
+    meta.n_splits = 1;
+    meta.commit_row = 7;
+    meta.tok_ids[0] = 999;
+    meta.engram_mask[15] = 1;
+    const auto* raw = reinterpret_cast<const int32_t*>(&meta);
+    assert(raw[0] == 42 && raw[1] == 43 && raw[2] == 1 && raw[3] == 7);
+    assert(raw[4] == 999 && raw[35] == 1);
+}
+
+static void test_tp_graph_coordinator_barrier_and_abort() {
+    // 1. Standalone 2-thread multi-round barrier
+    {
+        Hy41TpGraphCoordinator coord(/*comm=*/nullptr, /*spin_us=*/20u, /*yield_us=*/100u);
+        constexpr int kRounds = 16;
+        std::atomic<int> phase_sum{0};
+        auto run_rank = [&](int rank) {
+            for (int r = 0; r < kRounds; ++r) {
+                phase_sum.fetch_add(1, std::memory_order_relaxed);
+                coord.phase1_barrier();
+                // After barrier, both ranks must have incremented phase_sum for this round
+                assert(phase_sum.load(std::memory_order_acquire) >= (r + 1) * 2);
+                coord.phase1_barrier();
+                (void)rank;
+            }
+        };
+        std::thread t0(run_rank, 0);
+        std::thread t1(run_rank, 1);
+        t0.join();
+        t1.join();
+        assert(phase_sum.load() == kRounds * 2);
+    }
+
+    // 2. Standalone abort wakes waiting peer immediately + reset_abort restores barrier
+    {
+        Hy41TpGraphCoordinator coord(/*comm=*/nullptr, /*spin_us=*/20u, /*yield_us=*/100u);
+        std::atomic<bool> caught{false};
+        std::thread waiter([&] {
+            try {
+                coord.phase1_barrier();
+            } catch (const std::runtime_error&) {
+                caught.store(true, std::memory_order_release);
+            }
+        });
+        coord.notify_failure();
+        waiter.join();
+        assert(caught.load(std::memory_order_acquire));
+
+        coord.reset_abort();
+        std::atomic<int> passed{0};
+        std::thread t0([&] { coord.phase1_barrier(); passed.fetch_add(1); });
+        std::thread t1([&] { coord.phase1_barrier(); passed.fetch_add(1); });
+        t0.join();
+        t1.join();
+        assert(passed.load() == 2);
+    }
+
+    // 3. Hy41TpComm-backed coordinator delegates barrier and abort cleanly
+    {
+        Hy41TpComm comm(/*p2p_enabled=*/false, /*spin_us=*/20u, /*yield_us=*/100u);
+        Hy41TpGraphCoordinator coord(&comm);
+        std::thread t0([&] { coord.phase1_barrier(); });
+        std::thread t1([&] { coord.phase1_barrier(); });
+        t0.join();
+        t1.join();
+        assert(comm.barrier_calls() == 1);
+
+        bool caught = false;
+        std::thread waiter([&] {
+            try {
+                coord.phase1_barrier();
+            } catch (const std::runtime_error&) {
+                caught = true;
+            }
+        });
+        coord.notify_failure();
+        waiter.join();
+        assert(caught);
+    }
+}
+
 int main() {
     test_42_layer_sharding_geometry();
     test_expert_partitioning();
     test_allreduce_and_lm_head_gather();
     test_barrier_abort_and_fail_closed();
     test_l0_p2p_and_host_fallback_paths();
+    test_step_graph_keys_and_buckets();
+    test_tp_graph_coordinator_barrier_and_abort();
     std::printf("test_hy41_tp_cpu: ALL PASSED\n");
     return 0;
 }

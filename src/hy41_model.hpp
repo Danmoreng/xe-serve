@@ -20,6 +20,7 @@
 #include "hy41_exl3_runtime.hpp"
 #include "hy41_gpu_route.hpp"
 #include "hy41_moe_async.hpp"
+#include "hy41_step_graph.hpp"
 #include "hy41_tp.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_moe_hot_profile.hpp"
@@ -177,6 +178,7 @@ struct Hy41Options {
     int tp_rank = 0;
     int tp_size = 1;
     Hy41TpComm* tp_comm = nullptr;
+    Hy41TpGraphCoordinator* tp_graph_coord = nullptr;
     std::string moe_hot_profile;    // optional persistent XEH1 hot-expert profile path (--moe-hot-profile)
 };
 
@@ -262,6 +264,7 @@ private:
     void prepare_layer_experts(int moe_layer_idx, const std::vector<int>& unique_eids, uint64_t epoch,
                                std::vector<int>& out_vslots, bool wait_ccs_first);
     void verify_block_forward(const int32_t* block_tokens, int K);
+    bool can_use_target_graph(int M, int cur_pos, bool sample_last) const noexcept;
     int sample_from_logits(const SamplingParams& sp, std::mt19937& rng, std::vector<float>* out_logits);
 
     L0Runtime& l0_;
@@ -270,7 +273,10 @@ private:
     Hy41Options opt_;
     Hy41TpPlan tp_plan_;
     Hy41TpComm* tp_comm_ = nullptr;
+    Hy41TpGraphCoordinator* tp_graph_coord_ = nullptr;
     Hy41TpComm::RankState tp_state_;
+    Hy41StepGraphCache target_graph_;
+    bool graph_recording_ = false;
     int max_seq_ = 32768;
     int max_chunk_ = 256;
     int swa_ring_cap_ = 512;
@@ -290,11 +296,16 @@ private:
 
     ze_kernel_handle_t k_embed_ = nullptr;
     ze_kernel_handle_t k_rmsnorm_ = nullptr;
+    ze_kernel_handle_t k_rmsnorm_at_pos_ = nullptr;
     ze_kernel_handle_t k_ihc_collapse_ = nullptr;
     ze_kernel_handle_t k_ihc_expand_ = nullptr;
     ze_kernel_handle_t k_ihc_head_ = nullptr;
     ze_kernel_handle_t k_post_norm_ihc_bridge_ = nullptr;
     ze_kernel_handle_t k_tp2_ar_post_ihc_pre_ = nullptr;
+    ze_kernel_handle_t k_post_norm_ihc_expand_ = nullptr;
+    ze_kernel_handle_t k_tp2_ar_post_expand_ = nullptr;
+    ze_kernel_handle_t k_ihc_dot_multiwg_ = nullptr;
+    ze_kernel_handle_t k_ihc_reduce_collapse_rmsnorm_ = nullptr;
     ze_kernel_handle_t k_rope_ = nullptr;
     ze_kernel_handle_t k_rope_dynpos_ = nullptr;
     ze_kernel_handle_t k_kv_store_ = nullptr;
@@ -351,6 +362,7 @@ private:
     void* d_router_probs_ = nullptr;     // [M, E] f32
     void* d_router_scores_ = nullptr;    // [M, E] f32
     void* d_ihc_dots_ = nullptr;         // [M, 2*hc_mult + 1] f32
+    void* d_ihc_part_ = nullptr;         // [M, 32, 9] f32 partial reductions for multi-WG iHC dot
 
     // Global weights
     void* embed_tokens_ = nullptr;
@@ -592,12 +604,13 @@ public:
     uint64_t moe_nvme_reads() const;
 
 private:
-    enum class Cmd : int { None = 0, Prefill, Verify, VerifyArgmax, Rollback, Reset, Stop };
+    enum class Cmd : int { None = 0, Prefill, ProposeDfly, Verify, VerifyArgmax, Rollback, Reset, Stop };
     void worker_loop();
     void dispatch_rank1(Cmd cmd);
     void wait_rank1();
 
     std::unique_ptr<Hy41TpComm> comm_;
+    std::unique_ptr<Hy41TpGraphCoordinator> graph_coord_;
     std::array<std::unique_ptr<Hy41Engine>, 2> ranks_;
 
     std::mutex cmd_mu_;
@@ -617,6 +630,7 @@ private:
     bool cmd_sample_last_ = false;
     SamplingParams cmd_sp_{};
     uint32_t cmd_seed_ = 42u;
+    int32_t cmd_anchor_tok_ = 0;
     std::vector<float> rank1_logits_;
     std::array<float, 16> rank1_argmax_vals_{};
     std::array<int32_t, 16> rank1_argmax_ids_{};
