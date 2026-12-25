@@ -44,6 +44,38 @@ inline std::set<std::string> collect_cli_flags(const std::vector<std::string>& a
     return out;
 }
 
+// True only for a bare zero-flag server invocation: `xe-serve serve --model <dir>`
+// with at most transport/auth flags (`--model`, `--port`, `--host`, `--api-key`).
+// Any explicit tuning flag (or `--auto` / `--no-auto`) makes it false, so
+// power users keep exact control while the plain launch maps the host policy.
+inline bool is_bare_serve_command(const std::vector<std::string>& argv) {
+    if (argv.size() < 3 || argv[1] != "serve") return false;
+    bool have_model = false;
+    for (size_t i = 2; i < argv.size(); ++i) {
+        const std::string& a = argv[i];
+        const size_t eq = a.find('=');
+        const std::string flag = eq == std::string::npos ? a : a.substr(0, eq);
+        if (flag == "--model") {
+            std::string val;
+            if (eq != std::string::npos) val = a.substr(eq + 1);
+            else if (i + 1 < argv.size()) val = argv[++i];
+            else return false;
+            if (val.empty() || val.rfind("--", 0) == 0) return false;
+            have_model = true;
+            continue;
+        }
+        if (flag == "--port" || flag == "--host" || flag == "--served-model-name" || flag == "--api-key") {
+            if (eq == std::string::npos) {
+                if (i + 1 >= argv.size()) return false;
+                ++i;
+            }
+            continue;
+        }
+        return false;
+    }
+    return have_model;
+}
+
 inline bool is_placeholder(const std::string& v) {
     return v.size() >= 2 && v.front() == '<' && v.back() == '>';
 }

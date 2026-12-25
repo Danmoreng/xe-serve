@@ -10204,7 +10204,7 @@ static void print_usage() {
         "  xe-serve env <harness|openai> [--port 8000] [--api-key <key>]\n"
         "  xe-serve stop [--port 8000] [--all]\n"
         "  xe-serve addon list | path|install|remove <loop|dflash> [--model <dir>] [--depth 2|3]\n"
-        "  xe-serve [serve] --model <dir> [--auto] [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
+        "  xe-serve [serve] --model <dir> [--auto|--no-auto] [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
@@ -10696,6 +10696,7 @@ static int run_main(int argc, char** original_argv) {
     xe2::mask_secret_argv(argc, original_argv);
     {
         bool want_auto_profile = false;
+        bool no_auto_profile = false;
         std::string auto_model_dir;
         std::vector<std::string> filtered;
         filtered.reserve(argv.size());
@@ -10709,12 +10710,22 @@ static int run_main(int argc, char** original_argv) {
                 want_auto_profile = true;
                 continue;
             }
+            if (argv[i] == "--no-auto") {
+                no_auto_profile = true;
+                continue;
+            }
             if (argv[i] == "--model" && i + 1 < argv.size()) {
                 auto_model_dir = argv[i + 1];
             }
             filtered.push_back(argv[i]);
         }
         argv = std::move(filtered);
+        if (!want_auto_profile && !no_auto_profile && xe2::autoprofile::is_bare_serve_command(argv) &&
+            !auto_model_dir.empty() &&
+            (std::filesystem::exists(auto_model_dir + "/config.json") ||
+             std::filesystem::exists(auto_model_dir + "/params.json"))) {
+            want_auto_profile = true;
+        }
         if (want_auto_profile) {
             const bool has_help = std::any_of(argv.begin() + 1, argv.end(), [](const std::string& s) {
                 return s == "-h" || s == "--help";

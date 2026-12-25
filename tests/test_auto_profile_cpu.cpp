@@ -204,6 +204,22 @@ int main() {
         assert(contains_pair(pp64.applied_args, "--max-seq", "262144"));
     }
 
+    // 8. Bare `serve --model <dir>` applies the same auto plan by default,
+    //    while any explicit tuning flag (or --no-auto) keeps manual control.
+    {
+        assert(is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4"}));
+        assert(is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--port", "8000"}));
+        assert(is_bare_serve_command({"xe-serve", "serve", "--host=127.0.0.1", "--model=/models/qwen4", "--api-key", "k"}));
+        assert(!is_bare_serve_command({"xe-serve", "run", "--model", "/models/qwen4"}));
+        assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--max-seq", "32768"}));
+        assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--auto"}));
+        assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--no-auto"}));
+        assert(!is_bare_serve_command({"xe-serve", "serve", "--model"}));
+        assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "--port", "1"}));
+        assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "/m", "--prompt", "hi"}));
+        assert(!is_bare_serve_command({"xe-serve", "serve", "--port", "8000"}));
+    }
+
     std::printf("test_auto_profile_cpu: ALL PASS\n");
     return 0;
 }

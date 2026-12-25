@@ -1949,6 +1949,33 @@ int main() {
         check(last_priority() == 1.0, "omitted x_priority defaults to 1.0", std::to_string(last_priority()));
     });
 
+    // Built-in chat Web UI: public static page at / and /ui, self-contained (no external requests).
+    with_server(tok, HttpServerConfig{}, [](int port) {
+        for (const char* path : {"/", "/ui"}) {
+            Client c(port);
+            c.send(std::string("GET ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            const std::string r = c.response();
+            check(status_of(r) == "HTTP/1.1 200 OK", std::string("GET ") + path + " serves the chat UI");
+            check(header_of(r, "Content-Type") == "text/html; charset=utf-8", "chat UI is text/html", r);
+            check(has(body_of(r), "xe-serve") && has(body_of(r), "/v1/chat/completions"),
+                  "chat UI contains the app shell and API endpoint");
+            check(!has(body_of(r), "https://") && !has(body_of(r), "http://"),
+                  "chat UI makes no external requests");
+        }
+    });
+    {
+        HttpServerConfig auth_cfg;
+        auth_cfg.api_key = "secret-key";
+        with_server(tok, auth_cfg, [](int port) {
+            Client ui(port);
+            ui.send("GET /ui HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            check(status_of(ui.response()) == "HTTP/1.1 200 OK", "GET /ui stays reachable with api-key (page asks for key)");
+            Client models(port);
+            models.send("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            check(status_of(models.response()) == "HTTP/1.1 401 Unauthorized", "GET /v1/models still requires the API key");
+        });
+    }
+
     if (g_failures) {
         std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);
         return 1;

@@ -18,6 +18,7 @@
 #include "response_history.hpp"
 #include "responses_api.hpp"
 #include "tool_loop_guard.hpp"
+#include "web_ui_asset.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -302,9 +303,15 @@ bool controller_authorized(const HttpRequest& req, const ModelResidency& model) 
 // Cheap read-only routes that a watchdog or a scraper polls. They are answered even while every worker is busy.
 bool is_probe_path(const std::string& path) { return is_health_path(path) || path == "/metrics"; }
 
-// Routes that answer without credentials even when --api-key is set: CORS preflight and the health probe.
+bool is_ui_path(const std::string& path) {
+    return path == "/" || path == "/ui" || path == "/ui/";
+}
+
+// Routes that answer without credentials even when --api-key is set: CORS preflight, the health probe,
+// and the static chat page (whose own API calls still require the key).
 bool is_public_route(const HttpRequest& req) {
-    return req.method == "OPTIONS" || (req.method == "GET" && is_health_path(req.path));
+    return req.method == "OPTIONS" ||
+           (req.method == "GET" && (is_health_path(req.path) || is_ui_path(req.path)));
 }
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
@@ -3053,12 +3060,13 @@ int run_openai_http_server(
               << (cfg.default_max_tokens > 0 ? (" | default_max_tokens=" + std::to_string(cfg.default_max_tokens)) : std::string())
               << " | max_concurrent=" << cfg.max_concurrent
               << " | auth=" << (cfg.api_key.empty() ? "none" : "api-key") << "\n"
-              << "[http] Endpoints: GET /health, GET /metrics, GET /v1/models, GET /v1/capabilities, "
+              << "[http] Web UI: http://" << cfg.host << ":" << cfg.port << "/ui\n"
+              << "[http] Endpoints: GET /ui, GET /health, GET /metrics, GET /v1/models, GET /v1/capabilities, "
                  "POST /tokenize, POST /detokenize, POST /v1/chat/completions, POST /v1/completions, "
                  "POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses\n"
               << std::flush;
     if (!cfg.api_key.empty()) {
-        std::cout << "[http] API key required on all routes except /health (Authorization: Bearer <key> or x-api-key)\n" << std::flush;
+        std::cout << "[http] API key required on all API routes except /health and /ui (Authorization: Bearer <key> or x-api-key)\n" << std::flush;
     } else if (!is_loopback_host(cfg.host)) {
         std::cerr << "[WARNING] --host " << cfg.host << " without --api-key: anyone who can reach port "
                   << cfg.port << " can use this server. Set --api-key <key>, XE_API_KEY, or XE_SERVE_API_KEY.\n";
@@ -3182,6 +3190,12 @@ int run_openai_http_server(
                     metrics->prometheus(response_history.stats(), images,
                                         response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
                                         "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
+                return;
+            }
+
+            if (req.method == "GET" && is_ui_path(req.path)) {
+                reused = send_http_body(cfd, 200, "OK", xe2::kServeChatHtml, cfg.cors_origin,
+                                        "text/html; charset=utf-8", keep_alive) && keep_alive;
                 return;
             }
 

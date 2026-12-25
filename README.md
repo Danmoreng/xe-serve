@@ -49,6 +49,7 @@ git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
 
 # Everyday commands
 xe-serve quickstart                 # detect your Arc GPU + RAM and print download + launch flags
+xe-serve serve --model ~/models/... # zero-flag auto-profiled server + built-in chat UI at /ui
 xe-serve launcher --open            # local Web UI on http://127.0.0.1:8080
 xe-serve run --model ~/models/...   # auto-profile launch (explicit flags override)
 xe-serve update                     # upgrade from source (add --prebuilt for zero-build install)
