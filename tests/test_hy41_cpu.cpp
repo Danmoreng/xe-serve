@@ -301,8 +301,9 @@ static void test_dfly_top64_mass_exact_parity() {
 
 static void test_dfly_backoff_k7_policy() {
     const SpecBackoffConfig cfg = hy41_dfly_backoff_config(/*strict_override=*/false);
-    assert(cfg.collapse_rate <= 0.05 + 1e-9);
-    assert(cfg.recover_rate <= 0.10 + 1e-9);
+    assert(cfg.collapse_rate <= 0.11 + 1e-9);
+    assert(cfg.recover_rate <= 0.14 + 1e-9);
+    assert(cfg.zero_streak_limit == 4);
     assert(cfg.max_cool == 8);
 
     // Sustained 1/7 (14.3% -> 2.0 tok/step) must NEVER trigger low-EMA collapse under K=7 policy
@@ -313,8 +314,8 @@ static void test_dfly_backoff_k7_policy() {
     }
     assert(!bo.blocked());
 
-    // After 6 consecutive 0/7 rounds, enters cooldown, ticks 2 steps, then a single 1/7 probe recovers!
-    for (int i = 0; i < 6; ++i) bo.on_round(7, 0);
+    // After 4 consecutive 0/7 rounds, enters cooldown, ticks 2 steps, then a single 1/7 probe recovers!
+    for (int i = 0; i < 4; ++i) bo.on_round(7, 0);
     assert(bo.blocked());
     assert(bo.choose_k(7) == 0);
     while (bo.blocked()) bo.tick();

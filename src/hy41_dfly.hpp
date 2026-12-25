@@ -97,21 +97,22 @@ struct Hy41DflyOptions {
 };
 #endif
 
-// DFly2.1 K=7 adaptive backoff config: on K=7 (1 verify pass = 8 tokens ~= 1.25-1.35x serial cost),
-// even 1/7 accepted (rate = 0.143 -> 2.0 tok/step) already beats serial. Default SpecBackoffConfig
-// (recover_rate=0.25, collapse_rate=0.12, max_cool=32) starved DFly2.1 on 58% of T>0 tokens.
-// Escape hatch: XE_HY41_DFLY_STRICT_BACKOFF=1 restores SpecBackoffConfig::default_config().
+// DFly2.1 K=7 adaptive backoff config calibrated to measured M=8 verify (~30 ms) vs M=1 (~17.2 ms)
+// break-even (~1.74 tok/step = 10.6% accept): collapse_rate=0.11 stops wasting verify rounds on
+// low-acceptance creative spans while recover_rate=0.14 (1/7 = 14.3%) & max_cool=8 (vs legacy 32)
+// recover immediately once structured/high-acceptance tokens return.
+// Escape hatch: XE_HY41_DFLY_STRICT_BACKOFF=1 restores SpecAdaptiveBackoff::default_config().
 inline SpecBackoffConfig hy41_dfly_backoff_config(bool strict_override = false) {
     if (strict_override || env_flag_on("XE_HY41_DFLY_STRICT_BACKOFF")) {
         return SpecAdaptiveBackoff::default_config();
     }
     SpecBackoffConfig cfg = SpecAdaptiveBackoff::default_config();
-    cfg.zero_streak_limit = 6;
+    cfg.zero_streak_limit = 4;
     cfg.first_cool = 2;
     cfg.max_cool = 8;
-    cfg.min_window_rounds = 12;
-    cfg.collapse_rate = 0.05;
-    cfg.recover_rate = 0.10;
+    cfg.min_window_rounds = 10;
+    cfg.collapse_rate = 0.11;
+    cfg.recover_rate = 0.14;
     cfg.ema_alpha = 0.20;
     return cfg;
 }
