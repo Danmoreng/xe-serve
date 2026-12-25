@@ -1253,6 +1253,9 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_fp8_xmx_gemm = nullptr;
     ze_kernel_handle_t k_fp8_dequant_bf16 = nullptr;
     ze_kernel_handle_t k_fp8_dequant_bf16_t = nullptr;
+    ze_kernel_handle_t k_act_bf16_to_i8_g128 = nullptr;
+    ze_kernel_handle_t k_fp8_dequant_i8_g128_t = nullptr;
+    ze_kernel_handle_t k_i8_xmx_gemm_nt_g128 = nullptr;
     ze_kernel_handle_t k_moe_gather_bf16 = nullptr;
     ze_kernel_handle_t k_moe_gather_bf16_dyn = nullptr;
     ze_kernel_handle_t k_bf16_gemv = nullptr;
@@ -1362,6 +1365,7 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_x3_dec[2] = {nullptr, nullptr};  // [w1, w2]
     ze_kernel_handle_t k_x3_pre[2] = {nullptr, nullptr};
     ze_kernel_handle_t k_x3_pre_raw[2] = {nullptr, nullptr};
+    ze_kernel_handle_t k_x3_pre_i8[2] = {nullptr, nullptr};
     void* s_x3_ids = nullptr;       // [2 * (moe_subset_pairs_cap + 16)] I32: slot of every sorted pair, then the tile count
     void* s_x3_asum = nullptr;      // [moe_subset_pairs_cap + 16] FP32: exact FP16 row sum for raw_t256 MoE prefill
     int32_t* x3_ids_pinned = nullptr;  // [2 banks][x3_ids_cap] I32 host staging, one bank per bank of tile descriptors
@@ -1369,16 +1373,23 @@ struct NemoChonkModel::Impl {
     void* x3_dec_dev = nullptr;     // [2 waves][x3_wave_ints()] I32: pair slots, then the expert groups
     int32_t* x3_dec_pinned = nullptr;
     void* x3_dec_a = nullptr;       // [x3_dec_pairs, L] FP16 rotated decode input
-    ze_kernel_handle_t k_x3_plan_small = nullptr, k_x3_pair_slots = nullptr, k_x3_expert_rot = nullptr;  // resident experts
-    ze_kernel_handle_t k_x3_expert_rot_asum = nullptr;
+    ze_kernel_handle_t k_x3_plan_small = nullptr, k_x3_plan_m16 = nullptr, k_x3_pair_slots = nullptr;
+    ze_kernel_handle_t k_x3_expert_rot = nullptr, k_x3_expert_rot_asum = nullptr, k_x3_expert_rot_i8 = nullptr;
     static constexpr int kX3DecPairs = 64;
     static constexpr int kX3DecInts = 4 * kX3DecPairs;
     static constexpr int kX3MaxPairs = 16 * 16;
     int x3_dec_pairs = kX3DecPairs;
     bool x3_wide_verify = false;
-    int x3_wave_ints() const { return (x3_wide_verify ? 5 : 4) * x3_dec_pairs; }
+    int x3_wave_ints() const { return 5 * x3_dec_pairs; }
     bool x3_verify_batch(int M) const {
         return x3_wide_verify && slot_step && M > kNemoChonkRowChunk && M <= opt.verify_rows;
+    }
+    bool x3_can_resident_small(int M) const {
+        const int TK = cfg.num_experts_per_tok;
+        const int P = M * TK;
+        if (!k_x3_plan_small || !k_x3_expert_rot || M < 1 || TK > 16 || P > x3_dec_pairs) return false;
+        if (M <= 8) return P <= (k_x3_plan_m16 ? 128 : 64);
+        return (M <= 16) && (P <= 256) && (k_x3_plan_m16 != nullptr);
     }
 
     const void* x3_suh(int proj) const { return proj ? tier.w2s_slab : tier.w1s_slab; }
@@ -1446,31 +1457,40 @@ struct NemoChonkModel::Impl {
 
     bool x3_has_resident_kernels() const { return k_x3_plan_small && k_x3_pair_slots && k_x3_expert_rot; }
 
-    // Resident experts (one slab per layer), M <= 4: the GPU plans the expert groups, so the step has no host round trip
+    // Resident experts (one slab per layer), M <= 16: the GPU plans the expert groups, so the step has no host round trip
     // and can be recorded. Same projections and group order as x3_run_wave.
     void x3_run_resident_small(const MoeLayerWeights& moe, int M, int layer_tag) {
         const int E = moe.local_E, TK = cfg.num_experts_per_tok, L = cfg.expert_latent_dim, I = cfg.expert_hidden_dim, P = M * TK;
-        if (P > kX3DecPairs || M > 8 || TK > 16) throw std::runtime_error("NemoChonk EXL3: too many decode pairs");
+        if (!x3_can_resident_small(M)) throw std::runtime_error("NemoChonk EXL3: too many decode pairs");
         void* none = nullptr;
+        const int hi = (M > 8) ? 1 : 0;
+        const int id_words = (P + 15) & ~15;
         // One row with every expert on this GPU needs no plan: the slot is the expert id and every pair its own group.
         const bool plan = M > 1 || E != cfg.num_experts;
         void* ids = plan ? x3_dec_dev : s_moe_ids;
-        void* grp = plan ? static_cast<uint8_t*>(x3_dec_dev) + (size_t)kX3DecPairs * 4 : none;
+        void* grp = plan ? static_cast<uint8_t*>(x3_dec_dev) + (size_t)id_words * 4 : none;
         const void* svh1 = static_cast<const uint8_t*>(moe.w1_sc_u8) + (size_t)E * x3_lay.w1s_head;
         const void* svh2 = static_cast<const uint8_t*>(moe.w2_sc_u8) + (size_t)E * x3_lay.w2s_head;
         const float cs = cfg.squared_relu_tanh_clamp_scale;
         rt->ts_project(M, layer_tag, "moe_routed_exl3",
             [&] { return (size_t)TK * x3_lay.total() / (size_t)eff_ep_size(); },
             [&] {
-                if (plan) rt->launch(k_x3_plan_small, 1, 1, 1, 64, 1, 1, s_moe_ids, moe.slot_map_dev, ids, grp, M, TK, cfg.num_experts);
+                if (plan) {
+                    if (hi) {
+                        rt->launch(k_x3_plan_m16, 1, 1, 1, 256, 1, 1, s_moe_ids, moe.slot_map_dev, ids, grp, M, TK, cfg.num_experts);
+                    } else {
+                        const uint32_t plan_lsz = (k_x3_plan_m16 != nullptr) ? 128u : 64u;
+                        rt->launch(k_x3_plan_small, 1, 1, 1, plan_lsz, 1, 1, s_moe_ids, moe.slot_map_dev, ids, grp, M, TK, cfg.num_experts);
+                    }
+                }
                 rt->launch(k_x3_expert_rot, (uint32_t)(L / 128), (uint32_t)P, 1, 16, 1, 1, s_moe_u, none, moe.w1_sc_u8, ids, x3_dec_a,
                            P, L, TK, 0.0f, 0.0f);
                 rt->launch(k_x3_dec[0], (uint32_t)(I / 128), 1, (uint32_t)P, 512, 1, 1, x3_dec_a, moe.w1_u8, svh1, s_moe_h,
-                           x3_dec_a, moe.w1_u8, svh1, s_moe_h, ids, grp, P, I, L, E, TK, P, 0, 1);
+                           x3_dec_a, moe.w1_u8, svh1, s_moe_h, ids, grp, P, I, L, E, TK, P, hi, 1);
                 rt->launch(k_x3_expert_rot, (uint32_t)(I / 128), (uint32_t)P, 1, 16, 1, 1, s_moe_h, none, moe.w2_sc_u8, ids, s_moe_h,
                            P, I, 1, cs, 1.0f / cs);
                 rt->launch(k_x3_dec[1], (uint32_t)(L / 128), 1, (uint32_t)P, 512, 1, 1, s_moe_h, moe.w2_u8, svh2, s_moe_y,
-                           s_moe_h, moe.w2_u8, svh2, s_moe_y, ids, grp, P, L, I, E, TK, P, 0, 1);
+                           s_moe_h, moe.w2_u8, svh2, s_moe_y, ids, grp, P, L, I, E, TK, P, hi, 1);
             });
     }
 
@@ -1487,9 +1507,30 @@ struct NemoChonkModel::Impl {
                    s_moe_tile_cnt, M, TK, cfg.num_experts, E);
         rt->launch(k_x3_pair_slots, (uint32_t)((P + 255) / 256), 1, 1, 256, 1, 1, s_moe_ids, moe.slot_map_dev, s_moe_pmk,
                    s_moe_tile_cnt, s_x3_ids, P);
+        const bool use_i8_w1 = env_flag_on("XE_NC_X3_I8_PRE") && k_x3_expert_rot_i8 != nullptr &&
+                               k_x3_pre_i8[0] != nullptr && s_x3_asum != nullptr &&
+                               (L % 128 == 0) && (I % 128 == 0);
         const bool use_raw = (k_x3_expert_rot_asum != nullptr && k_x3_pre_raw[0] != nullptr && k_x3_pre_raw[1] != nullptr &&
                               s_x3_asum != nullptr && (I % 256 == 0) && (L % 256 == 0) && !env_flag_on("XE_NC_NO_X3_RAW_PRE"));
-        if (use_raw) {
+        if (use_i8_w1) {
+            const size_t sx_off = ((size_t)P * (size_t)L + 255ULL) & ~255ULL;
+            void* s_u_sx = static_cast<uint8_t*>(s_moe_u_sorted) + sx_off;
+            rt->launch(k_x3_expert_rot_i8, (uint32_t)P, 1, 1, 256, 1, 1, s_moe_u, s_moe_ptok, moe.w1_sc_u8, s_x3_ids,
+                       s_moe_u_sorted, s_u_sx, s_x3_asum, P, L, 1, 0.0f, 0.0f);
+            rt->launch(k_x3_pre_i8[0], max_tiles * (uint32_t)(I / 128), 1, 1, 128, 1, 1, s_moe_u_sorted, s_u_sx, s_x3_asum,
+                       moe.w1_u8, svh1, none, s_moe_tiles, n_tiles, s_moe_h, P, I, L, E, 1);
+            if (use_raw) {
+                rt->launch(k_x3_expert_rot_asum, (uint32_t)P, 1, 1, 256, 1, 1, s_moe_h, none, moe.w2_sc_u8, s_x3_ids,
+                           s_moe_h, s_x3_asum, P, I, 1, cs, 1.0f / cs);
+                rt->launch(k_x3_pre_raw[1], max_tiles * (uint32_t)(L / 256), 1, 1, 256, 1, 1, s_moe_h, s_x3_asum,
+                           moe.w2_u8, svh2, s_moe_pmk, s_moe_tiles, n_tiles, none, none, s_moe_y, none, P, L, I, E, 1);
+            } else {
+                rt->launch(k_x3_expert_rot, (uint32_t)(I / 128), (uint32_t)P, 1, 16, 1, 1, s_moe_h, none, moe.w2_sc_u8, s_x3_ids, s_moe_h,
+                           P, I, 1, cs, 1.0f / cs);
+                rt->launch(k_x3_pre[1], max_tiles * (uint32_t)(L / 128), 1, 1, 128, 1, 1, s_moe_h, moe.w2_u8, svh2, s_moe_pmk,
+                           s_moe_tiles, n_tiles, s_moe_y, P, L, I, E, 1);
+            }
+        } else if (use_raw) {
             rt->launch(k_x3_expert_rot_asum, (uint32_t)P, 1, 1, 256, 1, 1, s_moe_u, s_moe_ptok, moe.w1_sc_u8, s_x3_ids,
                        s_moe_u_sorted, s_x3_asum, P, L, 1, 0.0f, 0.0f);
             rt->launch(k_x3_pre_raw[0], max_tiles * (uint32_t)(I / 256), 1, 1, 256, 1, 1, s_moe_u_sorted, s_x3_asum,
@@ -1534,8 +1575,32 @@ struct NemoChonkModel::Impl {
         rt->h2d(dev_ids, host_ids, (size_t)(P + 1) * 4);
         void* nt = static_cast<uint8_t*>(dev_ids) + (size_t)P * 4;
         void* none = nullptr;
+        const bool use_i8_w1 = env_flag_on("XE_NC_X3_I8_PRE") && src_u != nullptr && pair_tok != nullptr &&
+                               k_x3_expert_rot_i8 != nullptr && k_x3_pre_i8[0] != nullptr &&
+                               s_x3_asum != nullptr && (L % 128 == 0) && (I % 128 == 0);
         const bool use_raw = (k_x3_expert_rot_asum != nullptr && k_x3_pre_raw[0] != nullptr && k_x3_pre_raw[1] != nullptr &&
                               s_x3_asum != nullptr && (I % 256 == 0) && (L % 256 == 0) && !env_flag_on("XE_NC_NO_X3_RAW_PRE"));
+        if (use_i8_w1) {
+            const size_t sx_off = ((size_t)P * (size_t)L + 255ULL) & ~255ULL;
+            void* s_u_sx = static_cast<uint8_t*>(s_moe_u_sorted) + sx_off;
+            rt->launch(k_x3_expert_rot_i8, (uint32_t)P, 1, 1, 256, 1, 1, src_u, pair_tok, x3_suh(0), dev_ids,
+                       s_moe_u_sorted, s_u_sx, s_x3_asum, P, L, 1, 0.0f, 0.0f);
+            rt->launch(k_x3_pre_i8[0], (uint32_t)(n_tiles * (I / 128)), 1, 1, 128, 1, 1, s_moe_u_sorted, s_u_sx, s_x3_asum,
+                       tier.w1_slab, x3_svh(0), none, s_moe_tiles, nt, s_moe_h, P, I, L, E, 1);
+            const float cs = cfg.squared_relu_tanh_clamp_scale;
+            if (use_raw) {
+                rt->launch(k_x3_expert_rot_asum, (uint32_t)P, 1, 1, 256, 1, 1, s_moe_h, none, x3_suh(1), dev_ids,
+                           s_moe_h, s_x3_asum, P, I, 1, cs, 1.0f / cs);
+                rt->launch(k_x3_pre_raw[1], (uint32_t)(n_tiles * (L / 256)), 1, 1, 256, 1, 1, s_moe_h, s_x3_asum,
+                           tier.w2_slab, x3_svh(1), perm, s_moe_tiles, nt, none, none, output, none, P, L, I, E, 1);
+            } else {
+                rt->launch(k_x3_expert_rot, (uint32_t)(I / 128), (uint32_t)P, 1, 16, 1, 1, s_moe_h, none, x3_suh(1), dev_ids, s_moe_h,
+                           P, I, 1, cs, 1.0f / cs);
+                rt->launch(k_x3_pre[1], (uint32_t)(n_tiles * (L / 128)), 1, 1, 128, 1, 1, s_moe_h, tier.w2_slab, x3_svh(1), perm,
+                           s_moe_tiles, nt, output, P, L, I, E, 1);
+            }
+            return;
+        }
         if (use_raw) {
             void* u_in = (src_u != nullptr && pair_tok != nullptr) ? src_u : s_moe_u_sorted;
             void* p_row = (src_u != nullptr && pair_tok != nullptr) ? pair_tok : none;
@@ -3044,6 +3109,58 @@ struct NemoChonkModel::Impl {
             const uint32_t m_groups = (uint32_t)((M + 31) / 32);
             if (W.is_fp8) {
                 if (out_f32) throw std::runtime_error("NemoChonk: FP8 linear does not support FP32 output");
+                const bool can_i8_nt = (M >= 128) && !slot_step && (s_w_bf16 != nullptr) &&
+                                       (k_act_bf16_to_i8_g128 != nullptr) && (k_fp8_dequant_i8_g128_t != nullptr) &&
+                                       (k_i8_xmx_gemm_nt_g128 != nullptr) &&
+                                       (W.K % 128 == 0) && (W.N % 16 == 0) && (a_stride % 8 == 0) &&
+                                       (c_stride % 8 == 0) && (c_col_off % 8 == 0) &&
+                                       !env_flag_on("XE_NC_NO_I8_DENSE_PRE") && !env_flag_on("XE_NC_NO_GEMM_NT");
+                if (can_i8_nt) {
+                    auto align256 = [](size_t b) -> size_t { return (b + 255ULL) & ~255ULL; };
+                    const size_t total_b = s_w_bf16_elems * 2ULL;
+                    const size_t k128 = (size_t)(W.K >> 7);
+                    const size_t a_i8_b = align256((size_t)M * (size_t)W.K);
+                    const size_t a_sc_b = align256(k128 * (size_t)M * sizeof(float));
+                    const size_t a_tot = a_i8_b + a_sc_b;
+                    const size_t w_min_b = align256(128ULL * (size_t)W.K) + align256(128ULL * k128 * sizeof(float));
+                    if (a_tot + w_min_b <= total_b) {
+                        const size_t rem_b = total_b - a_tot;
+                        const size_t w_full_b = align256((size_t)W.N * (size_t)W.K) +
+                                                align256((size_t)W.N * k128 * sizeof(float));
+                        int strip_n = W.N;
+                        if (w_full_b > rem_b) {
+                            const size_t per_n = (size_t)W.K + k128 * sizeof(float);
+                            strip_n = (int)(((rem_b > 512ULL ? rem_b - 512ULL : 0ULL) / per_n) & ~127ULL);
+                            while (strip_n > 128 &&
+                                   align256((size_t)strip_n * (size_t)W.K) +
+                                       align256((size_t)strip_n * k128 * sizeof(float)) > rem_b) {
+                                strip_n -= 128;
+                            }
+                        }
+                        if (strip_n >= 128 || strip_n == W.N) {
+                            auto* base = static_cast<uint8_t*>(s_w_bf16);
+                            void* a_i8 = base;
+                            void* a_sc = base + a_i8_b;
+                            void* wt_i8 = base + a_tot;
+                            rt->launch(k_act_bf16_to_i8_g128, (uint32_t)M, 1, 1, 256, 1, 1,
+                                       A, a_i8, a_sc, M, W.K, a_stride);
+                            const int K32 = W.K >> 5;
+                            const uint32_t gy = (uint32_t)((M + 255) / 256);
+                            for (int n0 = 0; n0 < W.N; n0 += strip_n) {
+                                const int nr = std::min(strip_n, W.N - n0);
+                                void* wt_sc = base + a_tot + align256((size_t)nr * (size_t)W.K);
+                                void* wp = static_cast<uint8_t*>(W.w_dev) + (size_t)n0 * (size_t)W.K;
+                                void* sp = static_cast<uint8_t*>(W.w_sc_dev) + (size_t)n0 * (size_t)K32;
+                                rt->launch(k_fp8_dequant_i8_g128_t, (uint32_t)((nr + 63) / 64), (uint32_t)k128, 1,
+                                           64, 1, 1, wp, sp, wt_i8, wt_sc, nr, W.K);
+                                const uint32_t gx = (uint32_t)((nr + 127) / 128);
+                                rt->launch(k_i8_xmx_gemm_nt_g128, gx, gy, 1, 512, 1, 1,
+                                           a_i8, a_sc, wt_i8, wt_sc, C, M, nr, W.K, c_stride, c_col_off + n0);
+                            }
+                            return;
+                        }
+                    }
+                }
                 const bool can_nt = (M >= 32) && (s_w_bf16 != nullptr) && (W.K % 32 == 0) && (W.N % 16 == 0) &&
                                     (a_stride % 8 == 0) && (c_stride % 8 == 0) &&
                                     (s_w_bf16_elems >= (size_t)128 * (size_t)W.K) && !env_flag_on("XE_NC_NO_GEMM_NT");
@@ -3605,7 +3722,7 @@ struct NemoChonkModel::Impl {
                  uint16_t* pre_y_cpu_buf = nullptr,
                  std::chrono::steady_clock::time_point pre_t_cpu0 = {}) {
         const bool can_moe_m16 = (M <= 16) && (M * cfg.num_experts_per_tok <= 256) &&
-                                 moe.resident && (k_moe_group_m16 != nullptr) &&
+                                 moe.resident && (x3 ? x3_can_resident_small(M) : (k_moe_group_m16 != nullptr)) &&
                                  !env_flag_on("XE_NC_NO_M16_KERNELS");
         if (slot_step && M > kNemoChonkRowChunk && !can_moe_m16 && !x3_verify_batch(M)) {
             // Grouped XMX experts (M > 4) reduce in another order than the per-row decode kernels: chunk instead.
@@ -5916,17 +6033,49 @@ struct NemoChonkModel::Impl {
                         const int M0 = (M / 2) & ~15;
                         const int M1 = M - M0;
                         const size_t h0_b = (size_t)M0 * (size_t)D;
-                        const bool hoist_up_deq = (moe.up_proj.is_fp8 && s_w_bf16 != nullptr &&
+                        auto align256 = [](size_t b) -> size_t { return (b + 255ULL) & ~255ULL; };
+                        const size_t total_b = s_w_bf16_elems * 2ULL;
+                        const size_t up_k128 = (size_t)(moe.up_proj.K >> 7);
+                        const size_t up_w_i8_b = align256((size_t)moe.up_proj.N * (size_t)moe.up_proj.K);
+                        const size_t up_w_sc_b = align256((size_t)moe.up_proj.N * up_k128 * sizeof(float));
+                        const size_t up_a_max_m = (size_t)std::max(M0, M1);
+                        const size_t up_a_i8_b = align256(up_a_max_m * (size_t)moe.up_proj.K);
+                        const size_t up_a_sc_b = align256(up_k128 * up_a_max_m * sizeof(float));
+                        const bool hoist_up_i8 = (moe.up_proj.is_fp8 && s_w_bf16 != nullptr &&
+                                                  k_act_bf16_to_i8_g128 != nullptr && k_fp8_dequant_i8_g128_t != nullptr &&
+                                                  k_i8_xmx_gemm_nt_g128 != nullptr &&
+                                                  (moe.up_proj.K % 128 == 0) && (moe.up_proj.N % 16 == 0) &&
+                                                  (L % 8 == 0) && (D % 8 == 0) &&
+                                                  (up_w_i8_b + up_w_sc_b + up_a_i8_b + up_a_sc_b <= total_b) &&
+                                                  !env_flag_on("XE_NC_NO_I8_DENSE_PRE") && !env_flag_on("XE_NC_NO_GEMM_NT"));
+                        const bool hoist_up_deq = (!hoist_up_i8 && moe.up_proj.is_fp8 && s_w_bf16 != nullptr &&
                                                    s_w_bf16_elems >= (size_t)moe.up_proj.N * (size_t)moe.up_proj.K &&
                                                    (moe.up_proj.K % 32 == 0) && (moe.up_proj.N % 16 == 0) &&
                                                    (L % 8 == 0) && (D % 8 == 0) && !env_flag_on("XE_NC_NO_GEMM_NT"));
-                        if (hoist_up_deq) {
+                        auto* up_base = static_cast<uint8_t*>(s_w_bf16);
+                        void* up_wt_i8 = up_base;
+                        void* up_wt_sc = up_base + up_w_i8_b;
+                        void* up_a_i8 = up_base + up_w_i8_b + up_w_sc_b;
+                        void* up_a_sc = up_base + up_w_i8_b + up_w_sc_b + up_a_i8_b;
+                        if (hoist_up_i8) {
+                            rt->launch(k_fp8_dequant_i8_g128_t, (uint32_t)((moe.up_proj.N + 63) / 64),
+                                       (uint32_t)up_k128, 1, 64, 1, 1,
+                                       moe.up_proj.w_dev, moe.up_proj.w_sc_dev, up_wt_i8, up_wt_sc,
+                                       moe.up_proj.N, moe.up_proj.K);
+                        } else if (hoist_up_deq) {
                             rt->launch(k_fp8_dequant_bf16_t, (uint32_t)((moe.up_proj.N + 63) / 64),
                                        (uint32_t)(moe.up_proj.K / 32), 1, 64, 1, 1,
                                        moe.up_proj.w_dev, moe.up_proj.w_sc_dev, s_w_bf16, moe.up_proj.N, moe.up_proj.K);
                         }
                         // Half 0: up_proj + fused add_pack -> kick off BCS P2P (no wait!)
-                        if (hoist_up_deq) {
+                        if (hoist_up_i8) {
+                            rt->launch(k_act_bf16_to_i8_g128, (uint32_t)M0, 1, 1, 256, 1, 1,
+                                       lat_slice, up_a_i8, up_a_sc, M0, moe.up_proj.K, L);
+                            rt->launch(k_i8_xmx_gemm_nt_g128, (uint32_t)((moe.up_proj.N + 127) / 128),
+                                       (uint32_t)((M0 + 255) / 256), 1, 512, 1, 1,
+                                       up_a_i8, up_a_sc, up_wt_i8, up_wt_sc, s_ffn_out,
+                                       M0, moe.up_proj.N, moe.up_proj.K, D, 0);
+                        } else if (hoist_up_deq) {
                             rt->launch(k_bf16_xmx_gemm_nt, (uint32_t)((moe.up_proj.N + 127) / 128),
                                        (uint32_t)((M0 + 255) / 256), 1, 512, 1, 1,
                                        lat_slice, s_w_bf16, s_ffn_out, M0, moe.up_proj.N, moe.up_proj.K, L, D, 0);
@@ -5942,7 +6091,14 @@ struct NemoChonkModel::Impl {
                         // Half 1: overlaps 100% with Half 0 BCS P2P, then copies Half-1 chars + ALL M scales in one DMA!
                         void* lat1 = static_cast<uint8_t*>(lat_slice) + (size_t)M0 * (size_t)L * 2ULL;
                         void* ffn1 = static_cast<uint8_t*>(s_ffn_out) + (size_t)M0 * (size_t)D * 2ULL;
-                        if (hoist_up_deq) {
+                        if (hoist_up_i8) {
+                            rt->launch(k_act_bf16_to_i8_g128, (uint32_t)M1, 1, 1, 256, 1, 1,
+                                       lat1, up_a_i8, up_a_sc, M1, moe.up_proj.K, L);
+                            rt->launch(k_i8_xmx_gemm_nt_g128, (uint32_t)((moe.up_proj.N + 127) / 128),
+                                       (uint32_t)((M1 + 255) / 256), 1, 512, 1, 1,
+                                       up_a_i8, up_a_sc, up_wt_i8, up_wt_sc, ffn1,
+                                       M1, moe.up_proj.N, moe.up_proj.K, D, 0);
+                        } else if (hoist_up_deq) {
                             rt->launch(k_bf16_xmx_gemm_nt, (uint32_t)((moe.up_proj.N + 127) / 128),
                                        (uint32_t)((M1 + 255) / 256), 1, 512, 1, 1,
                                        lat1, s_w_bf16, ffn1, M1, moe.up_proj.N, moe.up_proj.K, L, D, 0);
@@ -6006,7 +6162,7 @@ struct NemoChonkModel::Impl {
                     emit_block_end_write(s_ffn_out, s_shared_out, moe.ffn_write_logit, moe.ffn_ret_logit, 0);
                 }
             } else if (fuse_tp2_wide && tp2_single_barrier_ok() && b.moe.resident && M <= kDsv41EpSmallMaxRows &&
-                       (!x3 || M <= 4) &&
+                       (!x3 || x3_can_resident_small(M)) &&
                        k_tp2_ar_mix_moe_wide_read != nullptr && !env_flag_on("XE_NC_NO_SINGLE_BARRIER_MOE")) {
                 // SINGLE-BARRIER COMBINED MIXER + SHORTCUT-MoE DECODE/VERIFY (100% bit-exact ndiff=0!):
                 // Runs routed MoE (s_sc_x -> y_k) BEFORE any P2P barrier, then exchanges BOTH s_mixer_out [M, D]
@@ -7278,19 +7434,25 @@ void NemoChonkModel::Impl::x3_load_kernels() {
         k_x3_dec[p] = rt->get_kernel(m128, "exl3_mul1_moe_dec_b" + std::to_string(bits[p]));
         k_x3_pre[p] = rt->get_kernel(m256, "exl3_mul1_moe_pre_f16_b" + std::to_string(bits[p]));
         k_x3_pre_raw[p] = rt->try_get_kernel(m256, "exl3_mul1_moe_pre_raw_t256_b" + std::to_string(bits[p]));
+        k_x3_pre_i8[p] = rt->try_get_kernel(m256, "exl3_mul1_moe_pre_i8_b" + std::to_string(bits[p]));
     }
     ze_module_handle_t glue = rt->load_module(opt.kernel_dir, "nemochonk_exl3_ops", "-cl-std=CL3.0");
     k_x3_plan_small = rt->try_get_kernel(glue, "nc_exl3_plan_small");
+    k_x3_plan_m16 = rt->try_get_kernel(glue, "nc_exl3_plan_m16");
     k_x3_pair_slots = rt->try_get_kernel(glue, "nc_exl3_pair_slots");
     k_x3_expert_rot = rt->try_get_kernel(glue, "nc_exl3_expert_rot_f16");
     k_x3_expert_rot_asum = rt->try_get_kernel(glue, "nc_exl3_expert_rot_f16_asum");
+    k_x3_expert_rot_i8 = rt->try_get_kernel(glue, "nc_exl3_expert_rot_i8_g128");
     x3_wide_verify = !opt.dflash2_dir.empty() && opt.verify_rows > kNemoChonkRowChunk &&
                      cfg.num_experts_per_tok <= 16 && nc_dflash_default_on("XE_NC_DFLASH_WIDE") &&
                      !env_flag_on("XE_NC_NO_M16_KERNELS");
-    if (x3_wide_verify) {
-        x3_dec_pairs = std::max(kX3DecPairs, (opt.verify_rows * cfg.num_experts_per_tok + 15) & ~15);
-        std::fprintf(stderr, "[nc-dflash2] grouped EXL3 verification up to %d rows (%d pair slots)\n",
-                     opt.verify_rows, x3_dec_pairs);
+    if (x3_wide_verify || k_x3_plan_m16 != nullptr) {
+        const int max_rows = std::max(opt.verify_rows, (k_x3_plan_m16 != nullptr) ? 16 : 0);
+        x3_dec_pairs = std::max(kX3DecPairs, (max_rows * cfg.num_experts_per_tok + 15) & ~15);
+        if (x3_wide_verify) {
+            std::fprintf(stderr, "[nc-dflash2] grouped EXL3 verification up to %d rows (%d pair slots)\n",
+                         opt.verify_rows, x3_dec_pairs);
+        }
     }
     const size_t dec_b = 2ULL * x3_wave_ints() * 4;
     x3_dec_dev = rt->alloc_device(dec_b);
@@ -7546,6 +7708,9 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_fp8_xmx_gemm = rt.get_kernel(d.mod256, "nc_fp8_xmx_gemm");
     d.k_fp8_dequant_bf16 = rt.get_kernel(d.mod256, "nc_fp8_dequant_bf16");
     d.k_fp8_dequant_bf16_t = rt.get_kernel(d.mod256, "nc_fp8_dequant_bf16_t");
+    d.k_act_bf16_to_i8_g128 = rt.try_get_kernel(d.mod256, "nc_act_bf16_to_i8_g128");
+    d.k_fp8_dequant_i8_g128_t = rt.try_get_kernel(d.mod256, "nc_fp8_dequant_i8_g128_t");
+    d.k_i8_xmx_gemm_nt_g128 = rt.try_get_kernel(d.mod256, "nc_i8_xmx_gemm_nt_g128");
     d.k_moe_gather_bf16 = rt.get_kernel(d.mod256, "nc_moe_gather_bf16");
     d.k_moe_gather_bf16_dyn = rt.get_kernel(d.mod256, "nc_moe_gather_bf16_dyn");
     d.k_bf16_gemv = rt.get_kernel(d.mod128, "nc_bf16_gemv_bf16");
