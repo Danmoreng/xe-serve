@@ -133,8 +133,12 @@ public:
 
     ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS0)
     ze_command_list_handle_t copy_cl2_  = nullptr; // optional second immediate list on BCS1 (full-duplex link copy)
-    ze_command_queue_handle_t copy_queue_ = nullptr; // regular queue on the copy-only queue group (BCS replay)
+    ze_command_queue_handle_t copy_queue_  = nullptr; // regular queue on BCS0 (recorded BCS replay)
+    ze_command_queue_handle_t copy_queue2_ = nullptr; // optional regular queue on BCS1 (recorded BCS replay)
     uint32_t                 copy_ord_  = UINT32_MAX;
+    uint32_t                 copy_idx_  = 0;
+    uint32_t                 copy_ord2_ = UINT32_MAX;
+    uint32_t                 copy_idx2_ = 0;
     bool                     bcs_replay_submitted_ = false;
     std::vector<ze_command_list_handle_t> recorded_bcs_cls_;
     ze_event_pool_handle_t   copy_pool_ = nullptr;
@@ -143,8 +147,14 @@ public:
     bool                     copy_probed_ = false;
     bool                     copy_pool_all_devices_ = false;
 
+    static constexpr size_t kQueueFences = 8;
+    std::array<ze_fence_handle_t, kQueueFences> queue_fences_{};
+    std::array<uint64_t, kQueueFences>          fence_seq_{};
+    bool                                        use_queue_fences_ = true;
+
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
+    std::vector<ze_kernel_handle_t> cloned_kernels_;
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
     struct KernelMemoryProps {
         uint32_t spill_mem_size = 0;
@@ -310,7 +320,7 @@ public:
     uint64_t ts_mask_ = UINT64_MAX;
     ze_event_pool_handle_t ts_pool_ = nullptr;
     std::vector<ze_event_handle_t> ts_events_;
-    std::vector<std::string> ts_launch_names_;
+    std::vector<ze_kernel_handle_t> ts_launch_kernels_;
     size_t ts_cursor_ = 0;
     double ts_mbu_gbps_ = 0;
     std::vector<TsMbuRange> ts_mbu_;
@@ -369,6 +379,7 @@ public:
     void check_vram_budget(size_t extra_bytes, const char* what) const;
     ze_kernel_handle_t get_kernel(ze_module_handle_t mod, const std::string& name);
     ze_kernel_handle_t try_get_kernel(ze_module_handle_t mod, const std::string& name);
+    ze_kernel_handle_t clone_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
@@ -455,14 +466,16 @@ public:
     void end_record(ze_command_list_handle_t cl);
     void execute_recorded(ze_command_list_handle_t cl);
     void submit_recorded(ze_command_list_handle_t cl);
+    uint64_t submit_recorded_batch(const ze_command_list_handle_t* cls, uint32_t count);
+    uint64_t submit_recorded_async(ze_command_list_handle_t cl) { return submit_recorded_batch(&cl, 1u); }
     void sync_queue();
     void destroy_recorded(ze_command_list_handle_t cl);
 
-    // Replay-queue bookkeeping. submit_seq_ counts submit_recorded() calls and synced_seq_ is the count the
-    // last sync_queue() covered. A caller that leaves its last submission in flight on purpose (XE_ASYNC_COMMIT)
-    // marks it deferred and keeps the returned number; before it rewrites a pinned host buffer that submission
-    // reads, it calls wait_submission() with that number. While deferred work is pending, every append to the
-    // immediate list first drains the replay queue: the two queues are not ordered against each other.
+    // Replay-queue bookkeeping. submit_seq_ counts submit_recorded*() calls and synced_seq_ is the count the
+    // last sync_queue()/wait_submission() covered. A caller that leaves its last submission in flight on purpose
+    // (XE_ASYNC_COMMIT) marks it deferred and keeps the returned number; before it rewrites a pinned host buffer
+    // that submission reads, it calls wait_submission() with that number. While deferred work is pending, every
+    // append to the immediate list first drains the replay queue: the two queues are not ordered against each other.
     uint64_t submit_seq_ = 0;
     uint64_t synced_seq_ = 0;
     uint64_t deferred_seq_ = 0;
@@ -473,6 +486,7 @@ public:
     uint32_t spin_us_ = 200;
     uint32_t yield_limit_us_ = 2000;
     bool force_host_visible_events_ = false; // XE_L0_HOST_VISIBLE_EVENTS=1 rollback switch
+    bool host_profile_enabled_ = HostProfile::enabled();
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
     uint64_t arg_cache_misses_ = 0;
@@ -494,7 +508,7 @@ public:
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
     void abort_record(ze_command_list_handle_t cl) noexcept;
     uint64_t defer_last_submission() { deferred_seq_ = submit_seq_; return submit_seq_; }
-    void wait_submission(uint64_t seq) { if (seq > synced_seq_) sync_queue(); }
+    void wait_submission(uint64_t seq);
     void drain_deferred() { wait_submission(deferred_seq_); }
 
     struct KernelDispatchCache {
@@ -503,12 +517,20 @@ public:
         std::array<uint64_t, kMaxCachedArgs> arg_val{};
         std::array<uint8_t, kMaxCachedArgs> arg_size{}; // 0 = unset/uncacheable, 1..8 = cached byte width
     };
-    static constexpr size_t kFastDispatchSlots = 128;
-    struct DispatchFastEntry {
-        ze_kernel_handle_t k = nullptr;
-        KernelDispatchCache* cache = nullptr;
-        uint64_t epoch = 0;
+    // 4-way set-associative, 64-set (256-slot) Fibonacci-hashed flat cache: eliminates 2-kernel
+    // alternating-pair conflict thrashing (e.g. GDN conv+step commit loops) without unordered_map lookups.
+    static constexpr size_t kFastDispatchSets = 64;
+    static constexpr size_t kFastDispatchWays = 4;
+    struct DispatchFastSet {
+        std::array<ze_kernel_handle_t, kFastDispatchWays> k{};
+        std::array<KernelDispatchCache*, kFastDispatchWays> cache{};
+        std::array<uint64_t, kFastDispatchWays> epoch{};
+        uint8_t next_evict = 0;
     };
+    static inline size_t fast_dispatch_set_idx(ze_kernel_handle_t k) noexcept {
+        const uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k));
+        return static_cast<size_t>((x * 11400714819323198485ULL) >> 58); // 6 bits -> 64 sets
+    }
 
     template <typename T>
     void set_one_arg(ze_kernel_handle_t k, KernelDispatchCache& cache, uint32_t idx, const T& v) {
@@ -555,18 +577,28 @@ public:
                 uint32_t lx, uint32_t ly, uint32_t lz,
                 const Args&... args) {
         drain_before_imm_append();
-        // Direct-mapped 128-slot fast cache avoids unordered_map hashing on ~1,200+ launches/step.
-        const uintptr_t bits = reinterpret_cast<uintptr_t>(k);
-        auto& fe = fast_dispatch_[((bits >> 4) ^ (bits >> 11)) & (kFastDispatchSlots - 1)];
+        auto& set = fast_dispatch_[fast_dispatch_set_idx(k)];
         KernelDispatchCache* cache_ptr = nullptr;
         bool fast_hit = false;
-        if (fe.k == k && fe.epoch == dispatch_cache_epoch_ && fe.cache != nullptr) [[likely]] {
-            cache_ptr = fe.cache;
-            fast_hit = true;
-            ++fast_dispatch_hits_;
-        } else {
+        const uint64_t cur_epoch = dispatch_cache_epoch_;
+        for (size_t w = 0; w < kFastDispatchWays; ++w) {
+            if (set.k[w] == k && set.epoch[w] == cur_epoch && set.cache[w] != nullptr) {
+                cache_ptr = set.cache[w];
+                fast_hit = true;
+                ++fast_dispatch_hits_;
+                break;
+            }
+        }
+        if (!fast_hit) [[unlikely]] {
             cache_ptr = &kernel_dispatch_cache_[k];
-            fe = {k, cache_ptr, dispatch_cache_epoch_};
+            size_t slot = set.next_evict & (kFastDispatchWays - 1);
+            for (size_t w = 0; w < kFastDispatchWays; ++w) {
+                if (set.epoch[w] != cur_epoch || set.cache[w] == nullptr) { slot = w; break; }
+            }
+            set.k[slot] = k;
+            set.cache[slot] = cache_ptr;
+            set.epoch[slot] = cur_epoch;
+            set.next_evict = static_cast<uint8_t>((slot + 1u) & (kFastDispatchWays - 1u));
             ++fast_dispatch_misses_;
         }
         auto& cache = *cache_ptr;
@@ -580,7 +612,7 @@ public:
         uint32_t idx = 0;
         (set_one_arg(k, cache, idx++, args), ...);
         ++rt_launches_;
-        if (HostProfile::enabled()) [[unlikely]] {
+        if (host_profile_enabled_) [[unlikely]] {
             HostProfile::note_launch(fast_hit);
             HostProfile::note_arg_cache(arg_cache_hits_ - hits_before, arg_cache_misses_ - misses_before);
         }
@@ -588,17 +620,18 @@ public:
         ze_event_handle_t sig_ev = nullptr;
         if (ts_recording_ && ts_cursor_ < ts_events_.size()) [[unlikely]] {
             sig_ev = ts_events_[ts_cursor_++];
-            auto it = kernel_names_.find(k);
-            ts_launch_names_.push_back(it != kernel_names_.end() ? it->second : "unknown");
+            ts_launch_kernels_.push_back(k);
         }
-        validate_kernel_dispatch(k);
+        if (spilling_kernel_count_ != 0 && !allow_kernel_spills_) [[unlikely]] {
+            validate_kernel_dispatch(k);
+        }
         ze_check(zeCommandListAppendLaunchKernel(active_cl_, k, &gc, sig_ev, 0, nullptr),
                  "zeCommandListAppendLaunchKernel");
     }
 
 private:
     std::unordered_map<ze_kernel_handle_t, KernelDispatchCache> kernel_dispatch_cache_;
-    std::array<DispatchFastEntry, kFastDispatchSlots> fast_dispatch_{};
+    std::array<DispatchFastSet, kFastDispatchSets> fast_dispatch_{};
     uint64_t dispatch_cache_epoch_ = 1;
 #if defined(__GNUC__) || defined(__clang__)
     [[noreturn]] __attribute__((noinline, cold))
@@ -623,7 +656,7 @@ private:
     void drain_before_imm_append() {
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) [[unlikely]] {
             ++rt_implicit_drains_;
-            HostProfile::note_implicit_drain();
+            if (host_profile_enabled_) [[unlikely]] HostProfile::note_implicit_drain();
             sync_queue();
         }
     }

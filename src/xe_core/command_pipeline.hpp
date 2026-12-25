@@ -91,6 +91,17 @@ public:
         return XeSubmission{static_cast<uint64_t>(rt_->submit_seq_)};
     }
 
+    // Submits multiple closed recorded command lists in one zeCommandQueueExecuteCommandLists call.
+    XeSubmission submit_batch(const XeListHandle* cls, uint32_t count) const {
+        if (!cls || count == 0u) return XeSubmission{static_cast<uint64_t>(rt_->submit_seq_)};
+        if constexpr (requires(Runtime& r, const XeListHandle* p, uint32_t n) { r.submit_recorded_batch(p, n); }) {
+            return XeSubmission{static_cast<uint64_t>(rt_->submit_recorded_batch(cls, count))};
+        } else {
+            for (uint32_t i = 0; i < count; ++i) rt_->submit_recorded(cls[i]);
+            return XeSubmission{static_cast<uint64_t>(rt_->submit_seq_)};
+        }
+    }
+
     // Submits `cl` and immediately records its sequence ticket inside a StepGraphCache-compatible cache.
     template <class Cache, class Key>
     XeSubmission submit_and_note(XeListHandle cl, Cache& cache, const Key& key) const {

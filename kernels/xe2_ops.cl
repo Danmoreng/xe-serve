@@ -3870,14 +3870,71 @@ kernel void lm_head_bf16_xmx_f32(
     if (n0 >= V || m0 >= M) return;
 
     int m0r = m0 + lane;
-    int m1r = m0 + 16 + lane;
     bool m0_valid = (m0r < M);
-    bool m1_valid = (m1r < M);
     bool have_band1 = (m0 + 16 < M);
+
+    // Prime 3 tiles ahead into L1/L2 to hide GDDR6 latency on low-WG decode/verify steps.
+    if (K > 0)  intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, V, K * 2, (int2)(0,  n0));
+    if (K > 32) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, V, K * 2, (int2)(32, n0));
+    if (K > 64) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, V, K * 2, (int2)(64, n0));
+
+    if (!have_band1) {
+        // M <= 16 (all single-token decode & MTP verify steps): single 16-row band, half the accumulators, zero inner branch.
+        float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            if (k0 + 96 < K) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, V, K * 2, (int2)(k0 + 96, n0));
+            }
+            ushort wb[64];
+            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)W, K * 2, V, K * 2, (int2)(k0, n0), wb);
+            int8 a0 = (int8)(0), a1 = (int8)(0);
+            if (m0_valid) {
+                global const uint4* ap = (global const uint4*)(A + (long)m0r * K + k0);
+                a0 = as_int8((uint8)(ap[0], ap[1]));
+                a1 = as_int8((uint8)(ap[2], ap[3]));
+            }
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[0])),  a0, acc0);
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[32])), a1, acc0);
+            acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[8])),  a0, acc1);
+            acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[40])), a1, acc1);
+            acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[16])), a0, acc2);
+            acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[48])), a1, acc2);
+            acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[24])), a0, acc3);
+            acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[56])), a1, acc3);
+        }
+        if (m0_valid) {
+            global float* crow = C + (long)m0r * V + n0;
+            if (softcap > 0.0f) {
+                float inv_sc = 1.0f / softcap;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    if (n0 + r      < V) crow[r]      = softcap * tanh(acc0[r] * inv_sc);
+                    if (n0 + 8  + r < V) crow[8  + r] = softcap * tanh(acc1[r] * inv_sc);
+                    if (n0 + 16 + r < V) crow[16 + r] = softcap * tanh(acc2[r] * inv_sc);
+                    if (n0 + 24 + r < V) crow[24 + r] = softcap * tanh(acc3[r] * inv_sc);
+                }
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    if (n0 + r      < V) crow[r]      = acc0[r];
+                    if (n0 + 8  + r < V) crow[8  + r] = acc1[r];
+                    if (n0 + 16 + r < V) crow[16 + r] = acc2[r];
+                    if (n0 + 24 + r < V) crow[24 + r] = acc3[r];
+                }
+            }
+        }
+        return;
+    }
+
+    int m1r = m0 + 16 + lane;
+    bool m1_valid = (m1r < M);
 
     float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
     float8 bcc0 = (float8)(0.0f), bcc1 = (float8)(0.0f), bcc2 = (float8)(0.0f), bcc3 = (float8)(0.0f);
     for (int k0 = 0; k0 < K; k0 += 32) {
+        if (k0 + 96 < K) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, V, K * 2, (int2)(k0 + 96, n0));
+        }
         ushort wb[64];
         intel_sub_group_2d_block_read_16b_32r16x2c((global void*)W, K * 2, V, K * 2, (int2)(k0, n0), wb);
         int8 a0 = (int8)(0), a1 = (int8)(0);
@@ -3894,22 +3951,21 @@ kernel void lm_head_bf16_xmx_f32(
         acc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[48])), a1, acc2);
         acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[24])), a0, acc3);
         acc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[56])), a1, acc3);
-        if (have_band1) {
-            int8 b0 = (int8)(0), b1 = (int8)(0);
-            if (m1_valid) {
-                global const uint4* bp = (global const uint4*)(A + (long)m1r * K + k0);
-                b0 = as_int8((uint8)(bp[0], bp[1]));
-                b1 = as_int8((uint8)(bp[2], bp[3]));
-            }
-            bcc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[0])),  b0, bcc0);
-            bcc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[32])), b1, bcc0);
-            bcc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[8])),  b0, bcc1);
-            bcc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[40])), b1, bcc1);
-            bcc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[16])), b0, bcc2);
-            bcc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[48])), b1, bcc2);
-            bcc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[24])), b0, bcc3);
-            bcc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[56])), b1, bcc3);
+
+        int8 b0 = (int8)(0), b1 = (int8)(0);
+        if (m1_valid) {
+            global const uint4* bp = (global const uint4*)(A + (long)m1r * K + k0);
+            b0 = as_int8((uint8)(bp[0], bp[1]));
+            b1 = as_int8((uint8)(bp[2], bp[3]));
         }
+        bcc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[0])),  b0, bcc0);
+        bcc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[32])), b1, bcc0);
+        bcc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[8])),  b0, bcc1);
+        bcc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[40])), b1, bcc1);
+        bcc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[16])), b0, bcc2);
+        bcc2 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[48])), b1, bcc2);
+        bcc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[24])), b0, bcc3);
+        bcc3 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[56])), b1, bcc3);
     }
     if (m0_valid) {
         global float* crow = C + (long)m0r * V + n0;
@@ -4026,6 +4082,7 @@ kernel void topk_f32_stage1(
     local float s_val[16];
     local int   s_idx[16];
     local int   win_idx_l;
+    local int   win_sg_l;
 
     int stride = num_wg * 256;
     int start  = wgid * 256 + lid;
@@ -4034,32 +4091,48 @@ kernel void topk_f32_stage1(
     float vals[12];
     int   idxs[12];
     int n_loc = 0;
+    float best_v = -INFINITY;
+    int   best_i = V;
+    int   best_slot = -1;
     for (int idx = start; idx < V && n_loc < 12; idx += stride) {
         float v = row[idx];
-        vals[n_loc] = isfinite(v) ? v : -INFINITY;
+        v = isfinite(v) ? v : -INFINITY;
+        vals[n_loc] = v;
         idxs[n_loc] = idx;
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+            best_slot = n_loc;
+        }
         n_loc++;
     }
 
+    int dirty = 0;
     long out_base = ((long)m * num_wg + wgid) * K;
     for (int r = 0; r < K; ++r) {
-        float best_v = -INFINITY;
-        int   best_i = V;
-        int   best_slot = -1;
-        for (int j = 0; j < n_loc; ++j) {
-            float v = vals[j];
-            int   i = idxs[j];
-            if (v > best_v || (v == best_v && i < best_i)) {
-                best_v = v;
-                best_i = i;
-                best_slot = j;
+        if (dirty) {
+            best_v = -INFINITY;
+            best_i = V;
+            best_slot = -1;
+            for (int j = 0; j < n_loc; ++j) {
+                float v = vals[j];
+                int   i = idxs[j];
+                if (v > best_v || (v == best_v && i < best_i)) {
+                    best_v = v;
+                    best_i = i;
+                    best_slot = j;
+                }
             }
+            dirty = 0;
         }
-        float sg_max = sub_group_reduce_max(best_v);
-        int   sg_win = sub_group_reduce_min((best_v == sg_max && best_v > -INFINITY) ? best_i : V);
-        if (lane == 0) {
-            s_val[sg] = sg_max;
-            s_idx[sg] = sg_win;
+        // On r > 0, only the single subgroup containing the previous winner changed its max.
+        if (r == 0 || sg == win_sg_l) {
+            float sg_max = sub_group_reduce_max(best_v);
+            int   sg_win = sub_group_reduce_min((best_v == sg_max && best_v > -INFINITY) ? best_i : V);
+            if (lane == 0) {
+                s_val[sg] = sg_max;
+                s_idx[sg] = sg_win;
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
@@ -4067,24 +4140,29 @@ kernel void topk_f32_stage1(
             int   i = s_idx[lane];
             float gmax = sub_group_reduce_max(v);
             int   gi   = sub_group_reduce_min((v == gmax && gmax > -INFINITY) ? i : V);
+            int   wsg  = sub_group_reduce_min((v == gmax && gmax > -INFINITY && i == gi) ? lane : 16);
             if (lane == 0) {
                 part_val[out_base + r] = gmax;
                 part_idx[out_base + r] = (gi < V) ? gi : 0;
                 win_idx_l = gi;
+                win_sg_l  = wsg;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (best_slot >= 0 && best_i == win_idx_l) {
             vals[best_slot] = -INFINITY;
+            dirty = 1;
         }
     }
 }
 
 // Exact GPU Top-K Stage 2: reduces [M, N_cand] -> [M, K] (N_cand = num_wg * K <= 8192)
 // Grid: (1, M, 1), Local: (256, 1, 1)
+// Fast path: stage1 writes num_chunks = N_cand / K <= 256 chunks, each sorted descending by (val, -idx).
+// A K-way frontier merge reads 1 element/chunk initially + 1 element/round (0 global writes, 0 global fences).
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void topk_f32_stage2(
-    global float* restrict part_val, // [M, N_cand] (mutated in-place as scratch)
+    global float* restrict part_val, // [M, N_cand] (mutated in-place only on generic fallback)
     global int*   restrict part_idx, // [M, N_cand]
     global float* restrict out_val,  // [M, K]
     global int*   restrict out_idx,  // [M, K]
@@ -4104,6 +4182,56 @@ kernel void topk_f32_stage2(
     global float* pv = part_val + (long)m * N_cand;
     global const int* pi = part_idx + (long)m * N_cand;
     long ob = (long)m * K;
+
+    if (K > 0 && N_cand > 0 && (N_cand % K) == 0 && (N_cand / K) <= 256) {
+        int num_chunks = N_cand / K;
+        int chunk_base = lid * K;
+        int cursor = 0;
+        float cur_v = -INFINITY;
+        int   cur_i = V;
+        if (lid < num_chunks) {
+            cur_v = pv[chunk_base];
+            cur_i = pi[chunk_base];
+        }
+        for (int r = 0; r < K; ++r) {
+            if (r == 0 || sg == (win_pos_l >> 4)) {
+                float sg_max = sub_group_reduce_max(cur_v);
+                int   sg_win = sub_group_reduce_min((cur_v == sg_max && cur_v > -INFINITY) ? cur_i : V);
+                int   sg_lid = sub_group_reduce_min((cur_v == sg_max && cur_v > -INFINITY && cur_i == sg_win) ? lid : 256);
+                if (lane == 0) {
+                    s_val[sg] = sg_max;
+                    s_idx[sg] = sg_win;
+                    s_pos[sg] = sg_lid;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (sg == 0) {
+                float v = s_val[lane];
+                int   i = s_idx[lane];
+                int   c = s_pos[lane];
+                float gmax = sub_group_reduce_max(v);
+                int   gi   = sub_group_reduce_min((v == gmax && gmax > -INFINITY) ? i : V);
+                int   gc   = sub_group_reduce_min((v == gmax && gmax > -INFINITY && i == gi) ? c : 256);
+                if (lane == 0) {
+                    out_val[ob + r] = gmax;
+                    out_idx[ob + r] = (gi < V) ? gi : 0;
+                    win_pos_l = gc;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid == win_pos_l) {
+                cursor++;
+                if (cursor < K) {
+                    cur_v = pv[chunk_base + cursor];
+                    cur_i = pi[chunk_base + cursor];
+                } else {
+                    cur_v = -INFINITY;
+                    cur_i = V;
+                }
+            }
+        }
+        return;
+    }
 
     for (int r = 0; r < K; ++r) {
         float best_v = -INFINITY;
@@ -5305,8 +5433,16 @@ kernel void gemma4_ple_project_xmx_bf16(
     int m = m0 + lane;
     bool m_valid = (m < M);
 
+    // Prime 3 tiles ahead into L1/L2 to hide GDDR6 latency on low-WG M=1..16 BF16 projections.
+    if (K > 0)  intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, N, K * 2, (int2)(0,  n0));
+    if (K > 32) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, N, K * 2, (int2)(32, n0));
+    if (K > 64) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, N, K * 2, (int2)(64, n0));
+
     float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
     for (int k0 = 0; k0 < K; k0 += 32) {
+        if (k0 + 96 < K) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)W, K * 2, N, K * 2, (int2)(k0 + 96, n0));
+        }
         ushort wb[64];
         intel_sub_group_2d_block_read_16b_32r16x2c((global void*)W, K * 2, N, K * 2, (int2)(k0, n0), wb);
         int8 a0 = (int8)(0), a1 = (int8)(0);

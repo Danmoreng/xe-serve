@@ -198,6 +198,23 @@ void test_command_pipeline() {
     p.sync();
     p.sync_queue();
     check(rt.executes == 1 && rt.syncs == 1 && rt.queue_syncs == 2, "pipeline: execute/sync forwarded");
+
+    // submit_batch fallback path on FakeRuntime (submits sequentially)
+    XeListHandle batch_cls[2] = {cl, cl};
+    const XeSubmission sb_fallback = p.submit_batch(batch_cls, 2);
+    check(sb_fallback.seq == 4, "pipeline: submit_batch fallback increments seq per list");
+
+    // submit_batch native path when runtime exposes submit_recorded_batch(cls, n)
+    struct BatchFakeRuntime : FakeRuntime {
+        uint32_t last_batch_n = 0;
+        uint64_t submit_recorded_batch(const XeListHandle*, uint32_t count) {
+            last_batch_n = count;
+            return ++submit_seq_;
+        }
+    } brt;
+    CommandPipeline<BatchFakeRuntime> bp(brt);
+    const XeSubmission sb_native = bp.submit_batch(batch_cls, 2);
+    check(sb_native.seq == 1 && brt.last_batch_n == 2, "pipeline: submit_batch forwards natively when available");
 }
 
 // ---------------------------------------------------------------- IDraftPipeline

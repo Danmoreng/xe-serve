@@ -31,6 +31,8 @@ Done when you can name the kernel's ms per step and the largest end-to-end gain 
   - Initialize float max-reduction sentinels to `-INFINITY` (never `-1e30f`) and guard comparisons with `isfinite(v)` so extreme logits or NaNs never corrupt argmax.
   - For deterministic Coupled Gumbel-Max (`xe2_sample_gumbel_argmax_*`), clamp the 24-bit uniform `u = (k + 0.5f) * 2^-24` with `fmin(u, 0x1.fffffep-1f)` before `-log(-log(u))` so the top code (`k = 2^24 - 1`) never rounds to `1.0f` and produces `+inf`.
   - Keep pure-FP32 GPU sampling kernels (`xe2_sample_*`) outside `#ifndef XE2_OPS_DECODE128_ONLY` and prefix-covered in `kernels/build_all.sh` so both 128-GRF and 256-GRF twins stay `0 B` spill and `0` FP64.
+  - When a stage-1 top-K kernel emits sorted per-WG chunks (`topk_f32_stage1`), merge them in stage-2 via a K-way frontier cursor (`topk_f32_stage2`) to eliminate repeated global scans, global writes, and `CLK_GLOBAL_MEM_FENCE` (keep the generic scan in an `else` fallback); cache per-thread `(best_v, best_i, best_slot)` and re-reduce only the winning subgroup on `r > 0` while keeping every `barrier(CLK_LOCAL_MEM_FENCE)` uniform.
+  - On low-WG `M <= 16` BF16 XMX projections (`lm_head_bf16_xmx_f32`, `gemma4_ple_project_xmx_bf16`), split the single-band `!have_band1` path from dual-band `M > 16` to halve live accumulators and prime 3 tiles ahead with `intel_sub_group_2d_block_prefetch_16b_32r16x2c` (DG2-shimmed in `kernels/dg2_block_io.h`).
 - **Pointer tables:** kernels that dereference device pointers need `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE`.
 
 ## 3. Build and gate

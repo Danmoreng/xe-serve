@@ -69,11 +69,17 @@ R spin_then_block_batched_status(R busy, std::chrono::microseconds spin, std::ch
         return block();
     }
     const auto t0 = Clock::now();
+    bool yielding = (spin.count() <= 0);
     for (;;) {
-        for (int i = 0; i < Batch; ++i) {
+        if (!yielding) {
+            for (int i = 0; i < Batch; ++i) {
+                const R r = query();
+                if (r != busy) return r;
+                if (i + 1 < Batch) cpu_pause_hint();
+            }
+        } else {
             const R r = query();
             if (r != busy) return r;
-            if (i + 1 < Batch) cpu_pause_hint();
         }
         const auto waited = Clock::now() - t0;
         if (waited >= limit) {
@@ -81,6 +87,7 @@ R spin_then_block_batched_status(R busy, std::chrono::microseconds spin, std::ch
             return block();
         }
         if (waited >= spin) {
+            yielding = true;
             std::this_thread::yield();
             continue;
         }

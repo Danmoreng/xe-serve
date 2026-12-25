@@ -10,6 +10,7 @@
 // - Peer copy warmup + error cleanup
 // - abort_record(cl) leak-free cleanup (no double-destroy in ~L0Runtime)
 // - Runtime telemetry counters (rt_*, implicit drain counting)
+#include "../src/adaptive_wait.hpp"
 #include "../src/l0_runtime.hpp"
 
 #include <atomic>
@@ -32,7 +33,8 @@ uintptr_t fresh_handle() {
 }
 
 // Configurable mock hardware topology & call recorders
-int g_copy_queues = 2; // 2 = dual BCS, 1 = single BCS, 0 = no copy engine
+int g_copy_queues = 2;  // queues per copy group (0 = no copy engine)
+int g_copy_groups = 1;  // number of separate COPY-only queue groups (2 = Battlemage Main BCS0 + Link BCS1)
 int g_fail_event_create_at = -1;
 int g_fail_copy_at = -1;
 int g_event_create_seq = 0;
@@ -44,6 +46,10 @@ int g_launch_calls = 0;
 int g_host_sync_calls = 0;
 int g_host_reset_calls = 0;
 int g_queue_sync_calls = 0;
+int g_fence_sync_calls = 0;
+int g_fence_query_calls = 0;
+int g_fence_not_ready_remaining = 0;
+std::vector<uint32_t> g_exec_batch_counts;
 
 ze_event_pool_flags_t g_last_pool_flags = 0;
 uint32_t g_last_pool_ndevs = 0;
@@ -59,10 +65,12 @@ std::vector<ze_command_list_handle_t> g_barrier_lists;
 std::set<uintptr_t> g_live_pools;
 std::set<uintptr_t> g_live_events;
 std::set<uintptr_t> g_live_cls;
+std::set<uintptr_t> g_live_fences;
 std::set<void*> g_live_mem;
 int g_double_destroy_errors = 0;
 
 void reset_counters() {
+    g_copy_groups = 1;
     g_fail_event_create_at = -1;
     g_fail_copy_at = -1;
     g_event_create_seq = 0;
@@ -73,6 +81,10 @@ void reset_counters() {
     g_host_sync_calls = 0;
     g_host_reset_calls = 0;
     g_queue_sync_calls = 0;
+    g_fence_sync_calls = 0;
+    g_fence_query_calls = 0;
+    g_fence_not_ready_remaining = 0;
+    g_exec_batch_counts.clear();
     g_last_pool_flags = 0;
     g_last_ev_signal = 0;
     g_last_ev_wait = 0;
@@ -130,7 +142,8 @@ ze_result_t zeDeviceGetMemoryProperties(ze_device_handle_t, uint32_t* n, ze_devi
 }
 ze_result_t zeDeviceGetCommandQueueGroupProperties(ze_device_handle_t, uint32_t* n,
                                                    ze_command_queue_group_properties_t* p) {
-    const uint32_t groups = g_copy_queues > 0 ? 2u : 1u;
+    const uint32_t copy_groups = (g_copy_queues > 0 && g_copy_groups > 0) ? static_cast<uint32_t>(g_copy_groups) : 0u;
+    const uint32_t groups = 1u + copy_groups;
     if (!p) {
         *n = groups;
         return kOk;
@@ -138,9 +151,9 @@ ze_result_t zeDeviceGetCommandQueueGroupProperties(ze_device_handle_t, uint32_t*
     *n = groups;
     p[0].flags = ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE;
     p[0].numQueues = 1;
-    if (groups > 1) {
-        p[1].flags = ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY;
-        p[1].numQueues = static_cast<uint32_t>(g_copy_queues);
+    for (uint32_t g = 0; g < copy_groups; ++g) {
+        p[1u + g].flags = ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY;
+        p[1u + g].numQueues = static_cast<uint32_t>(g_copy_queues);
     }
     return kOk;
 }
@@ -175,12 +188,37 @@ ze_result_t zeCommandQueueCreate(ze_context_handle_t, ze_device_handle_t, const 
     return kOk;
 }
 ze_result_t zeCommandQueueDestroy(ze_command_queue_handle_t) { return kOk; }
-ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t, uint32_t, ze_command_list_handle_t*,
-                                              ze_fence_handle_t) {
+ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t, uint32_t numCommandLists,
+                                              ze_command_list_handle_t*, ze_fence_handle_t) {
+    g_exec_batch_counts.push_back(numCommandLists);
     return kOk;
 }
 ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t, uint64_t) {
     ++g_queue_sync_calls;
+    return kOk;
+}
+ze_result_t zeFenceCreate(ze_command_queue_handle_t, const ze_fence_desc_t*, ze_fence_handle_t* fence) {
+    const uintptr_t h = fresh_handle();
+    g_live_fences.insert(h);
+    *fence = reinterpret_cast<ze_fence_handle_t>(h);
+    return kOk;
+}
+ze_result_t zeFenceDestroy(ze_fence_handle_t fence) {
+    const uintptr_t h = reinterpret_cast<uintptr_t>(fence);
+    if (!g_live_fences.erase(h)) ++g_double_destroy_errors;
+    return kOk;
+}
+ze_result_t zeFenceReset(ze_fence_handle_t) { return kOk; }
+ze_result_t zeFenceQueryStatus(ze_fence_handle_t) {
+    ++g_fence_query_calls;
+    if (g_fence_not_ready_remaining > 0) {
+        --g_fence_not_ready_remaining;
+        return ZE_RESULT_NOT_READY;
+    }
+    return kOk;
+}
+ze_result_t zeFenceHostSynchronize(ze_fence_handle_t, uint64_t) {
+    ++g_fence_sync_calls;
     return kOk;
 }
 ze_result_t zeCommandListHostSynchronize(ze_command_list_handle_t, uint64_t) {
@@ -513,11 +551,148 @@ int main() {
         assert(rt.rt_implicit_drains_ == 1 && rt.synced_seq_ == 1 && rt.rt_barriers_ == 1);
     }
 
+    // 6. Multi-group Battlemage BCS discovery (ord 1 = Main BCS0 [1q], ord 2 = Link BCS1 [1q]) + XE_L0_SINGLE_BCS=1
+    {
+        g_copy_queues = 1;
+        reset_counters();
+        g_copy_groups = 2;  // 2 separate COPY-only queue groups, 1 queue each (matches Arc Pro B70 / bmg_g31!)
+        L0Runtime rt(0);
+        assert(rt.init_copy_engine(4));
+        assert(rt.has_copy_engine() && rt.has_dual_copy_engine());
+        assert(rt.copy_ord_ == 1 && rt.copy_ord2_ == 2 && rt.copy_idx2_ == 0);
+        assert(rt.select_bcs_lane(/*is_h2d=*/true, true) == BcsLane::Bcs0);
+        assert(rt.select_bcs_lane(/*is_h2d=*/false, true) == BcsLane::Bcs1);
+
+        char a[32]{9}, b[32]{};
+        rt.copy_bcs_routed(BcsLane::Auto, /*is_h2d=*/true, b, a, 32, nullptr);
+        rt.copy_bcs_routed(BcsLane::Auto, /*is_h2d=*/false, b, a, 32, nullptr);
+        assert(g_copy_lists.size() == 2 && g_copy_lists[0] == rt.copy_cl_ && g_copy_lists[1] == rt.copy_cl2_);
+
+        // Rollback env var XE_L0_SINGLE_BCS=1 forces single-BCS mode even when 2 copy groups exist.
+        ::setenv("XE_L0_SINGLE_BCS", "1", 1);
+        {
+            L0Runtime sb_rt(0);
+            assert(sb_rt.init_copy_engine(2));
+            assert(sb_rt.has_copy_engine() && !sb_rt.has_dual_copy_engine());
+        }
+        ::unsetenv("XE_L0_SINGLE_BCS");
+    }
+
+    // 7. 4-way 64-set Fibonacci-hashed fast_dispatch_: zero thrashing on colliding handles
+    {
+        g_copy_queues = 2;
+        reset_counters();
+        L0Runtime rt(0);
+        rt.arg_cache_enabled_ = true;
+        void* d_buf = rt.alloc_device(128);
+
+        // Pick 4 kernels that would all collide under 1-way direct-mapped `(ptr >> 4) & 127`!
+        ze_kernel_handle_t ks[4] = {
+            reinterpret_cast<ze_kernel_handle_t>(0x10000),
+            reinterpret_cast<ze_kernel_handle_t>(0x10800),
+            reinterpret_cast<ze_kernel_handle_t>(0x11000),
+            reinterpret_cast<ze_kernel_handle_t>(0x11800),
+        };
+        for (int i = 0; i < 4; ++i) rt.launch(ks[i], 2, 1, 1, 16, 1, 1, d_buf, i);
+        assert(rt.fast_dispatch_misses_ == 4 && rt.fast_dispatch_hits_ == 0);
+        const int set_args_after_cold = g_set_arg_calls;
+        const int grp_calls_after_cold = g_group_size_calls;
+
+        // 40 alternating launches across all 4 colliding kernels -> 100% fast-cache hits (0 extra driver arg calls)!
+        for (int round = 0; round < 10; ++round) {
+            for (int i = 0; i < 4; ++i) rt.launch(ks[i], 2, 1, 1, 16, 1, 1, d_buf, i);
+        }
+        assert(rt.fast_dispatch_hits_ == 40 && rt.fast_dispatch_misses_ == 4);
+        assert(g_set_arg_calls == set_args_after_cold && g_group_size_calls == grp_calls_after_cold);
+        rt.free_device(d_buf, 128);
+    }
+
+    // 8. 8-slot fence ring + submit_recorded_batch + wrap-around (>8) + wait_submission + XE_L0_NO_FENCE_SYNC=1
+    {
+        g_copy_queues = 2;
+        reset_counters();
+        ::unsetenv("XE_L0_NO_FENCE_SYNC");
+        L0Runtime rt(0);
+
+        auto cl1 = rt.begin_record();
+        rt.end_record(cl1);
+        auto cl2 = rt.begin_record();
+        rt.end_record(cl2);
+        ze_command_list_handle_t batch[2] = {cl1, cl2};
+
+        // Single batched submit sends both CLs in 1 zeCommandQueueExecuteCommandLists call.
+        const uint64_t s_batch = rt.submit_recorded_batch(batch, 2);
+        assert(s_batch == 1 && g_exec_batch_counts.size() == 1 && g_exec_batch_counts[0] == 2);
+
+        // Wrap around the 8-slot fence ring with 10 total submissions.
+        uint64_t last_seq = s_batch;
+        for (int i = 0; i < 9; ++i) {
+            last_seq = rt.submit_recorded_async(cl1);
+        }
+        assert(last_seq == 10);
+
+        // Waiting on an in-ring submission uses fence query/sync, NOT zeCommandQueueSynchronize!
+        g_fence_not_ready_remaining = 1;
+        rt.wait_submission(last_seq);
+        assert(rt.synced_seq_ == last_seq);
+        assert(g_fence_query_calls >= 2 && g_queue_sync_calls == 0);
+
+        // Redundant sync_queue() when already synced is a zero-driver-call no-op.
+        const int fq_before = g_fence_query_calls;
+        rt.sync_queue();
+        assert(g_fence_query_calls == fq_before && g_queue_sync_calls == 0);
+
+        // Rollback env var XE_L0_NO_FENCE_SYNC=1 disables fence ring and uses zeCommandQueueSynchronize.
+        ::setenv("XE_L0_NO_FENCE_SYNC", "1", 1);
+        {
+            reset_counters();
+            L0Runtime nf_rt(0);
+            auto nf_cl = nf_rt.begin_record();
+            nf_rt.end_record(nf_cl);
+            const uint64_t s = nf_rt.submit_recorded_async(nf_cl);
+            nf_rt.wait_submission(s);
+            assert(g_queue_sync_calls == 1 && g_fence_query_calls == 0 && g_fence_sync_calls == 0);
+        }
+        ::unsetenv("XE_L0_NO_FENCE_SYNC");
+    }
+
+    // 9. AdaptiveWait yield-phase poll rate: once past spin_us, must query 1x per yield (not Batch=32x per yield)
+    {
+        struct FakeClock {
+            using duration = std::chrono::microseconds;
+            using time_point = std::chrono::time_point<FakeClock, duration>;
+            static int64_t& ticks() noexcept {
+                static int64_t t = 0;
+                return t;
+            }
+            static time_point now() noexcept { return time_point(duration(ticks())); }
+        };
+        FakeClock::ticks() = 0;
+        int polls = 0;
+        bool blocked = true;
+        const auto st = spin_then_block_batched_status<FakeClock, 32>(
+            ZE_RESULT_NOT_READY,
+            std::chrono::microseconds(0),
+            std::chrono::microseconds(1000),
+            [&]() -> ze_result_t {
+                ++polls;
+                FakeClock::ticks() += 10;
+                return (polls >= 3) ? ZE_RESULT_SUCCESS : ZE_RESULT_NOT_READY;
+            },
+            []() -> ze_result_t {
+                assert(false && "should have resolved during yield phase without blocking");
+                return ZE_RESULT_SUCCESS;
+            },
+            &blocked);
+        assert(st == ZE_RESULT_SUCCESS && polls == 3 && !blocked);
+    }
+
     // All handles and allocations destroyed cleanly with zero leaks and zero double-destroys!
     assert(g_double_destroy_errors == 0);
     assert(g_live_pools.empty());
     assert(g_live_events.empty());
     assert(g_live_cls.empty());
+    assert(g_live_fences.empty());
     assert(g_live_mem.empty());
 
     std::puts("test_l0_zero_wait_cpu: PASS (0 leaks, 0 double-destroys)");
