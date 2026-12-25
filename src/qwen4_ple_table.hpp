@@ -40,11 +40,16 @@ public:
 
     void load_exl3_sidecar(const std::string& path, int64_t eos_token_id,
                            const std::string& residency_opt = "",
-                           size_t ram_reserve_bytes = 0, int64_t lru_mb_opt = -1) {
+                           size_t ram_reserve_bytes = 0, int64_t lru_mb_opt = -1,
+                           bool defer_prefault = false) {
         close();
-        exl3.load(path, residency_opt, ram_reserve_bytes, lru_mb_opt);
+        exl3.load(path, residency_opt, ram_reserve_bytes, lru_mb_opt, defer_prefault);
         exl3.eos_token_id = eos_token_id;
         exl3_active = true;
+    }
+
+    void prefault_ram() {
+        if (exl3_active) exl3.prefault_ram();
     }
 
     Qwen4NgramFormat flat_format() const { return flat.format; }

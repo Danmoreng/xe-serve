@@ -245,7 +245,7 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 | **Faster `--tp 2` prefill** | `--tp-collective-dtype int8` | `M > 32` only; halves collective bandwidth. |
 | **Cap host RAM (`16 GB` PCs)** | `--moe-host-gb 4` | Prevents OOM on `16 GB` RAM hosts (`LM4` PLE + NVMe spillover). |
 | **Cap thinking tokens / compaction** | `--thinking-token-budget <N>`, `--compact-threshold 0.85` | Bounds runaway reasoning and exposes `X-Xe-Context-*` pre-overflow headers. |
-| **EXL3 prefill precision** | `--exl3-prefill-dtype auto\|fp16\|int8\|int4` | `int4` is strictly opt-in `734 TOPS` `INT4×INT4` L2-Strip for large-`M` dense GEMMs. |
+| **EXL3 prefill precision** | `--exl3-prefill-dtype auto\|fp16\|int8` | `auto` uses lossless INT8 L2-Strip on `<= 5 bpw` Qwen3.5/3.8 & Llama, exact FP16 on Gemma-4 12B & `>= 6 bpw`; `fp16` forces exact FP16 everywhere. |
 | **Rollback switches (`v0.19.0`)** | `XE_MOE_UNION=0`, `XE_NO_NH_W8A8_PREFILL=1`, `XE_NC_X3_TIER=1` | Leave unset (all ON by default). Use only to A/B or roll back Union VRAM+RAM residency (`#400`), Cascade-3 INT8 DPAS prefill (`#396`), or NemoChonk GPU-resident EXL3 slabs (`#399`). |
 
 Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md) · Upgrade summary: [`AGENT-UPGRADE-v0.19.0.md`](AGENT-UPGRADE-v0.19.0.md).

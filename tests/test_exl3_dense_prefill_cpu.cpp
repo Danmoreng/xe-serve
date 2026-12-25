@@ -300,6 +300,13 @@ void test_kernel_source_parity() {
     const std::string q3 = slurp("src/qwen3_hybrid_model.cpp");
     check(q3.find("part.K == I && part.K <= " + std::to_string(gu_max_k) + " &&") != std::string::npos,
           "Qwen3 hybrid fused gate_up K gate matches the kernel register geometry");
+
+    // Permanent W4A4 removal guard: zero INT4 activation-quant or i4xi4 DPAS kernels remain.
+    check(cl.find("exl3_dp_strip_i4_") == std::string::npos, "no W4A4 strip kernels in exl3_dense_prefill_l2.cl");
+    check(cl.find("exl3_dp_gemm_i4_") == std::string::npos,  "no W4A4 GEMM kernels in exl3_dense_prefill_l2.cl");
+    check(cl.find("exl3_dp_actq_i4_") == std::string::npos,  "no W4A4 actq kernels in exl3_dense_prefill_l2.cl");
+    check(hdr.find("XE_PREFILL_W4A4") == std::string::npos && hdr.find("XE_EXL3_DP_INT4") == std::string::npos,
+          "no W4A4 env vars in exl3_dense_prefill.hpp");
 }
 
 }  // namespace

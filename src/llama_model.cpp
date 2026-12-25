@@ -455,11 +455,9 @@ void LlamaDenseEngine::load_exl3_kernels(const std::string& kernel_dir) {
     // XE_EXL3_DENSE_STRIP=0 keeps every prefill projection on the per-tile kernels (same-binary A/B control).
     exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
     exl3_dp_int8_ = (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int8) ||
-                    (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int4) ||
                     (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Auto && kLlamaExl3DpAutoInt8);
     if (exl3_dp_enabled_) {
-        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_,
-                                        cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int4);
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
     }
 }
 
