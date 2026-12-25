@@ -2253,7 +2253,7 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
             const int out_f32 = 0;
             l0_.launch(k_i8_xmx_, gx, gy, 1, 128, 1, 1,
                        x, lin.w, lin.scale_f32, bptr, y, M, lin.N, lin.K, is_g128, has_b, out_f32);
-        } else if (M >= 2 && lin.N <= 1024 && lin.K >= 1024 && (lin.K & 127) == 0 &&
+        } else if (M >= 1 && lin.N <= 1024 && lin.K >= 1024 && (lin.K & 127) == 0 &&
                    k_i8_xmx_m8_k8_ != nullptr && !no_i8_xmx_m8_k8 && !no_i8_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
@@ -2262,13 +2262,13 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
             void* sptr = scale_t ? lin.scale_f32_t : lin.scale_f32;
             l0_.launch(k_i8_xmx_m8_k8_, gx, gy, 1, 128, 1, 1,
                        x, lin.w, sptr, bptr, y, M, lin.N, lin.K, is_g128, has_b, out_f32, scale_t);
-        } else if (M >= 2 && lin.N <= 1024 && k_i8_xmx_m8_k4_ != nullptr && !no_i8_xmx_m8_k4 && !no_i8_xmx_m8) {
+        } else if (M >= 1 && lin.N <= 1024 && k_i8_xmx_m8_k4_ != nullptr && !no_i8_xmx_m8_k4 && !no_i8_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             const int out_f32 = 0;
             l0_.launch(k_i8_xmx_m8_k4_, gx, gy, 1, 64, 1, 1,
                        x, lin.w, lin.scale_f32, bptr, y, M, lin.N, lin.K, is_g128, has_b, out_f32);
-        } else if (M >= 4 && k_i8_xmx_m8_ != nullptr && !no_i8_xmx_m8) {
+        } else if (M >= 1 && k_i8_xmx_m8_ != nullptr && !no_i8_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             const int out_f32 = 0;
@@ -2282,7 +2282,7 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
     } else {
         static const bool no_bf16_xmx_m8 = env_flag_on("XE_HY41_NO_BF16_XMX_M8");
         static const bool no_bf16_k16 = env_flag_on("XE_HY41_NO_BF16_K16");
-        if (M >= 2 && M <= 16 && lin.K >= 512 && k_bf16_xmx_m8_k16_ != nullptr && !no_bf16_k16 && !no_bf16_xmx_m8) {
+        if (M >= 1 && M <= 16 && lin.K >= 512 && k_bf16_xmx_m8_k16_ != nullptr && !no_bf16_k16 && !no_bf16_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             void* bptr = lin.bias ? lin.bias : d_dummy_;
@@ -2290,7 +2290,7 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
             const int out_f32 = 0;
             l0_.launch(k_bf16_xmx_m8_k16_, gx, gy, 1, 256, 1, 1,
                        x, lin.w, bptr, y, M, lin.N, lin.K, has_b, out_f32);
-        } else if (M >= 2 && M <= 16 && k_bf16_xmx_m8_ != nullptr && !no_bf16_xmx_m8) {
+        } else if (M >= 1 && M <= 16 && k_bf16_xmx_m8_ != nullptr && !no_bf16_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             void* bptr = lin.bias ? lin.bias : d_dummy_;
@@ -2357,7 +2357,7 @@ void Hy41Engine::launch_lm_head(void* x, void* logits_out, int M) {
             l0_.launch(k_i8_xmx_, gx, gy, 1, 128, 1, 1,
                        x, lm_head_i8_, lm_head_i8_scale_, d_dummy_, logits_out,
                        M, V, H, is_g128, has_b, out_f32);
-        } else if (M >= 4 && k_i8_xmx_m8_ != nullptr && !no_i8_xmx_m8) {
+        } else if (M >= 1 && k_i8_xmx_m8_ != nullptr && !no_i8_xmx_m8) {
             const uint32_t gx = (uint32_t)((V + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             const int has_b = 0;
@@ -2612,10 +2612,9 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
     }
 
     // 3. Absorb coalesced W_k^T into Q (+ fused Q RoPE when M <= 16!) -> q_full [M, n_heads, 576]
-    static const bool no_h1_mla = env_flag_on("XE_HY41_NO_H1_MLA");
     static const bool no_mla_absorb_xmx_m8 = env_flag_on("XE_HY41_NO_MLA_ABSORB_XMX_M8");
     if (use_fused_q_absorb) {
-        if (M >= 4 && !no_mla_absorb_xmx_m8 && k_mla_absorb_q_rope_t_xmx_m8_ != nullptr) {
+        if (M >= 1 && !no_mla_absorb_xmx_m8 && k_mla_absorb_q_rope_t_xmx_m8_ != nullptr) {
             const uint32_t gx = (uint32_t)((cfg_.kv_lora_rank + 31) / 32);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             if (graph_recording_ && k_mla_absorb_q_rope_t_xmx_m8_dynpos_ != nullptr && pos_buf != nullptr) {
@@ -2627,7 +2626,7 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
                            d_q_b_, lw.kv_b_wk_t, inv_freq, d_q_full_, start_pos, M, n_heads,
                            cfg_.qk_nope_head_dim, cfg_.qk_rope_head_dim, cfg_.kv_lora_rank);
             }
-        } else if (M > 1 && k_mla_absorb_q_rope_t_mr_ != nullptr) {
+        } else if (M >= 1 && k_mla_absorb_q_rope_t_mr_ != nullptr) {
             const uint32_t gx = (uint32_t)((cfg_.kv_lora_rank + 31) / 32);
             const uint32_t gz = (uint32_t)((M + 7) / 8);
             if (graph_recording_ && k_mla_absorb_q_rope_t_mr_dynpos_ != nullptr && pos_buf != nullptr) {
@@ -2711,7 +2710,7 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
                 void* hw_sub = static_cast<uint16_t*>(d_idx_hw_) + (size_t)r0 * (size_t)cfg_.index_n_heads;
                 void* tbl_sub = static_cast<int32_t*>(d_idx_table_) + (size_t)r0 * (size_t)cfg_.index_topk;
                 void* len_sub = static_cast<int32_t*>(d_idx_lens_) + (size_t)r0;
-                if (rm >= 4 && cfg_.index_head_dim == 128 && k_idx_score_xmx_ != nullptr && !no_idx_xmx) {
+                if (rm >= 1 && cfg_.index_head_dim == 128 && k_idx_score_xmx_ != nullptr && !no_idx_xmx) {
                     l0_.launch(k_idx_score_xmx_, (uint32_t)((sub_vis + 127) / 128), (uint32_t)((rm + 15) / 16), 1,
                                128, 1, 1,
                                q_sub, hw_sub, ix.group_keys_cache, d_idx_scores_,
@@ -2766,34 +2765,23 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
                        ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk, attn_scale);
         }
     } else if (cfg_.kv_lora_rank == 512 && cfg_.qk_rope_head_dim == 64 && (n_heads % 8) == 0) {
-        if (!use_indices && kv_len <= 128 && k_mla_attn_h1_single_dynpos_ != nullptr && pos_buf != nullptr && !no_h1_mla) {
-            l0_.launch(k_mla_attn_h1_single_dynpos_, (uint32_t)n_heads, (uint32_t)M, 1, 128, 1, 1,
-                       d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
+        // Constant 8-split MLA across all kv_len so row r of M=2..16 verify is bit-identical to M=1 decode
+        // even when crossing kv_len=128/512/index_topk (no split-count change -> 0-ULP drift).
+        const int n_splits = hy41_mla_splits(kv_len, cfg_.index_topk, lw.is_swa);
+        if (graph_recording_ && k_mla_attn_g8_split_dynpos_ != nullptr && pos_buf != nullptr) {
+            l0_.launch(k_mla_attn_g8_split_dynpos_, (uint32_t)(n_heads / 8), (uint32_t)n_splits, (uint32_t)M, 128, 1, 1,
+                       d_q_full_, lw.kv_cache, d_idx_table_, d_idx_lens_, d_mla_split_meta_, d_mla_split_acc_,
                        pos_buf, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
-                       attn_scale);
-        } else if (!use_indices && kv_len <= 128 && k_mla_attn_g8_single_dynpos_ != nullptr && pos_buf != nullptr) {
-            l0_.launch(k_mla_attn_g8_single_dynpos_, (uint32_t)(n_heads / 8), (uint32_t)M, 1, 128, 1, 1,
-                       d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
-                       pos_buf, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
-                       attn_scale);
+                       n_splits, attn_scale);
         } else {
-            const int n_splits = use_indices ? (lw.is_swa ? 8 : 16)
-                                             : hy41_mla_splits(kv_len, cfg_.index_topk, lw.is_swa);
-            if (graph_recording_ && k_mla_attn_g8_split_dynpos_ != nullptr && pos_buf != nullptr) {
-                l0_.launch(k_mla_attn_g8_split_dynpos_, (uint32_t)(n_heads / 8), (uint32_t)n_splits, (uint32_t)M, 128, 1, 1,
-                           d_q_full_, lw.kv_cache, d_idx_table_, d_idx_lens_, d_mla_split_meta_, d_mla_split_acc_,
-                           pos_buf, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
-                           n_splits, attn_scale);
-            } else {
-                l0_.launch(k_mla_attn_g8_split_, (uint32_t)(n_heads / 8), (uint32_t)n_splits, (uint32_t)M, 128, 1, 1,
-                           d_q_full_, lw.kv_cache, d_idx_table_, d_idx_lens_, d_mla_split_meta_, d_mla_split_acc_,
-                           start_pos, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
-                           n_splits, attn_scale);
-            }
-            l0_.launch(k_mla_attn_g8_reduce_, (uint32_t)(M * n_heads), 1, 1, 128, 1, 1,
-                       d_mla_split_meta_, d_mla_split_acc_, lw.learnable_sink, d_attn_latent_,
-                       n_heads, n_splits);
+            l0_.launch(k_mla_attn_g8_split_, (uint32_t)(n_heads / 8), (uint32_t)n_splits, (uint32_t)M, 128, 1, 1,
+                       d_q_full_, lw.kv_cache, d_idx_table_, d_idx_lens_, d_mla_split_meta_, d_mla_split_acc_,
+                       start_pos, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
+                       n_splits, attn_scale);
         }
+        l0_.launch(k_mla_attn_g8_reduce_, (uint32_t)(M * n_heads), 1, 1, 128, 1, 1,
+                   d_mla_split_meta_, d_mla_split_acc_, lw.learnable_sink, d_attn_latent_,
+                   n_heads, n_splits);
     } else {
         l0_.launch(k_mla_attn_, (uint32_t)(M * n_heads), 1, 1, 128, 1, 1,
                    d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
@@ -2811,13 +2799,13 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
                    128, 1, 1,
                    d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
                    M, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
-    } else if (!no_mla_out_xmx && !no_mla_out_xmx_m8 && M >= 4 && k_mla_out_gate_xmx_m8_ != nullptr) {
+    } else if (!no_mla_out_xmx && !no_mla_out_xmx_m8 && M >= 1 && k_mla_out_gate_xmx_m8_ != nullptr) {
         l0_.launch(k_mla_out_gate_xmx_m8_,
                    (uint32_t)((cfg_.v_head_dim + 31) / 32), (uint32_t)((M + 7) / 8), (uint32_t)n_heads,
                    32, 1, 1,
                    d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
                    M, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
-    } else if (!no_mla_out_xmx && M >= 4 && k_mla_out_gate_xmx_ != nullptr) {
+    } else if (!no_mla_out_xmx && M >= 1 && k_mla_out_gate_xmx_ != nullptr) {
         l0_.launch(k_mla_out_gate_xmx_,
                    (uint32_t)((cfg_.v_head_dim + 63) / 64), (uint32_t)((M + 31) / 32), (uint32_t)n_heads,
                    128, 1, 1,
@@ -2865,11 +2853,11 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
             l0_.launch(k_router_logits_xmx_prefill_, (uint32_t)((E + 63) / 64), (uint32_t)((M + 31) / 32), 1, 128, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, E);
-        } else if (M >= 2 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
+        } else if (M >= 1 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
             l0_.launch(k_router_logits_xmx_m8_k16_, (uint32_t)((E + 15) / 16), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, E);
-        } else if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
+        } else if (M >= 1 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
             l0_.launch(k_router_logits_xmx_m8_, (uint32_t)((E + 15) / 16), (uint32_t)((M + 7) / 8), 1, 64, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, E);
@@ -3947,11 +3935,11 @@ void Hy41Engine::run_moe(int layer_idx, int M, bool skip_allreduce) {
                 l0_.launch(k_router_logits_xmx_prefill_, (uint32_t)((cfg_.n_routed_experts + 63) / 64), (uint32_t)((M + 31) / 32), 1, 128, 1, 1,
                            d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                            M, H, cfg_.n_routed_experts);
-            } else if (M >= 2 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
+            } else if (M >= 1 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
                 l0_.launch(k_router_logits_xmx_m8_k16_, (uint32_t)((cfg_.n_routed_experts + 15) / 16), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
                            d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                            M, H, cfg_.n_routed_experts);
-            } else if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
+            } else if (M >= 1 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
                 l0_.launch(k_router_logits_xmx_m8_, (uint32_t)((cfg_.n_routed_experts + 15) / 16), (uint32_t)((M + 7) / 8), 1, 64, 1, 1,
                            d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                            M, H, cfg_.n_routed_experts);
@@ -4194,11 +4182,11 @@ void Hy41Engine::run_moe(int layer_idx, int M, bool skip_allreduce) {
             l0_.launch(k_router_logits_xmx_prefill_, (uint32_t)((cfg_.n_routed_experts + 63) / 64), (uint32_t)((M + 31) / 32), 1, 128, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, cfg_.n_routed_experts);
-        } else if (M >= 2 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
+        } else if (M >= 1 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
             l0_.launch(k_router_logits_xmx_m8_k16_, (uint32_t)((cfg_.n_routed_experts + 15) / 16), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, cfg_.n_routed_experts);
-        } else if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
+        } else if (M >= 1 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
             l0_.launch(k_router_logits_xmx_m8_, (uint32_t)((cfg_.n_routed_experts + 15) / 16), (uint32_t)((M + 7) / 8), 1, 64, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, cfg_.n_routed_experts);
@@ -4774,21 +4762,17 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
     }
 }
 
-int Hy41Engine::sample_from_logits(const SamplingParams& sp, std::mt19937& rng, std::vector<float>* out_logits) {
+int Hy41Engine::sample_from_logits(const SamplingParams& sp, Sampler& sampler, std::vector<float>* out_logits) {
     const int V = tp_plan_.local_vocab;
     if (out_logits) {
         out_logits->resize((size_t)V);
         l0_.d2h(out_logits->data(), d_logits_, (size_t)V * sizeof(float));
         l0_.sync();
         if (tp_plan_.tp_size > 1) return -1;
-        if (sp.temperature <= 0.0f || opt_.greedy) {
-            return (int)(std::max_element(out_logits->begin(), out_logits->end()) - out_logits->begin());
-        }
-        Sampler sampler(rng());
         return sampler.sample_one(out_logits->data(), V, sp);
     }
 
-    const bool is_greedy = (sp.temperature <= 0.0f || opt_.greedy);
+    const bool is_greedy = (sp.temperature <= 0.0f);
     if (is_greedy && !sp.has_penalties() && sp.suppressed_token_id < 0) {
         if (tp_plan_.tp_size > 1) {
             const int n_wg = (V + 255) / 256;
@@ -4814,64 +4798,67 @@ int Hy41Engine::sample_from_logits(const SamplingParams& sp, std::mt19937& rng, 
         return local_tok;
     }
 
-    // Fast GPU top-64 sampling (zero full-vocab D2H!) when top_k in [1..64] and no penalties
-    if (sp.top_k > 0 && sp.top_k <= 64 && !sp.has_penalties() && sp.suppressed_token_id < 0) {
-        const int K = std::min(64, sp.top_k);
-        const int n_wg = (V + 255) / 256;
-        l0_.launch(k_topk_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
-                   d_logits_, d_topk_val_, d_topk_idx_, V, K, n_wg);
-        l0_.launch(k_topk_s2_, 1, 1, 1, 256, 1, 1,
-                   d_topk_val_, d_topk_idx_, d_wg_max_val_, d_wg_max_idx_, n_wg * K, K, V);
-        std::array<float, 64> vals{};
-        std::array<int32_t, 64> idxs{};
-        l0_.d2h(vals.data(), d_wg_max_val_, (size_t)K * sizeof(float));
-        l0_.d2h(idxs.data(), d_wg_max_idx_, (size_t)K * sizeof(int32_t));
-        l0_.sync();
-        if (tp_plan_.tp_size > 1) {
-            for (int i = 0; i < K; ++i) idxs[(size_t)i] += tp_plan_.vocab_offset;
-            std::array<float, 64> mvals{};
-            std::array<int32_t, 64> midxs{};
-            const int n = tp_comm_->gather_topk64(tp_plan_.tp_rank, vals.data(), idxs.data(), K, mvals.data(), midxs.data());
-            Sampler sampler(rng());
-            return sampler.sample_from_topk(mvals.data(), midxs.data(), n, sp);
-        }
-        Sampler sampler(rng());
-        return sampler.sample_from_topk(vals.data(), idxs.data(), K, sp);
-    }
-
-    // Fast certified GPU top-64 + logit-mass nucleus sampling (520 B D2H vs 524 KiB full logits)
-    if (tp_plan_.tp_size == 1 && Sampler::nucleus_from_topk_ok(sp)) {
+    // Exact GPU top-64 + logit-mass path matching verify_hy41_dfly_from_top64_mass bit-for-bit on 1x and TP=2.
+    const bool use_topk = !is_greedy && sp.uses_gpu_topk() && sp.suppressed_token_id < 0;
+    const bool use_nucleus = !is_greedy && !use_topk && Sampler::nucleus_from_topk_ok(sp);
+    if (use_topk || use_nucleus) {
         GpuTop64Mass gm{};
         compute_top64_mass_rows(1, sp.temperature, &gm);
-        Sampler sampler(rng());
-        int tok = 0;
-        if (sampler.sample_nucleus_from_topk(gm, V, sp, tok)) return tok;
+        if (tp_plan_.tp_size == 1) {
+            if (use_topk) {
+                if (!gm.row_has_nan) {
+                    return sampler.sample_from_topk(gm.val, gm.idx, GpuTop64Mass::K, sp);
+                }
+            } else {
+                int tok = 0;
+                if (sampler.sample_nucleus_from_topk(gm, V, sp, tok)) return tok;
+            }
+        } else {
+            GpuTop64Mass s0{}, s1{};
+            int v0 = 0, v1 = 0;
+            tp_comm_->gather_top64_mass(tp_plan_.tp_rank, gm, V, s0, v0, s1, v1);
+            if (use_topk) {
+                if (!s0.row_has_nan && !s1.row_has_nan) {
+                    constexpr int K = GpuTop64Mass::K;
+                    struct Cand { float v; int id; };
+                    std::array<Cand, 2 * K> merged{};
+                    int n = 0;
+                    for (int i = 0; i < K; ++i) {
+                        if (std::isfinite(s0.val[i])) merged[(size_t)n++] = {s0.val[i], s0.idx[i]};
+                    }
+                    for (int i = 0; i < K; ++i) {
+                        if (std::isfinite(s1.val[i])) merged[(size_t)n++] = {s1.val[i], s1.idx[i]};
+                    }
+                    std::sort(merged.begin(), merged.begin() + n, [](const Cand& a, const Cand& b) {
+                        return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
+                    });
+                    const int m = std::min(K, n);
+                    std::array<float, K> mv{};
+                    std::array<int, K> mi{};
+                    for (int i = 0; i < m; ++i) {
+                        mv[(size_t)i] = merged[(size_t)i].v;
+                        mi[(size_t)i] = merged[(size_t)i].id;
+                    }
+                    if (m > 0) {
+                        return sampler.sample_from_topk(mv.data(), mi.data(), m, sp);
+                    }
+                }
+            } else {
+                int tok = 0;
+                if (sampler.sample_nucleus_from_tp2_topk(s0, v0, s1, v1, sp, tok)) return tok;
+            }
+        }
     }
 
-    // Fallback host sampling
+    // Exact full-vocab fallback (identical to verify_hy41_dfly_from_top64_mass uncertified fallback).
     std::vector<float> logits((size_t)V);
     l0_.d2h(logits.data(), d_logits_, (size_t)V * sizeof(float));
     l0_.sync();
     if (tp_plan_.tp_size > 1) {
-        // Take local top-64 on host and merge across ranks
-        std::vector<int> ord((size_t)V);
-        std::iota(ord.begin(), ord.end(), 0);
-        const int K = std::min(64, V);
-        std::partial_sort(ord.begin(), ord.begin() + K, ord.end(),
-                          [&](int a, int b) { return logits[(size_t)a] > logits[(size_t)b]; });
-        std::array<float, 64> vals{};
-        std::array<int32_t, 64> idxs{};
-        for (int i = 0; i < K; ++i) {
-            vals[(size_t)i] = logits[(size_t)ord[(size_t)i]];
-            idxs[(size_t)i] = tp_plan_.vocab_offset + ord[(size_t)i];
-        }
-        std::array<float, 64> mvals{};
-        std::array<int32_t, 64> midxs{};
-        const int n = tp_comm_->gather_topk64(tp_plan_.tp_rank, vals.data(), idxs.data(), K, mvals.data(), midxs.data());
-        Sampler sampler(rng());
-        return sampler.sample_from_topk(mvals.data(), midxs.data(), n, sp);
+        std::vector<float> full_logits;
+        tp_comm_->gather_full_logits(tp_plan_.tp_rank, logits.data(), V, full_logits);
+        return sampler.sample_one(full_logits.data(), (int)full_logits.size(), sp);
     }
-    Sampler sampler(rng());
     return sampler.sample_one(logits.data(), V, sp);
 }
 
@@ -4917,7 +4904,7 @@ bool Hy41Engine::can_use_target_graph(int M, int cur_pos, bool sample_last) cons
 
 int Hy41Engine::run_stage_chunk(const int32_t* cur_toks, const uint16_t* in_streams_host,
                                 uint16_t* out_streams_host, int chunk, int cur_pos, bool sample_last,
-                                const SamplingParams& sp, std::mt19937& rng, std::vector<float>* out_logits) {
+                                const SamplingParams& sp, Sampler& sampler, std::vector<float>* out_logits) {
     const int H = cfg_.hidden_size;
     const size_t stream_bytes = (size_t)chunk * (size_t)cfg_.hc_mult * (size_t)H * sizeof(uint16_t);
 
@@ -4977,7 +4964,7 @@ int Hy41Engine::run_stage_chunk(const int32_t* cur_toks, const uint16_t* in_stre
 
         pos_ = cur_pos + chunk;
         if (sample_last) {
-            return sample_from_logits(sp, rng, out_logits);
+            return sample_from_logits(sp, sampler, out_logits);
         }
         return -1;
     }
@@ -5136,7 +5123,7 @@ int Hy41Engine::run_stage_chunk(const int32_t* cur_toks, const uint16_t* in_stre
             l0_.d2d(d_last_hidden_, d_norm_, (size_t)H * sizeof(uint16_t));
         }
         launch_lm_head(d_norm_, d_logits_, 1);
-        return sample_from_logits(sp, rng, out_logits);
+        return sample_from_logits(sp, sampler, out_logits);
     }
     return -1;
 }
@@ -5433,7 +5420,7 @@ void Hy41Engine::rollback_to(int new_pos, int commit_row_idx) {
     }
 }
 
-int Hy41Engine::prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
+int Hy41Engine::prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
                         bool sample_last, std::vector<float>* out_logits) {
     if (n <= 0 || pos_ + n > max_seq_) {
         throw std::runtime_error("hy_v4_flash: prefill exceeds max_seq");
@@ -5443,16 +5430,16 @@ int Hy41Engine::prefill(const int32_t* tokens, int n, const SamplingParams& sp, 
         const int chunk = std::min(max_chunk_, n - offset);
         const bool is_last = (offset + chunk == n);
         const int tok = run_stage_chunk(tokens + offset, nullptr, nullptr, chunk, pos_,
-                                        is_last && sample_last, sp, rng, is_last ? out_logits : nullptr);
+                                        is_last && sample_last, sp, sampler, is_last ? out_logits : nullptr);
         offset += chunk;
         if (is_last && sample_last) return tok;
     }
     return -1;
 }
 
-int Hy41Engine::decode_step(int32_t token_id, const SamplingParams& sp, std::mt19937& rng,
+int Hy41Engine::decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                             std::vector<float>* out_logits) {
-    return prefill(&token_id, 1, sp, rng, true, out_logits);
+    return prefill(&token_id, 1, sp, sampler, true, out_logits);
 }
 
 // ---- Hy41TpGroup (--tp 2 with EP=2 + P2P AllReduce + DFly2.1) ------------------------------------------------------
@@ -5535,9 +5522,9 @@ void Hy41TpGroup::worker_loop() {
         std::exception_ptr ex;
         try {
             if (cmd == Cmd::Prefill) {
-                std::mt19937 r1(cmd_seed_);
+                Sampler dummy_r1(0u);
                 (void)ranks_[1]->run_stage_chunk(cmd_tokens_, nullptr, nullptr, cmd_n_, cmd_cur_pos_,
-                                                 cmd_sample_last_, cmd_sp_, r1,
+                                                 cmd_sample_last_, cmd_sp_, dummy_r1,
                                                  cmd_want_logits_ ? &rank1_logits_ : nullptr);
             } else if (cmd == Cmd::ProposeDfly) {
                 (void)ranks_[1]->propose_dfly(cmd_anchor_tok_);
@@ -5602,7 +5589,7 @@ void Hy41TpGroup::save_hot_profile() {
     if (ranks_[0]) ranks_[0]->save_hot_profile();
 }
 
-int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
+int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
                          bool sample_last, std::vector<float>* out_logits) {
     if (n <= 0 || ranks_[0]->pos() + n > ranks_[0]->max_seq()) {
         throw std::runtime_error("hy_v4_flash: prefill exceeds max_seq");
@@ -5613,7 +5600,6 @@ int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp,
         const int chunk = std::min(max_c, n - offset);
         const bool is_last = (offset + chunk == n);
         const int cur_pos = ranks_[0]->pos();
-        const uint32_t seed = rng();
 
         const uint64_t cid = ranks_[0]->start_shared_engram_chunk(tokens + offset, chunk, cur_pos);
         ranks_[0]->set_external_engram_chunk(cid);
@@ -5626,16 +5612,14 @@ int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp,
         cmd_sample_last_ = is_last && sample_last;
         cmd_want_logits_ = want_logits;
         cmd_sp_ = sp;
-        cmd_seed_ = seed;
         dispatch_rank1(Cmd::Prefill);
 
-        std::mt19937 r0(seed);
         std::vector<float> r0_logits;
         int tok = -1;
         std::exception_ptr err0;
         try {
             tok = ranks_[0]->run_stage_chunk(tokens + offset, nullptr, nullptr, chunk, cur_pos,
-                                             is_last && sample_last, sp, r0, want_logits ? &r0_logits : nullptr);
+                                             is_last && sample_last, sp, sampler, want_logits ? &r0_logits : nullptr);
         } catch (...) {
             err0 = std::current_exception();
             comm_->notify_failure();
@@ -5653,18 +5637,7 @@ int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp,
             if (n1 > 0) std::memcpy(out_logits->data() + n0, rank1_logits_.data(), n1 * sizeof(float));
             if (sample_last) {
                 const int V = (int)(n0 + n1);
-                if (sp.temperature <= 0.0f) {
-                    int best = 0;
-                    float best_v = -std::numeric_limits<float>::infinity();
-                    for (int i = 0; i < V; ++i) {
-                        const float v = (*out_logits)[(size_t)i];
-                        if (std::isfinite(v) && v > best_v) { best_v = v; best = i; }
-                    }
-                    tok = best;
-                } else {
-                    Sampler sampler(seed);
-                    tok = sampler.sample_one(out_logits->data(), V, sp);
-                }
+                tok = sampler.sample_one(out_logits->data(), V, sp);
             }
         }
         offset += chunk;
@@ -5673,9 +5646,9 @@ int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp,
     return -1;
 }
 
-int Hy41TpGroup::decode_step(int32_t token_id, const SamplingParams& sp, std::mt19937& rng,
+int Hy41TpGroup::decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                              std::vector<float>* out_logits) {
-    return prefill(&token_id, 1, sp, rng, true, out_logits);
+    return prefill(&token_id, 1, sp, sampler, true, out_logits);
 }
 
 std::vector<int32_t> Hy41TpGroup::propose_dfly(int32_t anchor_tok) {
@@ -5882,14 +5855,14 @@ void Hy41Pipeline::save_hot_profile() {
     for (auto& st : stages_) st->save_hot_profile();
 }
 
-int Hy41Pipeline::prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
+int Hy41Pipeline::prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
                           bool sample_last, std::vector<float>* out_logits) {
-    if (tp_group_) return tp_group_->prefill(tokens, n, sp, rng, sample_last, out_logits);
+    if (tp_group_) return tp_group_->prefill(tokens, n, sp, sampler, sample_last, out_logits);
     if (n <= 0 || pos_ + n > max_seq()) {
         throw std::runtime_error("hy_v4_flash: prefill exceeds max_seq");
     }
     if (stages_.size() == 1) {
-        const int tok = stages_[0]->prefill(tokens, n, sp, rng, sample_last, out_logits);
+        const int tok = stages_[0]->prefill(tokens, n, sp, sampler, sample_last, out_logits);
         pos_ = stages_[0]->pos();
         return tok;
     }
@@ -5902,7 +5875,7 @@ int Hy41Pipeline::prefill(const int32_t* tokens, int n, const SamplingParams& sp
             const uint16_t* in_p = (s == 0) ? nullptr : stage_buf_.data();
             uint16_t* out_p = (s + 1 < stages_.size()) ? stage_buf_.data() : nullptr;
             tok = stages_[s]->run_stage_chunk(tokens + offset, in_p, out_p, chunk, pos_,
-                                              is_last && sample_last, sp, rng, is_last ? out_logits : nullptr);
+                                              is_last && sample_last, sp, sampler, is_last ? out_logits : nullptr);
         }
         pos_ += chunk;
         offset += chunk;
@@ -5911,10 +5884,10 @@ int Hy41Pipeline::prefill(const int32_t* tokens, int n, const SamplingParams& sp
     return -1;
 }
 
-int Hy41Pipeline::decode_step(int32_t token_id, const SamplingParams& sp, std::mt19937& rng,
+int Hy41Pipeline::decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                               std::vector<float>* out_logits) {
-    if (tp_group_) return tp_group_->decode_step(token_id, sp, rng, out_logits);
-    return prefill(&token_id, 1, sp, rng, true, out_logits);
+    if (tp_group_) return tp_group_->decode_step(token_id, sp, sampler, out_logits);
+    return prefill(&token_id, 1, sp, sampler, true, out_logits);
 }
 
 std::vector<int32_t> Hy41Pipeline::propose_dfly(int32_t anchor_tok) {

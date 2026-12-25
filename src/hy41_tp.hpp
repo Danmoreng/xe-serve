@@ -6,6 +6,7 @@
 // Header-only and device-free by default; L0 methods are templated on L0Runtime so pure CPU tests compile without L0.
 
 #include "hy41_config.hpp"
+#include "sampler_topk.hpp"
 #include "spin_wait.hpp"
 
 #include <algorithm>
@@ -245,6 +246,31 @@ public:
         return out_n;
     }
 
+    // Exchange per-rank GpuTop64Mass + local_vocab for exact TP=2 certified top-p/top-k sampling.
+    void gather_top64_mass(int rank, const GpuTop64Mass& local_gm, int local_vocab,
+                           GpuTop64Mass& out_s0, int& out_v0, GpuTop64Mass& out_s1, int& out_v1) {
+        top64_mass_[rank] = local_gm;
+        top64_vocab_[rank] = local_vocab;
+        host_barrier();
+        out_s0 = top64_mass_[0];
+        out_v0 = top64_vocab_[0];
+        out_s1 = top64_mass_[1];
+        out_v1 = top64_vocab_[1];
+        host_barrier();
+    }
+
+    // Exchange full local vocab logits across TP=2 ranks for exact fallback Sampler::sample_one.
+    void gather_full_logits(int rank, const float* local_logits, int local_vocab, std::vector<float>& out_full) {
+        logits_staging_[rank].assign(local_logits, local_logits + local_vocab);
+        host_barrier();
+        const size_t n0 = logits_staging_[0].size();
+        const size_t n1 = logits_staging_[1].size();
+        out_full.resize(n0 + n1);
+        if (n0 > 0) std::memcpy(out_full.data(), logits_staging_[0].data(), n0 * sizeof(float));
+        if (n1 > 0) std::memcpy(out_full.data() + n0, logits_staging_[1].data(), n1 * sizeof(float));
+        host_barrier();
+    }
+
     // Level-Zero rank buffer init (alloc_device_peer for P2P, alloc_host fallback when !p2p).
     template <class L0>
     void init_rank_l0(L0& rt, int rank, int max_rows, int H, RankState& st) {
@@ -346,6 +372,9 @@ private:
     std::array<int, 2> topk_k_{0, 0};
     std::array<std::array<float, kHy41TpTopK>, 2> topk_vals_{};
     std::array<std::array<int32_t, kHy41TpTopK>, 2> topk_ids_{};
+    std::array<GpuTop64Mass, 2> top64_mass_{};
+    std::array<int, 2> top64_vocab_{0, 0};
+    std::array<std::vector<float>, 2> logits_staging_;
 };
 
 }  // namespace xe2

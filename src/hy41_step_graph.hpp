@@ -53,20 +53,20 @@ static_assert(offsetof(Hy41StepMeta, tok_ids) == 16);
 static_assert(offsetof(Hy41StepMeta, engram_mask) == 80);
 
 // KV-length bucket for Hy4.1 recorded step graphs:
-//   0 = dense short context (kv_len <= 128, 1-split MLA)
-//   1 = dense medium context (129 .. index_topk)
-//   2 = sparse DSA context (> index_topk, uses top-k index table)
+//   0 = dense context (kv_len <= index_topk, constant 8-split MLA for strict M=1..16 bit-exactness)
+//   1 = sparse DSA context (kv_len > index_topk, uses top-k index table)
 inline int hy41_kv_bucket(int kv_len, int index_topk) noexcept {
-    if (kv_len <= 128) return 0;
-    if (kv_len <= index_topk) return 1;
-    return 2;
+    return (kv_len <= index_topk) ? 0 : 1;
 }
 
-// Recommended MLA split-KV split count for a given kv_len / bucket (always in [1, 16]).
+// Constant MLA split-KV split count across all kv_len so row r of an M=2..16 verify block
+// executes the exact same split partitioning and FP32 reduction order as M=1 serial decode
+// even when crossing kv_len=128/512/index_topk (also eliminates 128/512 L0 graph re-records).
 inline int hy41_mla_splits(int kv_len, int index_topk, bool is_swa = false) noexcept {
-    if (kv_len <= 128) return 1;
-    if (is_swa) return 8;
-    return (kv_len <= index_topk && kv_len <= 512) ? 4 : 8;
+    (void)kv_len;
+    (void)index_topk;
+    (void)is_swa;
+    return 8;
 }
 
 // Cache key capturing every control-plane parameter baked into a recorded L0 command list.

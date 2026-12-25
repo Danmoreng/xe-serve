@@ -207,16 +207,16 @@ public:
     void drain_shared_engram_chunk();
 
     // Prefill `n` tokens starting at current pos_ (returns next token id if sample_last is true).
-    int prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
+    int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
                 bool sample_last = true, std::vector<float>* out_logits = nullptr);
 
     // Single-token decode step at pos_ (advances pos_ by 1, returns sampled next token id).
-    int decode_step(int32_t token_id, const SamplingParams& sp, std::mt19937& rng,
+    int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                     std::vector<float>* out_logits = nullptr);
 
     // Pipeline stage forward for one chunk of M tokens starting at cur_pos.
     int run_stage_chunk(const int32_t* cur_toks, const uint16_t* in_streams_host, uint16_t* out_streams_host,
-                        int M, int cur_pos, bool sample_last, const SamplingParams& sp, std::mt19937& rng,
+                        int M, int cur_pos, bool sample_last, const SamplingParams& sp, Sampler& sampler,
                         std::vector<float>* out_logits = nullptr);
 
     // DFly2.1 speculative decoding support
@@ -278,7 +278,7 @@ private:
                                std::vector<int>& out_vslots, bool wait_ccs_first);
     void verify_block_forward(const int32_t* block_tokens, int K);
     bool can_use_target_graph(int M, int cur_pos, bool sample_last) const noexcept;
-    int sample_from_logits(const SamplingParams& sp, std::mt19937& rng, std::vector<float>* out_logits);
+    int sample_from_logits(const SamplingParams& sp, Sampler& sampler, std::vector<float>* out_logits);
 
     L0Runtime& l0_;
     std::string model_dir_;
@@ -623,9 +623,9 @@ public:
     void reset();
     void save_hot_profile();
 
-    int prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
+    int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
                 bool sample_last = true, std::vector<float>* out_logits = nullptr);
-    int decode_step(int32_t token_id, const SamplingParams& sp, std::mt19937& rng,
+    int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                     std::vector<float>* out_logits = nullptr);
 
     std::vector<int32_t> propose_dfly(int32_t anchor_tok);
@@ -672,7 +672,6 @@ private:
     float cmd_temp_ = 0.0f;
     int cmd_row_idx_ = 0;
     SamplingParams cmd_sp_{};
-    uint32_t cmd_seed_ = 42u;
     int32_t cmd_anchor_tok_ = 0;
     std::vector<float> rank1_logits_;
     std::array<float, 16> rank1_argmax_vals_{};
@@ -702,9 +701,9 @@ public:
     void reset();
     void save_hot_profile();
 
-    int prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
+    int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
                 bool sample_last = true, std::vector<float>* out_logits = nullptr);
-    int decode_step(int32_t token_id, const SamplingParams& sp, std::mt19937& rng,
+    int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                     std::vector<float>* out_logits = nullptr);
 
     std::vector<int32_t> propose_dfly(int32_t anchor_tok);

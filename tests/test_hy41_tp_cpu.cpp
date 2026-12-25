@@ -288,27 +288,27 @@ static void test_l0_p2p_and_host_fallback_paths() {
 }
 
 static void test_step_graph_keys_and_buckets() {
-    // 1. hy41_kv_bucket boundary checks (index_topk = 2048)
+    // 1. hy41_kv_bucket boundary checks (index_topk = 2048; dense <= index_topk vs sparse > index_topk)
     assert(hy41_kv_bucket(0, 2048) == 0);
     assert(hy41_kv_bucket(1, 2048) == 0);
     assert(hy41_kv_bucket(128, 2048) == 0);
-    assert(hy41_kv_bucket(129, 2048) == 1);
-    assert(hy41_kv_bucket(512, 2048) == 1);
-    assert(hy41_kv_bucket(2048, 2048) == 1);
-    assert(hy41_kv_bucket(2049, 2048) == 2);
-    assert(hy41_kv_bucket(32768, 2048) == 2);
+    assert(hy41_kv_bucket(129, 2048) == 0);
+    assert(hy41_kv_bucket(512, 2048) == 0);
+    assert(hy41_kv_bucket(2048, 2048) == 0);
+    assert(hy41_kv_bucket(2049, 2048) == 1);
+    assert(hy41_kv_bucket(32768, 2048) == 1);
 
-    // 2. hy41_mla_splits boundary checks (DSA vs SWA)
-    assert(hy41_mla_splits(1, 2048, false) == 1);
-    assert(hy41_mla_splits(128, 2048, false) == 1);
-    assert(hy41_mla_splits(129, 2048, false) == 4);
-    assert(hy41_mla_splits(512, 2048, false) == 4);
+    // 2. hy41_mla_splits M-invariance checks (constant 8 splits across all kv_len for SWA & DSA)
+    assert(hy41_mla_splits(1, 2048, false) == 8);
+    assert(hy41_mla_splits(128, 2048, false) == 8);
+    assert(hy41_mla_splits(129, 2048, false) == 8);
+    assert(hy41_mla_splits(512, 2048, false) == 8);
     assert(hy41_mla_splits(513, 2048, false) == 8);
     assert(hy41_mla_splits(2048, 2048, false) == 8);
     assert(hy41_mla_splits(4096, 2048, false) == 8);
 
-    assert(hy41_mla_splits(1, 2048, true) == 1);
-    assert(hy41_mla_splits(128, 2048, true) == 1);
+    assert(hy41_mla_splits(1, 2048, true) == 8);
+    assert(hy41_mla_splits(128, 2048, true) == 8);
     assert(hy41_mla_splits(129, 2048, true) == 8);
     assert(hy41_mla_splits(512, 2048, true) == 8);
 

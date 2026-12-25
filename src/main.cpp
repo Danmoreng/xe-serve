@@ -2494,13 +2494,12 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
         throw std::runtime_error("hy_v4_flash: prompt must be 1.." + std::to_string(engine.max_seq() - 1) + " tokens");
     }
     engine.reset();
-    std::mt19937 rng(sp.seed == 0 ? 42u : sp.seed);
-    xe2::Sampler spec_sampler(sp.seed == 0 ? 42u : sp.seed);
+    xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
     std::vector<float>* lp = dump_logits_path.empty() ? nullptr : &logits;
 
     auto t0 = std::chrono::steady_clock::now();
-    int32_t next_tok = engine.prefill(prompt.data(), (int)prompt.size(), sp, rng, true, lp);
+    int32_t next_tok = engine.prefill(prompt.data(), (int)prompt.size(), sp, sampler, true, lp);
     auto t1 = std::chrono::steady_clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -2542,13 +2541,13 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
                 if (is_greedy && !sp.has_penalties() && sp.suppressed_token_id < 0) {
                     vr = engine.verify_block_greedy_gpu(block_tokens.data(), K, gen, max_tokens, stop_on_eos, eos_ids);
                 } else if (use_gpu_sampled_verify) {
-                    vr = engine.verify_block_sampled_gpu(block_tokens.data(), K, sp, spec_sampler,
+                    vr = engine.verify_block_sampled_gpu(block_tokens.data(), K, sp, sampler,
                                                          gen, max_tokens, stop_on_eos, eos_ids);
                 } else {
                     engine.verify_block(block_tokens.data(), K, verify_logits);
                     vr = xe2::verify_hy41_dfly_block(
                         drafts.data(), n_drafts, verify_logits.data(), engine.config().vocab_size,
-                        sp, spec_sampler, is_greedy, gen, max_tokens, stop_on_eos, eos_ids);
+                        sp, sampler, is_greedy, gen, max_tokens, stop_on_eos, eos_ids);
                 }
                 dfly_proposed += (uint64_t)n_drafts;
                 dfly_accepted += (uint64_t)vr.accepted;
@@ -2578,7 +2577,7 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
         } else if (use_dfly && engine.dfly() && engine.dfly()->backoff().blocked()) {
             engine.dfly()->backoff().tick();
         }
-        next_tok = engine.decode_step(next_tok, sp, rng, nullptr);
+        next_tok = engine.decode_step(next_tok, sp, sampler, nullptr);
     }
     auto td1 = std::chrono::steady_clock::now();
     const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
