@@ -596,6 +596,8 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     }
 
     const int rslot = (host_ring_idx_++ & 255) * max_batch_;
+    auto t_ts0 = std::chrono::steady_clock::now();
+    if (l0_.ts_enabled_) l0_.ts_begin();
     if (host_ring_idx_ % 256 == 0) l0_.sync();
     int* ht = h_tok_ids_ + rslot;
     int* hp = h_positions_ + rslot;
@@ -604,7 +606,16 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     l0_.h2d(d_positions_, hp, (size_t)M * sizeof(int));
     imm_dirty_ = true;
     enqueue_step_body(M, compute_lm_head, compute_lm_head ? d_logits_ : nullptr, want_topk);
-    if (!compute_lm_head) return;
+    if (!compute_lm_head) {
+        if (l0_.ts_enabled_) {
+            l0_.sync();
+            const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "lfm3 M=%d pos0=%d", M, positions[0]);
+            l0_.ts_dump(tag, wms);
+        }
+        return;
+    }
     const int lm_M = (M <= max_decode_batch_) ? M : 1;
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)lm_M * sizeof(int));
     if (want_topk) {
@@ -617,6 +628,12 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     }
     l0_.sync();
     imm_dirty_ = false;
+    if (l0_.ts_enabled_) {
+        const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "lfm3 M=%d pos0=%d", M, positions[0]);
+        l0_.ts_dump(tag, wms);
+    }
     graph_topk64_valid_ = want_topk;
     graph_topk64_rows_ = want_topk ? lm_M : 0;
     if (out_next_tokens) {

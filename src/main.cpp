@@ -2500,7 +2500,7 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
     const bool gpu_pen = !gpu_tk && !io.structured && xe2::PenalizedTopK::eligible(sp) &&
-                         !xe2::env_flag_on("XE_LFM3_NO_PEN_TOPK");
+                         xe2::env_flag_on("XE_LFM3_PEN_TOPK");
     const bool gpu_nucleus = !gpu_tk && !io.structured && xe2::Sampler::nucleus_from_topk_ok(sp);
     const bool gpu_readback = gpu_tk || gpu_pen || gpu_nucleus;
     xe2::Sampler sampler(sp, prompt);
