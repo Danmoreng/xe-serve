@@ -2374,7 +2374,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         const double ms_d = std::chrono::duration<double, std::milli>(td1 - td0).count();
         draft_ms += ms_d;
 
-        const int k = adaptive ? policy.choose(conf, k_cap, cost) : k_cap;
+        const int k = adaptive ? policy.choose(std::span<const float>(conf), k_cap, cost) : k_cap;
         const int m_ver = 1 + k;
 
         verify_toks[0] = cur_tok;
@@ -4442,7 +4442,7 @@ private:
                 if (draft.k_prop > 0) {
                     auto* df = j.dflash;
                     df->note_propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()));
-                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(confs[(size_t)i].data(), draft.k_prop, df->verify_cost())
+                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(std::span<const float>(confs[(size_t)i]), draft.k_prop, df->verify_cost())
                                                : draft.k_prop;
                     std::memcpy(tokens.data() + rows + 1, draft_toks[(size_t)i].data(), (size_t)draft.k * sizeof(int));
                 }
@@ -4466,7 +4466,7 @@ private:
                     df->propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()),
                                        j.sampler, tokens.data() + rows + 1,
                                        draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
-                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), draft.k_prop, df->verify_cost())
+                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(std::span<const float>(confidence), draft.k_prop, df->verify_cost())
                                                : draft.k_prop;
                 }
                 for (int d = 0; d <= draft.k; ++d) {
@@ -7797,7 +7797,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 df.propose(cur_tok, pos, k_df_cap, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
                            need_conf ? conf.data() : nullptr);
             }
-            const int k1 = adaptive ? policy.choose(conf.data(), k_df_cap, cost) : k_df_cap;
+            const int k1 = adaptive ? policy.choose(std::span<const float>(conf), k_df_cap, cost) : k_df_cap;
             for (int d = 0; d < k1; ++d) draft_is_suffix[(size_t)d] = 0;
             k = k1;
 

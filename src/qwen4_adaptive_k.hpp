@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -342,8 +343,11 @@ public:
     // conf[0..k_cap-1]: top_prob_t1 of each step's selector row (propose's conf_out). Returns k in [1, k_cap].
     // Template over the cost model (additive): Qwen4VerifyCost callers are unchanged; Muse
     // passes MuseVerifyCost (runtime-sized) so the per-slot path can learn from C>1 samples.
+    // conf is a span, not a raw pointer: it holds the PREVIOUS step's confidences, so its
+    // length is the previous step's chosen k (1..K), not k_cap. Reads are clamped to
+    // conf.size(); positions past the end fall back to the acceptance EMA (blend with 0.0).
     template <typename CostModel>
-    int choose(const float* conf, int k_cap, const CostModel& cost) {
+    int choose(std::span<const float> conf, int k_cap, const CostModel& cost) {
         k_cap = std::clamp(k_cap, 1, kMaxK);
         const int step = steps_++;
         if (step < kWarmupSteps || cost.drafting_slots() > 1) return k_cap;
@@ -364,10 +368,10 @@ public:
         } else {
             double p[kMaxK];
             for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], ema_acc_[d]); // not reached yet: history only
-            p[0] = blend(ema_acc_[0], conf[0]);
+            p[0] = blend(ema_acc_[0], conf.size() > 0 ? conf[0] : 0.0f);
             int seen = 0; // p[0..seen] include this step's confidence
             for (unsigned m = avail & (avail - 1); m; m &= m - 1) {
-                while (seen < k) { ++seen; p[seen] = blend(ema_acc_[seen], conf[seen]); }
+                while (seen < k) { ++seen; p[seen] = blend(ema_acc_[seen], seen < (int)conf.size() ? conf[seen] : 0.0f); }
                 const double stop = score_t(p, k, cost);
                 double cont = 0.0;
                 for (unsigned a = m; a; a &= a - 1) cont = std::max(cont, score_t(p, std::countr_zero(a), cost));
@@ -381,7 +385,7 @@ public:
         // confidence of this step may enter.
         if (cand & ~avail) {
             double p[kMaxK];
-            for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], conf[d]);
+            for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], d < (int)conf.size() ? conf[d] : 0.0f);
             const double rate = score_t(p, k, cost);
             for (unsigned m = cand & ~avail; m; m &= m - 1) {
                 const int a = std::countr_zero(m);
@@ -397,8 +401,11 @@ public:
     // per slot, so slots compete across requests (a confident request's deep position can outrank
     // a doubtful request's shallow one) under the shared batched-verify cost V(M_total).
     //
-    // conf[s] points to slot s's k_cap per-position confidences (top_prob_t1). Returns each slot's
-    // depth in [1, k_cap] (>= 1: a slot that is decoding always verifies at least its bonus token).
+    // conf[s] is slot s's per-position confidences (top_prob_t1), a span over the
+    // PREVIOUS step's conf vector: its length is that step's chosen k (1..K), not
+    // k_cap. Reads are clamped to conf[s].size(); positions past the end fall back
+    // to the acceptance EMA (blend with 0.0). Returns each slot's depth in
+    // [1, k_cap] (>= 1: a slot that is decoding always verifies at least its bonus token).
     //
     // Algorithm: greedy marginal-gain admission. Start every slot at depth 1 (the mandatory bonus
     // row). Repeatedly add the single depth-increment (slot s, k_s -> k_s+1) with the highest
@@ -411,26 +418,36 @@ public:
     // is unnecessary. Template over the cost model so MuseVerifyCost (runtime-sized) drops in
     // without touching choose() or any existing signature.
     template <typename CostModel>
-    std::vector<int> choose_joint(const std::vector<const float*>& conf, int k_cap, const CostModel& cost) {
+    std::vector<int> choose_joint(const std::vector<std::span<const float>>& conf, int k_cap, const CostModel& cost) {
         const int C = (int)conf.size();
         std::vector<int> k(size_t(C), 1); // every decoding slot verifies >= 1 row (its bonus token)
         if (C == 0 || k_cap < 1) return k;
         k_cap = std::clamp(k_cap, 1, kMaxK);
         const int step = steps_++;
-        if (step < kWarmupSteps) return std::vector<int>(size_t(C), k_cap); // warmup: full depth, gather data
+        if (step < kWarmupSteps) {
+            // Warmup: full depth, gather data — but still respect the 64-row
+            // batched-verify cap: hand out k_cap to as many slots as fit, then
+            // 1 (the mandatory bonus row) to the rest.
+            std::vector<int> warm(size_t(C), 1);
+            int rows = C; // one bonus row per slot
+            for (int s = 0; s < C && rows + k_cap <= 64; ++s) {
+                warm[size_t(s)] = k_cap;
+                rows += k_cap - 1;
+            }
+            return warm;
+        }
 
         // Per-slot per-position survival probabilities (blend of acceptance EMA + conf).
-        // A slot that has not drafted yet has an empty conf (Job::conf fills after the first
-        // propose): its data() may be null and its length 0. Read defensively — a missing
-        // confidence contributes 0.0 (the blend then falls back to the acceptance EMA), which
-        // is the honest prior for a slot with no history. (Segfault fix, core.3003621:
-        // conf[s][d] was read unconditionally for d < k_cap.)
+        // A slot that has not drafted yet has an empty conf span: its length is 0 and
+        // every position falls back to the acceptance EMA, which is the honest prior
+        // for a slot with no history. (Segfault fix, core.3003621: conf[s][d] was read
+        // unconditionally for d < k_cap.)
         std::vector<std::array<double, 16>> prob{};
         prob.resize(size_t(C));
         for (int s = 0; s < C; ++s) {
-            const int have = conf[size_t(s)] != nullptr ? kMaxK : 0; // null => no conf yet
+            const int have = (int)conf[size_t(s)].size();
             for (int d = 0; d < k_cap; ++d) {
-                const double cf = d < have ? (double)conf[size_t(s)][d] : 0.0;
+                const double cf = d < have ? (double)conf[size_t(s)][size_t(d)] : 0.0;
                 prob[size_t(s)][size_t(d)] = blend(ema_acc_[d], cf);
             }
         }
@@ -462,8 +479,14 @@ public:
         // and take the single best positive one. When no increment has positive value at
         // r, the allocation is ratio-optimal. This keeps confident slots' deep positions
         // outranking doubtful slots' shallow ones under a shared budget.
+        // Total-row cap: the batched verify accepts at most 64 rows
+        // (sum_s (k_s + 1) <= 64, the same budget depth() and run() enforce).
+        // The greedy loop must never admit past it, even when an increment
+        // still pays for itself at the current ratio.
+        const int m_cap = 64;
         double r = batch_score(cost);
         for (;;) {
+            if (m_total() >= m_cap) break; // row budget exhausted
             int best_s = -1;
             double best_val = 1e-9; // strictly positive value only
             for (int s = 0; s < C; ++s) {

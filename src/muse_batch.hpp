@@ -710,9 +710,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 // joint admission is off, so the per-slot path below is unchanged.
                 vector<int> joint_k;
                 if (joint_admit && !decoding.empty()) {
-                    vector<const float*> confs;
+                    std::vector<std::span<const float>> confs;
                     confs.reserve(decoding.size());
-                    for (int i : decoding) confs.push_back(slots[size_t(i)]->conf.data());
+                    for (int i : decoding) confs.emplace_back(slots[size_t(i)]->conf);
                     verify_cost.note_submit(); // one round = the whole batched step
                     joint_k = adaptive_policy.choose_joint(confs, K, verify_cost);
                 }
@@ -732,7 +732,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             k = joint_k[di]; // batched ratio-optimal allocation (Option C)
                         } else {
                             verify_cost.note_submit();
-                            k = adaptive_policy.choose(j.conf.data(), K, verify_cost);
+                            k = adaptive_policy.choose(j.conf, K, verify_cost);
                         }
                     }
                     j.drafts.clear();
@@ -775,6 +775,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         // The fixed part (draft + commit + ingest) is the step minus verify;
                         // the cost model separates them so the policy prices marginal rows.
                         verify_cost.observe(m_ver, step_ms * 0.8, step_ms * 0.2);
+                        // Close the round: the next note_submit() resets slots_ to 1.
+                        // Without this, slots_ grows every step and choose() bails to
+                        // k_cap forever (drafting_slots() > 1). The Muse verify is a
+                        // single batched forward with no per-M command-list recording,
+                        // so recorded() stays all-ones (~0u).
+                        verify_cost.note_finish(~0u);
                     }
                     vector<int> counts;
                     vector<pair<int, shared_ptr<Job>>> clean_finished;

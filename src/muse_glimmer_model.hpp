@@ -246,12 +246,17 @@ public:
         std::vector<SwaRingSnap> swa_rings;
         std::vector<SwaRingSnap> df_rings;
         int df_ctx_pos = 0;
-        uint64_t bytes_extra = 0; // MUSE_TP2_BATCH: peer-rank ring bytes (TP2 budget accounting)
+        // TP2 only: rank 1's own snapshot (its KV shards differ from rank 0's).
+        // Present iff this snap was captured by MuseGlimmerPipeline in TP2 mode;
+        // restore must use it for stages_[1], never rank 0's rings. A vector (not
+        // unique_ptr) keeps StagePrefixSnap copyable for the prefix cache.
+        std::vector<StagePrefixSnap> peer;
         uint64_t bytes() const {
             uint64_t b = 0;
             for (const auto& s : swa_rings) b += s.k_ring.size() + s.v_ring.size();
             for (const auto& s : df_rings) b += s.k_ring.size() + s.v_ring.size();
-            return b + bytes_extra;
+            for (const auto& p : peer) b += p.bytes();
+            return b;
         }
     };
 

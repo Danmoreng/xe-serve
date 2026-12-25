@@ -105,9 +105,11 @@ public:
     double fixed_ms() const { return fixed_.measured() ? fixed_.value : fixed_prior_; }
     int samples(int m) const { return bin_[size_t(std::clamp(m, kMinM, max_m_) - kMinM)].n; }
 
-    // Recording-constraint interface (identical semantics to Qwen4VerifyCost). The Muse path
-    // never calls note_finish, so recorded() stays all-ones and the constraint is inactive —
-    // same as today.
+    // Recording-constraint interface (identical semantics to Qwen4VerifyCost).
+    // The Muse path calls note_finish(~0u) after each verify forward: the verify
+    // is a single batched forward with no per-M command-list recording, so
+    // recorded() stays all-ones and the constraint is inactive — but the round
+    // must still close, or slots_ grows every step and choose() bails to k_cap.
     void note_submit() {
         if (round_done_) { slots_ = 0; round_done_ = false; }
         ++slots_;

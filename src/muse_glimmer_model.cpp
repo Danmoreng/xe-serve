@@ -6840,7 +6840,7 @@ struct MuseGlimmerModel::Impl {
         // to the serial pipeline's dflash_propose merge) and runs the exact
         // candidate-selector walk per job chunk, writing drafts into the shared jobs.
         //
-        // Gated on !serial: this in-shard merge+selector only applies to genuine BATCHED
+        // Gated on !serial: this in-shard merge only applies to genuine BATCHED
         // jobs (propose_batch passes real Proposal jobs with valid drafts). The single-slot
         // pipeline path (MuseGlimmerPipeline::dflash_propose) calls the shard with empty
         // jobs, which become the synthetic {&single,1} job whose drafts/ids/probs are null
@@ -6868,7 +6868,10 @@ struct MuseGlimmerModel::Impl {
                 opt.tp_peer->host_barrier(2);
                 opt.tp_peer->host_barrier(2);
             } else {
-                // Rank 0: wait for rank 1's publish, merge, run the selector walk.
+                // Rank 0: wait for rank 1's publish and merge the shards into
+                // out_unary_shards. The candidate-selector walk itself is left to
+                // the caller (propose_batch) so job.sampler advances exactly once
+                // per chunk; running it here too would double-advance the RNG.
                 opt.tp_peer->host_barrier(2);
                 std::vector<MuseGlimmerTopKRow> peer_shard(out_unary_shards.size());
                 if (opt.tp_peer->rank_host[0] == nullptr) {
@@ -6882,15 +6885,6 @@ struct MuseGlimmerModel::Impl {
                 // Rank 0's own sel_h rows are the selector input (rank 1 never computes
                 // them — sel_hidden_proj is rank-0 only).
                 out_sel_h.assign(df.h_sel_h, df.h_sel_h + (size_t)k * (size_t)rank);
-                size_t off = 0;
-                for (const auto& job : jobs) {
-                    const int kj = job.span.rows - 1;
-                    dflash_finish_selector(job.anchor, kj,
-                                           std::span<const MuseGlimmerTopKRow>(out_unary_shards).subspan(off, (size_t)kj),
-                                           std::span<const uint16_t>(out_sel_h).subspan((size_t)off * (size_t)rank, (size_t)kj * (size_t)rank),
-                                           *job.drafts, job.sampling, job.sampler, job.ids, job.probs, job.conf);
-                    off += (size_t)kj;
-                }
                 // Release rank 1 (it may reuse the slab for the next proposal round).
                 opt.tp_peer->host_barrier(2);
             }
@@ -10534,9 +10528,9 @@ MuseGlimmerModel::StagePrefixSnap MuseGlimmerPipeline::capture_slot_prefix_snaps
         MuseGlimmerModel::StagePrefixSnap s0, s1;
         tp_parallel([&] { s0 = stages_[0]->capture_slot_prefix_snapshot(slot); },
                     [&] { s1 = stages_[1]->capture_slot_prefix_snapshot(slot); });
-        // Per-rank KV shards differ (hkv_local rows each): the snapshot stores rank 0's
-        // rings; rank 1's byte size rides along for host-budget accounting only.
-        s0.bytes_extra = s1.bytes();
+        // Per-rank KV shards differ (hkv_local rows each): keep rank 1's rings in
+        // s0.peer so restore can put each rank's own snapshot back on its stage.
+        s0.peer.push_back(std::move(s1));
         return s0;
     }
     return stages_.front()->capture_slot_prefix_snapshot(slot);
@@ -10544,8 +10538,11 @@ MuseGlimmerModel::StagePrefixSnap MuseGlimmerPipeline::capture_slot_prefix_snaps
 
 void MuseGlimmerPipeline::restore_slot_prefix_snapshot(int slot, const MuseGlimmerModel::StagePrefixSnap& snap) {
     if (tp_mode_) {
+        if (snap.peer.size() != 1) {
+            throw std::runtime_error("MuseGlimmerPipeline: TP2 prefix snapshot missing peer (rank 1) snapshot");
+        }
         tp_parallel([&] { stages_[0]->restore_slot_prefix_snapshot(slot, snap); },
-                    [&] { stages_[1]->restore_slot_prefix_snapshot(slot, snap); });
+                    [&] { stages_[1]->restore_slot_prefix_snapshot(slot, snap.peer.front()); });
         return;
     }
     stages_.front()->restore_slot_prefix_snapshot(slot, snap);
