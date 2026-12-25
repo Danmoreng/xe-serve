@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -60,7 +61,9 @@ struct TempDir {
     fs::path path;
     explicit TempDir(const char* tag) {
         static int seq = 0;
-        path = fs::temp_directory_path() /
+        const char* env = std::getenv("XE_NVME_BENCH_DIR");
+        fs::path base = (env && env[0]) ? fs::path(env) : fs::temp_directory_path();
+        path = base /
                ("xe_idle_nvme_test_" + std::string(tag) + "_" + std::to_string(::getpid()) + "_" + std::to_string(++seq));
         std::error_code ec;
         fs::remove_all(path, ec);
@@ -386,6 +389,80 @@ static void test_concurrency_and_shutdown() {
     CHECK(cache.size() >= 1);
 }
 
+static double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void test_qwen4_restart_bench() {
+    const char* mb_env = std::getenv("XE_NVME_RESTART_BENCH_MB");
+    const int total_mb = mb_env && mb_env[0] ? std::atoi(mb_env) : 64;
+    const int convos = 8;
+    const size_t kv_each = static_cast<size_t>(std::max(total_mb, 8)) * 1024ULL * 1024ULL /
+                           static_cast<size_t>(convos) / 2;
+    TempDir td("q4bench");
+    constexpr size_t kHostRam = 64ULL << 30;
+    auto cfg = make_cfg(td, 32ULL << 30, "q4bench");
+    std::vector<std::shared_ptr<Q4PrefixEntry>> entries;
+    entries.reserve(static_cast<size_t>(convos));
+    uint64_t bytes = 0;
+    for (int c = 0; c < convos; ++c) {
+        auto e = make_entry(make_tokens(20000 + c * 97, 512 + c * 64), 70u + static_cast<uint32_t>(c), kv_each);
+        bytes += e->total_bytes;
+        entries.push_back(std::move(e));
+    }
+
+    double persist_s = 0;
+    {
+        auto store = std::make_shared<NvmePrefixStore>(cfg);
+        Q4PrefixCache cache(true, 4096, kHostRam);
+        cache.attach_tier3(store);
+        for (auto& e : entries) CHECK(cache.put(e));
+        NvmeIdlePersister persister(cache, *store, NvmeIdlePersistOptions{true, 10});
+        persister.activity()->begin();
+        persister.persist_now_for_test(true);
+        CHECK(store->stats().tier3_spills == 0);
+        persister.activity()->end();
+        const double t0 = now_s();
+        persister.persist_now_for_test(false);
+        persist_s = now_s() - t0;
+        CHECK(store->stats().entry_count == static_cast<uint64_t>(convos));
+        const uint64_t spills = store->stats().tier3_spills;
+        persister.persist_now_for_test(false);
+        CHECK(store->stats().tier3_spills == spills);
+        CHECK(cache.size() == static_cast<size_t>(convos));
+    }
+
+    const double t_scan0 = now_s();
+    NvmePrefixStore reopened(cfg);
+    const double scan_s = now_s() - t_scan0;
+    CHECK(reopened.stats().entry_count == static_cast<uint64_t>(convos));
+
+    const double t_r0 = now_s();
+    int restored = 0;
+    for (auto& e : entries) {
+        std::vector<int> followup(e->tokens.begin(), e->tokens.end());
+        followup.push_back(1);
+        auto loaded = reopened.find_and_load(followup, false, false, 0, {}, GdnStateDtype::F32, 0);
+        if (loaded && entry_payload_equal(*e, *loaded)) ++restored;
+    }
+    const double restore_s = now_s() - t_r0;
+    CHECK(restored == convos);
+
+    const double persist_gbs = persist_s > 0 ? (static_cast<double>(bytes) / persist_s) / (1024.0 * 1024.0 * 1024.0) : 0;
+    const double restore_gbs = restore_s > 0 ? (static_cast<double>(bytes) / restore_s) / (1024.0 * 1024.0 * 1024.0) : 0;
+    const double vs_reprocess = restore_s > 0 ? 17.0 / restore_s : 0;
+    std::printf("[qwen4-nvme-restart-bench] convos=%d bytes=%.2f MiB persist=%.3fs (%.2f GB/s) "
+                "scan=%.3f ms restore=%.3fs (%.2f GB/s) vs_17s=%.2fx\n",
+                convos, static_cast<double>(bytes) / (1024.0 * 1024.0), persist_s, persist_gbs,
+                scan_s * 1000.0, restore_s, restore_gbs, vs_reprocess);
+    CHECK(scan_s < 0.050);
+    if (total_mb >= 2048) {
+        CHECK(restore_s * 5.0 <= 17.0);
+        CHECK(vs_reprocess >= 5.0);
+        CHECK(scan_s < 0.005);
+    }
+}
+
 int main() {
     SECTION("CLI & env rollback for idle persist", test_cli_and_env);
     SECTION("Idle checkpoint keeps RAM hot and survives restart", test_idle_checkpoint_keeps_ram_and_restarts);
@@ -394,6 +471,7 @@ int main() {
     SECTION("Active request pauses idle writes; idle resumes after", test_preemption_and_idle_resume);
     SECTION("Truncated temp file is cleaned without harming valid entries", test_crash_truncated_tmp_ignored);
     SECTION("Concurrent capture/lookup/shutdown stays consistent", test_concurrency_and_shutdown);
+    SECTION("Qwen4 idle persist restart bench", test_qwen4_restart_bench);
     std::printf("%s: %d passed, %d failed\n", g_fail ? "FAIL" : "OK", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

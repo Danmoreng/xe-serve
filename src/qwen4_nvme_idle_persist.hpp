@@ -184,12 +184,21 @@ class NvmeIdlePersister {
     bool started_ = false;
     std::atomic<bool> stopping_{false};
     std::unordered_set<std::string> persisted_keys_;
+    std::vector<std::string> pending_keys_;
+    bool pending_flush_ = false;
+    uint64_t pending_bytes_before_ = ~uint64_t{0};
+    uint64_t pending_spills_before_ = ~uint64_t{0};
 
     std::vector<std::shared_ptr<const Q4PrefixEntry>> collect_completed() const {
         auto entries = cache_.ram_entries();
         // Longest leaves first so a crash mid-idle still saved the conversation tails.
         std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-            return a->tokens.size() > b->tokens.size();
+            if (a->tokens.size() != b->tokens.size()) return a->tokens.size() > b->tokens.size();
+            const double sa = static_cast<double>(a->tokens.size()) /
+                              static_cast<double>(std::max(a->total_bytes, size_t{1}));
+            const double sb = static_cast<double>(b->tokens.size()) /
+                              static_cast<double>(std::max(b->total_bytes, size_t{1}));
+            return sa > sb;
         });
         return entries;
     }
@@ -208,33 +217,63 @@ class NvmeIdlePersister {
         }
         const uint64_t bytes_before = store_.stats().tier3_bytes_written;
         const uint64_t spills_before = store_.stats().tier3_spills;
-        if (!store_.spill_sync(entry)) return true;
-        const auto after = store_.stats();
-        if (after.tier3_spills > spills_before) {
-            idle_persisted_.fetch_add(1, std::memory_order_relaxed);
-            idle_write_bytes_.fetch_add(after.tier3_bytes_written - bytes_before, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lk(mu_);
-            persisted_keys_.insert(key);
-        } else if (store_.has_persisted_key(key)) {
-            idle_skipped_dedup_.fetch_add(1, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lk(mu_);
-            persisted_keys_.insert(key);
-        }
+        if (!store_.spill(entry)) return true;
+        pending_flush_ = true;
+        pending_keys_.push_back(key);
+        pending_bytes_before_ = std::min(pending_bytes_before_, bytes_before);
+        pending_spills_before_ = std::min(pending_spills_before_, spills_before);
         return true;
+    }
+
+    void finish_batch() {
+        if (!pending_flush_) return;
+        store_.flush();
+        const auto after = store_.stats();
+        const uint64_t spills_after = after.tier3_spills;
+        const uint64_t bytes_after = after.tier3_bytes_written;
+        for (const auto& key : pending_keys_) {
+            if (store_.has_persisted_key(key)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                persisted_keys_.insert(key);
+            }
+        }
+        if (spills_after > pending_spills_before_) {
+            idle_persisted_.fetch_add(spills_after - pending_spills_before_, std::memory_order_relaxed);
+            idle_write_bytes_.fetch_add(bytes_after - pending_bytes_before_, std::memory_order_relaxed);
+        }
+        pending_keys_.clear();
+        pending_flush_ = false;
+        pending_bytes_before_ = ~uint64_t{0};
+        pending_spills_before_ = ~uint64_t{0};
     }
 
     void persist_pass(bool require_idle) {
         // Idle debounce is the write-amplification guard: rapidly extending turns wait until the
-        // idle window, then every completed RAM snapshot still resident is persisted longest-first.
-        // Ancestors that remain in RAM stay eligible so a later chat sharing only that prefix can
-        // restore after restart. Ancestors already replaced or evicted are simply absent.
+        // idle window, then every completed RAM snapshot still resident is persisted by
+        // prefill-seconds saved per GB. Ancestors that remain in RAM stay eligible so a later
+        // chat sharing only that prefix can restore after restart.
         auto entries = collect_completed();
+        pending_flush_ = false;
+        pending_keys_.clear();
+        pending_bytes_before_ = ~uint64_t{0};
+        pending_spills_before_ = ~uint64_t{0};
         for (const auto& entry : entries) {
-            if (stopping_.load(std::memory_order_acquire) && require_idle) return;
-            if (require_idle && activity_->busy()) return;
+            if (stopping_.load(std::memory_order_acquire) && require_idle) {
+                finish_batch();
+                return;
+            }
+            if (require_idle && activity_->busy()) {
+                finish_batch();
+                return;
+            }
             if (!entry || entry->tokens.empty() || entry->ranks.empty()) continue;
-            if (!persist_one(entry, require_idle)) return;
+            if (!persist_one(entry, require_idle)) {
+                finish_batch();
+                return;
+            }
+            if (pending_keys_.size() >= 8) finish_batch();
         }
+        finish_batch();
     }
 
     void worker_loop() {
