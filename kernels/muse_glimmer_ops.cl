@@ -408,16 +408,21 @@ kernel void mg_post_norm_add_pre_norm_bf16(
     global ushort*       nr = norm_out + (size_t)m * (size_t)D;
 
     const int n8 = D >> 3;
+    const bool use_slm = ((D & 7) == 0) && (n8 <= 1024);
     global uint4*       rv  = (global uint4*)rr;
     const global uint4* sv  = (const global uint4*)sr;
     const global uint4* pwv = (const global uint4*)post_w;
     const global uint4* prw = (const global uint4*)pre_w;
     global uint4*       nv  = (global uint4*)nr;
 
+    local uint4 slm_u[1024]; // 16 KiB SLM: caches sub_out then residual for D <= 8192 (eliminates 2 full VRAM reads!)
+
     // Pass 1: RMS of sub_out (uint4 = 8 BF16/lane = 256B/SG coalesced!)
     float sum2_s = 0.0f;
     for (int i = tid; i < n8; i += 256) {
-        const float8 v = mg_unpack_bf16_8(sv[i]);
+        const uint4 raw = sv[i];
+        if (use_slm) slm_u[i] = raw;
+        const float8 v = mg_unpack_bf16_8(raw);
         sum2_s = fma(v.s0, v.s0, fma(v.s1, v.s1, fma(v.s2, v.s2, fma(v.s3, v.s3, sum2_s))));
         sum2_s = fma(v.s4, v.s4, fma(v.s5, v.s5, fma(v.s6, v.s6, fma(v.s7, v.s7, sum2_s))));
     }
@@ -443,7 +448,7 @@ kernel void mg_post_norm_add_pre_norm_bf16(
     // Pass 2: r = residual + centered_rmsnorm(sub_out), write residual, accumulate RMS of r
     float sum2_r = 0.0f;
     for (int i = tid; i < n8; i += 256) {
-        const float8 u   = mg_unpack_bf16_8(sv[i]);
+        const float8 u   = mg_unpack_bf16_8(use_slm ? slm_u[i] : sv[i]);
         const float8 pw  = mg_unpack_bf16_8(pwv[i]);
         const float8 rv0 = mg_unpack_bf16_8(rv[i]);
         const float8 r = (float8)(
@@ -456,7 +461,9 @@ kernel void mg_post_norm_add_pre_norm_bf16(
             mg_bfr(rv0.s6 + mg_bfr(u.s6 * inv_post * (1.0f + pw.s6))),
             mg_bfr(rv0.s7 + mg_bfr(u.s7 * inv_post * (1.0f + pw.s7)))
         );
-        rv[i] = mg_pack_bf16_8(r);
+        const uint4 rp = mg_pack_bf16_8(r);
+        rv[i] = rp;
+        if (use_slm) slm_u[i] = rp;
         sum2_r = fma(r.s0, r.s0, fma(r.s1, r.s1, fma(r.s2, r.s2, fma(r.s3, r.s3, sum2_r))));
         sum2_r = fma(r.s4, r.s4, fma(r.s5, r.s5, fma(r.s6, r.s6, fma(r.s7, r.s7, sum2_r))));
     }
@@ -476,9 +483,9 @@ kernel void mg_post_norm_add_pre_norm_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     const float inv_pre = sg_res[1];
 
-    // Pass 3: norm_out = centered_rmsnorm(residual, pre_w, pre_eps) (residual is L1-hot)
+    // Pass 3: norm_out = centered_rmsnorm(residual, pre_w, pre_eps) (SLM-hot when D <= 8192!)
     for (int i = tid; i < n8; i += 256) {
-        const float8 r  = mg_unpack_bf16_8(rv[i]);
+        const float8 r  = mg_unpack_bf16_8(use_slm ? slm_u[i] : rv[i]);
         const float8 pw = mg_unpack_bf16_8(prw[i]);
         const float8 o  = r * inv_pre * ((float8)(1.0f) + pw);
         nv[i] = mg_pack_bf16_8(o);
@@ -3020,6 +3027,127 @@ kernel void mg_tp2_ar_unpack_add_i8(
             a1.s6 + (float)q.se * sc, a1.s7 + (float)q.sf * sc);
         ap[0] = mg_pack_bf16_8(o0);
         ap[1] = mg_pack_bf16_8(o1);
+    }
+}
+
+// Bit-exact fusion of mg_tp2_ar_unpack_add_i8 + mg_post_norm_add_pre_norm_bf16 for TP=2 prefill (D <= 8192, D % 16 == 0).
+// Supports sliced P2P INT8 buffers (sm rows per slice, slice_bytes stride) in a single M-WG launch.
+// Eliminates writing/re-reading sub_out and re-reading residual (22.5 GB saved per 4K Muse prefill).
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void mg_tp2_ar_unpack_add_i8_post_pre_norm_bf16(
+    global ushort*       restrict residual,
+    const global ushort* restrict sub_out,
+    const global uchar*  restrict my_slot,
+    const global ushort* restrict post_w,
+    const global ushort* restrict pre_w,
+    global ushort*       restrict norm_out,
+    const int M, const int D, const int sm, const long slice_bytes,
+    const float post_eps, const float pre_eps
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+    const int tid = (int)get_local_id(0);
+
+    const int si = m / sm;
+    const int lm = m - si * sm;
+    const global uchar* sbase = my_slot + (long)si * slice_bytes;
+    const long sc_off = (((long)sm * (long)D + 15L) & ~15L);
+    const float sc = ((const global float*)(sbase + sc_off))[lm];
+
+    const global ushort* sr = sub_out  + (size_t)m * (size_t)D;
+    const global char*   qr = (const global char*)(sbase + (long)lm * (long)D);
+    global ushort*       rr = residual + (size_t)m * (size_t)D;
+    global ushort*       nr = norm_out + (size_t)m * (size_t)D;
+
+    const int n16 = D >> 4;
+    const int n8  = D >> 3;
+    local uint4 slm_u[1024]; // 16 KiB SLM for D <= 8192
+
+    // Step 1: Unpack peer INT8 + add local sub_out -> BF16 in SLM (0 global writes to sub_out!)
+    for (int i = tid; i < n16; i += 256) {
+        const int d = i << 4;
+        const char16 q = vload16(0, qr + d);
+        const global uint4* ap = (const global uint4*)(sr + d);
+        const float8 a0 = mg_unpack_bf16_8(ap[0]);
+        const float8 a1 = mg_unpack_bf16_8(ap[1]);
+        const float8 o0 = (float8)(
+            a0.s0 + (float)q.s0 * sc, a0.s1 + (float)q.s1 * sc,
+            a0.s2 + (float)q.s2 * sc, a0.s3 + (float)q.s3 * sc,
+            a0.s4 + (float)q.s4 * sc, a0.s5 + (float)q.s5 * sc,
+            a0.s6 + (float)q.s6 * sc, a0.s7 + (float)q.s7 * sc);
+        const float8 o1 = (float8)(
+            a1.s0 + (float)q.s8 * sc, a1.s1 + (float)q.s9 * sc,
+            a1.s2 + (float)q.sa * sc, a1.s3 + (float)q.sb * sc,
+            a1.s4 + (float)q.sc * sc, a1.s5 + (float)q.sd * sc,
+            a1.s6 + (float)q.se * sc, a1.s7 + (float)q.sf * sc);
+        slm_u[i * 2]     = mg_pack_bf16_8(o0);
+        slm_u[i * 2 + 1] = mg_pack_bf16_8(o1);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Pass 1: RMS of summed sub_out from SLM (exact same thread/iteration order as mg_post_norm_add_pre_norm_bf16!)
+    float sum2_s = 0.0f;
+    for (int i = tid; i < n8; i += 256) {
+        const float8 v = mg_unpack_bf16_8(slm_u[i]);
+        sum2_s = fma(v.s0, v.s0, fma(v.s1, v.s1, fma(v.s2, v.s2, fma(v.s3, v.s3, sum2_s))));
+        sum2_s = fma(v.s4, v.s4, fma(v.s5, v.s5, fma(v.s6, v.s6, fma(v.s7, v.s7, sum2_s))));
+    }
+    local float sg_red[16];
+    local float sg_res[2];
+    float sgs = sub_group_reduce_add(sum2_s);
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < 16) {
+        const float tot = sub_group_reduce_add(sg_red[tid]);
+        if (tid == 0) sg_res[0] = rsqrt(tot / (float)D + post_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_post = sg_res[0];
+
+    // Pass 2: r = residual + centered_rmsnorm(sub_out), write residual + cache in SLM, accumulate RMS of r
+    global uint4*       rv  = (global uint4*)rr;
+    const global uint4* pwv = (const global uint4*)post_w;
+    const global uint4* prw = (const global uint4*)pre_w;
+    global uint4*       nv  = (global uint4*)nr;
+    float sum2_r = 0.0f;
+    for (int i = tid; i < n8; i += 256) {
+        const float8 u   = mg_unpack_bf16_8(slm_u[i]);
+        const float8 pw  = mg_unpack_bf16_8(pwv[i]);
+        const float8 rv0 = mg_unpack_bf16_8(rv[i]);
+        const float8 r = (float8)(
+            mg_bfr(rv0.s0 + mg_bfr(u.s0 * inv_post * (1.0f + pw.s0))),
+            mg_bfr(rv0.s1 + mg_bfr(u.s1 * inv_post * (1.0f + pw.s1))),
+            mg_bfr(rv0.s2 + mg_bfr(u.s2 * inv_post * (1.0f + pw.s2))),
+            mg_bfr(rv0.s3 + mg_bfr(u.s3 * inv_post * (1.0f + pw.s3))),
+            mg_bfr(rv0.s4 + mg_bfr(u.s4 * inv_post * (1.0f + pw.s4))),
+            mg_bfr(rv0.s5 + mg_bfr(u.s5 * inv_post * (1.0f + pw.s5))),
+            mg_bfr(rv0.s6 + mg_bfr(u.s6 * inv_post * (1.0f + pw.s6))),
+            mg_bfr(rv0.s7 + mg_bfr(u.s7 * inv_post * (1.0f + pw.s7)))
+        );
+        const uint4 rp = mg_pack_bf16_8(r);
+        rv[i] = rp;
+        slm_u[i] = rp;
+        sum2_r = fma(r.s0, r.s0, fma(r.s1, r.s1, fma(r.s2, r.s2, fma(r.s3, r.s3, sum2_r))));
+        sum2_r = fma(r.s4, r.s4, fma(r.s5, r.s5, fma(r.s6, r.s6, fma(r.s7, r.s7, sum2_r))));
+    }
+
+    sgs = sub_group_reduce_add(sum2_r);
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < 16) {
+        const float tot = sub_group_reduce_add(sg_red[tid]);
+        if (tid == 0) sg_res[1] = rsqrt(tot / (float)D + pre_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_pre = sg_res[1];
+
+    // Pass 3: norm_out = centered_rmsnorm(residual, pre_w, pre_eps) from SLM
+    for (int i = tid; i < n8; i += 256) {
+        const float8 r  = mg_unpack_bf16_8(slm_u[i]);
+        const float8 pw = mg_unpack_bf16_8(prw[i]);
+        const float8 o  = r * inv_pre * ((float8)(1.0f) + pw);
+        nv[i] = mg_pack_bf16_8(o);
     }
 }
 
@@ -8602,7 +8730,7 @@ kernel void mg_attn_sigmoid_gate_had128_actq_i4_g256(
     global const ushort* restrict Gate,
     global const half*   restrict Suh,
     global uchar*        restrict Out_i4,
-    global half*         restrict Sx_h,
+    global float*        restrict Sx,
     global float*        restrict Xhat_sum,
     const int M, const int K
 ) {
@@ -8650,8 +8778,7 @@ kernel void mg_attn_sigmoid_gate_had128_actq_i4_g256(
         #pragma unroll
         for (int j = 0; j < 8; ++j) amax = fmax(amax, fmax(fabs(v0[j]), fabs(v1[j])));
         amax = sub_group_reduce_max(amax);
-        const half  sh   = (half)((amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f);
-        const float sf   = (float)sh;
+        const float sf   = (amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f;
         const float invs = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
         int q0[8], q1[8];
         int qsum = 0;
@@ -8664,7 +8791,7 @@ kernel void mg_attn_sigmoid_gate_had128_actq_i4_g256(
         mg_exl3_store_i4_blk128(op + g * 128,      q0, lane);
         mg_exl3_store_i4_blk128(op + g * 128 + 64, q1, lane);
         xhat_acc = fma((float)sub_group_reduce_add(qsum), sf, xhat_acc);
-        if (lane == 0) Sx_h[(long)g * M + m] = sh;
+        if (lane == 0) Sx[(long)g * M + m] = sf;
     }
     if (lane == 0) sg_sum[sg] = xhat_acc;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -8692,10 +8819,10 @@ kernel void mg_tp2_ar_unpack_add_i6_g64_post_pre_norm_actq_i4_g256_pair(
     global const half*   restrict Suh0,
     global const half*   restrict Suh1,
     global uchar*        restrict A0_i4,
-    global half*         restrict Sx0_h,
+    global float*        restrict Sx0,
     global float*        restrict Xhat0,
     global uchar*        restrict A1_i4,
-    global half*         restrict Sx1_h,
+    global float*        restrict Sx1,
     global float*        restrict Xhat1,
     const int slice_M, const int H, const float post_eps, const float pre_eps,
     const int sx_stride, const int write_norm_out
@@ -8840,8 +8967,7 @@ kernel void mg_tp2_ar_unpack_add_i6_g64_post_pre_norm_actq_i4_g256_pair(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) amax = fmax(amax, fmax(fabs(v0[j]), fabs(v1[j])));
                 amax = sub_group_reduce_max(amax);
-                const half  sh   = (half)((amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f);
-                const float sf   = (float)sh;
+                const float sf   = (amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f;
                 const float invs = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
                 int q0[8], q1[8];
                 int qsum = 0;
@@ -8854,7 +8980,7 @@ kernel void mg_tp2_ar_unpack_add_i6_g64_post_pre_norm_actq_i4_g256_pair(
                 mg_exl3_store_i4_blk128(ar0 + g * 128,      q0, lane);
                 mg_exl3_store_i4_blk128(ar0 + g * 128 + 64, q1, lane);
                 xhat_acc0 = fma((float)sub_group_reduce_add(qsum), sf, xhat_acc0);
-                if (lane == 0) Sx0_h[(long)g * sx_stride + m] = sh;
+                if (lane == 0) Sx0[(long)g * sx_stride + m] = sf;
             }
             {
                 const ushort8 s0 = intel_sub_group_block_read_us8((global const ushort*)(Suh1 + k0));
@@ -8871,8 +8997,7 @@ kernel void mg_tp2_ar_unpack_add_i6_g64_post_pre_norm_actq_i4_g256_pair(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) amax = fmax(amax, fmax(fabs(v0[j]), fabs(v1[j])));
                 amax = sub_group_reduce_max(amax);
-                const half  sh   = (half)((amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f);
-                const float sf   = (float)sh;
+                const float sf   = (amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f;
                 const float invs = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
                 int q0[8], q1[8];
                 int qsum = 0;
@@ -8885,7 +9010,7 @@ kernel void mg_tp2_ar_unpack_add_i6_g64_post_pre_norm_actq_i4_g256_pair(
                 mg_exl3_store_i4_blk128(ar1 + g * 128,      q0, lane);
                 mg_exl3_store_i4_blk128(ar1 + g * 128 + 64, q1, lane);
                 xhat_acc1 = fma((float)sub_group_reduce_add(qsum), sf, xhat_acc1);
-                if (lane == 0) Sx1_h[(long)g * sx_stride + m] = sh;
+                if (lane == 0) Sx1[(long)g * sx_stride + m] = sf;
             }
         }
     }

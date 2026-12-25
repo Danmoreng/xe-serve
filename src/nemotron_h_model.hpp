@@ -135,8 +135,8 @@ public:
     void read_last_logits_row(int row, float* dst);
 
     // ---- Speculative verify (src/nemotron_h_verify.cpp) ----
-    static constexpr int kMaxVerifyRows = 8;  // the anchor + up to 7 drafts
-    static constexpr int kMaxSlots = kMaxVerifyRows;  // serve --max-concurrent 1..kMaxSlots: one row per slot in step_rows
+    static constexpr int kMaxVerifyRows = 8;  // the anchor + up to 7 DFlash drafts
+    static constexpr int kMaxSlots = 16;      // serve --max-concurrent 1..kMaxSlots: one row per slot in step_rows
     // Copy the output of each listed layer (residual stream after that layer, HF hidden_states[L + 1]) for every row of
     // every later forward into tap slot j: d_taps_ [n_taps][kMaxChunk][H] BF16. Call before the first forward.
     void enable_taps(const std::vector<int>& layer_ids);
@@ -267,16 +267,17 @@ private:
     ze_command_list_handle_t graphs_[6][2]{};  // [attention split bucket][with lm_head]
 
     // multi-slot decode state
-    void* d_slot_ = nullptr;  // [kMaxVerifyRows] I32: slot of each row of step_rows
-    int* h_slot_tok_ = nullptr;  // pinned [kMaxVerifyRows] staging of one decode_slots call
+    void* d_slot_ = nullptr;  // [kMaxSlots] I32: slot of each row of step_rows
+    int* h_slot_tok_ = nullptr;  // pinned [kMaxSlots] staging of one decode_slots call
     int* h_slot_pos_ = nullptr;
     int* h_slot_out_ = nullptr;
     int* h_graph_slot_ = nullptr;  // pinned: the slot of the recorded one-row graph
     ze_command_list_handle_t slot_graphs_[6]{};  // one-row step_rows, by attention split bucket
+    std::map<std::vector<int>, ze_command_list_handle_t> slot_multi_graphs_;  // head step_rows graphs keyed by (n, run pattern)
     int last_rows_ = 0;         // rows of the last decode_slots call: read_topk_logits(last_rows_, K) reads their logits
     std::vector<int> row_rank_;  // decode_slots input row -> row of the step (rows ordered by attention split bucket)
-    int* h_slot_ids_ = nullptr;  // pinned [kMaxVerifyRows]: slot of each step row (immediate path)
-    float* h_slot_tkv_ = nullptr;  // pinned [kMaxVerifyRows * 64]: GPU top-k of one decode_slots call, step row order
+    int* h_slot_ids_ = nullptr;  // pinned [kMaxSlots]: slot of each step row (immediate path)
+    float* h_slot_tkv_ = nullptr;  // pinned [kMaxSlots * 64]: GPU top-k of one decode_slots call, step row order
     int* h_slot_tki_ = nullptr;
 
     // speculative verify state
@@ -289,9 +290,9 @@ private:
     std::vector<void*> v_conv_;     // per Mamba layer: verify rows of the conv output [kMaxVerifyRows, CD] BF16
     std::vector<void*> v_ssm_;      // XE_NH_SSM_CHECKPOINTS: per Mamba layer, one FP32 state per verify row
     void* d_ssm_tmp_ = nullptr;     // legacy verify path only: one layer's SSM state copy
-    void* d_vmid_o_ = nullptr;      // verify split-attention partials [kMaxVerifyRows, Hq, 128, D] FP32
+    void* d_vmid_o_ = nullptr;      // shared split-attention/top-k partials [kMaxSlots, Hq, 128, D] FP32
     void* d_vmid_ml_ = nullptr;
-    void* d_vlogits_ = nullptr;     // [kMaxVerifyRows, V] FP32
+    void* d_vlogits_ = nullptr;     // [kMaxSlots, V] FP32
     void* d_vwg_val_ = nullptr;
     void* d_vwg_idx_ = nullptr;
     void* d_vout_ = nullptr;        // [kMaxVerifyRows] I32
@@ -372,7 +373,7 @@ struct NhTopkBatchLayout {
     size_t part_bytes = 0;
 };
 inline NhTopkBatchLayout nh_topk_batch_layout(int n_rows, int K, int num_wg, size_t scratch_bytes) {
-    if (n_rows < 1 || n_rows > NemotronHEngine::kMaxVerifyRows || K < 1 || K > 64 || num_wg < 1) {
+    if (n_rows < 1 || n_rows > NemotronHEngine::kMaxSlots || K < 1 || K > 64 || num_wg < 1) {
         throw std::runtime_error("NemotronH verify: batched top-k rows/K/num_wg out of range (fail-closed)");
     }
     NhTopkBatchLayout lay;

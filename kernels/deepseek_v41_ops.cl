@@ -1224,11 +1224,13 @@ kernel void dsv41_moe_swiglu_rot_slab(const global ushort* g, const global ushor
     const int pos = (int)get_group_id(1);
     const int lane = (int)get_sub_group_local_id();
     if (pos >= P) return;
+    const int sl = pair_slot[pos];
+    if (sl < 0) return;
     const size_t k0 = (size_t)blk * 128;
     const size_t row = (size_t)pos * (size_t)I + k0;
     const ushort8 graw = intel_sub_group_block_read_us8(g + row);
     const ushort8 uraw = intel_sub_group_block_read_us8(u + row);
-    const global ushort* suh = (const global ushort*)(slab + (ulong)pair_slot[pos] * slot_bytes + suh_off) + k0;
+    const global ushort* suh = (const global ushort*)(slab + (ulong)sl * slot_bytes + suh_off) + k0;
     const ushort8 sraw = intel_sub_group_block_read_us8(suh);
     const float w = has_w ? rw[pos] : 1.0f;
     float v[8];
