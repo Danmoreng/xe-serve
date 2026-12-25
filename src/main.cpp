@@ -10700,7 +10700,7 @@ static void print_usage() {
         "                                --tp-collective-dtype int8 and XE_TP_OVERLAP stay TP2-only and fail closed on --tp 4.\n"
         "  --tp-ratio A:B|auto           Qwen4 MoE --tp 2: rank0:rank1 share of each split dimension (128-aligned). Only 1:1 (the default)\n"
         "                                runs today; other ratios and auto fail closed before model load until per-rank sharding lands.\n"
-        "  --tp-collective-dtype bf16|int8  Qwen4 MoE --tp 2: dtype of prefill (M > 32 rows) all-reduce and SP RS/AG collectives. int8 sends\n"
+        "  --tp-collective-dtype bf16|int8  Qwen4 MoE and Qwen3.5/3.8 hybrid --tp 2: dtype of prefill (M > 32 rows) collectives. int8 sends\n"
         "                                per-128-block INT8 + FP32 scales (~1.94x fewer bytes) and is approximate; decode and speculative verify\n"
         "                                (M <= 32) always stay exact BF16. Default bf16. Env alias when the flag is absent: XE_TP_PREFILL_INT8=0|1.\n"
         "                                NemoChonk --tp 2 honours it too, but defaults to int8.\n\n"
@@ -14280,8 +14280,8 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe and qwen3_5 (got %s)\n", model_type.c_str());
             return 1;
         }
-        if (qwen3_hybrid_type && (tp_ratio || tp_prefill_int8)) {
-            std::fprintf(stderr, "Error: --tp-ratio and --tp-collective-dtype int8 support Qwen4 MoE only (got %s)\n", model_type.c_str());
+        if (qwen3_hybrid_type && tp_ratio) {
+            std::fprintf(stderr, "Error: --tp-ratio supports Qwen4 MoE only (got %s)\n", model_type.c_str());
             return 1;
         }
         if (qwen3_hybrid_type && tp_size != 2) {
@@ -14299,7 +14299,7 @@ static int run_main(int argc, char** original_argv) {
         if (qwen3_hybrid_type) {
             std::string q3_mtp_path = (mtp_weights_cli && mtp_weights_cli[0] != '\0') ? mtp_weights_cli : "";
             xe2::Qwen3HybridTPGroup group(dev_list, force_spirv, kernel_dir, model_dir, max_seq, prefill_chunk,
-                                          q3_kv_quant, q3_mtp_path);
+                                          q3_kv_quant, q3_mtp_path, tp_prefill_int8);
             return run_qwen3(group.leader(), [&](int engine_max_seq) {
                 return make_http_cfg_for(group.leader_l0().device_name_ + " x" + std::to_string(tp_size) +
                                              " (TP=" + std::to_string(tp_size) + ")",
@@ -14868,9 +14868,11 @@ static int run_main(int argc, char** original_argv) {
                     const uint64_t ex_before = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
                     drafter_ptrs[0] = dflash.get();
                     const int n_df = std::min(max_concurrent, xe2::kSwarmMaxSlots);
+                    const bool q4_enable_chain = q4_chain_default(engine.max_decode_batch_);
                     for (int s = 1; s < n_df; ++s) {
                         extra_dflash.push_back(std::make_unique<xe2::Qwen4DFlash2Drafter>(
-                            engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get()));
+                            engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get(),
+                            q4_enable_chain));
                         drafter_ptrs[(size_t)s] = extra_dflash.back().get();
                     }
                     const uint64_t ex_after = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
