@@ -143,7 +143,7 @@ public:
         destroy();
         l0_ = &l0;
         max_entries_ = (max_entries > 0) ? max_entries : kDefaultMaxEntries;
-        const bool env_off = env_flag_on("XE_HY41_NO_GRAPH") || env_flag_on("XE_NO_GRAPH");
+        const bool env_off = env_flag_on("XE_HY41_NO_GRAPH") || env_flag_on("XE_NO_GRAPH") || l0.ts_enabled_;
         enabled_ = enable && !env_off;
         void* raw = l0_->alloc_host(sizeof(Hy41StepMeta), 64);
         const Hy41StepMeta init_meta{};

@@ -314,10 +314,13 @@ private:
     ze_kernel_handle_t k_mla_absorb_q_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_dynpos_ = nullptr;
+    ze_kernel_handle_t k_mla_absorb_q_rope_t_mr_ = nullptr;
+    ze_kernel_handle_t k_mla_absorb_q_rope_t_mr_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_split_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_split_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_single_dynpos_ = nullptr;
+    ze_kernel_handle_t k_mla_attn_h1_single_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_reduce_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_xmx_ = nullptr;

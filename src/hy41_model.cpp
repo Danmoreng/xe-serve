@@ -339,8 +339,11 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_kv_norm_rope_store_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_dynpos_bf16");
     k_mla_absorb_q_rope_t_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_rope_t_bf16");
     k_mla_absorb_q_rope_t_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_rope_t_dynpos_bf16");
+    k_mla_absorb_q_rope_t_mr_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_rope_t_mr_bf16");
+    k_mla_absorb_q_rope_t_mr_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_rope_t_mr_dynpos_bf16");
     k_mla_attn_g8_split_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_split_dynpos_bf16");
     k_mla_attn_g8_single_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_single_dynpos_bf16");
+    k_mla_attn_h1_single_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_attn_h1_single_dynpos_bf16");
     k_router_topk_fast_sg16_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_router_topk_fast_f32");
 
     // XMX prefill + runtime INT8 dense kernels
@@ -2385,8 +2388,21 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
     }
 
     // 3. Absorb coalesced W_k^T into Q (+ fused Q RoPE when M <= 16!) -> q_full [M, n_heads, 576]
+    static const bool no_h1_mla = env_flag_on("XE_HY41_NO_H1_MLA");
     if (use_fused_q_absorb) {
-        if (graph_recording_ && k_mla_absorb_q_rope_t_dynpos_ != nullptr && pos_buf != nullptr) {
+        if (M > 1 && k_mla_absorb_q_rope_t_mr_ != nullptr) {
+            const uint32_t gx = (uint32_t)((cfg_.kv_lora_rank + 31) / 32);
+            const uint32_t gz = (uint32_t)((M + 7) / 8);
+            if (graph_recording_ && k_mla_absorb_q_rope_t_mr_dynpos_ != nullptr && pos_buf != nullptr) {
+                l0_.launch(k_mla_absorb_q_rope_t_mr_dynpos_, gx, (uint32_t)n_heads, gz, 128, 1, 1,
+                           d_q_b_, lw.kv_b_wk_t, inv_freq, d_q_full_, pos_buf, M, n_heads,
+                           cfg_.qk_nope_head_dim, cfg_.qk_rope_head_dim, cfg_.kv_lora_rank);
+            } else {
+                l0_.launch(k_mla_absorb_q_rope_t_mr_, gx, (uint32_t)n_heads, gz, 128, 1, 1,
+                           d_q_b_, lw.kv_b_wk_t, inv_freq, d_q_full_, start_pos, M, n_heads,
+                           cfg_.qk_nope_head_dim, cfg_.qk_rope_head_dim, cfg_.kv_lora_rank);
+            }
+        } else if (graph_recording_ && k_mla_absorb_q_rope_t_dynpos_ != nullptr && pos_buf != nullptr) {
             l0_.launch(k_mla_absorb_q_rope_t_dynpos_,
                        (uint32_t)((cfg_.kv_lora_rank + 31) / 32), (uint32_t)(M * n_heads), 1, 128, 1, 1,
                        d_q_b_, lw.kv_b_wk_t, inv_freq, d_q_full_, pos_buf, M, n_heads,
@@ -2478,7 +2494,12 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
                    start_pos, M, n_heads, cfg_.kv_lora_rank, cfg_.qk_rope_head_dim,
                    ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk, attn_scale);
     } else if (cfg_.kv_lora_rank == 512 && cfg_.qk_rope_head_dim == 64 && (n_heads % 8) == 0) {
-        if (!use_indices && kv_len <= 128 && k_mla_attn_g8_single_dynpos_ != nullptr && pos_buf != nullptr) {
+        if (!use_indices && kv_len <= 128 && k_mla_attn_h1_single_dynpos_ != nullptr && pos_buf != nullptr && !no_h1_mla) {
+            l0_.launch(k_mla_attn_h1_single_dynpos_, (uint32_t)n_heads, (uint32_t)M, 1, 128, 1, 1,
+                       d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
+                       pos_buf, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
+                       attn_scale);
+        } else if (!use_indices && kv_len <= 128 && k_mla_attn_g8_single_dynpos_ != nullptr && pos_buf != nullptr) {
             l0_.launch(k_mla_attn_g8_single_dynpos_, (uint32_t)(n_heads / 8), (uint32_t)M, 1, 128, 1, 1,
                        d_q_full_, lw.kv_cache, lw.learnable_sink, d_idx_table_, d_idx_lens_, d_attn_latent_,
                        pos_buf, M, n_heads, ring_cap, cfg_.sliding_window, use_indices, cfg_.index_topk,
@@ -4730,6 +4751,10 @@ void Hy41Engine::verify_block_forward(const int32_t* block_tokens, int K) {
         return;
     }
 
+    const bool ts_on = l0_.ts_enabled_ && tp_plan_.tp_rank == 0;
+    if (ts_on) l0_.ts_begin();
+    const auto ts_t0 = std::chrono::steady_clock::now();
+
     engram_prefetch_active_ = false;
     engram_chunk_id_ = 0;
     const bool external_engram = (external_engram_chunk_id_ > 0);
@@ -4784,6 +4809,11 @@ void Hy41Engine::verify_block_forward(const int32_t* block_tokens, int K) {
     l0_.launch(k_rmsnorm_, (uint32_t)K, 1, 1, 128, 1, 1,
                d_collapsed_, final_norm_, d_norm_, H, H, H, cfg_.rms_norm_eps);
     launch_lm_head(d_norm_, d_logits_, K);
+    if (ts_on) {
+        l0_.sync();
+        const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts_t0).count();
+        l0_.ts_dump("hy41_dfly_verify", wms);
+    }
     pos_ = cur_pos + K;
 }
 

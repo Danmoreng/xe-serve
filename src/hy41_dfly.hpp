@@ -61,7 +61,8 @@ struct Hy41DflyLayerWeights {
     Hy41DflyLinear q_b_proj;                  // FP8  [local_heads * 256, q_lora]
     Hy41DflyLinear kv_a_proj_with_mqa;        // BF16 [576, H]
     void* kv_a_layernorm = nullptr;           // BF16 [512]
-    void* kv_b_weight = nullptr;              // BF16 [local_heads * 448, 512]
+    void* kv_b_wk_t = nullptr;                // BF16 [local_heads, 512, 192] transposed coalesced W_k^T
+    void* kv_b_wv = nullptr;                  // BF16 [local_heads, 256, 512] pure W_v
     Hy41DflyLinear linear_gate;               // FP8  [local_heads * 256, H]
     Hy41DflyLinear o_proj;                    // FP8  [H, local_heads * 256]
     void* learnable_sink = nullptr;           // F32  [local_heads] (converted from BF16 if stored BF16)
@@ -207,13 +208,14 @@ private:
     void alloc_scratch();
     void free_all() noexcept;
     void launch_linear(const Hy41DflyLinear& lin, void* x, void* y, int M);
-    void run_layer(int layer_idx, int B, int n_splits, void* target_kv_cache, int use_indices,
+    void run_layer(int layer_idx, int B, int kv_len, int n_splits, void* target_kv_cache, int use_indices,
                    void* src_idx_row, void* src_idx_len);
-    void enqueue_backbone_and_lm_head(int B, int n_splits, int n_drafts, void* target_hidden_dev,
+    void enqueue_backbone_and_lm_head(int B, int kv_len, int n_splits, int n_drafts, void* target_hidden_dev,
                                       const std::vector<void*>& target_kv_caches, int use_indices,
                                       const std::vector<void*>& src_idx_rows,
                                       const std::vector<void*>& src_idx_lens);
     void enqueue_logit_correction_tp1(int B, int n_drafts);
+    void enqueue_logit_correction_tp2_p2p(int B, int n_drafts);
     std::vector<int32_t> run_logit_correction_tp2(int B, int n_drafts);
     void sync_layout_gen(void* target_hidden_dev, const std::vector<void*>& target_kv_caches,
                          int use_indices, const std::vector<void*>& src_idx_rows,
@@ -267,10 +269,12 @@ private:
     ze_kernel_handle_t k_lc_gate_up_ = nullptr;
     ze_kernel_handle_t k_lc_down_ = nullptr;
     ze_kernel_handle_t k_lc_out_add_ = nullptr;
+    ze_kernel_handle_t k_lc_out_add_argmax_s1_ = nullptr;
     ze_kernel_handle_t k_dfly_fp8_lm_head_ = nullptr;
     ze_kernel_handle_t k_dfly_fp8_linear_mr_ = nullptr;
     ze_kernel_handle_t k_dfly_fp8_lm_head_mr_ = nullptr;
     ze_kernel_handle_t k_argmax_val_s2_ = nullptr;
+    ze_kernel_handle_t k_tp2_argmax_p2p_ = nullptr;
     ze_kernel_handle_t k_verify_from_argmax_ = nullptr;
     ze_kernel_handle_t k_build_idx_table_ = nullptr;
     ze_kernel_handle_t k_rope_meta_ = nullptr;
@@ -279,8 +283,11 @@ private:
 
     // Shared Hy4.1 / Xe2 kernels
     ze_kernel_handle_t k_rmsnorm_ = nullptr;
+    ze_kernel_handle_t k_kv_norm_rope_store_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_ = nullptr;
+    ze_kernel_handle_t k_mla_absorb_q_rope_t_mr_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_ = nullptr;
+    ze_kernel_handle_t k_mla_attn_h1_single_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_reduce_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_ = nullptr;
     ze_kernel_handle_t k_fp8_linear_ = nullptr;

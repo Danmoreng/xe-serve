@@ -3488,6 +3488,335 @@ kernel void hy41_mla_attn_g8_single_dynpos_bf16(
     }
 }
 
+// ------------------------------------------------------------------------------------------------------------
+// 29. Wave-4 Multi-Row (M <= 16) Weight-Reusing Coalesced W_k^T Q-Absorption + Fused Interleaved RoPE.
+//     Reads W_k^T[h, c, 0..nope_dim-1] ONCE across up to 8 rows (cuts W_k^T HBM traffic up to 8x!).
+//     Exact same FMA order as hy41_mla_absorb_q_rope_t_bf16 -> 100% bit-exact (ndiff=0)!
+//     Grid: (ceil(kv_lora / 32), n_heads, ceil(M / 8)), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((always_inline))
+static inline void hy41_mla_absorb_q_rope_t_mr_impl(
+    const global ushort* restrict q_b,
+    const global ushort* restrict wk_t,
+    const global float*  restrict inv_freq,
+    global ushort*       restrict q_full,
+    const int start_pos, const int M, const int n_heads,
+    const int nope_dim, const int rope_dim, const int kv_lora
+) {
+    const int g0   = (int)get_group_id(0);
+    const int h    = (int)get_group_id(1);
+    const int m0   = (int)get_group_id(2) * 8;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (h >= n_heads || m0 >= M) return;
+
+    const int m_cnt = min(8, M - m0);
+    const int qk_dim = nope_dim + rope_dim;
+    const int kv_dim = kv_lora + rope_dim;
+
+    if (g0 == 0) {
+        const int half_r = rope_dim >> 1;
+        const int total_pairs = m_cnt * half_r;
+        for (int idx = lid; idx < total_pairs; idx += 128) {
+            const int rm = idx / half_r;
+            const int pair = idx - rm * half_r;
+            const int r = m0 + rm;
+            const int mh = r * n_heads + h;
+            const global ushort* qr = q_b + (size_t)mh * (size_t)qk_dim;
+            global ushort* dst = q_full + (size_t)mh * (size_t)kv_dim;
+            const int r0 = pair * 2;
+            const ushort b0 = qr[nope_dim + r0];
+            const ushort b1 = qr[nope_dim + r0 + 1];
+            if (inv_freq != 0) {
+                const float ang = (float)(start_pos + r) * inv_freq[pair];
+                const float c = cos(ang);
+                const float s = sin(ang);
+                const float e = bf2f(b0);
+                const float o = bf2f(b1);
+                dst[kv_lora + r0]     = f2bf(e * c - o * s);
+                dst[kv_lora + r0 + 1] = f2bf(o * c + e * s);
+            } else {
+                dst[kv_lora + r0]     = b0;
+                dst[kv_lora + r0 + 1] = b1;
+            }
+        }
+    }
+
+    const int c_base = g0 * 32 + sg * 4;
+    if (c_base >= kv_lora) return;
+    const size_t head_w_base = (size_t)h * (size_t)kv_lora * (size_t)nope_dim;
+
+    const int r0 = m0;
+    const int r1 = (m_cnt > 1) ? (m0 + 1) : m0;
+    const int r2 = (m_cnt > 2) ? (m0 + 2) : m0;
+    const int r3 = (m_cnt > 3) ? (m0 + 3) : m0;
+    const int r4 = (m_cnt > 4) ? (m0 + 4) : m0;
+    const int r5 = (m_cnt > 5) ? (m0 + 5) : m0;
+    const int r6 = (m_cnt > 6) ? (m0 + 6) : m0;
+    const int r7 = (m_cnt > 7) ? (m0 + 7) : m0;
+
+    const global ushort* qr0 = q_b + (size_t)(r0 * n_heads + h) * (size_t)qk_dim;
+    const global ushort* qr1 = q_b + (size_t)(r1 * n_heads + h) * (size_t)qk_dim;
+    const global ushort* qr2 = q_b + (size_t)(r2 * n_heads + h) * (size_t)qk_dim;
+    const global ushort* qr3 = q_b + (size_t)(r3 * n_heads + h) * (size_t)qk_dim;
+    const global ushort* qr4 = q_b + (size_t)(r4 * n_heads + h) * (size_t)qk_dim;
+    const global ushort* qr5 = q_b + (size_t)(r5 * n_heads + h) * (size_t)qk_dim;
+    const global ushort* qr6 = q_b + (size_t)(r6 * n_heads + h) * (size_t)qk_dim;
+    const global ushort* qr7 = q_b + (size_t)(r7 * n_heads + h) * (size_t)qk_dim;
+
+    if (nope_dim == 192) {
+        for (int k = 0; k < 4; ++k) {
+            const int c = c_base + k;
+            if (c >= kv_lora) break;
+            const global ushort* wr = wk_t + head_w_base + (size_t)c * (size_t)192;
+            const ushort8 w0 = intel_sub_group_block_read_us8(wr);
+            const ushort4 w1 = intel_sub_group_block_read_us4(wr + 128);
+            const float wf0 = bf2f(w0.s0), wf1 = bf2f(w0.s1), wf2 = bf2f(w0.s2), wf3 = bf2f(w0.s3);
+            const float wf4 = bf2f(w0.s4), wf5 = bf2f(w0.s5), wf6 = bf2f(w0.s6), wf7 = bf2f(w0.s7);
+            const float wf8 = bf2f(w1.s0), wf9 = bf2f(w1.s1), wf10 = bf2f(w1.s2), wf11 = bf2f(w1.s3);
+
+            #define HY41_AQ_ROW(qptr, rr) do { \
+                const ushort8 qv0 = intel_sub_group_block_read_us8(qptr); \
+                const ushort4 qv1 = intel_sub_group_block_read_us4((qptr) + 128); \
+                float acc = 0.0f; \
+                acc = fma(bf2f(qv0.s0), wf0,  acc); acc = fma(bf2f(qv0.s1), wf1,  acc); \
+                acc = fma(bf2f(qv0.s2), wf2,  acc); acc = fma(bf2f(qv0.s3), wf3,  acc); \
+                acc = fma(bf2f(qv0.s4), wf4,  acc); acc = fma(bf2f(qv0.s5), wf5,  acc); \
+                acc = fma(bf2f(qv0.s6), wf6,  acc); acc = fma(bf2f(qv0.s7), wf7,  acc); \
+                acc = fma(bf2f(qv1.s0), wf8,  acc); acc = fma(bf2f(qv1.s1), wf9,  acc); \
+                acc = fma(bf2f(qv1.s2), wf10, acc); acc = fma(bf2f(qv1.s3), wf11, acc); \
+                acc = sub_group_reduce_add(acc); \
+                if (lane == 0) q_full[(size_t)((rr) * n_heads + h) * (size_t)kv_dim + (size_t)c] = f2bf(acc); \
+            } while (0)
+
+            HY41_AQ_ROW(qr0, r0);
+            if (m_cnt > 1) { HY41_AQ_ROW(qr1, r1); }
+            if (m_cnt > 2) { HY41_AQ_ROW(qr2, r2); }
+            if (m_cnt > 3) { HY41_AQ_ROW(qr3, r3); }
+            if (m_cnt > 4) { HY41_AQ_ROW(qr4, r4); }
+            if (m_cnt > 5) { HY41_AQ_ROW(qr5, r5); }
+            if (m_cnt > 6) { HY41_AQ_ROW(qr6, r6); }
+            if (m_cnt > 7) { HY41_AQ_ROW(qr7, r7); }
+            #undef HY41_AQ_ROW
+        }
+        return;
+    }
+
+    for (int k = 0; k < 4; ++k) {
+        const int c = c_base + k;
+        if (c >= kv_lora) break;
+        const global ushort* wr = wk_t + head_w_base + (size_t)c * (size_t)nope_dim;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (int d = lane; d < nope_dim; d += SG) {
+            const float wf = bf2f(wr[d]);
+            a0 = fma(bf2f(qr0[d]), wf, a0);
+            if (m_cnt > 1) a1 = fma(bf2f(qr1[d]), wf, a1);
+            if (m_cnt > 2) a2 = fma(bf2f(qr2[d]), wf, a2);
+            if (m_cnt > 3) a3 = fma(bf2f(qr3[d]), wf, a3);
+            if (m_cnt > 4) a4 = fma(bf2f(qr4[d]), wf, a4);
+            if (m_cnt > 5) a5 = fma(bf2f(qr5[d]), wf, a5);
+            if (m_cnt > 6) a6 = fma(bf2f(qr6[d]), wf, a6);
+            if (m_cnt > 7) a7 = fma(bf2f(qr7[d]), wf, a7);
+        }
+        #define HY41_AQ_STORE(av, rr) do { \
+            av = sub_group_reduce_add(av); \
+            if (lane == 0) q_full[(size_t)((rr) * n_heads + h) * (size_t)kv_dim + (size_t)c] = f2bf(av); \
+        } while (0)
+        HY41_AQ_STORE(a0, r0);
+        if (m_cnt > 1) { HY41_AQ_STORE(a1, r1); }
+        if (m_cnt > 2) { HY41_AQ_STORE(a2, r2); }
+        if (m_cnt > 3) { HY41_AQ_STORE(a3, r3); }
+        if (m_cnt > 4) { HY41_AQ_STORE(a4, r4); }
+        if (m_cnt > 5) { HY41_AQ_STORE(a5, r5); }
+        if (m_cnt > 6) { HY41_AQ_STORE(a6, r6); }
+        if (m_cnt > 7) { HY41_AQ_STORE(a7, r7); }
+        #undef HY41_AQ_STORE
+    }
+}
+
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_mla_absorb_q_rope_t_mr_bf16(
+    const global ushort* restrict q_b,
+    const global ushort* restrict wk_t,
+    const global float*  restrict inv_freq,
+    global ushort*       restrict q_full,
+    const int start_pos, const int M, const int n_heads,
+    const int nope_dim, const int rope_dim, const int kv_lora
+) {
+    hy41_mla_absorb_q_rope_t_mr_impl(q_b, wk_t, inv_freq, q_full, start_pos, M, n_heads, nope_dim, rope_dim, kv_lora);
+}
+
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_mla_absorb_q_rope_t_mr_dynpos_bf16(
+    const global ushort* restrict q_b,
+    const global ushort* restrict wk_t,
+    const global float*  restrict inv_freq,
+    global ushort*       restrict q_full,
+    const global int*    restrict pos_buf,
+    const int M, const int n_heads,
+    const int nope_dim, const int rope_dim, const int kv_lora
+) {
+    hy41_mla_absorb_q_rope_t_mr_impl(q_b, wk_t, inv_freq, q_full, pos_buf[0], M, n_heads, nope_dim, rope_dim, kv_lora);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 30. Wave-4 1-Head-per-WG 8-SG Parallel-KV Single-Pass MLA Attention with Learnable Sink (dynpos).
+//     Launches n_heads * M WGs (32 WGs SWA / 16 WGs DSA on TP=2 vs only 4 / 2 WGs in g8_single -> 8x occupancy!).
+//     Zero barriers inside the KV loop; single 2-pass 8 KiB SLM reduction across the 8 SGs at the end.
+//     Grid: (n_heads, M, 1), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_mla_attn_h1_single_dynpos_bf16(
+    const global ushort* q_full,
+    const global ushort* kv_cache,
+    const global float*  sinks,
+    const global int*    idx_table,
+    const global int*    idx_lens,
+    global ushort*       out_latent,
+    const global int*    pos_buf,
+    const int M, const int n_heads,
+    const int ring_cap, const int window,
+    const int use_indices, const int idx_width,
+    const float scale
+) {
+    const int h    = (int)get_group_id(0);
+    const int row  = (int)get_group_id(1);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (h >= n_heads || row >= M) return;
+
+    const int mh  = row * n_heads + h;
+    const int pos = pos_buf[0] + row;
+
+    int n_keys = 0;
+    int key_start = 0;
+    if (use_indices) {
+        n_keys = idx_lens[row];
+    } else if (ring_cap > 0) {
+        key_start = (pos + 1 > window) ? (pos + 1 - window) : 0;
+        n_keys = pos - key_start + 1;
+    } else {
+        key_start = 0;
+        n_keys = pos + 1;
+    }
+
+    const global uint* qr = (const global uint*)(q_full + (size_t)mh * (size_t)576);
+    const uint8 qb0 = intel_sub_group_block_read8(qr);
+    const uint8 qb1 = intel_sub_group_block_read8(qr + 128);
+    const uint2 qb2 = intel_sub_group_block_read2(qr + 256);
+    uint q_u[18];
+    q_u[0]  = qb0.s0; q_u[1]  = qb0.s1; q_u[2]  = qb0.s2; q_u[3]  = qb0.s3;
+    q_u[4]  = qb0.s4; q_u[5]  = qb0.s5; q_u[6]  = qb0.s6; q_u[7]  = qb0.s7;
+    q_u[8]  = qb1.s0; q_u[9]  = qb1.s1; q_u[10] = qb1.s2; q_u[11] = qb1.s3;
+    q_u[12] = qb1.s4; q_u[13] = qb1.s5; q_u[14] = qb1.s6; q_u[15] = qb1.s7;
+    q_u[16] = qb2.s0; q_u[17] = qb2.s1;
+
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    float max_l = -1e30f;
+    float sum_e = 0.0f;
+
+    const global int* row_idx = use_indices ? (idx_table + (size_t)row * (size_t)idx_width) : 0;
+
+    for (int k = sg; k < n_keys; k += 8) {
+        int slot;
+        if (use_indices) {
+            slot = row_idx[k];
+        } else if (ring_cap > 0) {
+            slot = (key_start + k) % ring_cap;
+        } else {
+            slot = key_start + k;
+        }
+        if (slot < 0) continue;
+
+        const global uint* kr = (const global uint*)(kv_cache + (size_t)slot * (size_t)576);
+        const uint8 b0 = intel_sub_group_block_read8(kr);
+        const uint8 b1 = intel_sub_group_block_read8(kr + 128);
+        const uint2 b2 = intel_sub_group_block_read2(kr + 256);
+
+        float dot = 0.0f;
+        #define HY41_H1_DOT(qu, kv) do { \
+            dot = fma(as_float((qu) << 16), as_float((kv) << 16), dot); \
+            dot = fma(as_float((qu) & 0xFFFF0000u), as_float((kv) & 0xFFFF0000u), dot); \
+        } while (0)
+        HY41_H1_DOT(q_u[0],  b0.s0); HY41_H1_DOT(q_u[1],  b0.s1);
+        HY41_H1_DOT(q_u[2],  b0.s2); HY41_H1_DOT(q_u[3],  b0.s3);
+        HY41_H1_DOT(q_u[4],  b0.s4); HY41_H1_DOT(q_u[5],  b0.s5);
+        HY41_H1_DOT(q_u[6],  b0.s6); HY41_H1_DOT(q_u[7],  b0.s7);
+        HY41_H1_DOT(q_u[8],  b1.s0); HY41_H1_DOT(q_u[9],  b1.s1);
+        HY41_H1_DOT(q_u[10], b1.s2); HY41_H1_DOT(q_u[11], b1.s3);
+        HY41_H1_DOT(q_u[12], b1.s4); HY41_H1_DOT(q_u[13], b1.s5);
+        HY41_H1_DOT(q_u[14], b1.s6); HY41_H1_DOT(q_u[15], b1.s7);
+        HY41_H1_DOT(q_u[16], b2.s0); HY41_H1_DOT(q_u[17], b2.s1);
+        #undef HY41_H1_DOT
+
+        const float l = sub_group_reduce_add(dot) * scale;
+        const float new_max = (sum_e > 0.0f) ? fmax(max_l, l) : l;
+        const float alpha = (sum_e > 0.0f) ? exp(max_l - new_max) : 0.0f;
+        const float w = exp(l - new_max);
+        sum_e = sum_e * alpha + w;
+        max_l = new_max;
+
+        #define HY41_H1_ACC(idx, kv) do { \
+            acc[2 * (idx)]     = fma(w, as_float((kv) << 16),          acc[2 * (idx)]     * alpha); \
+            acc[2 * (idx) + 1] = fma(w, as_float((kv) & 0xFFFF0000u),  acc[2 * (idx) + 1] * alpha); \
+        } while (0)
+        HY41_H1_ACC(0,  b0.s0); HY41_H1_ACC(1,  b0.s1); HY41_H1_ACC(2,  b0.s2); HY41_H1_ACC(3,  b0.s3);
+        HY41_H1_ACC(4,  b0.s4); HY41_H1_ACC(5,  b0.s5); HY41_H1_ACC(6,  b0.s6); HY41_H1_ACC(7,  b0.s7);
+        HY41_H1_ACC(8,  b1.s0); HY41_H1_ACC(9,  b1.s1); HY41_H1_ACC(10, b1.s2); HY41_H1_ACC(11, b1.s3);
+        HY41_H1_ACC(12, b1.s4); HY41_H1_ACC(13, b1.s5); HY41_H1_ACC(14, b1.s6); HY41_H1_ACC(15, b1.s7);
+        #undef HY41_H1_ACC
+    }
+
+    local float s_max[8];
+    local float s_sum[8];
+    local float s_acc[8 * 256];
+    if (lane == 0) {
+        s_max[sg] = max_l;
+        s_sum[sg] = sum_e;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float sink_v = sinks[h];
+    float g_max = sink_v;
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (s_sum[s] > 0.0f) g_max = fmax(g_max, s_max[s]);
+    }
+    float g_sum = exp(sink_v - g_max);
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (s_sum[s] > 0.0f) g_sum += s_sum[s] * exp(s_max[s] - g_max);
+    }
+    const float my_scale = (sum_e > 0.0f) ? (exp(max_l - g_max) / g_sum) : 0.0f;
+
+    global uint* dst_u = (global uint*)(out_latent + (size_t)mh * (size_t)512);
+    for (int p = 0; p < 2; ++p) {
+        const int j_base = p * 8;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int j = j_base + u;
+            s_acc[(sg * 8 + u) * 32 + lane]      = acc[2 * j]     * my_scale;
+            s_acc[(sg * 8 + u) * 32 + 16 + lane] = acc[2 * j + 1] * my_scale;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float v0 = 0.0f, v1 = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            v0 += s_acc[(s * 8 + sg) * 32 + lane];
+            v1 += s_acc[(s * 8 + sg) * 32 + 16 + lane];
+        }
+        dst_u[(j_base + sg) * 16 + lane] = (uint)f2bf(v0) | ((uint)f2bf(v1) << 16);
+        if (p == 0) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
 #ifndef HY41_DECODE128_ONLY
 // Helper: unpack 2 consecutive uint32 words (16 x 4-bit symmetric offset-8) -> 16 BF16 packed as int8 for Xe2 XMX DPAS k16
 inline int8 hy41_unpack16_i4_to_bf16_b(uint w0, uint w1) {

@@ -1053,3 +1053,209 @@ kernel void hy41_dfly_mla_attn_g8_split_meta_bf16(const global ushort* q_full,
     }
 }
 
+// ------------------------------------------------------------------------------------------------------------
+// 17. 1-WG TP=2 Stage-2 finite-safe argmax + 8-byte P2P peer exchange (graph-recordable, zero host sync!).
+//     Eliminates all 7 host syncs + 14 CPU barriers during TP=2 DFly2.1 logit_correction propose().
+//     Exact deterministic tie-break: (v0 > v1) || (v0 == v1 && id0 <= id1), bit-identical to gather_argmax.
+//     Grid: (1, 1, 1), Local: (256, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_tp2_argmax_p2p_f32(const global float* wg_val,
+                                         const global int*   wg_idx,
+                                         global const ulong* restrict peer_bufs,
+                                         global const ulong* restrict peer_flags,
+                                         global uint*        restrict sync,
+                                         global int*         dst_tok,
+                                         const int num_wg,
+                                         const int vocab_offset,
+                                         const int rank,
+                                         const int slot_stride_elems) {
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4;
+    const int lane = lid & 15;
+    local float s_val[16];
+    local int s_idx[16];
+
+    float bv = -INFINITY;
+    int bi = 0x7FFFFFFF;
+    for (int i = lid; i < num_wg; i += 256) {
+        const float v = wg_val[i];
+        const int idx = wg_idx[i];
+        if (isfinite(v) && (v > bv || (v == bv && idx < bi))) {
+            bv = v;
+            bi = idx;
+        }
+    }
+    const float sg_max = sub_group_reduce_max(bv);
+    const int sg_cand = (bv == sg_max && isfinite(bv)) ? bi : 0x7FFFFFFF;
+    const int sg_win = sub_group_reduce_min(sg_cand);
+    if (lane == 0) {
+        s_val[sg] = sg_max;
+        s_idx[sg] = sg_win;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0) {
+        const float v = s_val[lane];
+        const int idx = s_idx[lane];
+        const float gmax = sub_group_reduce_max(v);
+        const int gi = sub_group_reduce_min((v == gmax && isfinite(v)) ? idx : 0x7FFFFFFF);
+        if (lane == 0) {
+            const float my_val = gmax;
+            const int my_id = (isfinite(gmax) && gi < 0x7FFFFFFF) ? (gi + vocab_offset) : vocab_offset;
+            const int peer = 1 - rank;
+            const uint ep = sync[0] + 1u;
+            const uint slot = ep & 1u;
+            const long slot_off = (long)slot * (long)slot_stride_elems;
+
+            volatile global atomic_uint* pdst =
+                (volatile global atomic_uint*)(((global ushort*)(uintptr_t)peer_bufs[peer]) + slot_off);
+            atomic_store_explicit(&pdst[0], as_uint(my_val), memory_order_relaxed, memory_scope_all_svm_devices);
+            atomic_store_explicit(&pdst[1], (uint)my_id, memory_order_relaxed, memory_scope_all_svm_devices);
+
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[peer];
+            atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+
+            volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+            int bail = 0;
+            uint spins = 0u;
+            while ((int)(atomic_load_explicit(&mf[peer], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+                if (++spins > 0x3FFFFFFFu) { sync[16] = 1u; bail = 1; break; }
+            }
+            if (bail) {
+                dst_tok[0] = my_id;
+                return;
+            }
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+            volatile global atomic_uint* precv =
+                (volatile global atomic_uint*)(((global ushort*)(uintptr_t)peer_bufs[rank]) + slot_off);
+            const float peer_val = as_float(atomic_load_explicit(&precv[0], memory_order_acquire, memory_scope_all_svm_devices));
+            const int peer_id = (int)atomic_load_explicit(&precv[1], memory_order_acquire, memory_scope_all_svm_devices);
+
+            const float v0 = (rank == 0) ? my_val : peer_val;
+            const int id0 = (rank == 0) ? my_id : peer_id;
+            const float v1 = (rank == 0) ? peer_val : my_val;
+            const int id1 = (rank == 0) ? peer_id : my_id;
+            const int pick0 = (v0 > v1) || (v0 == v1 && id0 <= id1);
+            dst_tok[0] = pick0 ? id0 : id1;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 18. Fused Logit-Correction out_proj + slot_scale add + Stage-1 Argmax (eliminates d_step_logits write+read
+//     and 7 kernel barriers per DFly block; caches low_rank[128] in 8 FP32 regs across 64 vocab rows per SG!).
+//     Grid: (ceil(N / 1024), 1, 1), Local: (256, 1, 1) — exact same wg_val/wg_idx layout as argmax_s1!
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_lc_out_add_argmax_s1_f32(const global ushort* low_rank,
+                                               const global uint* w_packed,
+                                               const global ushort* w_scale,
+                                               const global ushort* slot_scale,
+                                               const global float* base_logits,
+                                               global float* wg_val,
+                                               global int* wg_idx,
+                                               const int slot, const int N, const int K) {
+    const int wg   = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+
+    const int n_base = wg * 1024;
+    const int n_end  = min(n_base + 1024, N);
+    const float ss   = dfly_bf2f(slot_scale[slot]);
+    const global uint4* x4 = (const global uint4*)low_rank;
+
+    float bv = -INFINITY;
+    int bi = 0x7FFFFFFF;
+
+    if (K == 128) {
+        const uint4 xv = x4[lane];
+        const float x0 = dfly_bf2f((ushort)(xv.s0 & 0xFFFFu));
+        const float x1 = dfly_bf2f((ushort)(xv.s0 >> 16));
+        const float x2 = dfly_bf2f((ushort)(xv.s1 & 0xFFFFu));
+        const float x3 = dfly_bf2f((ushort)(xv.s1 >> 16));
+        const float x4f = dfly_bf2f((ushort)(xv.s2 & 0xFFFFu));
+        const float x5 = dfly_bf2f((ushort)(xv.s2 >> 16));
+        const float x6 = dfly_bf2f((ushort)(xv.s3 & 0xFFFFu));
+        const float x7 = dfly_bf2f((ushort)(xv.s3 >> 16));
+
+        for (int n = n_base + sg; n < n_end; n += 16) {
+            const uint wv = w_packed[(size_t)n * 16u + (size_t)lane];
+            float blk = 0.0f;
+            blk = fma(x0,  (float)((int)(wv & 0xFu) - 8),         blk);
+            blk = fma(x1,  (float)((int)((wv >> 4) & 0xFu) - 8),  blk);
+            blk = fma(x2,  (float)((int)((wv >> 8) & 0xFu) - 8),  blk);
+            blk = fma(x3,  (float)((int)((wv >> 12) & 0xFu) - 8), blk);
+            blk = fma(x4f, (float)((int)((wv >> 16) & 0xFu) - 8), blk);
+            blk = fma(x5,  (float)((int)((wv >> 20) & 0xFu) - 8), blk);
+            blk = fma(x6,  (float)((int)((wv >> 24) & 0xFu) - 8), blk);
+            blk = fma(x7,  (float)((int)((wv >> 28) & 0xFu) - 8), blk);
+            float acc = fma(blk, dfly_bf2f(w_scale[n]), 0.0f);
+            acc = sub_group_reduce_add(acc);
+            if (lane == 0) {
+                const float v = fma(acc, ss, base_logits[n]);
+                if (isfinite(v) && (v > bv || (v == bv && n < bi))) {
+                    bv = v;
+                    bi = n;
+                }
+            }
+        }
+    } else {
+        const int k_words = K >> 3;
+        const int k_groups = K >> 7;
+        for (int n = n_base + sg; n < n_end; n += 16) {
+            const global uint* wp = w_packed + (size_t)n * (size_t)k_words;
+            const global ushort* ws = w_scale + (size_t)n * (size_t)k_groups;
+            float acc = 0.0f;
+            for (int g = 0; g < k_groups; ++g) {
+                const int widx = (g << 4) + lane;
+                const uint4 xv = x4[widx];
+                const uint wv = wp[widx];
+                float blk = 0.0f;
+                blk = fma(dfly_bf2f((ushort)(xv.s0 & 0xFFFFu)), (float)((int)(wv & 0xFu) - 8),         blk);
+                blk = fma(dfly_bf2f((ushort)(xv.s0 >> 16)),     (float)((int)((wv >> 4) & 0xFu) - 8),  blk);
+                blk = fma(dfly_bf2f((ushort)(xv.s1 & 0xFFFFu)), (float)((int)((wv >> 8) & 0xFu) - 8),  blk);
+                blk = fma(dfly_bf2f((ushort)(xv.s1 >> 16)),     (float)((int)((wv >> 12) & 0xFu) - 8), blk);
+                blk = fma(dfly_bf2f((ushort)(xv.s2 & 0xFFFFu)), (float)((int)((wv >> 16) & 0xFu) - 8), blk);
+                blk = fma(dfly_bf2f((ushort)(xv.s2 >> 16)),     (float)((int)((wv >> 20) & 0xFu) - 8), blk);
+                blk = fma(dfly_bf2f((ushort)(xv.s3 & 0xFFFFu)), (float)((int)((wv >> 24) & 0xFu) - 8), blk);
+                blk = fma(dfly_bf2f((ushort)(xv.s3 >> 16)),     (float)((int)((wv >> 28) & 0xFu) - 8), blk);
+                acc = fma(blk, dfly_bf2f(ws[g]), acc);
+            }
+            acc = sub_group_reduce_add(acc);
+            if (lane == 0) {
+                const float v = fma(acc, ss, base_logits[n]);
+                if (isfinite(v) && (v > bv || (v == bv && n < bi))) {
+                    bv = v;
+                    bi = n;
+                }
+            }
+        }
+    }
+
+    local float s_val[16];
+    local int s_idx[16];
+    if (lane == 0) {
+        s_val[sg] = bv;
+        s_idx[sg] = bi;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0) {
+        const float v = s_val[lane];
+        const int idx = s_idx[lane];
+        const float gmax = sub_group_reduce_max(v);
+        const int gi = sub_group_reduce_min((v == gmax && isfinite(v)) ? idx : 0x7FFFFFFF);
+        if (lane == 0) {
+            wg_val[wg] = gmax;
+            wg_idx[wg] = (isfinite(gmax) && gi < 0x7FFFFFFF) ? gi : 0;
+        }
+    }
+}
+
+
+
