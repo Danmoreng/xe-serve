@@ -3,10 +3,10 @@
 #pragma once
 
 // One GPU worker owns the model. HTTP threads own their callbacks and drain bounded queues.
+#include "muse_batch_single_turbo.hpp"
 #include "muse_batch_state.hpp"
 
 namespace xe2::muse_batch {
-
 // The caller owns the server lifetime. All HTTP workers finish before serve returns.
 template<class Device, class Serve, class Events = NoEvents>
 int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
@@ -632,6 +632,11 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     });
                     continue;
                 }
+                if (try_single_active_slot_turbo(model, cfg, eos, K, adaptive, decoding, slots, meta, slot_tick,
+                                                 ram_cache_on, track_ram_tokens, rows, send, capture_to_cache)) {
+                    continue;
+                }
+
                 vector<Model::Proposal> proposals;
                 for (int i : decoding) {
                     auto &j = *slots[i];

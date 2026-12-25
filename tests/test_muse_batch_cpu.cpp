@@ -75,7 +75,14 @@ struct Fake {
         if (part.position + part.rows == total) out.assign(1, row());
     }
     void propose_batch(const std::vector<Model::Proposal>& proposals) {
-        for (auto& p : proposals) p.drafts->assign(p.span.rows - 1, token);
+        for (auto& p : proposals) {
+            const int k = p.span.rows - 1;
+            p.drafts->assign(k, token);
+            if (p.ids && p.probs) {
+                p.ids->assign(k, {token});
+                p.probs->assign(k, {1.0f});
+            }
+        }
     }
     void layout(const std::vector<Model::Span>& spans) { layout_rows = spans; }
     void forward_topk(const std::vector<int>& tokens, int, void*, bool, std::vector<Row>& out) {
@@ -1120,9 +1127,178 @@ void test_cache_independent_prefill() {
         }, xe2::muse_batch::NoEvents{}, pc);
     }
 }
+
+struct TreeFake : Fake {
+    xe2::MuseGlimmerConfig cfg_val{};
+    int tree_propose_calls = 0;
+    int tree_argmax_calls = 0;
+    int tree_topk_calls = 0;
+    int single_topk_calls = 0;
+    int post_commit_calls = 0;
+    int compact_commits = 0;
+    TreeFake() { cfg_val.quant_format = xe2::MuseQuantFormat::EXL3_MUL1; }
+    bool can_spec_tree() const { return true; }
+    int dflash_max_k() const { return 15; }
+    const xe2::MuseGlimmerConfig& config() const { return cfg_val; }
+    int dflash_propose_tree_slot(int /*slot*/, int anchor_tok, int /*anchor_pos*/, int k_depth, int tree_width,
+                                 const xe2::SamplingParams&, float, bool, uint64_t,
+                                 xe2::MuseTreePlan& out_plan, float) {
+        ++tree_propose_calls;
+        out_plan = xe2::MuseTreePlan{};
+        out_plan.tokens[0] = anchor_tok;
+        out_plan.parents[0] = -1;
+        out_plan.depths[0] = 0;
+        out_plan.anc_mask[0] = 1u;
+        // Build a 3-node branching tree: 0 -> 1 (wrong tok 99), 0 -> 2 (right tok 7), 2 -> 3 (right tok 7)
+        // so walking 0 -> 2 -> 3 exercises non-identity KV compaction (path = {0, 2, 3})!
+        int n = 1;
+        if (k_depth >= 1 && tree_width >= 2) {
+            out_plan.tokens[1] = 99; out_plan.parents[1] = 0; out_plan.depths[1] = 1; out_plan.anc_mask[1] = 0b0011u;
+            out_plan.tokens[2] = token; out_plan.parents[2] = 0; out_plan.depths[2] = 1; out_plan.anc_mask[2] = 0b0101u;
+            n = 3;
+            if (k_depth >= 2 && tree_width >= 3) {
+                out_plan.tokens[3] = token; out_plan.parents[3] = 2; out_plan.depths[3] = 2; out_plan.anc_mask[3] = 0b1101u;
+                n = 4;
+            }
+        }
+        out_plan.num_nodes = n;
+        return n;
+    }
+    void forward_argmax_tree_slot(int /*slot*/, const xe2::MuseTreePlan& plan, int /*start_pos*/,
+                                  std::vector<int>& out_toks) {
+        ++tree_argmax_calls;
+        out_toks.assign((size_t)plan.num_nodes, token);
+    }
+    void forward_topk_tree_slot(int /*slot*/, const xe2::MuseTreePlan& plan, int /*start_pos*/,
+                                std::vector<Row>& out_rows) {
+        ++tree_topk_calls;
+        out_rows.clear();
+        for (int n = 0; n < plan.num_nodes; ++n) {
+            Row r{};
+            r.count = 2;
+            r.idx[0] = token; r.val[0] = 2.0f;
+            r.idx[1] = 99;    r.val[1] = 1.5f;
+            out_rows.push_back(r);
+        }
+    }
+    void forward_topk_slot(int /*slot*/, const std::vector<int32_t>& tokens, int /*start_pos*/,
+                           bool all_rows, std::vector<Row>& out_rows) {
+        ++single_topk_calls;
+        const int nrows = all_rows ? (int)tokens.size() : 1;
+        out_rows.clear();
+        for (int i = 0; i < nrows; ++i) {
+            Row r{};
+            r.count = 2;
+            r.idx[0] = token; r.val[0] = 2.0f;
+            r.idx[1] = 99;    r.val[1] = 1.5f;
+            out_rows.push_back(r);
+        }
+    }
+    void post_verify_commit_slot(int slot, int pos0, const int32_t* /*path_nodes*/,
+                                 int n_commit, bool do_compact) {
+        ++post_commit_calls;
+        if (do_compact) ++compact_commits;
+        slot_positions.at((size_t)slot) = pos0 + n_commit;
+    }
+};
+
+void test_single_active_tree_turbo() {
+    static_assert(xe2::muse_batch::HasSingleSlotTreeTurbo<xe2::MuseGlimmerModel>);
+    static_assert(xe2::muse_batch::HasSingleSlotTreeTurbo<xe2::MuseGlimmerPipeline>);
+    // 1. Greedy single-active slot uses tree verify + non-identity compaction + live prefix cache!
+    {
+        setenv("XE_MUSE_SPEC_POLICY", "0", 1);
+        unsetenv("XE_MUSE_DFLASH_SERIAL");
+        TreeFake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::PrefixCacheOptions pc;
+        pc.enabled = true;
+        pc.total_budget_bytes = 4096;
+        xe2::muse_batch::run(m, cfg, {}, 7, true, [&](auto submit) {
+            auto r1 = request(10);
+            r1.prompt_ids.assign(12, 5);
+            std::vector<int> out1;
+            auto st1 = submit(r1, [&](int t, auto*) { out1.push_back(t); return true; });
+            assert(st1.completion_tokens == 10 && out1.size() == 10);
+            assert(m.tree_propose_calls > 0 && m.tree_argmax_calls > 0);
+            assert(m.post_commit_calls > 0 && m.compact_commits > 0);
+            assert(m.commit_history.empty()); // Never fell back to multi-slot commit_batch!
+
+            // Turn 2 extends Turn 1 prompt + emitted prefix -> must hit live VRAM prefix cache!
+            auto r2 = request(4);
+            r2.prompt_ids = r1.prompt_ids;
+            for (int k = 0; k < 5; ++k) r2.prompt_ids.push_back(out1[(size_t)k]);
+            r2.prompt_ids.push_back(88);
+            auto st2 = submit(r2, emit);
+            assert(st2.cached_tokens >= 12 && st2.completion_tokens == 4);
+            return 0;
+        }, xe2::muse_batch::NoEvents{}, pc);
+        unsetenv("XE_MUSE_SPEC_POLICY");
+    }
+
+    // 2. Sampled T=1.0 top_k=64: tree verify matches XE_MUSE_DFLASH_SERIAL=1 bit-for-bit!
+    {
+        setenv("XE_MUSE_SPEC_POLICY", "0", 1);
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        auto run_one = [&](bool serial) {
+            setenv("XE_MUSE_DFLASH_SERIAL", serial ? "1" : "0", 1);
+            TreeFake m;
+            std::vector<int> toks;
+            xe2::muse_batch::run(m, cfg, {}, 7, true, [&](auto submit) {
+                auto r = request(16);
+                r.prompt_ids.assign(8, 3);
+                r.sampling.temperature = 1.0f;
+                r.sampling.top_k = 64;
+                r.sampling.top_p = 0.95f;
+                r.sampling.seed = 42;
+                auto st = submit(r, [&](int t, auto*) { toks.push_back(t); return true; });
+                assert(st.completion_tokens == 16);
+                if (serial) assert(m.tree_topk_calls == 0 && m.single_topk_calls >= 15);
+                else assert(m.tree_topk_calls > 0 && m.post_commit_calls > 0);
+                return 0;
+            });
+            return toks;
+        };
+        auto tree_toks = run_one(false);
+        auto serial_toks = run_one(true);
+        assert(tree_toks == serial_toks);
+        unsetenv("XE_MUSE_DFLASH_SERIAL");
+        unsetenv("XE_MUSE_SPEC_POLICY");
+    }
+
+    // 3. Stochastic sampling with XE_MUSE_COUPLED_GUMBEL=0 falls back cleanly to batched Sampler!
+    {
+        setenv("XE_MUSE_SPEC_POLICY", "0", 1);
+        setenv("XE_MUSE_COUPLED_GUMBEL", "0", 1);
+        unsetenv("XE_MUSE_DFLASH_SERIAL");
+        TreeFake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::run(m, cfg, {}, 7, true, [&](auto submit) {
+            auto r = request(6);
+            r.prompt_ids.assign(8, 3);
+            r.sampling.temperature = 0.8f;
+            r.sampling.top_k = 64;
+            r.sampling.seed = 7;
+            auto st = submit(r, emit);
+            assert(st.completion_tokens == 6);
+            assert(m.tree_propose_calls == 0 && m.tree_argmax_calls == 0 && m.tree_topk_calls == 0);
+            assert(!m.commit_history.empty());
+            return 0;
+        });
+        unsetenv("XE_MUSE_COUPLED_GUMBEL");
+        unsetenv("XE_MUSE_SPEC_POLICY");
+    }
+}
 } // namespace
 
 int main() {
+    test_single_active_tree_turbo();
     test_vision_prefix_cache();
     test_replay_assistant_history();
     test_cache_independent_prefill();
