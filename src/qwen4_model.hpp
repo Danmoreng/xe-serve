@@ -789,6 +789,14 @@ public:
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_   = nullptr;
+    ze_kernel_handle_t k_bf16_actq_i8_   = nullptr;
+    ze_kernel_handle_t k_bf16_w_strip_i8_ = nullptr;
+    ze_kernel_handle_t k_i8_gemm_s8s8_   = nullptr;
+    bool use_int8_bf16_prefill_ = false;
+    size_t d_xi8_bytes_   = 0;
+    size_t pre_wi8_bytes_ = 0;
+    void* d_pre_wi8_      = nullptr;
+    void* d_pre_wsc_      = nullptr;
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
@@ -1653,6 +1661,9 @@ public:
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
+    // Drop an in-flight host snapshot without putting it. Used when a prompt is cancelled mid-prefill
+    // so the next request cannot race the D2H against overwritten KV.
+    void cancel_async_prefix_entry() noexcept;
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -2269,6 +2280,7 @@ public:
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
+    void cancel_async_prefix_entry() noexcept;
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);

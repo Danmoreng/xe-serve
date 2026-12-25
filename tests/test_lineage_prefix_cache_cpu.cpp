@@ -168,6 +168,26 @@ int main() {
         c.set_live(std::vector<int>(p.begin(), p.begin() + 48), true);
         c.invalidate_all();
         assert(!c.live_valid() && c.num_checkpoints() == 0 && c.cur_bytes() == 0);
+
+        // Cancelled long prompt: a mid-prefill abort must not leave a live or incomplete
+        // checkpoint, and the next completed turn must be able to record and match again.
+        auto cancelled = seq(4096);
+        c.set_live(std::vector<int>(cancelled.begin(), cancelled.begin() + 2048), true);
+        assert(c.live_valid());
+        c.invalidate_all();
+        FakeSnap miss_out{};
+        auto m_cancel = c.match_and_prepare(cancelled, /*need_spec=*/true, &miss_out);
+        assert(m_cancel.kind == Cache::MatchKind::Miss);
+        assert(!c.live_valid() && c.num_checkpoints() == 0);
+
+        assert(c.record_checkpoint(std::vector<int>(cancelled.begin(), cancelled.begin() + 1024), true, 100, FakeSnap{11, 1024}));
+        c.set_live(cancelled, true);
+        auto continued = cancelled;
+        continued.push_back(4242);
+        FakeSnap hit_out{};
+        auto m_next = c.match_and_prepare(continued, /*need_spec=*/true, &hit_out);
+        assert(m_next.kind == Cache::MatchKind::Live);
+        assert(m_next.matched_len == 4096);
     }
 
     // 4. Budget eviction keeps the earliest (system) checkpoint when evicting middle checkpoints.

@@ -78,6 +78,27 @@ TARGETS = [
     ("lfm3_ops", "lfm3_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      5, True, None),
+    ("hy41_ops", "hy41_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     48, True, None),
+    ("hy41_ops_decode128", "hy41_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DHY41_DECODE128_ONLY",
+     46, True, None),
+    ("hy41_xmx_ops", "hy41_xmx_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     22, True, None),
+    ("hy41_xmx_ops_decode128", "hy41_xmx_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DHY41_XMX_DECODE128_ONLY",
+     12, True, None),
+    ("hy41_dfly_ops", "hy41_dfly_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     21, True, None),
+    ("hy41_gpu_route", "hy41_gpu_route.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     6, True, None),
+    ("hy41_exl3_ops", "hy41_exl3_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     7, True, None),
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
@@ -143,7 +164,7 @@ TARGETS = [
     # 153 = 152 + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     153, True, None),
+     156, True, None),
     # 137 = 136 (main #324) + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
@@ -249,17 +270,24 @@ TARGETS = [
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
     # The remaining 13 handle input transforms, activations and weighted reduction.
     # 191 = 179 + 12 (t384 and t384_silu_row x b4..b10 for I_moe=384 TP=2 rank-0 AR straggler).
-    # 192 = 191 + 1 (exl3_moe_input_had128_gu_pos_i8_k2560 coalesced sorted-pos INT8 input for K=2560).
+    # 193 = 191 + 2 (exl3_mul1_moe_dec_slab_b6_ha256, exl3_mul1_moe_dec_slab_b7_ha256).
+    # 194 = 193 + 1 (exl3_mul1_moe_dec_slab_b6_ha256_fast).
+    # 197 = 194 + 3 (exl3_mul1_moe_dec_slab_{b4,b5,b7}_ha256_fast).
+    # 198 = 197 + 1 (exl3_moe_input_had128_gu_pos_i8_k2560 coalesced sorted-pos INT8 input for K=2560).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     192, True, None),
+     198, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
     # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
     # 90 = 88 + 2 (exl3_pair_dec_b10_m16 + exl3_mul1_dense_dec_sk_b10_ha).
+    # 92 = 90 + 2 (exl3_pair_dec_b12_m16 + exl3_mul1_dense_dec_sk_b12_ha).
+    # 94 = 92 + 2 (exl3_mul1_moe_dec_slab_b6_ha256, exl3_mul1_moe_dec_slab_b7_ha256).
+    # 95 = 94 + 1 (exl3_mul1_moe_dec_slab_b6_ha256_fast).
+    # 98 = 95 + 3 (exl3_mul1_moe_dec_slab_{b4,b5,b7}_ha256_fast).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     90, False, (
+     98, False, (
          "exl3_pair_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
@@ -269,10 +297,10 @@ TARGETS = [
     # 36 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
     #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
     #    + INT8 row pure-int32 GEMM + FP16 GEMM + INT4 g64 actq + INT4 K=64 DPAS GEMM
-    #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
+    # 45 = 36 baseline + 9 Wave-2 734 TOPS INT4xINT4 K=64 (Local=512: row/g256/g512 actq, fused SwiGLU actq, GEMM).
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     36, True, None),
+     45, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",

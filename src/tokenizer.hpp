@@ -32,6 +32,13 @@ struct ChatContentPart {
     int image_cols = 0;       // for Kind::Image: merged tokens per row (grid_w / 2); NemoChonk emits [IMG_BREAK] per row
 };
 
+struct ChatAssistantBlock {
+    enum class Kind { Thinking, Text, ToolCall };
+    Kind kind = Kind::Text;
+    std::string text;       // Thinking/Text: exact block text
+    int tool_index = -1;    // ToolCall: index into ChatMessage::tool_calls
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
@@ -40,6 +47,10 @@ struct ChatMessage {
     std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
     std::vector<ChatContentPart> parts = {};   // optional multimodal content parts (text + image placeholders)
     std::string name = {};                     // optional tool name (muse_glimmer tool turns)
+    // Assistant content blocks in chronological order (Anthropic Messages / rich clients). When
+    // non-empty, templates that preserve block order render these instead of collapsing reasoning,
+    // text and tool calls into the legacy three fields.
+    std::vector<ChatAssistantBlock> blocks = {};
 };
 
 struct ReasoningDelta {
@@ -84,6 +95,7 @@ inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "glm5_next_text") return "glm5_next";
     if (model_type == "mistral5" || model_type == "mistral_large5" || model_type == "nemochonk_text") return "nemochonk";
     if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") return "muse_glimmer";
+    if (model_type == "hy_v4_flash" || model_type == "hy_v4_flash_text") return "hy_v4_flash";
     return model_type;
 }
 

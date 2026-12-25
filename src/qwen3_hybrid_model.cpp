@@ -2936,16 +2936,43 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             !env_flag_on("XE_Q3_RS_OVERLAP_OFF") &&
             !(std::getenv("XE_Q3_RS_OVERLAP") && std::strcmp(std::getenv("XE_Q3_RS_OVERLAP"), "0") == 0);
         const int fused_down_m = fused_down_overlap ? (M / 2) : M;
+        Exl3DpPath fused_exl3_down_path = Exl3DpPath::Legacy;
+        ze_kernel_handle_t k_fused_down = nullptr;
+        uint32_t fused_down_lws = 256u;
         if (lw.mlp_down.is_exl3() && M > max_decode_batch_ && exl3_dp_enabled_ &&
             !env_flag_on("XE_NO_EXL3_FUSED_GU") &&
-            exl3_dp_.row_i8_enabled &&
-            exl3_dp_.prep_silu_gu_i8_row != nullptr &&
-            !exl3_dp_.int4_enabled &&
             lw.mlp_down.exl3_parts.size() == 1) {
             const Q4Exl3Part& part = lw.mlp_down.exl3_parts[0];
-            fused_exl3_down = part.K == I && part.K <= 18432 &&
-                exl3_dp_choose_opt(exl3_prefill_dtype_, kExl3DpAutoInt8, exl3_dp_.int4_enabled,
-                                   part.bits2, fused_down_m, part.N, part.K) == Exl3DpPath::StripInt8;
+            if (part.K == I) {
+                Exl3DpPath dp = exl3_dp_choose_opt(exl3_prefill_dtype_, kExl3DpAutoInt8, exl3_dp_.int4_enabled,
+                                                   part.bits2, fused_down_m, part.N, part.K);
+                if (dp == Exl3DpPath::StripInt4) {
+                    const Exl3I4Mode i4m = exl3_dp_resolve_i4_mode(exl3_dp_, part.K);
+                    if (i4m == Exl3I4Mode::G256 && exl3_dp_.prep_silu_gu_i4_g256 != nullptr) {
+                        fused_exl3_down = true;
+                        fused_exl3_down_path = Exl3DpPath::StripInt4;
+                        k_fused_down = exl3_dp_.prep_silu_gu_i4_g256;
+                        fused_down_lws = 128u;
+                    } else if (i4m == Exl3I4Mode::G512 && exl3_dp_.prep_silu_gu_i4_g512 != nullptr) {
+                        fused_exl3_down = true;
+                        fused_exl3_down_path = Exl3DpPath::StripInt4;
+                        k_fused_down = exl3_dp_.prep_silu_gu_i4_g512;
+                        fused_down_lws = 128u;
+                    } else if (i4m == Exl3I4Mode::Row && part.K <= 18432 &&
+                               exl3_dp_.prep_silu_gu_i4_row != nullptr) {
+                        fused_exl3_down = true;
+                        fused_exl3_down_path = Exl3DpPath::StripInt4;
+                        k_fused_down = exl3_dp_.prep_silu_gu_i4_row;
+                        fused_down_lws = 256u;
+                    }
+                } else if (dp == Exl3DpPath::StripInt8 && part.K <= 18432 &&
+                           exl3_dp_.row_i8_enabled && exl3_dp_.prep_silu_gu_i8_row != nullptr) {
+                    fused_exl3_down = true;
+                    fused_exl3_down_path = Exl3DpPath::StripInt8;
+                    k_fused_down = exl3_dp_.prep_silu_gu_i8_row;
+                    fused_down_lws = 256u;
+                }
+            }
         }
         if (fused_exl3_down) {
             project("mlp_down", lw.mlp_down, [&] {
@@ -2953,7 +2980,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 auto run_fused_slice = [&](int row0, int rows) {
                     void* gu_ptr  = row_ptr(d_mlp_gu_, row0, 2 * I);
                     void* out_ptr = row_ptr(d_mlp_out_, row0, H);
-                    l0_.launch(exl3_dp_.prep_silu_gu_i8_row, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
+                    l0_.launch(k_fused_down, (uint32_t)rows, 1u, 1u, fused_down_lws, 1u, 1u,
                                gu_ptr, part.suh, exl3_dp_scratch_.a_i8,
                                exl3_dp_scratch_.sx, exl3_dp_scratch_.xhat, rows, part.K);
                     Exl3DpPart dpp;
@@ -2961,7 +2988,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                     dpp.M = rows; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
                     dpp.ldc = lw.mlp_down.N; dpp.col_off = part.col_offset; dpp.apply_h128 = 1;
                     dpp.prep_done = true; dpp.row_prep_done = true;
-                    exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, Exl3DpPath::StripInt8, dpp);
+                    exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, fused_exl3_down_path, dpp);
                 };
                 if (fused_down_overlap) {
                     const int rank = shard_.rank, size = shard_.size;

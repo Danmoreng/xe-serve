@@ -2287,7 +2287,7 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
     if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
-    return model_family == "lfm3" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
+    return model_family == "lfm3" || model_family == "hy_v4_flash" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
            model_family == "glm5_next" || model_family == "glm5_next_text" ||
            model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
            model_family == "nemochonk" || model_family == "nemochonk_text" || model_family == "mistral5" || model_family == "mistral_large5" ||
@@ -3073,6 +3073,123 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         }
     };
 
+    if (model_family == "hy_v4_flash") {
+        // Tencent Hy4.1-flash official chat_template.jinja (HYTK = ':opensource').
+        static const std::string kStart  = "<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>";
+        static const std::string kMid    = "<\xEF\xBD\x9Chy_middle:opensource\xEF\xBD\x9C>";
+        static const std::string kEnd    = "<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>";
+        static const std::string kThinkB = "<think:opensource>";
+        static const std::string kThinkE = "</think:opensource>";
+        static const std::string kTcsB   = "<tool_calls:opensource>";
+        static const std::string kTcsE   = "</tool_calls:opensource>";
+        static const std::string kTcB    = "<tool_call:opensource>";
+        static const std::string kTcE    = "</tool_call:opensource>";
+        static const std::string kAkB    = "<arg_key:opensource>";
+        static const std::string kAkE    = "</arg_key:opensource>";
+        static const std::string kAvB    = "<arg_value:opensource>";
+        static const std::string kAvE    = "</arg_value:opensource>";
+        static const std::string kTrB    = "<tool_response:opensource>";
+        static const std::string kTrE    = "</tool_response:opensource>";
+        static const std::string kRMode  = "<\xEF\xBD\x9Creasoning_mode:opensource\xEF\xBD\x9C>";
+
+        const bool think_on = opt.enable_thinking && opt.effort != ThinkEffort::Off;
+        const std::string effort_str = think_on ? "high" : "no_think";
+        const bool has_tools = !opt.tools_json.empty();
+        const bool preserved_thinking = opt.preserve_thinking && has_tools;
+
+        auto render_tools_prompt = [&]() -> std::string {
+            std::string s = "# Tools\n\nYou may call one or more functions to assist with the user query."
+                            "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+            for (size_t i = 0; i < opt.tools_json.size(); ++i) {
+                if (i > 0) s += '\n';
+                s += opt.tools_json[i];
+            }
+            s += "\n</tools>\n\nFor function call returns, you should first print " + kTcsB +
+                 "\nFor each function call, you should return object like:\n" +
+                 kTcB + "{function-name}" + kAkB + "{arg-key-1}" + kAkE + kAvB + "{arg-value-1}" + kAvE +
+                 kAkB + "{arg-key-2}" + kAkE + kAvB + "{arg-value-2}" + kAvE + "..." + kTcE +
+                 "\nAt the end of function call returns, you should print " + kTcsE;
+            return s;
+        };
+
+        const bool has_leading_system = !messages.empty() && messages[0].role == "system";
+        int last_user_idx = -1;
+        for (int i = 0; i < (int)messages.size(); ++i) {
+            if (messages[(size_t)i].role == "user") last_user_idx = i;
+        }
+
+        std::string out;
+        if (!has_leading_system) {
+            out += kStart + "system" + kMid;
+            if (has_tools) out += render_tools_prompt();
+            out += kRMode + "reasoning_effort:" + effort_str + kEnd;
+        }
+
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            if (m.role == "system") {
+                out += kStart + "system" + kMid;
+                if (i == 0) {
+                    if (has_tools) out += render_tools_prompt();
+                    if (has_tools && !m.content.empty()) out += "\n\n";
+                    out += m.content;
+                    out += kRMode + "reasoning_effort:" + effort_str;
+                } else {
+                    out += m.content;
+                }
+                out += kEnd;
+            } else if (m.role == "user") {
+                out += kStart + "user" + kMid + m.content + kEnd;
+            } else if (m.role == "assistant") {
+                out += kStart + "assistant" + kMid;
+                if (think_on && (preserved_thinking || (int)i > last_user_idx) && !m.reasoning.empty()) {
+                    out += kThinkB + m.reasoning + kThinkE + m.content;
+                } else {
+                    out += kThinkB + kThinkE + m.content;
+                }
+                if (!m.tool_calls.empty()) {
+                    out += kTcsB;
+                    for (const auto& tc : m.tool_calls) {
+                        out += kTcB + tc.name;
+                        try {
+                            JsonVal args = JsonParser::parse(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
+                            if (args.type == JsonVal::Object) {
+                                for (const auto& k : args.key_order) {
+                                    const auto& v = args.obj.at(k);
+                                    out += kAkB + k + kAkE + kAvB;
+                                    out += (v.type == JsonVal::String) ? v.as_str() : json_stringify_py_ordered(v);
+                                    out += kAvE;
+                                }
+                            }
+                        } catch (...) {}
+                        out += kTcE;
+                    }
+                    out += kTcsE;
+                }
+                out += kEnd;
+            } else if (m.role == "tool") {
+                // Consecutive tool messages cluster into one hy_start..tool..hy_end turn
+                if (i == 0 || messages[i - 1].role != "tool") {
+                    out += kStart + "tool" + kMid;
+                }
+                out += kTrB + m.content + kTrE;
+                if (i + 1 == messages.size() || messages[i + 1].role != "tool") {
+                    out += kEnd;
+                }
+            } else {
+                out += kStart + m.role + kMid + m.content + kEnd;
+            }
+        }
+
+        const bool last_is_assistant = !messages.empty() && messages.back().role == "assistant";
+        if (opt.add_generation_prompt && !last_is_assistant) {
+            out += kStart + "assistant" + kMid + kThinkB;
+            if (!think_on) out += kThinkE;
+        }
+        spans.push_back(ChatSpan{std::move(out), true, -1, 0});
+        return;
+    }
+
     if (model_family == "lfm3") {
         // LiquidAI LFM3 chat_template.jinja: ChatML turns, an optional leading system turn whose tools live in
         // <tools> lines, assistant reasoning as <think>...</think>, and XML <function>/<parameter> tool calls.
@@ -3390,11 +3507,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             if (m.role == "assistant") {
                 // Assistant turn is "<think>{reasoning}</think>{content}{tool_calls}"; prior-turn
                 // reasoning is dropped only with preserve_thinking=false (kept from last user turn on).
-                sp("<|im_start|>assistant\n<think>");
-                if (opt.preserve_thinking || (int)i >= last_user) dt(py_strip(m.reasoning));
-                sp("</think>");
-                dt(py_strip(m.content));
-                for (const auto& tc : m.tool_calls) {
+                auto render_call = [&](const ChatToolCall& tc) {
                     sp("<tool_call>\n");
                     std::string body = "<function=" + tc.name + ">\n";
                     JsonVal args;
@@ -3413,6 +3526,40 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     body += "</function>\n";
                     dt(body);
                     sp("</tool_call>");
+                };
+                sp("<|im_start|>assistant\n");
+                const bool keep_reasoning = opt.preserve_thinking || (int)i >= last_user;
+                if (!m.blocks.empty()) {
+                    size_t bi = 0;
+                    sp("<think>");
+                    if (bi < m.blocks.size() && m.blocks[bi].kind == ChatAssistantBlock::Kind::Thinking) {
+                        if (keep_reasoning) dt(m.blocks[bi].text);
+                        ++bi;
+                    }
+                    sp("</think>");
+                    std::vector<bool> rendered_tool(m.tool_calls.size(), false);
+                    for (; bi < m.blocks.size(); ++bi) {
+                        const auto& blk = m.blocks[bi];
+                        if (blk.kind == ChatAssistantBlock::Kind::Thinking) {
+                            sp("<think>");
+                            if (keep_reasoning) dt(blk.text);
+                            sp("</think>");
+                        } else if (blk.kind == ChatAssistantBlock::Kind::Text) {
+                            dt(blk.text);
+                        } else if (blk.kind == ChatAssistantBlock::Kind::ToolCall &&
+                                   blk.tool_index >= 0 && (size_t)blk.tool_index < m.tool_calls.size()) {
+                            rendered_tool[(size_t)blk.tool_index] = true;
+                            render_call(m.tool_calls[(size_t)blk.tool_index]);
+                        }
+                    }
+                    for (size_t tci = 0; tci < m.tool_calls.size(); ++tci)
+                        if (!rendered_tool[tci]) render_call(m.tool_calls[tci]);
+                } else {
+                    sp("<think>");
+                    if (keep_reasoning) dt(py_strip(m.reasoning));
+                    sp("</think>");
+                    dt(py_strip(m.content));
+                    for (const auto& tc : m.tool_calls) render_call(tc);
                 }
             } else if (m.role == "tool") {
                 sp("<|im_start|>tool\n");
@@ -4655,8 +4802,15 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         return "";
     }
     // With thinking on the template opens a reasoning block (render_chat_spans), which the model closes before any call.
-    if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || token_to_id("<think>") >= 0))
+    if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || model_family == "hy_v4_flash" || token_to_id("<think>") >= 0))
         return "";
+    if (model_family == "hy_v4_flash") {
+        if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+            return "<tool_calls:opensource><tool_call:opensource>" + opt.tool_choice_name;
+        }
+        if (opt.tool_choice_mode == "required") return "<tool_calls:opensource>";
+        return "";
+    }
     if (model_family == "lfm3") {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty())
             return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";
@@ -4887,6 +5041,9 @@ Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family,
     } else if (family_ == "inkling2_loop" || family_ == "inkling2") {
         start_tag_ = "<|content_thinking|>";
         end_tag_ = "<|content_text|>";
+    } else if (family_ == "hy_v4_flash") {
+        start_tag_ = "<think:opensource>";
+        end_tag_ = "</think:opensource>";
     } else if (family_ == "nemochonk" || family_ == "nemochonk_text" ||
                family_ == "mistral5" || family_ == "mistral_large5") {
         start_tag_ = "[THINK]";

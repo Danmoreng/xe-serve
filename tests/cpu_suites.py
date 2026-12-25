@@ -33,7 +33,7 @@ PTHREAD = ["-lpthread"]
 CPU_ONLY = ["-DXE_SAFETENSORS_CPU_ONLY"]
 TOK = ["src/tokenizer.cpp"]
 STRUCT = ["src/structured_output.cpp"]
-VIS = ["src/qwen4_vision.cpp"]
+VIS = ["src/qwen4_vision.cpp", "src/vision_sidecar.cpp"]
 HTTP_SRC = TOK + VIS + STRUCT  # what tests that include src/http_server.cpp link
 
 
@@ -95,6 +95,11 @@ SUITES = [
     cpp("test_interleave_policy_cpu"),
     cpp("test_kv_int4_cpu"),
     cpp("test_lfm3_cpu"),
+    cpp("test_hy41_cpu", srcs=["src/hy41_engram.cpp", "src/hy41_dfly.cpp"], flags=["-DXE_HY41_ENGRAM_HASH_ONLY", "-DXE_HY41_DFLY_VERIFY_ONLY"]),
+    cpp("test_hy41_async_cpu", srcs=["src/hy41_engram.cpp", "src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
+    cpp("test_hy41_cpu_cold_cpu", flags=PTHREAD),
+    cpp("test_hy41_tp_cpu", flags=PTHREAD),
+    cpp("test_hy41_exl3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
@@ -204,6 +209,8 @@ SUITES = [
     cpp("test_reasoning_splitter_cpu", srcs=TOK),
     cpp("test_unicode_number_cpu"),
     cpp("test_structured_output", srcs=TOK + STRUCT),
+    cpp("test_structured_hardening_cpu", srcs=TOK + STRUCT),
+    cpp("test_vision_sidecar_cpu", srcs=["src/qwen4_vision.cpp", "src/vision_sidecar.cpp"], flags=GC + PTHREAD),
     cpp("test_structured_output_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_mistral_tool_constraint_cpu", srcs=TOK + STRUCT),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
@@ -236,10 +243,10 @@ SUITES = [
     cpp("test_runtime_controls_cpu", flags=PTHREAD),
     cpp("test_qwen4_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_muse_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
-    cpp("test_qwen4_vision_cpu", srcs=TOK + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp"],
+    cpp("test_qwen4_vision_cpu", srcs=TOK + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/l0_runtime.cpp"],
         flags=GC + PTHREAD),
     cpp("test_tp_collective_cpu"),
-    cpp("test_qwen4_tp_ctor", srcs=["src/qwen4_model.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp",
+    cpp("test_qwen4_tp_ctor", srcs=["src/qwen4_model.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/l0_runtime.cpp",
                                    "src/safetensors.cpp"],
         opt=["-O1", "-Wall", "-Wextra", "-Werror"], flags=GC + ["-lze_loader", "-pthread"]),
     cpp("test_qwen4_vision_residency_cpu"),
@@ -288,13 +295,13 @@ SUITES = [
     cpp("test_nc_dflash_layout_cpu", flags=CPU_ONLY),
     cpp("test_nc_dflash_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_nemochonk_tokenizer_cpu", srcs=TOK),
-    cpp("test_nemochonk_vision_cpu", srcs=TOK + ["src/nemochonk_vision.cpp", "src/safetensors.cpp"],
+    cpp("test_nemochonk_vision_cpu", srcs=TOK + ["src/nemochonk_vision.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/safetensors.cpp"],
         flags=CPU_ONLY + GC + PTHREAD),
     py("test_nemochonk_tokenizer"),
     cpp("test_muse_glimmer_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + TOK,
         flags=CPU_ONLY + ["-ffp-contract=off"]),
     cpp("test_muse_batch_cpu", flags=PTHREAD),
-    cpp("test_muse_glimmer_vision_cpu", srcs=["src/muse_glimmer_vision.cpp", "src/safetensors.cpp"],
+    cpp("test_muse_glimmer_vision_cpu", srcs=["src/muse_glimmer_vision.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/safetensors.cpp"],
         flags=CPU_ONLY + GC + PTHREAD),
     py("test_muse_glimmer_tokenizer"),
     cpp("test_dsv41_pp_plan",
@@ -356,6 +363,8 @@ SUITES = [
     cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
+    py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
+    py("test_async_prefix_snapshot_protocol"),  # CCS drain before BCS snapshot readback
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
     py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline
