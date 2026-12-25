@@ -28,6 +28,9 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 
 using namespace xe2;
 
@@ -255,6 +258,31 @@ static void run_parity(const std::string& dir, const Spec& sp) {
     ::unlink(path.c_str());
 }
 
+static void run_prefault_fallback(const std::string& dir) {
+#if !defined(_WIN32)
+    // Stock Linux RLIMIT_MEMLOCK (8 MiB) refuses mlock on a 19 GiB PLE table. With enough RAM the loader must
+    // prefault into page cache (ram-prefault) instead of demand-paged mmap-fast; rollback selects mmap-fast.
+    // > stock 8 MiB RLIMIT_MEMLOCK so the loader's rlimit raise still cannot mlock it.
+    const std::string path = synth(dir, Spec{1, Qwen4NgramFormat::INT8_ROW128, 8, 128, 8192});
+    struct rlimit old{};
+    CHECK(getrlimit(RLIMIT_MEMLOCK, &old) == 0);
+    struct rlimit low{0, old.rlim_max};
+    CHECK(setrlimit(RLIMIT_MEMLOCK, &low) == 0);
+    ::unsetenv("XE_FORCE_RAM_PREFAULT");
+    ::unsetenv("XE_NO_RAM_PREFAULT");
+    Qwen4NgramTable t;
+    t.load(path, /*require_mlock=*/false, "ram");
+    CHECK(t.residency_mode_label() == "ram-prefault");
+    ::setenv("XE_NO_RAM_PREFAULT", "1", 1);
+    Qwen4NgramTable t2;
+    t2.load(path, /*require_mlock=*/false, "ram");
+    CHECK(t2.residency_mode_label() == "mmap-fast");
+    ::unsetenv("XE_NO_RAM_PREFAULT");
+    CHECK(setrlimit(RLIMIT_MEMLOCK, &old) == 0);
+    ::unlink(path.c_str());
+#endif
+}
+
 static void run_eviction(const std::string& dir) {
     const std::string path = synth(dir, Spec{1, Qwen4NgramFormat::LM4_GLOBAL_ROW128, 8, 128, 20011});
     Qwen4NgramTable map, nvme;
@@ -390,6 +418,7 @@ int main() {
         run_parity(dir, Spec{2, Qwen4NgramFormat::BF16, 8, 160});            // 320 B rows straddle pages
         run_parity(dir, Spec{2, Qwen4NgramFormat::LM4_GLOBAL_ROW128, 8, 160});
     });
+    sec("PLE auto fallback: ram-prefault when mlock refused, mmap-fast rollback", [&] { run_prefault_fallback(dir); });
     sec("NVMe eviction mid-batch, one pread per page, concurrent callers, short read fails closed", [&] { run_eviction(dir); });
     ::rmdir(dir);
     std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
