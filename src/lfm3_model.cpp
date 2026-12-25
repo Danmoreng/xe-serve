@@ -511,11 +511,53 @@ ze_command_list_handle_t Lfm3Engine::get_or_record_graph(int M, bool topk) {
     return cl;
 }
 
+ze_command_list_handle_t Lfm3Engine::get_or_record_mass_graph(int M, float temperature) {
+    if (graph_mass_temp_ != temperature) {
+        for (auto& cl : graph_verify_mass_) {
+            if (cl) { l0_.destroy_recorded(cl); cl = nullptr; }
+        }
+        graph_mass_temp_ = temperature;
+        graph_mass_ready_ = false;
+        graph_mass_rows_ = 0;
+    }
+    ze_command_list_handle_t& slot = graph_verify_mass_[M];
+    if (slot) return slot;
+    auto cl = l0_.begin_record();
+    try {
+        l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)M * sizeof(int));
+        l0_.h2d(d_positions_, h_graph_pos_, (size_t)M * sizeof(int));
+        enqueue_step_body(M, true, d_logits_, true);
+        l0_.d2h(h_graph_out_, d_out_tok_, (size_t)M * sizeof(int));
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)M * 64 * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)M * 64 * sizeof(int));
+        constexpr int K = 64, num_wg = GpuTop64Mass::kMassWorkGroups;
+        for (int r = 0; r < M; ++r) {
+            void* logits_row = static_cast<float*>(d_logits_) + (size_t)r * cfg_.vocab_size;
+            void* top_row = static_cast<float*>(d_topk_val_) + (size_t)r * K;
+            void* mpart_row = static_cast<float*>(d_mass_part_) + (size_t)r * (2 * num_wg);
+            void* mass_row = static_cast<float*>(d_mass_) + (size_t)r * 2;
+            l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+                       logits_row, top_row, mpart_row, cfg_.vocab_size, temperature);
+            l0_.launch(k_mass_s2_, 1, 1, 1, 256, 1, 1, mpart_row, mass_row, num_wg);
+        }
+        l0_.d2h(h_mass_, d_mass_, (size_t)M * 2 * sizeof(float));
+        l0_.end_record(cl);
+    } catch (...) {
+        l0_.abort_record();
+        try { l0_.destroy_recorded(cl); } catch (...) {}
+        throw;
+    }
+    slot = cl;
+    return cl;
+}
+
 void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                int* out_next_tokens, bool compute_lm_head,
-                               float* dump_last_logits, bool want_topk) {
+                               float* dump_last_logits, bool want_topk, float verify_mass_temp) {
     graph_topk64_valid_ = false;
     graph_topk64_rows_ = 0;
+    graph_mass_ready_ = false;
+    graph_mass_rows_ = 0;
     if (M < 1 || M > max_batch_) throw std::runtime_error("LFM3 forward M out of range");
     for (int i = 0; i < M; ++i) {
         if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) throw std::runtime_error("LFM3 token id out of range");
@@ -529,10 +571,21 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             h_graph_tok_[i] = tok_ids[i];
             h_graph_pos_[i] = positions[i];
         }
-        ze_command_list_handle_t cl = get_or_record_graph(M, want_topk);
+        const bool use_mass_graph = want_topk && verify_mass_temp > 0.0f &&
+                                    !xe2::env_flag_on("XE_LFM3_NO_MASS_GRAPH");
+        ze_command_list_handle_t cl = use_mass_graph ? get_or_record_mass_graph(M, verify_mass_temp)
+                                                     : get_or_record_graph(M, want_topk);
         l0_.execute_recorded(cl);
-        graph_topk64_valid_ = want_topk;
-        graph_topk64_rows_ = want_topk ? M : 0;
+        if (use_mass_graph) {
+            graph_mass_ready_ = true;
+            graph_mass_rows_ = M;
+            graph_mass_temp_ = verify_mass_temp;
+            graph_topk64_valid_ = true;
+            graph_topk64_rows_ = M;
+        } else {
+            graph_topk64_valid_ = want_topk;
+            graph_topk64_rows_ = want_topk ? M : 0;
+        }
         if (out_next_tokens) for (int i = 0; i < M; ++i) out_next_tokens[i] = h_graph_out_[i];
         if (dump_last_logits) {
             l0_.d2h(dump_last_logits, static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size,
@@ -604,6 +657,15 @@ void Lfm3Engine::read_logits_row(int row, float* dst) {
 void Lfm3Engine::read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out) {
     if (rows < 1 || rows > max_logits_rows_) throw std::runtime_error("LFM3 top64 rows out of range");
     constexpr int K = 64;
+    if (graph_mass_ready_ && rows <= graph_mass_rows_ && temperature == graph_mass_temp_) {
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(out[r].val, h_topk_val_ + (size_t)r * K, K * sizeof(float));
+            std::memcpy(out[r].idx, h_topk_idx_ + (size_t)r * K, K * sizeof(int));
+            out[r].mass = h_mass_[(size_t)r * 2];
+            out[r].row_has_nan = h_mass_[(size_t)r * 2 + 1] != 0.0f;
+        }
+        return;
+    }
     constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
     const bool topk_cached = graph_topk64_valid_ && rows <= graph_topk64_rows_;
     if (!topk_cached) {

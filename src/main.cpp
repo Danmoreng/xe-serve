@@ -2694,7 +2694,7 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
         const auto tv = now();
         const bool need_full = do_sample && !gpu_readback;
         engine.forward_batch(v_toks.data(), v_pos.data(), m_ver, next_toks.data(), true,
-                             nullptr, gpu_readback);
+                             nullptr, gpu_readback, gpu_nucleus ? sp.temperature : -1.0f);
         batch_ready = false;
         verify_rows_current = m_ver;
         full_rows_ready = false;
