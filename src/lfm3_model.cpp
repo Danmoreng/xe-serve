@@ -313,6 +313,7 @@ void Lfm3Engine::reset_state() {
     l0_.sync();
     imm_dirty_ = false;
     graph_topk64_valid_ = false;
+    graph_topk64_rows_ = 0;
     if (drafter_) drafter_->reset_state();
 }
 
@@ -449,7 +450,14 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
     const int row0 = (M <= max_decode_batch_) ? 0 : (M - 1);
     void* lm_norm = static_cast<uint16_t*>(d_norm_) + (size_t)row0 * H;
     void* lm_out = logits_ptr ? logits_ptr : d_logits_;
+    const size_t head_begin = l0_.ts_cursor_;
     launch_lm_head(lm_norm, lm_out, lm_M);
+    if (M == 1 && l0_.ts_mbu_active()) {
+        const size_t bytes = use_int8_lmh_
+            ? size_t(cfg_.vocab_size) * (size_t(H) + sizeof(float))
+            : size_t(cfg_.vocab_size) * (size_t)H * 2;
+        l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, "lm_head", bytes});
+    }
     if (!use_int8_lmh_) {
         l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)lm_M, 1, 256, 1, 1,
                    lm_out, d_wg_max_val_, d_wg_max_idx_, cfg_.vocab_size, num_lm_wg_);
@@ -495,6 +503,7 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                int* out_next_tokens, bool compute_lm_head,
                                float* dump_last_logits, bool want_topk) {
     graph_topk64_valid_ = false;
+    graph_topk64_rows_ = 0;
     if (M < 1 || M > max_batch_) throw std::runtime_error("LFM3 forward M out of range");
     for (int i = 0; i < M; ++i) {
         if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) throw std::runtime_error("LFM3 token id out of range");
@@ -511,6 +520,7 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         ze_command_list_handle_t cl = get_or_record_graph(M, want_topk);
         l0_.execute_recorded(cl);
         graph_topk64_valid_ = want_topk;
+        graph_topk64_rows_ = want_topk ? M : 0;
         if (out_next_tokens) for (int i = 0; i < M; ++i) out_next_tokens[i] = h_graph_out_[i];
         if (dump_last_logits) {
             l0_.d2h(dump_last_logits, static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size,
@@ -532,12 +542,18 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     if (!compute_lm_head) return;
     const int lm_M = (M <= max_decode_batch_) ? M : 1;
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)lm_M * sizeof(int));
+    if (want_topk) {
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)lm_M * 64 * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)lm_M * 64 * sizeof(int));
+    }
     if (dump_last_logits) {
         l0_.d2h(dump_last_logits, static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * cfg_.vocab_size,
                 (size_t)cfg_.vocab_size * sizeof(float));
     }
     l0_.sync();
     imm_dirty_ = false;
+    graph_topk64_valid_ = want_topk;
+    graph_topk64_rows_ = want_topk ? lm_M : 0;
     if (out_next_tokens) {
         if (M <= max_decode_batch_) for (int i = 0; i < M; ++i) out_next_tokens[i] = h_out_tok_[i];
         else out_next_tokens[M - 1] = h_out_tok_[0];
@@ -546,7 +562,7 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
 
 void Lfm3Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
     if (rows < 1 || rows > max_logits_rows_ || K < 1 || K > 64) throw std::runtime_error("LFM3 read_topk invalid rows/K");
-    if (!graph_topk64_valid_) {
+    if (!graph_topk64_valid_ || rows > graph_topk64_rows_) {
         constexpr int tk_k = 64;
         constexpr int tk_wg = 128;
         l0_.launch(k_topk_s1_, (uint32_t)tk_wg, (uint32_t)rows, 1, 256, 1, 1,
@@ -568,9 +584,18 @@ void Lfm3Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx)
 
 void Lfm3Engine::read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out) {
     if (rows < 1 || rows > max_logits_rows_) throw std::runtime_error("LFM3 top64 rows out of range");
-    read_topk_logits(rows, 64, h_topk_val_, h_topk_idx_);
     constexpr int K = 64;
     constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
+    const bool topk_cached = graph_topk64_valid_ && rows <= graph_topk64_rows_;
+    if (!topk_cached) {
+        constexpr int tk_k = 64;
+        constexpr int tk_wg = 128;
+        l0_.launch(k_topk_s1_, (uint32_t)tk_wg, (uint32_t)rows, 1, 256, 1, 1,
+                   d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, tk_k, tk_wg);
+        l0_.launch(k_topk_s2_, (uint32_t)rows, 1, 1, 256, 1, 1,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   tk_wg * tk_k, tk_k, cfg_.vocab_size);
+    }
     for (int r = 0; r < rows; ++r) {
         void* logits_row = static_cast<float*>(d_logits_) + (size_t)r * cfg_.vocab_size;
         void* top_row = static_cast<float*>(d_topk_val_) + (size_t)r * K;
@@ -581,12 +606,16 @@ void Lfm3Engine::read_top64_and_mass_batch(int rows, float temperature, GpuTop64
         l0_.launch(k_mass_s2_, 1, 1, 1, 256, 1, 1,
                    mpart_row, mass_row, num_wg);
     }
+    if (!topk_cached) {
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)rows * K * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)rows * K * sizeof(int));
+    }
     l0_.d2h(h_mass_, d_mass_, (size_t)rows * 2 * sizeof(float));
     l0_.sync();
     for (int r = 0; r < rows; ++r) {
-        for (int k = 0; k < 64; ++k) {
-            out[r].val[k] = h_topk_val_[(size_t)r * 64 + k];
-            out[r].idx[k] = h_topk_idx_[(size_t)r * 64 + k];
+        for (int k = 0; k < K; ++k) {
+            out[r].val[k] = h_topk_val_[(size_t)r * K + k];
+            out[r].idx[k] = h_topk_idx_[(size_t)r * K + k];
         }
         out[r].mass = h_mass_[(size_t)r * 2];
         out[r].row_has_nan = h_mass_[(size_t)r * 2 + 1] != 0.0f;

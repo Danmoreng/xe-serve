@@ -132,6 +132,7 @@ public:
     ze_command_list_handle_t graph_m1_topk_ = nullptr;
     ze_command_list_handle_t graph_verify_topk_[17]{};
     bool graph_topk64_valid_ = false;
+    int graph_topk64_rows_ = 0; // rows held in h_topk_* by the last graph/eager forward
     void* d_topk_part_val_ = nullptr;
     void* d_topk_part_idx_ = nullptr;
     void* d_topk_val_ = nullptr;

@@ -511,6 +511,9 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     : target_(target), tp_group_(tp_group), l0_(target.l0_) {
     auto t0 = std::chrono::steady_clock::now();
     if (target_.tp_rank_ != 0) df_fail("the drafter is rooted on TP rank 0");
+    if (target_.tp_size_ > 2) {
+        df_fail("--dflash supports --tp 1 or --tp 2 only (got --tp " + std::to_string(target_.tp_size_) + ")");
+    }
     if (target_.h_embed_tokens_.size() != (size_t)target_.cfg_.vocab_size * target_.cfg_.hidden_size) {
         df_fail("target token embeddings are not resident on the host");
     }
