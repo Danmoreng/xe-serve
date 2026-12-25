@@ -131,9 +131,22 @@ void test_prefill_policy_matrix() {
     check(parse_exl3_prefill_dtype("") == Exl3PrefillDtype::Auto, "empty -> auto");
     check(parse_exl3_prefill_dtype("auto") == Exl3PrefillDtype::Auto, "auto");
     check(parse_exl3_prefill_dtype("int8") == Exl3PrefillDtype::Int8, "int8");
+    check(parse_exl3_prefill_dtype("int4") == Exl3PrefillDtype::Int4, "int4");
     check(parse_exl3_prefill_dtype("fp16") == Exl3PrefillDtype::Fp16, "fp16");
     expect_throw([] { (void)parse_exl3_prefill_dtype("bf16"); }, "reject invalid bf16");
     expect_throw([] { (void)parse_exl3_prefill_dtype("AUTO"); }, "reject invalid AUTO");
+
+    check(parse_prefill_precision(nullptr) == PrefillPrecision::Auto, "prec null -> auto");
+    check(parse_prefill_precision("") == PrefillPrecision::Auto, "prec empty -> auto");
+    check(parse_prefill_precision("auto") == PrefillPrecision::Auto, "prec auto");
+    check(parse_prefill_precision("bf16") == PrefillPrecision::Bf16, "prec bf16");
+    check(parse_prefill_precision("int8") == PrefillPrecision::Int8, "prec int8");
+    check(parse_prefill_precision("int4") == PrefillPrecision::Int4, "prec int4");
+    check(prefill_precision_to_exl3_dtype(PrefillPrecision::Bf16) == Exl3PrefillDtype::Fp16, "bf16 -> fp16");
+    check(prefill_precision_to_exl3_dtype(PrefillPrecision::Int8) == Exl3PrefillDtype::Int8, "int8 -> int8");
+    check(prefill_precision_to_exl3_dtype(PrefillPrecision::Int4) == Exl3PrefillDtype::Int4, "int4 -> int4");
+    expect_throw([] { (void)parse_prefill_precision("fp16"); }, "prec reject fp16");
+    expect_throw([] { (void)parse_prefill_precision("INT8"); }, "prec reject INT8");
 
     for (int b2 : kExl3AllBits2) {
         // lm_head is ALWAYS fp16

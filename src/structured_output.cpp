@@ -42,11 +42,22 @@ bool is_type(const JsonVal& value, std::string_view type) {
     if (type == "object") return value.type == JsonVal::Object;
     if (type == "array") return value.type == JsonVal::Array;
     if (type == "string") return value.type == JsonVal::String;
-    if (type == "integer") return value.type == JsonVal::Number && std::isfinite(value.num) &&
-                                  std::trunc(value.num) == value.num;
+    if (type == "integer") return value.type == JsonVal::Number &&
+                                  (value.is_int || (std::isfinite(value.num) && std::trunc(value.num) == value.num));
     if (type == "number") return value.type == JsonVal::Number;
     if (type == "boolean") return value.type == JsonVal::Bool;
     return type == "null" && value.type == JsonVal::Null;
+}
+
+std::string canonical_integer_text(const JsonVal& v) {
+    std::string s = !v.num_raw.empty() ? v.num_raw : std::to_string(v.i64);
+    bool neg = false;
+    size_t i = 0;
+    if (i < s.size() && s[i] == '-') { neg = true; ++i; }
+    while (i + 1 < s.size() && s[i] == '0') ++i;
+    s = s.substr(i);
+    if (s.empty() || s == "0") return "0";
+    return neg ? "-" + s : s;
 }
 
 bool json_equal(const JsonVal& a, const JsonVal& b) {
@@ -54,7 +65,9 @@ bool json_equal(const JsonVal& a, const JsonVal& b) {
     switch (a.type) {
         case JsonVal::Null: return true;
         case JsonVal::Bool: return a.b == b.b;
-        case JsonVal::Number: return a.is_int && b.is_int ? a.i64 == b.i64 : a.num == b.num;
+        case JsonVal::Number:
+            if (a.is_int && b.is_int) return canonical_integer_text(a) == canonical_integer_text(b);
+            return a.num == b.num;
         case JsonVal::String: return a.str == b.str;
         case JsonVal::Array: return std::ranges::equal(a.arr, b.arr, json_equal);
         case JsonVal::Object:
@@ -64,6 +77,15 @@ bool json_equal(const JsonVal& a, const JsonVal& b) {
     }
     return false;
 }
+
+size_t json_string_codepoints(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s)
+        if ((c & 0xC0u) != 0x80u) ++n;
+    return n;
+}
+
+constexpr int64_t kMaxSchemaStringLength = 8192;
 
 const JsonVal& resolve(const JsonVal& root, const std::string& ref) {
     if (!ref.starts_with("#/")) bad_schema("only nonrecursive local JSON Pointer references are supported");
@@ -85,9 +107,10 @@ const JsonVal& resolve(const JsonVal& root, const std::string& ref) {
     return *node;
 }
 
-bool matches(const JsonVal& value, const JsonVal& schema, const JsonVal& root) {
+bool matches(const JsonVal& value, const JsonVal& schema, const JsonVal& root, int depth = 0) {
+    if (depth > 64) return false;
     if (schema.type == JsonVal::Bool) return schema.b;
-    if (schema.has("$ref") && !matches(value, resolve(root, schema.at("$ref").str), root)) return false;
+    if (schema.has("$ref") && !matches(value, resolve(root, schema.at("$ref").str), root, depth + 1)) return false;
     if (schema.has("type")) {
         const auto& type = schema.at("type");
         if (type.type == JsonVal::String) {
@@ -103,7 +126,7 @@ bool matches(const JsonVal& value, const JsonVal& schema, const JsonVal& root) {
     for (const char* keyword : {"anyOf", "oneOf"}) {
         if (!schema.has(keyword)) continue;
         const auto n = std::ranges::count_if(schema.at(keyword).arr, [&](const JsonVal& alt) {
-            return matches(value, alt, root);
+            return matches(value, alt, root, depth + 1);
         });
         if (n == 0 || (std::string_view(keyword) == "oneOf" && n != 1)) return false;
     }
@@ -114,14 +137,18 @@ bool matches(const JsonVal& value, const JsonVal& schema, const JsonVal& root) {
         }
         for (const auto& [key, val] : value.obj) {
             if (schema.has("properties") && schema.at("properties").has(key)) {
-                if (!matches(val, schema.at("properties").at(key), root)) return false;
+                if (!matches(val, schema.at("properties").at(key), root, depth + 1)) return false;
             } else if (schema.has("additionalProperties") &&
-                       !matches(val, schema.at("additionalProperties"), root)) return false;
+                       !matches(val, schema.at("additionalProperties"), root, depth + 1)) return false;
         }
     }
     if (value.type == JsonVal::Array && schema.has("items")) {
         for (const auto& val : value.arr)
-            if (!matches(val, schema.at("items"), root)) return false;
+            if (!matches(val, schema.at("items"), root, depth + 1)) return false;
+    }
+    if (value.type == JsonVal::String && schema.has("maxLength")) {
+        const auto& ml = schema.at("maxLength");
+        if (!ml.is_integral_number() || ml.i64 < 0 || json_string_codepoints(value.str) > (size_t)ml.i64) return false;
     }
     return true;
 }
@@ -130,7 +157,8 @@ bool matches(const JsonVal& value, const JsonVal& schema, const JsonVal& root) {
 // schema. This keeps ambiguous oneOf literals out of the grammar even when the
 // choice sits inside an object or array and its closing delimiter is still ahead.
 bool collect_literals(const JsonVal& spec, const JsonVal& root, std::vector<const JsonVal*>& values,
-                      size_t& remaining_work) {
+                      size_t& remaining_work, int depth = 0) {
+    if (depth > 64) bad_schema("schema nesting depth exceeds 64");
     if (remaining_work == 0) return false;
     --remaining_work;
     if (spec.type == JsonVal::Bool) return !spec.b;
@@ -146,11 +174,11 @@ bool collect_literals(const JsonVal& spec, const JsonVal& root, std::vector<cons
         return true;
     }
     if (spec.has("$ref"))
-        return collect_literals(resolve(root, spec.at("$ref").str), root, values, remaining_work);
+        return collect_literals(resolve(root, spec.at("$ref").str), root, values, remaining_work, depth + 1);
     for (const char* key : {"anyOf", "oneOf"}) {
         if (!spec.has(key)) continue;
         for (const auto& alt : spec.at(key).arr) {
-            if (!collect_literals(alt, root, values, remaining_work)) return false;
+            if (!collect_literals(alt, root, values, remaining_work, depth + 1)) return false;
         }
         return true;
     }
@@ -158,13 +186,14 @@ bool collect_literals(const JsonVal& spec, const JsonVal& root, std::vector<cons
 }
 
 void check_schema(const JsonVal& schema, const JsonVal& root, std::set<const JsonVal*>& active,
-                  std::set<const JsonVal*>& checked) {
+                  std::set<const JsonVal*>& checked, int depth = 0) {
+    if (depth > 64) bad_schema("schema nesting depth exceeds 64");
     if (checked.contains(&schema)) return;
     if (schema.type == JsonVal::Bool) return;
     if (schema.type != JsonVal::Object) bad_schema("each subschema must be an object or boolean");
-    if (active.size() >= 48 || !active.insert(&schema).second) bad_schema("recursive or excessively nested schema");
+    if (!active.insert(&schema).second) bad_schema("recursive or cyclic $ref schema is not supported");
     if (checked.size() > 1024) bad_schema("schema is too large");
-    const auto visit = [&](const JsonVal& child) { check_schema(child, root, active, checked); };
+    const auto visit = [&](const JsonVal& child) { check_schema(child, root, active, checked, depth + 1); };
     const auto check_type = [](const JsonVal& t) {
         static constexpr std::array types{"object", "array", "string", "integer", "number", "boolean", "null"};
         if (t.type != JsonVal::String || std::ranges::find(types, t.str) == types.end())
@@ -181,6 +210,13 @@ void check_schema(const JsonVal& schema, const JsonVal& root, std::set<const Jso
             if (val.type != JsonVal::Array || val.arr.size() != 2 ||
                 !val.arr[0].is_integral_number() || !val.arr[1].is_integral_number())
                 bad_schema("x-xe-line-window must be [start_line,end_line]");
+            continue;
+        }
+        if (key == "maxLength") {
+            if (val.type != JsonVal::Number || !val.is_integral_number() || val.num < 0)
+                bad_schema("maxLength must be a nonnegative integer");
+            if (val.i64 > kMaxSchemaStringLength)
+                bad_schema("maxLength exceeds supported bound (8192)");
             continue;
         }
         if (key == "type") {
@@ -339,7 +375,7 @@ private:
         return chars_[c];
     }
     int node(Rules alternatives = {}) {
-        if (rules.size() >= 8192) bad_schema("compiled grammar is too large");
+        if (rules.size() >= 32768) bad_schema("compiled grammar is too large");
         rules.push_back(std::move(alternatives));
         return (int)rules.size() - 1;
     }
@@ -357,6 +393,7 @@ private:
     }
     int compile(const JsonVal& spec);
     int compile_type(std::string_view type, const JsonVal& spec);
+    int compile_bounded_string(int max_len);
 
     int intern_locked(Stacks pending_stacks) const;
     int transit_locked(int state, unsigned char byte) const;
@@ -537,8 +574,49 @@ JsonGrammar::JsonGrammar(RilSpec ril) : object_only(false), ril_mode(true) {
     if (!initial_state_) bad_schema("RIL grammar has no valid initial production");
 }
 
+int JsonGrammar::compile_bounded_string(int max_len) {
+    if (max_len < 0 || max_len > kMaxSchemaStringLength)
+        bad_schema("maxLength exceeds supported bound");
+    if (rules.size() + (size_t)max_len + 4 >= 32768) bad_schema("compiled grammar is too large");
+    const int hex = term({{'0', '9'}, {'a', 'f'}, {'A', 'F'}});
+    const int cont = term({{0x80, 0xbf}});
+    const int esc = term({{'"', '"'}, {'/', '/'}, {'\\', '\\'}, {'b', 'b'}, {'f', 'f'},
+                          {'n', 'n'}, {'r', 'r'}, {'t', 't'}});
+    const int u2 = term({{0xc2, 0xdf}});
+    const int u3a = term({{0xa0, 0xbf}});
+    const int u3b = term({{0xe1, 0xec}, {0xee, 0xef}});
+    const int u3c = term({{0x80, 0x9f}});
+    const int u4a = term({{0x90, 0xbf}});
+    const int u4b = term({{0xf1, 0xf3}});
+    const int u4c = term({{0x80, 0x8f}});
+    std::vector<int> chain((size_t)max_len + 1u);
+    for (int i = 0; i <= max_len; ++i) chain[(size_t)i] = node();
+    for (int k = 0; k <= max_len; ++k) {
+        Rules alts;
+        alts.push_back({ch('"')});
+        if (k > 0) {
+            const int next = chain[(size_t)(k - 1)];
+            alts.push_back({string_plain, next});
+            alts.push_back({ch('\\'), esc, next});
+            alts.push_back({ch('\\'), ch('u'), hex, hex, hex, hex, next});
+            alts.push_back({u2, cont, next});
+            alts.push_back({ch(0xe0), u3a, cont, next});
+            alts.push_back({u3b, cont, cont, next});
+            alts.push_back({ch(0xed), u3c, cont, next});
+            alts.push_back({ch(0xf0), u4a, cont, cont, next});
+            alts.push_back({u4b, cont, cont, cont, next});
+            alts.push_back({ch(0xf4), u4c, cont, cont, next});
+        }
+        rules[(size_t)chain[(size_t)k]] = std::move(alts);
+    }
+    return node({{ch('"'), chain[(size_t)max_len]}});
+}
+
 int JsonGrammar::compile_type(std::string_view type, const JsonVal& spec) {
-    if (type == "string") return string_;
+    if (type == "string") {
+        if (spec.has("maxLength")) return compile_bounded_string((int)spec.at("maxLength").i64);
+        return string_;
+    }
     if (type == "integer") return integer_;
     if (type == "number") return number_;
     if (type == "boolean") return node({{literal("true")}, {literal("false")}});
@@ -641,9 +719,10 @@ int JsonGrammar::compile(const JsonVal& spec) {
         const bool has_object_keywords = spec.has("properties") || spec.has("required") ||
                                          spec.has("additionalProperties");
         if (!has_object_keywords || !spec.has("items")) has_open_object_ = true;
+        const int generic_string = spec.has("maxLength") ? compile_bounded_string((int)spec.at("maxLength").i64) : string_;
         alts = {{has_object_keywords ? compile_type("object", spec) : generic_object_},
                 {spec.has("items") ? compile_type("array", spec) : generic_array_},
-                {string_}, {number_}, {literal("true")}, {literal("false")}, {literal("null")}};
+                {generic_string}, {number_}, {literal("true")}, {literal("false")}, {literal("null")}};
     }
     const int result = node(std::move(alts));
     compiled_.emplace(&spec, result);
@@ -1864,6 +1943,62 @@ std::shared_ptr<const JsonGrammar> cached_schema_grammar(const JsonVal& schema, 
 
 } // namespace
 
+namespace {
+
+void schema_safety_walk(const JsonVal& root, const JsonVal& node, std::set<const JsonVal*>& active_nodes,
+                        std::set<const JsonVal*>& active_refs, int depth) {
+    if (depth > 64) bad_schema("schema nesting depth exceeds 64");
+    if (node.type == JsonVal::Bool || node.type == JsonVal::Null || node.type == JsonVal::String ||
+        node.type == JsonVal::Number)
+        return;
+    if (node.type != JsonVal::Object && node.type != JsonVal::Array)
+        bad_schema("each subschema must be an object or boolean");
+    if (!active_nodes.insert(&node).second) bad_schema("recursive schema structure is not supported");
+    auto leave = [&] { active_nodes.erase(&node); };
+    if (node.type == JsonVal::Array) {
+        for (const auto& child : node.arr) schema_safety_walk(root, child, active_nodes, active_refs, depth + 1);
+        leave();
+        return;
+    }
+    if (node.has("$ref")) {
+        const auto& ref = node.at("$ref");
+        if (ref.type != JsonVal::String) bad_schema("$ref must be a string");
+        const JsonVal& target = resolve(root, ref.str);
+        if (!active_refs.insert(&target).second) bad_schema("recursive or cyclic $ref schema is not supported");
+        schema_safety_walk(root, target, active_nodes, active_refs, depth + 1);
+        active_refs.erase(&target);
+    }
+    if (node.has("maxLength")) {
+        const auto& val = node.at("maxLength");
+        if (val.type != JsonVal::Number || !val.is_integral_number() || val.num < 0)
+            bad_schema("maxLength must be a nonnegative integer");
+        if (val.i64 > kMaxSchemaStringLength) bad_schema("maxLength exceeds supported bound (8192)");
+    }
+    for (const auto& [key, val] : node.obj) {
+        if (key == "properties" || key == "$defs" || key == "definitions" || key == "patternProperties" ||
+            key == "dependentSchemas") {
+            if (val.type != JsonVal::Object) bad_schema(key + " must be an object");
+            for (const auto& [_, child] : val.obj)
+                schema_safety_walk(root, child, active_nodes, active_refs, depth + 1);
+        } else if (key == "items" || key == "additionalProperties" || key == "contains" || key == "not" ||
+                   key == "propertyNames" || key == "if" || key == "then" || key == "else" || key == "unevaluatedProperties") {
+            schema_safety_walk(root, val, active_nodes, active_refs, depth + 1);
+        } else if (key == "anyOf" || key == "oneOf" || key == "allOf" || key == "prefixItems") {
+            if (val.type != JsonVal::Array) bad_schema(key + " must be an array");
+            for (const auto& child : val.arr)
+                schema_safety_walk(root, child, active_nodes, active_refs, depth + 1);
+        }
+    }
+    leave();
+}
+
+} // namespace
+
+void validate_json_schema_safety(const JsonVal& schema) {
+    std::set<const JsonVal*> active_nodes, active_refs;
+    schema_safety_walk(schema, schema, active_nodes, active_refs, 0);
+}
+
 StructuredConstraintSpec parse_response_format(const JsonVal& body) {
     if (!body.has("response_format") || body.at("response_format").type == JsonVal::Null) return {};
     const auto& format = body.at("response_format");
@@ -1916,7 +2051,7 @@ void strip_tool_refinements(JsonVal& schema) {
     if (schema.type != JsonVal::Object) return;
     // Keep the structural grammar when the caller adds scalar refinements.
     // The tool executor still needs to check the original schema and values.
-    for (const char* key : {"pattern", "minLength", "maxLength", "format", "minimum", "maximum",
+    for (const char* key : {"pattern", "minLength", "format", "minimum", "maximum",
                             "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems", "maxItems"})
         schema.obj.erase(key);
     for (auto& [k, child] : schema.obj) {

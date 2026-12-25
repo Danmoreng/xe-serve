@@ -9,6 +9,7 @@
 // fail-closed gate, integer + fractional (2.5 / 3.5 bpw) super-tile repacker, and
 // embedding/matrix unpacker without a GPU.
 
+#include "prefill_precision.hpp"
 #include "xe_core/linear_desc.hpp"
 
 #include <algorithm>
@@ -114,39 +115,7 @@ inline constexpr size_t exl3_weight_bytes(int K, int N, int bits2) noexcept {
     return sizeof(uint32_t) * exl3_supertile_words(K, N, bits2) + sizeof(uint16_t) * (size_t(K) + N);
 }
 
-// =========================================================================
-// --exl3-prefill-dtype Policy (auto | int8 | fp16)
-// =========================================================================
-
-enum class Exl3PrefillDtype {
-    Auto = 0, // Routed MoE & Gemma-4: exact FP16 DPAS (Gemma-4 uses exact FP16 L2-strip at M >= 1536).
-              // Dense EXL3 on Qwen3 hybrid & Llama (exl3_dense_prefill_plan.hpp): INT8 L2-strip prefill for bits2 <= 10, exact FP16 above.
-    Int8 = 1, // Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
-    Fp16 = 2, // Exact FP16 DPAS everywhere
-    Int4 = 3  // Opt-in 734 TOPS INT4xINT4 DPAS (K=64) L2-strip for dense projections bits2 <= 10 (falls back to Int8/Fp16 elsewhere)
-};
-
-inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
-    switch (d) {
-        case Exl3PrefillDtype::Auto: return "auto";
-        case Exl3PrefillDtype::Int8: return "int8";
-        case Exl3PrefillDtype::Fp16: return "fp16";
-        case Exl3PrefillDtype::Int4: return "int4";
-    }
-    return "auto";
-}
-
-inline Exl3PrefillDtype parse_exl3_prefill_dtype(const char* raw) {
-    if (raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "auto") == 0) {
-        return Exl3PrefillDtype::Auto;
-    }
-    if (std::strcmp(raw, "int8") == 0) return Exl3PrefillDtype::Int8;
-    if (std::strcmp(raw, "int4") == 0) return Exl3PrefillDtype::Int4;
-    if (std::strcmp(raw, "fp16") == 0) return Exl3PrefillDtype::Fp16;
-    throw std::runtime_error(
-        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, int4, or fp16 (got '" +
-        std::string(raw) + "')");
-}
+// Exl3PrefillDtype & PrefillPrecision policies live in prefill_precision.hpp (included above).
 
 inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
                                              bool is_routed_moe, bool is_lm_head = false) noexcept {

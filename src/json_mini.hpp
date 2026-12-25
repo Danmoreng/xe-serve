@@ -23,6 +23,10 @@ struct JsonVal {
     bool is_int = false;
     double num = 0.0;
     int64_t i64 = 0;
+    // Exact source text of a parsed integer JSON number. JSON integers may exceed 64 bits (and
+    // IEEE-754 doubles lose precision past 2^53); keeping the token text lets tool arguments and
+    // echoed JSON preserve arbitrary-length identifiers byte for byte.
+    std::string num_raw;
     std::string str;
     std::vector<JsonVal> arr;
     std::map<std::string, JsonVal> obj;
@@ -107,7 +111,7 @@ inline std::string json_escape(const std::string& s) {
 }
 
 class JsonParser {
-    static constexpr int kMaxDepth = 128;
+    static constexpr int kMaxDepth = 512;
 
 public:
     // Which objects record their key order in JsonVal::key_order. Default None: nothing is recorded (headers,
@@ -262,6 +266,7 @@ private:
         } else {
             v.is_int = true;
             v.i64 = std::strtoll(tok.c_str(), nullptr, 10);
+            v.num_raw = std::move(tok);
         }
         return v;
     }
@@ -301,7 +306,7 @@ inline std::string json_stringify(const JsonVal& v) {
         case JsonVal::Bool:
             return v.b ? "true" : "false";
         case JsonVal::Number: {
-            if (v.is_int) return std::to_string(v.i64);
+            if (v.is_int) return !v.num_raw.empty() ? v.num_raw : std::to_string(v.i64);
             if (!std::isfinite(v.num)) return "null";
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%.17g", v.num);
@@ -383,7 +388,7 @@ inline std::string json_stringify_ordered(const JsonVal& v) {
 // A number as Python's json.dumps writes it: integers as parsed, floats as repr() (shortest round-trip digits,
 // fixed notation for decimal exponents -4..15 with at least one fractional digit, else d.ddde+XX).
 inline std::string json_number_py(const JsonVal& v) {
-    if (v.is_int) return std::to_string(v.i64);
+    if (v.is_int) return !v.num_raw.empty() ? v.num_raw : std::to_string(v.i64);
     if (!std::isfinite(v.num)) return "null";
     char buf[64];
     const auto res = std::to_chars(buf, buf + sizeof(buf), v.num, std::chars_format::scientific);

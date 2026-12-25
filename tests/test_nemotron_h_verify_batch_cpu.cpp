@@ -4,7 +4,7 @@
 // GPU-free checks for the NemotronH batched verify readback layout (src/nemotron_h_model.hpp):
 //   - nh_topk_batch_layout sizes one topk_f32_stage1/2 pass over all verify rows from the idle verify
 //     attention scratch (d_vmid_o_), with val/idx spans disjoint and inside the scratch.
-//   - Rows/K/num_wg outside the verify contract fail closed (rows <= kMaxVerifyRows, K in 1..64).
+//   - Rows/K/num_wg outside the verify contract fail closed (rows <= kMaxSlots, K in 1..64).
 //   - A scratch smaller than 2 * rows * num_wg * K * 4 bytes is rejected instead of overflowing.
 //
 // Build & run:
@@ -38,8 +38,8 @@ static bool throws_layout(int rows, int K, int num_wg, size_t scratch) {
 }
 
 int main() {
-    // Published verify attention scratch: kMaxVerifyRows * num_heads(32) * 128 * head_dim(128) * 4 = 16 MiB.
-    const size_t vmid_bytes = (size_t)NemotronHEngine::kMaxVerifyRows * 32u * 128u * 128u * 4u;
+    // Shared split-attention/top-k scratch: kMaxSlots * num_heads(32) * 128 * head_dim(128) * 4 = 32 MiB.
+    const size_t vmid_bytes = (size_t)NemotronHEngine::kMaxSlots * 32u * 128u * 128u * 4u;
     const auto full = nh_topk_batch_layout(8, 64, 128, vmid_bytes);
     check(full.num_wg == 128, "num_wg preserved");
     check(full.n_cand == 128 * 64, "n_cand = num_wg * K");
@@ -47,6 +47,8 @@ int main() {
     check(full.part_idx_off == full.part_bytes, "partial indices follow values without overlap");
     check(full.part_bytes == (size_t)8 * 128 * 64 * sizeof(float), "val span = rows * num_wg * K * 4");
     check(full.part_bytes * 2u <= vmid_bytes, "8-row top-64 partials fit the verify attention scratch");
+    const auto full16 = nh_topk_batch_layout(NemotronHEngine::kMaxSlots, 64, 128, vmid_bytes);
+    check(full16.part_bytes * 2u <= vmid_bytes, "16-slot top-64 partials fit the shared split-attention scratch");
 
     const auto one = nh_topk_batch_layout(1, 8, 128, 8192);
     check(one.part_bytes == (size_t)128 * 8 * sizeof(float), "single-row small K span");
@@ -54,7 +56,7 @@ int main() {
 
     // Fail-closed bounds and scratch checks.
     check(throws_layout(0, 8, 128, vmid_bytes), "zero rows rejected");
-    check(throws_layout(NemotronHEngine::kMaxVerifyRows + 1, 8, 128, vmid_bytes), "rows above kMaxVerifyRows rejected");
+    check(throws_layout(NemotronHEngine::kMaxSlots + 1, 8, 128, vmid_bytes), "rows above kMaxSlots rejected");
     check(throws_layout(1, 0, 128, vmid_bytes), "K == 0 rejected");
     check(throws_layout(1, 65, 128, vmid_bytes), "K > 64 rejected");
     check(throws_layout(1, 8, 0, vmid_bytes), "num_wg == 0 rejected");

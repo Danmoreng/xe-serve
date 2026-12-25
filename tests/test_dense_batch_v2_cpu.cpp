@@ -45,7 +45,7 @@ struct FakeDense {
     bool use_graph_replay_ = false;
     std::mutex mu;
     std::condition_variable cv;
-    bool hold = false, open = false;
+    bool hold = false, open = false, hold_decode = false;
     std::atomic<bool>* arm_after_first_done = nullptr;
     int prefill_entered = 0, prefill_done = 0, decode_calls = 0;
     std::vector<int> prefill_slots, prefill_begin, prefill_len, decode_slots_done;
@@ -73,7 +73,8 @@ struct FakeDense {
                 out[i] = emit(ids[i]);
     }
     void decode_slots(int n, const int* slots, const int* toks, const int* positions, int* out, float*) {
-        std::lock_guard lk(mu);
+        std::unique_lock lk(mu);
+        cv.wait(lk, [&] { return !hold_decode || open; });
         ++decode_calls;
         for (int i = 0; i < n; ++i) {
             decode_slots_done.push_back(slots[i]);
@@ -479,6 +480,43 @@ void test_cancellation() {
     }
 }
 
+void test_multislot_disconnected_queue() {
+    // Multi-slot scheduler: one long active request blocks admission; two more requests queue, the
+    // first queued client disappears, and the remaining request is served once the slot pair frees up.
+    FakeDense e;
+    e.num_slots_ = 2;
+    e.hold = true;
+    xe2::DenseBatchScheduler s(e, 4, {99}, 1);
+    auto cb = [](int32_t, const xe2::TokenLogprobInfo*) { return true; };
+    auto a = std::async(std::launch::async, [&] { return s.submit(request({1, 2}, 2), cb); });
+    assert(spin([&] {
+        std::lock_guard lk(e.mu);
+        return e.prefill_entered == 1;
+    }));
+    std::atomic<bool> abort_b{false}, started_b{false};
+    auto b = std::async(std::launch::async, [&] {
+        auto r = request({3, 4}, 2);
+        r.abort_probe = [&] { return abort_b.load(); };
+        r.on_start = [&] { started_b.store(true); };
+        return s.submit(r, cb);
+    });
+    auto c = std::async(std::launch::async, [&] {
+        return s.submit(request({5, 6}, 2), cb);
+    });
+    assert(spin([&] { return s.pending_count() == 2; }));
+    abort_b.store(true);
+    assert(b.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    auto bst = b.get();
+    assert(bst.prefill_tokens == 0 && bst.completion_tokens == 0 && !started_b.load());
+    assert(spin([&] { return s.pending_count() == 1; })); // cancelled queued request left the queue
+    e.release();
+    assert(a.get().completion_tokens == 2);
+    assert(c.get().completion_tokens == 2);
+    auto ok = s.submit(request({7, 8}, 1), cb);
+    assert(ok.completion_tokens == 1);
+    assert(s.pending_count() == 0 && s.queue_wait_stats()->free_slots() == 2);
+}
+
 } // namespace
 
 int main() {
@@ -488,5 +526,6 @@ int main() {
     test_generated_conversation_history();
     test_queue_wait_log();
     test_cancellation();
+    test_multislot_disconnected_queue();
     std::puts("test_dense_batch_v2_cpu: PASS");
 }

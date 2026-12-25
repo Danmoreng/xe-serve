@@ -550,6 +550,7 @@ enum class ToolFormat {
     GemmaLegacy,  // <|call>call:name{...}<call|>
     DeepSeekDsml, // <｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter ...>...</｜DSML｜ calls>
     Glm,          // <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>
+    Hy41,         // <tool_call:opensource>name<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource>
     MistralV15,   // [TOOL_CALLS]name[ARGS]{...}
     MuseAtem,     // <atem:function_calls><atem:invoke name="..."><atem:parameter ...>...</atem:function_calls>
 };
@@ -562,6 +563,7 @@ ToolFormat tool_format_for(const std::string& model_family, const Tokenizer& tok
                                                                                        : ToolFormat::Gemma;
     if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") return ToolFormat::DeepSeekDsml;
     if (model_family == "glm5_next" || model_family == "glm5_next_text") return ToolFormat::Glm;
+    if (model_family == "hy_v4_flash") return ToolFormat::Hy41;
     if (model_family == "nemochonk" || model_family == "nemochonk_text" ||
         model_family == "mistral5" || model_family == "mistral_large5") return ToolFormat::MistralV15;
     if (model_family == "muse_glimmer" || model_family == "muse_glimmer_text") return ToolFormat::MuseAtem;
@@ -576,6 +578,11 @@ bool is_tool_tag_token(const std::string& raw, ToolFormat fmt) {
         case ToolFormat::Glm:
             return raw == "<tool_call>" || raw == "</tool_call>" || raw == "<arg_key>" || raw == "</arg_key>" ||
                    raw == "<arg_value>" || raw == "</arg_value>";
+        case ToolFormat::Hy41:
+            return raw == "<tool_calls:opensource>" || raw == "</tool_calls:opensource>" ||
+                   raw == "<tool_call:opensource>" || raw == "</tool_call:opensource>" ||
+                   raw == "<arg_key:opensource>" || raw == "</arg_key:opensource>" ||
+                   raw == "<arg_value:opensource>" || raw == "</arg_value:opensource>";
         case ToolFormat::MistralV15:
             return raw == "[TOOL_CALLS]" || raw == "[ARGS]" || raw == "[CALL_ID]";
         case ToolFormat::Gemma:
@@ -776,11 +783,14 @@ bool parse_tool_call_body(const std::string& body,
         } else if (jv.at("arguments").type == JsonVal::Object) {
             out.arguments_json = json_stringify_ordered(jv.at("arguments"));
         } else if (jv.at("arguments").type == JsonVal::String) {
-            std::string astr = ascii_trim(jv.at("arguments").str);
+            const std::string& raw_args = jv.at("arguments").str;
+            std::string astr = ascii_trim(raw_args);
             JsonVal parsed_args;
             if (astr.empty()) {
-                out.arguments_json = "{}";
-            } else if (JsonParser::try_parse_strict(astr, parsed_args, /*unique_fields=*/true, JsonParser::Order::All) && parsed_args.type == JsonVal::Object) {
+                // An explicit empty string is an empty argument payload, not the same as "{}".
+                out.arguments_json = raw_args;
+            } else if (JsonParser::try_parse_strict(astr, parsed_args, /*unique_fields=*/true, JsonParser::Order::All) &&
+                       parsed_args.type == JsonVal::Object) {
                 out.arguments_json = json_stringify_ordered(parsed_args);
             } else {
                 return false;
@@ -795,10 +805,12 @@ bool parse_tool_call_body(const std::string& body,
 
 // GLM-5.3 XML body: the function name as bare text, then alternating <arg_key>/<arg_value> pairs.
 // String parameters are written raw by the template; non-strings are JSON. The schema decides when both parse.
-bool parse_glm_tool_call_body(const std::string& body,
-                              const std::unordered_map<std::string, ToolParamSchema>& schemas,
-                              ParsedToolCall& out) {
-    const size_t first_key = body.find("<arg_key>");
+bool parse_glm_tool_call_body_tags(const std::string& body,
+                                   const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                                   ParsedToolCall& out,
+                                   std::string_view ak_open, std::string_view ak_close,
+                                   std::string_view av_open, std::string_view av_close) {
+    const size_t first_key = body.find(ak_open);
     const std::string name = ascii_trim(body.substr(0, first_key));
     if (name.empty() || name.find('<') != std::string::npos) return false;
     const auto sit = schemas.find(name);
@@ -806,18 +818,18 @@ bool parse_glm_tool_call_body(const std::string& body,
     args.type = JsonVal::Object;
     size_t cur = first_key;
     while (cur != std::string::npos) {
-        if (cur != first_key && cur != body.find("<arg_key>", cur)) return false;
+        if (cur != first_key && cur != body.find(ak_open, cur)) return false;
         const size_t key_open = cur;
-        if (body.compare(key_open, 9, "<arg_key>") != 0) return false;
-        const size_t key_close = body.find("</arg_key>", key_open + 9);
+        if (body.compare(key_open, ak_open.size(), ak_open) != 0) return false;
+        const size_t key_close = body.find(ak_close, key_open + ak_open.size());
         if (key_close == std::string::npos) return false;
-        const std::string key = body.substr(key_open + 9, key_close - (key_open + 9));
+        const std::string key = body.substr(key_open + ak_open.size(), key_close - (key_open + ak_open.size()));
         if (key.empty()) return false;
-        const size_t val_open = key_close + 10;
-        if (body.compare(val_open, 11, "<arg_value>") != 0) return false;
-        const size_t val_close = body.find("</arg_value>", val_open + 11);
+        const size_t val_open = key_close + ak_close.size();
+        if (body.compare(val_open, av_open.size(), av_open) != 0) return false;
+        const size_t val_close = body.find(av_close, val_open + av_open.size());
         if (val_close == std::string::npos) return false;
-        const std::string raw = body.substr(val_open + 11, val_close - (val_open + 11));
+        const std::string raw = body.substr(val_open + av_open.size(), val_close - (val_open + av_open.size()));
         std::string declared;
         if (sit != schemas.end()) {
             const auto pit = sit->second.param_types.find(key);
@@ -825,14 +837,27 @@ bool parse_glm_tool_call_body(const std::string& body,
         }
         if (!args.obj.count(key)) args.key_order.push_back(key);
         args.obj[key] = coerce_tool_param_value(raw, declared, true);
-        cur = val_close + 12;
+        cur = val_close + av_close.size();
         if (cur == body.size()) break;
-        if (body.compare(cur, 9, "<arg_key>") != 0) return false;
+        if (body.compare(cur, ak_open.size(), ak_open) != 0) return false;
     }
     if (first_key == std::string::npos && !is_all_ascii_ws(body.substr(name.size()))) return false;
     out.name = name;
     out.arguments_json = json_stringify_ordered(args);
     return true;
+}
+
+bool parse_glm_tool_call_body(const std::string& body,
+                              const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                              ParsedToolCall& out) {
+    return parse_glm_tool_call_body_tags(body, schemas, out, "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>");
+}
+
+bool parse_hy41_tool_call_body(const std::string& body,
+                               const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                               ParsedToolCall& out) {
+    return parse_glm_tool_call_body_tags(body, schemas, out, "<arg_key:opensource>", "</arg_key:opensource>",
+                                         "<arg_value:opensource>", "</arg_value:opensource>");
 }
 
 // DeepSeek DSML tags: "<｜DSML｜" (or "</｜DSML｜"), optional spaces, a tag name, then '>' or, with `attrs`,
@@ -953,8 +978,8 @@ public:
     explicit ToolCallStreamParser(const std::unordered_map<std::string, ToolParamSchema>& schemas,
                                   ToolFormat format = ToolFormat::Qwen)
         : schemas_(schemas), format_(format),
-          open_(format == ToolFormat::Gemma ? "<|tool_call>" : format == ToolFormat::GemmaLegacy ? "<|call>" : "<tool_call>"),
-          close_(format == ToolFormat::Gemma ? "<tool_call|>" : format == ToolFormat::GemmaLegacy ? "<call|>" : "</tool_call>") {
+          open_(format == ToolFormat::Gemma ? "<|tool_call>" : format == ToolFormat::GemmaLegacy ? "<|call>" : format == ToolFormat::Hy41 ? "<tool_call:opensource>" : "<tool_call>"),
+          close_(format == ToolFormat::Gemma ? "<tool_call|>" : format == ToolFormat::GemmaLegacy ? "<call|>" : format == ToolFormat::Hy41 ? "</tool_call:opensource>" : "</tool_call>") {
         if (format_ == ToolFormat::MistralV15) open_ = "[TOOL_CALLS]";
         if (format_ == ToolFormat::MuseAtem) {
             for (const auto& [name, sc] : schemas_) muse_schemas_[name] = sc.param_types;
@@ -1052,7 +1077,7 @@ public:
                 break;
             } else {
                 size_t pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
-                           : format_ == ToolFormat::Glm ? hold_.find(close_)
+                           : (format_ == ToolFormat::Glm || format_ == ToolFormat::Hy41) ? hold_.find(close_)
                            : open_id_ >= 0 ? find_control(close_) : find_text_close();
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
@@ -1066,6 +1091,7 @@ public:
                     const bool valid = gemma
                         ? xe2::parse_gemma_tool_call(body, tc.name, tc.arguments_json) && schemas_.contains(tc.name)
                         : format_ == ToolFormat::Glm ? parse_glm_tool_call_body(body, schemas_, tc)
+                        : format_ == ToolFormat::Hy41 ? parse_hy41_tool_call_body(body, schemas_, tc)
                                                      : parse_tool_call_body(body, schemas_, tc);
                     if (valid) {
                         tc.index = next_index_++;
@@ -1518,6 +1544,12 @@ bool parse_tools_and_choice(const JsonVal& jbody,
                     return false;
                 }
                 const auto& params = fn.at("parameters");
+                try {
+                    xe2::validate_json_schema_safety(params);
+                } catch (const std::invalid_argument& ex) {
+                    err = "tools[" + std::to_string(i) + "].function.parameters: " + ex.what();
+                    return false;
+                }
                 if (params.has("properties") && params.at("properties").type == JsonVal::Object) {
                     for (const auto& kv : params.at("properties").obj) {
                         std::string ty = schema_type_of_prop(kv.second);
@@ -1640,44 +1672,89 @@ bool parse_message_tool_calls(const JsonVal& jtc_arr, std::vector<ChatToolCall>&
         } else if (fn->at("arguments").type == JsonVal::Object) {
             tc.arguments_json = json_stringify_ordered(fn->at("arguments"));
         } else if (fn->at("arguments").type == JsonVal::String) {
-            std::string astr = ascii_trim(fn->at("arguments").str);
+            const std::string& raw_args = fn->at("arguments").str;
+            std::string astr = ascii_trim(raw_args);
             if (astr.empty()) {
-                tc.arguments_json = "{}";
+                tc.arguments_json = raw_args;
             } else {
                 JsonVal parsed;
                 if (!JsonParser::try_parse_strict(astr, parsed, false, JsonParser::Order::All) || parsed.type != JsonVal::Object) {
                     err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a valid JSON object string";
                     return false;
-                }
-                tc.arguments_json = json_stringify_ordered(parsed);
-                // The O11y-1 Flash template passes a string `arguments` through as text (numbers such as 1.0 or
-                // 1e2 and escapes stay as written), so keep the client text, compacted outside strings, for that
-                // renderer when it is strict JSON. Otherwise (control characters, invalid escapes, duplicate keys)
-                // it renders the re-serialized arguments_json above, like every other path.
-                const bool keep_raw = strict_json_text(astr);
-                std::string compact;
-                compact.reserve(astr.size());
-                bool in_s = false, esc = false;
-                for (char ch : astr) {
-                    if (in_s) {
-                        compact.push_back(ch);
-                        if (esc) esc = false;
-                        else if (ch == '\\') esc = true;
-                        else if (ch == '"') in_s = false;
-                    } else if (ch == '"') {
-                        compact.push_back(ch);
-                        in_s = true;
-                    } else if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t') {
-                        compact.push_back(ch);
+                } else {
+                    tc.arguments_json = json_stringify_ordered(parsed);
+                    // The O11y-1 Flash template passes a string `arguments` through as text (numbers such as 1.0 or
+                    // 1e2 and escapes stay as written), so keep the client text, compacted outside strings, for that
+                    // renderer when it is strict JSON. Otherwise (control characters, invalid escapes, duplicate keys)
+                    // it renders the re-serialized arguments_json above, like every other path.
+                    const bool keep_raw = strict_json_text(astr);
+                    std::string compact;
+                    compact.reserve(astr.size());
+                    bool in_s = false, esc = false;
+                    for (char ch : astr) {
+                        if (in_s) {
+                            compact.push_back(ch);
+                            if (esc) esc = false;
+                            else if (ch == '\\') esc = true;
+                            else if (ch == '"') in_s = false;
+                        } else if (ch == '"') {
+                            compact.push_back(ch);
+                            in_s = true;
+                        } else if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t') {
+                            compact.push_back(ch);
+                        }
                     }
+                    if (keep_raw) tc.arguments_raw = std::move(compact);
                 }
-                if (keep_raw) tc.arguments_raw = std::move(compact);
             }
         } else {
             err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a JSON string or object";
             return false;
         }
         out.push_back(std::move(tc));
+    }
+    return true;
+}
+
+// Parses the ordered assistant block metadata emitted by the Anthropic adapter, keeping every
+// thinking/text/tool_use block exact and in order for renderers that support block sequences.
+bool parse_message_blocks(const JsonVal& jarr, ChatMessage& msg, std::string& err) {
+    if (jarr.type != JsonVal::Array) {
+        err = "_xe_content_blocks must be an array";
+        return false;
+    }
+    std::vector<size_t> used_tools;
+    auto claim_tool = [&](const std::string& id) -> int {
+        if (!id.empty()) {
+            for (size_t k = 0; k < msg.tool_calls.size(); ++k) {
+                if (std::ranges::find(used_tools, k) == used_tools.end() && msg.tool_calls[k].id == id) {
+                    used_tools.push_back(k);
+                    return (int)k;
+                }
+            }
+        }
+        for (size_t k = 0; k < msg.tool_calls.size(); ++k) {
+            if (std::ranges::find(used_tools, k) == used_tools.end()) {
+                used_tools.push_back(k);
+                return (int)k;
+            }
+        }
+        return -1;
+    };
+    for (const auto& b : jarr.arr) {
+        if (b.type != JsonVal::Object) continue;
+        const std::string ty = b.has("type") && b.at("type").type == JsonVal::String ? b.at("type").str : "";
+        if (ty == "thinking") {
+            if (b.has("thinking") && b.at("thinking").type == JsonVal::String)
+                msg.blocks.push_back({ChatAssistantBlock::Kind::Thinking, b.at("thinking").str, -1});
+        } else if (ty == "text") {
+            if (b.has("text") && b.at("text").type == JsonVal::String)
+                msg.blocks.push_back({ChatAssistantBlock::Kind::Text, b.at("text").str, -1});
+        } else if (ty == "tool_use") {
+            const std::string id = b.has("id") && b.at("id").type == JsonVal::String ? b.at("id").str : "";
+            const int ti = claim_tool(id);
+            if (ti >= 0) msg.blocks.push_back({ChatAssistantBlock::Kind::ToolCall, "", ti});
+        }
     }
     return true;
 }
@@ -2371,6 +2448,13 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                     std::string tc_err;
                     if (!parse_message_tool_calls(jm.at("tool_calls"), m.tool_calls, tc_err)) {
                         e.message = "messages[" + std::to_string(mi) + "]." + tc_err;
+                        return false;
+                    }
+                }
+                if (jm.has("_xe_content_blocks") && jm.at("_xe_content_blocks").type != JsonVal::Null) {
+                    std::string blk_err;
+                    if (!parse_message_blocks(jm.at("_xe_content_blocks"), m, blk_err)) {
+                        e.message = "messages[" + std::to_string(mi) + "]." + blk_err;
                         return false;
                     }
                 }

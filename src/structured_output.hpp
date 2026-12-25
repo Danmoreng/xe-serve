@@ -60,6 +60,9 @@ struct GrammarGpuMaskView {
 };
 
 StructuredConstraintSpec parse_response_format(const JsonVal& body);
+// Fail-closed structural safety check for user-supplied JSON Schemas (cycles, unresolved refs, maxLength bounds, nesting depth > 64).
+// Throws std::invalid_argument; unlike the grammar compiler it tolerates unsupported keywords.
+void validate_json_schema_safety(const JsonVal& schema);
 StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec);
 std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const Tokenizer& tokenizer);
 
