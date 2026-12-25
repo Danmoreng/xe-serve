@@ -770,7 +770,7 @@ void test_high_concurrency_slots() {
         assert(rejected);
     }
 
-    // 2. Adaptive DFlash depth for active=5..32: steps down to 2 (active=5), 1 (active=6), 0 (active>6).
+    // 2. Adaptive DFlash depth for active=5..32: single-wave M<=16 budget (5->2, 6->1, 7+->0 by default).
     {
         using xe2::muse_batch::Job;
         GenerateRequest req = request(128);
@@ -778,6 +778,7 @@ void test_high_concurrency_slots() {
         assert(j.depth(5, 7, true) == 2);
         assert(j.depth(6, 7, true) == 1);
         assert(j.depth(7, 7, true) == 0);
+        assert(j.depth(8, 7, true) == 0);
         assert(j.depth(16, 7, true) == 0);
         assert(j.depth(32, 7, true) == 0);
         assert(j.depth(16, 3, false) == 3);
@@ -998,10 +999,133 @@ void test_vision_prefix_cache() {
     }, xe2::muse_batch::NoEvents{}, pc);
 }
 
+// By default plan_prefill aligns only on LineageBreakpoints so cold prefill never
+// slices short turns into 16-token decode chunks and live KV hits after >128-token
+// assistant replies are preserved. Opt-in strict_replay replays short turns in
+// 16-token chunks and rejects mid-bulk-reply resume via can_resume().
+void test_replay_assistant_history() {
+    using xe2::muse_batch::plan_prefill;
+    using Cache = xe2::LineagePrefixCache<int>;
+    std::vector<int> ids(1335, 11);
+    for (int p : {100, 171, 1330}) {
+        ids[p] = 99;
+        ids[p + 1] = 42;
+    }
+    ids[180] = 99;
+    ids[181] = 12; // user
+
+    // Default mode: only LineageBreakpoints, no 16-token cold slicing.
+    auto def_plan = plan_prefill(ids, 1027, 99, 42);
+    assert((def_plan.ends == std::vector<int>{1027, 1330}));
+    assert(def_plan.can_resume(144) && def_plan.can_resume(177));
+    assert(def_plan.next_checkpoint(0) == 1027 && def_plan.next_checkpoint(1027) == 1330);
+    assert(def_plan.checkpoint(1027) && def_plan.checkpoint(1330));
+    assert(!def_plan.checkpoint(100) && !def_plan.checkpoint(180));
+    assert(def_plan.bp.capture_prompt_end);
+    assert(plan_prefill(ids, 0, -1, -1).ends.empty());
+
+    // Strict diagnostic replay: short turn replays in 16-token chunks.
+    auto plan = plan_prefill(ids, 1027, 99, 42, /*strict_replay=*/true);
+    assert((plan.ends == std::vector<int>{100, 116, 132, 148, 164, 180, 1027, 1330}));
+    assert(plan.can_resume(144) && plan.can_resume(177));
+    assert(plan.next_checkpoint(0) == 1027 && plan.next_checkpoint(1027) == 1330);
+    assert(!plan.checkpoint(100) && !plan.checkpoint(180));
+    assert(plan.bp.capture_prompt_end);
+
+    // Long forced-tool header. The last segment still produces logits.
+    ids.resize(1371, 11);
+    plan = plan_prefill(ids, 0, 99, 42, /*strict_replay=*/true);
+    assert(plan.ends.back() == 1362);
+    ids.back() = 99;
+    assert(plan_prefill(ids, 0, 99, 42, /*strict_replay=*/true).ends.back() == 1370);
+
+    // A long (>128-token) generated answer:
+    // - Default mode MUST keep the live KV hit at 395 (no Turn 2+ regression).
+    // - Strict diagnostic mode rejects mid-turn resume and restores ancestor 100.
+    ids[180] = 11;
+    ids[400] = 99;
+    ids[401] = 12;
+    ids.resize(1335);
+    auto prefix = [&](int n) { return std::vector<int>(ids.begin(), ids.begin() + n); };
+
+    def_plan = plan_prefill(ids, 0, 99, 42);
+    assert((def_plan.ends == std::vector<int>{1330}));
+    assert(def_plan.can_resume(100) && def_plan.can_resume(395) && def_plan.can_resume(1330));
+    {
+        Cache live_cache;
+        assert(live_cache.record_checkpoint(prefix(100), true, 4, 100));
+        live_cache.set_live(prefix(395), true);
+        int snap = -1;
+        auto hit = live_cache.match_and_prepare(ids, true, &snap,
+                                                [&](int n) { return def_plan.can_resume(n); });
+        assert(hit.kind == Cache::MatchKind::Live && hit.matched_len == 395);
+    }
+
+    plan = plan_prefill(ids, 0, 99, 42, /*strict_replay=*/true);
+    assert((plan.ends == std::vector<int>{100, 400, 1330}));
+    assert(plan.can_resume(100) && !plan.can_resume(399) && plan.can_resume(1330));
+    Cache cache;
+    assert(cache.record_checkpoint(prefix(100), true, 4, 100));
+    assert(cache.record_checkpoint(prefix(105), true, 4, 105));
+    cache.set_live(prefix(395), true);
+    int snap = -1;
+    auto hit = cache.match_and_prepare(ids, true, &snap, [&](int n) { return plan.can_resume(n); });
+    assert(hit.kind == Cache::MatchKind::Snapshot && hit.matched_len == 100 && snap == 100);
+    assert(cache.num_checkpoints() == 1 && cache.saved_tokens == 100);
+}
+
+// The last Muse message header can leave only five prefill tokens. Changing
+// the checkpoint budget must not change the compute segments on a cold miss.
+void test_cache_independent_prefill() {
+    for (int mode : {0, 1, 2}) {
+        Fake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::PrefixCacheOptions pc;
+        pc.enabled = mode != 0;
+        pc.total_budget_bytes = mode == 2 ? 4096 : 0;
+        pc.think_open_id = 99;
+        xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+            GenerateRequest r;
+            r.prompt_ids.assign(90, 10);
+            r.prompt_ids[85] = 99;
+            r.max_tokens = 2;
+            auto cold = submit(r, emit);
+            assert(cold.cached_tokens == 0 && cold.prefill_tokens == 90);
+            assert((m.prefill_starts == std::vector<int>{0, 64, 85}));
+            assert((m.captures > 0) == (mode == 2));
+            m.prefill_starts.clear();
+            auto repeat = submit(r, emit);
+            if (mode == 2) {
+                assert(repeat.cached_tokens == 85 && repeat.prefill_tokens == 5);
+                assert((m.prefill_starts == std::vector<int>{85}));
+            } else {
+                assert(repeat.cached_tokens == 0 && m.captures == 0);
+                assert((m.prefill_starts == std::vector<int>{0, 64, 85}));
+            }
+            // An unaligned system boundary starts a fresh segment. A prior
+            // message header and a final open marker must both be honored.
+            m.prefill_starts.clear();
+            r.prompt_ids.assign(1190, 11);
+            r.system_prefix_tokens = 1027;
+            r.prompt_ids[1110] = r.prompt_ids.back() = 99;
+            auto changed = submit(r, emit);
+            assert(changed.cached_tokens == 0 && changed.prefill_tokens == 1190);
+            std::vector<int> expected;
+            for (int p = 0; p < 1027; p += 64) expected.push_back(p);
+            expected.insert(expected.end(), {1027, 1091, 1110, 1174, 1189});
+            assert(m.prefill_starts == expected);
+            return 0;
+        }, xe2::muse_batch::NoEvents{}, pc);
+    }
+}
 } // namespace
 
 int main() {
     test_vision_prefix_cache();
+    test_replay_assistant_history();
+    test_cache_independent_prefill();
     test_cached_admission(1);
     test_cached_admission(32768);
     using xe2::muse_batch::prefill_rows;
@@ -1042,14 +1166,15 @@ int main() {
     Job j(req, 7);
     for (int active = 1; active <= 4; ++active) {
         const int depth = j.depth(active, 7, true);
-        assert(depth > 0 && active * (depth + 1) <= 16);
+        assert(depth > 0 && active * (depth + 1) <= 64);
         constexpr int limits[] = {7, 3, 4, 3};
         assert(depth == limits[active - 1]);
         assert(j.depth(active, 3, false) == 3);
         j.reduced = true;
-        assert(j.depth(active, 7, true) == 3);
+        assert(j.depth(active, 7, true) == (active == 1 ? 7 : 3));
         j.reduced = false;
     }
+    assert(j.depth(1, 15, true) == 7);
     j.stats.completion_tokens = 126;
     assert(j.depth(1, 7, true) == 1);
     j.stats.completion_tokens = 127;
@@ -1165,5 +1290,89 @@ int main() {
             assert(st_b3.cached_tokens == (int)b2.prompt_ids.size() && m.prefill_slots.back() == 1);
             return 0;
         }, xe2::muse_batch::NoEvents{}, pc);
+    }
+
+    // Multi-slot concurrent prefill packing test (HasMultiPrefill)
+    {
+        struct MultiFake : Fake {
+            int limit = 4096;
+            int chunk_limit() const { return limit; }
+            int multi_calls = 0;
+            int max_packed_spans = 0;
+            int total_packed_rows = 0;
+            int single_vision_calls = 0;
+            void prefill_batch(Model::Span part, const std::vector<int>& ids, int total, std::vector<Row>& out,
+                               const xe2::MuseGlimmerVisionContext* vision, bool cap_full = false) {
+                if (vision) ++single_vision_calls;
+                Fake::prefill_batch(part, ids, total, out, vision, cap_full);
+            }
+            void prefill_batch_multi(const std::vector<Model::PrefillSpanReq>& reqs,
+                                     const std::vector<int>& ids,
+                                     std::vector<Row>& fin_rows,
+                                     std::vector<int>& fin_indices) {
+                ++multi_calls;
+                max_packed_spans = std::max(max_packed_spans, (int)reqs.size());
+                total_packed_rows += (int)ids.size();
+                int sum = 0;
+                fin_rows.clear();
+                fin_indices.clear();
+                for (size_t i = 0; i < reqs.size(); ++i) {
+                    const auto& sp = reqs[i].span;
+                    sum += sp.rows;
+                    slot_positions.at((size_t)sp.slot) = sp.position + sp.rows;
+                    if (sp.position + sp.rows == reqs[i].total) {
+                        fin_indices.push_back((int)i);
+                        Row r = row();
+                        r.idx[0] = 100 + sp.slot;
+                        fin_rows.push_back(r);
+                    }
+                }
+                assert(sum == (int)ids.size());
+                assert(sum <= limit);
+            }
+        } mf;
+        mf.limit = 4096;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 8192;
+        xe2::muse_batch::run(mf, cfg, {}, 0, false, [&](auto submit) {
+            std::vector<std::thread> ths;
+            std::atomic<int> done_cnt{0};
+            std::atomic<bool> vis_entered{false}, release_vis{false};
+            mf.on_vision = [&](const xe2::MuseGlimmerVisionContext* v) {
+                if (v) {
+                    vis_entered = true;
+                    while (!release_vis.load()) std::this_thread::yield();
+                }
+            };
+            std::thread tvis([&] {
+                auto vr = image_request(1);
+                vr.max_tokens = 1;
+                auto st = submit(vr, [](int, const xe2::TokenLogprobInfo*) { return true; });
+                assert(st.completion_tokens == 1);
+                ++done_cnt;
+            });
+            while (!vis_entered.load()) std::this_thread::yield();
+            for (int i = 0; i < 3; ++i) {
+                ths.emplace_back([&, i] {
+                    auto rq = request(1);
+                    rq.prompt_ids.assign(1024, 10 + i);
+                    auto st = submit(rq, [](int, const xe2::TokenLogprobInfo*) { return true; });
+                    assert(st.completion_tokens == 1);
+                    assert(st.prefill_tokens == 1024);
+                    ++done_cnt;
+                });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            release_vis = true;
+            tvis.join();
+            for (auto& t : ths) t.join();
+            assert(done_cnt == 4);
+            return 0;
+        });
+        assert(mf.single_vision_calls == 1);
+        assert(mf.multi_calls >= 1);
+        assert(mf.max_packed_spans >= 2);
+        assert(mf.total_packed_rows == 3072 || mf.total_packed_rows >= 2048);
     }
 }

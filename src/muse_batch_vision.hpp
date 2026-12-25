@@ -3,6 +3,8 @@
 
 #include "http_server.hpp"
 #include "muse_glimmer_vision.hpp"
+#include "muse_ram_cache.hpp"
+#include <algorithm>
 #include <functional>
 #include <mutex>
 #include <semaphore>
@@ -12,13 +14,15 @@ namespace xe2::muse_batch {
 // Bounds include HTTP preparation, queued work and active prefill. Serialize the
 // transient full-resolution RGB + resize scratch independently of the GPU.
 struct VisionBudget {
-    std::counting_semaphore<4> permits{4};
+    std::counting_semaphore<16> permits;
     std::mutex resize;
+    explicit VisionBudget(int n = 4) : permits(std::clamp(n, 1, 16)) {}
 };
 
 struct Vision {
     std::shared_ptr<VisionBudget> budget;
     MuseGlimmerVisionContext context;
+    std::vector<MuseImageTag> image_tags;
     std::vector<MusePreparedImage> inputs;
     std::vector<Qwen4ImageCache::Embeddings> owners;
     std::vector<int> cache_key; // SHA-256 keyed prompt_ids for multimodal prefix caching
@@ -93,6 +97,19 @@ struct Vision {
         while (pending() && inputs[owners.size()].cached) advance();
     }
 
+    // Images fully covered by a prefix-cache hit (< pos) are already baked into KV.
+    void skip_before(int pos) {
+        while (pending()) {
+            const size_t i = owners.size();
+            auto& span = context.spans.at(i);
+            if (span.prompt_pos + span.num_tokens > pos) break;
+            owners.push_back(nullptr);
+            span.embeds_bf16 = nullptr;
+            inputs[i] = {};
+        }
+        attach_cached();
+    }
+
     // One ViT pass per scheduler turn. Eviction cannot invalidate a live span.
     void advance() {
         const size_t i = owners.size();
@@ -133,11 +150,14 @@ inline bool prepare_vision(GenerateRequest& r, MuseGlimmerVisionEncoder& encoder
     state->budget = budget;
     state->hidden = encoder.out_hidden_size();
     state->encode = [&encoder](const MusePreparedImage& image) { return encoder.encode_prepared(image); };
-    for (auto& im : r.images) {
+    for (size_t idx = 0; idx < r.images.size(); ++idx) {
+        auto& im = r.images[idx];
         std::lock_guard lock(budget->resize);
         auto image = encoder.prepare_image(im.bytes.data(), im.bytes.size());
         if (image.num_tokens != im.num_tokens || image.grid_h != im.grid_h || image.grid_w != im.grid_w)
             throw std::invalid_argument("Muse image geometry mismatch");
+        const auto& span = state->context.spans.at(idx);
+        state->image_tags.push_back(MuseImageTag{span.prompt_pos, span.num_tokens, image.digest});
         state->inputs.push_back(std::move(image));
         std::vector<uint8_t>().swap(im.bytes);
     }
