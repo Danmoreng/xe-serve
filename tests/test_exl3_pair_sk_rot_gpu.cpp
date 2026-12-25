@@ -71,6 +71,11 @@ int main(int argc, char** argv) {
         std::fill_n(x.begin(), K, 0);
         x[1] = 0x4700;        // BF16 2^15
         x[32 * 128] = 0x3a80; // BF16 2^-10
+        suh[32 * 128] = 0x3c00;
+        // All-zero codes in one tile decode to 1024 before the affine correction.
+        // The large impulse cancels in the dot product, leaving 128 * 1024
+        // times the smaller rotated FP16 value. Keep other tiles random.
+        for (int r = 0; r < K / 8; ++r) std::fill_n(w.begin() + r * N, 16, 0u);
         rt.h2d(dx, x.data(), x.size() * sizeof(uint16_t));
         rt.h2d(ds, suh.data(), suh.size() * sizeof(uint16_t));
         rt.h2d(dw, w.data(), w.size() * sizeof(uint32_t));
@@ -79,6 +84,14 @@ int main(int argc, char** argv) {
         for (int sk : {4, 8}) for (int rotate : {0, 1}) {
             std::vector<std::vector<uint32_t>> serial;
             for (int row = 0; row < max_m; ++row) serial.push_back(run(row, 1, sk, rotate));
+            // Pin the original M=1 order as well as equality across M. Its
+            // per-lane sum loses the small impulse, so the correction is zero.
+            constexpr float expected = 11.3125f * 0.00676727294921875f;
+            if (!rotate && serial[0][guard] != std::bit_cast<uint32_t>(expected)) {
+                std::fprintf(stderr, "seed=%u SK=%d M=1 expected=0x%08x actual=0x%08x\n",
+                             seed, sk, std::bit_cast<uint32_t>(expected), serial[0][guard]);
+                return 1;
+            }
             for (int m = 2; m <= max_m; ++m) {
                 const auto batch = run(0, m, sk, rotate);
                 // Part[split, projection, row, column] changes stride with M.
