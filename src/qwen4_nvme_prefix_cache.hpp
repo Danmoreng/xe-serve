@@ -14,6 +14,7 @@
 #include "qwen4_gdn_state.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_xep3_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -45,6 +46,9 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -58,17 +62,11 @@ static_assert(std::endian::native == std::endian::little,
 // ---------------------------------------------------------------------------
 // 2. XEP3 v1 binary format constants & 4096-byte aligned header
 // ---------------------------------------------------------------------------
-inline constexpr size_t   kXep3Align      = 4096;
 inline constexpr uint32_t kXep3Magic      = 0x33504558u; // LE bytes 'X','E','P','3'
 inline constexpr uint16_t kXep3Version    = 1u;
 inline constexpr uint32_t kXep3MaxRanks   = 32u;
 inline constexpr uint8_t  kXep3FlagMtp    = 1u << 0;
 inline constexpr uint8_t  kXep3FlagDFlash = 1u << 1;
-inline constexpr size_t   kXep3IoChunk    = 4ULL << 20;  // 4 MiB aligned bounce buffer
-
-inline constexpr uint64_t xep3_align_up(uint64_t n) {
-    return (n + (kXep3Align - 1)) & ~static_cast<uint64_t>(kXep3Align - 1);
-}
 
 struct Xep3RankMeta {
     uint32_t len;                // Q4RankSnapshot::len
@@ -356,40 +354,6 @@ inline uint64_t compute_q4_model_identity_hash(const std::string& model_path,
 // ---------------------------------------------------------------------------
 namespace nvme_prefix_detail {
 
-struct AlignedBuf {
-    uint8_t* ptr = nullptr;
-    size_t cap = 0;
-
-    AlignedBuf() = default;
-    explicit AlignedBuf(size_t bytes) { alloc(bytes); }
-    ~AlignedBuf() { reset(); }
-    AlignedBuf(const AlignedBuf&) = delete;
-    AlignedBuf& operator=(const AlignedBuf&) = delete;
-    AlignedBuf(AlignedBuf&& o) noexcept : ptr(o.ptr), cap(o.cap) { o.ptr = nullptr; o.cap = 0; }
-    AlignedBuf& operator=(AlignedBuf&& o) noexcept {
-        if (this != &o) { reset(); ptr = o.ptr; cap = o.cap; o.ptr = nullptr; o.cap = 0; }
-        return *this;
-    }
-
-    void reset() noexcept {
-        if (ptr) xe_aligned_free(ptr);
-        ptr = nullptr;
-        cap = 0;
-    }
-
-    void alloc(size_t bytes) {
-        reset();
-        const size_t aligned = static_cast<size_t>(xep3_align_up(std::max<size_t>(bytes, kXep3Align)));
-        void* raw = nullptr;
-        const int rc = ::posix_memalign(&raw, kXep3Align, aligned);
-        if (rc != 0 || !raw) {
-            throw std::bad_alloc();
-        }
-        ptr = static_cast<uint8_t*>(raw);
-        cap = aligned;
-    }
-};
-
 inline uint64_t hash_images(std::span<const Qwen4ImageKey> images) {
     uint64_t h = 0xCBF29CE484222325ULL;
     auto mix = [&](const void* p, size_t n) {
@@ -485,13 +449,6 @@ inline uint32_t compute_header_crc32c(const Xep3FileHeader& hdr) {
     Xep3FileHeader copy = hdr;
     copy.header_crc32c = 0;
     return xe_crc32c(reinterpret_cast<const uint8_t*>(&copy), sizeof(copy));
-}
-
-inline bool all_zero(const uint8_t* p, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        if (p[i] != 0) return false;
-    }
-    return true;
 }
 
 // Visit every payload byte of a Q4PrefixEntry in canonical deterministic order.
@@ -666,167 +623,6 @@ inline bool read_exact_fd(int fd, uint8_t* buf, size_t n, int& err_out) {
     err_out = 0;
     return true;
 }
-
-// Streaming 4096-aligned reader with incremental CRC32C and strict bounds checking.
-class AlignedPayloadReader {
-    int fd_ = -1;
-    uint64_t payload_total_ = 0;
-    uint64_t payload_consumed_ = 0;
-    uint64_t disk_remaining_ = 0;
-    uint32_t crc_ = 0;
-    AlignedBuf buf_;
-    size_t pos_ = 0;
-    size_t avail_ = 0;
-    bool io_failed_ = false;
-    bool corrupt_ = false;
-
-    bool refill() {
-        if (disk_remaining_ == 0) {
-            corrupt_ = true;
-            return false;
-        }
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(disk_remaining_, buf_.cap));
-        int err = 0;
-        if (!read_exact_fd(fd_, buf_.ptr, want, err)) {
-            if (err != 0) io_failed_ = true;
-            else corrupt_ = true;
-            return false;
-        }
-        disk_remaining_ -= want;
-        pos_ = 0;
-        avail_ = want;
-        return true;
-    }
-
-public:
-    AlignedPayloadReader(int fd, uint64_t payload_bytes, uint64_t disk_payload_bytes)
-        : fd_(fd), payload_total_(payload_bytes), disk_remaining_(disk_payload_bytes) {
-        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
-            std::max<uint64_t>(disk_payload_bytes, kXep3Align), kXep3IoChunk));
-        buf_.alloc(chunk);
-    }
-
-    uint64_t remaining_payload() const { return payload_total_ - payload_consumed_; }
-    uint64_t consumed_payload() const { return payload_consumed_; }
-    bool io_failed() const { return io_failed_; }
-    bool corrupt() const { return corrupt_; }
-    uint32_t crc32c() const { return crc_; }
-
-    bool read_bytes(uint8_t* dst, size_t n) {
-        if (n > remaining_payload()) {
-            corrupt_ = true;
-            return false;
-        }
-        size_t off = 0;
-        while (off < n) {
-            if (pos_ == avail_) {
-                if (!refill()) return false;
-            }
-            const size_t take = std::min(n - off, avail_ - pos_);
-            const uint8_t* src = buf_.ptr + pos_;
-            crc_ = xe_crc32c(src, take, crc_);
-            if (dst) std::memcpy(dst + off, src, take);
-            pos_ += take;
-            off += take;
-            payload_consumed_ += take;
-        }
-        return true;
-    }
-
-    bool read_u8(uint8_t& v) { return read_bytes(&v, 1); }
-    bool read_u16(uint16_t& v) { return read_bytes(reinterpret_cast<uint8_t*>(&v), 2); }
-    bool read_u32(uint32_t& v) { return read_bytes(reinterpret_cast<uint8_t*>(&v), 4); }
-    bool read_i32(int32_t& v) { return read_bytes(reinterpret_cast<uint8_t*>(&v), 4); }
-    bool read_u64(uint64_t& v) { return read_bytes(reinterpret_cast<uint8_t*>(&v), 8); }
-
-    bool read_vec(std::vector<uint8_t>& out) {
-        uint64_t sz = 0;
-        if (!read_u64(sz) || sz > remaining_payload()) {
-            corrupt_ = true;
-            return false;
-        }
-        out.resize(static_cast<size_t>(sz));
-        return sz == 0 || read_bytes(out.data(), static_cast<size_t>(sz));
-    }
-
-    bool read_vec_of_vecs(std::vector<std::vector<uint8_t>>& out, size_t max_count = 1024) {
-        uint32_t cnt = 0;
-        if (!read_u32(cnt) || cnt > max_count) {
-            corrupt_ = true;
-            return false;
-        }
-        out.resize(cnt);
-        for (uint32_t i = 0; i < cnt; ++i) {
-            if (!read_vec(out[i])) return false;
-        }
-        return true;
-    }
-
-    bool read_cow(Q4CowBuf& out) {
-        uint64_t blk_bytes = 0;
-        uint64_t tot_bytes = 0;
-        if (!read_u64(blk_bytes) || !read_u64(tot_bytes) || tot_bytes > remaining_payload()) {
-            corrupt_ = true;
-            return false;
-        }
-        out.clear();
-        out.block_bytes = static_cast<size_t>(blk_bytes);
-        out.total_bytes = static_cast<size_t>(tot_bytes);
-        if (tot_bytes == 0) return true;
-        const size_t step = (blk_bytes > 0) ? static_cast<size_t>(blk_bytes) : static_cast<size_t>(tot_bytes);
-        const size_t n_blocks = static_cast<size_t>((tot_bytes + step - 1) / step);
-        if (n_blocks > 65536u) {
-            corrupt_ = true;
-            return false;
-        }
-        out.blocks.reserve(n_blocks);
-        size_t left = static_cast<size_t>(tot_bytes);
-        while (left > 0) {
-            const size_t len = std::min(step, left);
-            auto blk = std::make_shared<Q4PageBytes>(len);
-            if (!read_bytes(blk->data(), len)) return false;
-            out.blocks.push_back(std::move(blk));
-            left -= len;
-        }
-        return true;
-    }
-
-    bool read_vec_of_cow(std::vector<Q4CowBuf>& out, size_t max_count = 1024) {
-        uint32_t cnt = 0;
-        if (!read_u32(cnt) || cnt > max_count) {
-            corrupt_ = true;
-            return false;
-        }
-        out.resize(cnt);
-        for (uint32_t i = 0; i < cnt; ++i) {
-            if (!read_cow(out[i])) return false;
-        }
-        return true;
-    }
-
-    // Verify all trailing alignment padding bytes after payload_total_ are zero.
-    bool verify_zero_tail() {
-        if (payload_consumed_ != payload_total_) {
-            corrupt_ = true;
-            return false;
-        }
-        while (pos_ < avail_) {
-            if (buf_.ptr[pos_++] != 0) {
-                corrupt_ = true;
-                return false;
-            }
-        }
-        while (disk_remaining_ > 0) {
-            if (!refill()) return false;
-            if (!all_zero(buf_.ptr, avail_)) {
-                corrupt_ = true;
-                return false;
-            }
-            pos_ = avail_;
-        }
-        return true;
-    }
-};
 
 // Streaming 4096-aligned writer using a bounded bounce buffer.
 class AlignedFileWriter {

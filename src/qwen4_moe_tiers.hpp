@@ -60,6 +60,11 @@ inline std::string moe_mirror_hint(uint64_t routed_bytes, double host_share, dou
     return buf;
 }
 
+inline bool moe_host_lru_rollback() {
+    const char* v = std::getenv("XE_MOE_HOST_LRU");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 enum class MoeIoMode { Direct, Bounce, Buffered };
 inline const char* moe_io_mode_name(MoeIoMode m) {
     return m == MoeIoMode::Direct ? "direct" : m == MoeIoMode::Bounce ? "bounce" : "buffered";
@@ -72,7 +77,8 @@ struct MoeColdRow {
     size_t per_expert = 0;
 };
 
-// Tier-2 index: key (layer * E + expert) -> host slot, with an intrusive LRU list. Slots start free (oldest first).
+// Tier-2 index: key (layer * E + expert) -> host slot, with an intrusive LRU list used for recency ties.
+// Victim selection is frequency-aware (LFU with periodic decay) unless XE_MOE_HOST_LRU=1. Slots start free (oldest first).
 // A decode step pins the slots it sources from with its epoch, so a victim is never a slot a queued copy still reads.
 class MoeHostTier {
 public:
@@ -181,7 +187,8 @@ public:
     // 1. Free slot (unmapped) first.
     // 2. If more than `keep_dup` host slots are redundant copies already resident in L1 (`in_l1(key)`),
     //    evict the NEWEST redundant copy (tail -> head) so older L1 entries survive in L2 until L1 evicts them.
-    // 3. Otherwise fall back to standard LRU (head -> tail) so exclusive L2 entries age naturally.
+    // 3. Otherwise evict the lowest-frequency exclusive L2 entry (LFU, ties broken by oldest) so a
+    //    returning hot expert is not flushed by a one-hit scan. Union residency uses this path.
     template <class InL1Pred>
     int take_victim_exclusive(uint64_t epoch, int keep_dup, InL1Pred&& in_l1) {
         for (int s = head_; s >= 0; s = next_[s]) {
@@ -204,7 +211,8 @@ public:
             --resident_;
             return newest_dup;
         }
-        return take_victim(epoch);
+        if (moe_host_lru_rollback()) return take_victim(epoch);
+        return take_victim_lfu(epoch, slots());
     }
     void assign(int slot, int key) {
         if (key_of_slot_.at(slot) >= 0 || slot_of_key_.at(key) >= 0) throw std::logic_error("MoeHostTier::assign: slot or key already mapped");
@@ -669,7 +677,8 @@ public:
                 const int key = layer * E_ + experts[i];
                 int s = -1;
                 if (count_hits) {
-                    s = exclusive ? host_.take_victim_exclusive(epoch_, 0, in_l1) : host_.take_victim_lfu(epoch_, 32);
+                    s = exclusive ? host_.take_victim_exclusive(epoch_, 0, in_l1)
+                                  : host_.take_victim_lfu(epoch_, host_.slots());
                     if (s < 0 && backfill_ && (s = backfill_->cancel_newest()) >= 0) host_.release_hold(s);
                     if (s < 0) throw std::runtime_error("Fail-closed: every tier-2 host slot is pinned by this decode step");
                 } else {
@@ -677,7 +686,7 @@ public:
                     if (f == 0) {
                         s = host_.take_free_unpinned(epoch_);   // reject-proof: never evict a mapped resident
                     } else {
-                        s = host_.take_victim_lfu(epoch_, 64, nullptr, nullptr, (uint16_t)(f - 1));
+                        s = host_.take_victim_lfu(epoch_, host_.slots(), nullptr, nullptr, (uint16_t)(f - 1));
                     }
                     if (s < 0) {
                         // Reject-proof overflow: stream this speculative expert through the bounce ring. Tier 2 is
@@ -938,8 +947,8 @@ private:
     size_t skew_of(int layer, int e, int t) const { return (size_t)(offset_of(layer, e, t) % kMoeIoAlign); }
     bool unpacked_aligned_slots() const noexcept { return raw_experts_.empty() && packed_sub_off_.empty(); }
     void compact_slot_tensors(int layer, int e, uint8_t* base) const {
-        // Buffered unpacked reads already land at the aligned region start.
-        if (!unpacked_aligned_slots() || base == nullptr || mode_ == MoeIoMode::Buffered) return;
+        // Buffered and bounce unpacked reads already land at the aligned region start.
+        if (!unpacked_aligned_slots() || base == nullptr || mode_ != MoeIoMode::Direct) return;
         for (size_t t = 0; t < cold_[layer].size(); ++t) {
             const size_t skew = skew_of(layer, e, (int)t);
             if (skew == 0) continue;
@@ -950,6 +959,7 @@ private:
         if (!unpacked_aligned_slots() || jobs == nullptr) return;
         for (size_t i = 0; i < n; ++i) {
             const MoeReadJobDesc& j = jobs[i];
+            if (j.land_aligned) continue;   // bounce/buffered unpacked already copied to the region start
             uint8_t* region = j.dst ? j.dst : j.copy_to;
             if (region == nullptr || j.need == 0 || j.skew == 0) continue;
             std::memmove(region, region + j.skew, j.need);
@@ -978,7 +988,11 @@ private:
             j.skew = 0; j.direct = false; j.drop_cache = true;
         } else {
             j.fd = fd_dir_[row.file_idx]; j.off = off - skew; j.len = moe_align_up(skew + row.per_expert);
-            if (mode == MoeIoMode::Direct) j.dst = region; else j.copy_to = region;
+            if (mode == MoeIoMode::Direct) j.dst = region;
+            else {
+                j.copy_to = region;
+                j.land_aligned = unpacked_aligned_slots();
+            }
         }
         jobs.push_back(j);
     }

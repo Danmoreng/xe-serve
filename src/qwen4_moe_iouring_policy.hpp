@@ -119,11 +119,12 @@ struct MoeReadJobDesc {
     bool direct = false;
     uint64_t off = 0;
     size_t len = 0;
-    uint8_t* dst = nullptr;     // null = bounce through aligned buffer, then copy [skew, skew + need) to copy_to + skew
+    uint8_t* dst = nullptr;     // null = bounce through aligned buffer, then copy the expert into copy_to
     uint8_t* copy_to = nullptr;
     size_t skew = 0;
     size_t need = 0;
     bool drop_cache = false;
+    bool land_aligned = false;  // bounce copy lands at copy_to (unpacked); false keeps copy_to + skew (raw EXL3)
 };
 
 class MoeIoUringBackend {
@@ -224,7 +225,7 @@ public:
                                 if (slice_err.empty()) slice_err = "MoeIoUringBackend: null copy_to in bounce job";
                                 return;
                             }
-                            std::memcpy(j.copy_to + j.skew, t.dst + j.skew, j.need);
+                            std::memcpy(j.land_aligned ? j.copy_to : j.copy_to + j.skew, t.dst + j.skew, j.need);
                         }
                         if (j.drop_cache && !t.direct && t.len != 0) {
                             ::posix_fadvise(t.fd, (off_t)t.off, (off_t)t.len, POSIX_FADV_DONTNEED);

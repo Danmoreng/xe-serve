@@ -71,6 +71,7 @@ public:
         if (cls < 0) {
             void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED) throw std::bad_alloc();
+            if (bytes >= (2u << 20)) (void)::madvise(p, bytes, MADV_HUGEPAGE);
             return p;
         }
         const std::size_t slot_bytes = class_slot_bytes(cls);
@@ -79,6 +80,7 @@ public:
         if (bucket.free_slots.empty()) {
             void* base = ::mmap(nullptr, kSlabBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (base == MAP_FAILED) throw std::bad_alloc();
+            (void)::madvise(base, kSlabBytes, MADV_HUGEPAGE);
             const std::size_t n_slots = kSlabBytes / slot_bytes;
             Slab* slab = new Slab{base, cls, 0, n_slots};
             slabs_.emplace(reinterpret_cast<uintptr_t>(base), slab);

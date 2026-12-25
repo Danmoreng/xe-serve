@@ -9,12 +9,14 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <new>
 #include <random>
 #include <set>
 #include <sys/syscall.h>
+#include <vector>
 
 using namespace xe2;
 
@@ -114,6 +116,30 @@ static void test_host_tier() {
         const int vs = lt.take_victim_lfu(1, 4, &evicted);
         CHECK(vs == 3 && evicted == 3);
     }
+    // Union exclusive fallback must keep a hot expert and evict a cold one.
+    {
+        MoeHostTier lt(16, 4);
+        for (int s = 0; s < 4; ++s) lt.assign(s, s);
+        lt.seed_freq(0, 40);
+        lt.seed_freq(1, 20);
+        lt.seed_freq(2, 8);
+        lt.seed_freq(3, 1);
+        const int vs = lt.take_victim_exclusive(1, 0, [](int) { return false; });
+        CHECK(vs >= 0 && lt.key_of(vs) < 0);
+        CHECK(lt.lookup(0) >= 0 && lt.lookup(3) < 0);
+    }
+    // Full-scan LFU must evict a recently touched cold expert instead of an older hot one.
+    {
+        MoeHostTier lt(16, 4);
+        for (int s = 0; s < 4; ++s) lt.assign(s, s);
+        lt.touch(0);   // key 0 is now MRU; LRU would evict key 1
+        lt.seed_freq(0, 50);
+        lt.seed_freq(1, 40);
+        lt.seed_freq(2, 2);
+        lt.seed_freq(3, 1);
+        const int vs = lt.take_victim_exclusive(1, 0, [](int) { return false; });
+        CHECK(vs >= 0 && lt.lookup(0) >= 0 && lt.lookup(1) >= 0 && lt.lookup(3) < 0);
+    }
     std::puts("host tier: model match over 20000 ops, invariants hold");
 }
 
@@ -159,11 +185,19 @@ static Shard make_shard(const std::string& dir, int L, int E, std::vector<size_t
     return s;
 }
 
+static std::vector<uint8_t*> g_heap_blocks;
+
 static uint8_t* heap_alloc(size_t n) {
     void* p = nullptr;
     CHECK(posix_memalign(&p, kMoeIoAlign, n) == 0);
     std::memset(p, 0xA5, n);
+    g_heap_blocks.push_back(static_cast<uint8_t*>(p));
     return static_cast<uint8_t*>(p);
+}
+
+static void heap_free_all() {
+    for (uint8_t* p : g_heap_blocks) std::free(p);
+    g_heap_blocks.clear();
 }
 
 struct ImportedAllocMock {
@@ -969,6 +1003,7 @@ int main() {
     test_prefill_warm_fill(dir);
     test_bad_alloc_partial_admission_rollback(dir);
     test_imported_host_lifecycle(dir);
+    heap_free_all();
     std::puts("MOE-TIERS-PASS");
     return 0;
 }
