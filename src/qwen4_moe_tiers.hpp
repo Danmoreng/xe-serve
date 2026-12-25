@@ -1073,7 +1073,7 @@ private:
         const MoeColdRow& row = cold_[0][0];
         const uint64_t off = row.base_off;
         const size_t skew = (size_t)(off % kMoeIoAlign), len = moe_align_up(skew + row.per_expert);
-        auto probe_heap = [&](const std::string& bnote) -> bool {
+        auto probe_heap = [&]() -> bool {
             void* raw = nullptr;
             if (posix_memalign(&raw, kMoeIoAlign, len) != 0 || !raw) throw std::runtime_error("posix_memalign failed");
             std::unique_ptr<void, decltype(&xe_aligned_free)> heap(raw, &xe_aligned_free);
@@ -1082,19 +1082,26 @@ private:
             if (m >= (ssize_t)(skew + row.per_expert)) {
                 if (expect && std::memcmp(static_cast<uint8_t*>(heap.get()) + skew, expect, row.per_expert) != 0)
                     throw std::runtime_error("Fail-closed: O_DIRECT probe read different bytes than the mapped file");
-                mode_ = MoeIoMode::Bounce; note_ = bnote; return true;
+                return true;
             }
             if (m < 0 && errno != EFAULT && errno != EINVAL)
                 throw std::runtime_error(std::string("Fail-closed: O_DIRECT probe read failed: ") + std::strerror(errno));
             return false;
         };
-        // Direct O_DIRECT + io_uring is the fast primary path whenever the slot is 4 KiB aligned.
-        // Slot #9 on 1x B70 Qwen4 3-tier: Direct 61.46 tok/s / 2,071 prefill vs bounce 55.36 / 1,397.
-        // Bounce only when Direct is refused, the caller asked to avoid GPU-host Direct, or a later
-        // job destination is unaligned (add_job). Rollback: XE_MOE_IO_MODE=bounce.
+        // Direct aligned-slot reads are the fast primary path. Bounce only when the caller asked
+        // to avoid GPU-host Direct, or a later job destination is unaligned (add_job).
+        // zeMemAllocHost can refuse O_DIRECT with EFAULT even when the filesystem supports it;
+        // io_uring / pread then fall back to a buffered read into the aligned slot (no memcpy).
+        // Slot #9 forced Direct recovered 61.46 tok/s / 2,071 prefill vs bounce 55.36 / 1,397.
+        // Rollback: XE_MOE_IO_MODE=bounce.
+        const bool heap_direct = probe_heap();
         if (avoid_direct_to_gpu_host_) {
-            if (!probe_heap("O_DIRECT via aligned anonymous host staging")) {
-                mode_ = MoeIoMode::Buffered; note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
+            if (heap_direct) {
+                mode_ = MoeIoMode::Bounce;
+                note_ = "O_DIRECT via aligned anonymous host staging";
+            } else {
+                mode_ = MoeIoMode::Buffered;
+                note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
             }
             return;
         }
@@ -1109,7 +1116,11 @@ private:
         }
         const int err = n < 0 ? errno : 0;
         if (n < 0 && err != EFAULT && err != EINVAL) throw std::runtime_error(std::string("Fail-closed: O_DIRECT probe read failed: ") + std::strerror(err));
-        if (probe_heap(std::string("O_DIRECT into pinned memory failed (") + (n < 0 ? std::strerror(err) : "short read") + "); aligned heap buffer + memcpy")) return;
+        if (heap_direct) {
+            mode_ = MoeIoMode::Direct;
+            note_ = std::string("aligned slot reads; pinned O_DIRECT refused (") + (n < 0 ? std::strerror(err) : "short read") + "), buffered fallback into slot";
+            return;
+        }
         mode_ = MoeIoMode::Buffered; note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
     }
 };
