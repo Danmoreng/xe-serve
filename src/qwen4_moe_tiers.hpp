@@ -950,9 +950,11 @@ private:
         // Buffered and bounce unpacked reads already land at the aligned region start.
         if (!unpacked_aligned_slots() || base == nullptr || mode_ != MoeIoMode::Direct) return;
         for (size_t t = 0; t < cold_[layer].size(); ++t) {
+            uint8_t* region = base + roff_[layer][t];
+            if ((reinterpret_cast<uintptr_t>(region) % kMoeIoAlign) != 0) continue;  // unaligned dest bounced land_aligned
             const size_t skew = skew_of(layer, e, (int)t);
             if (skew == 0) continue;
-            std::memmove(base + roff_[layer][t], base + roff_[layer][t] + skew, cold_[layer][t].per_expert);
+            std::memmove(region, region + skew, cold_[layer][t].per_expert);
         }
     }
     void compact_completed_jobs(const MoeReadJobDesc* jobs, size_t n) const {
@@ -988,7 +990,10 @@ private:
             j.skew = 0; j.direct = false; j.drop_cache = true;
         } else {
             j.fd = fd_dir_[row.file_idx]; j.off = off - skew; j.len = moe_align_up(skew + row.per_expert);
-            if (mode == MoeIoMode::Direct) j.dst = region;
+            const bool dest_aligned = (reinterpret_cast<uintptr_t>(region) % kMoeIoAlign) == 0;
+            // Direct stays the fast path whenever the destination is 4 KiB aligned. Bounce only
+            // when the store is in bounce mode or this tensor region is genuinely unaligned.
+            if (mode == MoeIoMode::Direct && dest_aligned) j.dst = region;
             else {
                 j.copy_to = region;
                 j.land_aligned = unpacked_aligned_slots();
@@ -1083,17 +1088,17 @@ private:
                 throw std::runtime_error(std::string("Fail-closed: O_DIRECT probe read failed: ") + std::strerror(errno));
             return false;
         };
-        // Non-imported destinations are either CPU-test anonymous heap or zeMemAllocHost USM. O_DIRECT into
-        // zeMemAllocHost serializes on the Xe GTT (measured ~4x slower than anonymous bounce on Battlemage), so the
-        // default for every non-imported store is Bounce. Imported host keeps the zero-bounce Direct path.
-        // Rollback: XE_MOE_IO_MODE=direct.
-        if (avoid_direct_to_gpu_host_ || !using_imported_host_) {
+        // Direct O_DIRECT + io_uring is the fast primary path whenever the slot is 4 KiB aligned.
+        // Slot #9 on 1x B70 Qwen4 3-tier: Direct 61.46 tok/s / 2,071 prefill vs bounce 55.36 / 1,397.
+        // Bounce only when Direct is refused, the caller asked to avoid GPU-host Direct, or a later
+        // job destination is unaligned (add_job). Rollback: XE_MOE_IO_MODE=bounce.
+        if (avoid_direct_to_gpu_host_) {
             if (!probe_heap("O_DIRECT via aligned anonymous host staging")) {
                 mode_ = MoeIoMode::Buffered; note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
             }
             return;
         }
-        uint8_t* scratch = ring_;   // imported host, 4 KiB aligned, unused until the first prefill; len <= slot_bytes_
+        uint8_t* scratch = ring_;   // 4 KiB aligned, unused until the first prefill; len <= slot_bytes_
         ssize_t n = -1;
         do { n = ::pread(fd_dir_[row.file_idx], scratch, len, (off_t)(off - skew)); } while (n < 0 && errno == EINTR);
         if (n >= (ssize_t)(skew + row.per_expert)) {

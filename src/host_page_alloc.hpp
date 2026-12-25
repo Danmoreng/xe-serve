@@ -20,7 +20,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <new>
@@ -32,6 +34,36 @@
 #endif
 
 namespace xe2 {
+
+inline constexpr std::size_t kXeHugePage = 2u << 20;
+
+// THP must be [always] or [madvise]; [never] makes MADV_HUGEPAGE a no-op.
+inline bool xe_thp_madvise_enabled() {
+    static const bool on = [] {
+        FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
+        if (!f) return false;
+        char buf[128] = {};
+        const bool ok = std::fgets(buf, sizeof buf, f) != nullptr;
+        std::fclose(f);
+        if (!ok) return false;
+        return std::strstr(buf, "[never]") == nullptr;
+    }();
+    return on;
+}
+
+inline std::size_t xe_hugepage_map_bytes(std::size_t bytes) {
+    if (bytes >= kXeHugePage && xe_thp_madvise_enabled()) {
+        return (bytes + kXeHugePage - 1) & ~(kXeHugePage - 1);
+    }
+    return bytes;
+}
+
+inline void xe_advise_hugepage(void* p, std::size_t map_bytes) {
+    if (!p || map_bytes < kXeHugePage || !xe_thp_madvise_enabled()) return;
+    if ((reinterpret_cast<std::uintptr_t>(p) % kXeHugePage) != 0) return;
+    if ((map_bytes % kXeHugePage) != 0) return;
+    (void)::madvise(p, map_bytes, MADV_HUGEPAGE);
+}
 
 // Slab-backed anonymous mmap pool for page-aligned buffers <= 512 KiB.
 // Avoids Linux vm.max_map_count (65,530) exhaustion and per-block mmap/munmap TLB shootdowns
@@ -69,9 +101,10 @@ public:
         if (bytes == 0) return nullptr;
         const int cls = size_class(bytes);
         if (cls < 0) {
-            void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            const std::size_t map_bytes = xe_hugepage_map_bytes(bytes);
+            void* p = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED) throw std::bad_alloc();
-            if (bytes >= (2u << 20)) (void)::madvise(p, bytes, MADV_HUGEPAGE);
+            xe_advise_hugepage(p, map_bytes);
             return p;
         }
         const std::size_t slot_bytes = class_slot_bytes(cls);
@@ -80,7 +113,8 @@ public:
         if (bucket.free_slots.empty()) {
             void* base = ::mmap(nullptr, kSlabBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (base == MAP_FAILED) throw std::bad_alloc();
-            (void)::madvise(base, kSlabBytes, MADV_HUGEPAGE);
+            // Slabs recycle 4 KiB–512 KiB slots with MADV_DONTNEED. A collapsed 2 MiB THP would keep
+            // RSS until every slot in that huge page is free, so slabs stay on 4 KiB pages.
             const std::size_t n_slots = kSlabBytes / slot_bytes;
             Slab* slab = new Slab{base, cls, 0, n_slots};
             slabs_.emplace(reinterpret_cast<uintptr_t>(base), slab);
@@ -100,7 +134,7 @@ public:
         if (p == nullptr || bytes == 0) return;
         const int cls = size_class(bytes);
         if (cls < 0) {
-            ::munmap(p, bytes);
+            ::munmap(p, xe_hugepage_map_bytes(bytes));
             return;
         }
         const std::size_t slot_bytes = class_slot_bytes(cls);

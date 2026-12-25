@@ -244,7 +244,7 @@ static void test_iouring_parity_and_fallback(const std::string& dir) {
         TrackedPool pool;
         MoeTierStore st(8, tsh.cold, {tsh.path}, 8, 4, [&](size_t n) { return pool.alloc(n); },
                         tsh.bytes.data() + tsh.cold[0][0].base_off, 2, nullptr, nullptr, nullptr, {}, true, false);
-        CHECK(st.mode() == (shm_direct ? MoeIoMode::Bounce : MoeIoMode::Buffered));
+        CHECK(st.mode() == (shm_direct ? MoeIoMode::Direct : MoeIoMode::Buffered));
         std::vector<const uint8_t*> out((size_t)tsh.T);
         const int e = 3;
         st.resolve_decode(1, &e, 1, out.data());
@@ -373,7 +373,7 @@ static void test_pre_cold_predictor_and_ingest(const std::string& dir) {
         TrackedPool pool2;
         MoeTierStore st2(E, ush.cold, {ush.path}, 8, 4, [&](size_t n) { return pool2.alloc(n); },
                          ush.bytes.data() + ush.cold[0][0].base_off, 2, nullptr, nullptr, nullptr, {}, true, false);
-        CHECK(st2.mode() == (fs_o_direct_ok(ush.path) ? MoeIoMode::Bounce : MoeIoMode::Buffered));
+        CHECK(st2.mode() == (fs_o_direct_ok(ush.path) ? MoeIoMode::Direct : MoeIoMode::Buffered));
         MoePreColdStage stg2;
         stg2.init(4, st2.slot_bytes());
         stg2.target_layer = 1;

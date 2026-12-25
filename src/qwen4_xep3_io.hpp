@@ -68,13 +68,15 @@ struct AlignedBuf {
         reset();
         const size_t aligned = static_cast<size_t>(xep3_align_up(std::max<size_t>(bytes, kXep3Align)));
         void* raw = nullptr;
-        const int rc = ::posix_memalign(&raw, kXep3Align, aligned);
+        const size_t align = (aligned >= kXeHugePage && xe_thp_madvise_enabled()) ? kXeHugePage : kXep3Align;
+        const size_t map_bytes = xe_hugepage_map_bytes(aligned);
+        const int rc = ::posix_memalign(&raw, align, map_bytes);
         if (rc != 0 || !raw) {
             throw std::bad_alloc();
         }
         ptr = static_cast<uint8_t*>(raw);
-        cap = aligned;
-        if (aligned >= (2u << 20)) (void)::madvise(ptr, aligned, MADV_HUGEPAGE);
+        cap = map_bytes;
+        xe_advise_hugepage(ptr, cap);
     }
 };
 

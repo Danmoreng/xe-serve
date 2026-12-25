@@ -310,18 +310,28 @@ static void test_probe_and_failures(const std::string& dir) {
     {
         MoeTierStore st(8, sh.cold, {sh.path}, 4, 4, heap_alloc, sh.bytes.data() + sh.cold[0][0].base_off, 2);
         std::printf("  probe chose %s: %s\n", moe_io_mode_name(st.mode()), st.mode_note().c_str());
-        CHECK(st.mode() == (o_direct_ok(sh.path) ? MoeIoMode::Bounce : MoeIoMode::Buffered));
+        CHECK(st.mode() == (o_direct_ok(sh.path) ? MoeIoMode::Direct : MoeIoMode::Buffered));
     }
     std::remove(sh.path.c_str());
     Shard un = make_shard(dir, 2, 8, {4096, 8192}, 777, false);
     {
         const bool direct = o_direct_ok(un.path);
         MoeTierStore st(8, un.cold, {un.path}, 4, 4, heap_alloc, un.bytes.data() + un.cold[0][0].base_off, 2);
-        CHECK(st.mode() == (direct ? MoeIoMode::Bounce : MoeIoMode::Buffered));   // unaligned rows no longer force buffered mode
+        CHECK(st.mode() == (direct ? MoeIoMode::Direct : MoeIoMode::Buffered));   // unaligned rows keep Direct; dest bounce is per-job
         const int ex[1] = {5};
         std::vector<const uint8_t*> out((size_t)un.T);
         st.resolve_decode(1, ex, 1, out.data());
         check_expert(un, 1, ex[0], out.data());
+        if (direct) {
+            uint8_t* aligned = heap_alloc(st.slot_bytes() + 1);
+            std::vector<MoeReadJobDesc> jobs;
+            st.fill_read_jobs(1, 5, aligned, jobs);
+            CHECK(!jobs.empty() && jobs[0].dst == aligned && jobs[0].copy_to == nullptr);
+            jobs.clear();
+            st.fill_read_jobs(1, 5, aligned + 1, jobs);   // genuinely unaligned dest: bounce, keep Direct mode
+            CHECK(!jobs.empty() && jobs[0].dst == nullptr && jobs[0].copy_to == aligned + 1);
+            CHECK(st.mode() == MoeIoMode::Direct);
+        }
         if (!direct) CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "direct"); }));
     }
     CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "nonsense"); }));

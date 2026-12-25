@@ -96,7 +96,7 @@ Experts live in VRAM slots, then pinned host slots (full-scan LFU, LRU rollback 
 4. Upload on the copy engine (`h2d_bcs`) with events, so compute runs during the upload.
 5. Touch every page of the pinned buffers at load, not on the first miss.
 
-Check the `[moe-cache] tiers:` startup line when you quantize a new MoE. Unpacked slots keep every tensor at a 4 KiB-aligned region start after the aligned `O_DIRECT` read, so a per-expert size that is not a multiple of 4096 no longer forces buffered reads. Non-imported host tiers default to anonymous bounce staging: `O_DIRECT` into `zeMemAllocHost` serializes on the Xe GTT. Bounce copies land unpacked experts at the aligned region start. Exclusive Tier-2 victims use full-scan LFU. Rollback: `XE_MOE_IO_MODE=direct`, `XE_MOE_HOST_LRU=1`.
+Check the `[moe-cache] tiers:` startup line when you quantize a new MoE. Unpacked slots keep every tensor at a 4 KiB-aligned region start after the aligned `O_DIRECT` read, so a per-expert size that is not a multiple of 4096 no longer forces buffered reads. Aligned destinations stay on Direct `O_DIRECT` + `io_uring`. Bounce staging runs only when Direct is refused or a tensor region is genuinely unaligned. Bounce copies land unpacked experts at the aligned region start. Exclusive Tier-2 victims use full-scan LFU. Rollback: `XE_MOE_IO_MODE=bounce`, `XE_MOE_HOST_LRU=1`.
 
 ## Replay recorded command lists
 
