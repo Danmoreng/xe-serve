@@ -9183,6 +9183,33 @@ kernel void mg_nvfp4_dp_gemm_bf16_sm(
 //   - mg_gqa_splitkv_q4_xmx_r16_meta_d128(WGS=512, Q4 Global KV, 16 rows/WG, linear & tree anc_mask)
 // ============================================================================================================
 
+inline int mgx_kth_bit(uint mask, int k) {
+    for (int i = 0; i < k; ++i) mask &= (mask - 1u);
+    return mask ? (int)ctz(mask) : -1;
+}
+
+inline mgx_q4_raw mgx_q4_gather(
+    const global uchar* q4, const global half* scale, const global half* off,
+    const int x16, const int hk, const int H_kv, const int phys
+) {
+    mgx_q4_raw r;
+    if (phys >= 0) {
+        const global uint* qp = (const global uint*)(q4 + ((size_t)phys * (size_t)H_kv + (size_t)hk) * 64ULL + (size_t)(x16 * 8));
+        r.d0 = qp[0];
+        r.d1 = qp[1];
+        const size_t so = ((size_t)phys * (size_t)H_kv + (size_t)hk) * 4ULL + (size_t)(x16 >> 1);
+        const float sc = (float)scale[so];
+        r.sc = sc;
+        r.bi = (float)off[so] * sc;
+    } else {
+        r.d0 = 0u;
+        r.d1 = 0u;
+        r.sc = 0.0f;
+        r.bi = 0.0f;
+    }
+    return r;
+}
+
 inline uint mgx_tile_mask_meta(
     const int lane, const int t0, const int k_end,
     const int pos0, const int m0, const int q_cnt, const int swa_window,
@@ -9259,14 +9286,18 @@ void mgx_bf16_splitkv_meta(
     const int k_end     = pos0 + min(M, m_wg + wg_rows);
     const int t_lo      = k_start_f >> 4;
     const int t_hi      = (k_end - 1) >> 4;
+    const int t_split   = pos0 >> 4;
+    const int t_loop_hi = is_tree ? (t_split - 1) : t_hi;
     const int a0        = t_lo + (((sp - t_lo) % n_splits) + n_splits) % n_splits;
-    const int n_tiles   = (a0 <= t_hi) ? ((t_hi - a0) / n_splits + 1) : 0;
+    const int n_tiles   = (a0 <= t_loop_hi) ? ((t_loop_hi - a0) / n_splits + 1) : 0;
+    const int t_tail0   = t_split + (((sp - t_split) % n_splits) + n_splits) % n_splits;
+    const int has_tail  = is_tree && (t_tail0 <= t_hi);
     const uint inv_rows = (0xFFu << q_cnt) & 0xFFu;
     const int max_depth = M - 1;
 
     short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
     short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
-    if (hvalid && n_tiles > 0) {
+    if (hvalid && (n_tiles > 0 || has_tail)) {
         #define MGXM_LOAD_Q_ROW(R) if ((R) < q_cnt) { \
             const ushort8 _nv = intel_sub_group_block_read_us8(Q + ((size_t)(m0 + (R)) * (size_t)H_q + (size_t)hq) * 128ULL); \
             q0.s##R = (short)_nv.s0; q1.s##R = (short)_nv.s1; q2.s##R = (short)_nv.s2; q3.s##R = (short)_nv.s3; \
@@ -9359,6 +9390,95 @@ void mgx_bf16_splitkv_meta(
     #undef MGXM_FETCH
     #undef MGXM_OWN
     #undef MGXM_T0
+
+    if (has_tail) {
+        const int x16 = sgl & 7;
+        for (int t_tail = t_tail0; t_tail <= t_hi; t_tail += n_splits) {
+            const int t0_tail = t_tail << 4;
+            for (int r = 0; r < 8; ++r) {
+                barrier(CLK_LOCAL_MEM_FENCE);
+                const int gm = m0 + r;
+                const int d_r = (r < q_cnt) ? step_meta[2 + gm] : -1;
+                const int pos_r = pos0 + d_r;
+                const bool row_live = (r < q_cnt) && (pos_r >= t0_tail);
+                const int log_pos = t0_tail + lane;
+                const bool ok = row_live && (log_pos <= pos_r) &&
+                                (swa_window <= 0 || log_pos > pos_r - swa_window);
+                if (row_live) {
+                    int phys = -1;
+                    if (ok) {
+                        if (log_pos < pos0) {
+                            phys = log_pos;
+                        } else {
+                            const int node = mgx_kth_bit((uint)step_meta[34 + gm], log_pos - pos0);
+                            if (node >= 0) phys = pos0 + node;
+                        }
+                    }
+                    const int sl = (phys >= 0) ? ((ring_cap > 0) ? (phys % ring_cap) : phys) : -1;
+                    if (is_k) {
+                        uint8 kt = (uint8)(0u);
+                        if (sl >= 0) {
+                            const global uint* kp = (const global uint*)(K_cache + ((size_t)sl * (size_t)H_kv + (size_t)hk) * 128ULL + (size_t)(x16 * 16));
+                            kt = vload8(0, kp);
+                        }
+                        intel_sub_group_block_write8(k_slm + mine * MGX_KT + x16 * 128, kt);
+                    } else {
+                        uint8 vt = (uint8)(0u);
+                        #define MGXM_TV2(P) { \
+                            const int _s0 = sub_group_broadcast(sl, 2 * (P)); \
+                            const int _s1 = sub_group_broadcast(sl, 2 * (P) + 1); \
+                            const ushort _v0 = (_s0 >= 0) ? V_cache[((size_t)_s0 * (size_t)H_kv + (size_t)hk) * 128ULL + (size_t)(x16 * 16 + lane)] : (ushort)0; \
+                            const ushort _v1 = (_s1 >= 0) ? V_cache[((size_t)_s1 * (size_t)H_kv + (size_t)hk) * 128ULL + (size_t)(x16 * 16 + lane)] : (ushort)0; \
+                            vt.s##P = (uint)_v0 | ((uint)_v1 << 16); \
+                        }
+                        MGXM_TV2(0) MGXM_TV2(1) MGXM_TV2(2) MGXM_TV2(3)
+                        MGXM_TV2(4) MGXM_TV2(5) MGXM_TV2(6) MGXM_TV2(7)
+                        #undef MGXM_TV2
+                        intel_sub_group_block_write8(v_slm + mine * MGX_VT + x16 * 128, vt);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (hvalid && row_live) {
+                    const uint am = ok ? (1u << r) : 0u;
+                    float8 sc = (float8)(0.0f);
+                    local const uint* kb = k_slm + mine * MGX_KT;
+                    #define MGXM_TQK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
+                    MGXM_TQK(0) MGXM_TQK(1) MGXM_TQK(2) MGXM_TQK(3) MGXM_TQK(4) MGXM_TQK(5) MGXM_TQK(6) MGXM_TQK(7)
+                    #undef MGXM_TQK
+                    sc *= qk_scale;
+                    #define MGXM_TMASK(R) sc.s##R = ((am >> (R)) & 1u) ? sc.s##R : -1e30f;
+                    MGXM_TMASK(0) MGXM_TMASK(1) MGXM_TMASK(2) MGXM_TMASK(3)
+                    MGXM_TMASK(4) MGXM_TMASK(5) MGXM_TMASK(6) MGXM_TMASK(7)
+                    #undef MGXM_TMASK
+                    const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                                    (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+                    if (sub_group_ballot(inc != 0).x != 0u) {
+                        float8 nm;
+                        nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+                        nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+                        nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+                        nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+                        const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
+                        m_max = nm;
+                        o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+                        o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+                        lp *= al;
+                    }
+                    const float8 p = native_exp2(sc - m_max);
+                    lp += p;
+                    const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
+                    const short8 pb = as_short8(ph);
+                    const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
+                    local const uint* vb_ = v_slm + mine * MGX_VT;
+                    #define MGXM_TPV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
+                        o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
+                        o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
+                    MGXM_TPV(0) MGXM_TPV(1) MGXM_TPV(2) MGXM_TPV(3) MGXM_TPV(4) MGXM_TPV(5) MGXM_TPV(6) MGXM_TPV(7)
+                    #undef MGXM_TPV
+                }
+            }
+        }
+    }
 
     if (hvalid) {
         #define MGXM_STORE_PART(R) if ((R) < q_cnt) { \
@@ -9606,17 +9726,21 @@ void mgx_q4_splitkv_meta(
     const int hq    = hk * gqa_n + (sg & 15);
     const float qk_scale = attn_scale * MG_LOG2E;
 
-    const int pos0    = step_meta[0];
-    const int is_tree = step_meta[1];
-    const int k_end   = pos0 + min(M, m_wg + wg_rows);
-    const int t_hi    = (k_end - 1) >> 4;
-    const int a0      = sp;
-    const int n_tiles = (a0 <= t_hi) ? ((t_hi - a0) / n_splits + 1) : 0;
+    const int pos0      = step_meta[0];
+    const int is_tree   = step_meta[1];
+    const int k_end     = pos0 + min(M, m_wg + wg_rows);
+    const int t_hi      = (k_end - 1) >> 4;
+    const int t_split   = pos0 >> 4;
+    const int t_loop_hi = is_tree ? (t_split - 1) : t_hi;
+    const int a0        = sp;
+    const int n_tiles   = (a0 <= t_loop_hi) ? ((t_loop_hi - a0) / n_splits + 1) : 0;
+    const int t_tail0   = t_split + (((sp - t_split) % n_splits) + n_splits) % n_splits;
+    const int has_tail  = is_tree && (t_tail0 <= t_hi);
     const uint inv_rows = (0xFFu << q_cnt) & 0xFFu;
 
     short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
     short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
-    if (hvalid && n_tiles > 0) {
+    if (hvalid && (n_tiles > 0 || has_tail)) {
         #define MGXQM_LOAD_Q_ROW(R) if ((R) < q_cnt) { \
             const ushort8 _nv = intel_sub_group_block_read_us8(Q + ((size_t)(m0 + (R)) * (size_t)H_q + (size_t)hq) * 128ULL); \
             q0.s##R = (short)_nv.s0; q1.s##R = (short)_nv.s1; q2.s##R = (short)_nv.s2; q3.s##R = (short)_nv.s3; \
@@ -9696,6 +9820,75 @@ void mgx_q4_splitkv_meta(
     #undef MGXQM_FETCH
     #undef MGXQM_OWN
     #undef MGXQM_T0
+
+    if (has_tail) {
+        for (int t_tail = t_tail0; t_tail <= t_hi; t_tail += n_splits) {
+            const int t0_tail = t_tail << 4;
+            for (int r = 0; r < 8; ++r) {
+                barrier(CLK_LOCAL_MEM_FENCE);
+                const int gm = m0 + r;
+                const int d_r = (r < q_cnt) ? step_meta[2 + gm] : -1;
+                const int pos_r = pos0 + d_r;
+                const bool row_live = (r < q_cnt) && (pos_r >= t0_tail);
+                const int log_pos = t0_tail + lane;
+                const bool ok = row_live && (log_pos <= pos_r);
+                if (row_live) {
+                    int phys = -1;
+                    if (ok) {
+                        if (log_pos < pos0) {
+                            phys = log_pos;
+                        } else {
+                            const int node = mgx_kth_bit((uint)step_meta[34 + gm], log_pos - pos0);
+                            if (node >= 0) phys = pos0 + node;
+                        }
+                    }
+                    if (is_k) {
+                        const mgx_q4_raw rt = mgx_q4_gather(K_q4, K_sc, K_off, x16, hk, H_kv, phys);
+                        intel_sub_group_block_write8(k_slm + mine * MGX_KT + x16 * 128, mgx_q4_k_tile(rt));
+                    } else {
+                        const mgx_q4_raw rt = mgx_q4_gather(V_q4, V_sc, V_off, x16, hk, H_kv, phys);
+                        intel_sub_group_block_write8(v_slm + mine * MGX_VT + x16 * 128, mgx_q4_v_tile(rt, lane));
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (hvalid && row_live) {
+                    const uint am = ok ? (1u << r) : 0u;
+                    float8 sc = (float8)(0.0f);
+                    local const uint* kb = k_slm + mine * MGX_KT;
+                    #define MGXQM_TQK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
+                    MGXQM_TQK(0) MGXQM_TQK(1) MGXQM_TQK(2) MGXQM_TQK(3) MGXQM_TQK(4) MGXQM_TQK(5) MGXQM_TQK(6) MGXQM_TQK(7)
+                    #undef MGXQM_TQK
+                    sc *= qk_scale;
+                    #define MGXQM_TMASK(R) sc.s##R = ((am >> (R)) & 1u) ? sc.s##R : -1e30f;
+                    MGXQM_TMASK(0) MGXQM_TMASK(1) MGXQM_TMASK(2) MGXQM_TMASK(3)
+                    MGXQM_TMASK(4) MGXQM_TMASK(5) MGXQM_TMASK(6) MGXQM_TMASK(7)
+                    #undef MGXQM_TMASK
+                    const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                                    (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+                    if (sub_group_ballot(inc != 0).x != 0u) {
+                        float8 nm;
+                        nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+                        nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+                        nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+                        nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+                        const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
+                        m_max = nm;
+                        o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+                        o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+                        lp *= al;
+                    }
+                    const float8 p = native_exp2(sc - m_max);
+                    lp += p;
+                    const short8 ph = as_short8(convert_half8(p * 0x1.0p14f));
+                    local const uint* vb_ = v_slm + mine * MGX_VT;
+                    #define MGXQM_TPV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
+                        o##N = intel_sub_group_f16_f16_matrix_mad_k16(ph, _nvb, o##N); }
+                    MGXQM_TPV(0) MGXQM_TPV(1) MGXQM_TPV(2) MGXQM_TPV(3) MGXQM_TPV(4) MGXQM_TPV(5) MGXQM_TPV(6) MGXQM_TPV(7)
+                    #undef MGXQM_TPV
+                }
+            }
+        }
+    }
 
     if (!hvalid) return;
     o0 *= 0x1.0p-14f; o1 *= 0x1.0p-14f; o2 *= 0x1.0p-14f; o3 *= 0x1.0p-14f;
