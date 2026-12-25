@@ -7345,7 +7345,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
             const Dsv41HcMixKind mk = dsv41_pick_hc_mix(Sq, hc_split_);
             if (mk == Dsv41HcMixKind::Split) {
                 // All decode, verify and DSpark row counts (1..16): split across all 32 Xe2 cores, bit-exact.
-                static const bool use_hc_b8 = ds_parse_switch("XE_HC_BATCH", std::getenv("XE_HC_BATCH"), false);
+                static const bool use_hc_b8 = ds_parse_switch("XE_HC_BATCH", std::getenv("XE_HC_BATCH"), true);
                 bool launched_b8 = false;
                 if (use_hc_b8 && (hcH % 4 == 0)) {
                     if (auto kb8 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p1_b8")) {
@@ -7800,7 +7800,7 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     void* d_conf_out = read_conf ? buf("ds_xcol_dot", (size_t)B * 4) : nullptr;
     auto mix = [&](void* hcur, void* fn_, void* scale_, void* base_, void* pre_, void* post_, void* comb_) {
         if (hc_split_ && B > 0 && B <= kDsHcSplitMaxRows) {
-            static const bool use_hc_b8 = ds_parse_switch("XE_HC_BATCH", std::getenv("XE_HC_BATCH"), false);
+            static const bool use_hc_b8 = ds_parse_switch("XE_HC_BATCH", std::getenv("XE_HC_BATCH"), true);
             int hc_g = (int)kDsHcSplitG;
             if (use_hc_b8 && (hcH % 4 == 0)) {
                 if (auto kb8 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p1_b8")) {

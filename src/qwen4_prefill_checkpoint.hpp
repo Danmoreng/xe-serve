@@ -7,6 +7,14 @@
 
 namespace xe2 {
 
+// Mid-prefill ladder snapshots serialise on the single pending-snapshot buffer; above this many
+// prefix tokens their host copy costs more latency than they save on a cold single-card launch,
+// so long prompts keep live-slot reuse plus the end-of-prompt snapshot only.
+inline constexpr int kMaxMidPromptSnapshotTokens = 16384;
+inline bool q4_allow_midprompt_snapshot(int take_tokens) {
+    return take_tokens > 0 && take_tokens <= kMaxMidPromptSnapshotTokens;
+}
+
 // End-of-prompt snapshot of a request without a Tier-2 system boundary. The target and the optional
 // drafter must agree on the snapshot position when it is taken.
 class Q4PrefillCheckpoint {
