@@ -10358,6 +10358,19 @@ kernel void qwen4_qkv_gate_norm_mrope_store_i8(
     }
 }
 
+// block_read2 returns uint[lane] and uint[lane+16], not contiguous char8[lane] bytes.
+inline char8 q4_i8_char8_from_br2(uint2 packed, int lane) {
+    const uint i0 = (uint)(lane & 7) * 2u;
+    const uint i1 = i0 + 1u;
+    const uint s0a = intel_sub_group_shuffle(packed.s0, i0);
+    const uint s0b = intel_sub_group_shuffle(packed.s0, i1);
+    const uint s1a = intel_sub_group_shuffle(packed.s1, i0);
+    const uint s1b = intel_sub_group_shuffle(packed.s1, i1);
+    const uint lo = lane < 8 ? s0a : s1a;
+    const uint hi = lane < 8 ? s0b : s1b;
+    return as_char8((uint2)(lo, hi));
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_attn_gqa_i8_d256(
     global const ushort* restrict q_in,
@@ -10432,13 +10445,13 @@ kernel void qwen4_attn_gqa_i8_d256(
     for (int t = s0; t < s1; ++t) {
         int slot = (ring_cap > 0) ? (t % ring_cap) : t;
         long kv_off = ((long)slot * Hkv + hkv) * D;
-        global const char8* kptr = (global const char8*)(k_cache + kv_off);
-        global const char8* vptr = (global const char8*)(v_cache + kv_off);
+        global const uint* kbase = (global const uint*)(k_cache + kv_off);
+        global const uint* vbase = (global const uint*)(v_cache + kv_off);
         // Issue K, V, and scales together so V cache fetch overlaps dot/reduce/exp2!
-        const char8 k0_c = kptr[lane];
-        const char8 k1_c = kptr[16 + lane];
-        const char8 v0_c = vptr[lane];
-        const char8 v1_c = vptr[16 + lane];
+        const char8 k0_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(kbase), lane);
+        const char8 k1_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(kbase + 32), lane);
+        const char8 v0_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(vbase), lane);
+        const char8 v1_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(vbase + 32), lane);
         float ks = k_scale[(long)slot * Hkv + hkv];
         float vs = v_scale[(long)slot * Hkv + hkv];
         const float8 kf0 = convert_float8(k0_c);

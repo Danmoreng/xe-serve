@@ -434,6 +434,21 @@ static bool prefill_aborted(const SessionIO& io, int pos, int n_prompt,
     return true;
 }
 
+// Drain any in-flight Qwen4 prefix snapshot before the next request can overwrite KV, then drop live
+// reuse of the cancelled prompt. Completed chunk snapshots may still be stored; a torn D2H is not.
+template <typename EngineT>
+static void q4_abort_prefill_cleanup(EngineT& engine, xe2::Q4LiveSlotState* live_state) {
+    if constexpr (requires { engine.flush_async_prefix_entry(); }) {
+        try {
+            engine.flush_async_prefix_entry();
+        } catch (...) {
+            if constexpr (requires { engine.cancel_async_prefix_entry(); })
+                engine.cancel_async_prefix_entry();
+        }
+    }
+    if (live_state) live_state->invalidate();
+}
+
 using SimpleLivePrefixState = xe2::core::LivePrefixState;
 using Qwen3LineageCache = xe2::LineagePrefixCache<xe2::Qwen3GdnSnapshot>;
 
@@ -6008,6 +6023,7 @@ static int run_qwen4_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    q4_abort_prefill_cleanup(engine, nullptr);  // drain a prior cancelled capture before restore/reset
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys, engine.gdn_state_dtype()) : 0;
         const bool paged_kv = xe2::q4_engine_paged_kv(engine);
@@ -6116,7 +6132,10 @@ static int run_qwen4_session(EngineT& engine,
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens, image_keys);
     const bool pc_snapshots_active = pc_on && (prefix_cache->max_bytes() > 0);
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            q4_abort_prefill_cleanup(engine, live_state);
+            return 0;
+        }
         if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_snapshots_active) {
             const int lm_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
             const bool lm_want_lm = !use_mtp;
@@ -6131,7 +6150,10 @@ static int run_qwen4_session(EngineT& engine,
                                                      io.abort_probe, /*feed_mtp=*/use_mtp)
                 : 0;
             if (lm_done > 0) pos += lm_done;
-            if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+            if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+                q4_abort_prefill_cleanup(engine, live_state);
+                return 0;
+            }
             if (lm_done > 0) {
                 if (pos < n_prompt) continue;
                 if (!dump_logits_path.empty()) {
@@ -6188,6 +6210,7 @@ static int run_qwen4_session(EngineT& engine,
                         io.abort_probe, /*feed_mtp=*/use_mtp);
                     if (pp_done < 0) {
                         prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens);
+                        q4_abort_prefill_cleanup(engine, live_state);
                         return 0;
                     }
                     if (pp_done > 0) {
@@ -7013,6 +7036,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    q4_abort_prefill_cleanup(engine, nullptr);  // drain a prior cancelled capture before restore/reset
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true, image_keys, engine.gdn_state_dtype()) : 0;
         auto snap = prefix_cache->find_best(prompt, false, true,
@@ -7126,7 +7150,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         df.ingest_context(p.pos0, p.n, p.r0, async_ok && defer);
     };
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            q4_abort_prefill_cleanup(engine, live_state);
+            return 0;
+        }
         int chunk = (plan.system_len > 0)
             ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
             : checkpoint.chunk_size(pos, prefill_chunk);

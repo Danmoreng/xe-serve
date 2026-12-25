@@ -1649,6 +1649,9 @@ public:
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
+    // Drop an in-flight host snapshot without putting it. Used when a prompt is cancelled mid-prefill
+    // so the next request cannot race the D2H against overwritten KV.
+    void cancel_async_prefix_entry() noexcept;
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -2265,6 +2268,7 @@ public:
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
+    void cancel_async_prefix_entry() noexcept;
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
