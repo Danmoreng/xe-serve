@@ -164,7 +164,7 @@ TARGETS = [
     # 153 = 152 + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     153, True, None),
+     156, True, None),
     # 137 = 136 (main #324) + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
@@ -296,10 +296,10 @@ TARGETS = [
     # 36 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
     #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
     #    + INT8 row pure-int32 GEMM + FP16 GEMM + INT4 g64 actq + INT4 K=64 DPAS GEMM
-    #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
+    # 45 = 36 baseline + 9 Wave-2 734 TOPS INT4xINT4 K=64 (Local=512: row/g256/g512 actq, fused SwiGLU actq, GEMM).
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     36, True, None),
+     45, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",

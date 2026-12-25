@@ -3548,6 +3548,15 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_bf16_lin_     = l0_.get_kernel(mod_q4_, "qwen4_bf16_linear");
     k_bf16_gemm_fast_ = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_fast");
     k_bf16_gemm_v2_   = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_v2");
+    k_bf16_actq_i8_   = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_actq_i8_row");
+    k_bf16_w_strip_i8_ = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_w_strip_to_i8");
+    k_i8_gemm_s8s8_   = l0_.try_get_kernel(mod_q4_, "qwen4_i8_gemm_s8s8_32x32");
+    {
+        const PrefillPrecision pp = parse_prefill_precision(std::getenv("XE_PREFILL_PRECISION"));
+        use_int8_bf16_prefill_ = (pp == PrefillPrecision::Int8 || pp == PrefillPrecision::Int4) &&
+                                 k_bf16_actq_i8_ != nullptr && k_bf16_w_strip_i8_ != nullptr &&
+                                 k_i8_gemm_s8s8_ != nullptr;
+    }
     k_bf16_gemv_m_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemv_m");
     k_router_from_lg_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_from_logits");
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");
@@ -4023,7 +4032,8 @@ void Qwen4Engine::load_exl3_kernels() {
     if (exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"))) {
         const bool dense_auto_i8 = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
         exl3_sk_.prefill = exl3_dp_load_kernels(l0_, kernel_dir_,
-                                                 dense_auto_i8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int8,
+                                                 dense_auto_i8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 ||
+                                                     exl3_prefill_dtype_ == Exl3PrefillDtype::Int4,
                                                  k_exl3_in_f16_, k_exl3_in_i8_,
                                                  exl3_prefill_dtype_ == Exl3PrefillDtype::Int4);
         exl3_dp_attach_decode128_prep(l0_, exl3_sk_.prefill, mod_exl3_128_);
@@ -5459,12 +5469,18 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     // Dense DPAS scratch. The 2*M row digit-split kernels run only for M <= 8 (2*M <= 16 rows); prefill M > 8 reads
     // M rows, so sizing max(M, 16) rows instead of 2*M reclaims M*max_lin_k bytes (64 MiB at M=8192) for expert slots/KV.
     const size_t xi8_rows = std::max<size_t>((size_t)M, 16u);
-    d_xi8_         = l0_.alloc_device(xi8_rows * (size_t)max_lin_k, 64);
+    d_xi8_bytes_   = xi8_rows * (size_t)max_lin_k;
+    d_xi8_         = l0_.alloc_device(d_xi8_bytes_, 64);
     // One FP32 scale per row. mtp_forward runs mtp_fc_hid_ over hc_count * M rows, so with MTP an M-row
     // buffer overflowed into neighbouring allocations on prefill chunks longer than M / hc_count tokens. Keep at least
     // 16 rows for the 2*M digit-split kernels at M = 8.
     sx_rows_       = std::max<size_t>(cfg_.has_mtp ? (size_t)cfg_.hc_count * (size_t)M : (size_t)M, 16u);
     d_sx_          = l0_.alloc_device((size_t)sx_rows_ * sizeof(float), 64);
+    if (use_int8_bf16_prefill_) {
+        pre_wi8_bytes_ = std::max<size_t>(8ULL << 20, 256ULL * (size_t)max_lin_k);
+        d_pre_wi8_     = l0_.alloc_device(pre_wi8_bytes_, 64);
+        d_pre_wsc_     = l0_.alloc_device(32768ULL * sizeof(float), 64);
+    }
     d_ci32_dummy_  = l0_.alloc_device(64, 64);
     if (is_exl3_) {
         const size_t max_k_moe = (size_t)std::max(H, I_moe);
@@ -7140,6 +7156,23 @@ void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, 
         l0_.launch(k_bf16_gemv_m_, (uint32_t)N, 1, 1, 64, 1, 1,
                    x, w, out, M, N, K);
     } else if (M > 8 && (K % 32) == 0) {
+        if (use_int8_bf16_prefill_ && !exact_m1 && M >= 128 && N > 512 && (K % 64) == 0 &&
+            d_xi8_ != nullptr && d_sx_ != nullptr && d_pre_wi8_ != nullptr && d_pre_wsc_ != nullptr &&
+            (size_t)M * (size_t)K <= d_xi8_bytes_ && M <= sx_rows_) {
+            l0_.launch(k_bf16_actq_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                       x, d_xi8_, d_sx_, M, K);
+            int strip_n = std::min(32768, (int)(pre_wi8_bytes_ / (size_t)K) & ~255);
+            if (strip_n < 256) strip_n = 256;
+            const uint32_t gy = (uint32_t)((M + 255) / 256);
+            for (int n_begin = 0; n_begin < N; n_begin += strip_n) {
+                const int n_cnt = std::min(strip_n, N - n_begin);
+                l0_.launch(k_bf16_w_strip_i8_, (uint32_t)n_cnt, 1u, 1u, 128u, 1u, 1u,
+                           w, d_pre_wi8_, d_pre_wsc_, n_begin, n_cnt, K);
+                l0_.launch(k_i8_gemm_s8s8_, (uint32_t)((n_cnt + 127) / 128), gy, 1u, 512u, 1u, 1u,
+                           d_xi8_, d_sx_, d_pre_wi8_, d_pre_wsc_, out, M, n_cnt, K, N, n_begin);
+            }
+            return;
+        }
         static const bool no_bf16_v2 = (std::getenv("XE_NO_BF16_V2") && std::atoi(std::getenv("XE_NO_BF16_V2")) != 0);
         if (!no_bf16_v2 && k_bf16_gemm_v2_ != nullptr && M >= 128 && N > 512) {
             // 256M x 256N (Local=512, 4 M-SGs x 8 N-SGs, 64Mx32N/SG, panel_n=8): -43.6% on large N > 512 BF16 GEMMs.
@@ -7292,6 +7325,15 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
         return;
     }
     if (lin.bits == 8) {
+        if (use_int8_bf16_prefill_ && !exact_m1 && M >= 128 && lin.N > 512 && (lin.K % 64) == 0 &&
+            d_xi8_ != nullptr && d_sx_ != nullptr &&
+            (size_t)M * (size_t)lin.K <= d_xi8_bytes_ && M <= sx_rows_) {
+            l0_.launch(k_bf16_actq_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                       x, d_xi8_, d_sx_, M, lin.K);
+            l0_.launch(k_i8_gemm_s8s8_, (uint32_t)((lin.N + 127) / 128), (uint32_t)((M + 255) / 256), 1u,
+                       512u, 1u, 1u, d_xi8_, d_sx_, lin.q_pack, lin.d_row, out, M, lin.N, lin.K, lin.N, 0);
+            return;
+        }
         l0_.launch(k_i8_gemm_fast_, (uint32_t)((lin.N + 63) / 64), (uint32_t)((M + 63) / 64), 1, 128, 1, 1,
                    x, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
         return;
@@ -7924,7 +7966,9 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     ze_kernel_handle_t k_d_i8u8     = (sd_slot < 6) ? k_exl3_moe_pre_i8u8_t256_[(size_t)sd_slot]          : nullptr;
     ze_kernel_handle_t k_d_i8u8_512 = (sd_slot < 6) ? k_exl3_moe_pre_i8u8_t512_[(size_t)sd_slot]          : nullptr;
     static const bool no_moe_t384 = env_flag_on("XE_NO_EXL3_MOE_T384");
-    const bool use_fast_raw_moe = all_f16 && !use_t32 && use_inv_perm && apply_h128 != 0 && !no_fused_moe_pre &&
+    const bool all_i8u8_bits_ok = (eg.exl3_bits2 <= 10 && eu.exl3_bits2 <= 10 && ed.exl3_bits2 <= 10);
+    const bool fast_i8u8_policy = (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16) && all_i8u8_bits_ok && !force_layer_fp16;
+    const bool use_fast_raw_moe = (all_f16 || fast_i8u8_policy) && !use_t32 && use_inv_perm && apply_h128 != 0 && !no_fused_moe_pre &&
                                   eg.K == eu.K && eg.K == H &&
                                   eg.N == I && eu.N == I && ed.K == I &&
                                   (I == 512 || I == 256) &&
@@ -7937,10 +7981,10 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     ze_kernel_handle_t k_u_i8u8_128 = (su_slot < 6) ? k_exl3_moe_pre_i8u8_t128_[(size_t)su_slot] : nullptr;
     ze_kernel_handle_t k_d_i8u8_128 = (sd_slot < 6) ? k_exl3_moe_pre_i8u8_t128_[(size_t)sd_slot] : nullptr;
     const bool use_i8u8_gen = !use_fast_raw_moe && !no_i8u8_gen && !no_i8u8_gu && !no_i8u8_dn &&
-                              !force_layer_fp16 && all_f16 && !use_t32 && use_inv_perm &&
+                              !force_layer_fp16 && (all_f16 || fast_i8u8_policy) && !use_t32 && use_inv_perm &&
                               apply_h128 != 0 && !no_fused_moe_pre &&
                               exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 &&
-                              eg.exl3_bits2 <= 10 && eu.exl3_bits2 <= 10 && ed.exl3_bits2 <= 10 &&
+                              all_i8u8_bits_ok &&
                               eg.K == eu.K && eg.K == H && eg.N == I && eu.N == I && ed.K == I &&
                               (eg.K & 127) == 0 && (I & 127) == 0 && (ed.N & 127) == 0 &&
                               (eg.K / 128) >= 6 &&
@@ -8034,7 +8078,7 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                        P, ed.N, ed.K, E);
         }
     } else if (use_fast_raw_moe) {
-        const bool use_i8u8_gu = !no_i8u8_gu && !force_layer_fp16 && exl3_prefill_dtype_ == Exl3PrefillDtype::Auto &&
+        const bool use_i8u8_gu = !no_i8u8_gu && !force_layer_fp16 && exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 &&
                                  eg.exl3_bits2 <= 10 && eu.exl3_bits2 <= 10 &&
                                  (std::max(H, I) / 128) >= 6 &&
                                  k_exl3_moe_in_gu_pos_i8_ != nullptr &&
@@ -13596,8 +13640,9 @@ bool Qwen4Engine::try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* 
         }
         return mask;
     }();
-    if (no_cache_i8u8 || no_i8u8_gen || no_i8u8_gu || no_i8u8_dn || !all_f16 || use_t32 || no_fused_pre ||
-        exl3_prefill_dtype_ == Exl3PrefillDtype::Fp16 || rows <= 0 || nt <= 0) {
+    if (no_cache_i8u8 || no_i8u8_gen || no_i8u8_gu || no_i8u8_dn || use_t32 || no_fused_pre ||
+        exl3_prefill_dtype_ == Exl3PrefillDtype::Fp16 || rows <= 0 || nt <= 0 ||
+        (!all_f16 && exl3_prefill_dtype_ != Exl3PrefillDtype::Int8 && exl3_prefill_dtype_ != Exl3PrefillDtype::Int4)) {
         return false;
     }
     const int layer_idx = (!layers_.empty() && &lw >= layers_.data() && &lw < layers_.data() + layers_.size())
