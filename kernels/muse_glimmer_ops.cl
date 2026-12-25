@@ -9469,9 +9469,11 @@ kernel void mg_gqa_prefill_xmx_r64_h4_bc32_d128(
 //      in ascending order. A row therefore sees the same per-split tile sequence (masked tiles are exact no-ops) for any
 //      M, so M=1 and M=2..16 rows are bit-identical (serial/verify greedy parity).
 // Grid: (ceil(M / 8), H_kv, n_splits), Local: (256, 1, 1)
-__attribute__((reqd_work_group_size(256, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(MG_SG)))
-kernel void mg_gqa_splitkv_xmx_d128(
+// Shared body of the BF16 Split-KV XMX attention kernels (D=128, SWA + Global + Ring, 8 query rows/WG).
+// Used by both single-slot mg_gqa_splitkv_xmx_d128 and multi-slot mg_gqa_splitkv_batch_bf16_xmx_d128
+// so single-slot and multi-slot execute the exact same DPAS math, tile schedule, and reduction order.
+__attribute__((always_inline))
+void mgx_bf16_splitkv_attn(
     const global ushort* restrict Q,
     const global ushort* restrict K_cache,
     const global ushort* restrict V_cache,
@@ -9480,14 +9482,10 @@ kernel void mg_gqa_splitkv_xmx_d128(
     global float*        restrict part_o,
     const int M, const int H_q, const int H_kv,
     const int pos0, const int ring_cap, const int swa_window,
-    const float attn_scale, const int n_splits
+    const float attn_scale, const int n_splits,
+    const int wg_q, const int hk, const int sp,
+    local uint* k_slm, local uint* v_slm
 ) {
-    local uint k_slm[2 * MGX_KT] __attribute__((aligned(64)));
-    local uint v_slm[2 * MGX_VT] __attribute__((aligned(64)));
-
-    const int wg_q  = (int)get_group_id(0);
-    const int hk    = (int)get_group_id(1);
-    const int sp    = (int)get_group_id(2);
     const int sg    = (int)get_sub_group_id();
     const int lane  = (int)get_sub_group_local_id();
     const int gqa_n = H_q / H_kv;
@@ -9620,6 +9618,64 @@ kernel void mg_gqa_splitkv_xmx_d128(
         MGX_STORE_PART(4) MGX_STORE_PART(5) MGX_STORE_PART(6) MGX_STORE_PART(7)
         #undef MGX_STORE_PART
     }
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_gqa_splitkv_xmx_d128(
+    const global ushort* restrict Q,
+    const global ushort* restrict K_cache,
+    const global ushort* restrict V_cache,
+    global float*        restrict part_m,
+    global float*        restrict part_l,
+    global float*        restrict part_o,
+    const int M, const int H_q, const int H_kv,
+    const int pos0, const int ring_cap, const int swa_window,
+    const float attn_scale, const int n_splits
+) {
+    local uint k_slm[2 * MGX_KT] __attribute__((aligned(64)));
+    local uint v_slm[2 * MGX_VT] __attribute__((aligned(64)));
+    mgx_bf16_splitkv_attn(Q, K_cache, V_cache, part_m, part_l, part_o,
+                          M, H_q, H_kv, pos0, ring_cap, swa_window, attn_scale, n_splits,
+                          (int)get_group_id(0), (int)get_group_id(1), (int)get_group_id(2),
+                          k_slm, v_slm);
+}
+
+// 28a-batch. Multi-slot Xe2 XMX DPAS Split-KV attention (D=128, BF16 KV, SWA + Global + Ring).
+//            Each block descriptor [row0, rows, slot, pos0] (1 <= rows <= 8) owns one slot span so all rows of a
+//            slot share one KV stream and execute the exact same DPAS math & tile order as single-slot XMX.
+// Grid: (num_blocks, H_kv, n_splits), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_gqa_splitkv_batch_bf16_xmx_d128(
+    const global ushort* restrict Q,
+    const global ushort* restrict K_cache,
+    const global ushort* restrict V_cache,
+    const global int*    restrict blocks,
+    global float*        restrict part_m,
+    global float*        restrict part_l,
+    global float*        restrict part_o,
+    const int num_blocks, const int H_q, const int H_kv,
+    const ulong slot_bf16_stride, const int ring_cap, const int swa_window,
+    const float attn_scale, const int n_splits
+) {
+    const int blk = (int)get_group_id(0);
+    const int hk  = (int)get_group_id(1);
+    const int sp  = (int)get_group_id(2);
+    if (blk >= num_blocks || hk >= H_kv || sp >= n_splits) return;
+    const int row0 = blocks[blk * 4 + 0];
+    const int rows = blocks[blk * 4 + 1];
+    const int slot = blocks[blk * 4 + 2];
+    const int pos0 = blocks[blk * 4 + 3];
+    const size_t kvs   = (size_t)slot * (size_t)slot_bf16_stride;
+    const size_t q_off = (size_t)row0 * (size_t)H_q * 128ULL;
+    const size_t p_off = (size_t)row0 * (size_t)H_q * (size_t)n_splits;
+    local uint k_slm[2 * MGX_KT] __attribute__((aligned(64)));
+    local uint v_slm[2 * MGX_VT] __attribute__((aligned(64)));
+    mgx_bf16_splitkv_attn(Q + q_off, K_cache + kvs, V_cache + kvs,
+                          part_m + p_off, part_l + p_off, part_o + p_off * 128ULL,
+                          rows, H_q, H_kv, pos0, ring_cap, swa_window, attn_scale, n_splits,
+                          0, hk, sp, k_slm, v_slm);
 }
 
 // 28c. Xe2 XMX DPAS DFlash-2 bidirectional (is_causal=false) Split-KV attention for the drafter block (D=128, BF16 KV ring + block KV).
@@ -10286,6 +10342,43 @@ kernel void KNAME( \
 }
 MGX_DEFINE_SPLITKV_Q4(mg_gqa_splitkv_q4_xmx_d128, 256)
 MGX_DEFINE_SPLITKV_Q4(mg_gqa_splitkv_q4_xmx_r16_d128, 512)
+
+// 28d-batch. Multi-slot Xe2 XMX DPAS Split-KV attention over the Q4 global KV.
+//            Each block descriptor [row0, rows, slot, pos0] (1 <= rows <= 8) owns one slot span so all rows of a
+//            slot share one Q4 KV dequant stream and execute the exact same mgx_q4_attn math & tile order as 1-slot.
+// Grid: (num_blocks, H_kv, n_splits), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_gqa_splitkv_batch_q4_xmx_d128(
+    const global ushort* restrict Q,
+    const global uchar*  restrict K_q4, const global half* restrict K_sc, const global half* restrict K_off,
+    const global uchar*  restrict V_q4, const global half* restrict V_sc, const global half* restrict V_off,
+    const global int*    restrict blocks,
+    global float*        restrict part_m, global float* restrict part_l, global float* restrict part_o,
+    const int num_blocks, const int H_q, const int H_kv,
+    const ulong slot_q4_stride, const ulong slot_sc_stride,
+    const float attn_scale, const int n_splits
+) {
+    const int blk = (int)get_group_id(0);
+    const int hk  = (int)get_group_id(1);
+    const int sp  = (int)get_group_id(2);
+    if (blk >= num_blocks || hk >= H_kv || sp >= n_splits) return;
+    const int row0 = blocks[blk * 4 + 0];
+    const int rows = blocks[blk * 4 + 1];
+    const int slot = blocks[blk * 4 + 2];
+    const int pos0 = blocks[blk * 4 + 3];
+    const size_t q4s   = (size_t)slot * (size_t)slot_q4_stride;
+    const size_t scs   = (size_t)slot * (size_t)slot_sc_stride;
+    const size_t q_off = (size_t)row0 * (size_t)H_q * 128ULL;
+    const size_t p_off = (size_t)row0 * (size_t)H_q * (size_t)n_splits;
+    local uint k_slm[2 * MGX_KT] __attribute__((aligned(64)));
+    local uint v_slm[2 * MGX_VT] __attribute__((aligned(64)));
+    mgx_q4_attn(Q + q_off, K_q4 + q4s, K_sc + scs, K_off + scs,
+                V_q4 + q4s, V_sc + scs, V_off + scs,
+                0, part_m + p_off, part_l + p_off, part_o + p_off * 128ULL,
+                rows, H_q, H_kv, pos0, attn_scale, n_splits,
+                0, hk, sp, 16, k_slm, v_slm);
+}
 
 // ============================================================================================================
 // 28. Wave 4/6 (256-GRF): L2-Strip Dequant-Once XMX Prefill GEMM (0 SLM, 0 barriers, 100% coalesced scales!)

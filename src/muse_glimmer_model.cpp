@@ -1163,6 +1163,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_gqa_prefill_xmx_r16_bc32_fast = nullptr;
     ze_kernel_handle_t k_gqa_prefill_xmx_r64_h4_bc32 = nullptr;
     ze_kernel_handle_t k_gqa_splitkv_xmx = nullptr; // XMX split-KV verify attention (BF16 KV, M <= 16); null on older packs
+    ze_kernel_handle_t k_gqa_splitkv_batch_bf16_xmx = nullptr; // Multi-slot XMX split-KV attention (BF16 KV); null on older packs
     ze_kernel_handle_t k_gqa_splitkv_xmx_meta = nullptr;
     ze_kernel_handle_t k_gqa_splitkv_xmx_r16_meta = nullptr;
     ze_kernel_handle_t k_df_bidir_attn_xmx_meta = nullptr;
@@ -1172,6 +1173,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_gqa_prefill_q4_xmx_r16_bc32 = nullptr; // Bc=32 interior-unmasked Q4 prefill; null on older packs
     ze_kernel_handle_t k_gqa_splitkv_q4_xmx = nullptr;          // XMX split-KV verify attention (Q4 KV, M <= 8); null on older packs
     ze_kernel_handle_t k_gqa_splitkv_q4_xmx_r16 = nullptr;      // same rows, 9 <= M <= 16
+    ze_kernel_handle_t k_gqa_splitkv_batch_q4_xmx = nullptr;    // Multi-slot XMX split-KV attention (Q4 KV); null on older packs
     ze_kernel_handle_t k_gqa_splitkv_q4_xmx_meta = nullptr;
     ze_kernel_handle_t k_gqa_splitkv_q4_xmx_r16_meta = nullptr;
     bool use_xmx_verify_attn_q4 = false;
@@ -1303,8 +1305,10 @@ struct MuseGlimmerModel::Impl {
     int batch_meta_cap = 0;
     void* d_slot_ids = nullptr;    // [batch_meta_cap] int32
     void* d_pos_ids = nullptr;     // [batch_meta_cap] int32
+    void* d_attn_blocks = nullptr; // [batch_meta_cap, 4] int32: [row0, rows, slot, pos0] per <=8-row slot block
     int* h_slot_ids = nullptr;     // pinned [batch_meta_cap] int32
     int* h_pos_ids = nullptr;      // pinned [batch_meta_cap] int32
+    int* h_attn_blocks = nullptr;  // pinned [batch_meta_cap, 4] int32
 
     // LM-head & 2-stage parallel top-64 buffers (allocated on last stage, supports M=1..head_cap)
     static constexpr int kTop64Parts = 32;
@@ -1466,6 +1470,7 @@ struct MuseGlimmerModel::Impl {
         k_gqa_prefill_xmx_r16_bc32_fast = rt->try_get_kernel(mod256, "mg_gqa_prefill_xmx_r16_bc32_fast_d128");
         k_gqa_prefill_xmx_r64_h4_bc32   = rt->try_get_kernel(mod256, "mg_gqa_prefill_xmx_r64_h4_bc32_d128");
         k_gqa_splitkv_xmx           = rt->try_get_kernel(mod256, "mg_gqa_splitkv_xmx_d128");
+        k_gqa_splitkv_batch_bf16_xmx = rt->try_get_kernel(mod256, "mg_gqa_splitkv_batch_bf16_xmx_d128");
         k_gqa_splitkv_xmx_meta      = rt->try_get_kernel(mod256, "mg_gqa_splitkv_xmx_meta_d128");
         k_gqa_splitkv_xmx_r16_meta  = rt->try_get_kernel(mod256, "mg_gqa_splitkv_xmx_r16_meta_d128");
         k_df_bidir_attn_xmx         = rt->try_get_kernel(mod256, "mg_dflash_bidir_attn_xmx_d128");
@@ -1477,6 +1482,7 @@ struct MuseGlimmerModel::Impl {
         k_gqa_prefill_q4_xmx_r16_bc32 = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r16_bc32_d128");
         k_gqa_splitkv_q4_xmx          = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_d128");
         k_gqa_splitkv_q4_xmx_r16      = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_r16_d128");
+        k_gqa_splitkv_batch_q4_xmx    = rt->try_get_kernel(mod256, "mg_gqa_splitkv_batch_q4_xmx_d128");
         k_gqa_splitkv_q4_xmx_meta     = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_meta_d128");
         k_gqa_splitkv_q4_xmx_r16_meta = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_r16_meta_d128");
         { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN");
@@ -1947,14 +1953,18 @@ struct MuseGlimmerModel::Impl {
         if (need_rows > batch_meta_cap) {
             rt->sync();
             const int cap = std::max(need_rows, std::max(64, batch_meta_cap * 2));
-            if (d_slot_ids) rt->free_device(d_slot_ids, (size_t)batch_meta_cap * sizeof(int32_t));
-            if (d_pos_ids)  rt->free_device(d_pos_ids,  (size_t)batch_meta_cap * sizeof(int32_t));
-            if (h_slot_ids) rt->free_host(h_slot_ids);
-            if (h_pos_ids)  rt->free_host(h_pos_ids);
-            d_slot_ids = rt->alloc_device((size_t)cap * sizeof(int32_t));
-            d_pos_ids  = rt->alloc_device((size_t)cap * sizeof(int32_t));
-            h_slot_ids = static_cast<int*>(rt->alloc_host((size_t)cap * sizeof(int32_t)));
-            h_pos_ids  = static_cast<int*>(rt->alloc_host((size_t)cap * sizeof(int32_t)));
+            if (d_slot_ids)    rt->free_device(d_slot_ids,    (size_t)batch_meta_cap * sizeof(int32_t));
+            if (d_pos_ids)     rt->free_device(d_pos_ids,     (size_t)batch_meta_cap * sizeof(int32_t));
+            if (d_attn_blocks) rt->free_device(d_attn_blocks, (size_t)batch_meta_cap * 4ULL * sizeof(int32_t));
+            if (h_slot_ids)    rt->free_host(h_slot_ids);
+            if (h_pos_ids)     rt->free_host(h_pos_ids);
+            if (h_attn_blocks) rt->free_host(h_attn_blocks);
+            d_slot_ids    = rt->alloc_device((size_t)cap * sizeof(int32_t));
+            d_pos_ids     = rt->alloc_device((size_t)cap * sizeof(int32_t));
+            d_attn_blocks = rt->alloc_device((size_t)cap * 4ULL * sizeof(int32_t));
+            h_slot_ids    = static_cast<int*>(rt->alloc_host((size_t)cap * sizeof(int32_t)));
+            h_pos_ids     = static_cast<int*>(rt->alloc_host((size_t)cap * sizeof(int32_t)));
+            h_attn_blocks = static_cast<int*>(rt->alloc_host((size_t)cap * 4ULL * sizeof(int32_t)));
             batch_meta_cap = cap;
         }
         if (need_rows > skv_cap_rows) {
@@ -3411,18 +3421,38 @@ struct MuseGlimmerModel::Impl {
         }
         if (total != M) throw std::runtime_error("row count mismatch");
         ensure_scratch(M);
+        int num_attn_blocks = 0;
         if (multi_span && !multi_span_prefill) {
             ensure_batch_scratch(M);
             int row = 0;
             for (const auto& span : spans) {
-                for (int r = 0; r < span.rows; ++r) {
-                    h_slot_ids[row] = span.slot;
-                    h_pos_ids[row]  = span.position + r;
-                    ++row;
+                int rem = span.rows;
+                int off = 0;
+                while (rem > 0) {
+                    const int chunk = std::min(8, rem);
+                    if (!recording) {
+                        h_attn_blocks[num_attn_blocks * 4 + 0] = row + off;
+                        h_attn_blocks[num_attn_blocks * 4 + 1] = chunk;
+                        h_attn_blocks[num_attn_blocks * 4 + 2] = span.slot;
+                        h_attn_blocks[num_attn_blocks * 4 + 3] = span.position + off;
+                    }
+                    ++num_attn_blocks;
+                    off += chunk;
+                    rem -= chunk;
                 }
+                if (!recording) {
+                    for (int r = 0; r < span.rows; ++r) {
+                        h_slot_ids[row + r] = span.slot;
+                        h_pos_ids[row + r]  = span.position + r;
+                    }
+                }
+                row += span.rows;
             }
             rt->h2d(d_slot_ids, h_slot_ids, (size_t)M * sizeof(int32_t));
             rt->h2d(d_pos_ids,  h_pos_ids,  (size_t)M * sizeof(int32_t));
+            if (num_attn_blocks > 0) {
+                rt->h2d(d_attn_blocks, h_attn_blocks, (size_t)num_attn_blocks * 4ULL * sizeof(int32_t));
+            }
         }
 
         const int D = cfg.hidden_size;
@@ -3732,18 +3762,41 @@ struct MuseGlimmerModel::Impl {
                     }
                 }
                 if (lw.kv_q4) {
-                    rt->launch(k_gqa_splitkv_s1_batch_q4, (uint32_t)hkv_local, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
-                               d_q, lw.k_cache, lw.k_sc, lw.k_off, lw.v_cache, lw.v_sc, lw.v_off,
-                               d_slot_ids, d_pos_ids, d_skv_m, d_skv_l, d_skv_o,
-                               M, hq_local, hkv_local,
-                               (uint64_t)lw.kv_slot_elems, (uint64_t)lw.sc_slot_elems,
-                               attn_scale, n_splits);
+                    if (use_xmx_verify_attn_q4 && k_gqa_splitkv_batch_q4_xmx != nullptr && num_attn_blocks > 0) {
+                        rt->launch(k_gqa_splitkv_batch_q4_xmx,
+                                   (uint32_t)num_attn_blocks, (uint32_t)hkv_local, (uint32_t)n_splits,
+                                   256, 1, 1,
+                                   d_q, lw.k_cache, lw.k_sc, lw.k_off, lw.v_cache, lw.v_sc, lw.v_off,
+                                   d_attn_blocks, d_skv_m, d_skv_l, d_skv_o,
+                                   num_attn_blocks, hq_local, hkv_local,
+                                   (uint64_t)lw.kv_slot_elems, (uint64_t)lw.sc_slot_elems,
+                                   attn_scale, n_splits);
+                    } else {
+                        rt->launch(k_gqa_splitkv_s1_batch_q4, (uint32_t)hkv_local, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
+                                   d_q, lw.k_cache, lw.k_sc, lw.k_off, lw.v_cache, lw.v_sc, lw.v_off,
+                                   d_slot_ids, d_pos_ids, d_skv_m, d_skv_l, d_skv_o,
+                                   M, hq_local, hkv_local,
+                                   (uint64_t)lw.kv_slot_elems, (uint64_t)lw.sc_slot_elems,
+                                   attn_scale, n_splits);
+                    }
                 } else {
-                    rt->launch(k_gqa_splitkv_s1_batch_bf16, (uint32_t)hkv_local, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
-                               d_q, lw.k_cache, lw.v_cache, d_slot_ids, d_pos_ids,
-                               d_skv_m, d_skv_l, d_skv_o,
-                               M, hq_local, hkv_local,
-                               (uint64_t)lw.kv_slot_elems, lw.ring_cap, swa_win, attn_scale, n_splits);
+                    if (use_xmx_verify_attn && k_gqa_splitkv_batch_bf16_xmx != nullptr && num_attn_blocks > 0 &&
+                        ((lw.kv_slot_elems * sizeof(uint16_t)) & 63ULL) == 0) {
+                        rt->launch(k_gqa_splitkv_batch_bf16_xmx,
+                                   (uint32_t)num_attn_blocks, (uint32_t)hkv_local, (uint32_t)n_splits,
+                                   256, 1, 1,
+                                   d_q, lw.k_cache, lw.v_cache, d_attn_blocks,
+                                   d_skv_m, d_skv_l, d_skv_o,
+                                   num_attn_blocks, hq_local, hkv_local,
+                                   (uint64_t)lw.kv_slot_elems, lw.ring_cap, swa_win,
+                                   attn_scale, n_splits);
+                    } else {
+                        rt->launch(k_gqa_splitkv_s1_batch_bf16, (uint32_t)hkv_local, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
+                                   d_q, lw.k_cache, lw.v_cache, d_slot_ids, d_pos_ids,
+                                   d_skv_m, d_skv_l, d_skv_o,
+                                   M, hq_local, hkv_local,
+                                   (uint64_t)lw.kv_slot_elems, lw.ring_cap, swa_win, attn_scale, n_splits);
+                    }
                 }
                 launch_splitkv_s2(M);
             } else if (multi_span && multi_span_prefill) {
