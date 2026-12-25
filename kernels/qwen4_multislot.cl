@@ -626,6 +626,19 @@ kernel void qwen4_ms_attn_gqa_bf16_d256_s1(
 //    K, V and both scales are issued together so the V fetch overlaps dot/reduce/exp2.
 //    Grid: (num_splits, Hkv, M), Local: (gqa * 16, 1, 1)
 // -------------------------------------------------------------------------
+// block_read2 returns uint[lane] and uint[lane+16], not contiguous char8[lane] bytes.
+inline char8 q4_i8_char8_from_br2(uint2 packed, int lane) {
+    const uint i0 = (uint)(lane & 7) * 2u;
+    const uint i1 = i0 + 1u;
+    const uint s0a = intel_sub_group_shuffle(packed.s0, i0);
+    const uint s0b = intel_sub_group_shuffle(packed.s0, i1);
+    const uint s1a = intel_sub_group_shuffle(packed.s1, i0);
+    const uint s1b = intel_sub_group_shuffle(packed.s1, i1);
+    const uint lo = lane < 8 ? s0a : s1a;
+    const uint hi = lane < 8 ? s0b : s1b;
+    return as_char8((uint2)(lo, hi));
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_ms_attn_gqa_i8_d256_s1(
     global const ushort* restrict q_in,      // [M, Hq, D] BF16
@@ -697,10 +710,10 @@ kernel void qwen4_ms_attn_gqa_i8_d256_s1(
         const long kv_off = ((long)t * Hkv + hkv) * D;
         global const uint* kbase = (global const uint*)(k_cache + kv_off);
         global const uint* vbase = (global const uint*)(v_cache + kv_off);
-        const char8 k0_c = as_char8(intel_sub_group_block_read2(kbase));
-        const char8 k1_c = as_char8(intel_sub_group_block_read2(kbase + 32));
-        const char8 v0_c = as_char8(intel_sub_group_block_read2(vbase));
-        const char8 v1_c = as_char8(intel_sub_group_block_read2(vbase + 32));
+        const char8 k0_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(kbase), lane);
+        const char8 k1_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(kbase + 32), lane);
+        const char8 v0_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(vbase), lane);
+        const char8 v1_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(vbase + 32), lane);
         float ks = k_scale[(long)t * Hkv + hkv];
         float vs = v_scale[(long)t * Hkv + hkv];
         const float8 kf0 = convert_float8(k0_c);

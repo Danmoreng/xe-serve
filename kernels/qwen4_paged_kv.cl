@@ -615,6 +615,19 @@ kernel void qwen4_pg_idx_score_xmx(
 //    Exact same arithmetic & reduction order as qwen4_ms_attn_gqa_i8_d256_s1.
 //    Grid: (num_splits, Hkv, M), Local: (gqa * 16, 1, 1)
 // -------------------------------------------------------------------------
+// block_read2 returns uint[lane] and uint[lane+16], not contiguous char8[lane] bytes.
+inline char8 q4_i8_char8_from_br2(uint2 packed, int lane) {
+    const uint i0 = (uint)(lane & 7) * 2u;
+    const uint i1 = i0 + 1u;
+    const uint s0a = intel_sub_group_shuffle(packed.s0, i0);
+    const uint s0b = intel_sub_group_shuffle(packed.s0, i1);
+    const uint s1a = intel_sub_group_shuffle(packed.s1, i0);
+    const uint s1b = intel_sub_group_shuffle(packed.s1, i1);
+    const uint lo = lane < 8 ? s0a : s1a;
+    const uint hi = lane < 8 ? s0b : s1b;
+    return as_char8((uint2)(lo, hi));
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_pg_attn_gqa_i8_d256_s1(
     global const ushort* restrict q_in,      // [M, Hq, D] BF16
@@ -688,10 +701,10 @@ kernel void qwen4_pg_attn_gqa_i8_d256_s1(
         const long in_b = (long)(t & 1023) * Hkv + hkv;
         global const uint* kbase = (global const uint*)(base + in_b * 256);
         global const uint* vbase = (global const uint*)(base + v_off + in_b * 256);
-        const char8 k0_c = as_char8(intel_sub_group_block_read2(kbase));
-        const char8 k1_c = as_char8(intel_sub_group_block_read2(kbase + 32));
-        const char8 v0_c = as_char8(intel_sub_group_block_read2(vbase));
-        const char8 v1_c = as_char8(intel_sub_group_block_read2(vbase + 32));
+        const char8 k0_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(kbase), lane);
+        const char8 k1_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(kbase + 32), lane);
+        const char8 v0_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(vbase), lane);
+        const char8 v1_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(vbase + 32), lane);
         const float ks = ((global const float*)(base + ks_off))[in_b];
         const float vs = ((global const float*)(base + vs_off))[in_b];
         const float8 kf0 = convert_float8(k0_c);
