@@ -3145,7 +3145,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                         k_fused_down = exl3_dp_.prep_silu_gu_i4_row;
                         fused_down_lws = 256u;
                     }
-                } else if (dp == Exl3DpPath::StripInt8 && part.K <= 18432 &&
+                } else if (dp == Exl3DpPath::StripInt8 && part.K == I && part.K <= 18432 &&
                            exl3_dp_.row_i8_enabled && exl3_dp_.prep_silu_gu_i8_row != nullptr) {
                     fused_exl3_down = true;
                     fused_exl3_down_path = Exl3DpPath::StripInt8;

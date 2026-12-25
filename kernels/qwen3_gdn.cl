@@ -1461,9 +1461,10 @@ inline void q3fa_dense_d256_m64_g2(
     const int k_end   = wg_last + 1;
     const int n_tiles = (k_end + 15) >> 4;
 
-    // Load upper half q8..q15 first, park q9..q15 into per-SG q_slm (28 KiB total),
-    // keeping q0..q8 (36 GRFs) register-resident for 0-spill 256-GRF compilation.
-    local uint* qs_sg = q_slm + sg * (7 * 64);
+    // Load upper half q8..q15 first: for INT8 KV park q9..q15 (28 KiB + 0.5 KiB sc_slm = 60.5 KiB);
+    // for BF16 KV (no sc_slm) park q8..q15 (32 KiB -> exact 64 KiB, still 2 WGs/Xe-Core, 0 spills).
+    const int n_q_slm = is_i8 ? 7 : 8;
+    local uint* qs_sg = q_slm + sg * (n_q_slm * 64);
     short8 q8 = (short8)(0);
     if (hvalid) {
         short8 q9  = (short8)(0), q10 = (short8)(0), q11 = (short8)(0);
@@ -1482,13 +1483,24 @@ inline void q3fa_dense_d256_m64_g2(
         Q3FA_LOAD_QH_ROW(0) Q3FA_LOAD_QH_ROW(1) Q3FA_LOAD_QH_ROW(2) Q3FA_LOAD_QH_ROW(3)
         Q3FA_LOAD_QH_ROW(4) Q3FA_LOAD_QH_ROW(5) Q3FA_LOAD_QH_ROW(6) Q3FA_LOAD_QH_ROW(7)
         #undef Q3FA_LOAD_QH_ROW
-        intel_sub_group_block_write4(qs_sg + 0 * 64, as_uint4(q9));
-        intel_sub_group_block_write4(qs_sg + 1 * 64, as_uint4(q10));
-        intel_sub_group_block_write4(qs_sg + 2 * 64, as_uint4(q11));
-        intel_sub_group_block_write4(qs_sg + 3 * 64, as_uint4(q12));
-        intel_sub_group_block_write4(qs_sg + 4 * 64, as_uint4(q13));
-        intel_sub_group_block_write4(qs_sg + 5 * 64, as_uint4(q14));
-        intel_sub_group_block_write4(qs_sg + 6 * 64, as_uint4(q15));
+        if (is_i8) {
+            intel_sub_group_block_write4(qs_sg + 0 * 64, as_uint4(q9));
+            intel_sub_group_block_write4(qs_sg + 1 * 64, as_uint4(q10));
+            intel_sub_group_block_write4(qs_sg + 2 * 64, as_uint4(q11));
+            intel_sub_group_block_write4(qs_sg + 3 * 64, as_uint4(q12));
+            intel_sub_group_block_write4(qs_sg + 4 * 64, as_uint4(q13));
+            intel_sub_group_block_write4(qs_sg + 5 * 64, as_uint4(q14));
+            intel_sub_group_block_write4(qs_sg + 6 * 64, as_uint4(q15));
+        } else {
+            intel_sub_group_block_write4(qs_sg + 0 * 64, as_uint4(q8));
+            intel_sub_group_block_write4(qs_sg + 1 * 64, as_uint4(q9));
+            intel_sub_group_block_write4(qs_sg + 2 * 64, as_uint4(q10));
+            intel_sub_group_block_write4(qs_sg + 3 * 64, as_uint4(q11));
+            intel_sub_group_block_write4(qs_sg + 4 * 64, as_uint4(q12));
+            intel_sub_group_block_write4(qs_sg + 5 * 64, as_uint4(q13));
+            intel_sub_group_block_write4(qs_sg + 6 * 64, as_uint4(q14));
+            intel_sub_group_block_write4(qs_sg + 7 * 64, as_uint4(q15));
+        }
     }
 
     short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
@@ -1621,14 +1633,29 @@ inline void q3fa_dense_d256_m64_g2(
         float8 sc = (float8)(0.0f);
         if (hvalid) {
             local const uint* kb = k_slm + cur * Q3FA_KT;
-            #define Q3FA_QK_REG(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
-            #define Q3FA_QK_SLM(N, S) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(intel_sub_group_block_read4(qs_sg + (S) * 64)), as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
-            Q3FA_QK_REG(0)  Q3FA_QK_REG(1)  Q3FA_QK_REG(2)  Q3FA_QK_REG(3)
-            Q3FA_QK_REG(4)  Q3FA_QK_REG(5)  Q3FA_QK_REG(6)  Q3FA_QK_REG(7)
-            Q3FA_QK_REG(8)
-            Q3FA_QK_SLM(9, 0)  Q3FA_QK_SLM(10, 1) Q3FA_QK_SLM(11, 2)
-            Q3FA_QK_SLM(12, 3) Q3FA_QK_SLM(13, 4) Q3FA_QK_SLM(14, 5) Q3FA_QK_SLM(15, 6)
-            #undef Q3FA_QK_SLM
+            #define Q3FA_QK_REG(ACC, N) (ACC) = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), (ACC));
+            Q3FA_QK_REG(sc, 0) Q3FA_QK_REG(sc, 1) Q3FA_QK_REG(sc, 2) Q3FA_QK_REG(sc, 3)
+            Q3FA_QK_REG(sc, 4) Q3FA_QK_REG(sc, 5) Q3FA_QK_REG(sc, 6) Q3FA_QK_REG(sc, 7)
+            float8 sc_hi = (float8)(0.0f);
+            if (is_i8) {
+                Q3FA_QK_REG(sc_hi, 8)
+                __attribute__((opencl_unroll_hint(1)))
+                for (int _qs = 0; _qs < 7; ++_qs) {
+                    sc_hi = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                        as_short8(intel_sub_group_block_read4(qs_sg + _qs * 64)),
+                        as_int8(intel_sub_group_block_read8(kb + 128 * (9 + _qs))),
+                        sc_hi);
+                }
+            } else {
+                __attribute__((opencl_unroll_hint(1)))
+                for (int _qs = 0; _qs < 8; ++_qs) {
+                    sc_hi = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                        as_short8(intel_sub_group_block_read4(qs_sg + _qs * 64)),
+                        as_int8(intel_sub_group_block_read8(kb + 128 * (8 + _qs))),
+                        sc_hi);
+                }
+            }
+            sc += sc_hi;
             #undef Q3FA_QK_REG
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1755,11 +1782,10 @@ kernel void qwen3_attn_prefill_xmx_d256_bf16_m64_g2(
 ) {
     local uint  k_slm[2 * Q3FA_KT] __attribute__((aligned(64)));
     local uint  v_slm[2 * Q3FA_VT] __attribute__((aligned(64)));
-    local uint  q_slm[Q3FA_QT]     __attribute__((aligned(64)));
-    local float sc_slm[4]          __attribute__((aligned(64)));
+    local uint  q_slm[16 * 8 * 64] __attribute__((aligned(64)));
     q3fa_dense_d256_m64_g2(0, q_in, (global const uchar*)k_cache, (global const uchar*)v_cache,
                            (global const float*)0, (global const float*)0, positions, out_direct,
-                           M, Hq, Hkv, scale, k_slm, v_slm, q_slm, sc_slm);
+                           M, Hq, Hkv, scale, k_slm, v_slm, q_slm, (local float*)0);
 }
 #undef Q3FA_KT
 #undef Q3FA_VT

@@ -8061,9 +8061,6 @@ kernel void exl3_moe_silu_mul_had128_actq_row(
 #undef EXL3_I8U8_STEP_K64
 #undef EXL3_I8U8_DPAS_32R
 #undef EXL3_I8U8_DPAS_X
-
-#if !defined(XE_TARGET_DG2)
-#endif // !XE_TARGET_DG2
 #endif // !EXL3_DECODE128_ONLY
 
 // --- Small-M (32M tile, 128-GRF, 2x occupancy!) Grouped MoE Exact FP16 Prefill Generator ---
