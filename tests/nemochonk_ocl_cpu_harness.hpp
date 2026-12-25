@@ -94,11 +94,27 @@ inline std::string mutate_kernel(const std::string& src, const std::string& kern
     return src.substr(0, i) + new_text + src.substr(i + old_text.size());
 }
 
+inline std::string kernels_include_dir() {
+    return (std::filesystem::path(__FILE__).parent_path().parent_path() / "kernels").string();
+}
+
+// xe2_common.h defines a helper on the INT4 DPAS builtin, which the CPU runtime does not declare. No kernel under test
+// calls it, so on the CPU a stub lets the header compile; a source that does call the helper is refused.
+inline std::string with_common_header_stub(const std::string& src) {
+    if (ocl_test_on_gpu() || src.find("#include \"xe2_common.h\"") == std::string::npos) return src;
+    if (src.find("xe2_dpas_s4_s4_8x8_k64(") != std::string::npos) {
+        throw std::runtime_error("the CPU harness does not emulate the INT4 DPAS of xe2_common.h");
+    }
+    return "inline int8 intel_sub_group_i4_i4_matrix_mad_k64(short8 a, int8 b, int8 acc) { return acc; }\n" + src;
+}
+
 struct Cl {
     cl_device_id dev = nullptr;
     cl_context ctx = nullptr;
     cl_command_queue q = nullptr;
     cl_program prog = nullptr;
+    // Same options as the nemochonk_ops_decode128 module in kernels/build_all.sh; other programs set their own.
+    std::string opts = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY -I " + kernels_include_dir();
 
     ~Cl() {
         if (prog) clReleaseProgram(prog);
@@ -134,13 +150,12 @@ struct Cl {
             clReleaseProgram(prog);
             prog = nullptr;
         }
-        const char* s = src.c_str();
-        const size_t len = src.size();
+        const std::string full = with_common_header_stub(src);
+        const char* s = full.c_str();
+        const size_t len = full.size();
         prog = clCreateProgramWithSource(ctx, 1, &s, &len, &e);
         CL_OK(e);
-        // Same options as the nemochonk_ops_decode128 module in kernels/build_all.sh.
-        const char* opts = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY";
-        if (clBuildProgram(prog, 1, &dev, opts, nullptr, nullptr) != CL_SUCCESS) {
+        if (clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr) != CL_SUCCESS) {
             size_t n = 0;
             clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n);
             std::string log(n, '\0');
@@ -191,6 +206,8 @@ struct Mem {
 struct TabArg {
     cl_mem m;
 };
+// A null global pointer argument (kernels that test `ptr == 0`, e.g. an absent permutation).
+struct NullArg {};
 
 // A raw SVM address passed as a kernel pointer argument (an array inside a slot's range).
 struct SvmArg {
@@ -218,6 +235,10 @@ public:
 private:
     void set(cl_uint i, int v) { CL_OK(clSetKernelArg(k, i, sizeof(int), &v)); }
     void set(cl_uint i, const TabArg& t) { CL_OK(clSetKernelArg(k, i, sizeof(cl_mem), &t.m)); }
+    void set(cl_uint i, const NullArg&) {
+        const cl_mem z = nullptr;
+        CL_OK(clSetKernelArg(k, i, sizeof(cl_mem), &z));
+    }
     void set(cl_uint i, float v) { CL_OK(clSetKernelArg(k, i, sizeof(float), &v)); }
     void set(cl_uint i, uint32_t v) { CL_OK(clSetKernelArg(k, i, sizeof(uint32_t), &v)); }
     void set(cl_uint i, const SvmArg& a) { CL_OK(clSetKernelArgSVMPointer(k, i, a.p)); }

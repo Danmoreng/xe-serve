@@ -98,14 +98,15 @@ void NemotronHEngine::capture_tap(int l, int rows) {
 void NemotronHEngine::alloc_verify() {
     if (d_vlogits_ != nullptr) return;
     const NemotronHConfig& c = cfg_;
-    const size_t R = kMaxVerifyRows;
+    const size_t R = kMaxVerifyRows;      // DFlash verify rows (anchor + up to 7 drafts)
+    const size_t S = kMaxSlots;           // decode_slots rows (serve --max-concurrent up to 16)
     const int NP = zx_n_, CD = c.mamba_conv_dim(), V = c.vocab_size;
     const bool save = num_slots_ == 1 && k_ssm_rows128_ && env_flag_on("XE_NH_SSM_CHECKPOINTS");
     const size_t state_bytes = (size_t)c.mamba_inner() * c.ssm_state_size * sizeof(float);
     const size_t scan_bytes = save ? (size_t)c.count(NemotronHLayer::Mamba) * R * state_bytes
                                    : (k_ssm_rows128_ ? 0 : state_bytes);
     size_t bytes = (size_t)c.count(NemotronHLayer::Mamba) * R * (NP + CD) * 2 + scan_bytes +
-                   R * c.num_heads * 128 * ((size_t)c.head_dim + 2) * 4 + R * V * 4;
+                   S * c.num_heads * 128 * ((size_t)c.head_dim + 2) * 4 + S * V * 4;
     l0_.check_vram_budget(bytes, "NemotronH verify buffers");
     auto dev = [&](size_t b) {
         void* p = l0_.alloc_device(std::max<size_t>(b, 64), 64);
@@ -122,17 +123,17 @@ void NemotronHEngine::alloc_verify() {
         if (save) v_ssm_[(size_t)l] = dev(R * state_bytes);
     }
     if (!k_ssm_rows128_) d_ssm_tmp_ = dev(state_bytes);
-    verify_vmid_bytes_ = R * (size_t)c.num_heads * 128 * (size_t)c.head_dim * 4;
+    verify_vmid_bytes_ = S * (size_t)c.num_heads * 128 * (size_t)c.head_dim * 4;
     d_vmid_o_ = dev(verify_vmid_bytes_);
-    d_vmid_ml_ = dev(R * c.num_heads * 128 * 2 * 4);
-    d_vlogits_ = dev(R * V * 4);
-    d_vwg_val_ = dev(R * num_lm_wg_ * 4);
-    d_vwg_idx_ = dev(R * num_lm_wg_ * 4);
-    d_vout_ = dev(R * 4);
-    h_vtok_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
-    h_vpos_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
-    h_vout_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
-    h_vmass_ = static_cast<float*>(l0_.alloc_host(R * 2 * sizeof(float), 64));
+    d_vmid_ml_ = dev(S * c.num_heads * 128 * 2 * 4);
+    d_vlogits_ = dev(S * V * 4);
+    d_vwg_val_ = dev(S * num_lm_wg_ * 4);
+    d_vwg_idx_ = dev(S * num_lm_wg_ * 4);
+    d_vout_ = dev(S * 4);
+    h_vtok_ = static_cast<int*>(l0_.alloc_host(S * sizeof(int), 64));
+    h_vpos_ = static_cast<int*>(l0_.alloc_host(S * sizeof(int), 64));
+    h_vout_ = static_cast<int*>(l0_.alloc_host(S * sizeof(int), 64));
+    h_vmass_ = static_cast<float*>(l0_.alloc_host(S * 2 * sizeof(float), 64));
     l0_.sync();
 }
 

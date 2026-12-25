@@ -33,7 +33,7 @@ PTHREAD = ["-lpthread"]
 CPU_ONLY = ["-DXE_SAFETENSORS_CPU_ONLY"]
 TOK = ["src/tokenizer.cpp"]
 STRUCT = ["src/structured_output.cpp"]
-VIS = ["src/qwen4_vision.cpp"]
+VIS = ["src/qwen4_vision.cpp", "src/vision_sidecar.cpp"]
 HTTP_SRC = TOK + VIS + STRUCT  # what tests that include src/http_server.cpp link
 
 
@@ -67,6 +67,7 @@ SUITES = [
     cpp("test_dspine_b16_cpu"),
     cpp("test_slot_step_batch_cpu", flags=PTHREAD),
     cpp("test_muse_swa_dma_cpu"),
+    cpp("test_muse_tree_spec_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
@@ -94,6 +95,11 @@ SUITES = [
     cpp("test_interleave_policy_cpu"),
     cpp("test_kv_int4_cpu"),
     cpp("test_lfm3_cpu"),
+    cpp("test_hy41_cpu", srcs=["src/hy41_engram.cpp", "src/hy41_dfly.cpp"], flags=["-DXE_HY41_ENGRAM_HASH_ONLY", "-DXE_HY41_DFLY_VERIFY_ONLY"]),
+    cpp("test_hy41_async_cpu", srcs=["src/hy41_engram.cpp", "src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
+    cpp("test_hy41_cpu_cold_cpu", flags=PTHREAD),
+    cpp("test_hy41_tp_cpu", flags=PTHREAD),
+    cpp("test_hy41_exl3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
@@ -108,6 +114,8 @@ SUITES = [
     cpp("test_moe_w3a8_fused_gu_cpu", flags=["-ffp-contract=off"]),
     cpp("test_ngram_nvme_cpu", flags=PTHREAD),
     cpp("test_nvme_prefix_cache_cpu", flags=PTHREAD),
+    cpp("test_nvme_idle_persist_cpu", flags=PTHREAD),
+    cpp("test_nvme_host_blob_cpu", flags=PTHREAD),
     cpp("test_ple_simd_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"], flags=PTHREAD,
         env_runs=[{}, {"XE_PLE_SCALAR": "1"}]),
     cpp("test_prefill_abort_gate_cpu"),
@@ -165,6 +173,7 @@ SUITES = [
     cpp("test_sampler_partial_sort_cpu"),
     cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
+    cpp("test_sampler_penalized_topk_cpu"),
     cpp("test_sampled_suffix_verify_cpu"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_repetition_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
@@ -180,6 +189,7 @@ SUITES = [
     cpp("test_glm5_spec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_glm5_spec_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_muse_spec_policy_cpu"),
     cpp("test_spec_adaptive_backoff_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_spec_commit_clamp_cpu"),
     cpp("test_spec_eos_contract_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
@@ -199,7 +209,10 @@ SUITES = [
     cpp("test_reasoning_splitter_cpu", srcs=TOK),
     cpp("test_unicode_number_cpu"),
     cpp("test_structured_output", srcs=TOK + STRUCT),
+    cpp("test_structured_hardening_cpu", srcs=TOK + STRUCT),
+    cpp("test_vision_sidecar_cpu", srcs=["src/qwen4_vision.cpp", "src/vision_sidecar.cpp"], flags=GC + PTHREAD),
     cpp("test_structured_output_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_mistral_tool_constraint_cpu", srcs=TOK + STRUCT),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     cpp("test_hot_path_zero_alloc_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_live_repo_bitmask", srcs=TOK + STRUCT, flags=PTHREAD),
@@ -229,9 +242,13 @@ SUITES = [
     cpp("test_dense_batch_scheduler_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_runtime_controls_cpu", flags=PTHREAD),
     cpp("test_qwen4_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
-    cpp("test_qwen4_vision_cpu", srcs=TOK + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp"],
+    cpp("test_muse_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
+    cpp("test_qwen4_vision_cpu", srcs=TOK + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/l0_runtime.cpp"],
         flags=GC + PTHREAD),
-    cpp("test_qwen4_tp_ctor", srcs=["src/qwen4_model.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp",
+    cpp("test_tp_collective_cpu"),
+    cpp("test_qwen4_cua_vision_cpu", srcs=TOK + STRUCT + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/l0_runtime.cpp"],
+        flags=GC + PTHREAD),
+    cpp("test_qwen4_tp_ctor", srcs=["src/qwen4_model.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/l0_runtime.cpp",
                                    "src/safetensors.cpp"],
         opt=["-O1", "-Wall", "-Wextra", "-Werror"], flags=GC + ["-lze_loader", "-pthread"]),
     cpp("test_qwen4_vision_residency_cpu"),
@@ -240,7 +257,7 @@ SUITES = [
     cpp("test_moe_route_order_cpu"),
     cpp("test_moe_route_dump_cpu"),
     cpp("test_cli_validation_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_http_frame_sse_cpu", flags=GC + PTHREAD),
+    cpp("test_http_frame_sse_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_ngram_header_bounds_cpu"),
     cpp("test_safetensors_header_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_vision_config_cpu", srcs=VIS + TOK + ["src/safetensors.cpp", "src/l0_runtime.cpp"], flags=GC + PTHREAD),
@@ -259,6 +276,8 @@ SUITES = [
     cpp("test_llama_m9_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
+    cpp("test_lineage_parking_cpu", flags=PTHREAD),
+    cpp("test_muse_q4_strip_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_xe_core_concepts_cpu"),
@@ -278,13 +297,14 @@ SUITES = [
     cpp("test_nc_dflash_layout_cpu", flags=CPU_ONLY),
     cpp("test_nc_dflash_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_nemochonk_tokenizer_cpu", srcs=TOK),
-    cpp("test_nemochonk_vision_cpu", srcs=TOK + ["src/nemochonk_vision.cpp", "src/safetensors.cpp"],
+    cpp("test_nemochonk_vision_cpu", srcs=TOK + ["src/nemochonk_vision.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/safetensors.cpp"],
         flags=CPU_ONLY + GC + PTHREAD),
     py("test_nemochonk_tokenizer"),
     cpp("test_muse_glimmer_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + TOK,
         flags=CPU_ONLY + ["-ffp-contract=off"]),
     cpp("test_muse_batch_cpu", flags=PTHREAD),
-    cpp("test_muse_glimmer_vision_cpu"),
+    cpp("test_muse_glimmer_vision_cpu", srcs=["src/muse_glimmer_vision.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/safetensors.cpp"],
+        flags=CPU_ONLY + GC + PTHREAD),
     py("test_muse_glimmer_tokenizer"),
     cpp("test_dsv41_pp_plan",
         srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
@@ -329,6 +349,7 @@ SUITES = [
     cpp("test_cpu_cache_info_cpu"),
     cpp("test_l0_arg_cache_cpu"),
     cpp("test_l0_dispatch_cache_invalidation_cpu"),
+    cpp("test_l0_zero_wait_cpu", srcs=["src/l0_runtime.cpp"], flags=GC + PTHREAD),
     cpp("test_l0_spirv_flags_cpu"),
     cpp("test_pd_http_bridge_cpu", flags=PTHREAD),
     cpp("test_dsv41_m_invariance_cpu"),
@@ -344,18 +365,24 @@ SUITES = [
     cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
+    py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
+    py("test_async_prefix_snapshot_protocol"),  # CCS drain before BCS snapshot readback
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
+    py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
     py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline
+    py("test_moe_hot_profile_startup"),  # family check of --moe-hot-profile on the real binary; skips without build/xe-serve
     py("test_xe_census"),
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),
     py("test_xe_release_bench"),
+    py("test_matched_bench"),
     py("test_install_pack_pin"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_build_muse_vocab_map"),  # Muse XeDraft-v2 static+ring vocab-map builder
     py("test_collapse_qwen4_moe_lora"),
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
+    py("test_exact_parity_harness_cpu"),  # universal 11-family byte-exact parity harness unit tests
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
@@ -373,7 +400,11 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_muse_q4_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse Q4 global KV attention, CPU reference, M-invariance)",
+    "test_muse_vision_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse vision attention and weight GEMM)",
     "test_muse_prefix_gpu": "needs an Intel GPU, matching kernels and a Muse checkpoint for cold and seeded token traces",
+    "test_muse_kv_tiles_gpu": "needs an Intel GPU and compiled kernel modules (Muse BF16 KV attention, linear vs ring cache, byte parity)",
+    "test_muse_q4_t16_gpu": "needs an Intel GPU and compiled kernel modules (tiled vs row-major Muse INT4 projection kernels, byte parity)",
     "test_qwen4_hc_grouped_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_i8_m4_gpu": "needs a GPU and the four-row Qwen4 INT8 kernels",
     "test_qwen4_router_m4_gpu": "needs a GPU (four-row fused MoE router)",
@@ -388,7 +419,9 @@ EXCLUDED = {
     "test_qwen4_vision_residency_gpu": "needs a GPU (vision weight residency A/B)",
     "test_qwen38_kernels_gpu": "needs a GPU (Level Zero device, compares kernels with CPU references)",
     "test_exl3_dense_prefill_gpu": "needs a GPU and the kernel pack (L2-strip EXL3 prefill kernels vs the per-tile EXL3 prefill kernels)",
+    "test_exl3_b8_h8_gpu": "needs a GPU and baseline/candidate kernel packs (EXL3 b8 Hadamard epilogue byte parity)",
     "test_exl3_dec_sk_gpu": "needs a GPU and the kernel pack (Split-K EXL3 dense decode: M invariance, parity with the single-pass kernels, timing)",
+    "test_exl3_pair_sk_rot_gpu": "needs a GPU and the kernel pack (paired EXL3 Split-K FP32 partials, serial vs verify)",
     "test_gqa_flash_decode_gpu": "needs a GPU and the kernel pack (128-GRF cooperative SLM FlashDecoding & Qwen3 GDN M1 parity and cold-L2 microbenchmark)",
     "test_fp8_xmx_gpu": "needs a GPU and the kernel pack (multi-row FP8 block-scale XMX GEMM parity and cold-L2 B70 microbenchmark for GLM-5.3 and DeepSeek-V4.1)",
     "test_qwen3_tp_gpu": "needs a GPU pair and a Qwen3 model directory",
@@ -426,6 +459,7 @@ EXCLUDED = {
     "test_qwen3_verify_kernels_ocl": "needs pyopencl and an Intel OpenCL runtime; prints SKIP and exits 0 without one",
     "test_nemochonk_rowinv_ocl_cpu": "needs the Intel OpenCL CPU runtime (libintelocl) and -lOpenCL, 5-9 min; XE_OCL_TEST_REQUIRE=1 fails instead of SKIP",
     "test_nemochonk_slots_ocl_cpu": "needs the Intel OpenCL CPU runtime (libintelocl, SVM buffers) and -lOpenCL, about 10 min; XE_OCL_TEST_REQUIRE=1 fails instead of SKIP",
+    "test_nemochonk_exl3_rowinv_ocl_cpu": "needs the Intel OpenCL CPU runtime (libintelocl, SVM buffers) and -lOpenCL, about 20 min; emulates the Xe DPAS / 2D block builtins on the CPU (XE_OCL_TEST_DEVICE=gpu runs them natively); XE_OCL_TEST_REQUIRE=1 fails instead of SKIP",
     "test_qwen4_qsa_g12_ocl": "needs pyopencl and an Intel Xe2 GPU (DPAS, 2D block reads); prints SKIP and exits 0 without one",
     "test_deepseek_v41_gpu": "needs a GPU and DeepSeek-V4.1 fixture (full forward GPU parity vs FP32 reference)",
     "test_dsv41_exl3_gpu": "needs a GPU (end-to-end synthetic DeepSeek-V4.1 EXL3 mul1 GPU parity + 3-tier + --pp 2 + YOCO prefill truncation)",

@@ -860,9 +860,56 @@ void test_high_concurrency_slots() {
         });
     }
 }
+// Keep the clock fixed and queue both follow-ups before the next scheduling
+// decision. Only real prefill work should keep the second decoder waiting.
+void test_cached_admission(int suffix) {
+    Fake m;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 131072;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 4096;
+    struct AdmissionEvents : Events {
+        mutable std::latch submissions{4};
+        void pending_pushed() const noexcept { submissions.count_down(); }
+    } events;
+    std::latch first(1);
+    xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+        auto a = request(1), b = request(1);
+        a.prompt_ids.assign(32768, 10);
+        b.prompt_ids.assign(32768, 20);
+        for (auto *r : {&a, &b}) {
+            auto initial = submit(*r, emit);
+            assert(initial.prefill_tokens == 32768 && !initial.cached_tokens);
+            r->prompt_ids.insert(r->prompt_ids.end(), suffix, 30);
+            r->max_tokens = 8;
+        }
+        m.on_prefill = [&](auto) {
+            if (!first.try_wait()) {
+                first.count_down();
+                events.submissions.wait();
+            }
+        };
+        auto x = std::async(std::launch::async, [&] { return submit(a, emit); });
+        first.wait();
+        auto y = submit(b, emit);
+        auto z = x.get();
+        for (auto *r : {&y, &z}) {
+            assert(r->cached_tokens == 32768 && r->prefill_tokens == suffix);
+            assert(r->completion_tokens == 8);
+        }
+        return 0;
+    }, events, pc);
+    bool joint = false;
+    for (const auto &row : m.commit_history) joint |= row.size() == 2;
+    assert(joint == (suffix <= m.chunk_limit()));
+}
 } // namespace
 
 int main() {
+    test_cached_admission(1);
+    test_cached_admission(32768);
     using xe2::muse_batch::prefill_rows;
     assert(prefill_rows(4096, 0, 8192, false) == 4096);
     assert(prefill_rows(4096, 0, 8192, true) == 2048);

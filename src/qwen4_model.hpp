@@ -39,6 +39,7 @@
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_prefix_upload_runs.hpp"
 #include "qwen4_tp_int8.hpp"
+#include "tp_collective.hpp"
 #include "qwen4_step_graph.hpp"
 #include "qwen4_tp_pipeline.hpp"
 #include "qwen4_loop_adapter.hpp"
@@ -553,6 +554,9 @@ public:
     ze_kernel_handle_t k_hc_down_w8g32_pre_m16_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m16_n160_sk2 (256-GRF, 0-spill, SK=2 16Mx160N)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n160_sk2 (256-GRF, 0-spill, SK=2 32Mx160N)
     ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M x 64H)
+    ze_kernel_handle_t k_hc_down_w8g32_a8_pre_m32_n256_ = nullptr; // qwen4_hc_down_w8g32_a8_pre_m32_n256 (367-TOPS W8g32xA8 + fused Y_lr_i8)
+    ze_kernel_handle_t k_hc_down_w8g32_a8_pre_m32_n320_ = nullptr; // qwen4_hc_down_w8g32_a8_pre_m32_n320 (367-TOPS W8g32xA8 + fused Y_lr_i8)
+    ze_kernel_handle_t k_hc_up_w8g32_a8_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_a8_pre_m64 (367-TOPS W8g32xA8, 0-SLM 64M x 64H)
     bool has_hc_g32_kernels() const {
         return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&
                k_hc_up_w8g32_dec_fast_sk4_m1_ != nullptr && k_hc_up_w8g32_dec_fast_sk4_m8_ != nullptr &&
@@ -784,6 +788,14 @@ public:
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_   = nullptr;
+    ze_kernel_handle_t k_bf16_actq_i8_   = nullptr;
+    ze_kernel_handle_t k_bf16_w_strip_i8_ = nullptr;
+    ze_kernel_handle_t k_i8_gemm_s8s8_   = nullptr;
+    bool use_int8_bf16_prefill_ = false;
+    size_t d_xi8_bytes_   = 0;
+    size_t pre_wi8_bytes_ = 0;
+    void* d_pre_wi8_      = nullptr;
+    void* d_pre_wsc_      = nullptr;
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
@@ -1648,6 +1660,9 @@ public:
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
+    // Drop an in-flight host snapshot without putting it. Used when a prompt is cancelled mid-prefill
+    // so the next request cannot race the D2H against overwritten KV.
+    void cancel_async_prefix_entry() noexcept;
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -2264,6 +2279,7 @@ public:
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
+    void cancel_async_prefix_entry() noexcept;
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);

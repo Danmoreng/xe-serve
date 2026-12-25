@@ -93,8 +93,42 @@ static void test_qwen_tool_calls() {
     }
 }
 
+static void test_mistral_tool_calls() {
+    const std::unordered_map<std::string, ToolParamSchema> tools{{"edit", {}}, {"read", {}}};
+    const std::string args = R"({"edits":[{"oldText":"a","newText":"\"} [TOOL_CALLS] \\"}],"path":"demo"})";
+    const std::string good = "[TOOL_CALLS]edit[CALL_ID]abc[ARGS]" + args;
+    const auto test = [&](const std::string& input, const std::string& text, bool invalid, int count) {
+        for (size_t split = 0; split <= input.size(); ++split) {
+            ToolCallStreamParser parser(tools, ToolFormat::MistralV15);
+            auto a = parser.push(input.substr(0, split));
+            auto b = parser.push(input.substr(split));
+            auto tail = parser.finish();
+            assert(parser.invalid_call() == invalid);
+            assert(a.content + b.content + tail.content == text);
+            int n = 0;
+            for (const auto* part : {&a, &b, &tail}) {
+                for (const auto& call : part->calls) {
+                    assert(call.index == n++ && call.id == "abc" && call.name == "edit" && call.arguments_json == args);
+                }
+            }
+            assert(n == count);
+        }
+    };
+    test("hello [TOOL_", "hello [TOOL_", false, 0);
+    test("before" + good + " \n" + good + "after", "beforeafter", false, 2);
+    test(R"(before[TOOL_CALLS]edit[ARGS]{"edits":[{"x":1,"path":"demo"})", "before", true, 0);
+    test(R"([TOOL_CALLS]read "limit":1})", "", true, 0);
+    test(R"([TOOL_CALLS]edit[ARGS]{"edits":})" + good, "", true, 0);
+    test(R"([TOOL_CALLS]edit[ARGS]{"path":"a","path":"b"})", "", true, 0);
+    test("[TOOL_CALLS]unknown[ARGS]{}", "", true, 0);
+    test("[TOOL_CALLS]read[CALL_ID]abc" + good, "", true, 0);
+    test("[TOOL_CALLS]read[CALL_ID][ARGS]{}", "", true, 0);
+    test("[TOOL_CALLS]read[CALL_ID]a[CALL_ID]b[ARGS]{}", "", true, 0);
+}
+
 int main(int argc, char** argv) {
     test_qwen_tool_calls();
+    test_mistral_tool_calls();
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("xe-inspect-" + std::to_string(getpid()));
     fs::create_directory(dir);

@@ -37,7 +37,7 @@ std::shared_ptr<LiveRepoConstraintRuntime> create_live_repo_runtime(const Tokeni
                                                                     const std::string& root);
 
 struct StructuredConstraintSpec {
-    enum class Mode { None, JsonObject, JsonSchema };
+    enum class Mode { None, JsonObject, JsonSchema, Ril };
     Mode mode = Mode::None;
     std::shared_ptr<const JsonGrammar> grammar;
 };
@@ -60,6 +60,9 @@ struct GrammarGpuMaskView {
 };
 
 StructuredConstraintSpec parse_response_format(const JsonVal& body);
+// Fail-closed structural safety check for user-supplied JSON Schemas (cycles, unresolved refs, maxLength bounds, nesting depth > 64).
+// Throws std::invalid_argument; unlike the grammar compiler it tolerates unsupported keywords.
+void validate_json_schema_safety(const JsonVal& schema);
 StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec);
 std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const Tokenizer& tokenizer);
 

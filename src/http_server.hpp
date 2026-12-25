@@ -20,12 +20,25 @@
 #include <string>
 #include <vector>
 
+namespace xe2 { class MistralToolConstraint; }
+
 struct RequestImage {
     std::vector<uint8_t> bytes;
     int grid_h = 0;
     int grid_w = 0;
     int num_tokens = 0;
     uint64_t content_hash = 0;
+    // Optional pre-ingested visual embeddings (via POST /v1/frame_ingest or --frame-socket + xe-frame://<id>).
+    std::vector<int32_t> sparse_tile_ids{};
+    xe2::Qwen4ImageCache::Embeddings precomputed_embeds{};
+    xe2::Sha256Digest precomputed_digest{};
+    double precomputed_total_ms = 0.0;
+    double precomputed_decode_ms = 0.0;
+    double precomputed_resize_ms = 0.0;
+    double precomputed_patchify_ms = 0.0;
+    double precomputed_diff_ms = 0.0;
+    double precomputed_vit_ms = 0.0;
+    int precomputed_dirty_tokens = 0;
 };
 
 namespace xe2::muse_batch { struct Vision; }
@@ -38,6 +51,7 @@ struct GenerateRequest {
     bool max_tokens_defaulted = false; // the client sent no max_tokens / max_completion_tokens (observability only)
     xe2::SamplingParams sampling;
     std::shared_ptr<xe2::StructuredOutput> structured;
+    std::shared_ptr<xe2::MistralToolConstraint> mistral_tools;
     std::vector<std::string> stop_strings;
     bool stop_on_eos = true;
     // Optional xe-serve scheduling hint parsed from x_priority. 1.0 is the
@@ -81,6 +95,14 @@ struct GenerateStats {
     int completion_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
+    double vision_ms = 0.0;
+    double vision_decode_ms = 0.0;
+    double vision_resize_ms = 0.0;
+    double vision_patchify_ms = 0.0;
+    double vision_diff_ms = 0.0;
+    double vision_vit_ms = 0.0;
+    int vision_tokens = 0;
+    int vision_dirty_tokens = 0;
     std::string finish_reason = "stop"; // "stop", "length", "repetition" (n-gram loop guard), "timeout" (generation budget)
     int spec_drafted = 0;
     int spec_accepted = 0;
@@ -159,6 +181,15 @@ struct HttpServerConfig {
     std::function<uint64_t()> prefix_cache_bytes;
     // Capture-refusal telemetry. Null when the backend has no Tier-2 cache to report on.
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
+    // Idle Tier-3 write-behind: pause background NVMe checkpointing while a request is in flight.
+    std::function<void()> prefix_idle_request_begin;
+    std::function<void()> prefix_idle_request_end;
+    struct PrefixIdlePersistStats {
+        uint64_t idle_persisted = 0;
+        uint64_t idle_skipped_dedup = 0;
+        uint64_t idle_write_bytes = 0;
+    };
+    std::function<PrefixIdlePersistStats()> prefix_cache_idle_persist;
     // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
     std::function<uint64_t()> kv_pool_exhausted;
     struct MoeMetricsSnapshot {
@@ -180,6 +211,7 @@ struct HttpServerConfig {
     // via X-Xe-Compact-Recommended and preflight endpoints (0.0 = disabled, default 0.85, range [0, 1]).
     double compact_threshold = 0.85;
     bool vision = false;
+    bool constrain_mistral_tools = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;
     std::string loop_sha256;
@@ -194,6 +226,14 @@ struct HttpServerConfig {
                                              int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                              std::string& err)>;
     VisionProbeFn vision_probe;
+    // Optional async frame pre-ingestion callbacks (POST /v1/frame_ingest + xe-frame://<id> resolution).
+    using FrameResolveFn = std::function<bool(std::string_view frame_id, RequestImage& out_img, std::string& err)>;
+    using FrameIngestHttpFn = std::function<bool(
+        bool is_raw, const std::string& session_id, int width, int height, int stride_bytes,
+        int pixel_fmt, bool sparse_delta, bool force_full, bool async,
+        std::vector<uint8_t>&& payload, std::string& out_json, std::string& err)>;
+    FrameResolveFn frame_resolve;
+    FrameIngestHttpFn frame_ingest_http;
     std::function<bool(GenerateRequest&)> prepare_muse_vision;
     xe2::responses::HistoryLimits response_history;
     size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;

@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "gemma4_model.hpp"
+#include "host_prefix_nvme.hpp"
 #include "host_util.hpp"
 #include "loader_common.hpp"
 #include "gemma4_xmx_policy.hpp"
@@ -704,6 +705,12 @@ void Gemma4Engine::attach_t2_drafter_owners(const std::vector<Gemma4T2OwnerLayou
 Gemma4T2Hit Gemma4Engine::t2_restore(const std::vector<int>& prompt, int min_len) {
     if (!t2_cache_) return {};
     auto [entry, len] = t2_cache_->find_best(prompt);
+    if ((!entry || len <= min_len) && t2_nvme_) {
+        gemma4_promote_from_nvme(*t2_cache_, *t2_nvme_, prompt);
+        auto again = t2_cache_->find_best(prompt);
+        entry = again.first;
+        len = again.second;
+    }
     if (!entry || len <= min_len) return {};
     Gemma4T2L0Device dev{l0_, t2_cache_->identity().owners, t2_planes_};
     std::string why;
@@ -3180,25 +3187,38 @@ void Gemma4Engine::enqueue_slots_body(int n, const int* slot_ids, int ns_sliding
                d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_xmx_);
 }
 
-ze_command_list_handle_t Gemma4Engine::get_or_record_slots_graph(int n, int bucket) {
-    const int key = (n << 4) | bucket;
+ze_command_list_handle_t Gemma4Engine::get_or_record_slots_graph(int n, const int* slot_ids, int bucket) {
+    std::vector<int> key;
+    key.reserve((size_t)n + 2);
+    key.push_back(bucket);
+    key.push_back(n);
+    for (int i = 0; i < n; ++i) key.push_back(slot_ids[i]);
     auto it = slot_graphs_.find(key);
     if (it != slot_graphs_.end()) return it->second;
-    std::vector<int> canon((size_t)n);
-    for (int i = 0; i < n; ++i) canon[(size_t)i] = i;
+    // Bound the recorded-list cache on long-lived servers with shifting active slot sets.
+    if (slot_graphs_.size() >= 256) {
+        for (auto& [k, cl] : slot_graphs_) if (cl) l0_.destroy_recorded(cl);
+        slot_graphs_.clear();
+    }
     const auto shape = gemma4_decode_split_shape_for_bucket(bucket);
     auto cl = l0_.begin_record();
-    if (embed_tokens_ == nullptr) {
-        l0_.h2d(d_hidden_, h_graph_embed_, (size_t)n * (size_t)cfg_.hidden_size * sizeof(uint16_t));
-        if (cfg_.per_layer_input) l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)n * sizeof(int));
-    } else {
-        l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)n * sizeof(int));
+    try {
+        if (embed_tokens_ == nullptr) {
+            l0_.h2d(d_hidden_, h_graph_embed_, (size_t)n * (size_t)cfg_.hidden_size * sizeof(uint16_t));
+            if (cfg_.per_layer_input) l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)n * sizeof(int));
+        } else {
+            l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)n * sizeof(int));
+        }
+        l0_.h2d(d_positions_, h_graph_pos_, (size_t)n * sizeof(int));
+        enqueue_slots_body(n, slot_ids, shape.ns_sliding, shape.ns_full, false);
+        l0_.d2h(h_graph_out_, d_out_tok_, (size_t)n * sizeof(int));
+        l0_.end_record(cl);
+    } catch (...) {
+        l0_.abort_record();
+        try { l0_.destroy_recorded(cl); } catch (...) {}
+        throw;
     }
-    l0_.h2d(d_positions_, h_graph_pos_, (size_t)n * sizeof(int));
-    enqueue_slots_body(n, canon.data(), shape.ns_sliding, shape.ns_full, false);
-    l0_.d2h(h_graph_out_, d_out_tok_, (size_t)n * sizeof(int));
-    l0_.end_record(cl);
-    slot_graphs_.emplace(key, cl);
+    slot_graphs_.emplace(std::move(key), cl);
     return cl;
 }
 
@@ -3278,20 +3298,19 @@ void Gemma4Engine::decode_slots(int num_active, const int* slot_ids, const int* 
     if (num_active < 1 || num_active > num_slots_ || num_active > max_decode_slots_) {
         throw std::runtime_error("Fail-closed: Gemma4Engine::decode_slots num_active out of range");
     }
-    bool canonical = true;
     int max_pos = 0;
     for (int i = 0; i < num_active; ++i) {
         if (slot_ids[i] < 0 || slot_ids[i] >= num_slots_) throw std::runtime_error("decode_slots invalid slot_id");
         if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) throw std::runtime_error("decode_slots token ID out of range");
         if (positions[i] < 0 || positions[i] >= max_seq_) throw std::runtime_error("decode_slots position out of range");
-        if (slot_ids[i] != i) canonical = false;
         if (positions[i] > max_pos) max_pos = positions[i];
     }
     const int bucket = decode_bucket(max_pos);
-    if (use_graph_replay_ && canonical && dump_all_logits == nullptr) {
+    if (use_graph_replay_ && dump_all_logits == nullptr) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        ze_command_list_handle_t cl = (num_active == 1) ? graph_m1_[bucket]
-                                                        : get_or_record_slots_graph(num_active, bucket);
+        ze_command_list_handle_t cl = (num_active == 1 && slot_ids[0] == 0)
+                                          ? graph_m1_[bucket]
+                                          : get_or_record_slots_graph(num_active, slot_ids, bucket);
         for (int i = 0; i < num_active; ++i) {
             h_graph_tok_[i] = tok_ids[i];
             h_graph_pos_[i] = positions[i];

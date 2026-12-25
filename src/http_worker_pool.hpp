@@ -16,6 +16,8 @@
 #include <functional>
 #include <mutex>
 #include <set>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -83,6 +85,48 @@ bool wait_keepalive(int fd, const Stop& stop, double idle_seconds = 15.0) {
     return false;
 }
 
+// Target of the GET request waiting on fd, without its query string and without consuming a byte. Empty when the
+// peer has not sent "GET <target> " within wait_seconds, sent something else, or left.
+template <class Stop>
+std::string peek_get_target(int fd, const Stop& stop, double wait_seconds = 0.25) {
+    using namespace std::chrono;
+    constexpr std::string_view get = "GET ";
+    const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(wait_seconds));
+    char buf[256];
+    ssize_t seen = 0;
+    for (;;) {
+        // Poll before every read: Windows has no MSG_DONTWAIT, so a read on an empty socket would block there.
+        pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
+        const int ready = ::poll(&pfd, 1, 50);
+        if (ready < 0 && errno != EINTR) return {};
+        if (ready > 0) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+            if (n == 0) return {};
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return {};
+            if (n > 0) {
+                const std::string_view head(buf, static_cast<size_t>(n));
+                if (head.substr(0, get.size()) != get.substr(0, head.size())) return {};
+                if (head.size() > get.size()) {
+                    const size_t end = head.find_first_of(" \r\n", get.size());
+                    if (end != std::string_view::npos) {
+                        if (head[end] != ' ') return {};
+                        const std::string_view target = head.substr(get.size(), end - get.size());
+                        return std::string(target.substr(0, target.find('?')));
+                    }
+                    if (head.size() == sizeof(buf)) return {};
+                }
+            }
+            // A partial line is readable all the time: wait for the rest on the hang-up event alone, without spinning.
+            if (n <= 0 || n == seen) {
+                pollfd gone{fd, POLLRDHUP, 0};
+                if (::poll(&gone, 1, 5) > 0) return {};
+            }
+            if (n > 0) seen = n;
+        }
+        if (stop() || steady_clock::now() >= deadline) return {};
+    }
+}
+
 class HttpWorkerPool {
     using Handle = std::function<void(int)>;
     std::mutex mu_;
@@ -141,6 +185,12 @@ public:
         return true;
     }
 
+    // No worker is free for a new connection: it would wait in the queue.
+    bool saturated() {
+        std::lock_guard lock(mu_);
+        return pending_.size() + active_.size() >= threads_.size();
+    }
+
     void stop() {
         {
             std::lock_guard lock(mu_);
@@ -156,20 +206,37 @@ public:
 
 class GpuRequestGate {
     struct Waiter {
-        uint64_t ticket;
         std::condition_variable cv;
+        bool granted = false;
+        bool abandoned = false;
     };
 
     mutable std::mutex mu_;
     std::deque<Waiter*> waiters_;
-    uint64_t next_ticket_ = 0;
-    uint64_t serving_ticket_ = 0;
+    bool active_ = false;
     bool stopped_ = false;
 
-    void advance_locked() {
-        ++serving_ticket_;
-        if (!waiters_.empty() && waiters_.front()->ticket == serving_ticket_)
-            waiters_.front()->cv.notify_one();
+    void grant_next_locked() {
+        if (active_ || stopped_) return;
+        while (!waiters_.empty()) {
+            Waiter* waiter = waiters_.front();
+            waiters_.pop_front();
+            if (waiter->abandoned) continue;
+            waiter->granted = true;
+            active_ = true;
+            waiter->cv.notify_one();
+            return;
+        }
+    }
+
+    void erase_waiter_locked(Waiter* waiter) {
+        for (auto it = waiters_.begin(); it != waiters_.end(); ++it) {
+            if (*it == waiter) {
+                waiter->abandoned = true;
+                waiters_.erase(it);
+                return;
+            }
+        }
     }
 
 public:
@@ -185,20 +252,38 @@ public:
             }
             std::unique_lock lock(gate.mu_);
             if (gate.stopped_ || stop() || peer_disconnected(fd)) return;
-            Waiter waiter{gate.next_ticket_, {}};
-            gate.waiters_.push_back(&waiter);
-            ++gate.next_ticket_;
-            while (!gate.stopped_ && waiter.ticket != gate.serving_ticket_)
-                waiter.cv.wait(lock);
-            if (gate.stopped_) return;
-
-            if (!gate.waiters_.empty() && gate.waiters_.front() == &waiter) gate.waiters_.pop_front();
-            if (!stop() && !peer_disconnected(fd)) {
+            if (!gate.active_ && gate.waiters_.empty()) {
+                gate.active_ = true;
                 owner_ = &gate;
                 allowed = true;
-            } else {
-                // A disconnected or cancelled request never occupies the GPU slot; hand the turn on immediately.
-                gate.advance_locked();
+                return;
+            }
+            Waiter waiter;
+            gate.waiters_.push_back(&waiter);
+            for (;;) {
+                if (gate.stopped_) {
+                    gate.erase_waiter_locked(&waiter);
+                    return;
+                }
+                if (waiter.granted) {
+                    if (!stop() && !peer_disconnected(fd)) {
+                        owner_ = &gate;
+                        allowed = true;
+                    } else {
+                        // A disconnected or cancelled request never occupies the GPU slot; hand the turn on immediately.
+                        gate.active_ = false;
+                        gate.grant_next_locked();
+                    }
+                    return;
+                }
+                // Poll while queued so a disconnected streaming client is dropped from the FIFO without waiting
+                // for the active request to finish.
+                waiter.cv.wait_for(lock, std::chrono::milliseconds(20));
+                if (waiter.granted || gate.stopped_) continue;
+                if (stop() || peer_disconnected(fd)) {
+                    gate.erase_waiter_locked(&waiter);
+                    return;
+                }
             }
         }
         Lease(const Lease&) = delete;
@@ -206,7 +291,8 @@ public:
         ~Lease() {
             if (!owner_) return;
             std::lock_guard lock(owner_->mu_);
-            owner_->advance_locked();
+            owner_->active_ = false;
+            owner_->grant_next_locked();
         }
         bool allowed = false;
     };
@@ -214,7 +300,10 @@ public:
     void shutdown() {
         std::lock_guard lock(mu_);
         stopped_ = true;
-        for (Waiter* waiter : waiters_) waiter->cv.notify_one();
+        for (Waiter* waiter : waiters_) {
+            waiter->abandoned = true;
+            waiter->cv.notify_one();
+        }
         waiters_.clear();
     }
 

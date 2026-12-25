@@ -360,8 +360,8 @@ static void test_kernel_source_contracts() {
         CHECK(p != std::string::npos, "build_all.sh has deepseek_v41_ops target");
         if (p != std::string::npos) {
             const std::string chunk = build.substr(p, 700);
-            CHECK(chunk.find("62, True") != std::string::npos, "deepseek_v41_ops expected executable count is 62");
-            CHECK(chunk.find("62, False") != std::string::npos, "deepseek_v41_ops_decode128 expected executable count is 62");
+            CHECK(chunk.find("64, True") != std::string::npos, "deepseek_v41_ops expected executable count is 64");
+            CHECK(chunk.find("64, False") != std::string::npos, "deepseek_v41_ops_decode128 expected executable count is 64");
         }
     }
     const std::string maincpp = read_text("src/main.cpp");

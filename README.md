@@ -49,6 +49,7 @@ git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
 
 # Everyday commands
 xe-serve quickstart                 # detect your Arc GPU + RAM and print download + launch flags
+xe-serve serve --model ~/models/... # zero-flag auto-profiled server + built-in chat UI at /ui
 xe-serve launcher --open            # local Web UI on http://127.0.0.1:8080
 xe-serve run --model ~/models/...   # auto-profile launch (explicit flags override)
 xe-serve update                     # upgrade from source (add --prebuilt for zero-build install)
@@ -96,6 +97,15 @@ All figures below use real model-card sampling (`T > 0`, thinking on); speculati
 | **1x Arc Pro B65 / B70 (32 GB)** | Native (`v0.15.0`, [`#106`](https://github.com/SergiioB/xe-serve/issues/106), [`#165`](https://github.com/SergiioB/xe-serve/issues/165)) | `Qwen4-35B-A3B` EXL3 `4.17` / `XeBit4.9` | `125.1` serial, `219.4` MTP-K2, `298.2` DFlash-7, `562.9` at `C=16`; `1,048,320` (`1M`) live `k8v4` on B65 (`78.2 tok/s`) |
 | **2x Arc B580 / B60 / B70** | Native ([`#164`](https://github.com/SergiioB/xe-serve/issues/164), [`#132`](https://github.com/SergiioB/xe-serve/issues/132), `v0.16.1`) | `Qwen4` / `NemoChonk 95B` (`--tp 2`), `DeepSeek 748B` (`--pp auto` / `--ep 2`) | `2x B580` `183.0` MTP-K3; `2x B60` `217.0 @ 256K`; `2x B70` `374.9` Glimpse v1, `NemoChonk 95B` `163–172` MTP-K3, `DeepSeek 748B` `21.1` |
 
+### Quantization, Bandwidth Roofline & Power (`1×` / `2× B70`)
+
+Autoregressive decode (`M = 1..8`) on Intel Arc Battlemage is **memory-bandwidth bound** (`~4 FLOP/byte` vs `~311 FLOP/byte` FP16 XMX ridge). `xe-serve` streams compressed `2–4 bit` payloads across GDDR6 once and unpacks in registers (`0 B` spill) inside memory latency, supporting **6 native formats** (`EXL3 mul1`, `MXFP4`, `INT4 QAT`, `XeBit4`, `FP8`, `BF16`):
+
+- **4-bit EXL3 near physical GDDR6 ceiling:** On `1× B70` (`608 GB/s` pin / `~590 GB/s` STREAM), dense `Muse-30B EXL3 4.00 bpw` reaches **`36.05 tok/s` = `490.5 GB/s` end-to-end (`80.7%` of pin)** with zero speculative decoding (`558–574 GB/s` = `92–94%` kernel MBU), and beats scalar INT4 by **`+1.5 dB` SQNR (`0.41 dB` from Shannon)**.
+- **Fewer GDDR6 bytes save electricity (measured via Linux `xe` `hwmon`):** On the exact same `95B-A7B` model (`NemoChonk-Nano-95B`, `2× B70 --tp 2`, `mtp_k=3`, `T=0.7`), `EXL3 3.12 bpw` runs **`+13.6%` faster** (`132.4` vs `116.6 tok/s`), **`57 W` cooler** (`380.9` vs `437.8 W`), and uses **`23.5%` fewer Joules/token** (`2.93` vs `3.83 J/tok`) than native `MXFP4`. Lossless `DFlash-2` on `Muse-30B` (`2× B70`) doubles speed (`56.4 -> 114.2 tok/s`) and cuts energy **`50%` (`8.26 -> 4.17 J/tok`)** at flat board power (`458 W`).
+
+Full tables, roofline proofs (`EXL3 mul1` vs custom XOR-trellis / GPTQ-2D ceilings), and reproducible `hwmon` scripts: **[`docs/QUANTIZATION-ROOFLINE.md`](docs/QUANTIZATION-ROOFLINE.md)**.
+
 ---
 
 ## Supported Models
@@ -116,11 +126,11 @@ All figures below use real model-card sampling (`T > 0`, thinking on); speculati
 | Follow card-by-card setup guides (B570 to 2x B70, 16 GB RAM, DeepSeek) | [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) |
 | Run on a Lunar Lake / Panther Lake Linux laptop iGPU (UMA) | [`docs/LAPTOP-IGPU-GUIDE.md`](docs/LAPTOP-IGPU-GUIDE.md) |
 | Look up every CLI flag, environment variable, and HTTP endpoint | [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) |
-| Check full benchmark tables, context curves, and quality gates | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md) |
+| Check full benchmark tables, roofline/power receipts, and quality gates | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/QUANTIZATION-ROOFLINE.md`](docs/QUANTIZATION-ROOFLINE.md) · [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md) |
 | Map `src/` engines, kernels, and subsystem ownership | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
 | Check model-specific playbooks and known tuning recipes | [`skills/xe-serve-model-playbooks/SKILL.md`](skills/xe-serve-model-playbooks/SKILL.md) |
 | Verify format, parity, and release contracts | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
-| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
+| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
 
 ---
 

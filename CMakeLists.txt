@@ -170,6 +170,7 @@ add_executable(xe-serve
     src/muse_glimmer_model.cpp
     src/muse_glimmer_vision.cpp
     src/nemochonk_vision.cpp
+    src/vision_sidecar.cpp
     src/gemma4_model.cpp
     src/qwen3_hybrid_model.cpp
     src/nemotron_h_model.cpp
@@ -177,6 +178,9 @@ add_executable(xe-serve
     src/llama_model.cpp
     src/lfm3_model.cpp
     src/lfm3_dflash2.cpp
+    src/hy41_model.cpp
+    src/hy41_engram.cpp
+    src/hy41_dfly.cpp
     src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/deepseek_v41_engram.cpp
@@ -281,6 +285,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
     add_executable(test_qwen4_vision_residency_gpu EXCLUDE_FROM_ALL
         tests/test_qwen4_vision_residency_gpu.cpp
         src/qwen4_vision.cpp
+        src/vision_sidecar.cpp
         src/safetensors.cpp
         src/l0_runtime.cpp
         src/tokenizer.cpp
@@ -297,6 +302,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_vision_gpu.cpp")
         tests/test_nemochonk_vision_gpu.cpp
         src/nemochonk_vision.cpp
         src/qwen4_vision.cpp
+        src/vision_sidecar.cpp
         src/safetensors.cpp
         src/l0_runtime.cpp
         src/tokenizer.cpp
@@ -375,6 +381,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nvme_prefix_cache_cpu.cpp")
     target_include_directories(test_nvme_prefix_cache_cpu PRIVATE src)
     target_compile_options(test_nvme_prefix_cache_cpu PRIVATE -O2 -Wall -Wextra -Werror)
     target_link_libraries(test_nvme_prefix_cache_cpu PRIVATE Threads::Threads)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nvme_idle_persist_cpu.cpp")
+    add_executable(test_nvme_idle_persist_cpu EXCLUDE_FROM_ALL tests/test_nvme_idle_persist_cpu.cpp)
+    target_include_directories(test_nvme_idle_persist_cpu PRIVATE src)
+    target_compile_options(test_nvme_idle_persist_cpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(test_nvme_idle_persist_cpu PRIVATE Threads::Threads)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nvme_host_blob_cpu.cpp")
+    add_executable(test_nvme_host_blob_cpu EXCLUDE_FROM_ALL tests/test_nvme_host_blob_cpu.cpp)
+    target_include_directories(test_nvme_host_blob_cpu PRIVATE src)
+    target_compile_options(test_nvme_host_blob_cpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(test_nvme_host_blob_cpu PRIVATE Threads::Threads)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_moe_cpu_cold_cpu.cpp")
     add_executable(test_moe_cpu_cold_cpu EXCLUDE_FROM_ALL tests/test_moe_cpu_cold_cpu.cpp)

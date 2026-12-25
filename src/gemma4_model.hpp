@@ -8,12 +8,14 @@
 #include "gemma4_exl3.hpp"
 #include "gemma4_ple_residency.hpp"
 #include "gemma4_prefix_cache.hpp"
+#include "nvme_host_blob_store.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -434,7 +436,7 @@ public:
     bool  m1_topk_consumed_ = false;
     ze_command_list_handle_t graph_verify_[9][6] = {};
     ze_command_list_handle_t graph_verify_inv_[9][6] = {}; // m_invariant verify graphs
-    std::unordered_map<int, ze_command_list_handle_t> slot_graphs_; // canonical multi-slot decode graphs (key = (n << 4) | bucket)
+    std::map<std::vector<int>, ze_command_list_handle_t> slot_graphs_; // slot-exact multi-slot decode graphs (key = bucket, n, slot ids)
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
@@ -504,6 +506,7 @@ public:
     // Set XE_GEMMA4_PREFIX_CACHE=0 (or --no-prefix-cache) to disable. Host budget XE_GEMMA4_PREFIX_CACHE_MB
     // (default min(4096 MiB, 25% of MemAvailable)). nullptr when off, and then nothing below runs.
     std::unique_ptr<Gemma4PrefixCache> t2_cache_;
+    std::shared_ptr<NvmeHostBlobStore> t2_nvme_;
     std::string t2_model_dir_;
     size_t t2_budget_bytes_ = 0;
     uint64_t t2_model_fp_ = 0;
@@ -516,6 +519,8 @@ public:
     Gemma4T2Hit t2_restore(const std::vector<int>& prompt, int min_len);
     // Snapshots the KV of positions [0, tokens.size()) right after `tokens` were prefilled.
     void t2_capture(const std::vector<int>& tokens, bool dflash_ready = false);
+    Gemma4PrefixCache* t2_cache() { return t2_cache_.get(); }
+    void attach_t2_nvme(std::shared_ptr<NvmeHostBlobStore> store) { t2_nvme_ = std::move(store); }
 
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,
@@ -589,7 +594,7 @@ private:
     ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
     ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool m_inv);
-    ze_command_list_handle_t get_or_record_slots_graph(int n, int bucket);
+    ze_command_list_handle_t get_or_record_slots_graph(int n, const int* slot_ids, int bucket);
     void launch_layer_attn(const Gemma4LayerWeights& lw, int l, void* qkv_p, void* q_p, void* pos_p,
                            void* out_p, void* k_c, void* v_c, void* u_sc, int M,
                            int ns_sliding, int ns_full, bool m_inv);

@@ -88,17 +88,15 @@ Full-layer 2-microbatch BCS/CCS overlap (`src/qwen4_tp_pipeline.hpp`) is enabled
 
 ## Offload MoE experts through three tiers
 
-Experts live in VRAM slots, then pinned host slots (least recently used), then the checkpoint files. The host code is `src/qwen4_moe_tiers.hpp`, which has CPU tests.
+Experts live in VRAM slots, then pinned host slots (full-scan LFU, LRU rollback `XE_MOE_HOST_LRU=1`), then the checkpoint files. The host code is `src/qwen4_moe_tiers.hpp`, which has CPU tests.
 
-1. Read a 4 KiB-aligned superset and leave the expert at `region + skew`, so `O_DIRECT` works at any file offset.
+1. Read a 4 KiB-aligned superset, then slide the expert to the 4 KiB-aligned region start, so `O_DIRECT` works at any file offset and any per-expert byte size.
 2. Pin the host slots that the current decode step reads. A queued copy must never lose its source.
 3. Warm the host tier from prefill. `resolve_prefill` reads admitted misses straight into free slots, up to a fair share per layer. `XE_NO_TIER2_PREFILL_WARM` turns it off.
 4. Upload on the copy engine (`h2d_bcs`) with events, so compute runs during the upload.
 5. Touch every page of the pinned buffers at load, not on the first miss.
 
-Check the `[moe-cache] tiers:` startup line when you quantize a new MoE. `O_DIRECT` currently also needs a per-expert byte size that is a multiple of 4096. Otherwise tier 3 falls back to buffered reads: `Qwen3.8-Flash-Next-XeBit3` read 20.08 GiB in 10.1 s that way, about 2.1 GB/s.
-
-**Open:** aligning each tensor's region start inside a slot should remove the size requirement (not implemented).
+Check the `[moe-cache] tiers:` startup line when you quantize a new MoE. Unpacked slots keep every tensor at a 4 KiB-aligned region start after the aligned `O_DIRECT` read, so a per-expert size that is not a multiple of 4096 no longer forces buffered reads. Aligned destinations stay on Direct slot reads. If `zeMemAllocHost` refuses `O_DIRECT` with `EFAULT`, runtime falls back to a buffered read into the aligned slot instead of bouncing through an extra memcpy. Bounce staging runs only with `XE_MOE_IO_MODE=bounce`, `XE_MOE_BOUNCE_STAGE=1`, or a genuinely unaligned tensor region. Bounce copies land unpacked experts at the aligned region start. Exclusive Tier-2 victims use full-scan LFU. Rollback: `XE_MOE_IO_MODE=bounce`, `XE_MOE_HOST_LRU=1`.
 
 ## Replay recorded command lists
 

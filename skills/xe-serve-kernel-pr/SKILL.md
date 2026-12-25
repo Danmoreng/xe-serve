@@ -12,7 +12,7 @@ Which optimization to try, and which already failed: `xe-serve-xe2-xmx-playbooks
 ## 1. Measure the kernel's share first
 
 1. Take a baseline on the exact model, quant, depth, concurrency and drafter.
-2. Attribute GPU time and MBU with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`, host time with `XE_SERVE_HOST_PROFILE=1`. TS profiling turns graph replay off, so its wall time is not production wall time. `XE_SERVE_PROFILE=1` adds `sync()` calls: do not time with it.
+2. Attribute GPU time and MBU with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (also emits `[TS-RUNTIME]` with syncs, implicit drains, launches, barriers, arg-cache hit %, fast-cache hit %, and H2D/D2H bytes), and host time + wait outcomes with `XE_SERVE_HOST_PROFILE=1` (`sync(ccs/q/b0/b1/ev)`, `spin%`, `block`, `drain`, `arg_hit%`). TS profiling turns graph replay off, so its wall time is not production wall time. `XE_SERVE_PROFILE=1` adds `sync()` calls: do not time with it.
 3. State the ceiling: `step_ms / (step_ms - kernel_ms)`. For Qwen4, `scripts/qwen4_flops_bytes.py <dir>/config.json --mode prefill|decode` in this skill counts FLOPs and bytes.
 
 Done when you can name the kernel's ms per step and the largest end-to-end gain it can give. A 15% faster kernel that takes 20% of the step gives about 3%.
@@ -23,7 +23,16 @@ Done when you can name the kernel's ms per step and the largest end-to-end gain 
 - **Work-group size:** at SIMD16 keep 256-GRF groups at `<= 512` work-items. A larger one builds cleanly and fails only at `zeKernelCreate` (`0x78000013`), so load the kernel on a GPU before you trust the build.
 - **Order is part of the contract:** keep subgroup size, reduction order and FP32 accumulation order. Keep the module's build flags, `-cl-fp32-correctly-rounded-divide-sqrt` included.
 - **Shared helpers** go in `kernels/xe2_common.h`. Before you write a decoder or converter, look there; before you change one, list every module that includes it and rebuild them all.
-- **IGC traps** (gates 18 and 19 in `tests/audit_static.py`): `dot_acc_sat` with a non-uniform `uchar4` constant, and vector-pointer casts passed to `intel_sub_group_2d_block_{read,write}*`, are miscompiled without a warning. Pass a scalar `ushort arr[]`. Do not read one base pointer through casts of different widths in one function.
+- **IGC & subgroup convergence traps** (gates 18 and 19 in `tests/audit_static.py`, plus `#460`):
+  - `dot_acc_sat` with a non-uniform `uchar4` constant, and vector-pointer casts passed to `intel_sub_group_2d_block_{read,write}*`, are miscompiled without a warning. Pass a scalar `ushort arr[]`. Do not read one base pointer through casts of different widths in one function.
+  - **Converged subgroup collectives (`#460`):** every lane must execute `sub_group_broadcast` / subgroup shuffles unconditionally before lane-dependent selection (never wrap a `sub_group_broadcast` inside `lane < 8 ? ... : ...`).
+  - **Long-context FP16 softmax underflow (`#460`):** in FP16 DPAS `P×V`, small weights (`p < 2^-14`) round to zero and vanish over `32K+` keys unless scaled into the FP16 normal range (e.g., `p * 2^14`) before `convert_half` and unscaled once on the FP32 numerator; add a `32K`-key long-tail regression case.
+- **FP32 reduction & GPU sampling numerics:**
+  - Initialize float max-reduction sentinels to `-INFINITY` (never `-1e30f`) and guard comparisons with `isfinite(v)` so extreme logits or NaNs never corrupt argmax.
+  - For deterministic Coupled Gumbel-Max (`xe2_sample_gumbel_argmax_*`), clamp the 24-bit uniform `u = (k + 0.5f) * 2^-24` with `fmin(u, 0x1.fffffep-1f)` before `-log(-log(u))` so the top code (`k = 2^24 - 1`) never rounds to `1.0f` and produces `+inf`.
+  - Keep pure-FP32 GPU sampling kernels (`xe2_sample_*`) outside `#ifndef XE2_OPS_DECODE128_ONLY` and prefix-covered in `kernels/build_all.sh` so both 128-GRF and 256-GRF twins stay `0 B` spill and `0` FP64.
+  - For full-vocab Top-K (`topk_f32_stage1` + `topk_f32_stage2`), avoid `K`-pass global scans: in stage-1 (`K <= 64`), run a 2-pass 256-bin SLM radix histogram (`top8`, then `mid8` on the boundary bucket) + 128-element SLM bitonic sort (`5.87×–7.09×` faster on B70 at `M=1..4, V=151,936, K=64`, `ndiff=0`, `0 B` spill) to emit sorted per-WG chunks; in stage-2, merge those sorted chunks with a K-way frontier cursor (zero global writes, zero `CLK_GLOBAL_MEM_FENCE`, keep generic scan fallback) and re-reduce only the winning subgroup on `r > 0` while keeping every `barrier(CLK_LOCAL_MEM_FENCE)` uniform.
+  - On low-WG `M <= 16` BF16 XMX projections (`lm_head_bf16_xmx_f32`), splitting the single-band `!have_band1` path from dual-band `M > 16` halves live accumulators cleanly, but do **not** add `intel_sub_group_2d_block_prefetch_16b_32r16x2c` on `M <= 32` (`lm_head_bf16_xmx_f32` already hits `97.2%` B70 pin BW and regressed `-2%` to `-5%`, while `gemma4_ple_project_xmx_bf16` regressed `-9%` to `-12%` at `M=1..4`).
 - **Pointer tables:** kernels that dereference device pointers need `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE`.
 
 ## 3. Build and gate
@@ -42,9 +51,9 @@ xe-serve ... --kernels "$SCRATCH"
 
 ## 4. Prove equality
 
-- **Lossless change:** run old and new kernels on the same inputs and compare **output bytes**, with the output buffer filled with a sentinel first so a missing store shows. Cover each `M` branch, partial tiles, at least 3 seeds, and for decoders every code in every lane.
+- **Lossless change & `M=1` vs `M>1` raw-bit invariance:** compare **output bytes** (raw FP32 partials and BF16 stores) between old and new kernels with dual-sentinel OOB guards (`0xdead`/`0xbabe`) so missing or OOB stores show. Whenever a `.cl` kernel has `M==1` vs `M>1` or split-KV/tree-mask branches, test `M=1,2,4,8,16`, cancellation impulses (`#462`), partial tiles, `pos0 % 16` boundaries, at least 3 seeds, and for decoders every code in every lane.
 - **Lossy change:** KL or `rel_l2` against BF16, plus `ndiff = 0` against a CPU reference of the same format.
-- **Model level:** greedy token IDs against `main`, serial and with each drafter that dispatches the kernel, and once after a long prompt. Compare IDs, not text.
+- **Model level (20-case gate):** **never claim `ndiff = 0` from 1–4 short 64-token greedy prompts alone.** Run `python3 tests/xe_exact_parity_harness.py --family <fam> --model <dir> --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both` (`9` greedy + `11` real `T>0` sampled, `96–256` tokens, checking `reasoning_content`, `content`, `completion_tokens`, `finish_reason`, and cold `cached_tokens == 0`), plus `base_vs_candidate` against `main`.
 
 ## 5. Benchmark
 

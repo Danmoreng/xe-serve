@@ -87,6 +87,19 @@ struct SpecBackoffConfig {
     double ema_alpha = 0.20;     // EMA weight per speculative round
 };
 
+// Settings for a drafter whose whole round costs little more than one serial step, so that a round pays off from
+// `break_even` accepted drafts on average (round time / serial step time - 1). Cools down only when the mean accepted
+// count falls below that; zero-accept rounds are common in ordinary text and count through the mean, not as a streak.
+inline SpecBackoffConfig break_even_backoff_config(int k, double break_even) {
+    SpecBackoffConfig cfg;
+    cfg.enabled = spec_backoff_env_enabled();
+    cfg.zero_streak_limit = 12;
+    cfg.ema_alpha = 0.10;
+    cfg.collapse_rate = break_even / std::max(1, k);
+    cfg.recover_rate = 1.0 / std::max(1, k);
+    return cfg;
+}
+
 class SpecAdaptiveBackoff {
 public:
     SpecAdaptiveBackoff() : SpecAdaptiveBackoff(default_config()) {}
@@ -199,5 +212,16 @@ private:
     long long cooldowns_ = 0;
     long long recoveries_ = 0;
 };
+
+// DFlash-2 drafters often run at 10-20% per-draft acceptance yet still beat serial decode because a
+// 15-row verify reads the same weights as one decode step. The fixed 12%/25% acceptance policy cooled
+// them down permanently (e.g. LFM3 at 14.6% acceptance skipped ~90% of rounds). Cap the break-even
+// policy to the measured round/step ratio instead; rollback XE_SPEC_BACKOFF_LEGACY=1 restores default.
+inline SpecAdaptiveBackoff speculative_dflash_backoff(int k, double break_even = 0.35) {
+    if (k >= 4 && !env_flag_on("XE_SPEC_BACKOFF_LEGACY")) {
+        return SpecAdaptiveBackoff(break_even_backoff_config(k, break_even));
+    }
+    return SpecAdaptiveBackoff();
+}
 
 } // namespace xe2

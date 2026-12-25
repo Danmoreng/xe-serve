@@ -32,6 +32,13 @@ struct ChatContentPart {
     int image_cols = 0;       // for Kind::Image: merged tokens per row (grid_w / 2); NemoChonk emits [IMG_BREAK] per row
 };
 
+struct ChatAssistantBlock {
+    enum class Kind { Thinking, Text, ToolCall };
+    Kind kind = Kind::Text;
+    std::string text;       // Thinking/Text: exact block text
+    int tool_index = -1;    // ToolCall: index into ChatMessage::tool_calls
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
@@ -40,6 +47,10 @@ struct ChatMessage {
     std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
     std::vector<ChatContentPart> parts = {};   // optional multimodal content parts (text + image placeholders)
     std::string name = {};                     // optional tool name (muse_glimmer tool turns)
+    // Assistant content blocks in chronological order (Anthropic Messages / rich clients). When
+    // non-empty, templates that preserve block order render these instead of collapsing reasoning,
+    // text and tool calls into the legacy three fields.
+    std::vector<ChatAssistantBlock> blocks = {};
 };
 
 struct ReasoningDelta {
@@ -84,6 +95,7 @@ inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "glm5_next_text") return "glm5_next";
     if (model_type == "mistral5" || model_type == "mistral_large5" || model_type == "nemochonk_text") return "nemochonk";
     if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") return "muse_glimmer";
+    if (model_type == "hy_v4_flash" || model_type == "hy_v4_flash_text") return "hy_v4_flash";
     return model_type;
 }
 
@@ -189,6 +201,15 @@ public:
     void set_o11y_flash_template(bool v) {
         is_o11y_flash_ = v;
         if (v) o11y_template_unknown_sha256_.clear();
+    }
+    // Qwen3.8-Flash-Next (qwen4_exp) chat_template.jinja that the C++ renderer reproduces.
+    static constexpr const char* kQwen38FlashNextChatTemplateSha256 =
+        "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
+    bool is_qwen38_flash_template() const { return is_qwen38_flash_; }
+    const std::string& qwen38_template_unknown_sha256() const { return qwen38_template_unknown_sha256_; }
+    void set_qwen38_flash_template(bool v) {
+        is_qwen38_flash_ = v;
+        if (v) qwen38_template_unknown_sha256_.clear();
     }
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
@@ -320,6 +341,8 @@ private:
     bool can_split_before_metaspace_ = false;
     bool is_o11y_flash_ = false;
     std::string o11y_template_unknown_sha256_;
+    bool is_qwen38_flash_ = false;
+    std::string qwen38_template_unknown_sha256_;
     int32_t bos_id_ = -1;
 
     std::vector<std::string> id_to_token_;

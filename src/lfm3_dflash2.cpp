@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -289,7 +291,14 @@ void Lfm3DFlash2Drafter::reset_state() {
 }
 
 void Lfm3DFlash2Drafter::launch_linear(const Lfm3Linear& lin, void* x, void* out, int M) {
-    if (M <= 16) {
+    static const bool m16_fast = [] {
+        const char* v = std::getenv("XE_LFM3_M16_FAST");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (M <= 16 && m16_fast) {
+        l0_.launch(target_.k_bf16_gemm_fast_, (uint32_t)((lin.N + 63) / 64), (uint32_t)((M + 63) / 64), 1,
+                   128u, 1, 1, x, lin.bf16_w, out, M, lin.N, lin.K);
+    } else if (M <= 16) {
         l0_.launch(target_.k_linear_m16_, (uint32_t)((lin.N + 127) / 128), (uint32_t)((M + 15) / 16), 1,
                    64u, 1, 1, x, lin.bf16_w, out, M, lin.N, lin.K, 1.0f);
     } else {

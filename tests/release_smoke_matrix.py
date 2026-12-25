@@ -309,8 +309,8 @@ def main():
         ["prlimit", f"--memlock={limit}", str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args,
          "--max-seq", "8192", "--prompt", "Say hello.", "--max-tokens", "8", "--temp", "0", "--mtp-k", "0"],
         env={"XE_NGRAM_RESIDENCY": "auto"})
-    # Auto uses demand paging when locking is unavailable, or NVMe when the table cannot fit in RAM.
-    fallback = re.search(r"\[Qwen4-PLE\][^\n]*\bresidency=(mmap-fast|nvme)\b", o_ml + e_ml)
+    # Auto prefaults into page cache when locking is unavailable and RAM fits, or uses NVMe when the table cannot fit in RAM.
+    fallback = re.search(r"\[Qwen4-PLE\][^\n]*\bresidency=(mmap-fast|ram-prefault|nvme)\b", o_ml + e_ml)
     residency = fallback.group(1) if fallback else "unconfirmed"
     record("S6.low_memlock_fallback", rc_ml == 0 and fallback is not None,
            f"rc={rc_ml}, limit_bytes={limit}, residency={residency}", dt_ml)

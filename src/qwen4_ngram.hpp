@@ -614,6 +614,10 @@ public:
         }
         const bool can_full_mlock = !have_rl || rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= mapped_size_;
         const bool force_prefault = (std::getenv("XE_FORCE_RAM_PREFAULT") != nullptr);
+        const bool no_prefault = [] {
+            const char* v = std::getenv("XE_NO_RAM_PREFAULT");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
 
         if (can_full_mlock && mlock(mapped_, mapped_size_) == 0) {
             mlocked_ = true;
@@ -626,14 +630,17 @@ public:
             return;
         }
 
-        if (!force_prefault) {
+        // Enough free RAM was verified above (fits_ram) but RLIMIT_MEMLOCK refuses mlock on stock hosts.
+        // A prefaulted page-cache map avoids the per-token demand-fault penalty of mmap-fast (-35..40 tok/s)
+        // while staying reclaimable under pressure. Rollback: XE_NO_RAM_PREFAULT=1 -> old mmap-fast.
+        if (!force_prefault && (no_prefault || !fits_ram)) {
             active_residency = Qwen4NgramResidency::MMAP;
             madvise(mapped_, mapped_size_, MADV_RANDOM);
             residency_mode_label_ = "mmap-fast";
             double cur_gib = (have_rl && rl.rlim_cur != RLIM_INFINITY) ? ((double)rl.rlim_cur / 1073741824.0) : -1.0;
             std::fprintf(stderr,
                          "[Qwen4-PLE] WARNING: mlock failed (RLIMIT_MEMLOCK=%.2f GiB < %.2f GiB table) — falling back to unpinned mmap-fast (-35 to -40 tok/s penalty!). "
-                         "Run `ulimit -l unlimited` or add `memlock unlimited` to /etc/security/limits.d/.\n",
+                         "Run `ulimit -l unlimited` or add `memlock unlimited` to /etc/security/limits.d/, or unset XE_NO_RAM_PREFAULT to use ram-prefault.\n",
                          cur_gib, (double)mapped_size_ / 1073741824.0);
             std::fprintf(stderr,
                          "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=mmap-fast, mlock=no-rlimit[%.2f GiB]; "

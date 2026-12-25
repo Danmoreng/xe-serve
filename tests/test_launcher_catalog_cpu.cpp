@@ -609,6 +609,55 @@ static void test_json() {
     check(shell_quote("a b") == "'a b'" && shell_quote("it's") == "'it'\\''s'" && shell_quote("") == "''", "shell_quote");
 }
 
+// Level Zero lists an integrated GPU next to the card, with shared system RAM as its VRAM (#353).
+static void test_detected_gpus() {
+    const auto gpu = [](const char* name, double vram_gib, uint32_t pci, const char* arch) {
+        return quickstart::DetectedGpu{name, static_cast<uint64_t>(std::llround(vram_gib * 1073741824.0)), pci, arch};
+    };
+    const auto label = [](const HardwareState& hw) {
+        JsonVal root = JsonParser::parse(catalog_state_to_json(hw, build_catalog(hw, kModels, 8000, "127.0.0.1"), kModels, "127.0.0.1", 8000));
+        return root.at("hardware").at("card_label").as_str();
+    };
+    {
+        // Arc Pro B70 and an Arrow Lake iGPU that reports 27.8 GiB: one B70, not two B60.
+        HardwareState hw;
+        set_detected_gpus(hw, {gpu("Intel(R) Arc(TM) Pro B70 Graphics", 30.3, 0xE223, "bmg_g31"),
+                               gpu("Intel(R) Graphics", 27.8, 0x7D67, "spirv-jit")});
+        check(hw.gpus == 1 && hw.devices.size() == 1 && hw.devices[0].device_id == 0xE223, "igpu: B70 + iGPU is one card");
+        check(std::fabs(hw.per_gpu_vram_gb - 30.3) < 1e-6, "igpu: B70 VRAM, not the iGPU's");
+        check(label(hw) == "Intel Arc Pro B70 (32 GB)", "igpu: B70 label");
+        const auto rs = build_catalog(hw, kModels, 8000, "127.0.0.1");
+        const Recipe* q = find(rs, "qwen4-35b-a3b-exl3-417");
+        check(q && q->defaults.tp == 1, "igpu: B70 recipes are single-card");
+    }
+    {
+        // The iGPU listed first, and with less memory than the card.
+        HardwareState hw;
+        set_detected_gpus(hw, {gpu("Intel(R) UHD Graphics 770", 14.6, 0xA780, "spirv-jit"),
+                               gpu("Intel(R) Arc(TM) B580 Graphics", 11.33, 0xE20B, "bmg_g21")});
+        check(hw.gpus == 1 && hw.devices.size() == 1 && hw.devices[0].device_id == 0xE20B, "igpu: iGPU + B580 is one card");
+        check(std::fabs(hw.per_gpu_vram_gb - 11.33) < 1e-6, "igpu: B580 VRAM");
+        check(label(hw) == "Intel Arc B580 (12 GB)", "igpu: B580 label");
+    }
+    {
+        // Two cards of different size plus the iGPU: two cards, sized by the smaller one.
+        HardwareState hw;
+        set_detected_gpus(hw, {gpu("Intel(R) Arc(TM) B580 Graphics", 11.33, 0xE20B, "bmg_g21"),
+                               gpu("Intel(R) Arc(TM) Pro B60 Graphics", 22.7, 0xE211, "bmg_g21"),
+                               gpu("Intel(R) Graphics", 30.0, 0x7D67, "spirv-jit")});
+        check(hw.gpus == 2 && std::fabs(hw.per_gpu_vram_gb - 11.33) < 1e-6, "igpu: two cards keep the smaller size");
+    }
+    {
+        // Nothing but an integrated GPU, and no device at all: as before.
+        HardwareState hw;
+        set_detected_gpus(hw, {gpu("Intel(R) UHD Graphics 770", 14.6, 0xA780, "spirv-jit")});
+        check(hw.gpus == 1 && hw.devices.size() == 1 && std::fabs(hw.per_gpu_vram_gb - 14.6) < 1e-6, "igpu: iGPU alone is kept");
+        HardwareState none;
+        set_detected_gpus(none, {});
+        check(none.gpus == 1 && none.devices.empty() && none.per_gpu_vram_gb == 0.0, "igpu: no device");
+    }
+}
+
 int main() {
     std::error_code ec;
     const fs::path tmp = fs::temp_directory_path() / ("xe_launcher_catalog_" + std::to_string(::getpid()));
@@ -619,6 +668,7 @@ int main() {
     test_scan_installed(tmp);
     test_storage_probe(tmp);
     test_json();
+    test_detected_gpus();
     fs::remove_all(tmp, ec);
     if (g_fail) {
         std::fprintf(stderr, "test_launcher_catalog_cpu: %d/%d checks FAILED\n", g_fail, g_checks);

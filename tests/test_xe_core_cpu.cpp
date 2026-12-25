@@ -7,13 +7,17 @@
 // When Level-Zero headers are on the include path, the test also proves xe2::L0Runtime satisfies the
 // CommandPipeline runtime concept and that the forward-declared handle types match ze_api.h.
 #include "xe_core/command_pipeline.hpp"
+#include "xe_core/coupled_gumbel.hpp"
 #include "xe_core/draft_pipeline.hpp"
 #include "xe_core/engram_bridge.hpp"
 #include "xe_core/engine_concepts.hpp"
+#include "xe_core/event_ring.hpp"
+#include "xe_core/host_staging_ring.hpp"
 #include "xe_core/linear_desc.hpp"
 #include "xe_core/manifest_v2.hpp"
 #include "xe_core/paged_kv_table.hpp"
 #include "xe_core/step_graph_cache.hpp"
+#include "xe_core/step_graph_key.hpp"
 #include "xe_core/vmem_pool.hpp"
 
 #if __has_include(<level_zero/ze_api.h>)
@@ -103,12 +107,21 @@ static_assert(std::is_trivially_copyable_v<XeDraftProposal>);
 static_assert(std::is_trivially_copyable_v<XeDraftCapabilities>);
 static_assert(std::is_trivially_copyable_v<XeVerifyOutcome>);
 static_assert(std::is_polymorphic_v<IDraftPipeline>, "IDraftPipeline is the one allowed vtable");
+static_assert(XeGraphKeyContract<XeStepGraphKey>);
+static_assert(!std::is_polymorphic_v<GpuEventRing<2>>);
+static_assert(!std::is_polymorphic_v<HostStagingRing<XeSamplerParamsDev, 2>>);
 static_assert(XeRuntimeLike<FakeRuntime>);
+static_assert(XeSeqRuntimeLike<FakeRuntime>);
 #ifdef XE_CORE_TEST_HAS_L0
 static_assert(XeRuntimeLike<xe2::L0Runtime>, "CommandPipeline must compile against the real runtime");
+static_assert(XeCopyRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeCopyRuntimeLike");
+static_assert(XeEventHostRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeEventHostRuntimeLike");
+static_assert(XeEventGpuRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeEventGpuRuntimeLike");
+static_assert(XeSeqRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeSeqRuntimeLike");
 static_assert(std::is_same_v<XeGraphHandle, ze_command_list_handle_t>);
 static_assert(std::is_same_v<XeListHandle, ze_command_list_handle_t>);
 static_assert(std::is_same_v<XeKernelHandle, ze_kernel_handle_t>);
+static_assert(std::is_same_v<XeEventHandle, ze_event_handle_t>);
 #endif
 
 // ---------------------------------------------------------------- StepGraphCache
@@ -185,6 +198,23 @@ void test_command_pipeline() {
     p.sync();
     p.sync_queue();
     check(rt.executes == 1 && rt.syncs == 1 && rt.queue_syncs == 2, "pipeline: execute/sync forwarded");
+
+    // submit_batch fallback path on FakeRuntime (submits sequentially)
+    XeListHandle batch_cls[2] = {cl, cl};
+    const XeSubmission sb_fallback = p.submit_batch(batch_cls, 2);
+    check(sb_fallback.seq == 4, "pipeline: submit_batch fallback increments seq per list");
+
+    // submit_batch native path when runtime exposes submit_recorded_batch(cls, n)
+    struct BatchFakeRuntime : FakeRuntime {
+        uint32_t last_batch_n = 0;
+        uint64_t submit_recorded_batch(const XeListHandle*, uint32_t count) {
+            last_batch_n = count;
+            return ++submit_seq_;
+        }
+    } brt;
+    CommandPipeline<BatchFakeRuntime> bp(brt);
+    const XeSubmission sb_native = bp.submit_batch(batch_cls, 2);
+    check(sb_native.seq == 1 && brt.last_batch_n == 2, "pipeline: submit_batch forwards natively when available");
 }
 
 // ---------------------------------------------------------------- IDraftPipeline
@@ -415,6 +445,170 @@ void test_manifest() {
     tampered.replace(tampered.find("\"group_size\":16"), 15, "\"group_size\":32");
     check(check_json(tampered).code == XeManifestCode::RecipeMismatch, "manifest: edited field no longer matches recipe_id");
 }
+
+// ---------------------------------------------------------------- GpuEventRing
+struct FakeEventRuntime {
+    std::vector<XeEventHandle> host_syncs, host_resets;
+    std::vector<XeEventHandle> ccs_waits, ccs_signals, ccs_resets, bcs_waits, bcs_resets;
+    void event_host_sync(XeEventHandle ev) { host_syncs.push_back(ev); }
+    void event_host_reset(XeEventHandle ev) { host_resets.push_back(ev); }
+    void ccs_wait(XeEventHandle ev) { ccs_waits.push_back(ev); }
+    void ccs_signal_event(XeEventHandle ev) { ccs_signals.push_back(ev); }
+    void ccs_reset_event(XeEventHandle ev) { ccs_resets.push_back(ev); }
+    void bcs_wait(XeEventHandle ev) { bcs_waits.push_back(ev); }
+    void bcs_reset_event(XeEventHandle ev) { bcs_resets.push_back(ev); }
+};
+static_assert(XeEventHostRuntimeLike<FakeEventRuntime>);
+static_assert(XeEventGpuRuntimeLike<FakeEventRuntime>);
+
+void test_event_ring() {
+    auto e0 = reinterpret_cast<XeEventHandle>(uintptr_t(0x7001));
+    auto e1 = reinterpret_cast<XeEventHandle>(uintptr_t(0x7002));
+    FakeEventRuntime rt;
+
+    // 1. Device-only self-resetting chain performs zero host syncs.
+    GpuEventRing<2> dev_ring;
+    check(!dev_ring.bound(), "event_ring: unbound initially");
+    dev_ring.bind({e0, e1});
+    check(dev_ring.bound() && dev_ring.event(0) == e0 && dev_ring.event(1) == e1, "event_ring: bind sets handles");
+    const size_t s0 = dev_ring.advance_device_only();
+    dev_ring.ccs_wait_and_reset(rt, s0);
+    const size_t s1 = dev_ring.advance_device_only();
+    dev_ring.bcs_wait_and_reset(rt, s1);
+    check(s0 == 0 && s1 == 1 && dev_ring.current_slot() == 0 && dev_ring.prev_slot() == 1,
+          "event_ring: device-only cursor wraps");
+    check(rt.host_syncs.empty() && rt.host_resets.empty(), "event_ring: device-only chain does zero host waits");
+    check(rt.ccs_waits.size() == 1 && rt.ccs_waits[0] == e0 && rt.ccs_resets.size() == 1 && rt.ccs_resets[0] == e0,
+          "event_ring: ccs_wait_and_reset pairs wait + GPU reset");
+    check(rt.bcs_waits.size() == 1 && rt.bcs_waits[0] == e1 && rt.bcs_resets.size() == 1 && rt.bcs_resets[0] == e1,
+          "event_ring: bcs_wait_and_reset pairs wait + GPU reset");
+
+    // 2. Host-visible depth-2 pipelined ring: first two acquisitions never block; 3rd waits slot 0 only.
+    GpuEventRing<2> host_ring;
+    host_ring.bind({e0, e1});
+    const size_t a0 = host_ring.acquire_host_slot(rt);
+    const uint64_t g1 = host_ring.mark_signaled(a0);
+    const size_t a1 = host_ring.acquire_host_slot(rt);
+    const uint64_t g2 = host_ring.mark_signaled(a1);
+    check(a0 == 0 && a1 == 1 && g1 == 1 && g2 == 2 && rt.host_syncs.empty(),
+          "event_ring: first Depth acquisitions do not block");
+    const size_t a2 = host_ring.acquire_host_slot(rt);
+    check(a2 == 0 && rt.host_syncs.size() == 1 && rt.host_syncs[0] == e0 && rt.host_resets[0] == e0 &&
+              host_ring.retired_gen() == 1,
+          "event_ring: reusing in-flight slot 0 syncs + resets only slot 0");
+    const uint64_t g3 = host_ring.mark_signaled(a2);
+    check(g3 == 3, "event_ring: monotone generation");
+    host_ring.drain_host_all(rt);
+    check(rt.host_syncs.size() == 3 && rt.host_syncs[1] == e1 && rt.host_syncs[2] == e0 &&
+              host_ring.retired_gen() == 3,
+          "event_ring: drain_host_all retires remaining slots in chronological order");
+    host_ring.drain_host_all(rt);
+    check(rt.host_syncs.size() == 3, "event_ring: second drain is a no-op");
+}
+
+// ---------------------------------------------------------------- HostStagingRing
+void test_host_staging_ring() {
+    std::array<XeSamplerParamsDev, 2> host_buf{};
+    std::array<XeSamplerParamsDev, 2> dev_buf{};
+    HostStagingRing<XeSamplerParamsDev, 2> ring;
+    check(!ring.bound(), "staging_ring: unbound initially");
+    ring.bind(host_buf.data(), dev_buf.data());
+    check(ring.bound() && ring.host_ptr(0) == &host_buf[0] && ring.dev_ptr(1) == &dev_buf[1] &&
+              HostStagingRing<XeSamplerParamsDev, 2>::byte_offset(1) == sizeof(XeSamplerParamsDev),
+          "staging_ring: slot pointers and offsets match");
+
+    FakeRuntime rt;
+    const size_t s0 = ring.acquire(rt);
+    ring.host(s0).step_pos = 10;
+    ring.mark_submitted(s0, ++rt.submit_seq_);
+    const size_t s1 = ring.acquire(rt);
+    ring.host(s1).step_pos = 11;
+    ring.mark_submitted(s1, ++rt.submit_seq_);
+    check(rt.queue_syncs == 0 && ring.wait_needed(0, rt.synced_seq_) && ring.wait_needed(1, rt.synced_seq_),
+          "staging_ring: depth-2 allows two in-flight slots with zero waits");
+
+    // Acquiring slot 0 while seq 1 is still in flight triggers exactly one wait_submission(1).
+    const size_t s2 = ring.acquire(rt);
+    check(s2 == 0 && rt.queue_syncs == 1 && rt.synced_seq_ == 2,
+          "staging_ring: reusing in-flight slot triggers wait_submission");
+    ring.mark_submitted(s2, ++rt.submit_seq_);
+    // Slot 1 (seq 2) is already covered by synced_seq_ == 2, so acquiring slot 1 does NOT wait.
+    const size_t s3 = ring.acquire(rt);
+    check(s3 == 1 && rt.queue_syncs == 1, "staging_ring: already-retired slot incurs zero wait");
+}
+
+// ---------------------------------------------------------------- XeStepGraphKey + CommandPipeline extensions
+struct AbortableRuntime : FakeRuntime {
+    int aborts = 0;
+    bool has_copy_engine() const noexcept { return true; }
+    bool has_dual_copy_engine() const noexcept { return true; }
+    void sync_bcs() {}
+    void abort_record(XeListHandle) noexcept { ++aborts; }
+};
+static_assert(XeCopyRuntimeLike<AbortableRuntime>);
+
+void test_step_graph_key_and_pipeline() {
+    using KeyCache = StepGraphCache<XeStepGraphKey, XeStepGraphKeyHash, 4, Graph>;
+    KeyCache cache;
+    XeStepGraphKey k1{};
+    k1.kv_epoch = 42;
+    k1.rows = 1;
+    k1.decode_len_bucket = 1024;
+    k1.sample_mode = static_cast<uint8_t>(XeSampleMode::TopKTopP);
+    k1.staging_slot = 0;
+
+    XeStepGraphKey k2 = k1;
+    k2.staging_slot = 1;
+    check(k1 != k2 && k1.hash() != k2.hash(), "step_graph_key: staging_slot distinguishes entries");
+
+    AbortableRuntime rt;
+    CommandPipeline<AbortableRuntime> p(rt);
+    auto cl = p.begin_record();
+    p.abort_record(cl);
+    check(rt.aborts == 1 && rt.destroys == 0, "pipeline: abort_record forwards to runtime abort_record");
+
+    auto cl_ok = p.begin_record();
+    p.end_record(cl_ok);
+    auto r = cache.get_or_record(k1, [&](const XeStepGraphKey&) { return reinterpret_cast<Graph>(cl_ok); }, [](Graph) {});
+    check(r.status == XeGraphCacheStatus::Recorded, "step_graph_key: recorded in StepGraphCache");
+    const XeSubmission sub = p.submit_and_note(reinterpret_cast<XeListHandle>(r.graph), cache, k1);
+    check(sub.seq == 1 && !cache.clear([](Graph) {}), "pipeline: submit_and_note pins graph in cache while in flight");
+    p.wait(sub);
+    cache.retire_through(p.retired_seq());
+    check(cache.clear([&](Graph g) { p.destroy(reinterpret_cast<XeListHandle>(g)); }) && rt.destroys == 1,
+          "pipeline: retired graph releases cleanly");
+}
+
+// ---------------------------------------------------------------- Coupled Gumbel-Max
+void test_coupled_gumbel() {
+    // 1. Top 24-bit code k = (1 << 24) - 1 must NEVER produce u == 1.0f or +inf Gumbel noise.
+    const float u_max = gumbel_uniform_open01(UINT64_MAX);
+    const float u_min = gumbel_uniform_open01(0ULL);
+    check(u_max == kGumbelUniformMaxOpen1 && u_max < 1.0f && u_min > 0.0f && u_min < 1e-6f,
+          "gumbel: open (0, 1) clamp prevents u == 0 and u == 1");
+    const float g_max = -std::log(-std::log(u_max));
+    const float g_min = -std::log(-std::log(u_min));
+    check(std::isfinite(g_max) && std::isfinite(g_min) && g_max > 15.0f && g_min < -2.0f,
+          "gumbel: extremal codes produce finite Gumbel noise");
+
+    // 2. Deterministic repeatability and position/key independence.
+    const std::array<float, 6> logits{-INFINITY, -1.5f, 0.25f, 2.0f, std::numeric_limits<float>::quiet_NaN(), 1.9f};
+    const auto p1 = coupled_gumbel_argmax(logits.data(), 6, 1.0f / 0.8f, 0x123456789abcdef0ULL, 17);
+    const auto p2 = coupled_gumbel_argmax(logits.data(), 6, 1.0f / 0.8f, 0x123456789abcdef0ULL, 17);
+    check(p1.token_id == p2.token_id && p1.score == p2.score && p1.token_id != 0 && p1.token_id != 4,
+          "gumbel: deterministic argmax skips -inf and NaN");
+
+    int distinct_picks = 0;
+    std::set<int> seen;
+    for (uint64_t pos = 0; pos < 64; ++pos) {
+        const auto pk = coupled_gumbel_argmax(logits.data(), 6, 1.0f, 0xfeedfaceULL, pos);
+        if (pk.token_id >= 1 && pk.token_id != 4) seen.insert(pk.token_id);
+        const float u = sample_step_uniform01(0xfeedfaceULL, pos);
+        if (!(u > 0.0f && u < 1.0f)) check(false, "gumbel: sample_step_uniform01 in (0, 1)");
+    }
+    distinct_picks = static_cast<int>(seen.size());
+    check(distinct_picks >= 2, "gumbel: draws vary across positions");
+}
 }  // namespace
 
 int main() {
@@ -423,6 +617,10 @@ int main() {
     test_draft_pipeline();
     test_vmem_pool();
     test_manifest();
+    test_event_ring();
+    test_host_staging_ring();
+    test_step_graph_key_and_pipeline();
+    test_coupled_gumbel();
     std::printf("test_xe_core_cpu: %d passed, %d failed%s\n", g_pass, g_fail,
 #ifdef XE_CORE_TEST_HAS_L0
                 " (L0Runtime concept checked)"

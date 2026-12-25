@@ -24,6 +24,7 @@
 #include "safetensors.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -35,6 +36,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -60,7 +63,8 @@ public:
     ~Qwen4Exl3NgramTable() { close(); }
 
     void load(const std::string& path, const std::string& residency_opt = "",
-              size_t ram_reserve_bytes = 0, int64_t lru_mb_opt = -1) {
+              size_t ram_reserve_bytes = 0, int64_t lru_mb_opt = -1,
+              bool defer_prefault = false) {
         close();
         path_ = path;
 
@@ -189,7 +193,16 @@ public:
                          lru_.num_slots(),
                          active_isa_name());
         } else {
-            residency_mode_label_ = "exl3-mmap";
+            const char* no_pf = std::getenv("XE_NO_RAM_PREFAULT");
+            const bool do_prefault = (active_residency_ == Qwen4NgramResidency::RAM) &&
+                                     !(no_pf && no_pf[0] != '\0' && std::strcmp(no_pf, "0") != 0);
+            if (do_prefault && !defer_prefault) {
+                prefault_ram();
+            } else if (do_prefault && defer_prefault) {
+                residency_mode_label_ = "ram-prefault-deferred";
+            } else {
+                residency_mode_label_ = "exl3-mmap";
+            }
             std::fprintf(stderr,
                          "[Qwen4-EXL3-PLE] Loaded %s (K=%d, row_dim=%d, %zu B/row, %.2f GiB, %llu rows, "
                          "residency=%s, isa=%s)\n",
@@ -198,6 +211,50 @@ public:
                          (unsigned long long)num_rows,
                          residency_mode_label_.c_str(),
                          active_isa_name());
+        }
+    }
+
+    // Touch every 4 KiB page of the RAM-resident trellis mmap across 8 parallel threads
+    // so Linux page cache holds the full table hot before prefill/decode begins.
+    void prefault_ram() {
+        if (active_residency_ != Qwen4NgramResidency::RAM) return;
+        if (residency_mode_label_ == "ram-prefault") return;
+        const char* no_pf = std::getenv("XE_NO_RAM_PREFAULT");
+        if (no_pf && no_pf[0] != '\0' && std::strcmp(no_pf, "0") != 0) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        volatile uint64_t sink = 0;
+        for (const auto& sp : rows_) {
+            const size_t span_bytes = (size_t)(sp.rows * (uint64_t)row_bytes_);
+            if (!sp.data || span_bytes == 0) continue;
+            const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(sp.data);
+            const uintptr_t aligned_addr = raw_addr & ~uintptr_t(4095);
+            const size_t aligned_len = (size_t)((raw_addr - aligned_addr) + span_bytes);
+            ::madvise(reinterpret_cast<void*>(aligned_addr), aligned_len, MADV_WILLNEED);
+            const int n_thr = 8;
+            const size_t chunk = (span_bytes + (size_t)n_thr - 1) / (size_t)n_thr;
+            std::vector<std::thread> workers;
+            workers.reserve((size_t)n_thr);
+            std::array<uint64_t, 8> accs{};
+            for (int t = 0; t < n_thr; ++t) {
+                const size_t b0 = (size_t)t * chunk;
+                const size_t b1 = std::min(span_bytes, b0 + chunk);
+                if (b0 >= b1) continue;
+                workers.emplace_back([data = sp.data, b0, b1, t, &accs]() {
+                    uint64_t s = 0;
+                    for (size_t off = b0; off < b1; off += 4096) s += data[off];
+                    accs[(size_t)t] = s;
+                });
+            }
+            for (auto& w : workers) w.join();
+            for (uint64_t a : accs) sink ^= a;
+        }
+        (void)sink;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const bool was_deferred = (residency_mode_label_ == "ram-prefault-deferred");
+        residency_mode_label_ = "ram-prefault";
+        if (was_deferred) {
+            std::fprintf(stderr, "[Qwen4-EXL3-PLE] Post-load RAM prefault complete (%.2f GiB in %.2fs)\n",
+                         (double)table_bytes() / (1024.0 * 1024.0 * 1024.0), ms / 1000.0);
         }
     }
 
