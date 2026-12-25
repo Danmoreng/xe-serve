@@ -3721,16 +3721,22 @@ struct MuseGlimmerModel::Impl {
                 const bool has_down_lora = (lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
                 bool fused_exl3_down_i8 = false;
                 bool fused_exl3_down_i4 = false;
+                ze_kernel_handle_t fused_down_i4_k = nullptr;
                 if (!has_down_lora && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
                     target_allow_xmx && (M > 16) && exl3_dp_enabled && lw.mlp_down.exl3_parts.size() == 1) {
                     const auto& part = lw.mlp_down.exl3_parts[0];
                     const Exl3DpPath dp = exl3_dp_choose_opt(exl3_prefill_dtype, /*auto_int8=*/true, exl3_dp.int4_enabled,
                                                              part.bits2, M, part.N, part.K, /*is_lm_head=*/false,
                                                              exl3_dp_min_rows_i8(exl3_dp.cores));
-                    if (dp == Exl3DpPath::StripInt4 &&
-                        exl3_dp_active_i4_mode(exl3_dp, part.K) == Exl3DpI4Mode::G256 &&
-                        exl3_dp.prep_silu_i4_g256 != nullptr) {
-                        fused_exl3_down_i4 = true;
+                    if (dp == Exl3DpPath::StripInt4) {
+                        const Exl3DpI4Mode i4m = exl3_dp_active_i4_mode(exl3_dp, part.K);
+                        if (i4m == Exl3DpI4Mode::G256 && exl3_dp.prep_silu_i4_g256 != nullptr) {
+                            fused_down_i4_k = exl3_dp.prep_silu_i4_g256;
+                            fused_exl3_down_i4 = true;
+                        } else if (i4m == Exl3DpI4Mode::G512 && exl3_dp.prep_silu_i4_g512 != nullptr) {
+                            fused_down_i4_k = exl3_dp.prep_silu_i4_g512;
+                            fused_exl3_down_i4 = true;
+                        }
                     } else if (dp == Exl3DpPath::StripInt8 &&
                                exl3_dp.row_i8_enabled &&
                                (exl3_dp.prep_silu_i8_row_128 != nullptr || exl3_dp.prep_silu_i8_row != nullptr) &&
@@ -3746,7 +3752,7 @@ struct MuseGlimmerModel::Impl {
                         void* g_s = static_cast<uint8_t*>(d_mlp_g) + (size_t)m0 * (size_t)part.K * sizeof(uint16_t);
                         void* u_s = static_cast<uint8_t*>(d_mlp_u) + (size_t)m0 * (size_t)part.K * sizeof(uint16_t);
                         if (fused_exl3_down_i4) {
-                            rt->launch(exl3_dp.prep_silu_i4_g256, (uint32_t)cnt, 1u, 1u, 128u, 1u, 1u,
+                            rt->launch(fused_down_i4_k, (uint32_t)cnt, 1u, 1u, 128u, 1u, 1u,
                                        g_s, u_s, part.suh, exl3_dp_scratch.a_i8,
                                        exl3_dp_scratch.sx, exl3_dp_scratch.xhat, cnt, part.K);
                         } else if (exl3_dp.prep_silu_i8_row_128 != nullptr) {

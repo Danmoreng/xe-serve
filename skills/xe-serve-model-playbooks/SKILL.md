@@ -19,6 +19,7 @@ Load **only** the playbook matching your checkpoint (`config.json` `model_type` 
 | **Gemma-4** (`E2B/E4B/12B/26B/31B`) | `gemma4/gemma4.md` | Shared-KV dtype, `--max-concurrent 2..16` batching, `4×` split-K `D=512` SLM (`+13.4%` @ `32K` DFlash), exact FP16 L2-Strip auto (`12B`), `XE_G4_PLE_DTYPE=int8`, DFlash + `26B-A4B` Assistant MTP, `gemma4_t2_v1` COW cache |
 | **NemotronH / Cascade-3** (`30B-A3B`) | `nemotronh/cascade-3.md` | Batched Mamba-2 `--max-concurrent 1..8` (`361.07 tok/s`, `2.89×`, `8/8` exact), `6,791 tok/s` `16K` zero-SLM GQA prefill, DFlash + SSM `LineagePrefixCache`, GPU top-64 + mass nucleus sampling, Cascade-3 XML tools |
 | **LiquidAI LFM3** / **OpenAI GPT-OSS** | `lfm/lfm3.md` · `gpt-oss/gpt-oss.md` | Day-0 `LFM3-1.7B` + lossless `DFlash-2` (`20,429.9` prefill, `134.87 → 182.16 tok/s`, `4.14 GiB`, `ndiff = 0`); GPT-OSS MXFP4 + learned sinks + YaRN + Harmony tools |
+| **Tencent Hy4.1-flash** (`hy_v4_flash`) | `hy41/hy41-flash.md` | 42L Hybrid MLA (`30` SWA-2048 + `12` DSA-2048) + iHC×4 + `256E top-8` EXL3 2-slab global-LRU + `phase_arena` + 4 XMX prefill kernels + Engram + DFly2.1 `K=8` (`--tp 2`/`--pp auto`) |
 | **Llama · Inkling-2** | `xe-serve-architecture` + `xe-serve-rig-advisor` | `DenseBatchScheduler v2` (`Llama`/`Qwen3` `C=2..32`, `Inkling-2` `C=2..16`); NVFP4/MXFP8 XMX + DSpark |
 
 Treat every speed number inside a playbook as scoped to its stated hardware/quant/sampling tuple, and verify flags/kernels in `src/` before citing them.

@@ -119,28 +119,32 @@ inline bool exl3_dp_parse_int4_env(const char* raw_dp_int4, const char* raw_pref
 }
 
 // W4A4 (s4xs4 K=64) quantization granularity:
-//   G256: default — row-ordered Sub-block 1 XMX/FPU overlap (391-458 TOPS/card, single-pass H128 + g256 actq)
-//   Row:  pure-int32 inner K-loop with RMS-calibrated per-row clipping (488-574 TOPS/card)
-//   G64:  legacy per-64 FP16-scale kernel (202-236 TOPS/card; A/B rollback)
-enum class Exl3DpI4Mode { G256 = 0, Row = 1, G64 = 2 };
+//   G256: default — 4x pure-int32 DPAS/rescale + XMX/FPU overlap
+//   G512: 8x pure-int32 DPAS/rescale (K % 512 == 0)
+//   Row:  pure-int32 inner K-loop (0 rescales in K-loop)
+//   G64:  legacy per-64 FP16-scale kernel (A/B rollback)
+enum class Exl3I4Mode { G256 = 0, G512 = 1, Row = 2, G64 = 3 };
+using Exl3DpI4Mode = Exl3I4Mode;
 
-inline const char* exl3_dp_i4_mode_name(Exl3DpI4Mode m) noexcept {
+inline const char* exl3_dp_i4_mode_name(Exl3I4Mode m) noexcept {
     switch (m) {
-        case Exl3DpI4Mode::G256: return "g256";
-        case Exl3DpI4Mode::Row:  return "row";
-        case Exl3DpI4Mode::G64:  return "g64";
+        case Exl3I4Mode::G256: return "g256";
+        case Exl3I4Mode::G512: return "g512";
+        case Exl3I4Mode::Row:  return "row";
+        case Exl3I4Mode::G64:  return "g64";
     }
     return "g256";
 }
 
-inline Exl3DpI4Mode exl3_dp_parse_int4_mode_env(const char* raw) {
-    if (raw == nullptr || raw[0] == '\0') return Exl3DpI4Mode::G256;
+inline Exl3I4Mode exl3_dp_parse_int4_mode_env(const char* raw) {
+    if (raw == nullptr || raw[0] == '\0') return Exl3I4Mode::G256;
     std::string s(raw);
     for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    if (s == "g256" || s == "256" || s == "auto") return Exl3DpI4Mode::G256;
-    if (s == "row"  || s == "per_row")            return Exl3DpI4Mode::Row;
-    if (s == "g64"  || s == "64")                 return Exl3DpI4Mode::G64;
-    throw std::runtime_error("Fail-closed: XE_EXL3_DP_INT4_MODE must be g256|row|g64 (got '" + std::string(raw) + "')");
+    if (s == "g256" || s == "256" || s == "auto") return Exl3I4Mode::G256;
+    if (s == "g512" || s == "512")                return Exl3I4Mode::G512;
+    if (s == "row"  || s == "per_row")            return Exl3I4Mode::Row;
+    if (s == "g64"  || s == "64")                 return Exl3I4Mode::G64;
+    throw std::runtime_error("Fail-closed: XE_EXL3_I4_MODE / XE_EXL3_DP_INT4_MODE must be g256|g512|row|g64 (got '" + std::string(raw) + "')");
 }
 
 // Chooses how many 256-row-aligned slices to split a TP=2 row-parallel projection into for CCS/BCS P2P overlap.
