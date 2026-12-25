@@ -115,6 +115,20 @@ public:
     int slot_pos(int slot) const;
     void reset_slot_kv(int slot);
 
+    // Single-active-slot turbo API for batched models (slots >= 1, non-ZC):
+    // unlocks per-slot L0 recorded graphs, DFlash-2 tree verify, and async post-verify commit.
+    bool can_spec_tree() const;
+    int dflash_propose_tree_slot(int slot, int anchor_tok, int anchor_pos, int k_depth, int tree_width,
+                                 const SamplingParams& sp, float tree_temp, bool use_tree_noise,
+                                 uint64_t seed_key, MuseTreePlan& out_plan, float tree_slope = 0.0f);
+    void forward_topk_tree_slot(int slot, const MuseTreePlan& plan, int start_pos,
+                                std::vector<MuseGlimmerTopKRow>& out_rows);
+    void forward_argmax_tree_slot(int slot, const MuseTreePlan& plan, int start_pos,
+                                  std::vector<int>& out_toks);
+    void forward_topk_slot(int slot, const std::vector<int32_t>& tokens, int start_pos,
+                           bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows);
+    void post_verify_commit_slot(int slot, int pos0, const int32_t* path_nodes, int n_commit, bool do_compact);
+
     // Zero-copy shared-prefix paged global KV (opt-in XE_MUSE_KV_ZEROCOPY=1).
     bool kv_zc_enabled() const;
     size_t zc_try_attach_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int sys_prefix_tokens = 0);

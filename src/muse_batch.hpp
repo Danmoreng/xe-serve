@@ -9,6 +9,7 @@
 #include "lineage_prefix_cache.hpp"
 #include "muse_batch_vision.hpp"
 #include "muse_glimmer_model.hpp"
+#include "muse_spec_policy.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <condition_variable>
 #include <deque>
 #include <cstdio>
+#include <optional>
 #include <utility>
 #include <mutex>
 #include <thread>
@@ -135,6 +137,7 @@ struct Job {
         return c;
     }
     SpecAdaptiveBackoff backoff;
+    optional<MuseSpecPolicy> policy;
     int pressure = 0;
     bool reduced = false;
     bool started = false;
@@ -148,7 +151,9 @@ struct Job {
     int admission_reuse = 0;
     int next = 0, pos = 0;
     Clock::time_point start, decode;
-    Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {}
+    Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {
+        if (k > 0 && MuseSpecPolicy::env_enabled()) policy.emplace(k);
+    }
     int depth(int active, int K, bool adaptive) const {
         if (K <= 0) return 0;
         int cap = K;
@@ -512,7 +517,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                         if (r.muse_vision) r.muse_vision->release();
                         const auto &row = rows.at(0);
-                        send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling));
+                        const int first_tok = j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling);
+                        if (j.policy) {
+                            j.policy->observe(r.prompt_ids.data(), r.prompt_ids.size());
+                            j.policy->observe(first_tok);
+                        }
+                        send(pre, first_tok);
                         // send may have completed the job and released the borrowed request.
                         if (pre == short_job && slots[pre])
                             window.short_ready(backlog - n, slots[pre]->req.max_tokens - 1, now);
@@ -535,6 +545,177 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     });
                     continue;
                 }
+                // Single-active-slot turbo fast path: when only one slot is decoding, run the exact
+                // 1-slot DFlash-2 Tree-15 + Coupled Gumbel-Max + Context-Copy + L0 Graph Replay +
+                // async post-verify pipeline on that slot, switching seamlessly to batched verify as
+                // soon as a second slot becomes ready to decode.
+                bool handled_single_tree = false;
+                if constexpr (requires(Device& m, MuseTreePlan& plan, vector<int>& argmax,
+                                       vector<MuseGlimmerTopKRow>& tk) {
+                    { m.can_spec_tree() } -> same_as<bool>;
+                    { m.dflash_max_k() } -> same_as<int>;
+                    { m.config().quant_format };
+                    m.dflash_propose_tree_slot(0, 0, 0, 0, 0, SamplingParams{}, 1.0f, true, 0ULL, plan, 0.0f);
+                    m.forward_argmax_tree_slot(0, plan, 0, argmax);
+                    m.forward_topk_tree_slot(0, plan, 0, tk);
+                    m.forward_topk_slot(0, vector<int32_t>{}, 0, true, tk);
+                    m.post_verify_commit_slot(0, 0, (const int32_t*)nullptr, 0, false);
+                }) {
+                    if (decoding.size() == 1 && K > 0 && model.can_spec_tree()) {
+                        const int i = decoding[0];
+                        auto& j = *slots[i];
+                        const auto& r = j.req;
+                        const auto& sp = r.sampling;
+                        const bool greedy = (sp.temperature <= 0.0f);
+                        const bool force_serial = env_flag_on("XE_MUSE_DFLASH_SERIAL");
+                        const int default_tw = (model.config().quant_format == MuseQuantFormat::EXL3_MUL1) ? 15 : 23;
+                        const int tw_cfg = (int)env_int("XE_MUSE_TREE_WIDTH", default_tw, 0,
+                                                        MuseGlimmerModel::kMaxVerify - 1);
+                        const bool coupled_gumbel_req =
+                            !greedy && (env_int("XE_MUSE_COUPLED_GUMBEL", 1, 0, 1) != 0);
+                        const bool coupled_gumbel = coupled_gumbel_req && (tw_cfg > 0 || force_serial);
+                        if ((tw_cfg > 0 || force_serial) && (greedy || coupled_gumbel)) {
+                            const int anchor_tok = j.next;
+                            const int anchor_pos = j.pos;
+                            const int rem_toks = min(r.max_tokens - j.stats.completion_tokens - 1,
+                                                     cfg.max_seq - anchor_pos - 2);
+                            const int single_k_cap = adaptive ? min(model.dflash_max_k(), 15)
+                                                              : min(K, model.dflash_max_k());
+                            const uint64_t seed_key =
+                                coupled_gumbel ? muse_splitmix64(sp.seed ^ 0x4d75736547756d62ULL) : 0ULL;
+
+                            // 0. Context copy (skips DFlash-2 pass on repeated context spans).
+                            vector<int32_t> copy_drafts;
+                            if (!force_serial && j.policy && rem_toks > 0) {
+                                j.policy->propose_copy(min(MuseGlimmerModel::kMaxVerify - 1, rem_toks), copy_drafts);
+                            }
+
+                            vector<int> emitted;
+                            array<int32_t, MuseGlimmerModel::kMaxVerify> path{};
+                            int n_commit = 0;
+                            int drafted = 0;
+                            int accepted = 0;
+                            bool needs_compact = false;
+
+                            if (!copy_drafts.empty()) {
+                                const int ck = (int)copy_drafts.size();
+                                vector<int32_t> v_toks;
+                                v_toks.reserve((size_t)ck + 1);
+                                v_toks.push_back(anchor_tok);
+                                v_toks.insert(v_toks.end(), copy_drafts.begin(), copy_drafts.end());
+                                model.forward_topk_slot(i, v_toks, anchor_pos, true, rows);
+                                int bonus = -1;
+                                bool rejected = false;
+                                for (int d = 0; d < ck; ++d) {
+                                    const auto& row = rows.at((size_t)d);
+                                    const int y = greedy
+                                        ? row.idx[0]
+                                        : muse_sample_coupled_gumbel_topk(row.val, row.idx, row.count, sp,
+                                                                          seed_key, anchor_pos + d);
+                                    if (y == copy_drafts[(size_t)d]) {
+                                        ++accepted;
+                                    } else {
+                                        bonus = y;
+                                        rejected = true;
+                                        break;
+                                    }
+                                }
+                                if (!rejected) {
+                                    const auto& row = rows.at((size_t)ck);
+                                    bonus = greedy
+                                        ? row.idx[0]
+                                        : muse_sample_coupled_gumbel_topk(row.val, row.idx, row.count, sp,
+                                                                          seed_key, anchor_pos + ck);
+                                }
+                                if (j.policy) j.policy->on_copy_round(ck, accepted);
+                                n_commit = clamp_spec_accepted_tokens(copy_drafts.data(), accepted, bonus,
+                                                                      j.stats.completion_tokens, r.max_tokens,
+                                                                      r.stop_on_eos, eos);
+                                for (int d = 0; d < n_commit; ++d) {
+                                    path[(size_t)d] = d;
+                                    emitted.push_back(d < accepted ? copy_drafts[(size_t)d] : bonus);
+                                }
+                                drafted = ck;
+                            } else {
+                                const int k_eff = (force_serial || rem_toks <= 0)
+                                    ? 0
+                                    : j.backoff.choose_k(min(single_k_cap, rem_toks));
+                                const int tw = min({tw_cfg, MuseGlimmerModel::kMaxVerify - 1, max(0, rem_toks)});
+                                MuseTreePlan plan;
+                                int n_nodes = 0;
+                                if (k_eff > 0 && tw > 0) {
+                                    const float tree_temp = (float)env_double("XE_MUSE_TREE_TEMP", 1.0, 0.05, 10.0);
+                                    const float tree_slope = (float)env_double("XE_MUSE_TREE_SLOPE", 0.0, -1.0, 1.0);
+                                    const bool use_tree_noise = (env_int("XE_MUSE_TREE_NOISE", 1, 0, 1) != 0);
+                                    n_nodes = model.dflash_propose_tree_slot(
+                                        i, anchor_tok, anchor_pos, k_eff, tw, sp,
+                                        tree_temp, use_tree_noise, seed_key, plan, tree_slope);
+                                }
+                                if (n_nodes > 1) {
+                                    MuseTreeVerifyResult vr;
+                                    if (greedy) {
+                                        vector<int> t_argmax;
+                                        model.forward_argmax_tree_slot(i, plan, anchor_pos, t_argmax);
+                                        vr = muse_verify_tree_walk(plan, anchor_pos, [&](int node, int) {
+                                            return t_argmax[(size_t)node];
+                                        });
+                                    } else {
+                                        model.forward_topk_tree_slot(i, plan, anchor_pos, rows);
+                                        vr = muse_verify_tree_walk(plan, anchor_pos, [&](int node, int abs_pos) {
+                                            const auto& row = rows[(size_t)node];
+                                            return muse_sample_coupled_gumbel_topk(row.val, row.idx, row.count,
+                                                                                   sp, seed_key, abs_pos);
+                                        });
+                                    }
+                                    j.backoff.on_round(k_eff, vr.n_acc);
+                                    n_commit = clamp_spec_accepted_tokens(vr.accepted_tokens.data(), vr.n_acc, vr.bonus,
+                                                                          j.stats.completion_tokens, r.max_tokens,
+                                                                          r.stop_on_eos, eos);
+                                    for (int d = 0; d < n_commit; ++d) {
+                                        path[(size_t)d] = vr.path[(size_t)d];
+                                        emitted.push_back(d < vr.n_acc ? vr.accepted_tokens[(size_t)d] : vr.bonus);
+                                    }
+                                    needs_compact = vr.needs_compact(n_commit);
+                                    drafted = n_nodes - 1;
+                                    accepted = vr.n_acc;
+                                } else {
+                                    if (!force_serial && j.backoff.blocked()) j.backoff.tick();
+                                    model.forward_topk_slot(i, {anchor_tok}, anchor_pos, false, rows);
+                                    const auto& row = rows.at(0);
+                                    const int tok = greedy
+                                        ? row.idx[0]
+                                        : muse_sample_coupled_gumbel_topk(row.val, row.idx, row.count,
+                                                                          sp, seed_key, anchor_pos);
+                                    path[0] = 0;
+                                    n_commit = 1;
+                                    emitted.push_back(tok);
+                                }
+                            }
+
+                            if (n_commit < 1 || n_commit > MuseGlimmerModel::kMaxVerify)
+                                throw runtime_error("invalid single-slot tree commit");
+                            j.stats.spec_drafted += drafted;
+                            j.stats.spec_accepted += accepted;
+                            j.stats.spec_rounds += (drafted > 0);
+                            j.pos += n_commit;
+                            for (int t = 0; t < n_commit && slots[i]; ++t) {
+                                send(i, emitted[(size_t)t]);
+                            }
+                            if (slots[i]) {
+                                model.post_verify_commit_slot(i, anchor_pos, path.data(), n_commit, needs_compact);
+                                if (j.policy) j.policy->observe(emitted.data(), (size_t)n_commit);
+                                if (j.pc_active) {
+                                    j.committed_tokens.push_back(anchor_tok);
+                                    for (int t = 0; t + 1 < n_commit; ++t)
+                                        j.committed_tokens.push_back(emitted[(size_t)t]);
+                                }
+                            }
+                            handled_single_tree = true;
+                        }
+                    }
+                }
+                if (handled_single_tree) continue;
+
                 vector<Model::Proposal> proposals;
                 for (int i : decoding) {
                     auto &j = *slots[i];
@@ -608,6 +789,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         off += span.rows;
                         for (int t = 0; t < count && slots[i]; t++) {
                             int token = t < accepted ? j.drafts[t] : bonus;
+                            if (j.policy) j.policy->observe(token);
                             send(i, token);
                         }
                         // Never retain an ended or disconnected request's assistant history.
