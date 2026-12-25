@@ -391,7 +391,8 @@ int Hy41EngramStore::LayerCache::alloc_or_evict(int64_t row) noexcept {
     }
 }
 
-Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config& cfg, size_t cache_rows_per_layer) {
+Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config& cfg,
+                                 size_t cache_rows_per_layer, bool enable_ram_prefault) {
     const int n_layers = (int)cfg.engram_layer_indices.size();
     const int hdim = cfg.engram_n_embed_per_ngram / std::max(1, cfg.engram_n_head_per_ngram);
     const size_t resolved_rows =
@@ -549,7 +550,8 @@ Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config
     // Eliminates 9-11 ms cold NVMe page-fault spikes on unseen T>0 n-grams.
     // Rollback: XE_HY41_NO_ENGRAM_PREFAULT=1.
     const char* no_pf = std::getenv("XE_HY41_NO_ENGRAM_PREFAULT");
-    const bool allow_prefault = !use_direct_ && !(no_pf != nullptr && std::strcmp(no_pf, "1") == 0);
+    const bool allow_prefault =
+        enable_ram_prefault && !use_direct_ && !(no_pf != nullptr && std::strcmp(no_pf, "1") == 0);
     if (allow_prefault && !tables_.empty()) {
         std::vector<std::pair<std::string, int>> uniq_shards;
         uint64_t total_shard_bytes = 0;
@@ -588,7 +590,7 @@ Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config
                     map_ok = false;
                     break;
                 }
-                mapped_shards_.push_back({p.first, ptr, sz});
+                mapped_shards_.push_back({p.first, p.second, ptr, sz});
             }
             if (map_ok) {
                 for (auto& t : tables_) {
@@ -611,8 +613,10 @@ Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config
                                  (double)mem_avail / (1024.0 * 1024.0 * 1024.0));
                 }
                 prefault_thread_ = std::thread([this]() {
-                    constexpr size_t kAdvChunk = 16u << 20;   // 16 MiB WILLNEED window
-                    constexpr size_t kCheckStep = 4u << 20;   // check stop flag every 4 MiB
+                    // Populate both Linux page cache and PTEs in 8 MiB windows so decode
+                    // never hits minor faults or 9-11 ms cold NVMe stalls on unseen n-grams.
+                    constexpr size_t kAdvChunk = 8u << 20;   // 8 MiB WILLNEED window
+                    constexpr size_t kCheckStep = 4u << 20;  // check stop flag every 4 MiB
                     constexpr size_t kPage = 4096u;
                     volatile uint8_t sink = 0;
                     for (const auto& ms : mapped_shards_) {

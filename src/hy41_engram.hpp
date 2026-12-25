@@ -84,7 +84,9 @@ public:
     static size_t auto_cache_rows_per_layer(int n_layers, int head_dim);
 
     // Passing cache_rows_per_layer == 0 selects auto_cache_rows_per_layer().
-    Hy41EngramStore(const SafetensorsStore& store, const Hy41Config& cfg, size_t cache_rows_per_layer = 0);
+    // Pass enable_ram_prefault=false on 1x host-RAM MoE offload runs to avoid competing for host RAM.
+    Hy41EngramStore(const SafetensorsStore& store, const Hy41Config& cfg,
+                    size_t cache_rows_per_layer = 0, bool enable_ram_prefault = true);
     ~Hy41EngramStore();
     Hy41EngramStore(const Hy41EngramStore&) = delete;
     Hy41EngramStore& operator=(const Hy41EngramStore&) = delete;
@@ -200,6 +202,7 @@ private:
 #endif
     struct MappedShard {
         std::string path;
+        int fd = -1;
         void* base = nullptr;
         size_t size = 0;
     };

@@ -1118,7 +1118,8 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
     if (!cfg_.engram_layer_indices.empty() && !opt_.disable_engram) {
         engram_hash_.init_from_config(cfg_, engram_luts);
         if (tp_plan_.tp_size <= 1 || tp_plan_.tp_rank == 0) {
-            engram_store_ = std::make_shared<Hy41EngramStore>(estore, cfg_, opt_.engram_cache_rows);
+            const bool allow_engram_prefault = (tp_plan_.tp_size > 1);
+            engram_store_ = std::make_shared<Hy41EngramStore>(estore, cfg_, opt_.engram_cache_rows, allow_engram_prefault);
             const int n_heads = (cfg_.engram_max_ngram_size - 1) * cfg_.engram_n_head_per_ngram;
             engram_prefetch_ = Hy41EngramPrefetch::from_store_shared(engram_store_, n_heads);
         }
