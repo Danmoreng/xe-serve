@@ -1307,10 +1307,12 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_dsa_idx_k_store_fp8 = nullptr;
     ze_kernel_handle_t k_dsa_idx_q_quant_fp8 = nullptr;
     ze_kernel_handle_t k_dsa_idx_score_fp8 = nullptr;
+    ze_kernel_handle_t k_dsa_idx_score_fp8_bm = nullptr;
     ze_kernel_handle_t k_dsa_idx_score_fp8_xmx = nullptr;
     ze_kernel_handle_t k_dsa_idx_score_fp8_xmx_bm = nullptr;
     ze_kernel_handle_t k_dsa_topk_sorted = nullptr;
     ze_kernel_handle_t k_dsa_topk_blockmax = nullptr;
+    ze_kernel_handle_t k_dsa_topk_blockmax_dec = nullptr;
     // Shared decode step of several slots (kernels/nemochonk_ops.cl *_slots; tests/test_nemochonk_slots_ocl_cpu.cpp).
     ze_kernel_handle_t k_gdp_conv_silu_slots = nullptr;
     ze_kernel_handle_t k_gdp_recur_h3_slots = nullptr;
@@ -3333,37 +3335,52 @@ struct NemoChonkModel::Impl {
                                q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores, s_idx_bmax,
                                nm, row_sp, seq_len, n_idx_heads, dsa.idx_blk, dsa.sc_blk);
                     rt->launch(k_dsa_topk_blockmax, (uint32_t)nm, 1, 1, 256, 1, 1,
-                               s_idx_scores, s_idx_bmax, tk_ptr, row_sp, seq_len, topk, n_blocks);
+                               s_idx_scores, s_idx_bmax, tk_ptr, row_sp, seq_len, topk, pos_p);
                 } else {
-                    // Verification needs the serial reduction order and replay's dynamic position buffer.
-                    if (!slot_step && (n_idx_heads % 4 == 0) && nm >= 8 && !env_flag_on("XE_NC_NO_IDX_XMX")) {
-                        rt->launch(k_dsa_idx_score_fp8_xmx, score_gx, (uint32_t)((nm + 15) / 16), 1, 128, 1, 1,
-                                   q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores,
-                                   nm, row_sp, seq_len, n_idx_heads, dsa.idx_blk, dsa.sc_blk);
-                    } else {
-                        rt->launch(k_dsa_idx_score_fp8, score_gx, (uint32_t)nm, 1, 128, 1, 1,
-                                   q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores,
+                    const int max_bm_blocks = ((active_pos_dev ? opt.max_seq_len : seq_len) + 7) / 8;
+                    const bool use_dec_bm_topk = (!slot_step && !active_tree && nm <= 16 && seq_len > topk * 8 &&
+                                                  k_dsa_idx_score_fp8_bm != nullptr &&
+                                                  k_dsa_topk_blockmax_dec != nullptr && s_idx_bmax != nullptr &&
+                                                  (size_t)nm * (size_t)max_bm_blocks <= idx_bmax_cap_elems &&
+                                                  !env_flag_on("XE_NC_NO_DECODE_BM_TOPK"));
+                    if (use_dec_bm_topk) {
+                        // Replay-safe 128-GRF block-max decode path: 2 launches instead of 9 (cuts 56 launches/step + 8x top-k DRAM!).
+                        rt->launch(k_dsa_idx_score_fp8_bm, score_gx, (uint32_t)nm, 1, 128, 1, 1,
+                                   q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores, s_idx_bmax,
                                    row_sp, seq_len, n_idx_heads, pos_p, dsa.idx_blk, dsa.sc_blk);
-                    }
-                    if (active_tree) {
-                        static_assert(NcDFlashTree::capacity + 1 <= kSplitKMaxM);
-                        rt->launch(k_tree_mask, 1, (uint32_t)nm, 1, 16, 1, 1,
-                                   s_idx_scores, verify_masks(), start_pos, seq_len, dense_m + my_m0 + m0);
-                    }
-                    if (nm <= 16 && seq_len >= 24576 && s_idx_hist != nullptr && !env_flag_on("XE_NC_SINGLE_TOPK")) {
-                        for (int pass = 0; pass < 3; ++pass) {
-                            rt->launch(k_dsa_topk_hist_wg, 32, (uint32_t)nm, 1, 256, 1, 1,
-                                       s_idx_scores, s_idx_meta, s_idx_hist, row_sp, seq_len, pass, pos_p);
-                            rt->launch(k_dsa_topk_pick, (uint32_t)nm, 1, 1, 256, 1, 1,
-                                       s_idx_hist, s_idx_meta, topk, pass);
-                        }
-                        rt->launch(k_dsa_topk_wg_count, 32, (uint32_t)nm, 1, 256, 1, 1,
-                                   s_idx_scores, s_idx_meta, s_idx_wg_cnt, row_sp, seq_len, pos_p);
-                        rt->launch(k_dsa_topk_wg_scatter, 32, (uint32_t)nm, 1, 256, 1, 1,
-                                   s_idx_scores, s_idx_meta, s_idx_wg_cnt, tk_ptr, row_sp, seq_len, topk, pos_p);
+                        rt->launch(k_dsa_topk_blockmax_dec, (uint32_t)nm, 1, 1, 256, 1, 1,
+                                   s_idx_scores, s_idx_bmax, tk_ptr, row_sp, seq_len, topk, pos_p);
                     } else {
-                        rt->launch(k_dsa_topk_sorted, (uint32_t)nm, 1, 1, 256, 1, 1,
-                                   s_idx_scores, tk_ptr, row_sp, seq_len, topk, pos_p);
+                        // Verification needs the serial reduction order and replay's dynamic position buffer.
+                        if (!slot_step && (n_idx_heads % 4 == 0) && nm >= 8 && !env_flag_on("XE_NC_NO_IDX_XMX")) {
+                            rt->launch(k_dsa_idx_score_fp8_xmx, score_gx, (uint32_t)((nm + 15) / 16), 1, 128, 1, 1,
+                                       q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores,
+                                       nm, row_sp, seq_len, n_idx_heads, dsa.idx_blk, dsa.sc_blk);
+                        } else {
+                            rt->launch(k_dsa_idx_score_fp8, score_gx, (uint32_t)nm, 1, 128, 1, 1,
+                                       q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores,
+                                       row_sp, seq_len, n_idx_heads, pos_p, dsa.idx_blk, dsa.sc_blk);
+                        }
+                        if (active_tree) {
+                            static_assert(NcDFlashTree::capacity + 1 <= kSplitKMaxM);
+                            rt->launch(k_tree_mask, 1, (uint32_t)nm, 1, 16, 1, 1,
+                                       s_idx_scores, verify_masks(), start_pos, seq_len, dense_m + my_m0 + m0);
+                        }
+                        if (nm <= 16 && seq_len >= 24576 && s_idx_hist != nullptr && !env_flag_on("XE_NC_SINGLE_TOPK")) {
+                            for (int pass = 0; pass < 3; ++pass) {
+                                rt->launch(k_dsa_topk_hist_wg, 32, (uint32_t)nm, 1, 256, 1, 1,
+                                           s_idx_scores, s_idx_meta, s_idx_hist, row_sp, seq_len, pass, pos_p);
+                                rt->launch(k_dsa_topk_pick, (uint32_t)nm, 1, 1, 256, 1, 1,
+                                           s_idx_hist, s_idx_meta, topk, pass);
+                            }
+                            rt->launch(k_dsa_topk_wg_count, 32, (uint32_t)nm, 1, 256, 1, 1,
+                                       s_idx_scores, s_idx_meta, s_idx_wg_cnt, row_sp, seq_len, pos_p);
+                            rt->launch(k_dsa_topk_wg_scatter, 32, (uint32_t)nm, 1, 256, 1, 1,
+                                       s_idx_scores, s_idx_meta, s_idx_wg_cnt, tk_ptr, row_sp, seq_len, topk, pos_p);
+                        } else {
+                            rt->launch(k_dsa_topk_sorted, (uint32_t)nm, 1, 1, 256, 1, 1,
+                                       s_idx_scores, tk_ptr, row_sp, seq_len, topk, pos_p);
+                        }
                     }
                 }
             }
@@ -7572,10 +7589,12 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_dsa_idx_k_store_fp8 = rt.get_kernel(d.mod128, "nc_dsa_idx_k_store_fp8");
     d.k_dsa_idx_q_quant_fp8 = rt.get_kernel(d.mod128, "nc_dsa_idx_q_quant_fp8");
     d.k_dsa_idx_score_fp8 = rt.get_kernel(d.mod128, "nc_dsa_idx_score_fp8");
+    d.k_dsa_idx_score_fp8_bm = rt.try_get_kernel(d.mod128, "nc_dsa_idx_score_fp8_bm");
     d.k_dsa_idx_score_fp8_xmx = rt.get_kernel(d.mod256, "nc_dsa_idx_score_fp8_xmx");
     d.k_dsa_idx_score_fp8_xmx_bm = rt.try_get_kernel(d.mod256, "nc_dsa_idx_score_fp8_xmx_bm");
     d.k_dsa_topk_sorted = rt.get_kernel(d.mod128, "nc_dsa_topk_sorted");
     d.k_dsa_topk_blockmax = rt.try_get_kernel(d.mod256, "nc_dsa_topk_blockmax");
+    d.k_dsa_topk_blockmax_dec = rt.try_get_kernel(d.mod128, "nc_dsa_topk_blockmax");
     if (opt.slots > 1) {
         d.k_gdp_conv_silu_slots = rt.try_get_kernel(d.mod128, "nc_gdp_conv_silu_slots_bf16");
         d.k_gdp_recur_h3_slots = rt.try_get_kernel(d.mod128, "nc_gdp_recur_h3_slots_bf16");
