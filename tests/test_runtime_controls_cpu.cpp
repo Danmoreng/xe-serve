@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
@@ -241,6 +242,50 @@ void test_gate_aborted_waiter_advances() {
     ::close(fd);
 }
 
+void test_gate_disconnected_queued_waiter_drops() {
+    xe2::GpuRequestGate gate;
+    const int active_fd = test_fd();
+    auto never_stop = [] { return false; };
+    auto active = std::make_unique<xe2::GpuRequestGate::Lease>(gate, true, active_fd, never_stop);
+    assert(active->allowed);
+
+    int peers[2] = {-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, peers) == 0);
+    std::atomic<bool> dropped_thread_done{false};
+    std::thread abandoned([&] {
+        xe2::GpuRequestGate::Lease lease(gate, true, peers[0], never_stop);
+        assert(!lease.allowed);
+        dropped_thread_done.store(true, std::memory_order_relaxed);
+    });
+    // Wait until the waiter is queued, then close its peer while the active slot is still held.
+    for (int i = 0; i < 1000 && gate.waiting() != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(gate.waiting() == 1);
+    ::close(peers[1]);
+    for (int i = 0; i < 1000 && gate.waiting() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(gate.waiting() == 0); // dropped without waiting for the active request to finish
+    abandoned.join();
+    assert(dropped_thread_done.load(std::memory_order_relaxed));
+    ::close(peers[0]);
+
+    // A later waiter is still served cleanly when the active slot is released.
+    int ok_peers[2] = {-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, ok_peers) == 0);
+    std::atomic<int> acquired{0};
+    std::thread next([&] {
+        xe2::GpuRequestGate::Lease lease(gate, true, ok_peers[0], never_stop);
+        if (lease.allowed) acquired.fetch_add(1, std::memory_order_relaxed);
+    });
+    for (int i = 0; i < 1000 && gate.waiting() != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(gate.waiting() == 1);
+    active.reset();
+    next.join();
+    assert(acquired.load(std::memory_order_relaxed) == 1);
+    assert(gate.waiting() == 0);
+    ::close(ok_peers[0]);
+    ::close(ok_peers[1]);
+    ::close(active_fd);
+}
+
 void test_gate_shutdown() {
     xe2::GpuRequestGate gate;
     const int fd = test_fd();
@@ -295,6 +340,8 @@ int main() {
     std::puts("PASS: GPU request gate is strict FIFO and non-serialized requests bypass it");
     test_gate_aborted_waiter_advances();
     std::puts("PASS: aborted FIFO waiter advances the next ticket without dangling state");
+    test_gate_disconnected_queued_waiter_drops();
+    std::puts("PASS: disconnected queued request drops from the FIFO and does not wedge later waiters");
     test_gate_shutdown();
     std::puts("PASS: GPU request gate shutdown wakes waiters and refuses new leases");
     return 0;

@@ -476,15 +476,15 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     }
     if (exl3_) {
         d_x3_a_ = dev(R * TK * (size_t)std::max(H, Kp) * 2);
-        x3_grp_stride_ = kMaxVerifyRows * TK <= 64 ? 64 : 128;  // qwen4_moe_group_m8: P <= gs <= 128, 4-bit slots
-        if (kMaxVerifyRows * TK > 128 || TK > 16) nh_fail("the grouped EXL3 verify MoE needs kMaxVerifyRows * top_k <= 128");
+        x3_grp_stride_ = kMaxSlots * TK <= 64 ? 64 : 128;  // qwen4_moe_group_m8: P <= gs <= 128, 4-bit slots
+        if (kMaxSlots * TK > 128 || TK > 16) nh_fail("the grouped EXL3 decode/verify MoE needs kMaxSlots * top_k <= 128");
         d_x3_grp_ = dev((size_t)3 * x3_grp_stride_ * 4);
     }
     d_logits_ = dev((size_t)V * 4);
     num_lm_wg_ = (V + 1023) / 1024;
     d_wg_val_ = dev((size_t)num_lm_wg_ * 4); d_wg_idx_ = dev((size_t)num_lm_wg_ * 4); d_out_tok_ = dev(4);
     d_topk_part_val_ = dev((size_t)128 * 64 * 4); d_topk_part_idx_ = dev((size_t)128 * 64 * 4);
-    d_topk_val_ = dev((size_t)kMaxVerifyRows * 64 * 4); d_topk_idx_ = dev((size_t)kMaxVerifyRows * 64 * 4);
+    d_topk_val_ = dev((size_t)kMaxSlots * 64 * 4); d_topk_idx_ = dev((size_t)kMaxSlots * 64 * 4);
     d_mass_part_ = dev(2 * GpuTop64Mass::kMassWorkGroups * 4); d_mass_ = dev(2 * 4);
     zero_inv_freq_ = dev((size_t)D / 2 * 4);
     dummy_ = dev(256);
@@ -501,14 +501,14 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     h_chunk_tok_ = static_cast<int*>(l0_.alloc_host((size_t)kChunkStaging * R * sizeof(int), 64));
     h_chunk_pos_ = static_cast<int*>(l0_.alloc_host((size_t)kChunkStaging * R * sizeof(int), 64));
     if (num_slots_ > 1) {  // multi-slot decode staging; its row buffers are the verify buffers (alloc_verify)
-        d_slot_ = dev((size_t)kMaxVerifyRows * 4);
-        h_slot_tok_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * sizeof(int), 64));
-        h_slot_pos_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * sizeof(int), 64));
-        h_slot_ids_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * sizeof(int), 64));
-        h_slot_out_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * sizeof(int), 64));
-        h_slot_tkv_ = static_cast<float*>(l0_.alloc_host((size_t)kMaxVerifyRows * 64 * sizeof(float), 64));
-        h_slot_tki_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * 64 * sizeof(int), 64));
-        row_rank_.assign((size_t)kMaxVerifyRows, 0);
+        d_slot_ = dev((size_t)kMaxSlots * 4);
+        h_slot_tok_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxSlots * sizeof(int), 64));
+        h_slot_pos_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxSlots * sizeof(int), 64));
+        h_slot_ids_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxSlots * sizeof(int), 64));
+        h_slot_out_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxSlots * sizeof(int), 64));
+        h_slot_tkv_ = static_cast<float*>(l0_.alloc_host((size_t)kMaxSlots * 64 * sizeof(float), 64));
+        h_slot_tki_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxSlots * 64 * sizeof(int), 64));
+        row_rank_.assign((size_t)kMaxSlots, 0);
         alloc_verify();
     }
     reset_state();
@@ -877,7 +877,7 @@ void NemotronHEngine::moe_x3_rows(const Layer& L, int M) {
     int gs = 0;
     uint32_t gz = (uint32_t)P;
     if (M >= 2) {
-        if (M > kMaxVerifyRows) nh_fail("moe_x3_rows: grouped rows exceed kMaxVerifyRows");
+        if (M > kMaxSlots) nh_fail("moe_x3_rows: grouped rows exceed kMaxSlots");
         gs = x3_grp_stride_;
         l0_.launch(k_x3_grp_, 1u, 1u, 1u, (uint32_t)gs, 1u, 1u, d_ids_, d_x3_grp_, P, E, TK);
         grp = d_x3_grp_;
@@ -1090,6 +1090,40 @@ void NemotronHEngine::run_slot_rows(int n, const SlotRun* runs, int n_runs, bool
             l0_.end_record(g);
         }
         l0_.execute_recorded(g);
+        imm_dirty_ = false;
+        return;
+    }
+    if (n > 1 && head && use_graph_replay_ && !l0_.ts_enabled_) {
+        std::vector<int> key;
+        key.reserve(2 + 2 * (size_t)n_runs);
+        key.push_back(n);
+        key.push_back(n_runs);
+        for (int i = 0; i < n_runs; ++i) { key.push_back(runs[i].r1); key.push_back(runs[i].splits); }
+        auto it = slot_multi_graphs_.find(key);
+        ze_command_list_handle_t g = (it == slot_multi_graphs_.end()) ? nullptr : it->second;
+        if (g == nullptr) {
+            if (slot_multi_graphs_.size() >= 256) {
+                for (auto& [k, cl] : slot_multi_graphs_) if (cl) l0_.destroy_recorded(cl);
+                slot_multi_graphs_.clear();
+            }
+            l0_.sync();
+            g = l0_.begin_record();
+            try {
+                l0_.h2d(d_tok_, h_slot_tok_, (size_t)n * sizeof(int));
+                l0_.h2d(d_pos_, h_slot_pos_, (size_t)n * sizeof(int));
+                l0_.h2d(d_slot_, h_slot_ids_, (size_t)n * sizeof(int));
+                step_rows(n, true, runs, n_runs);
+                l0_.d2h(h_slot_out_, d_vout_, (size_t)n * sizeof(int));
+                l0_.end_record(g);
+            } catch (...) {
+                l0_.abort_record();
+                try { l0_.destroy_recorded(g); } catch (...) {}
+                throw;
+            }
+            slot_multi_graphs_.emplace(std::move(key), g);
+        }
+        l0_.execute_recorded(g);
+        imm_dirty_ = false;
         return;
     }
     l0_.h2d(d_tok_, h_slot_tok_, (size_t)n * sizeof(int));
@@ -1215,9 +1249,9 @@ void NemotronHEngine::step_rows(int M, bool head, const SlotRun* runs, int n_run
 void NemotronHEngine::decode_slots(int n, const int* slot_ids, const int* tok_ids, const int* positions, int* out_next_tokens,
                                    float* out_logits) {
     if (num_slots_ < 2) nh_fail("decode_slots needs a multi-slot engine (num_slots > 1)");
-    if (n < 1 || n > kMaxVerifyRows || n > num_slots_) nh_fail("decode_slots needs 1 <= n <= min(kMaxVerifyRows, num_slots)");
+    if (n < 1 || n > kMaxSlots || n > num_slots_) nh_fail("decode_slots needs 1 <= n <= min(kMaxSlots, num_slots)");
     if (verify_m_ > 0) nh_fail("decode_slots while a verify is pending (call commit_verify first)");
-    bool used[kMaxVerifyRows] = {};
+    bool used[kMaxSlots] = {};
     for (int i = 0; i < n; ++i) {
         const int s = slot_ids[i];
         if (s < 0 || s >= num_slots_ || used[s]) nh_fail("decode_slots slot ids must be distinct and below num_slots");
@@ -1232,14 +1266,14 @@ void NemotronHEngine::decode_slots(int n, const int* slot_ids, const int* tok_id
     alloc_verify();
     // Step rows follow the attention split buckets (stable: input order inside a bucket), so every bucket is one
     // contiguous run of rows with the split count serial decode uses at those positions.
-    int order[kMaxVerifyRows];
+    int order[kMaxSlots];
     for (int i = 0; i < n; ++i) order[i] = i;
     for (int i = 1; i < n; ++i) {
         for (int j = i; j > 0 && split_bucket(positions[order[j - 1]]) > split_bucket(positions[order[j]]); --j) {
             std::swap(order[j - 1], order[j]);
         }
     }
-    SlotRun runs[kMaxVerifyRows];
+    SlotRun runs[kMaxSlots];
     int n_runs = 0;
     for (int r = 0; r < n;) {
         const int b = split_bucket(positions[order[r]]);
@@ -1305,7 +1339,7 @@ void NemotronHEngine::read_topk_logits(int rows, int K, float* out_val, int* out
 }
 
 void NemotronHEngine::read_top64_and_mass_rows(int n, const float* temperatures, GpuTop64Mass* out) {
-    if (n < 1 || n > kMaxVerifyRows || last_rows_ != n) {
+    if (n < 1 || n > kMaxSlots || last_rows_ != n) {
         nh_fail("read_top64_and_mass_rows needs n to be the row count of the last decode_slots call");
     }
     constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
@@ -1317,7 +1351,7 @@ void NemotronHEngine::read_top64_and_mass_rows(int n, const float* temperatures,
     void* part_idx = static_cast<uint8_t*>(d_vmid_o_) + lay.part_idx_off;
     l0_.launch(k_topk_s1_, (uint32_t)lay.num_wg, (uint32_t)n, 1u, 256u, 1u, 1u, d_vlogits_, part_val, part_idx, V, K, lay.num_wg);
     l0_.launch(k_topk_s2_, 1u, (uint32_t)n, 1u, 256u, 1u, 1u, part_val, part_idx, d_topk_val_, d_topk_idx_, lay.n_cand, K, V);
-    int input_of_row[kMaxVerifyRows];  // step row -> decode_slots input row
+    int input_of_row[kMaxSlots];  // step row -> decode_slots input row
     for (int i = 0; i < n; ++i) input_of_row[row_rank_[(size_t)i]] = i;
     for (int r = 0; r < n; ++r) {
         const int i = input_of_row[r];

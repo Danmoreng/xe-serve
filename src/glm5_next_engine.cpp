@@ -6593,12 +6593,16 @@ struct Glm5NextModel::Impl {
         last_logits_rows_ = 1;
         int tok = 0;
         bool sampled_fast = false;
+        static const bool no_nucleus_top64 = env_flag_on("XE_GLM5_NO_NUCLEUS_TOPK64");
         if (has_gpu_topk64() && glm5_can_use_gpu_topk64(sp)) {
             GpuTop64Mass g{};
             read_top64_and_mass_batch_impl(1, sp.temperature, &g);
             if (glm5_top64_exact_support(g, cfg.vocab, sp)) {
                 tok = sampler.sample_topk_with_probs(g.val, g.idx, std::min(cfg.vocab, GpuTop64Mass::K),
                                                      sp, q_ids, q_probs);
+                sampled_fast = true;
+            } else if (!no_nucleus_top64 && Sampler::nucleus_from_topk_ok(sp) &&
+                       sampler.sample_nucleus_with_probs(g, cfg.vocab, nullptr, 0, sp, q_ids, q_probs, tok)) {
                 sampled_fast = true;
             }
         }
@@ -7746,8 +7750,9 @@ void Glm5NextPipeline::forward_verify_dist_topk64(const std::vector<int32_t>& to
     const int rows = k + 1;
     out_acc = 0;
     out_bonus = 0;
+    static const bool no_nucleus_top64 = env_flag_on("XE_GLM5_NO_NUCLEUS_TOPK64");
     const bool use_gpu = has_gpu_topk64() && glm5_can_use_gpu_topk64(sp) &&
-                         ((sp.top_k > 0 && sp.top_k <= GpuTop64Mass::K) || (sp.top_k == 0 && sp.min_p > 0.0f));
+                         (sp.uses_gpu_topk() || !no_nucleus_top64);
     if (!use_gpu) {
         std::vector<float> vlogits;
         (void)forward(tokens, pos, &vlogits, /*all_logits=*/true, /*skip_logits=*/false);
@@ -7781,19 +7786,27 @@ void Glm5NextPipeline::forward_verify_dist_topk64(const std::vector<int32_t>& to
     bool rejected = false;
     for (int d = 0; d < k; ++d) {
         int repl = 0;
-        bool ok = false;
+        bool accepted = false;
+        bool certified = false;
         if (glm5_top64_exact_support(tk[(size_t)d], vocab, sp)) {
-            ok = sampler.verify_draft_token_dist_topk(
+            accepted = sampler.verify_draft_token_dist_topk(
                 tk[(size_t)d].val, tk[(size_t)d].idx, std::min(vocab, GpuTop64Mass::K),
                 drafts[d], q_ids[(size_t)d].data(), q_probs[(size_t)d].data(),
                 (int)q_ids[(size_t)d].size(), sp, repl);
-        } else {
+            certified = true;
+        } else if (!no_nucleus_top64 && Sampler::nucleus_from_topk_ok(sp)) {
+            certified = sampler.verify_draft_nucleus(
+                tk[(size_t)d], vocab, nullptr, 0, sp, drafts[d],
+                q_ids[(size_t)d].data(), q_probs[(size_t)d].data(),
+                (int)q_ids[(size_t)d].size(), accepted, repl);
+        }
+        if (!certified) {
             read_last_logits_row(d, full_row);
-            ok = sampler.verify_draft_token_dist(
+            accepted = sampler.verify_draft_token_dist(
                 full_row.data(), vocab, drafts[d], q_ids[(size_t)d].data(),
                 q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
         }
-        if (ok) {
+        if (accepted) {
             if (eos_ids.count(drafts[d])) {
                 out_bonus = drafts[d];
                 rejected = true;

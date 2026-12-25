@@ -20,6 +20,8 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
 - **`XEP3 v1` (`src/qwen4_nvme_prefix_cache.hpp`):** 4096-aligned files, atomic temp+rename, dual SSE4.2 CRC32C, strict `kv_layout` / `gdn_state_dtype` / `model_identity_hash`.
 - **`P4DX v1` & `PDQ1` (`src/qwen4_pd_protocol.hpp`, `src/pd_http_bridge.hpp`):** 32 B header, per-frame CRC32C, canonical SHA-256 on `PrefillDone`, mandatory `--pd-key-env` / `XE_PD_KEY` bearer token on non-loopback binds.
 - **Config allowlists (`src/xedraft_contract.hpp`, `src/dspine_b16.hpp`, `src/gemma4_config.hpp`, `src/nemochonk_config.hpp`, `src/muse_glimmer_config.hpp`):** unknown, missing, or mistyped keys fail closed.
+- **Serving boundary invariants (`--vision-sidecar`, strict schemas, Anthropic blocks, queue cancellation):** `--vision-sidecar` isolates untrusted image decode/resize/patch extraction in a forked worker with pipes + POSIX shared memory, bounded timeout, `SIGKILL` cleanup, and one transparent respawn on unexpected crash; shared-memory names are cleaned on every fail path. User JSON Schemas (response_format and tool parameters) fail closed with HTTP `400` on unresolved/cyclic `$ref`, schema nesting depth `> 64`, invalid `maxLength` (`> 8192`), and unsupported response_format keywords; `maxLength` stays in tool grammars and is enforced by both DFA and `matches` (Unicode code points). `JsonVal::num_raw` preserves arbitrary-length integers through parse/stringify/Python output/const equality; empty and raw text tool arguments round-trip without coercion to `{}`. Anthropic `translate_request` keeps exact ordered `_xe_content_blocks` (`thinking`/`text`/`tool_use`) and `MessageAssembler` emits distinct blocks in chronological order. `GpuRequestGate` drops disconnected queued waiters immediately and multi-slot scheduler queues reap cancelled jobs without wedging later requests.
+
 
 ## 3. DMA lifetime, VMEM, C++ multi-exit dispatch & FFI RAII safety
 
@@ -86,7 +88,7 @@ python3 tests/audit_static.py
 python3 tests/test_kernel_manifest.py
 python3 tests/test_engine_parity_matrix.py
 python3 tests/test_kernel_spill_gate.py
-python3 tests/cpu_suites.py --group cpp,py
+python3 tests/cpu_suites.py --group cpp,py   # includes test_vision_sidecar_cpu, test_structured_hardening_cpu, queue/schema/Anthropic regressions
 ./tools/sync_xpu_skill.sh --check
 ./kernels/build_all.sh                                                       # when .cl, flags, counts, or dispatch changed
 python3 tests/xe_exact_parity_harness.py --family <fam> --model <dir> --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both # 20-case hardened parity gate
