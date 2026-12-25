@@ -64,11 +64,6 @@ inline int8 xd2_w4_b(const uint lo, const uint hi) {
     return as_int8(b);
 }
 
-// Hardware Xe2 INT4xINT4 DPAS (SIMD16: M=8, N=16, K=64 signed 4-bit nibbles).
-inline int8 xd2_dpas_s4_s4_8x8_k64(const short8 a, const int8 b, const int8 acc) {
-    return intel_sub_group_i4_i4_matrix_mad_k64(a, b, acc);
-}
-
 // ---------------------------------------------------------------------------
 // Per-chunk fused top-16 reduction over 8 subgroups (128 channels per WG)
 // Tie-breaks strictly on compact slot index BEFORE token ID remapping.
@@ -260,113 +255,7 @@ kernel void muse_xedraft_v2_head_w4_top16_m16(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 3: xedraft_v2_head_w4a4_top16_m16
-// Native 734 TOPS INT4xINT4 K=64 DPAS shortlist head (ZERO nibble unpacking!).
-// Reads pre-quantized INT4 g128 activations (from q4df_w4a4_actq_g128) against
-// the exact same split static (12.75 MiB) + dynamic ring (4.25 MiB) s4 buffers.
-// Reuses each B register pair across rows [0..7] & [8..15] in one launch.
-// Grid: (ceil((static_n + ring_n) / 128), 1, 1), Local: (128, 1, 1).
-// ---------------------------------------------------------------------------
-inline void xd2_w4a4_dot_block(
-    global const uchar* restrict a_i4,    // [M, K/2] packed s4 activations
-    global const float* restrict sx,      // [K/128, M] FP32 activation scales
-    global const uint*  restrict words,   // [N_pad/16, K/128, 16, 16] s4
-    global const float* restrict scales,  // [N_pad/16, K/128, 16] FP32
-    const int M,
-    const int K,
-    const int nb_local,
-    float8* y0,
-    float8* y1
-) {
-    const int ng    = K >> 7;
-    const int pitch = K >> 1;
-    const int lane  = (int)get_sub_group_local_id();
-    const long base = (long)nb_local * ng;
-
-    for (int g = 0; g < ng; ++g) {
-        const float w_sc = scales[(base + g) * 16 + lane];
-        global const uint* wp = words + (base + g) * 256;
-        const int8 b0 = as_int8(intel_sub_group_block_read8(wp));
-        const int8 b1 = as_int8(intel_sub_group_block_read8(wp + 128));
-
-        ushort a0[16];
-        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)a_i4, pitch, M, pitch, (int2)(g * 32, 0), a0);
-        int8 ci0 = (int8)(0);
-        ci0 = xd2_dpas_s4_s4_8x8_k64(as_short8(vload8(0, a0)), b0, ci0);
-        ci0 = xd2_dpas_s4_s4_8x8_k64(as_short8(vload8(1, a0)), b1, ci0);
-
-        global const float* sxg0 = sx + (long)g * M;
-        const float8 as0 = (M >= 8)
-            ? vload8(0, sxg0)
-            : (float8)(
-                (0 < M) ? sxg0[0] : 0.0f, (1 < M) ? sxg0[1] : 0.0f,
-                (2 < M) ? sxg0[2] : 0.0f, (3 < M) ? sxg0[3] : 0.0f,
-                (4 < M) ? sxg0[4] : 0.0f, (5 < M) ? sxg0[5] : 0.0f,
-                (6 < M) ? sxg0[6] : 0.0f, (7 < M) ? sxg0[7] : 0.0f);
-        *y0 = fma(convert_float8(ci0) * (float8)(w_sc), as0, *y0);
-
-        if (M > 8) {
-            ushort a1[16];
-            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)a_i4, pitch, M, pitch, (int2)(g * 32, 8), a1);
-            int8 ci1 = (int8)(0);
-            ci1 = xd2_dpas_s4_s4_8x8_k64(as_short8(vload8(0, a1)), b0, ci1);
-            ci1 = xd2_dpas_s4_s4_8x8_k64(as_short8(vload8(1, a1)), b1, ci1);
-
-            global const float* sxg1 = sxg0 + 8;
-            const float8 as1 = (M >= 16)
-                ? vload8(0, sxg1)
-                : (float8)(
-                    (8 < M)  ? sxg1[0] : 0.0f, (9 < M)  ? sxg1[1] : 0.0f,
-                    (10 < M) ? sxg1[2] : 0.0f, (11 < M) ? sxg1[3] : 0.0f,
-                    (12 < M) ? sxg1[4] : 0.0f, (13 < M) ? sxg1[5] : 0.0f,
-                    (14 < M) ? sxg1[6] : 0.0f, (15 < M) ? sxg1[7] : 0.0f);
-            *y1 = fma(convert_float8(ci1) * (float8)(w_sc), as1, *y1);
-        }
-    }
-}
-
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void xedraft_v2_head_w4a4_top16_m16(
-    global const uchar* restrict a_i4,        // [M, K/2] packed s4
-    global const float* restrict sx,          // [K/128, M] FP32
-    global const uint*  restrict w_static,    // [static_n/16, K/128, 16, 16] s4
-    global const float* restrict sc_static,   // [static_n/16, K/128, 16] FP32
-    global const uint*  restrict w_ring,      // [ring_n/16, K/128, 16, 16] s4
-    global const float* restrict sc_ring,     // [ring_n/16, K/128, 16] FP32
-    global float*       restrict part_val,    // [M, n_chunks * 16] FP32
-    global int*         restrict part_idx,    // [M, n_chunks * 16] I32 compact slot
-    const int M,
-    const int static_n,
-    const int ring_n,
-    const int K
-) {
-    const int chunk     = (int)get_group_id(0);
-    const int n_chunks  = (int)get_num_groups(0);
-    const int sg        = (int)get_sub_group_id();
-    const int nb        = chunk * 8 + sg;
-    const int static_nb = static_n >> 4;
-    const int total_v   = static_n + ring_n;
-
-    float8 a0 = (float8)(0.0f);
-    float8 a1 = (float8)(0.0f);
-    if (nb * 16 < total_v) {
-        if (nb < static_nb) {
-            xd2_w4a4_dot_block(a_i4, sx, w_static, sc_static, M, K, nb, &a0, &a1);
-        } else {
-            xd2_w4a4_dot_block(a_i4, sx, w_ring, sc_ring, M, K, nb - static_nb, &a0, &a1);
-        }
-    }
-
-    local float tile[8 * 128];
-    const int m0 = (M < 8) ? M : 8;
-    xd2_head_chunk_top16_row_slice(a0, tile, m0, 0, chunk, n_chunks, total_v, part_val, part_idx);
-    if (M > 8) {
-        xd2_head_chunk_top16_row_slice(a1, tile, M - 8, 8, chunk, n_chunks, total_v, part_val, part_idx);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Kernel 4: xedraft_v2_head_top16_merge_remap
+// Kernel 3: xedraft_v2_head_top16_merge_remap
 // Stage-2 merge of n_chunks per-chunk sorted top-16 lists + fused remap from
 // compact slot indices to vocabulary token IDs (split static/ring ID tables).
 // Tie-breaks remain strictly on compact slot index through the full tree merge.

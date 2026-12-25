@@ -1623,9 +1623,7 @@ struct MuseGlimmerModel::Impl {
             exl3_prefill_dtype = parse_exl3_prefill_dtype(pd);
         }
         if (exl3_dp_enabled) {
-            const bool want_i4 = (exl3_prefill_dtype == Exl3PrefillDtype::Int4);
-            exl3_dp = exl3_dp_load_kernels(*rt, opt.kernel_dir, /*want_int8=*/true, k_exl3_in_f16, k_exl3_in_i8,
-                                           want_i4);
+            exl3_dp = exl3_dp_load_kernels(*rt, opt.kernel_dir, /*want_int8=*/true, k_exl3_in_f16, k_exl3_in_i8);
             exl3_dp_attach_decode128_prep(*rt, exl3_dp, mod_exl3_128);
         }
         exl3_ready = true;
@@ -2355,8 +2353,8 @@ struct MuseGlimmerModel::Impl {
     }
 
     Exl3DpPath exl3_dp_choose_layer(int /*layer_idx*/, int bits2, int M, int N, int K) const {
-        return exl3_dp_choose_opt(exl3_prefill_dtype, /*auto_int8=*/true, exl3_dp.int4_enabled, bits2, M, N, K,
-                                  /*is_lm_head=*/false, exl3_dp_min_rows_i8(exl3_dp.cores));
+        return exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true, bits2, M, N, K,
+                              /*is_lm_head=*/false, exl3_dp_min_rows_i8(exl3_dp.cores));
     }
 
     // Zero-bubble CCS+BCS overlapped row-sliced TP=2 P2P AllReduce + sandwich norm (default INT8 g128).

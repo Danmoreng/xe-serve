@@ -177,7 +177,7 @@ void Lfm3Engine::load_kernels(const std::string& kernel_dir) {
     k_bf16_w_strip_i8_    = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_w_strip_to_i8");
     k_i8_gemm_s8s8_       = l0_.try_get_kernel(mod_q4_, "qwen4_i8_gemm_s8s8_32x32");
     const PrefillPrecision pp = parse_prefill_precision(std::getenv("XE_PREFILL_PRECISION"));
-    use_int8_prefill_ = (pp == PrefillPrecision::Int8 || pp == PrefillPrecision::Int4) &&
+    use_int8_prefill_ = (pp == PrefillPrecision::Int8) &&
                         k_bf16_actq_i8_ != nullptr && k_bf16_w_strip_i8_ != nullptr && k_i8_gemm_s8s8_ != nullptr;
 }
 
