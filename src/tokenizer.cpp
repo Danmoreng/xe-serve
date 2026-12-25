@@ -3390,11 +3390,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             if (m.role == "assistant") {
                 // Assistant turn is "<think>{reasoning}</think>{content}{tool_calls}"; prior-turn
                 // reasoning is dropped only with preserve_thinking=false (kept from last user turn on).
-                sp("<|im_start|>assistant\n<think>");
-                if (opt.preserve_thinking || (int)i >= last_user) dt(py_strip(m.reasoning));
-                sp("</think>");
-                dt(py_strip(m.content));
-                for (const auto& tc : m.tool_calls) {
+                auto render_call = [&](const ChatToolCall& tc) {
                     sp("<tool_call>\n");
                     std::string body = "<function=" + tc.name + ">\n";
                     JsonVal args;
@@ -3413,6 +3409,40 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     body += "</function>\n";
                     dt(body);
                     sp("</tool_call>");
+                };
+                sp("<|im_start|>assistant\n");
+                const bool keep_reasoning = opt.preserve_thinking || (int)i >= last_user;
+                if (!m.blocks.empty()) {
+                    size_t bi = 0;
+                    sp("<think>");
+                    if (bi < m.blocks.size() && m.blocks[bi].kind == ChatAssistantBlock::Kind::Thinking) {
+                        if (keep_reasoning) dt(m.blocks[bi].text);
+                        ++bi;
+                    }
+                    sp("</think>");
+                    std::vector<bool> rendered_tool(m.tool_calls.size(), false);
+                    for (; bi < m.blocks.size(); ++bi) {
+                        const auto& blk = m.blocks[bi];
+                        if (blk.kind == ChatAssistantBlock::Kind::Thinking) {
+                            sp("<think>");
+                            if (keep_reasoning) dt(blk.text);
+                            sp("</think>");
+                        } else if (blk.kind == ChatAssistantBlock::Kind::Text) {
+                            dt(blk.text);
+                        } else if (blk.kind == ChatAssistantBlock::Kind::ToolCall &&
+                                   blk.tool_index >= 0 && (size_t)blk.tool_index < m.tool_calls.size()) {
+                            rendered_tool[(size_t)blk.tool_index] = true;
+                            render_call(m.tool_calls[(size_t)blk.tool_index]);
+                        }
+                    }
+                    for (size_t tci = 0; tci < m.tool_calls.size(); ++tci)
+                        if (!rendered_tool[tci]) render_call(m.tool_calls[tci]);
+                } else {
+                    sp("<think>");
+                    if (keep_reasoning) dt(py_strip(m.reasoning));
+                    sp("</think>");
+                    dt(py_strip(m.content));
+                    for (const auto& tc : m.tool_calls) render_call(tc);
                 }
             } else if (m.role == "tool") {
                 sp("<|im_start|>tool\n");

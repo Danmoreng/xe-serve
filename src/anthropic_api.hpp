@@ -514,17 +514,41 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             a.obj["role"] = jv_str("assistant");
             std::string text, reasoning;
             JsonVal calls = jv_arr();
+            JsonVal ordered_blocks = jv_arr();
             bool asst_cc = false;
+            auto push_ordered = [&](JsonVal block) { ordered_blocks.arr.push_back(std::move(block)); };
             for (const auto& b : content->arr) {
-                if (b.type == JsonVal::String) { text += b.str; continue; }
+                if (b.type == JsonVal::String) {
+                    text += b.str;
+                    JsonVal tb = jv_obj();
+                    tb.obj["type"] = jv_str("text");
+                    tb.obj["text"] = jv_str(b.str);
+                    push_ordered(std::move(tb));
+                    continue;
+                }
                 if (has_ephemeral_cc(b)) asst_cc = true;
                 const std::string ty = jget_str(b, "type");
                 if (ty == "text") {
-                    text += jget_str(b, "text");
+                    const std::string t = jget_str(b, "text");
+                    text += t;
+                    JsonVal tb = jv_obj();
+                    tb.obj["type"] = jv_str("text");
+                    tb.obj["text"] = jv_str(t);
+                    push_ordered(std::move(tb));
                 } else if (ty == "thinking") {
-                    reasoning += jget_str(b, "thinking"); // signature accepted and ignored
+                    const std::string t = jget_str(b, "thinking");
+                    reasoning += t; // signature accepted and ignored
+                    JsonVal tb = jv_obj();
+                    tb.obj["type"] = jv_str("thinking");
+                    tb.obj["thinking"] = jv_str(t);
+                    if (b.has("signature") && b.at("signature").type == JsonVal::String)
+                        tb.obj["signature"] = b.at("signature");
+                    push_ordered(std::move(tb));
                 } else if (ty == "redacted_thinking") {
-                    // opaque: nothing to render
+                    JsonVal tb = jv_obj();
+                    tb.obj["type"] = jv_str("redacted_thinking");
+                    if (b.has("data") && b.at("data").type == JsonVal::String) tb.obj["data"] = b.at("data");
+                    push_ordered(std::move(tb));
                 } else if (ty == "tool_use") {
                     const std::string id = jget_str(b, "id");
                     const std::string name = jget_str(b, "name");
@@ -540,6 +564,13 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     c.obj["type"] = jv_str("function");
                     c.obj["function"] = std::move(fn);
                     calls.arr.push_back(std::move(c));
+                    JsonVal tb = jv_obj();
+                    tb.obj["type"] = jv_str("tool_use");
+                    tb.obj["id"] = jv_str(id);
+                    tb.obj["name"] = jv_str(name);
+                    if (input) tb.obj["input"] = *input;
+                    else tb.obj["input"] = jv_obj();
+                    push_ordered(std::move(tb));
                 } else {
                     warnings.push_back("unsupported assistant content block '" + ty.substr(0, 40) + "' skipped");
                 }
@@ -547,6 +578,9 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             a.obj["content"] = jv_str(text);
             if (!reasoning.empty()) a.obj["reasoning"] = jv_str(reasoning);
             if (!calls.arr.empty()) a.obj["tool_calls"] = std::move(calls);
+            // Preserve the exact per-block text and chronological order for renderers and clients that
+            // round-trip multi-thinking-block turns (the flattened fields above remain for legacy paths).
+            if (!ordered_blocks.arr.empty()) a.obj["_xe_content_blocks"] = std::move(ordered_blocks);
             msgs.arr.push_back(std::move(a));
             if (asst_cc) note_cache_bp((int)msgs.arr.size() - 1);
         }

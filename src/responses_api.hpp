@@ -273,7 +273,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             if (!a->has("tool_calls")) a->obj["tool_calls"] = jv_arr();
             JsonVal fn = jv_obj();
             fn.obj["name"] = jv_str(name);
-            fn.obj["arguments"] = jv_str(args.empty() ? "{}" : args);
+            fn.obj["arguments"] = jv_str(args);
             JsonVal c = jv_obj();
             c.obj["id"] = jv_str(call_id);
             c.obj["type"] = jv_str("function");
@@ -328,7 +328,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 if (call_id.empty() || name.empty()) { err = where + ": function_call needs call_id and name"; return false; }
                 std::string args = "{}";
                 if (const JsonVal* a = jget(it, "arguments"); a && a->type != JsonVal::Null) {
-                    if (a->type == JsonVal::String) args = a->str.empty() ? "{}" : a->str;
+                    if (a->type == JsonVal::String) args = a->str; // preserve empty/raw text faithfully
                     else if (a->type == JsonVal::Object) args = json_stringify_ordered(*a);
                 }
                 add_call(call_id, name, args);
@@ -448,7 +448,7 @@ public:
         std::string out = close_open();
         lead_ws_.clear();
         const int idx = next_index_++;
-        const std::string args = tc.arguments_json.empty() ? "{}" : tc.arguments_json;
+        const std::string args = tc.arguments_json; // preserve empty/raw text faithfully
         const std::string oidx = "\"output_index\":" + std::to_string(idx);
         if (custom_tools_.count(tc.name)) {
             const std::string iid = proto::make_id("ctc_");

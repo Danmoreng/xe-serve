@@ -17,6 +17,7 @@
 #include "host_pin_budget.hpp"
 #include "host_util.hpp"
 #include "http_server.hpp"
+#include "vision_sidecar.hpp"
 #include "http_worker_pool.hpp"
 #include "muse_spec_policy.hpp"
 #include "spec_adaptive_backoff.hpp"
@@ -3612,6 +3613,8 @@ public:
         cv_.notify_one();
         auto cancel_and_wait = [&]() -> GenerateStats {
             job->cancelled.store(true, std::memory_order_relaxed);
+            // Wake an idle scheduler loop so a queued cancelled job is reaped promptly.
+            cv_.notify_one();
             // Wait for GPU thread to release slot cleanly before returning!
             std::unique_lock<std::mutex> lk(job->q_mu);
             job->q_cv.wait(lk, [&]() { return job->stream_closed; });
@@ -4852,6 +4855,7 @@ private:
                         ++it;
                     }
                 }
+                if (!pending_.empty() || queue_stats_) queue_stats_->set_pending(pending_.size());
                 bool kv_admit_wait = false; // admission stopped on KvAdmit::Wait (observability only)
                 while (!pending_.empty() && !free_slots.empty() && parked_.empty()) {
                     // Priority admission: admit short prompts (<= 4096 tok) ahead of long queued prompts
@@ -10271,6 +10275,7 @@ static void print_usage() {
         "  --response-token-cache-mb N    Cache rendered Responses spans and tokens in MiB (default 0, off)\n"
         "  --response-history-ttl N       Response ID lifetime in seconds (default 3600, 0 disables expiry)\n"
         "  --vision-image-cache-mb N      Vision embedding cache in MiB (default 512, 0 disables cache)\n"
+        "  --vision-sidecar               Isolate image decode/resize/tensor extraction in a respawning worker process\n"
         "  --header-timeout D            Max time for a client to send a complete request line and headers (default: 60s)\n"
         "  --keep-alive-timeout D        Max idle wait for the next request on a kept-alive connection (default: 60s)\n"
         "  --request-timeout D           Max time to receive a whole request, body included (default: 300s; streams are not bound)\n"
@@ -10822,6 +10827,7 @@ static int run_main(int argc, char** original_argv) {
     bool want_vision = false;
     bool no_vision = false;  // --no-vision (explicitly disable vision to save ~1.0 GiB VRAM)
     std::string vision_residency_arg; // --vision-residency <vram|ram>; XE_VISION_RESIDENCY when the flag is absent
+    bool vision_sidecar = false;
     bool vision_residency_flag = false;
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
     std::string verify_vision_png;
@@ -11136,6 +11142,7 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--vision-residency") { vision_residency_flag = true; vision_residency_arg = next_val(a, i); }
+        else if (a == "--vision-sidecar") vision_sidecar = true;
         else if (a == "--vision-device") {
             vision_residency_flag = true;
             std::string dev = next_val(a, i);
@@ -11563,6 +11570,11 @@ static int run_main(int argc, char** original_argv) {
         setenv("XE_EXL3_PREFILL_DTYPE", xe2::exl3_prefill_dtype_name(d), 1);
     } else if (const char* ev = std::getenv("XE_EXL3_PREFILL_DTYPE"); ev && ev[0] != '\0') {
         (void)xe2::parse_exl3_prefill_dtype(ev);
+    }
+    std::shared_ptr<xe2::VisionSidecar> vision_sidecar_handle;
+    if (vision_sidecar) {
+        vision_sidecar_handle = std::make_shared<xe2::VisionSidecar>();
+        xe2::install_process_vision_sidecar(vision_sidecar_handle);
     }
     if ((want_vision || !vision_path.empty()) && no_vision) throw std::runtime_error("--vision and --no-vision cannot both be specified");
     auto vision_residency_env_or_device = [](bool consult_device) -> const char* {
@@ -12811,6 +12823,25 @@ static int run_main(int argc, char** original_argv) {
     // It intentionally performs no Level Zero call and does not construct the encoder.
     auto host_lazy_vision_probe = [vision_cfg](const uint8_t* bytes, size_t len, int& out_grid_h, int& out_grid_w,
                                                int& out_num_tokens, std::string& err) -> bool {
+        if (auto sidecar = xe2::process_vision_sidecar()) {
+            xe2::VisionSidecar::ImageSpec spec;
+            spec.model = xe2::VisionSidecar::ImageSpec::Model::Qwen4;
+            spec.patch_size = vision_cfg.patch_size;
+            spec.merge_size = vision_cfg.spatial_merge_size;
+            spec.temporal_patch_size = vision_cfg.temporal_patch_size;
+            spec.min_pixels = vision_cfg.min_pixels;
+            spec.max_pixels = vision_cfg.max_pixels;
+            xe2::VisionSidecar::ProbeResult probe;
+            std::string serr;
+            if (!sidecar->probe(bytes, len, spec, probe, serr)) {
+                err = "Vision sidecar: " + serr;
+                return false;
+            }
+            out_grid_h = probe.grid_h;
+            out_grid_w = probe.grid_w;
+            out_num_tokens = probe.num_tokens;
+            return true;
+        }
         if (!bytes || len == 0 || len > (size_t)INT32_MAX) {
             err = "Empty or oversized image buffer";
             return false;
@@ -14924,6 +14955,7 @@ static int run_main(int argc, char** original_argv) {
 }
 
 int main(int argc, char** argv) {
+    if (xe2::is_vision_sidecar_worker_invocation(argc, argv)) return xe2::run_vision_sidecar_worker();
 #if defined(_WIN32)
     xe_winsock_ensure();
 #endif
