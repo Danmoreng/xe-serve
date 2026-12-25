@@ -28,6 +28,17 @@ struct RequestImage {
     int grid_w = 0;
     int num_tokens = 0;
     uint64_t content_hash = 0;
+    // Optional pre-ingested visual embeddings (via POST /v1/frame_ingest or --frame-socket + xe-frame://<id>).
+    std::vector<int32_t> sparse_tile_ids{};
+    xe2::Qwen4ImageCache::Embeddings precomputed_embeds{};
+    xe2::Sha256Digest precomputed_digest{};
+    double precomputed_total_ms = 0.0;
+    double precomputed_decode_ms = 0.0;
+    double precomputed_resize_ms = 0.0;
+    double precomputed_patchify_ms = 0.0;
+    double precomputed_diff_ms = 0.0;
+    double precomputed_vit_ms = 0.0;
+    int precomputed_dirty_tokens = 0;
 };
 
 namespace xe2::muse_batch { struct Vision; }
@@ -84,6 +95,14 @@ struct GenerateStats {
     int completion_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
+    double vision_ms = 0.0;
+    double vision_decode_ms = 0.0;
+    double vision_resize_ms = 0.0;
+    double vision_patchify_ms = 0.0;
+    double vision_diff_ms = 0.0;
+    double vision_vit_ms = 0.0;
+    int vision_tokens = 0;
+    int vision_dirty_tokens = 0;
     std::string finish_reason = "stop"; // "stop", "length", "repetition" (n-gram loop guard), "timeout" (generation budget)
     int spec_drafted = 0;
     int spec_accepted = 0;
@@ -207,6 +226,14 @@ struct HttpServerConfig {
                                              int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                              std::string& err)>;
     VisionProbeFn vision_probe;
+    // Optional async frame pre-ingestion callbacks (POST /v1/frame_ingest + xe-frame://<id> resolution).
+    using FrameResolveFn = std::function<bool(std::string_view frame_id, RequestImage& out_img, std::string& err)>;
+    using FrameIngestHttpFn = std::function<bool(
+        bool is_raw, const std::string& session_id, int width, int height, int stride_bytes,
+        int pixel_fmt, bool sparse_delta, bool force_full, bool async,
+        std::vector<uint8_t>&& payload, std::string& out_json, std::string& err)>;
+    FrameResolveFn frame_resolve;
+    FrameIngestHttpFn frame_ingest_http;
     std::function<bool(GenerateRequest&)> prepare_muse_vision;
     xe2::responses::HistoryLimits response_history;
     size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;

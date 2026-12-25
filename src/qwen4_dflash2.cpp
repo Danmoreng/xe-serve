@@ -4498,7 +4498,16 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                 const float p2 = std::exp(row[best2]  - mx) / sum_e;
                 tree_d0_margin_ = p1 - p2;
                 tree_d0_r2_ = ids[best2];
-                const float* row1 = root.h_edge_scores_ + ((size_t)1 * top_k + best2) * top_k;
+                float host_scores_row1[64];
+                const float* row1 = host_scores_row1;
+                if (host_sel_) {
+                    df_score_selector_row_f32(h_sel_pred_cb_->data(), h_sel_succ_cb_->data(),
+                                              root.h_sel_hproj_ + (size_t)1 * 256,
+                                              ids[best2], cand_ids + top_k, cand_vals + top_k, top_k,
+                                              host_scores_row1);
+                } else {
+                    row1 = root.h_edge_scores_ + ((size_t)1 * top_k + best2) * top_k;
+                }
                 int b1j = 0;
                 for (int j = 1; j < top_k; ++j) if (row1[j] > row1[b1j]) b1j = j;
                 tree_d1_cond_ = cand_ids[top_k + b1j];

@@ -245,6 +245,13 @@ std::string build_generation_headers(const HttpServerConfig& cfg, const Generate
             }
         }
     }
+    if (st.vision_ms > 0.0) {
+        char vbuf[32];
+        std::snprintf(vbuf, sizeof(vbuf), "%.2f", st.vision_ms);
+        h += "X-Xe-Vision-Ms: ";
+        h += vbuf;
+        h += "\r\n";
+    }
     h += build_context_headers(compute_context_budget(cfg), st.prompt_tokens + st.completion_tokens);
     return h;
 }
@@ -1764,6 +1771,7 @@ std::string format_tool_call_json(const ParsedToolCall& tc, bool include_index) 
 // Message content -> text or multimodal parts. On failure returns false with a client-facing reason.
 bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                              const HttpServerConfig::VisionProbeFn& vision_probe,
+                             const HttpServerConfig::FrameResolveFn& frame_resolve,
                              ChatMessage& msg, std::vector<RequestImage>& images, std::string& err) {
     if (content_val.type == JsonVal::String) {
         msg.content = content_val.str;
@@ -1808,12 +1816,21 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                             return false;
                         }
                         RequestImage img;
-                        if (!xe2::vision::parse_image_data_uri(url, img.bytes, err)) return false;
-                        if (!vision_probe(img.bytes.data(), img.bytes.size(),
-                                          img.grid_h, img.grid_w, img.num_tokens, err)) {
-                            return false;
+                        constexpr std::string_view kFramePrefix = "xe-frame://";
+                        if (url.size() > kFramePrefix.size() && url.substr(0, kFramePrefix.size()) == kFramePrefix) {
+                            if (!frame_resolve) {
+                                err = "xe-frame:// URIs are not enabled on this server";
+                                return false;
+                            }
+                            if (!frame_resolve(url.substr(kFramePrefix.size()), img, err)) return false;
+                        } else {
+                            if (!xe2::vision::parse_image_data_uri(url, img.bytes, err)) return false;
+                            if (!vision_probe(img.bytes.data(), img.bytes.size(),
+                                              img.grid_h, img.grid_w, img.num_tokens, err)) {
+                                return false;
+                            }
+                            img.content_hash = xe2::vision::hash_bytes_fnv1a64(img.bytes.data(), img.bytes.size());
                         }
-                        img.content_hash = xe2::vision::hash_bytes_fnv1a64(img.bytes.data(), img.bytes.size());
                         images.push_back(std::move(img));
                         parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", images.back().num_tokens,
                                                         images.back().grid_w / 2});
@@ -2121,6 +2138,17 @@ std::string build_timings_json(const GenerateStats& st) {
             }
         }
     }
+    if (st.vision_ms > 0.0 || st.vision_tokens > 0) {
+        char vbuf[256];
+        std::snprintf(vbuf, sizeof(vbuf),
+            ",\"vision_ms\":%.2f,\"vision_decode_ms\":%.2f,\"vision_resize_ms\":%.2f,"
+            "\"vision_patchify_ms\":%.2f,\"vision_diff_ms\":%.2f,\"vision_vit_ms\":%.2f,"
+            "\"vision_tokens\":%d,\"vision_dirty_tokens\":%d",
+            st.vision_ms, st.vision_decode_ms, st.vision_resize_ms,
+            st.vision_patchify_ms, st.vision_diff_ms, st.vision_vit_ms,
+            st.vision_tokens, st.vision_dirty_tokens);
+        json += vbuf;
+    }
     return json + '}';
 }
 
@@ -2401,7 +2429,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             const size_t first_image = greq.images.size();
             if (jm.has("content")) {
                 std::string cerr;
-                if (!extract_message_content(jm.at("content"), cfg.vision, cfg.vision_probe, m, greq.images, cerr)) {
+                if (!extract_message_content(jm.at("content"), cfg.vision, cfg.vision_probe, cfg.frame_resolve,
+                                             m, greq.images, cerr)) {
                     e.message = "messages[" + std::to_string(mi) + "]." + cerr;
                     return false;
                 }
@@ -3344,6 +3373,65 @@ int run_openai_http_server(
                 return;
             }
 
+            if (req.method == "POST" && req.path == "/v1/frame_ingest") {
+                if (!cfg.vision || !cfg.frame_ingest_http) {
+                    send_http_error(cfd, 400, "Bad Request",
+                                    "Frame pre-ingestion requires a loaded vision encoder", cfg.cors_origin);
+                    return;
+                }
+                auto hdr_str = [&](const char* k) -> std::string {
+                    auto it = req.headers.find(k);
+                    return it != req.headers.end() ? it->second : std::string{};
+                };
+                auto hdr_int = [&](const char* k, int def) -> int {
+                    auto it = req.headers.find(k);
+                    if (it == req.headers.end() || it->second.empty()) return def;
+                    try { return std::stoi(it->second); } catch (...) { return def; }
+                };
+                auto hdr_bool = [&](const char* k, bool def) -> bool {
+                    auto it = req.headers.find(k);
+                    if (it == req.headers.end() || it->second.empty()) return def;
+                    const std::string v = to_lower_ascii(it->second);
+                    return v == "1" || v == "true" || v == "yes";
+                };
+                const std::string ct = to_lower_ascii(hdr_str("content-type"));
+                const int width = hdr_int("x-xe-width", 0);
+                const int height = hdr_int("x-xe-height", 0);
+                const int stride = hdr_int("x-xe-stride", 0);
+                const std::string fmt_s = to_lower_ascii(hdr_str("x-xe-format"));
+                const bool is_raw = (width > 0 && height > 0) || ct.find("application/octet-stream") != std::string::npos;
+                int pixel_fmt = 0;
+                if (is_raw) {
+                    if (fmt_s.empty() || fmt_s == "rgb24" || fmt_s == "rgb") pixel_fmt = 0;
+                    else if (fmt_s == "rgbx32" || fmt_s == "rgba") pixel_fmt = 1;
+                    else if (fmt_s == "bgrx32" || fmt_s == "bgra") pixel_fmt = 2;
+                    else {
+                        send_http_error(cfd, 400, "Bad Request",
+                                        "X-Xe-Format must be rgb24, rgbx32, or bgrx32", cfg.cors_origin);
+                        return;
+                    }
+                    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+                        send_http_error(cfd, 400, "Bad Request",
+                                        "Raw frame ingest requires valid X-Xe-Width and X-Xe-Height headers",
+                                        cfg.cors_origin);
+                        return;
+                    }
+                }
+                const std::string session_id = hdr_str("x-xe-session");
+                const bool sparse_delta = hdr_bool("x-xe-sparse", true);
+                const bool force_full = hdr_bool("x-xe-force-full", false);
+                const bool is_async = hdr_bool("x-xe-async", false);
+                std::vector<uint8_t> payload(req.body.begin(), req.body.end());
+                std::string out_json, ferr;
+                if (!cfg.frame_ingest_http(is_raw, session_id, width, height, stride, pixel_fmt,
+                                           sparse_delta, force_full, is_async, std::move(payload), out_json, ferr)) {
+                    send_http_error(cfd, 400, "Bad Request", ferr, cfg.cors_origin);
+                    return;
+                }
+                reused = send_http_json(cfd, 200, "OK", out_json, cfg.cors_origin, keep_alive) && keep_alive;
+                return;
+            }
+
             if (req.method == "POST" && (tokenize || detokenize || req.path == "/v1/chat/completions" ||
                                          req.path == "/v1/completions")) {
                 JsonVal jbody;
@@ -4029,6 +4117,10 @@ int run_openai_http_server(
         socklen_t clen = sizeof(caddr);
         int cfd = ::accept(srv_fd, (sockaddr*)&caddr, &clen);
         if (cfd < 0) continue;
+        {
+            int one = 1;
+            (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        }
         if (stop_requested()) {
             xe_close_socket(cfd);
             continue;

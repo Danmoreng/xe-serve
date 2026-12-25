@@ -315,16 +315,23 @@ public:
 
     JsonVal schema;
     bool object_only;
-    bool tool_fields;
+    bool tool_fields = false;
+    bool ril_mode = false;
     int start;
     int string_body;
     int string_plain;
     std::vector<Rules> rules;
     std::vector<std::bitset<256>> terms;
 
+    struct RilSpec {
+        bool ascii_delimiters = false; // false: «...» (FlashCUA default), true: <...>
+        int max_actions = 1;           // 1..16 actions per turn
+    };
+
     JsonGrammar(JsonVal s, bool object, bool tool = false);
+    explicit JsonGrammar(RilSpec ril);
     bool documents_match(std::string_view text) const {
-        if (object_only) return true;
+        if (object_only || ril_mode) return true;
         JsonVal value;
         return JsonParser::try_parse_strict(std::string(text), value, /*unique_fields=*/true) && matches(value, schema, schema);
     }
@@ -487,6 +494,84 @@ JsonGrammar::JsonGrammar(JsonVal s, bool object, bool tool)
     intern_locked({});
     initial_state_ = intern_locked({{start}});
     if (!initial_state_) bad_schema("schema has no valid initial production");
+}
+
+JsonGrammar::JsonGrammar(RilSpec ril) : object_only(false), ril_mode(true) {
+    // Shared UTF-8 JSON-escaped string production (enables FreeString fast-path GPU bitmask for «type!"..."»).
+    const int hex = term({{'0', '9'}, {'a', 'f'}, {'A', 'F'}});
+    const int cont = term({{0x80, 0xbf}});
+    string_plain = term({{32, 33}, {35, 91}, {93, 127}});
+    string_body = node();
+    rules[string_body] = {{ch('"')}, {string_plain, string_body},
+        {ch('\\'), term({{'"', '"'}, {'/', '/'}, {'\\', '\\'}, {'b', 'b'}, {'f', 'f'},
+                        {'n', 'n'}, {'r', 'r'}, {'t', 't'}}), string_body},
+        {ch('\\'), ch('u'), hex, hex, hex, hex, string_body},
+        {term({{0xc2, 0xdf}}), cont, string_body},
+        {ch(0xe0), term({{0xa0, 0xbf}}), cont, string_body},
+        {term({{0xe1, 0xec}, {0xee, 0xef}}), cont, cont, string_body},
+        {ch(0xed), term({{0x80, 0x9f}}), cont, string_body},
+        {ch(0xf0), term({{0x90, 0xbf}}), cont, cont, string_body},
+        {term({{0xf1, 0xf3}}), cont, cont, cont, string_body},
+        {ch(0xf4), term({{0x80, 0x8f}}), cont, cont, string_body}};
+    string_ = node({{ch('"'), string_body}});
+
+    // Bounded non-negative coordinate 0..9999 (no leading zeros except 0) and signed delta -9999..9999.
+    const int digit = term({{'0', '9'}});
+    const int nonzero = term({{'1', '9'}});
+    const int d1_3 = node({{}, {digit}, {digit, digit}, {digit, digit, digit}});
+    const int ucoord = node({{ch('0')}, {nonzero, d1_3}});
+    const int opt_minus = node({{}, {ch('-')}});
+    const int scoord = node({{ch('0')}, {opt_minus, nonzero, d1_3}});
+
+    const int open = ril.ascii_delimiters ? literal("<") : literal("\xc2\xab");  // «
+    const int close = ril.ascii_delimiters ? literal(">") : literal("\xc2\xbb"); // »
+    const int bang = ch('!');
+    const int comma = ch(',');
+
+    const int xy_verb = node({
+        {literal("click")}, {literal("double_click")}, {literal("right_click")},
+        {literal("middle_click")}, {literal("move")}, {literal("down")}, {literal("up")}
+    });
+    const int str_verb = node({
+        {literal("type")}, {literal("key")}, {literal("hotkey")}, {literal("press")}, {literal("fail")}
+    });
+    const int opt_str = node({{}, {string_}});
+
+    const int body = node({
+        {xy_verb, bang, ucoord, comma, ucoord},
+        {literal("drag"), bang, ucoord, comma, ucoord, comma, ucoord, comma, ucoord},
+        {literal("scroll"), bang, ucoord, comma, ucoord, comma, scoord},
+        {str_verb, bang, string_},
+        {literal("wait"), bang, ucoord},
+        {literal("noop"), bang},
+        {literal("done"), bang, opt_str},
+    });
+
+    const int max_n = std::clamp(ril.max_actions, 1, 16);
+    // Guillemet mode supports both FlashCUA-style '>' inline chaining («click!x,y>type!"hi">key!"Return"»)
+    // and separate «...» blocks up to max_actions; ASCII mode uses separate <...> blocks to avoid '>' ambiguity.
+    int action = 0;
+    if (!ril.ascii_delimiters && max_n > 1) {
+        int chain_tail = node({{}});
+        const int chain_sep = ch('>');
+        for (int i = 1; i < max_n; ++i) {
+            chain_tail = node({{}, {chain_sep, body, chain_tail}});
+        }
+        action = node({{open, body, chain_tail, close}});
+    } else {
+        action = node({{open, body, close}});
+    }
+
+    const int sep = node({{}, {ch(' ')}, {ch('\n')}});
+    int tail = node({{}});
+    for (int i = 1; i < max_n; ++i) {
+        tail = node({{}, {sep, action, tail}});
+    }
+    start = node({{action, tail}});
+
+    intern_locked({});
+    initial_state_ = intern_locked({{start}});
+    if (!initial_state_) bad_schema("RIL grammar has no valid initial production");
 }
 
 int JsonGrammar::compile_bounded_string(int max_len) {
@@ -1924,6 +2009,30 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
     if (type == "json_object") {
         static const auto kJsonObjectGrammar = std::make_shared<const JsonGrammar>(JsonVal{}, true);
         return {StructuredConstraintSpec::Mode::JsonObject, kJsonObjectGrammar};
+    }
+    if (type == "ril") {
+        JsonGrammar::RilSpec ril{};
+        for (const auto& [k, v] : format.obj) {
+            if (k == "type") continue;
+            if (k == "delimiter") {
+                if (v.type != JsonVal::String || (v.str != "guillemet" && v.str != "ascii"))
+                    throw std::invalid_argument("response_format.delimiter must be 'guillemet' or 'ascii'");
+                ril.ascii_delimiters = (v.str == "ascii");
+            } else if (k == "max_actions") {
+                if (!v.is_integral_number() || v.i64 < 1 || v.i64 > 16)
+                    throw std::invalid_argument("response_format.max_actions must be an integer in 1..16");
+                ril.max_actions = static_cast<int>(v.i64);
+            } else {
+                throw std::invalid_argument("unsupported response_format field for ril: " + k);
+            }
+        }
+        static std::mutex ril_mu;
+        static std::map<std::pair<bool, int>, std::shared_ptr<const JsonGrammar>> ril_cache;
+        std::lock_guard<std::mutex> lk(ril_mu);
+        const auto key = std::make_pair(ril.ascii_delimiters, ril.max_actions);
+        auto& entry = ril_cache[key];
+        if (!entry) entry = std::make_shared<const JsonGrammar>(ril);
+        return {StructuredConstraintSpec::Mode::Ril, entry};
     }
     if (type != "json_schema") throw std::invalid_argument("unsupported response_format.type " + type);
     if (!format.has("json_schema")) bad_schema("missing json_schema field");
