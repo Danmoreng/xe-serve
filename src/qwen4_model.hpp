@@ -593,7 +593,6 @@ public:
     ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_k2560_ = nullptr;
-    ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_k2560_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_i8_         = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_f16_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;

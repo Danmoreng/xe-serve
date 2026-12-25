@@ -746,8 +746,14 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
         k_tp_ar_reduce_     = l0_.get_kernel(mod_q4_128_, "qwen4_tp_ar_large_reduce_bf16");
         k_tp_ar_host_small_ = l0_.get_kernel(mod_q4_128_, "qwen4_tp_ar_host_small_bf16");
         k_tp_ar_host_pipe_  = l0_.get_kernel(mod_q4_128_, "qwen4_tp_ar_host_reduce_bf16");
+        k_tp_quant_slice_i8_     = l0_.try_get_kernel(mod_q4_128_, "qwen4_tp_quant_slice_i8_blk128");
+        k_tp_rs_dequant_sum2_i8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_tp_rs_dequant_sum2_i8_bf16");
+        k_tp_ag_dequant_i8_      = l0_.try_get_kernel(mod_q4_128_, "qwen4_tp_ag_dequant_i8_bf16");
+        k_tp_rs_i8_add_rmsnorm_q8_ = l0_.try_get_kernel(mod_gdn_, "qwen3_tp_rs_i8_add_rmsnorm_quant_i8");
     }
 
+    k_attn_pre_i8_m64_g2_   = l0_.try_get_kernel(mod_gdn_, "qwen3_attn_prefill_xmx_d256_i8_m64_g2");
+    k_attn_pre_bf16_m64_g2_ = l0_.try_get_kernel(mod_gdn_, "qwen3_attn_prefill_xmx_d256_bf16_m64_g2");
     k_rmsnorm_1pw_          = l0_.get_kernel(mod_gdn_, "qwen3_rmsnorm_1pw_bf16");
     k_add_rmsnorm_1pw_      = l0_.get_kernel(mod_gdn_, "qwen3_add_rmsnorm_1pw_bf16");
     k_add_rmsnorm_1pw_tap_  = l0_.get_kernel(mod_gdn_, "qwen3_add_rmsnorm_1pw_tap_bf16");
@@ -1816,7 +1822,13 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         const uint64_t used = l0_.alloc_device_bytes_ + state_bytes + fixed_bytes + vram_reserve_bytes() + (1536ULL << 20);
         free_bytes = vram > used ? vram - used : 1;
     }
-    max_batch_ = q3_pick_prefill_chunk(prefill_chunk, per.total() + mtp_per_row + i8_rot_per_row, free_bytes);
+    const size_t total_per_row = per.total() + mtp_per_row + i8_rot_per_row;
+    int req_chunk = prefill_chunk;
+    if (req_chunk == 0 && shard_.size == 2 && max_seq_ >= kQ3MaxChunk && free_bytes != 0 &&
+        free_bytes >= (uint64_t)total_per_row * (uint64_t)kQ3MaxChunk + (2ULL << 30)) {
+        req_chunk = kQ3MaxChunk;
+    }
+    max_batch_ = q3_pick_prefill_chunk(req_chunk, total_per_row, free_bytes);
     max_decode_batch_ = std::min(kQ3MaxVerifyRows, max_batch_);
     max_logits_rows_ = std::max(max_decode_batch_, num_slots_);
     const size_t rows_cap = (size_t)max_logits_rows_;
@@ -2023,6 +2035,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         h_top64_idx_ = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(int), 64));
         tp_.slot_stride = max_batch_ * d.H;
         tp_.d_recv       = l0_.alloc_device_peer((size_t)2 * shard_.size * tp_.slot_stride * 2, 64);
+        tp_.d_i8_send    = l0_.alloc_device((size_t)tp_.slot_stride + ((size_t)tp_.slot_stride / 128u + 1u) * sizeof(float) + 64u, 64);
         tp_.d_flags      = l0_.alloc_device_peer((size_t)shard_.size * sizeof(uint32_t), 64);
         tp_.d_epoch      = l0_.alloc_device(65 * 64, 64);
         tp_.d_peer_bufs  = l0_.alloc_device((size_t)shard_.size * sizeof(uint64_t), 64);
@@ -2552,6 +2565,28 @@ void Qwen3HybridEngine::enqueue_reduce_scatter(void* buf, int M) {
                    tp_.d_epoch, tp_.h_err, rank, size, M, H, tp_.slot_stride);
         return;
     }
+    const bool use_i8 = tp_.prefill_int8 && size == 2 && M > 32 && (H % 128 == 0) &&
+                        k_tp_quant_slice_i8_ && k_tp_rs_dequant_sum2_i8_ && tp_.d_i8_send;
+    if (use_i8) {
+        tp_.large_slot ^= 1;
+        const int slot = tp_.large_slot;
+        const auto own = q3_rows(M, shard_), other = q3_rows(M, {1 - rank, 2});
+        const int n_other = other.count * H;
+        const uint32_t gx_q = (uint32_t)(((size_t)(n_other / 128) * 16u + 255u) / 256u);
+        l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                   row_ptr(buf, other.begin, H), tp_.d_i8_send, tp_.d_epoch, tp_.h_err, n_other, 0, 0);
+        const size_t peer_slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
+        const size_t wire_bytes = (size_t)n_other + ((size_t)n_other / 128u) * sizeof(float);
+        l0_.d2d(static_cast<uint8_t*>(tp_.peer_recv[1 - rank]) + peer_slot_off, tp_.d_i8_send, wire_bytes);
+        l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
+        const int n_own = own.count * H;
+        const uint32_t gx = (uint32_t)(((size_t)(n_own >> 3) + 255u) / 256u);
+        const size_t own_slot_off = ((size_t)slot * size + (1 - rank)) * (size_t)tp_.slot_stride * 2u;
+        const void* peer_src = static_cast<const uint8_t*>(tp_.d_recv) + own_slot_off;
+        l0_.launch(k_tp_rs_dequant_sum2_i8_, gx, 1u, 1u, 256u, 1u, 1u,
+                   row_ptr(buf, own.begin, H), peer_src, tp_.d_epoch, tp_.h_err, rank, n_own, 0);
+        return;
+    }
     static const bool force_sc = [] {
         const char* e = std::getenv("XE_Q3_RS_SCATTER");
         return e && e[0] != '\0' && std::strcmp(e, "0") != 0;
@@ -2586,7 +2621,8 @@ void Qwen3HybridEngine::enqueue_reduce_scatter(void* buf, int M) {
 // BCS overlap, compute peer-owned rows first and transfer them on BCS while CCS
 // projects our own rows, hiding PCIe reduce-scatter traffic behind XMX compute.
 void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M,
-                                                 bool prequant, bool sp) {
+                                                 bool prequant, bool sp, const void** deferred_rs_peer_src) {
+    if (deferred_rs_peer_src) *deferred_rs_peer_src = nullptr;
     static const bool allow_rs_overlap = [] {
         const char* e = std::getenv("XE_Q3_RS_OVERLAP");
         return !(e && std::strcmp(e, "0") == 0);
@@ -2597,6 +2633,8 @@ void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void
     if (allow_rs_overlap && !exl3_fp16_half_too_small && sp && tp_.overlap && tp_.p2p && shard_.size == 2 && M % 256 == 0) {
         const int rank = shard_.rank, size = shard_.size, H = local_.H;
         const auto own = q3_rows(M, shard_), other = q3_rows(M, {1 - rank, 2});
+        const bool use_i8 = tp_.prefill_int8 && (H % 128 == 0) &&
+                            k_tp_quant_slice_i8_ && k_tp_rs_dequant_sum2_i8_ && tp_.d_i8_send;
         tp_.large_slot ^= 1;
         const int slot = tp_.large_slot;
         if (prequant) launch_dense_linear_prequant(lin, row_ptr(out, other.begin, H), other.count, other.begin);
@@ -2605,7 +2643,16 @@ void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void
         const size_t slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
         void* peer_dst = static_cast<uint8_t*>(tp_.peer_recv[1 - rank]) + slot_off;
         const uint32_t ev = (uint32_t)tp_.copies.size() * 2u;
-        tp_.copies.push_back({peer_dst, row_ptr(out, other.begin, H), (size_t)other.count * (size_t)H * 2u});
+        if (use_i8) {
+            const int n_other = other.count * H;
+            const uint32_t gx_q = (uint32_t)(((size_t)(n_other / 128) * 16u + 255u) / 256u);
+            l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                       row_ptr(out, other.begin, H), tp_.d_i8_send, tp_.d_epoch, tp_.h_err, n_other, 0, 0);
+            const size_t wire_bytes = (size_t)n_other + ((size_t)n_other / 128u) * sizeof(float);
+            tp_.copies.push_back({peer_dst, tp_.d_i8_send, wire_bytes});
+        } else {
+            tp_.copies.push_back({peer_dst, row_ptr(out, other.begin, H), (size_t)other.count * (size_t)H * 2u});
+        }
         l0_.ccs_barrier_signal(l0_.copy_event(ev));
 
         if (prequant) launch_dense_linear_prequant(lin, row_ptr(out, own.begin, H), own.count, own.begin);
@@ -2615,9 +2662,20 @@ void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void
         l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
         const int n_elems = own.count * H;
         const uint32_t gx = (uint32_t)(((n_elems >> 3) + 255) / 256);
-        l0_.launch(k_tp_ar_reduce_, gx, 1u, 1u, 256u, 1u, 1u,
-                   row_ptr(out, own.begin, H), tp_.d_peer_bufs, tp_.d_epoch,
-                   slot, rank, size, n_elems, tp_.slot_stride);
+        if (use_i8) {
+            const size_t own_slot_off = ((size_t)slot * size + (1 - rank)) * (size_t)tp_.slot_stride * 2u;
+            const void* peer_src = static_cast<const uint8_t*>(tp_.d_recv) + own_slot_off;
+            if (deferred_rs_peer_src != nullptr) {
+                *deferred_rs_peer_src = peer_src;
+            } else {
+                l0_.launch(k_tp_rs_dequant_sum2_i8_, gx, 1u, 1u, 256u, 1u, 1u,
+                           row_ptr(out, own.begin, H), peer_src, tp_.d_epoch, tp_.h_err, rank, n_elems, 0);
+            }
+        } else {
+            l0_.launch(k_tp_ar_reduce_, gx, 1u, 1u, 256u, 1u, 1u,
+                       row_ptr(out, own.begin, H), tp_.d_peer_bufs, tp_.d_epoch,
+                       slot, rank, size, n_elems, tp_.slot_stride);
+        }
         return;
     }
     if (prequant) launch_dense_linear_prequant(lin, out, M);
@@ -2633,6 +2691,28 @@ void Qwen3HybridEngine::enqueue_gather(int M) {
                    tp_.d_epoch, tp_.h_err, rank, size, M, H, tp_.slot_stride);
         return;
     }
+    const bool use_i8 = tp_.prefill_int8 && size == 2 && M > 32 && (H % 128 == 0) &&
+                        k_tp_quant_slice_i8_ && k_tp_ag_dequant_i8_ && tp_.d_i8_send;
+    if (use_i8) {
+        tp_.large_slot ^= 1;
+        const int slot = tp_.large_slot;
+        const auto own = q3_rows(M, shard_), other = q3_rows(M, {1 - rank, 2});
+        const int n_own = own.count * H;
+        const uint32_t gx_q = (uint32_t)(((size_t)(n_own / 128) * 16u + 255u) / 256u);
+        l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                   row_ptr(d_norm_, own.begin, H), tp_.d_i8_send, tp_.d_epoch, tp_.h_err, n_own, 0, 1);
+        const size_t peer_slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
+        const size_t wire_bytes = (size_t)n_own + ((size_t)n_own / 128u) * sizeof(float);
+        l0_.d2d(static_cast<uint8_t*>(tp_.peer_recv[1 - rank]) + peer_slot_off, tp_.d_i8_send, wire_bytes);
+        l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
+        const int n_other = other.count * H;
+        const uint32_t gx_d = (uint32_t)(((size_t)(n_other >> 3) + 255u) / 256u);
+        const size_t own_slot_off = ((size_t)slot * size + (1 - rank)) * (size_t)tp_.slot_stride * 2u;
+        const void* peer_src = static_cast<const uint8_t*>(tp_.d_recv) + own_slot_off;
+        l0_.launch(k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
+                   row_ptr(d_norm_, other.begin, H), peer_src, tp_.d_epoch, n_other, 0);
+        return;
+    }
     const uint32_t gx = (((M + size - 1) / size) * H + 2047) / 2048;
     l0_.launch(k_ag_rows_, gx, 1, 1, 256, 1, 1, d_norm_, tp_.d_peer_norms, rank, size, M, H);
     l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
@@ -2640,7 +2720,7 @@ void Qwen3HybridEngine::enqueue_gather(int M) {
 
 // Both ranks need all normalized rows for their column-parallel projection. The
 // copy engine sends owned rows while CCS projects those very rows (read/read).
-void Qwen3HybridEngine::launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather) {
+void Qwen3HybridEngine::launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather, bool ag_prequant) {
     const bool exl3_fp16_half_too_small =
         lin.is_exl3() && exl3_dp_enabled_ && exl3_prefill_dtype_ == Exl3PrefillDtype::Fp16 &&
         M >= kExl3DpMinRowsFp16 && (M / 2) < kExl3DpMinRowsFp16;
@@ -2649,9 +2729,38 @@ void Qwen3HybridEngine::launch_from_norm(const Q3PackedLinear& lin, void* out, i
         launch_dense_linear(lin, d_norm_, out, M);
         return;
     }
-    const int rank = shard_.rank, H = local_.H;
+    const int rank = shard_.rank, size = shard_.size, H = local_.H;
     const auto own = q3_rows(M, shard_), other = q3_rows(M, {1 - rank, 2});
     auto* src = row_ptr(d_norm_, own.begin, H);
+    const bool use_i8 = tp_.p2p && tp_.prefill_int8 && size == 2 && (H % 128 == 0) &&
+                        k_tp_quant_slice_i8_ && k_tp_ag_dequant_i8_ && tp_.d_i8_send;
+    if (use_i8) {
+        tp_.large_slot ^= 1;
+        const int slot = tp_.large_slot;
+        const int n_own = own.count * H;
+        if (!ag_prequant) {
+            const uint32_t gx_q = (uint32_t)(((size_t)(n_own / 128) * 16u + 255u) / 256u);
+            l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                       src, tp_.d_i8_send, tp_.d_epoch, tp_.h_err, n_own, 0, 1);
+        }
+        const size_t peer_slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
+        void* peer_dst = static_cast<uint8_t*>(tp_.peer_recv[1 - rank]) + peer_slot_off;
+        const size_t wire_bytes = (size_t)n_own + ((size_t)n_own / 128u) * sizeof(float);
+        const uint32_t ev = (uint32_t)tp_.copies.size() * 2u;
+        tp_.copies.push_back({peer_dst, tp_.d_i8_send, wire_bytes});
+        l0_.ccs_barrier_signal(l0_.copy_event(ev));
+        launch_dense_linear(lin, src, row_ptr(out, own.begin, lin.N), own.count);
+        l0_.ccs_wait(l0_.copy_event(ev + 1u));
+        l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
+        const int n_other = other.count * H;
+        const uint32_t gx_d = (uint32_t)(((size_t)(n_other >> 3) + 255u) / 256u);
+        const size_t own_slot_off = ((size_t)slot * size + (1 - rank)) * (size_t)tp_.slot_stride * 2u;
+        const void* peer_src = static_cast<const uint8_t*>(tp_.d_recv) + own_slot_off;
+        l0_.launch(k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
+                   row_ptr(d_norm_, other.begin, H), peer_src, tp_.d_epoch, n_other, 0);
+        launch_dense_linear(lin, row_ptr(d_norm_, other.begin, H), row_ptr(out, other.begin, lin.N), other.count);
+        return;
+    }
     auto* dst = row_ptr(tp_.p2p ? tp_.peer_norm : tp_.h_ag, own.begin, H);
     const uint32_t ev = (uint32_t)tp_.copies.size() * 2;
     tp_.copies.push_back({dst, src, (size_t)own.count * H * 2});
@@ -2659,9 +2768,9 @@ void Qwen3HybridEngine::launch_from_norm(const Q3PackedLinear& lin, void* out, i
     launch_dense_linear(lin, src, row_ptr(out, own.begin, lin.N), own.count);
     l0_.ccs_wait(l0_.copy_event(ev + 1));
     if (tp_.p2p) {
-        l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, shard_.size);
+        l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
     } else {
-        l0_.launch(k_barrier_host_, 1, 1, 1, 1, 1, 1, tp_.h_flags, tp_.d_epoch, tp_.h_err, rank, shard_.size);
+        l0_.launch(k_barrier_host_, 1, 1, 1, 1, 1, 1, tp_.h_flags, tp_.d_epoch, tp_.h_err, rank, size);
         l0_.h2d(row_ptr(d_norm_, other.begin, H), row_ptr(tp_.h_ag, other.begin, H), (size_t)other.count * H * 2);
     }
     launch_dense_linear(lin, row_ptr(d_norm_, other.begin, H), row_ptr(out, other.begin, lin.N), other.count);
@@ -2723,6 +2832,12 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         if (it != g_q3_gdn_m1.end()) k_gdn_core_m1 = it->second;
     }
 
+    static const bool no_fused_tp_norm = env_flag_on("XE_NO_Q3_FUSED_TP_NORM");
+    const bool can_fuse_tp_norm = !no_fused_tp_norm && sp && tp_.overlap && tp_.p2p && tp_.prefill_int8 &&
+                                  shard_.size == 2 && (M % 256 == 0) && (H % 128 == 0) &&
+                                  k_tp_rs_i8_add_rmsnorm_q8_ != nullptr && tp_.d_i8_send != nullptr;
+    const void* prev_mlp_rs_peer = nullptr;
+
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
         auto project = [&](const char* name, const auto& weight, auto launch) {
@@ -2739,7 +2854,15 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         const bool fuse_in = can_fuse_pre && (!sp || l == 0) && first_single && tap_idx < 0 &&
                              first_lin.had_block == 128 && (H % 128 == 0) && dpas_safe_lin(first_lin);
 
-        if (fuse_in) {
+        bool in_ag_prequant = false;
+        if (prev_mlp_rs_peer != nullptr) {
+            l0_.launch(k_tp_rs_i8_add_rmsnorm_q8_, (uint32_t)own.count, 1u, 1u, 256u, 1u, 1u,
+                       own_hidden, row_ptr(d_mlp_out_, own.begin, H), prev_mlp_rs_peer,
+                       lw.input_layernorm, own_norm, tp_.d_i8_send, tp_.h_err,
+                       shard_.rank, own.count, H, cfg_.rms_norm_eps);
+            prev_mlp_rs_peer = nullptr;
+            in_ag_prequant = true;
+        } else if (fuse_in) {
             if (l == 0) {
                 l0_.launch(k_rmsnorm_1pw_fwht_, (uint32_t)M, 1, 1, 256, 1, 1,
                            d_hidden_, lw.input_layernorm, first_lin.signs, d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
@@ -2760,6 +2883,9 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                        own_hidden, row_ptr(d_mlp_out_, own.begin, H), lw.input_layernorm, own_norm, H, cfg_.rms_norm_eps);
         }
 
+        const void* o_rs_peer = nullptr;
+        const void** o_rs_out = can_fuse_tp_norm ? &o_rs_peer : nullptr;
+
         if (lw.is_linear) {
             const int Hk = local_.Hk;
             const bool fuse_gdn = can_fuse_pre && lw.gdn_out_proj.had_block == 128 && dpas_safe_lin(lw.gdn_out_proj);
@@ -2778,13 +2904,13 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             if (lw.ab_fused) {
                 qkvz_stride = c_qkv_ + hv_d + 2 * Hv;
                 if (fuse_in) project("in_proj_qkvz", lw.in_proj_qkvz, [&] { launch_dense_linear_prequant(lw.in_proj_qkvz, d_qkvz_, M); });
-                else         project("in_proj_qkvz", lw.in_proj_qkvz, [&] { launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0); });
+                else         project("in_proj_qkvz", lw.in_proj_qkvz, [&] { launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0, in_ag_prequant); });
                 ab_ptr = static_cast<uint16_t*>(d_qkvz_) + (c_qkv_ + hv_d);
                 ab_stride = qkvz_stride;
                 conv_ab_off = c_qkv_ + hv_d;
                 conv_ab_dim = 2 * Hv;
             } else {
-                project("in_proj_qkvz", lw.in_proj_qkvz, [&] { launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0); });
+                project("in_proj_qkvz", lw.in_proj_qkvz, [&] { launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0, in_ag_prequant); });
                 ab_ptr = is_verify ? lw.ab_save : d_ab_;
                 if (!fuse_vnni_ab) {
                     project("in_proj_ab", lw.in_proj_ab, [&] { launch_dense_linear(lw.in_proj_ab, d_norm_, ab_ptr, M); });
@@ -2801,10 +2927,10 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                            lw.conv1d_w, lw.conv_ring, lw.A_log, lw.dt_bias, lw.S_state,
                            lw.gdn_norm_w, d_gdn_y_, d_positions_,
                            H, Hk, Hv, use_vnni_ab, commit_flag, cfg_.rms_norm_eps);
-                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, false, sp); });
+                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, false, sp, o_rs_out); });
             } else if (chunked_gdn) {
                 enqueue_gdn_chunked(lw, M, ab_ptr, ab_stride, qkvz_stride, fuse_gdn);
-                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp); });
+                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp, o_rs_out); });
             } else {
                 if (is_verify) {
                     l0_.launch(k_gdn_conv_verify_, (uint32_t)((c_qkv_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
@@ -2829,11 +2955,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                     l0_.launch(k_gdn_norm_gate_, (uint32_t)Hv, (uint32_t)M, 1, 16, 1, 1,
                                d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, c_qkv_, qkvz_stride, Hv, cfg_.rms_norm_eps);
                 }
-                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp); });
+                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp, o_rs_out); });
             }
         } else {
             if (fuse_in) project("qkv_gate_proj", lw.qkv_gate_proj, [&] { launch_dense_linear_prequant(lw.qkv_gate_proj, d_qkv_gate_, M); });
-            else         project("qkv_gate_proj", lw.qkv_gate_proj, [&] { launch_from_norm(lw.qkv_gate_proj, d_qkv_gate_, M, sp && l > 0); });
+            else         project("qkv_gate_proj", lw.qkv_gate_proj, [&] { launch_from_norm(lw.qkv_gate_proj, d_qkv_gate_, M, sp && l > 0, in_ag_prequant); });
 
             const bool kv_int8 = kv_quant_ == Q3KvQuant::Int8;
             if (kv_int8) {
@@ -2849,16 +2975,34 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
 
             if (M > max_decode_batch_) {
                 // Dense (causal, every key) mode of the XMX prefill; it never reads the sparse-union buffers.
-                const int dense = 0;
-                for (int head_base = 0; head_base < gqa; head_base += 8) {
+                static const bool no_fa_m64 = env_flag_on("XE_NO_Q3_FA_M64");
+                const bool use_fa_m64 = !no_fa_m64 && (D == 256) && (M >= 128) &&
+                                        (kv_int8 ? (k_attn_pre_i8_m64_g2_ != nullptr)
+                                                 : (k_attn_pre_bf16_m64_g2_ != nullptr));
+                if (use_fa_m64) {
+                    const uint32_t gx_fa = (uint32_t)((M + 63) / 64);
+                    const uint32_t gz_fa = (uint32_t)((gqa + 1) / 2);
                     if (kv_int8) {
-                        l0_.launch(k_attn_pre_i8_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
-                                   d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_dummy_, d_dummy_, d_dummy_,
-                                   d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
+                        l0_.launch(k_attn_pre_i8_m64_g2_, gx_fa, (uint32_t)Hkv, gz_fa, 256, 1, 1,
+                                   d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                                   d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale);
                     } else {
-                        l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
-                                   d_q_, lw.k_cache, lw.v_cache, d_dummy_, d_dummy_, d_dummy_,
-                                   d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
+                        l0_.launch(k_attn_pre_bf16_m64_g2_, gx_fa, (uint32_t)Hkv, gz_fa, 256, 1, 1,
+                                   d_q_, lw.k_cache, lw.v_cache,
+                                   d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale);
+                    }
+                } else {
+                    const int dense = 0;
+                    for (int head_base = 0; head_base < gqa; head_base += 8) {
+                        if (kv_int8) {
+                            l0_.launch(k_attn_pre_i8_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
+                                       d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_dummy_, d_dummy_, d_dummy_,
+                                       d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
+                        } else {
+                            l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
+                                       d_q_, lw.k_cache, lw.v_cache, d_dummy_, d_dummy_, d_dummy_,
+                                       d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
+                        }
                     }
                 }
             } else {
@@ -2912,7 +3056,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 l0_.launch(k_attn_gate_mul_, (uint32_t)((Hq * D + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                            d_attn_out_, d_gate_, Hq * D);
             }
-            project("attn_o_proj", lw.attn_o_proj, [&] { launch_row_proj_and_comm(lw.attn_o_proj, d_attn_out_, d_o_out_, M, fuse_attn, sp); });
+            project("attn_o_proj", lw.attn_o_proj, [&] { launch_row_proj_and_comm(lw.attn_o_proj, d_attn_out_, d_o_out_, M, fuse_attn, sp, o_rs_out); });
         }
 
         const bool fuse_mlp_in = can_fuse_pre && !sp && lw.mlp_gate_up.had_block == 128 &&
@@ -2922,10 +3066,23 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                        d_hidden_, d_o_out_, lw.post_attention_layernorm, lw.mlp_gate_up.signs,
                        d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
             project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dense_linear_prequant(lw.mlp_gate_up, d_mlp_gu_, M); });
+        } else if (o_rs_peer != nullptr) {
+            l0_.launch(k_tp_rs_i8_add_rmsnorm_q8_, (uint32_t)own.count, 1u, 1u, 256u, 1u, 1u,
+                       own_hidden, row_ptr(d_o_out_, own.begin, H), o_rs_peer,
+                       lw.post_attention_layernorm, own_norm, tp_.d_i8_send, tp_.h_err,
+                       shard_.rank, own.count, H, cfg_.rms_norm_eps);
+            project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_from_norm(lw.mlp_gate_up, d_mlp_gu_, M, sp, true); });
         } else {
             l0_.launch(k_add_rmsnorm_1pw_, (uint32_t)own.count, 1, 1, 256, 1, 1,
                        own_hidden, row_ptr(d_o_out_, own.begin, H), lw.post_attention_layernorm, own_norm, H, cfg_.rms_norm_eps);
             project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_from_norm(lw.mlp_gate_up, d_mlp_gu_, M, sp); });
+        }
+
+        bool can_defer_mlp_rs = can_fuse_tp_norm && (l + 1 < cfg_.num_layers);
+        if (can_defer_mlp_rs && d_aux_taps_ != nullptr) {
+            for (int ti = 0; ti < (int)aux_tap_layers_.size(); ++ti) {
+                if (aux_tap_layers_[ti] == l) { can_defer_mlp_rs = false; break; }
+            }
         }
 
         const bool fuse_mlp_act = can_fuse_pre && lw.mlp_down.had_block == 128 &&
@@ -2993,22 +3150,44 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 if (fused_down_overlap) {
                     const int rank = shard_.rank, size = shard_.size;
                     const auto other = q3_rows(M, {1 - rank, 2});
+                    const bool use_i8 = tp_.prefill_int8 && (H % 128 == 0) &&
+                                        k_tp_quant_slice_i8_ && k_tp_rs_dequant_sum2_i8_ && tp_.d_i8_send;
                     tp_.large_slot ^= 1;
                     const int slot = tp_.large_slot;
                     run_fused_slice(other.begin, other.count);
                     const size_t slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
                     void* peer_dst = static_cast<uint8_t*>(tp_.peer_recv[1 - rank]) + slot_off;
                     const uint32_t ev = (uint32_t)tp_.copies.size() * 2u;
-                    tp_.copies.push_back({peer_dst, row_ptr(d_mlp_out_, other.begin, H), (size_t)other.count * (size_t)H * 2u});
+                    if (use_i8) {
+                        const int n_other = other.count * H;
+                        const uint32_t gx_q = (uint32_t)(((size_t)(n_other / 128) * 16u + 255u) / 256u);
+                        l0_.launch(k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                                   row_ptr(d_mlp_out_, other.begin, H), tp_.d_i8_send, tp_.d_epoch, tp_.h_err, n_other, 0, 0);
+                        const size_t wire_bytes = (size_t)n_other + ((size_t)n_other / 128u) * sizeof(float);
+                        tp_.copies.push_back({peer_dst, tp_.d_i8_send, wire_bytes});
+                    } else {
+                        tp_.copies.push_back({peer_dst, row_ptr(d_mlp_out_, other.begin, H), (size_t)other.count * (size_t)H * 2u});
+                    }
                     l0_.ccs_barrier_signal(l0_.copy_event(ev));
                     run_fused_slice(own.begin, own.count);
                     l0_.ccs_wait(l0_.copy_event(ev + 1u));
                     l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
                     const int n_elems = own.count * H;
                     const uint32_t gx = (uint32_t)(((n_elems >> 3) + 255) / 256);
-                    l0_.launch(k_tp_ar_reduce_, gx, 1u, 1u, 256u, 1u, 1u,
-                               row_ptr(d_mlp_out_, own.begin, H), tp_.d_peer_bufs, tp_.d_epoch,
-                               slot, rank, size, n_elems, tp_.slot_stride);
+                    if (use_i8) {
+                        const size_t own_slot_off = ((size_t)slot * size + (1 - rank)) * (size_t)tp_.slot_stride * 2u;
+                        const void* peer_src = static_cast<const uint8_t*>(tp_.d_recv) + own_slot_off;
+                        if (can_defer_mlp_rs) {
+                            prev_mlp_rs_peer = peer_src;
+                        } else {
+                            l0_.launch(k_tp_rs_dequant_sum2_i8_, gx, 1u, 1u, 256u, 1u, 1u,
+                                       row_ptr(d_mlp_out_, own.begin, H), peer_src, tp_.d_epoch, tp_.h_err, rank, n_elems, 0);
+                        }
+                    } else {
+                        l0_.launch(k_tp_ar_reduce_, gx, 1u, 1u, 256u, 1u, 1u,
+                                   row_ptr(d_mlp_out_, own.begin, H), tp_.d_peer_bufs, tp_.d_epoch,
+                                   slot, rank, size, n_elems, tp_.slot_stride);
+                    }
                 } else {
                     run_fused_slice(0, M);
                     if (sp) enqueue_reduce_scatter(d_mlp_out_, M);
@@ -3023,7 +3202,10 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                            d_mlp_gu_, d_mlp_act_, I);
             }
-            project("mlp_down", lw.mlp_down, [&] { launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp); });
+            project("mlp_down", lw.mlp_down, [&] {
+                launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp,
+                                         can_defer_mlp_rs ? &prev_mlp_rs_peer : nullptr);
+            });
         }
     }
 
@@ -3821,6 +4003,9 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
     // Sticky: once a rank gave up on its peer the collectives are out of step for good.
     for (Qwen3HybridEngine* e : ranks) {
         if (e->tp_.h_err[0] != 0) {
+            if (e->tp_.h_err[0] == 2) {
+                throw std::runtime_error("Fail-closed: Qwen3 TP INT8 collective observed non-finite input");
+            }
             throw std::runtime_error("Qwen3 TP all-reduce timed out waiting for a peer GPU; restart the server");
         }
     }
@@ -4417,7 +4602,8 @@ void Qwen3HybridEngine::read_last_logits_row(int row, float* dst) {
 Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, bool force_spirv,
                                        const std::string& kernel_dir, const std::string& model_dir,
                                        int max_seq, int prefill_chunk, Q3KvQuant kv_quant,
-                                       const std::string& mtp_weights_path) {
+                                       const std::string& mtp_weights_path,
+                                       bool tp_prefill_int8) {
     const int size = (int)device_indices.size();
     if (size < 2) throw std::runtime_error("Qwen3HybridTPGroup needs at least 2 devices");
     for (int r = 0; r < size; ++r) {
@@ -4466,20 +4652,36 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         for (auto& e : ranks_)
             if (!e->l0_.init_copy_engine(8u * e->cfg_.num_layers)) overlap = false;
     }
+    if (tp_prefill_int8) {
+        if (size != 2) {
+            throw std::runtime_error("Fail-closed: --tp-collective-dtype int8 requires --tp 2");
+        }
+        if ((ranks_[0]->cfg_.hidden_size % 128) != 0) {
+            throw std::runtime_error("Fail-closed: --tp-collective-dtype int8 requires hidden_size % 128 == 0");
+        }
+        for (const auto& e : ranks_) {
+            if (!e->k_tp_quant_slice_i8_ || !e->k_tp_rs_dequant_sum2_i8_ || !e->k_tp_ag_dequant_i8_) {
+                throw std::runtime_error("Fail-closed: --tp-collective-dtype int8 requires qwen4_tp_*_i8_* kernels in qwen4_ops_decode128");
+            }
+        }
+    }
     const bool gather_mtp = ranks_[0]->cfg_.has_mtp;
     for (auto& e : ranks_) {
         e->tp_.sp = sp;
         e->tp_.overlap = overlap;
         e->tp_.gather_hidden_for_mtp = gather_mtp;
+        e->tp_.prefill_int8 = tp_prefill_int8;
     }
     // Report the schedule forward_batch_tp runs.
     const char* head_tag = ranks_[0]->lm_head_exl3_.is_exl3() ? "EXL3"
                          : ranks_[0]->lm_scales_ ? "W8A16" : "BF16";
-    std::fprintf(stderr, "[Qwen3-TP%d] head=%s vocab rows/rank=%d..%d; prefill=%s%s\n", size,
+    std::fprintf(stderr, "[Qwen3-TP%d] head=%s vocab rows/rank=%d..%d; prefill=%s%s%s (chunk=%d)\n", size,
                  head_tag, ranks_[0]->vocab_.count, ranks_.back()->vocab_.count,
                  !sp ? "all-reduce"
                  : overlap ? "RS/AG + aligned BCS AG/RS overlap" : "RS/AG",
-                 (sp && gather_mtp) ? " + MTP hidden gather" : "");
+                 (sp && gather_mtp) ? " + MTP hidden gather" : "",
+                 tp_prefill_int8 ? " + INT8 collectives" : "",
+                 ranks_[0]->max_batch_);
     if (peer_p2p_) {
         std::vector<uint64_t> recv_ptrs, flag_ptrs, norms;
         std::vector<void*> recv;
@@ -4493,7 +4695,8 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
             e->tp_.p2p = true;
             e->tp_.peer_recv = recv;
             for (ze_kernel_handle_t k : {e->k_tp_ar_small_, e->k_tp_ar_rows_, e->k_tp_ar_scatter_, e->k_tp_barrier_,
-                                         e->k_tp_ar_reduce_, e->k_rs_scatter_, e->k_rs_reduce_, e->k_ag_rows_}) {
+                                         e->k_tp_ar_reduce_, e->k_rs_scatter_, e->k_rs_reduce_, e->k_ag_rows_,
+                                         e->k_tp_quant_slice_i8_, e->k_tp_rs_dequant_sum2_i8_, e->k_tp_ag_dequant_i8_}) {
                 if (k) ze_check(zeKernelSetIndirectAccess(k, ind), "zeKernelSetIndirectAccess(q3 tp)");
             }
             L0Runtime& rt = e->l0_;
