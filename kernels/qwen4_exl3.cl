@@ -3145,12 +3145,16 @@ kernel void exl3_pair_sk_rot_b8(
             }
             exl3_fwht128_sg16(v, lane);
             ushort xh[8];
+            // Match the batched path: reduce each block before accumulating
+            // across blocks. A single final reduction can flip BF16 K/V bits.
+            float rsum = 0.0f;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const ushort hb = as_ushort((half)v[j]);
                 xh[j] = hb;
-                asum += exl3_f16_bits_to_f32(hb);
+                rsum += exl3_f16_bits_to_f32(hb);
             }
+            asum += sub_group_reduce_add(rsum);
             #pragma unroll
             for (int _hi = 0; _hi < 2; ++_hi) {
                 const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(
@@ -3169,7 +3173,6 @@ kernel void exl3_pair_sk_rot_b8(
                 }
             }
         }
-        asum = sub_group_reduce_add(asum);
         const float _dot_w = fma(acc, EXL3_C_MUL1_F32, asum * EXL3_D_MUL1_F32);
         slm_part[ks][0][n_sg][lane] = (apply_out_h128 != 0) ? exl3_fwht16_lane(_dot_w, lane) : _dot_w;
         barrier(CLK_LOCAL_MEM_FENCE);
