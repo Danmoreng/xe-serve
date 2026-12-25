@@ -347,7 +347,8 @@ inline bool exl3_b10_ha_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Pa
 inline bool exl3_b12_ha_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part& a, const Q4Exl3Part* b,
                                const void* x, void* a_f16, size_t a_f16_bytes, void* out_a, void* out_b,
                                int M, int apply_h128 = 1,
-                               const Q4Exl3Part* c = nullptr, void* out_c = nullptr) {
+                               const Q4Exl3Part* c = nullptr, void* out_c = nullptr,
+                               int sk_override = 0) {
     if (!s.pair_b8_enabled || s.pair_rot_asum_mwg == nullptr || s.pair_asum == nullptr || a_f16 == nullptr) return false;
     if (M < 1 || M > 16 || a.bits2 != 12 || a.K <= 0 || (a.K % 128) != 0 || a.N <= 0 || (a.N % 128) != 0) return false;
     const bool has_b = (b != nullptr);
@@ -375,7 +376,7 @@ inline bool exl3_b12_ha_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Pa
     }
     if ((size_t)M * (size_t)a.K * sizeof(uint16_t) > a_f16_bytes) return false;
     const int n_part = exl3_rot_asum_n_part(a.K);
-    const int sk = s.enabled ? exl3_dec_sk_split(a.N, a.K, s.target_wgs) : 1;
+    const int sk = (sk_override > 0) ? sk_override : (s.enabled ? exl3_dec_sk_split(a.N, a.K, s.target_wgs) : 1);
     if (sk > 1) {
         if (s.sk_b12_ha == nullptr || s.reduce == nullptr || s.part == nullptr ||
             exl3_dec_sk_part_bytes(sk, M, a.N) > exl3_dec_sk_max_part_bytes(s.target_wgs)) return false;

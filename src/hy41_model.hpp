@@ -47,8 +47,9 @@ namespace xe2 {
 struct Hy41Linear {
     void* w = nullptr;         // BF16 [N, K], FP8 E4M3 [N, K], or INT8 [N, K]
     void* scale = nullptr;     // BF16 [ceil(N/128), ceil(K/128)] when is_fp8
-    void* scale_f32 = nullptr; // F32  [ceil(N/128), ceil(K/128)] (FP8 XMX) or [N, ceil(K/128)] (INT8 g128)
-    void* bias = nullptr;      // optional BF16 [N]
+    void* scale_f32 = nullptr;   // F32  [ceil(N/128), ceil(K/128)] (FP8 XMX) or [N, ceil(K/128)] (INT8 g128)
+    void* scale_f32_t = nullptr; // F32  [ceil(K/128), N] transposed coalesced INT8 g128 scales for K8 XMX
+    void* bias = nullptr;        // optional BF16 [N]
     Hy41Exl3DenseLinear exl3;  // native EXL3 (mul1) dense weight when loaded from EXL3 checkpoint
     int N = 0;
     int K = 0;
@@ -338,11 +339,13 @@ private:
     ze_kernel_handle_t k_bf16_linear_ = nullptr;
     ze_kernel_handle_t k_bf16_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_xmx_m8_ = nullptr;
+    ze_kernel_handle_t k_bf16_xmx_m8_k16_ = nullptr;
     ze_kernel_handle_t k_i8_gemv_ = nullptr;
     ze_kernel_handle_t k_i8_lm_head_ = nullptr;
     ze_kernel_handle_t k_i8_xmx_ = nullptr;
     ze_kernel_handle_t k_i8_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_i8_xmx_m8_k4_ = nullptr;
+    ze_kernel_handle_t k_i8_xmx_m8_k8_ = nullptr;
     ze_kernel_handle_t k_lm_head_ = nullptr;
     ze_kernel_handle_t k_swiglu_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;
@@ -366,6 +369,7 @@ private:
     ze_kernel_handle_t k_tp2_barrier_ = nullptr;
     ze_kernel_handle_t k_router_logits_ = nullptr;
     ze_kernel_handle_t k_router_logits_xmx_m8_ = nullptr;
+    ze_kernel_handle_t k_router_logits_xmx_m8_k16_ = nullptr;
     ze_kernel_handle_t k_router_topk_fast_ = nullptr;
     ze_kernel_handle_t k_ihc_dot_ = nullptr;
     ze_kernel_handle_t k_ihc_apply_ = nullptr;

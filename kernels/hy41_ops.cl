@@ -2654,26 +2654,23 @@ kernel void hy41_tp2_ar_post_expand_bf16(
     atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
 
     const global uint4* recv_v = (const global uint4*)(((const global ushort*)(uintptr_t)peer_bufs[rank]) + slot_off + row_off);
+    float yv[2][8];
     float post_sq = 0.0f;
     for (int c = 0; c < n_iters; ++c) {
         const int v = lid + c * 256;
-        float av[8], bv[8], sv[8];
+        float av[8], bv[8];
         hy41_unpack_u4_bf16(a_buf[c], av);
         hy41_unpack_u4_bf16(recv_v[v], bv);
         if (rank == 0) {
             #pragma unroll
-            for (int k = 0; k < 8; ++k) sv[k] = av[k] + bv[k];
+            for (int k = 0; k < 8; ++k) yv[c][k] = bfr(av[k] + bv[k]);
         } else {
             #pragma unroll
-            for (int k = 0; k < 8; ++k) sv[k] = bv[k] + av[k];
+            for (int k = 0; k < 8; ++k) yv[c][k] = bfr(bv[k] + av[k]);
         }
-        const uint4 sum_u = hy41_pack_u4_bf16(sv);
-        a_buf[c] = sum_u;
         if (post_norm_w != 0) {
-            float rf[8];
-            hy41_unpack_u4_bf16(sum_u, rf);
             #pragma unroll
-            for (int k = 0; k < 8; ++k) post_sq = fma(rf[k], rf[k], post_sq);
+            for (int k = 0; k < 8; ++k) post_sq = fma(yv[c][k], yv[c][k], post_sq);
         }
     }
 
@@ -2688,25 +2685,23 @@ kernel void hy41_tp2_ar_post_expand_bf16(
         const global uint4* pw4 = (const global uint4*)post_norm_w;
         for (int c = 0; c < n_iters; ++c) {
             const int v = lid + c * 256;
-            float av[8], wv[8], ov[8];
-            hy41_unpack_u4_bf16(a_buf[c], av);
+            float wv[8];
             hy41_unpack_u4_bf16(pw4[v], wv);
             #pragma unroll
-            for (int k = 0; k < 8; ++k) ov[k] = wv[k] * bfr(av[k] * r_post);
-            a_buf[c] = hy41_pack_u4_bf16(ov);
+            for (int k = 0; k < 8; ++k) yv[c][k] = bfr(wv[k] * bfr(yv[c][k] * r_post));
         }
     }
 
+    const global float* post_row = post_in + (size_t)row * (size_t)hc_mult;
     for (int s = 0; s < hc_mult; ++s) {
         global uint4* st4 = (global uint4*)(streams + ((size_t)row * (size_t)hc_mult + (size_t)s) * (size_t)H);
-        const float pws = post_in[(size_t)row * (size_t)hc_mult + (size_t)s];
+        const float pws = post_row[s];
         for (int c = 0; c < n_iters; ++c) {
             const int v = lid + c * 256;
-            float yv[8], sv[8], nv[8];
-            hy41_unpack_u4_bf16(a_buf[c], yv);
+            float sv[8], nv[8];
             hy41_unpack_u4_bf16(st4[v], sv);
             #pragma unroll
-            for (int k = 0; k < 8; ++k) nv[k] = fma(pws, yv[k], sv[k]);
+            for (int k = 0; k < 8; ++k) nv[k] = fma(pws, yv[c][k], sv[k]);
             st4[v] = hy41_pack_u4_bf16(nv);
         }
     }
@@ -2801,29 +2796,29 @@ kernel void hy41_ihc_reduce_collapse_rmsnorm_bf16(
     const int flat_dim = hc_mult * H;
     const int n_rows_fn = 2 * hc_mult;
 
+    local float dtot_sh[9];
     local float pre_w_sh[4];
     local float red_pre[16];
 
-    if (sg == 0) {
+    // Parallelize all 9 partial reductions across subgroups 0..8 (bit-exact 0 ULP to serial sg==0 loop!).
+    if (sg < n_rows_fn || sg == 8) {
         const global float* rp = part_out + (size_t)row * (size_t)n_parts * 9u;
-        float sq_lane = 0.0f;
-        for (int p = lane; p < n_parts; p += 16) sq_lane += rp[(size_t)p * 9u + 8u];
-        const float sq_tot = sub_group_reduce_add(sq_lane);
-        const float r_ihc = rsqrt(sq_tot / (float)flat_dim + norm_eps);
-        for (int k = 0; k < n_rows_fn; ++k) {
-            float d_lane = 0.0f;
-            for (int p = lane; p < n_parts; p += 16) d_lane += rp[(size_t)p * 9u + (size_t)k];
-            const float dtot = sub_group_reduce_add(d_lane);
-            if (lane == 0) {
-                const float mix = dtot * r_ihc;
-                if (k < hc_mult) {
-                    pre_w_sh[k] = sigmoid_f(mix * hc_scale[0] + hc_base[k]) + hc_eps;
-                } else {
-                    const int pk = k - hc_mult;
-                    post_out[(size_t)row * (size_t)hc_mult + (size_t)pk] =
-                        hc_mag * sigmoid_f(mix * hc_scale[1] + hc_base[k]) + hc_eps;
-                }
-            }
+        float lane_sum = 0.0f;
+        for (int p = lane; p < n_parts; p += 16) lane_sum += rp[(size_t)p * 9u + (size_t)sg];
+        const float tot = sub_group_reduce_add(lane_sum);
+        if (lane == 0) dtot_sh[sg] = tot;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0 && lane < n_rows_fn) {
+        const float r_ihc = rsqrt(dtot_sh[8] / (float)flat_dim + norm_eps);
+        const float mix = dtot_sh[lane] * r_ihc;
+        if (lane < hc_mult) {
+            pre_w_sh[lane] = sigmoid_f(mix * hc_scale[0] + hc_base[lane]) + hc_eps;
+        } else {
+            const int pk = lane - hc_mult;
+            post_out[(size_t)row * (size_t)hc_mult + (size_t)pk] =
+                hc_mag * sigmoid_f(mix * hc_scale[1] + hc_base[lane]) + hc_eps;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);

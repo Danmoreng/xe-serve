@@ -351,8 +351,11 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_i8_lm_head_ = l0_.get_kernel(mod_hy41_xmx_128_, "hy41_i8_lm_head_f32");
     k_i8_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_i8_xmx_m8_bf16");
     k_i8_xmx_m8_k4_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_i8_xmx_m8_k4_bf16");
+    k_i8_xmx_m8_k8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_i8_xmx_m8_k8_bf16");
     k_bf16_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_bf16_xmx_m8_bf16");
+    k_bf16_xmx_m8_k16_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_bf16_xmx_m8_k16_bf16");
     k_router_logits_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_router_logits_xmx_m8_f32");
+    k_router_logits_xmx_m8_k16_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_router_logits_xmx_m8_k16_f32");
     k_mla_out_gate_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_mla_out_gate_xmx_m8_bf16");
     k_mla_absorb_q_rope_t_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_mla_absorb_q_rope_t_xmx_m8_bf16");
     k_mla_absorb_q_rope_t_xmx_m8_dynpos_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_mla_absorb_q_rope_t_xmx_m8_dynpos_bf16");
@@ -591,8 +594,17 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
                 const Hy41Int8Weight q = quantize_bf16_to_int8(src_ptr, N, K, 128);
                 lin.w = alloc_dev(q.weight_bytes());
                 lin.scale_f32 = alloc_dev(q.scale_bytes());
+                const int ksb = (K + 127) / 128;
+                std::vector<float> scales_t((size_t)ksb * (size_t)N);
+                for (int r = 0; r < N; ++r) {
+                    for (int kb = 0; kb < ksb; ++kb) {
+                        scales_t[(size_t)kb * (size_t)N + (size_t)r] = q.scales[(size_t)r * (size_t)ksb + (size_t)kb];
+                    }
+                }
+                lin.scale_f32_t = alloc_dev(scales_t.size() * sizeof(float));
                 l0_.h2d(lin.w, q.data.data(), q.weight_bytes());
                 l0_.h2d(lin.scale_f32, q.scales.data(), q.scale_bytes());
+                l0_.h2d(lin.scale_f32_t, scales_t.data(), scales_t.size() * sizeof(float));
                 l0_.sync();
             } else {
                 lin.w = alloc_dev((size_t)N * (size_t)K * sizeof(uint16_t));
@@ -697,8 +709,17 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
                     const Hy41Int8Weight q = quantize_bf16_to_int8(src_ptr, N, K, 128);
                     lin.w = alloc_dev(q.weight_bytes());
                     lin.scale_f32 = alloc_dev(q.scale_bytes());
+                    const int ksb = (K + 127) / 128;
+                    std::vector<float> scales_t((size_t)ksb * (size_t)N);
+                    for (int r = 0; r < N; ++r) {
+                        for (int kb = 0; kb < ksb; ++kb) {
+                            scales_t[(size_t)kb * (size_t)N + (size_t)r] = q.scales[(size_t)r * (size_t)ksb + (size_t)kb];
+                        }
+                    }
+                    lin.scale_f32_t = alloc_dev(scales_t.size() * sizeof(float));
                     l0_.h2d(lin.w, q.data.data(), q.weight_bytes());
                     l0_.h2d(lin.scale_f32, q.scales.data(), q.scale_bytes());
+                    l0_.h2d(lin.scale_f32_t, scales_t.data(), scales_t.size() * sizeof(float));
                     l0_.sync();
                 } else {
                     lin.w = alloc_dev((size_t)N * (size_t)K * sizeof(uint16_t));
@@ -2113,13 +2134,23 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
         const int has_b = lin.bias ? 1 : 0;
         static const bool no_i8_xmx_m8 = env_flag_on("XE_HY41_NO_I8_XMX_M8");
         static const bool no_i8_xmx_m8_k4 = env_flag_on("XE_HY41_NO_I8_XMX_M8_K4");
+        static const bool no_i8_xmx_m8_k8 = env_flag_on("XE_HY41_NO_I8_XMX_M8_K8");
         if (M > 16) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;
             l0_.launch(k_i8_xmx_, gx, gy, 1, 128, 1, 1,
                        x, lin.w, lin.scale_f32, bptr, y, M, lin.N, lin.K, is_g128, has_b, out_f32);
-        } else if (M >= 2 && lin.N <= 1024 && k_i8_xmx_m8_k4_ != nullptr && !no_i8_xmx_m8_k4) {
+        } else if (M >= 2 && lin.N <= 1024 && lin.K >= 1024 && (lin.K & 127) == 0 &&
+                   k_i8_xmx_m8_k8_ != nullptr && !no_i8_xmx_m8_k8 && !no_i8_xmx_m8) {
+            const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
+            const uint32_t gy = (uint32_t)((M + 7) / 8);
+            const int out_f32 = 0;
+            const int scale_t = (is_g128 && lin.scale_f32_t != nullptr) ? 1 : 0;
+            void* sptr = scale_t ? lin.scale_f32_t : lin.scale_f32;
+            l0_.launch(k_i8_xmx_m8_k8_, gx, gy, 1, 128, 1, 1,
+                       x, lin.w, sptr, bptr, y, M, lin.N, lin.K, is_g128, has_b, out_f32, scale_t);
+        } else if (M >= 2 && lin.N <= 1024 && k_i8_xmx_m8_k4_ != nullptr && !no_i8_xmx_m8_k4 && !no_i8_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             const int out_f32 = 0;
@@ -2138,7 +2169,16 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
         }
     } else {
         static const bool no_bf16_xmx_m8 = env_flag_on("XE_HY41_NO_BF16_XMX_M8");
-        if (M >= 2 && M <= 16 && k_bf16_xmx_m8_ != nullptr && !no_bf16_xmx_m8) {
+        static const bool no_bf16_k16 = env_flag_on("XE_HY41_NO_BF16_K16");
+        if (M >= 2 && M <= 16 && lin.K >= 512 && k_bf16_xmx_m8_k16_ != nullptr && !no_bf16_k16 && !no_bf16_xmx_m8) {
+            const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
+            const uint32_t gy = (uint32_t)((M + 7) / 8);
+            void* bptr = lin.bias ? lin.bias : d_dummy_;
+            const int has_b = lin.bias ? 1 : 0;
+            const int out_f32 = 0;
+            l0_.launch(k_bf16_xmx_m8_k16_, gx, gy, 1, 256, 1, 1,
+                       x, lin.w, bptr, y, M, lin.N, lin.K, has_b, out_f32);
+        } else if (M >= 2 && M <= 16 && k_bf16_xmx_m8_ != nullptr && !no_bf16_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             void* bptr = lin.bias ? lin.bias : d_dummy_;
@@ -2638,8 +2678,13 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
 
     // 1. Router top-16 (128-WI 8-SG 4-reg parallel top-K) + fused latent down_proj + shared expert
     static const bool no_router_xmx_m8 = env_flag_on("XE_HY41_NO_ROUTER_XMX_M8");
+    static const bool no_router_k16 = env_flag_on("XE_HY41_NO_ROUTER_K16");
     if (k_router_logits_ && (k_router_topk_fast_sg16_ || k_router_topk_fast_)) {
-        if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
+        if (M >= 2 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
+            l0_.launch(k_router_logits_xmx_m8_k16_, (uint32_t)((E + 15) / 16), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
+                       d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
+                       M, H, E);
+        } else if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
             l0_.launch(k_router_logits_xmx_m8_, (uint32_t)((E + 15) / 16), (uint32_t)((M + 7) / 8), 1, 64, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, E);
@@ -3592,8 +3637,13 @@ void Hy41Engine::run_moe(int layer_idx, int M, bool skip_allreduce) {
     if (exl3_moe_active_ && (lw.exl3_moe.valid() || lw.exl3_host_moe.valid())) {
         // 1. Router top-16 (zero host sync when VRAM-resident and M <= 8!)
         static const bool no_router_xmx_m8 = env_flag_on("XE_HY41_NO_ROUTER_XMX_M8");
+        static const bool no_router_k16 = env_flag_on("XE_HY41_NO_ROUTER_K16");
         if (k_router_logits_ && (k_router_topk_fast_sg16_ || k_router_topk_fast_)) {
-            if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
+            if (M >= 2 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
+                l0_.launch(k_router_logits_xmx_m8_k16_, (uint32_t)((cfg_.n_routed_experts + 15) / 16), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
+                           d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
+                           M, H, cfg_.n_routed_experts);
+            } else if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
                 l0_.launch(k_router_logits_xmx_m8_, (uint32_t)((cfg_.n_routed_experts + 15) / 16), (uint32_t)((M + 7) / 8), 1, 64, 1, 1,
                            d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                            M, H, cfg_.n_routed_experts);
@@ -3829,8 +3879,13 @@ void Hy41Engine::run_moe(int layer_idx, int M, bool skip_allreduce) {
 
     // 1. Router top-16 (+ routed_down_proj when CPU cold-expert execution is active so x_latent is ready in 1 sync!)
     static const bool no_router_xmx_m8 = env_flag_on("XE_HY41_NO_ROUTER_XMX_M8");
+    static const bool no_router_k16 = env_flag_on("XE_HY41_NO_ROUTER_K16");
     if (k_router_logits_ && (k_router_topk_fast_sg16_ || k_router_topk_fast_)) {
-        if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
+        if (M >= 2 && M <= 16 && H >= 512 && k_router_logits_xmx_m8_k16_ != nullptr && !no_router_k16 && !no_router_xmx_m8) {
+            l0_.launch(k_router_logits_xmx_m8_k16_, (uint32_t)((cfg_.n_routed_experts + 15) / 16), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
+                       d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
+                       M, H, cfg_.n_routed_experts);
+        } else if (M >= 2 && M <= 16 && k_router_logits_xmx_m8_ != nullptr && !no_router_xmx_m8) {
             l0_.launch(k_router_logits_xmx_m8_, (uint32_t)((cfg_.n_routed_experts + 15) / 16), (uint32_t)((M + 7) / 8), 1, 64, 1, 1,
                        d_norm_, lw.router_w, lw.router_bias, d_router_probs_, d_router_scores_,
                        M, H, cfg_.n_routed_experts);

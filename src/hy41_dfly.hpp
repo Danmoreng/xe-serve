@@ -302,6 +302,7 @@ private:
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_linear_ = nullptr;
     ze_kernel_handle_t k_bf16_xmx_m8_ = nullptr;
+    ze_kernel_handle_t k_bf16_xmx_m8_k16_ = nullptr;
     ze_kernel_handle_t k_bf16_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_lm_head_ = nullptr;
     ze_kernel_handle_t k_swiglu_ = nullptr;

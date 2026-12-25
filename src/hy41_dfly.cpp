@@ -361,6 +361,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_fp8_xmx_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16");
     k_bf16_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_linear_bf16");
     k_bf16_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_bf16_xmx_m8_bf16");
+    k_bf16_xmx_m8_k16_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_bf16_xmx_m8_k16_bf16");
     k_bf16_xmx_ = l0_.get_kernel(mod_mg_, "mg_bf16_gemm_xmx_bf16");
     k_bf16_lm_head_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_lm_head_f32");
     k_swiglu_ = l0_.get_kernel(mod_hy41_128_, "hy41_swiglu_bf16");
@@ -862,7 +863,15 @@ void Hy41DflyDrafter::launch_linear(const Hy41DflyLinear& lin, void* x, void* y,
         }
     } else {
         static const bool no_bf16_xmx_m8 = env_flag_on("XE_HY41_NO_BF16_XMX_M8");
-        if (M >= 2 && M <= 16 && k_bf16_xmx_m8_ != nullptr && !no_bf16_xmx_m8) {
+        static const bool no_bf16_k16 = env_flag_on("XE_HY41_NO_BF16_K16");
+        if (M >= 2 && M <= 16 && lin.K >= 512 && k_bf16_xmx_m8_k16_ != nullptr && !no_bf16_k16 && !no_bf16_xmx_m8) {
+            const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
+            const uint32_t gy = (uint32_t)((M + 7) / 8);
+            const int has_b = 0;
+            const int out_f32 = 0;
+            l0_.launch(k_bf16_xmx_m8_k16_, gx, gy, 1, 256, 1, 1,
+                       x, lin.w, d_dummy_, y, M, lin.N, lin.K, has_b, out_f32);
+        } else if (M >= 2 && M <= 16 && k_bf16_xmx_m8_ != nullptr && !no_bf16_xmx_m8) {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
             const uint32_t gy = (uint32_t)((M + 7) / 8);
             const int has_b = 0;

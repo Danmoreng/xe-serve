@@ -548,10 +548,28 @@ inline void hy41_exl3_dense_linear(L0Runtime& rt,
                                M, lin.apply_h128)) {
             return;
         }
-        if (lin.bits2 == 12 &&
-            exl3_b12_ha_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
-                               M, lin.apply_h128)) {
-            return;
+        if (lin.bits2 == 12) {
+            int sk_ovr = 0;
+            static const bool no_b12_exact_sk = env_flag_on("XE_HY41_NO_B12_EXACT_SK");
+            if (!no_b12_exact_sk && k.sk.enabled && k.sk.target_wgs >= 48) {
+                const int def_sk = exl3_dec_sk_split(lin.N, lin.K, k.sk.target_wgs);
+                const int n_wg = (lin.N + 127) / 128;
+                const int n_blk = lin.K / 128;
+                if (lin.N >= 3072 && n_blk <= 16) {
+                    // Single-pass avoids Split-K FP32 partial traffic and 41 reduce launches on short-K wide b12 projections.
+                    sk_ovr = 1;
+                } else if (def_sk > 1 && (n_blk % (4 * def_sk)) != 0 && (n_blk % 4) == 0) {
+                    const int exact_sk = n_blk / 4;
+                    if (exact_sk >= 2 && exact_sk <= 8 && n_wg * exact_sk <= k.sk.target_wgs &&
+                        exl3_dec_sk_part_bytes(exact_sk, 16, lin.N) <= exl3_dec_sk_max_part_bytes(k.sk.target_wgs)) {
+                        sk_ovr = exact_sk;
+                    }
+                }
+            }
+            if (exl3_b12_ha_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
+                                   M, lin.apply_h128, nullptr, nullptr, sk_ovr)) {
+                return;
+            }
         }
         if (lin.bits2 == 8 &&
             exl3_pair_b8_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
