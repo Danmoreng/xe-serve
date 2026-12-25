@@ -834,13 +834,17 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         // holds this step's per-position selector confidence (refilled by the
                         // selector walk during propose_batch); accepted is the verify result.
                         // Positions 0..accepted-1 were accepted, accepted..k-1 rejected.
+                        // conf is only populated when adaptive_k is on (Proposal::conf is
+                        // passed only then), so telemetry alone reports 0.0000 per position.
                         if (telemetry != nullptr && k > 0) {
                             fprintf(telemetry, "%llu,%d,%d,%d,%d,",
                                     (unsigned long long)telemetry_step, i, k, accepted,
                                     (int)input.size());
                             for (int d = 0; d < k; ++d)
                                 fprintf(telemetry, "%s%.4f:%d", d ? ";" : "",
-                                        (double)j.conf.at(d), d < accepted ? 1 : 0);
+                                        adaptive_k && (size_t)d < j.conf.size()
+                                            ? (double)j.conf[(size_t)d] : 0.0,
+                                        d < accepted ? 1 : 0);
                             fputc('\n', telemetry);
                             fflush(telemetry); // line-buffered visibility: analysis reads this live
                         }
