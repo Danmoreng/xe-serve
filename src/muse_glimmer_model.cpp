@@ -3725,7 +3725,7 @@ struct MuseGlimmerModel::Impl {
                 h_i8_valid = false;
             } else if (tp_can_fuse && !next_mlp_i8) {
                 if (!recording) ++tp_ar_seq;
-                const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
+                const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                 ze_kernel_handle_t k_ar_fuse = (use_tp_wire_i8 && k_tp2_ar_p2p_i8_g32_post_pre_norm)
                                                    ? k_tp2_ar_p2p_i8_g32_post_pre_norm
                                                    : k_tp2_ar_p2p_post_pre_norm;
@@ -3906,7 +3906,7 @@ struct MuseGlimmerModel::Impl {
                     h_i8_valid = false;
                 } else if (tp_can_fuse && !next_qkv_i8) {
                     if (!recording) ++tp_ar_seq;
-                    const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
+                    const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                     ze_kernel_handle_t k_ar_fuse = (use_tp_wire_i8 && k_tp2_ar_p2p_i8_g32_post_pre_norm)
                                                        ? k_tp2_ar_p2p_i8_g32_post_pre_norm
                                                        : k_tp2_ar_p2p_post_pre_norm;
@@ -3932,7 +3932,7 @@ struct MuseGlimmerModel::Impl {
             } else {
                 if (tp_can_fuse && le == cfg.num_hidden_layers && final_norm != nullptr) {
                     if (!recording) ++tp_ar_seq;
-                    const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
+                    const int slot_bf16_stride = (int)(tp_epoch_bytes / sizeof(uint16_t));
                     ze_kernel_handle_t k_ar_fuse = (use_tp_wire_i8 && k_tp2_ar_p2p_i8_g32_post_pre_norm)
                                                        ? k_tp2_ar_p2p_i8_g32_post_pre_norm
                                                        : k_tp2_ar_p2p_post_pre_norm;
