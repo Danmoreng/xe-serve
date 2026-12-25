@@ -8423,8 +8423,6 @@ kernel void mg_attn_sigmoid_gate_had128_actq_row(
     }
 }
 
-#endif // MG_DECODE128_ONLY
-
 #ifndef MG_DECODE128_ONLY
 
 // Unpack 8 unsigned 4-bit nibbles -> 4 packed BF16 pairs for BF16 DPAS B-operand: w = fma(q, sc, bias).
