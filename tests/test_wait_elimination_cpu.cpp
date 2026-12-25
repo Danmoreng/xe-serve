@@ -66,8 +66,11 @@ void test_spin_batched() {
         int q = 0, b = 0;
         const int r = xe2::spin_then_block_batched<CountingClock, 32>(
             -1, 100us, 200us, [&] { ++q; return -1; }, [&] { ++b; return 42; });
-        CHECK(r == 42 && b == 1 && q == 128 && CountingClock::calls == 5,
-              "batches clock reads every 32 polls until limit (q=%d b=%d c=%d)", q, b, CountingClock::calls);
+        // Spin phase batches 32 polls per clock read (2 batches = 64 polls to reach 100us spin),
+        // then yield phase polls once per yield (2 yields = +2 polls to reach 200us limit -> q=66, c=5).
+        CHECK(r == 42 && b == 1 && q == 66 && CountingClock::calls == 5,
+              "batches 32 polls during spin then 1 poll per yield until limit (q=%d b=%d c=%d)",
+              q, b, CountingClock::calls);
     }
 }
 
