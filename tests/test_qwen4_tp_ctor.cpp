@@ -26,8 +26,8 @@ ze_result_t zeDriverGet(uint32_t* n, ze_driver_handle_t* d) {
     return ok;
 }
 ze_result_t zeDeviceGet(ze_driver_handle_t, uint32_t* n, ze_device_handle_t* d) {
-    *n = 2;
-    if (d) for (uintptr_t i = 1; i <= 2; ++i) d[i-1] = reinterpret_cast<ze_device_handle_t>(i);
+    *n = 4;
+    if (d) for (uintptr_t i = 1; i <= 4; ++i) d[i-1] = reinterpret_cast<ze_device_handle_t>(i);
     return ok;
 }
 ze_result_t zeDriverGetExtensionProperties(ze_driver_handle_t, uint32_t* n, ze_driver_extension_properties_t*) {
@@ -79,5 +79,18 @@ int main() {
         std::puts("FAIL: shared context destroyed before peer queues");
         return 1;
     }
-    std::puts("PASS: model-open exception preserved; peer runtime then owner then shared context destroyed");
+    // TP4 readiness: four ranks share one context; teardown drains/destroys rank 3..0 before the context.
+    destroyed_queues.clear();
+    try {
+        xe2::Qwen4TPGroup group({0,1,2,3}, false, "", "/dev/null");
+        return 1;
+    } catch (const std::runtime_error& e) {
+        if (!std::string(e.what()).starts_with("Cannot open safetensors shard:")) return 1;
+    }
+    if (lifetime_error || lists || queues || contexts ||
+        destroyed_queues != std::vector<uintptr_t>{4,3,2,1}) {
+        std::puts("FAIL: TP4 shared context destroyed before peer queues");
+        return 1;
+    }
+    std::puts("PASS: model-open exception preserved; peer runtimes then owner then shared context destroyed (TP2 and TP4)");
 }
