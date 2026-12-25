@@ -185,3 +185,79 @@ kernel void nc_exl3_expert_rot_f16(
     }
     intel_sub_group_block_write_us8((global ushort*)(out_f16 + (long)p * K + k0), o);
 }
+
+// Fused 1-WG-per-pair EXL3 input rotation -> FP16 + exact FP16 row sum out_asum[p] for raw_t256 MoE prefill.
+// Grid: (P, 1, 1), Local: (256, 1, 1) (16 SGs, 0 B spill)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nc_exl3_expert_rot_f16_asum(
+    global const ushort* x_bf16,
+    global const int*    pair_row,        // [P] or 0 (row = pair / in_div)
+    global const half*   suh,             // [slots, K]
+    global const int*    ids,             // [P] slot or -1
+    global half*         out_f16,         // [P, K]
+    global float*        out_asum,        // [P]
+    const int P, const int K, const int in_div, const float clamp_scale, const float inv_clamp_scale
+) {
+    local float slm_sum[16];
+    const int p = (int)get_group_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (p >= P) return;
+    const int sl = ids[p];
+    const int n_blk = K >> 7;
+    if (sl < 0) {
+        for (int blk = sg; blk < n_blk; blk += 16) {
+            const ushort8 z = (ushort8)(0);
+            intel_sub_group_block_write_us8((global ushort*)(out_f16 + (long)p * K + blk * 128), z);
+        }
+        if (sg == 0 && lane == 0) out_asum[p] = 0.0f;
+        return;
+    }
+    const int row = (pair_row != 0) ? pair_row[p] : p / in_div;
+    global const ushort* xp = x_bf16 + (long)row * K;
+    global const half* sp = suh + (long)sl * K;
+    float sg_acc = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 16) {
+        const int k0 = blk * 128;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(sp + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float xf = ncx3_bf2f(xraw[j]);
+            if (clamp_scale > 0.0f) xf = ncx3_clamped_relu2(xf, clamp_scale, inv_clamp_scale);
+            v[j] = ncx3_fwht16(xf * (float)as_half(sraw[j]), lane);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            const float a = v[j], b = v[j + 1];
+            v[j] = a + b; v[j + 1] = a - b;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j += 4) {
+            const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+            v[j] = a0 + b0; v[j + 2] = a0 - b0;
+            v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+        }
+        ushort8 o;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = v[j], b = v[j + 4];
+            const half h0 = (half)((a + b) * 0.08838834764831845f);
+            const half h1 = (half)((a - b) * 0.08838834764831845f);
+            o[j] = as_ushort(h0);
+            o[j + 4] = as_ushort(h1);
+            sg_acc += (float)h0 + (float)h1;
+        }
+        intel_sub_group_block_write_us8((global ushort*)(out_f16 + (long)p * K + k0), o);
+    }
+    const float sg_tot = sub_group_reduce_add(sg_acc);
+    if (lane == 0) slm_sum[sg] = sg_tot;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float v = slm_sum[lane];
+        const float tot = sub_group_reduce_add(v);
+        if (lane == 0) out_asum[p] = tot;
+    }
+}

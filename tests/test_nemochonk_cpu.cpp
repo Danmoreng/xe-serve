@@ -332,6 +332,14 @@ void test_indexer_batch_rows() {
         assert(rows >= 32 && rows <= 256 && rows % 32 == 0);
         assert(int64_t{rows} * seq <= 32LL * 524288);
     }
+    using xe2::nc_indexer_dynamic_batch_rows;
+    assert(nc_indexer_dynamic_batch_rows(0, 270336, 4096, 2048, false) == 1);
+    assert(nc_indexer_dynamic_batch_rows(62, 270336, 4096, 2048, false) == 256);
+    assert(nc_indexer_dynamic_batch_rows(62, 270336, 36454, 2048, false) == 256);
+    assert(nc_indexer_dynamic_batch_rows(62, 270336, 136689, 2048, false) == 96);
+    assert(nc_indexer_dynamic_batch_rows(124, 270336, 136689, 2048, false) == 224);
+    assert(nc_indexer_dynamic_batch_rows(124, 270336, 261974, 2048, false) == 124);
+    assert(nc_indexer_dynamic_batch_rows(124, 270336, 4096, 2048, true) == 124);
 }
 
 void test_router_score_vs_logit_bias() {

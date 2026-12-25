@@ -8893,8 +8893,12 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            std::vector<std::vector<float>>& q_probs) {
                     if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
                     if (turn && !turn->mtp_allowed()) return 0;
+                    // Rejection sampling is exact for any proposal distribution q as long as q is the one drawn from,
+                    // so avoid full-vocab D2H + sync stalls on MTP draft rows whenever the GPU top-K gather is non-empty.
+                    const bool exact_mtp_draft = std::getenv("XE_NC_EXACT_MTP_DRAFT") != nullptr &&
+                                                 std::string(std::getenv("XE_NC_EXACT_MTP_DRAFT")) == "1";
                     auto sample_tk = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
-                        if (topk_row_is_exact(row)) {
+                        if (row.count > 0 && (!exact_mtp_draft || topk_row_is_exact(row))) {
                             return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
                         }
                         std::vector<float> full_row;

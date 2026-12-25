@@ -24,4 +24,20 @@ inline int nc_indexer_batch_rows(int allocated_rows, int max_seq_len, int seq_le
     return rows;
 }
 
+// Dynamic row batching for any allocated_rows >= 1: packs up to 256 query rows per
+// score+topk launch whenever rows * seq_len fits inside allocated_rows * max_seq_len.
+inline int nc_indexer_dynamic_batch_rows(int allocated_rows, int max_seq_len, int seq_len,
+                                         int sparse_rows, bool device_position) {
+    if (allocated_rows < 1) return 1;
+    if (device_position || seq_len <= 0 || sparse_rows <= allocated_rows) return allocated_rows;
+    const int64_t cap_floats = int64_t{allocated_rows} * int64_t{max_seq_len};
+    int64_t fit = cap_floats / int64_t{seq_len};
+    if (fit > 256) fit = 256;
+    const int64_t need = ((int64_t{sparse_rows} + 31) / 32) * 32;
+    if (fit > need) fit = need;
+    int rows = (int)((fit / 32) * 32);
+    if (rows < allocated_rows) rows = allocated_rows;
+    return rows;
+}
+
 } // namespace xe2
