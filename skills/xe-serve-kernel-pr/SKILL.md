@@ -12,7 +12,7 @@ Which optimization to try, and which already failed: `xe-serve-xe2-xmx-playbooks
 ## 1. Measure the kernel's share first
 
 1. Take a baseline on the exact model, quant, depth, concurrency and drafter.
-2. Attribute GPU time and MBU with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`, host time with `XE_SERVE_HOST_PROFILE=1`. TS profiling turns graph replay off, so its wall time is not production wall time. `XE_SERVE_PROFILE=1` adds `sync()` calls: do not time with it.
+2. Attribute GPU time and MBU with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (also emits `[TS-RUNTIME]` with syncs, implicit drains, launches, barriers, arg-cache hit %, fast-cache hit %, and H2D/D2H bytes), and host time + wait outcomes with `XE_SERVE_HOST_PROFILE=1` (`sync(ccs/q/b0/b1/ev)`, `spin%`, `block`, `drain`, `arg_hit%`). TS profiling turns graph replay off, so its wall time is not production wall time. `XE_SERVE_PROFILE=1` adds `sync()` calls: do not time with it.
 3. State the ceiling: `step_ms / (step_ms - kernel_ms)`. For Qwen4, `scripts/qwen4_flops_bytes.py <dir>/config.json --mode prefill|decode` in this skill counts FLOPs and bytes.
 
 Done when you can name the kernel's ms per step and the largest end-to-end gain it can give. A 15% faster kernel that takes 20% of the step gives about 3%.
@@ -27,6 +27,10 @@ Done when you can name the kernel's ms per step and the largest end-to-end gain 
   - `dot_acc_sat` with a non-uniform `uchar4` constant, and vector-pointer casts passed to `intel_sub_group_2d_block_{read,write}*`, are miscompiled without a warning. Pass a scalar `ushort arr[]`. Do not read one base pointer through casts of different widths in one function.
   - **Converged subgroup collectives (`#460`):** every lane must execute `sub_group_broadcast` / subgroup shuffles unconditionally before lane-dependent selection (never wrap a `sub_group_broadcast` inside `lane < 8 ? ... : ...`).
   - **Long-context FP16 softmax underflow (`#460`):** in FP16 DPAS `P×V`, small weights (`p < 2^-14`) round to zero and vanish over `32K+` keys unless scaled into the FP16 normal range (e.g., `p * 2^14`) before `convert_half` and unscaled once on the FP32 numerator; add a `32K`-key long-tail regression case.
+- **FP32 reduction & GPU sampling numerics:**
+  - Initialize float max-reduction sentinels to `-INFINITY` (never `-1e30f`) and guard comparisons with `isfinite(v)` so extreme logits or NaNs never corrupt argmax.
+  - For deterministic Coupled Gumbel-Max (`xe2_sample_gumbel_argmax_*`), clamp the 24-bit uniform `u = (k + 0.5f) * 2^-24` with `fmin(u, 0x1.fffffep-1f)` before `-log(-log(u))` so the top code (`k = 2^24 - 1`) never rounds to `1.0f` and produces `+inf`.
+  - Keep pure-FP32 GPU sampling kernels (`xe2_sample_*`) outside `#ifndef XE2_OPS_DECODE128_ONLY` and prefix-covered in `kernels/build_all.sh` so both 128-GRF and 256-GRF twins stay `0 B` spill and `0` FP64.
 - **Pointer tables:** kernels that dereference device pointers need `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE`.
 
 ## 3. Build and gate

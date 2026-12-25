@@ -45,12 +45,14 @@ TARGETS = [
     # 86 = 85 + nh_mamba_ssm_rows128_bf16 (direct register scan with optional speculative checkpoints).
     # 87 = 86 + gelu_tanh_mul_split_bf16 (eliminates 2x d2d_2d copies on Gemma-4 EXL3 MoE).
     # 94 = 87 + 7 Llama M9 multi-slot / m32 kernels.
+    # 102 = 97 + 5 zero-wait in-graph sampling kernels (xe2_sample_mass_rows_s1/s2,
+    # xe2_sample_gumbel_argmax_s1/s2, xe2_sample_top64_draw).
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     97, True, None),
+     102, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
-     14, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
+     19, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_", "xe2_sample_")),
     # 61 = 60 (39 pruned live kernels + 21 Inkling-2 XMX prefill & decode kernels, #126) + 1 sorted softcap SwiGLU+asum.
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",

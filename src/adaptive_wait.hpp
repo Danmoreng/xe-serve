@@ -58,11 +58,16 @@ R spin_then_block(R busy, std::chrono::microseconds spin, std::chrono::microseco
     }
 }
 
-// Batched variant: checks Clock::now() every `Batch` polls to cut clock_gettime overhead ~32x on hot GPU waits.
+// Batched variant with optional blocked-status output: checks Clock::now() every `Batch` polls to cut
+// clock_gettime overhead ~32x on hot GPU waits, and sets `*out_blocked = true` only when `block()` ran.
 template <class Clock = std::chrono::steady_clock, int Batch = 32, class R, class Query, class Block>
-R spin_then_block_batched(R busy, std::chrono::microseconds spin, std::chrono::microseconds limit,
-                          Query&& query, Block&& block) {
-    if (spin.count() <= 0 && limit.count() <= 0) return block();
+R spin_then_block_batched_status(R busy, std::chrono::microseconds spin, std::chrono::microseconds limit,
+                                 Query&& query, Block&& block, bool* out_blocked) {
+    if (out_blocked) *out_blocked = false;
+    if (spin.count() <= 0 && limit.count() <= 0) {
+        if (out_blocked) *out_blocked = true;
+        return block();
+    }
     const auto t0 = Clock::now();
     for (;;) {
         for (int i = 0; i < Batch; ++i) {
@@ -71,13 +76,24 @@ R spin_then_block_batched(R busy, std::chrono::microseconds spin, std::chrono::m
             if (i + 1 < Batch) cpu_pause_hint();
         }
         const auto waited = Clock::now() - t0;
-        if (waited >= limit) return block();
+        if (waited >= limit) {
+            if (out_blocked) *out_blocked = true;
+            return block();
+        }
         if (waited >= spin) {
             std::this_thread::yield();
             continue;
         }
         cpu_pause_hint();
     }
+}
+
+// Batched variant: checks Clock::now() every `Batch` polls to cut clock_gettime overhead ~32x on hot GPU waits.
+template <class Clock = std::chrono::steady_clock, int Batch = 32, class R, class Query, class Block>
+R spin_then_block_batched(R busy, std::chrono::microseconds spin, std::chrono::microseconds limit,
+                          Query&& query, Block&& block) {
+    return spin_then_block_batched_status<Clock, Batch>(
+        busy, spin, limit, std::forward<Query>(query), std::forward<Block>(block), nullptr);
 }
 
 // Polls pred() until true: uses the same bounded pause->yield core as GPU waits, then keeps yielding

@@ -112,6 +112,25 @@ public:
     UncompressedPolicy uncompressed_policy_ = UncompressedPolicy::Peer;
     bool has_compression_hints_ext_ = false;
 
+    enum class EventScope : uint8_t {
+        DeviceOnly  = 0, // GPU-only event pool (flags=0, DEVICE scope): zero host coherence traffic
+        HostVisible = 1, // Single-device host-visible event pool for host spin/wait
+        CrossDevice = 2, // Multi-device host+device scope for P2P/TP/PP cross-GPU sync
+    };
+    struct EventPoolHandle {
+        ze_event_pool_handle_t pool = nullptr;
+        std::vector<ze_event_handle_t> events;
+        EventScope scope = EventScope::DeviceOnly;
+        bool valid() const noexcept { return pool != nullptr && !events.empty(); }
+        ze_event_handle_t at(size_t i) const { return events.at(i); }
+    };
+    enum class BcsLane : uint8_t {
+        Auto            = 0, // Routes H2D->BCS0, D2H->BCS1 when dual BCS exists, else BCS0, else CCS fallback
+        Bcs0            = 1,
+        Bcs1            = 2,
+        ComputeFallback = 3,
+    };
+
     ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS0)
     ze_command_list_handle_t copy_cl2_  = nullptr; // optional second immediate list on BCS1 (full-duplex link copy)
     ze_command_queue_handle_t copy_queue_ = nullptr; // regular queue on the copy-only queue group (BCS replay)
@@ -119,6 +138,7 @@ public:
     bool                     bcs_replay_submitted_ = false;
     std::vector<ze_command_list_handle_t> recorded_bcs_cls_;
     ze_event_pool_handle_t   copy_pool_ = nullptr;
+    std::vector<ze_event_pool_handle_t> extra_copy_pools_; // overflow pools when init_copy_engine grows
     std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
     bool                     copy_probed_ = false;
     bool                     copy_pool_all_devices_ = false;
@@ -294,6 +314,13 @@ public:
     size_t ts_cursor_ = 0;
     double ts_mbu_gbps_ = 0;
     std::vector<TsMbuRange> ts_mbu_;
+    TsStepRuntimeSummary ts_runtime_snapshot_{};
+    TsStepRuntimeSummary runtime_summary_snapshot() const noexcept {
+        return TsStepRuntimeSummary{
+            rt_syncs_, rt_implicit_drains_, rt_launches_, rt_barriers_,
+            arg_cache_hits_, arg_cache_misses_, fast_dispatch_hits_,
+            rt_h2d_bytes_, rt_d2h_bytes_};
+    }
     bool ts_mbu_active() const { return ts_recording_ && ts_mbu_gbps_ > 0; }
     bool ts_mbu_decode(int rows) const { return rows == 1 && ts_mbu_gbps_ > 0 && ts_enabled_; }
     void ts_last_bf16(int rows, int layer, const char* name, int n, int k) {
@@ -348,10 +375,13 @@ public:
     void* alloc_host(size_t bytes, size_t align = 64);
     void* alloc_host_cached(size_t bytes, size_t align = 64);
     void* alloc_host_wc(size_t bytes, size_t align = 64);
+    void* alloc_host_uncached(size_t bytes, size_t align = 64); // doorbell/flag USM (ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED)
     void free_host(void* ptr);
     void free_device(void* ptr, size_t bytes = 0); // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
     void* alloc_imported_host(size_t bytes);
     void  free_imported_host(void* ptr, size_t bytes = 0);
+    // Idle-time 64 B peer copy warmup: primes lazy P2P/IPC residency before first live TP/PP step.
+    bool warmup_peer_copy(L0Runtime& peer);
 
     // Dedicated copy engine (BCS, a copy-only queue group): an immediate list that runs host->device
     // copies beside the compute list (CCS). init_copy_engine() returns false when the device has no copy-only
@@ -367,6 +397,12 @@ public:
     bool has_copy_engine() const { return copy_cl_ != nullptr; }
     bool has_dual_copy_engine() const { return copy_cl_ != nullptr && copy_cl2_ != nullptr; }
     bool has_bcs_replay() const { return copy_queue_ != nullptr && copy_ord_ != UINT32_MAX; }
+    BcsLane select_bcs_lane(bool is_h2d, bool dual_requested = true) const noexcept;
+    ze_command_list_handle_t resolve_bcs_list(BcsLane lane, bool is_h2d) const noexcept;
+    void copy_bcs_routed(BcsLane lane, bool is_h2d, void* dst, const void* src, size_t bytes,
+                         ze_event_handle_t signal, uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
+    void bcs_wait_lane(BcsLane lane, ze_event_handle_t ev);
+    void bcs_barrier_signal(BcsLane lane, ze_event_handle_t ev);
     ze_command_list_handle_t begin_record_bcs();
     void append_bcs_copy(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
                          ze_event_handle_t signal, uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
@@ -374,6 +410,13 @@ public:
     void submit_recorded_bcs(ze_command_list_handle_t cl);
     void destroy_recorded_bcs(ze_command_list_handle_t cl);
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
+    // Scoped event pool allocation (DeviceOnly uses flags=0 & DEVICE scope unless XE_L0_HOST_VISIBLE_EVENTS=1).
+    EventPoolHandle create_event_pool(uint32_t count, EventScope scope = EventScope::DeviceOnly);
+    void destroy_event_pool(EventPoolHandle& handle) noexcept;
+    void event_reset_on(ze_command_list_handle_t cl, ze_event_handle_t ev);
+    void ccs_reset_event(ze_event_handle_t ev);
+    void bcs_reset_event(ze_event_handle_t ev, BcsLane lane = BcsLane::Bcs0);
+    void ccs_signal_event(ze_event_handle_t ev);
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
     // Low-latency bounded spin-poll using zeEventQueryStatus (checking the clock every 32 pauses) before yielding and blocking.
@@ -429,14 +472,27 @@ public:
     bool spin_sync_ = true;
     uint32_t spin_us_ = 200;
     uint32_t yield_limit_us_ = 2000;
+    bool force_host_visible_events_ = false; // XE_L0_HOST_VISIBLE_EVENTS=1 rollback switch
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
     uint64_t arg_cache_misses_ = 0;
-    void clear_dispatch_cache() noexcept { kernel_dispatch_cache_.clear(); }
+    uint64_t fast_dispatch_hits_ = 0;
+    uint64_t fast_dispatch_misses_ = 0;
+    uint64_t rt_syncs_ = 0;
+    uint64_t rt_implicit_drains_ = 0;
+    uint64_t rt_launches_ = 0;
+    uint64_t rt_barriers_ = 0;
+    uint64_t rt_h2d_bytes_ = 0;
+    uint64_t rt_d2h_bytes_ = 0;
+    void clear_dispatch_cache() noexcept {
+        kernel_dispatch_cache_.clear();
+        ++dispatch_cache_epoch_;
+    }
     size_t dispatch_cache_size() const noexcept { return kernel_dispatch_cache_.size(); }
     std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
     // Drops a recording that failed: later appends go to the immediate list again.
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
+    void abort_record(ze_command_list_handle_t cl) noexcept;
     uint64_t defer_last_submission() { deferred_seq_ = submit_seq_; return submit_seq_; }
     void wait_submission(uint64_t seq) { if (seq > synced_seq_) sync_queue(); }
     void drain_deferred() { wait_submission(deferred_seq_); }
@@ -446,6 +502,12 @@ public:
         static constexpr uint32_t kMaxCachedArgs = 32;
         std::array<uint64_t, kMaxCachedArgs> arg_val{};
         std::array<uint8_t, kMaxCachedArgs> arg_size{}; // 0 = unset/uncacheable, 1..8 = cached byte width
+    };
+    static constexpr size_t kFastDispatchSlots = 128;
+    struct DispatchFastEntry {
+        ze_kernel_handle_t k = nullptr;
+        KernelDispatchCache* cache = nullptr;
+        uint64_t epoch = 0;
     };
 
     template <typename T>
@@ -493,21 +555,38 @@ public:
                 uint32_t lx, uint32_t ly, uint32_t lz,
                 const Args&... args) {
         drain_before_imm_append();
-        // Skip redundant zeKernelSetGroupSize and unchanged zeKernelSetArgumentValue calls across ~1,200+ launches/step.
-        auto& cache = kernel_dispatch_cache_[k];
-        if (cache.group_size[0] != lx || cache.group_size[1] != ly || cache.group_size[2] != lz) {
-            auto it = kernel_names_.find(k);
-            const std::string what = std::string("zeKernelSetGroupSize ") +
-                (it != kernel_names_.end() ? it->second : "?") + " local " + std::to_string(lx) + "," +
-                std::to_string(ly) + "," + std::to_string(lz);
-            ze_check(zeKernelSetGroupSize(k, lx, ly, lz), what.c_str());
+        // Direct-mapped 128-slot fast cache avoids unordered_map hashing on ~1,200+ launches/step.
+        const uintptr_t bits = reinterpret_cast<uintptr_t>(k);
+        auto& fe = fast_dispatch_[((bits >> 4) ^ (bits >> 11)) & (kFastDispatchSlots - 1)];
+        KernelDispatchCache* cache_ptr = nullptr;
+        bool fast_hit = false;
+        if (fe.k == k && fe.epoch == dispatch_cache_epoch_ && fe.cache != nullptr) [[likely]] {
+            cache_ptr = fe.cache;
+            fast_hit = true;
+            ++fast_dispatch_hits_;
+        } else {
+            cache_ptr = &kernel_dispatch_cache_[k];
+            fe = {k, cache_ptr, dispatch_cache_epoch_};
+            ++fast_dispatch_misses_;
+        }
+        auto& cache = *cache_ptr;
+        if (cache.group_size[0] != lx || cache.group_size[1] != ly || cache.group_size[2] != lz) [[unlikely]] {
+            const ze_result_t r = zeKernelSetGroupSize(k, lx, ly, lz);
+            if (r != ZE_RESULT_SUCCESS) [[unlikely]] throw_set_group_size_error(k, r, lx, ly, lz);
             cache.group_size = {lx, ly, lz};
         }
+        const uint64_t hits_before = arg_cache_hits_;
+        const uint64_t misses_before = arg_cache_misses_;
         uint32_t idx = 0;
         (set_one_arg(k, cache, idx++, args), ...);
+        ++rt_launches_;
+        if (HostProfile::enabled()) [[unlikely]] {
+            HostProfile::note_launch(fast_hit);
+            HostProfile::note_arg_cache(arg_cache_hits_ - hits_before, arg_cache_misses_ - misses_before);
+        }
         ze_group_count_t gc{gx, gy, gz};
         ze_event_handle_t sig_ev = nullptr;
-        if (ts_recording_ && ts_cursor_ < ts_events_.size()) {
+        if (ts_recording_ && ts_cursor_ < ts_events_.size()) [[unlikely]] {
             sig_ev = ts_events_[ts_cursor_++];
             auto it = kernel_names_.find(k);
             ts_launch_names_.push_back(it != kernel_names_.end() ? it->second : "unknown");
@@ -519,6 +598,22 @@ public:
 
 private:
     std::unordered_map<ze_kernel_handle_t, KernelDispatchCache> kernel_dispatch_cache_;
+    std::array<DispatchFastEntry, kFastDispatchSlots> fast_dispatch_{};
+    uint64_t dispatch_cache_epoch_ = 1;
+#if defined(__GNUC__) || defined(__clang__)
+    [[noreturn]] __attribute__((noinline, cold))
+#else
+    [[noreturn]]
+#endif
+    void throw_set_group_size_error(ze_kernel_handle_t k, ze_result_t r,
+                                    uint32_t lx, uint32_t ly, uint32_t lz) const {
+        auto it = kernel_names_.find(k);
+        const std::string what = std::string("zeKernelSetGroupSize ") +
+            (it != kernel_names_.end() ? it->second : "?") + " local " + std::to_string(lx) + "," +
+            std::to_string(ly) + "," + std::to_string(lz);
+        ze_check(r, what.c_str());
+        throw std::runtime_error(what);
+    }
     void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
@@ -526,7 +621,11 @@ private:
     template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {
-        if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();
+        if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) [[unlikely]] {
+            ++rt_implicit_drains_;
+            HostProfile::note_implicit_drain();
+            sync_queue();
+        }
     }
 };
 

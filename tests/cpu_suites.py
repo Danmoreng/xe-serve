@@ -336,6 +336,7 @@ SUITES = [
     cpp("test_cpu_cache_info_cpu"),
     cpp("test_l0_arg_cache_cpu"),
     cpp("test_l0_dispatch_cache_invalidation_cpu"),
+    cpp("test_l0_zero_wait_cpu", srcs=["src/l0_runtime.cpp"], flags=GC + PTHREAD),
     cpp("test_l0_spirv_flags_cpu"),
     cpp("test_pd_http_bridge_cpu", flags=PTHREAD),
     cpp("test_dsv41_m_invariance_cpu"),

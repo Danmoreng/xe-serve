@@ -50,6 +50,13 @@ concept XeRuntimeLike = requires(R& rt, XeListHandle cl, uint64_t seq) {
     { rt.synced_seq_ } -> std::convertible_to<uint64_t>;
 };
 
+template <class R>
+concept XeCopyRuntimeLike = XeRuntimeLike<R> && requires(R& rt) {
+    { rt.has_copy_engine() } -> std::convertible_to<bool>;
+    { rt.has_dual_copy_engine() } -> std::convertible_to<bool>;
+    { rt.sync_bcs() };
+};
+
 template <XeRuntimeLike Runtime>
 class CommandPipeline {
     Runtime* rt_;
@@ -66,6 +73,13 @@ public:
 
     XeListHandle begin_record() const { return rt_->begin_record(); }
     void end_record(XeListHandle cl) const { rt_->end_record(cl); }
+    void abort_record(XeListHandle cl) const noexcept {
+        if constexpr (requires(Runtime& r, XeListHandle c) { r.abort_record(c); }) {
+            rt_->abort_record(cl);
+        } else {
+            rt_->destroy_recorded(cl);
+        }
+    }
     void destroy(XeListHandle cl) const { rt_->destroy_recorded(cl); }
 
     // Synchronous replay: returns after the device finished the list.
@@ -75,6 +89,14 @@ public:
     XeSubmission submit(XeListHandle cl) const {
         rt_->submit_recorded(cl);
         return XeSubmission{static_cast<uint64_t>(rt_->submit_seq_)};
+    }
+
+    // Submits `cl` and immediately records its sequence ticket inside a StepGraphCache-compatible cache.
+    template <class Cache, class Key>
+    XeSubmission submit_and_note(XeListHandle cl, Cache& cache, const Key& key) const {
+        const XeSubmission sub = submit(cl);
+        (void)cache.note_submission(key, sub.seq);
+        return sub;
     }
 
     // Blocks until `s` (and every earlier submission) completed. No-op if already covered.
