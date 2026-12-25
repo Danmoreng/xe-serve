@@ -95,6 +95,11 @@ SUITES = [
     cpp("test_interleave_policy_cpu"),
     cpp("test_kv_int4_cpu"),
     cpp("test_lfm3_cpu"),
+    cpp("test_hy41_cpu", srcs=["src/hy41_engram.cpp", "src/hy41_dfly.cpp"], flags=["-DXE_HY41_ENGRAM_HASH_ONLY", "-DXE_HY41_DFLY_VERIFY_ONLY"]),
+    cpp("test_hy41_async_cpu", srcs=["src/hy41_engram.cpp", "src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
+    cpp("test_hy41_cpu_cold_cpu", flags=PTHREAD),
+    cpp("test_hy41_tp_cpu", flags=PTHREAD),
+    cpp("test_hy41_exl3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
@@ -358,6 +363,8 @@ SUITES = [
     cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
+    py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
+    py("test_async_prefix_snapshot_protocol"),  # CCS drain before BCS snapshot readback
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
     py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline

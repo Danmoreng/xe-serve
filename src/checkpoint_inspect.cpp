@@ -367,6 +367,26 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
                 << muse_cfg.num_key_value_heads << " KV heads, head_dim=" << muse_cfg.head_dim << '\n';
             out << "Vision tower: " << (muse_cfg.has_vision ? "present" : "absent") << '\n';
         }
+        if (type.str == "hy_v4_flash") {
+            int dsa_layers = 0, swa_layers = 0, moe_layers = 0;
+            if (text.has("layer_types") && text.at("layer_types").type == JsonVal::Array) {
+                for (const auto& lt : text.at("layer_types").arr) {
+                    if (lt.type != JsonVal::String) continue;
+                    dsa_layers += lt.str == "deepseek_sparse_attention";
+                    swa_layers += lt.str == "sliding_attention";
+                }
+            }
+            if (text.has("mlp_layer_types") && text.at("mlp_layer_types").type == JsonVal::Array) {
+                for (const auto& ml : text.at("mlp_layer_types").arr) {
+                    if (ml.type == JsonVal::String && ml.str == "sparse") ++moe_layers;
+                }
+            }
+            out << "Hy4.1-flash layers: " << size_field(text, "num_hidden_layers") << " total ("
+                << dsa_layers << " DSA [topk=" << size_field(text, "index_topk") << "], "
+                << swa_layers << " SWA [window=" << size_field(text, "sliding_window") << "], "
+                << moe_layers << " LatentMoE [" << size_field(text, "n_routed_experts")
+                << "E top-" << size_field(text, "num_experts_per_tok") << "])\n";
+        }
         if (type.str == "lfm3") {
             int conv_layers = 0, full_layers = 0, sliding_layers = 0;
             if (text.has("layer_types") && text.at("layer_types").type == JsonVal::Array) {

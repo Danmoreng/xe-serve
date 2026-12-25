@@ -95,6 +95,7 @@ inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "glm5_next_text") return "glm5_next";
     if (model_type == "mistral5" || model_type == "mistral_large5" || model_type == "nemochonk_text") return "nemochonk";
     if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") return "muse_glimmer";
+    if (model_type == "hy_v4_flash" || model_type == "hy_v4_flash_text") return "hy_v4_flash";
     return model_type;
 }
 

@@ -6424,6 +6424,8 @@ void Qwen4Engine::restore_prefix_entry(const Q4PrefixEntry& entry) {
 }
 
 std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr<const Q4PrefixEntry> entry) {
+    // A cancelled serial prefill can return with a BCS snapshot still reading this slot.
+    flush_async_prefix_entry();
     if (kv_zc_enabled_ || upload_disabled_ || l0_.dma_fault_poisoned_ || cfg_.has_mtp || entry->ranks.size() != 1 || entry->gdn_state_dtype != gdn_state_dtype_) return nullptr;
     const Q4RankSnapshot& snap = entry->ranks[0];
     if (snap.len <= 0 || snap.len > max_seq_ || (int)entry->tokens.size() != snap.len || (int)snap.S_state.size() != total_state_layers()) return nullptr;
@@ -6864,6 +6866,14 @@ void Qwen4Engine::enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<i
 void Qwen4Engine::flush_async_prefix_entry() {
     join_snapshot();
     finish_pending_snapshot();
+}
+
+void Qwen4Engine::cancel_async_prefix_entry() noexcept {
+    join_snapshot();
+    pending_snap_.cache = nullptr;
+    pending_snap_.tokens.clear();
+    pending_snap_.images.clear();
+    cancel_async_rank_snapshot();
 }
 
 void Qwen4Engine::post_snapshot() {
@@ -19273,6 +19283,11 @@ void Qwen4TPGroup::flush_async_prefix_entry() {
     }
 }
 
+void Qwen4TPGroup::cancel_async_prefix_entry() noexcept {
+    pending_group_snap_ = {};
+    for (auto& rk : ranks_) rk->cancel_async_rank_snapshot();
+}
+
 void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M,
                                  int* out_next_tokens, bool compute_lm_head,
                                  float* dump_last_logits, bool is_verify, bool compute_topk) {
@@ -22128,6 +22143,11 @@ void Qwen4PPGroup::flush_async_prefix_entry() {
     }
 }
 
+void Qwen4PPGroup::cancel_async_prefix_entry() noexcept {
+    pending_group_snap_ = {};
+    for (auto& rk : ranks_) rk->cancel_async_rank_snapshot();
+}
+
 void Qwen4PPGroup::forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                                  bool compute_lm_head, float* dump_last_logits, bool is_verify, bool compute_topk) {
     last_was_mtp_ = false;
@@ -22627,6 +22647,11 @@ void Qwen4EPGroup::flush_async_prefix_entry() {
     } catch (...) {
         for (auto& rk : ranks_) rk->cancel_async_rank_snapshot();
     }
+}
+
+void Qwen4EPGroup::cancel_async_prefix_entry() noexcept {
+    pending_group_snap_ = {};
+    for (auto& rk : ranks_) rk->cancel_async_rank_snapshot();
 }
 
 void Qwen4EPGroup::init_slot_pool(int max_slots) { for (auto& rk : ranks_) rk->init_slot_pool(max_slots); }
