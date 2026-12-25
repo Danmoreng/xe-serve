@@ -29,8 +29,8 @@ struct RequestImage {
     int num_tokens = 0;
     uint64_t content_hash = 0;
     // Optional pre-ingested visual embeddings (via POST /v1/frame_ingest or --frame-socket + xe-frame://<id>).
-    std::vector<int32_t> sparse_tile_ids;
-    xe2::Qwen4ImageCache::Embeddings precomputed_embeds;
+    std::vector<int32_t> sparse_tile_ids{};
+    xe2::Qwen4ImageCache::Embeddings precomputed_embeds{};
     xe2::Sha256Digest precomputed_digest{};
     double precomputed_total_ms = 0.0;
     double precomputed_decode_ms = 0.0;
