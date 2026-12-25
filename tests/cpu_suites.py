@@ -404,6 +404,7 @@ EXCLUDED = {
     "test_qwen4_vision_residency_gpu": "needs a GPU (vision weight residency A/B)",
     "test_qwen38_kernels_gpu": "needs a GPU (Level Zero device, compares kernels with CPU references)",
     "test_exl3_dense_prefill_gpu": "needs a GPU and the kernel pack (L2-strip EXL3 prefill kernels vs the per-tile EXL3 prefill kernels)",
+    "test_exl3_b8_h8_gpu": "needs a GPU and baseline/candidate kernel packs (EXL3 b8 Hadamard epilogue byte parity)",
     "test_exl3_dec_sk_gpu": "needs a GPU and the kernel pack (Split-K EXL3 dense decode: M invariance, parity with the single-pass kernels, timing)",
     "test_exl3_pair_sk_rot_gpu": "needs a GPU and the kernel pack (paired EXL3 Split-K FP32 partials, serial vs verify)",
     "test_gqa_flash_decode_gpu": "needs a GPU and the kernel pack (128-GRF cooperative SLM FlashDecoding & Qwen3 GDN M1 parity and cold-L2 microbenchmark)",

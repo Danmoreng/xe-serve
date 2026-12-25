@@ -2942,6 +2942,36 @@ kernel void exl3_pair_dec_b8(
                 asum0[_r] = exl3_sum_asum_parts(asum_r + (long)_r * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane);
             }
         }
+        // M=8: each of the 32 subgroups owns one row and a pair of H8 outputs.
+        // Reuse the same four-way split-K sums for the low and high columns.
+        if (M == 8 && apply_out_h128 != 0) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float v = fma(acc0[r], EXL3_C_MUL1_F32, asum0[r] * EXL3_D_MUL1_F32);
+                slm_part[ks][r][n_sg][lane] = exl3_fwht16_lane(v, lane);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            const int r = ks + ((n_sg >> 2) * 4);
+            const int low = n_sg & 3;
+            const int c = wg_n0 + low * 16 + lane;
+            float s[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s[j] = (slm_part[0][r][j][lane] + slm_part[1][r][j][lane]) +
+                       (slm_part[2][r][j][lane] + slm_part[3][r][j][lane]);
+            }
+            const float a0 = s[0] + ((low & 1) ? -s[1] : s[1]);
+            const float a1 = s[2] + ((low & 1) ? -s[3] : s[3]);
+            const float a2 = s[4] + ((low & 1) ? -s[5] : s[5]);
+            const float a3 = s[6] + ((low & 1) ? -s[7] : s[7]);
+            const float b0 = a0 + ((low & 2) ? -a1 : a1);
+            const float b1 = a2 + ((low & 2) ? -a3 : a3);
+            if (c < N)
+                EXL3_DEC_STORE_BF16(Out, (long)r * pitch + c, ((b0 + b1) * EXL3_INV_SQRT128) * (float)Svh[c]);
+            if (c + 64 < N)
+                EXL3_DEC_STORE_BF16(Out, (long)r * pitch + c + 64, ((b0 - b1) * EXL3_INV_SQRT128) * (float)Svh[c + 64]);
+            return;
+        }
         EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc0, asum0, 0, M, Out, pitch, Svh, EXL3_DEC_STORE_BF16);
         return;
     }
