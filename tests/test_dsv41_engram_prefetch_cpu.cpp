@@ -463,6 +463,91 @@ static void test_full_prompt_and_decode_coalesce(const Tables& tb) {
     }
 }
 
+static void test_full_cache_eviction_linear(const Tables& tb) {
+    // Issue #491: DsEngramStore clamps cache_rows to >= 1024, so build a 2500-row FP8 table (~660 KiB)
+    // to exercise full-cache eviction across two disjoint 1024-row fetches and verify O(cap_) scan work
+    // (<= 64 steps/miss, vs >1,000,000 quadratic steps before the fix).
+    const int64_t R = 2500;
+    const size_t cap = 1024;
+    std::vector<uint8_t> w((size_t)R * 256), s((size_t)R * 8);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = (uint8_t)(((i * 41u + 0x17u) ^ ((i / 256u) * 13u)) & 0xFFu);
+    for (size_t i = 0; i < s.size(); ++i) s[i] = (uint8_t)(((i * 29u + 0x63u) ^ ((i / 8u) * 7u)) & 0xFFu);
+    const fs::path ev_dir = tb.dir / "eviction_e8";
+    fs::create_directories(ev_dir);
+    const fs::path sf = ev_dir / "engram_evict.safetensors";
+    write_safetensors(sf, {"layers.1.engram.embed.weight", "layers.1.engram.embed.scale"},
+                      {"F8_E4M3", "F8_E8M0"}, {{R, 256}, {R, 8}}, {w, s});
+
+    SafetensorsStore st;
+    st.open_file(sf.string());
+    DsEngramStore store({&st}, {ev_dir.string()}, {1}, {R}, DsEngramFormat::Auto, cap, /*threads=*/2, 0);
+
+    std::vector<int64_t> batch_a(cap), batch_b(cap);
+    for (size_t i = 0; i < cap; ++i) {
+        batch_a[i] = (int64_t)i;
+        batch_b[i] = (int64_t)(cap + i);
+    }
+    std::vector<uint8_t> codes(cap * 256), scales(cap * 8);
+
+    auto verify_batch = [&](const std::vector<int64_t>& ids, const char* label) {
+        size_t bad = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const size_t r = (size_t)ids[i];
+            bad += std::memcmp(codes.data() + i * 256, w.data() + r * 256, 256) != 0;
+            bad += std::memcmp(scales.data() + i * 8, s.data() + r * 8, 8) != 0;
+        }
+        CHECK(bad == 0, "%s: %zu rows differ from table", label, bad);
+    };
+
+    // Call 1 fills all 1024 slots with zero evictions.
+    store.fetch(0, batch_a.data(), cap, codes.data(), scales.data(), /*n_tokens_hint=*/42);
+    verify_batch(batch_a, "E8 fill");
+    CHECK(store.eviction_steps() == 0, "fill must perform 0 eviction scans (got %llu)",
+          (unsigned long long)store.eviction_steps());
+
+    // Call 2 evicts all 1024 slots in one fetch(): advancing hand_ keeps scan steps strictly <= cap * 64.
+    store.fetch(0, batch_b.data(), cap, codes.data(), scales.data(), /*n_tokens_hint=*/42);
+    verify_batch(batch_b, "E8 full-cache replacement");
+    const uint64_t steps_replace = store.eviction_steps();
+    CHECK(steps_replace >= (uint64_t)cap && steps_replace <= (uint64_t)cap * 64ull,
+          "full-cache replacement scan steps %llu outside linear range [%llu, %llu]",
+          (unsigned long long)steps_replace, (unsigned long long)cap, (unsigned long long)((uint64_t)cap * 64ull));
+
+    // Call 3 interleaves 512 hits from batch_b (stamped clock_) with 512 new misses (256 from batch_a + 256 fresh
+    // [2048..2303]) so hand_ must advance past contiguous current-call runs without degenerating.
+    std::vector<int64_t> mixed(cap);
+    for (size_t i = 0; i < 512; ++i) mixed[i] = batch_b[i];
+    for (size_t i = 0; i < 256; ++i) mixed[512 + i] = batch_a[i];
+    for (size_t i = 0; i < 256; ++i) mixed[768 + i] = (int64_t)(2048 + i);
+    const uint64_t steps_before_mixed = store.eviction_steps();
+    store.fetch(0, mixed.data(), cap, codes.data(), scales.data(), /*n_tokens_hint=*/42);
+    verify_batch(mixed, "E8 mixed hit+miss");
+    const uint64_t steps_mixed = store.eviction_steps() - steps_before_mixed;
+    CHECK(steps_mixed >= 512ull && steps_mixed <= 512ull * 64ull + (uint64_t)cap * 2ull,
+          "mixed hit+miss scan steps %llu outside linear range", (unsigned long long)steps_mixed);
+
+    // Fail-closed guard: when coalescing is disabled (no cap_ auto-grow) and distinct rows exceed cap_,
+    // take_slot() must still throw instead of overwriting a slot needed by the current call.
+    ::setenv("XE_DSV41_ENGRAM_COALESCE", "0", 1);
+    bool threw_cap = false;
+    std::string cap_msg;
+    try {
+        SafetensorsStore st_small;
+        st_small.open_file(sf.string());
+        DsEngramStore fixed({&st_small}, {ev_dir.string()}, {1}, {R}, DsEngramFormat::Auto, cap, /*threads=*/1, 0);
+        std::vector<int64_t> rows_over(cap + 1);
+        for (size_t i = 0; i < cap + 1; ++i) rows_over[i] = (int64_t)i;
+        std::vector<uint8_t> c_over((cap + 1) * 256), s_over((cap + 1) * 8);
+        fixed.fetch(0, rows_over.data(), rows_over.size(), c_over.data(), s_over.data(), /*n_tokens_hint=*/1);
+    } catch (const std::runtime_error& e) {
+        threw_cap = true;
+        cap_msg = e.what();
+    }
+    ::unsetenv("XE_DSV41_ENGRAM_COALESCE");
+    CHECK(threw_cap && cap_msg.find("smaller than one forward call") != std::string::npos,
+          "oversized single-call fetch must fail closed (got \"%s\")", cap_msg.c_str());
+}
+
 int main() {
     std::printf("=== DeepSeek-V4.1 Engram Prefetch CPU Tests ===\n");
     const fs::path root = fs::temp_directory_path() / "xe_test_dsv41_engram_prefetch";
@@ -477,6 +562,7 @@ int main() {
         test_early_destroy_joins(tb);
         test_direct_alignment_and_bytes(tb);
         test_full_prompt_and_decode_coalesce(tb);
+        test_full_cache_eviction_linear(tb);
     } catch (const std::exception& e) {
         std::printf("  FAIL exception: %s\n", e.what());
         ++g_fail;
