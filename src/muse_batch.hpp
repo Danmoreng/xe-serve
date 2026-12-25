@@ -326,13 +326,23 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     } else {
                         if (!j.pc_checked) {
                             j.pc_checked = true;
+                            j.plan = plan_prefill(r.prompt_ids, r.system_prefix_tokens,
+                                                  pc_opt.think_open_id, pc_opt.assistant_id,
+                                                  strict_prefix_replay_enabled());
+                            if (!j.image_tags.empty()) {
+                                erase_if(j.plan.ends, [&](int p) { return muse_pos_cuts_image(j.image_tags, p); });
+                                if (muse_pos_cuts_image(j.image_tags, j.plan.bp.system_pos)) j.plan.bp.system_pos = 0;
+                                if (muse_pos_cuts_image(j.image_tags, j.plan.bp.history_think_pos)) j.plan.bp.history_think_pos = 0;
+                                if (muse_pos_cuts_image(j.image_tags, j.plan.bp.pre_think_pos)) j.plan.bp.pre_think_pos = 0;
+                            }
                             if (!r.images.empty()) {
                                 slot_pc[(size_t)pre].invalidate_all();
                                 if (lineage_pc) model.reset_slot_kv(pre);
                                 j.pc_active = false;
                             } else if (lineage_pc) {
                                 Model::StagePrefixSnap snap;
-                                auto m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap);
+                                auto m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap,
+                                    [&](int len) { return j.plan.can_resume(len); });
                                 if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live &&
                                     m.matched_len == model.slot_pos(pre)) {
                                     j.pos = m.matched_len;
@@ -351,30 +361,33 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 j.pc_active = true;
                                 j.stats.cached_tokens = j.pos;
                                 report_cache_read_tokens(r, j.pos);
-                                j.bp = plan_lineage_breakpoints(
-                                    r.prompt_ids, j.pos, r.system_prefix_tokens, pc_opt.think_open_id,
-                                    slot_pc[(size_t)pre].max_bytes() > 0);
                             }
+                            j.save_checkpoints = j.pc_active && slot_pc[(size_t)pre].max_bytes() > 0;
+                            j.segment_start = j.pos;
                         }
                         const int limit = model.chunk_limit();
-                        n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
+                        int segment_end = int(r.prompt_ids.size());
                         int next_bp = 0;
-                        if (j.pc_active) {
-                            if (j.bp.system_pos > j.pos && j.bp.system_pos <= j.pos + n)
-                                next_bp = j.bp.system_pos;
-                            else if (j.bp.history_think_pos > j.pos && j.bp.history_think_pos <= j.pos + n)
-                                next_bp = j.bp.history_think_pos;
-                            else if (j.bp.pre_think_pos > j.pos && j.bp.pre_think_pos <= j.pos + n)
-                                next_bp = j.bp.pre_think_pos;
-                            if (next_bp > 0) n = next_bp - j.pos;
-                        } else if (ram_cache_on) {
+                        int upcoming_bp = 0;
+                        bool need_df_full = false;
+                        if (ram_cache_on) {
+                            n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
                             next_bp = muse_next_breakpoint(j.bp, j.pos, (int)r.prompt_ids.size());
                             if (next_bp > 0 && j.pos + n > next_bp) n = next_bp - j.pos;
+                            upcoming_bp = (j.bp.system_pos > j.pos) ? j.bp.system_pos
+                                        : (j.bp.history_think_pos > j.pos) ? j.bp.history_think_pos
+                                        : (j.bp.pre_think_pos > j.pos) ? j.bp.pre_think_pos : 0;
+                            need_df_full = (upcoming_bp > 0) && (j.pos + n > upcoming_bp - 4096);
+                        } else {
+                            const auto& ends = j.plan.ends;
+                            const auto next = upper_bound(ends.begin(), ends.end(), j.pos);
+                            segment_end = next == ends.end() ? int(r.prompt_ids.size()) : *next;
+                            next_bp = j.plan.next_checkpoint(j.pos);
+                            upcoming_bp = next_bp;
+                            n = prefill_rows(limit, j.pos - j.segment_start,
+                                             segment_end - j.pos, !decoding.empty());
+                            need_df_full = j.save_checkpoints && next_bp > 0 && j.pos + n > next_bp - 4096;
                         }
-                        const int upcoming_bp = (j.bp.system_pos > j.pos) ? j.bp.system_pos
-                                              : (j.bp.history_think_pos > j.pos) ? j.bp.history_think_pos
-                                              : (j.bp.pre_think_pos > j.pos) ? j.bp.pre_think_pos : 0;
-                        const bool need_df_full = (upcoming_bp > 0) && (j.pos + n > upcoming_bp - 4096);
                         bool did_multi_prefill = false;
                         if constexpr (HasMultiPrefill<Device>) {
                             if (!zc_pc && !lineage_pc && r.images.empty() && n < limit) {
@@ -382,12 +395,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                     int slot;
                                     int pos;
                                     int n;
+                                    int segment_end;
                                     int next_bp;
                                     int upcoming_bp;
                                     bool need_df_full;
                                 };
                                 vector<PackedItem> packed;
-                                packed.push_back({pre, j.pos, n, next_bp, upcoming_bp, need_df_full});
+                                packed.push_back({pre, j.pos, n, segment_end, next_bp, upcoming_bp, need_df_full});
                                 vector<Model::PrefillSpanReq> reqs;
                                 reqs.push_back({{pre, j.pos, n}, (int)r.prompt_ids.size(), false, ram_cache_on ? upcoming_bp : -1});
                                 vector<int> all_ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
@@ -399,11 +413,26 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                     auto& cj = *slots[cs];
                                     auto& cr = cj.req;
                                     if (cj.cancelled || cj.pos >= (int)cr.prompt_ids.size() || !cr.images.empty() || cj.encoding()) continue;
+                                    if (!cj.pc_checked) {
+                                        cj.pc_checked = true;
+                                        if (!ram_cache_on) {
+                                            cj.plan = plan_prefill(cr.prompt_ids, cr.system_prefix_tokens,
+                                                                   pc_opt.think_open_id, pc_opt.assistant_id,
+                                                                   strict_prefix_replay_enabled());
+                                            cj.segment_start = cj.pos;
+                                        }
+                                    }
+                                    int c_seg_end = (int)cr.prompt_ids.size();
                                     int cn = min(pack_cap - packed_rows, (int)cr.prompt_ids.size() - cj.pos);
                                     int c_next_bp = 0;
                                     if (ram_cache_on) {
                                         c_next_bp = muse_next_breakpoint(cj.bp, cj.pos, (int)cr.prompt_ids.size());
                                         if (c_next_bp > 0 && cj.pos + cn > c_next_bp) cn = c_next_bp - cj.pos;
+                                    } else {
+                                        const auto& c_ends = cj.plan.ends;
+                                        const auto c_next = upper_bound(c_ends.begin(), c_ends.end(), cj.pos);
+                                        c_seg_end = c_next == c_ends.end() ? (int)cr.prompt_ids.size() : *c_next;
+                                        cn = min(cn, c_seg_end - cj.pos);
                                     }
                                     if (cn <= 0) continue;
                                     if (!cj.started) {
@@ -412,12 +441,11 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         cj.start = Clock::now();
                                         cj.stats.prompt_tokens = cr.prompt_ids.size();
                                     }
-                                    if (!cj.pc_checked) cj.pc_checked = true;
                                     const int c_up_bp = (cj.bp.system_pos > cj.pos) ? cj.bp.system_pos
                                                       : (cj.bp.history_think_pos > cj.pos) ? cj.bp.history_think_pos
                                                       : (cj.bp.pre_think_pos > cj.pos) ? cj.bp.pre_think_pos : 0;
                                     const bool c_df_full = (c_up_bp > 0) && (cj.pos + cn > c_up_bp - 4096);
-                                    packed.push_back({cs, cj.pos, cn, c_next_bp, c_up_bp, c_df_full});
+                                    packed.push_back({cs, cj.pos, cn, c_seg_end, c_next_bp, c_up_bp, c_df_full});
                                     reqs.push_back({{cs, cj.pos, cn}, (int)cr.prompt_ids.size(), false, ram_cache_on ? c_up_bp : -1});
                                     all_ids.insert(all_ids.end(), cr.prompt_ids.begin() + cj.pos, cr.prompt_ids.begin() + cj.pos + cn);
                                     packed_rows += cn;
@@ -441,7 +469,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         pj.pos += pk.n;
                                         pj.stats.prefill_tokens += pk.n;
                                         total_packed_n += pk.n;
-                                        if (pk.next_bp > 0 && ram_cache_on) capture_to_cache(pk.slot, pj, pj.pos);
+                                        if (!ram_cache_on && pj.pos == pk.segment_end) pj.segment_start = pj.pos;
+                                        if (pk.next_bp > 0 && ram_cache_on && pj.pos == pk.next_bp) capture_to_cache(pk.slot, pj, pj.pos);
                                         if (pj.pos == (int)pr.prompt_ids.size()) {
                                             any_last = true;
                                             pj.prefill_done = true;
@@ -491,13 +520,14 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         if (track_ram_tokens) {
                             j.committed_tokens.insert(j.committed_tokens.end(), ids.begin(), ids.end());
                         }
-                        if (next_bp > 0 && j.pc_active) {
+                        if (!ram_cache_on && j.pos == segment_end) j.segment_start = j.pos;
+                        if (j.save_checkpoints && j.pos == next_bp) {
                             auto snap = model.capture_slot_prefix_snapshot(pre);
                             const uint64_t sb = snap.bytes();
                             slot_pc[(size_t)pre].record_checkpoint(
                                 vector<int>(r.prompt_ids.begin(), r.prompt_ids.begin() + j.pos),
                                 K > 0, sb, move(snap));
-                        } else if (next_bp > 0 && ram_cache_on) {
+                        } else if (ram_cache_on && next_bp > 0 && j.pos == next_bp) {
                             capture_to_cache(pre, j, j.pos);
                         }
                     }
@@ -530,7 +560,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.slice_start = now;
                         if (j.pc_active) {
                             j.committed_tokens = r.prompt_ids;
-                            if (j.bp.capture_prompt_end) {
+                            if (j.save_checkpoints && j.plan.bp.capture_prompt_end) {
                                 auto snap = model.capture_slot_prefix_snapshot(pre);
                                 const uint64_t sb = snap.bytes();
                                 slot_pc[(size_t)pre].record_checkpoint(j.committed_tokens, K > 0, sb, move(snap));

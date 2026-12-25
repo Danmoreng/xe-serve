@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -334,7 +335,7 @@ public:
     int prefill(const std::vector<int32_t>& prompt, int chunk = 0, std::vector<float>* logits = nullptr,
                 bool capture_dflash = false, const std::function<bool()>& abort_fn = {},
                 const MuseGlimmerVisionContext* vision = nullptr);
-    int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk = 0,
+    int prefill_from(std::span<const int32_t> prompt, int start_pos, int chunk = 0,
                      std::vector<float>* logits = nullptr, bool capture_dflash = false,
                      const std::function<bool()>& abort_fn = {}, bool skip_output = false,
                      const MuseGlimmerVisionContext* vision = nullptr);

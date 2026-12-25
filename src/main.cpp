@@ -9567,7 +9567,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                                     int think_open_id = -1,
                                     const xe2::MuseGlimmerVisionContext* vision = nullptr,
                                     const std::vector<int>* vision_cache_key = nullptr,
-                                    MuseParkingLot* parking = nullptr) {
+                                    MuseParkingLot* parking = nullptr,
+                                    int assistant_id = -1) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
@@ -9615,10 +9616,14 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         }
     } cache_guard{prefix_cache, &cache_committed};
 
+    const auto plan = xe2::muse_batch::plan_prefill(
+        prompt, system_prefix_tokens, think_open_id, assistant_id,
+        xe2::muse_batch::strict_prefix_replay_enabled());
     if (prefix_cache && prefix_cache->enabled()) {
         if (parking) parking->select(*prefix_cache, cache_key, spec_on);
         MuseSnapPtr snap;
-        auto m = prefix_cache->match_and_prepare(cache_key, spec_on, &snap);
+        auto m = prefix_cache->match_and_prepare(cache_key, spec_on, &snap,
+                                                 [&](int len) { return plan.can_resume(len); });
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
         miss_reason = m.miss_reason;
@@ -9643,34 +9648,28 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     };
     reserve_rows(n_prompt + xe2::MuseGlimmerModel::kMaxVerify);
 
-    const std::vector<int32_t> p32(prompt.begin(), prompt.end());
-    // Empty without a probe (CLI): prefill_from then neither polls nor paces the queue between chunks.
+    const std::span<const int32_t> p32(prompt);
     const std::function<bool()> abort_cb =
         io.abort_probe ? std::function<bool()>([&]() { return io.should_abort(); }) : std::function<bool()>();
-    const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
-        prompt, cached_tokens, system_prefix_tokens, think_open_id,
-        prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
+    // A short final segment uses split-KV attention and can round differently from
+    // full prefill. Match the batch scheduler even when snapshots are disabled.
+    const bool save_checkpoints = prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0;
     int cur_pos = cached_tokens;
-    auto run_checkpoint_seg = [&](int target_pos) -> bool {
-        if (target_pos <= cur_pos) return true;
-        std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
-        const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, spec_on, abort_cb, /*skip_output=*/true,
-                                         has_vision ? vision : nullptr);
-        if (rc < 0 && io.should_abort()) return false;
-        auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
-        const uint64_t sb = snap->bytes();
-        prefix_cache->record_checkpoint(std::vector<int>(cache_key.begin(), cache_key.begin() + target_pos),
-                                        spec_on, sb, std::move(snap));
-        cur_pos = target_pos;
-        return true;
-    };
-    if (bp.system_pos > cur_pos && !run_checkpoint_seg(bp.system_pos)) {
-        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
-        return 0;
-    }
-    if (bp.pre_think_pos > cur_pos && !run_checkpoint_seg(bp.pre_think_pos)) {
-        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
-        return 0;
+    for (int end : plan.ends) {
+        if (end <= cur_pos) continue;
+        const int rc = pipe.prefill_from(p32.first(end), cur_pos, prefill_chunk, nullptr, spec_on,
+                                        abort_cb, /*skip_output=*/true, has_vision ? vision : nullptr);
+        if (rc < 0 && io.should_abort()) {
+            prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+            return 0;
+        }
+        if (save_checkpoints && plan.checkpoint(end)) {
+            auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
+            const uint64_t sb = snap->bytes();
+            prefix_cache->record_checkpoint(std::vector<int>(cache_key.begin(), cache_key.begin() + end),
+                                            spec_on, sb, std::move(snap));
+        }
+        cur_pos = end;
     }
     int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr,
                                 spec_on, abort_cb, /*skip_output=*/false,
@@ -9702,7 +9701,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     int pos = n_prompt;
     auto t1 = std::chrono::steady_clock::now();
     // The first token is out: the client does not wait for the checkpoint copy.
-    if (bp.capture_prompt_end) {
+    if (save_checkpoints && plan.bp.capture_prompt_end) {
         auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
         const uint64_t sb = snap->bytes();
         prefix_cache->record_checkpoint(cache_key, spec_on, sb, std::move(snap));
@@ -13898,6 +13897,7 @@ static int run_main(int argc, char** original_argv) {
                 pc_opt.enabled = prefix_cache_enabled;
                 pc_opt.total_budget_bytes = mg_pc_budget;
                 pc_opt.think_open_id = mg_think_open;
+                pc_opt.assistant_id = tok.token_to_id("assistant");
                 size_t ram_budget_bytes = 0;
                 if (prefix_cache_enabled && pipe.tp2() && !zc_on) {
                     if (prefix_cache_mb >= 0) {
@@ -14002,7 +14002,8 @@ static int run_main(int argc, char** original_argv) {
                                          ((!has_vis || keyed) && mg_pc.enabled()) ? &mg_pc : nullptr,
                                          req.system_prefix_tokens, mg_think_open,
                                          has_vis ? &req_vctx : nullptr,
-                                         keyed ? &req_cache_key : nullptr, mg_lot.enabled() ? &mg_lot : nullptr);
+                                         keyed ? &req_cache_key : nullptr, mg_lot.enabled() ? &mg_lot : nullptr,
+                                         tok.token_to_id("assistant"));
                 return st;
             });
         }

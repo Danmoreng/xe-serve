@@ -39,6 +39,77 @@ inline int prefill_rows(int limit, int pos, int remaining, bool decoding) {
     return rows;
 }
 
+inline bool strict_prefix_replay_enabled() {
+    const char* s = std::getenv("XE_MUSE_STRICT_PREFIX_REPLAY");
+    return s && s[0] == '1' && s[1] == '\0';
+}
+
+// Unified prefill segment planner shared by single-slot and continuous-batching Muse paths.
+// By default (strict_replay == false), segments align on the 1-3 LineageBreakpoints
+// (system_pos, history_think_pos, pre_think_pos) so cold prefill matches across single-slot,
+// batch, cache-on, and cache-off modes without slicing cold turns into 16-token decode chunks
+// or rejecting live KV hits after >128-token assistant replies.
+// When strict_replay == true (diagnostic XE_MUSE_STRICT_PREFIX_REPLAY=1), short assistant turns
+// (<= 128 tok) replay in 16-token decode chunks and >128-token turns disallow mid-turn resume
+// via can_resume() so warm live KV matches cold bulk prefill bit-for-bit.
+struct PrefillPlan {
+    LineageBreakpoints bp{};
+    vector<int> ends;
+    vector<pair<int, int>> bulk_replies;
+
+    bool can_resume(int len) const {
+        for (auto [start, end] : bulk_replies)
+            if (start < len && len <= end) return false;
+        return true;
+    }
+    bool checkpoint(int pos) const {
+        return pos > 0 && (pos == bp.system_pos || pos == bp.history_think_pos || pos == bp.pre_think_pos);
+    }
+    int next_checkpoint(int pos) const {
+        int best = 0;
+        for (int end : {bp.system_pos, bp.history_think_pos, bp.pre_think_pos}) {
+            if (end > pos && (best == 0 || end < best)) best = end;
+        }
+        return best;
+    }
+};
+
+inline PrefillPlan plan_prefill(const vector<int>& ids, int system, int start_id, int assistant_id,
+                                bool strict_replay = false) {
+    PrefillPlan plan;
+    plan.bp = plan_lineage_breakpoints(ids, 0, system, start_id, /*allow_checkpoints=*/true);
+    const int n = int(ids.size());
+    if (strict_replay && assistant_id >= 0 && start_id >= 0) {
+        for (int i = 0; i + 1 < n; ) {
+            if (ids[i] != start_id || ids[i + 1] != assistant_id) {
+                ++i;
+                continue;
+            }
+            // Reasoning, commentary, tool calls and the final reply can all
+            // belong to one generation. A hit in the last part includes the rest.
+            const int start = i;
+            if (start > 0) plan.ends.push_back(start);
+            ++i;
+            while (i < n && (ids[i] != start_id || (i + 1 < n && ids[i + 1] == assistant_id))) ++i;
+            constexpr int max_replay = 128; // bound the cost to eight decode-sized chunks
+            if (i - start > max_replay) {
+                plan.bulk_replies.emplace_back(start, i);
+            } else {
+                for (int p = start + 16; p < i; p += 16) plan.ends.push_back(p);
+            }
+            if (i < n) plan.ends.push_back(i);
+        }
+    }
+    // Explicit cache_control may put the system boundary after earlier replies.
+    const auto& bp = plan.bp;
+    for (int end : {bp.system_pos, bp.history_think_pos, bp.pre_think_pos}) {
+        if (end <= 0) continue;
+        auto at = lower_bound(plan.ends.begin(), plan.ends.end(), end);
+        if (at == plan.ends.end() || *at != end) plan.ends.insert(at, end);
+    }
+    return plan;
+}
+
 struct Job {
     const GenerateRequest &req;
     mutex output_mu;
@@ -145,8 +216,11 @@ struct Job {
     bool started = false;
     bool pc_checked = false;
     bool pc_active = false;
+    bool save_checkpoints = false;
+    int segment_start = 0;
     bool prefill_done = false;
     LineageBreakpoints bp{};
+    PrefillPlan plan;
     vector<int> committed_tokens;
     vector<MuseImageTag> image_tags;
     shared_ptr<const MuseSlotSnapshot> cache_donor;
@@ -257,6 +331,7 @@ struct PrefixCacheOptions {
     bool enabled = false;
     uint64_t total_budget_bytes = 0; // total host-RAM checkpoint budget across all slots
     int think_open_id = -1;
+    int assistant_id = -1;
 };
 
 struct RamBatchConfig {

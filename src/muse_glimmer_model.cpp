@@ -951,6 +951,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_silu_mul_split_quant_i8_slm = nullptr; // M <= 16 verify variant (null on older packs)
     ze_kernel_handle_t k_attn_sigmoid_gate = nullptr;
     ze_kernel_handle_t k_attn_sigmoid_gate_strided = nullptr;
+    ze_kernel_handle_t k_rope_inv_freq = nullptr;
     ze_kernel_handle_t k_qk_norm_rope_kv_bf16 = nullptr;
     ze_kernel_handle_t k_qk_norm_rope_kv_qkvg_bf16 = nullptr;
     ze_kernel_handle_t k_qk_norm_kv_q4 = nullptr;
@@ -1390,6 +1391,7 @@ struct MuseGlimmerModel::Impl {
         k_silu_mul_split_quant_i8_slm = rt->try_get_kernel(mod128, "mg_silu_mul_split_quant_i8_slm_bf16");
         k_attn_sigmoid_gate          = rt->get_kernel(mod128, "mg_attn_sigmoid_gate_bf16");
         k_attn_sigmoid_gate_strided  = rt->get_kernel(mod128, "mg_attn_sigmoid_gate_strided_bf16");
+        k_rope_inv_freq              = rt->try_get_kernel(mod128, "mg_rope_inv_freq");
         k_qk_norm_rope_kv_bf16       = rt->get_kernel(mod128, "mg_qk_norm_rope_kv_bf16");
         k_qk_norm_rope_kv_qkvg_bf16  = rt->get_kernel(mod128, "mg_qk_norm_rope_kv_qkvg_bf16");
         k_qk_norm_kv_q4              = rt->get_kernel(mod128, "mg_qk_norm_kv_q4_global");
@@ -1692,12 +1694,16 @@ struct MuseGlimmerModel::Impl {
             if (kv.first == bits) return kv.second;
         }
         const int half_d = std::max(1, HD / 2);
-        std::vector<float> inv((size_t)half_d);
-        for (int i = 0; i < half_d; ++i) {
-            inv[(size_t)i] = std::pow(theta, -2.0f * (float)i / (float)HD);
-        }
         void* dev = rt->alloc_device((size_t)half_d * sizeof(float));
-        {
+        if (k_rope_inv_freq) {
+            // Match on-the-fly RoPE in the non-meta kernels, including mixed-slot batches.
+            rt->launch(k_rope_inv_freq, ceil_div_u32(half_d, 64), 1, 1, 64, 1, 1, dev, theta, HD);
+            rt->sync();
+        } else {
+            // Backwards compatibility with kernel packs predating mg_rope_inv_freq.
+            std::vector<float> inv((size_t)half_d);
+            for (int i = 0; i < half_d; ++i)
+                inv[(size_t)i] = std::pow(theta, -2.0f * (float)i / (float)HD);
             L0Runtime::DmaUnwindGuard guard(*rt);
             rt->h2d(dev, inv.data(), (size_t)half_d * sizeof(float));
             rt->sync();
@@ -7996,7 +8002,7 @@ int MuseGlimmerPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, 
     return prefill_from(prompt, 0, chunk, logits, capture_dflash, abort_fn, false, vision);
 }
 
-int MuseGlimmerPipeline::prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk,
+int MuseGlimmerPipeline::prefill_from(std::span<const int32_t> prompt, int start_pos, int chunk,
                                       std::vector<float>* logits, bool capture_dflash,
                                       const std::function<bool()>& abort_fn, bool skip_output,
                                       const MuseGlimmerVisionContext* vision) {
