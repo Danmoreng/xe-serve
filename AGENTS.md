@@ -77,6 +77,7 @@ One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-run
 
 - **0-spill kernel gate:** Every dispatched OpenCL kernel must compile with 0 spills on both `bmg_g21` and `bmg_g31`.
 - **Universal engine-wide MBU & shared-primitive defaults (ALL models, never per-model one-offs):** Every model engine—existing and newly added—must inherit the engine-wide Xe2 defaults automatically instead of reinventing slow per-model paths:
+  - **Audit existing champion engines FIRST before coding a new model:** follow `skills/xe-serve-adding-a-model/SKILL.md` §0 across all 6 axes (MoE offload/slab loan, attention/indexer XMX, decode+prefill XMX router, zero-wait BCS/CCS overlap, dynamic prefill scratch, spec/TP) and pass the Day-0 across-context `XE_SERVE_TS_PROFILE=1` X-Ray gate (`4K -> 128K+` decode & prefill on `1× B70` offload + `2× B70 --tp 2`; any kernel `> 15%` or host sync inside a layer/wave loop is a Day-0 blocker).
   - Reuse shared high-MBU kernel primitives (`qwen4_exl3*.cl` for EXL3 `mul1`, `exl3_dense_prefill_l2.cl` for dense EXL3 L2-Strip, shared 128-GRF `_decode128` modules for all `M <= 16` decode/verify kernels, and 256-GRF modules for `M > 16` prefill).
   - Target **>= 85–90% decode MBU** on every dense/EXL3/MoE linear and `lm_head` (and `>= 75%` on narrow routers/mixers), wire `[TS-MBU]` projection ranges (`src/ts_mbu.hpp`, `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`) into every engine, keep recorded Level-Zero command-list replay ON by default for stable shapes, and use GPU top-K sampling (no per-token full-vocab D2H on eligible requests).
   - Never fix a shared bottleneck (router GEMV, HC mixer, EXL3/INT8/FP8 linear, sampling, prefix cache, or replay) inside only one model when it belongs in a shared primitive used by all families.
@@ -124,7 +125,7 @@ Repository-local contributor skills live under `skills/` and install with the re
 | Universal GPU × RAM × CPU × storage model, quant, `--tp`/`--pp`/`--ep`, `--moe-host-gb`, KV, and speculative flag advisor | `skills/xe-serve-rig-advisor/SKILL.md` |
 | OpenAI/Anthropic/Responses APIs, SSE, reasoning splitters, tools, structured outputs, metrics | `skills/xe-serve-serving-and-protocols/SKILL.md` |
 | `--tp`, `--pp`, P2P/host relay, command-list graphs, graph keys/invalidation, multi-slot batching | `skills/xe-serve-multi-gpu-and-graphs/SKILL.md` |
-| Adding a model architecture, checkpoint variant, tokenizer family, or conversion path | `skills/xe-serve-adding-a-model/SKILL.md` |
+| Adding a model architecture, checkpoint variant, tokenizer family, or conversion path (mandatory §0 champion-engine audit + across-context X-Ray gate) | `skills/xe-serve-adding-a-model/SKILL.md` |
 | Release charts, social cards, animated explainers, consumer-first release copy, visual truth gates | `skills/xe-serve-release-visuals/SKILL.md` |
 | Upstream Intel XPU/Xe2 optimization and kernel-doctor reference material | `skills/intel-xpu-inference-optimisation/SKILL.md` |
 
