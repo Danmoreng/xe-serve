@@ -3087,7 +3087,8 @@ int run_openai_http_server(
 
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
-                                                              cfg.kv_pool_exhausted, cfg.queue_wait, cfg.moe_metrics);
+                                                              cfg.kv_pool_exhausted, cfg.queue_wait, cfg.moe_metrics,
+                                                              cfg.prefix_cache_idle_persist);
     const auto& listener = cfg;
     xe2::GpuRequestGate gpu_gate;
     const auto& history_limits = cfg.response_history;
@@ -3160,6 +3161,19 @@ int run_openai_http_server(
 
             const bool is_health = is_health_path(req.path);
             if (is_health) guard.touch = false;
+            struct IdleRequestGuard {
+                const HttpServerConfig& cfg;
+                bool armed = false;
+                void arm() {
+                    if (armed || !cfg.prefix_idle_request_begin) return;
+                    cfg.prefix_idle_request_begin();
+                    armed = true;
+                }
+                ~IdleRequestGuard() {
+                    if (armed && cfg.prefix_idle_request_end) cfg.prefix_idle_request_end();
+                }
+            } idle_guard{cfg};
+            if (!is_probe_path(req.path)) idle_guard.arm();
             if (!is_public_route(req) && !cfg.api_key.empty() && !request_authorized(req, cfg.api_key)) {
                 if (req.path.rfind("/v1/messages", 0) == 0) {
                     send_anthropic_error(cfd, 401, "invalid x-api-key", cfg.cors_origin);

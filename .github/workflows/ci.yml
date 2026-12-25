@@ -119,12 +119,12 @@ jobs:
       - name: Run speculative, sampler, protocol, prefix-cache & structured-output suites under ASan+UBSan
         run: |
           python3 tests/cpu_suites.py --group cpp --sanitizer asan --jobs "$(nproc)" \
-            --only test_spec_adaptive_backoff_cpu,test_structured_output_cpu,test_sampler_nucleus_topk_cpu,test_sampler_partial_sort_cpu,test_http_frame_sse_cpu,test_protocols_and_agent,test_lineage_prefix_cache_cpu,test_xe_core_cpu,test_nvme_prefix_cache_cpu,test_dsv41_spec_hybrid_cpu,test_qwen4_pd_protocol_cpu,test_thinking_budget_cpu
+            --only test_spec_adaptive_backoff_cpu,test_structured_output_cpu,test_sampler_nucleus_topk_cpu,test_sampler_partial_sort_cpu,test_http_frame_sse_cpu,test_protocols_and_agent,test_lineage_prefix_cache_cpu,test_xe_core_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_dsv41_spec_hybrid_cpu,test_qwen4_pd_protocol_cpu,test_thinking_budget_cpu
 
       - name: Run lock-free, pool, pipeline & concurrent cache suites under TSan
         run: |
           python3 tests/cpu_suites.py --group cpp --sanitizer tsan --jobs "$(nproc)" \
-            --only test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu
+            --only test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu
 
   python-torch-cpu:
     runs-on: ubuntu-latest

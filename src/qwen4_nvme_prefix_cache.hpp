@@ -1601,6 +1601,11 @@ public:
         return cfg_.dir + "/" + key + ".xep3";
     }
 
+    bool has_persisted_key(const std::string& key) const {
+        std::lock_guard<std::mutex> lk(index_mu_);
+        return index_.find(key) != index_.end();
+    }
+
     std::vector<std::string> list_indexed_paths() const {
         std::lock_guard<std::mutex> lk(index_mu_);
         std::vector<std::string> out;

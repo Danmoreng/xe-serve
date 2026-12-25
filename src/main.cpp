@@ -86,6 +86,7 @@
 #include "cli_repl.hpp"
 #include "qwen4_moe_kv_lend.hpp"
 #include "qwen4_nvme_prefix_cache.hpp"
+#include "qwen4_nvme_idle_persist.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
 #include "qwen4_layer_slice.hpp"
@@ -10318,8 +10319,12 @@ static void print_usage() {
         "  --ngram-cache-mb N            Qwen4 MoE only: NVMe PLE row-cache budget in MiB (16..16384, default 256). Env: XE_NGRAM_CACHE_MB.\n"
         "  --prefix-cache-nvme-dir DIR   Qwen4 MoE only: opt-in Tier-3 NVMe prefix-cache spillover directory (XEP3 v1, O_DIRECT with buffered\n"
         "                                fallback, CRC32C fail-closed reload). Cold snapshots evicted from Tier-2 RAM spill here at zero RAM\n"
-        "                                cost. Default OFF (zero disk I/O, zero threads). Env: XE_PREFIX_CACHE_NVME_DIR.\n"
+        "                                cost. Completed RAM snapshots are also checkpointed to NVMe after a short idle window and stay hot\n"
+        "                                in RAM. Default OFF (zero disk I/O, zero threads). Env: XE_PREFIX_CACHE_NVME_DIR.\n"
         "  --prefix-cache-nvme-gb N      Max disk quota in GiB for Tier-3 NVMe prefix cache (1..4096, default 32). Env: XE_PREFIX_CACHE_NVME_GB.\n"
+        "  --kv-cache-idle-persist-ms N  Idle delay before RAM prefix snapshots are checkpointed to Tier-3 NVMe (0..600000, default 3000).\n"
+        "                                0 disables idle persist. Snapshots stay hot in RAM. Env: XE_KV_NVME_IDLE_PERSIST_MS.\n"
+        "  --no-kv-cache-idle-persist    Disable idle Tier-3 NVMe checkpointing; eviction spillover stays unchanged.\n"
         "  --prefix-cache-system-map N   Qwen4 MoE only: pin up to N (0..256, default 0=off) distinct system-prompt base snapshots in Tier-2 RAM;\n"
         "                                pinned bases are protected from LRU eviction and immediately spilled to Tier-3 when attached.\n"
         "                                Env: XE_PREFIX_CACHE_SYSTEM_MAP. Invalid values fail closed.\n"
@@ -10898,6 +10903,9 @@ static int run_main(int argc, char** original_argv) {
     std::string prefix_cache_nvme_dir_arg;
     bool prefix_cache_nvme_gb_set = false;
     std::string prefix_cache_nvme_gb_arg;
+    bool kv_cache_idle_persist_ms_set = false;
+    std::string kv_cache_idle_persist_ms_arg;
+    bool no_kv_cache_idle_persist = false;
     bool prefix_cache_system_map_set = false;
     std::string prefix_cache_system_map_arg;
     int kv_unified_flag = -1;     // -1 => auto (single GPU: ON unless --loop; --tp/--pp: ON when max_concurrent > 1); 0 => off; 1 => on
@@ -11180,6 +11188,13 @@ static int run_main(int argc, char** original_argv) {
             prefix_cache_nvme_gb_set = true;
             prefix_cache_nvme_gb_arg = next_val(a, i);
         }
+        else if (a == "--kv-cache-idle-persist-ms") {
+            kv_cache_idle_persist_ms_set = true;
+            kv_cache_idle_persist_ms_arg = next_val(a, i);
+        }
+        else if (a == "--no-kv-cache-idle-persist") {
+            no_kv_cache_idle_persist = true;
+        }
         else if (a == "--prefix-cache-system-map") {
             prefix_cache_system_map_set = true;
             prefix_cache_system_map_arg = next_val(a, i);
@@ -11383,6 +11398,9 @@ static int run_main(int argc, char** original_argv) {
     if (nvme_prefix_cli.enabled) {
         xe2::verify_nvme_prefix_dir_writable(nvme_prefix_cli.dir);
     }
+    const xe2::NvmeIdlePersistOptions nvme_idle_persist_cli = xe2::resolve_nvme_idle_persist_cli(
+        nvme_prefix_cli.enabled, no_kv_cache_idle_persist,
+        kv_cache_idle_persist_ms_set, kv_cache_idle_persist_ms_arg);
     const size_t prefix_cache_system_map = xe2::resolve_prefix_cache_system_map_cli(
         prefix_cache_enabled, prefix_cache_system_map_set, prefix_cache_system_map_arg);
     {
@@ -12496,10 +12514,22 @@ static int run_main(int argc, char** original_argv) {
         cfg.n_ctx_train = n_ctx_train;
         cfg.tool_loop_guard = tool_loop_guard;
         if (residency) return residency->publish(std::move(cfg), std::move(generate));
+        GenerateFn gen = generate;
+        if (cfg.prefix_idle_request_begin && cfg.prefix_idle_request_end) {
+            gen = [inner = generate, begin = cfg.prefix_idle_request_begin,
+                   end = cfg.prefix_idle_request_end](const GenerateRequest& req, TokenCallback cb) {
+                begin();
+                struct End {
+                    std::function<void()> fn;
+                    ~End() { if (fn) fn(); }
+                } done{end};
+                return inner(req, std::move(cb));
+            };
+        }
         if (repl_mode)
-            return xe2::run_cli_repl(cfg, tokenizer, generate, system_text, max_tokens, std::cin, std::cout);
+            return xe2::run_cli_repl(cfg, tokenizer, gen, system_text, max_tokens, std::cin, std::cout);
         if (xe2::serve_stop.load(std::memory_order_relaxed)) return 0;
-        return run_openai_http_server(cfg, tokenizer, std::move(generate));
+        return run_openai_http_server(cfg, tokenizer, std::move(gen));
     };
 
     // Helper for streaming text CLI output (--chat / --prompt)
@@ -12901,6 +12931,18 @@ static int run_main(int argc, char** original_argv) {
                 nvme_store = std::make_shared<xe2::NvmePrefixStore>(std::move(ncfg));
                 prefix_cache.attach_tier3(nvme_store);
             }
+            std::unique_ptr<xe2::NvmeIdlePersister> idle_persist;
+            if (nvme_store && nvme_idle_persist_cli.enabled) {
+                idle_persist = std::make_unique<xe2::NvmeIdlePersister>(prefix_cache, *nvme_store, nvme_idle_persist_cli);
+                auto act = idle_persist->activity();
+                hcfg.prefix_idle_request_begin = [act] { act->begin(); };
+                hcfg.prefix_idle_request_end = [act] { act->end(); };
+                hcfg.prefix_cache_idle_persist = [p = idle_persist.get()] {
+                    const auto s = p->stats();
+                    return HttpServerConfig::PrefixIdlePersistStats{s.idle_persisted, s.idle_skipped_dedup, s.idle_write_bytes};
+                };
+                idle_persist->start();
+            }
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
             hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
@@ -12933,6 +12975,8 @@ static int run_main(int argc, char** original_argv) {
                 t3_note = " + nvme tier3=" + nvme_store->config().dir + " (quota=" +
                           std::to_string(nvme_prefix_cli.max_gb) + " GiB, io=" +
                           xe2::nvme_io_mode_name(nvme_store->io_mode()) + ")";
+                if (nvme_idle_persist_cli.enabled)
+                    t3_note += " idle_persist=" + std::to_string(nvme_idle_persist_cli.idle_ms) + "ms";
             }
             if (prefix_cache_system_map > 0)
                 t3_note += " + system_map=" + std::to_string(prefix_cache_system_map) + " pinned";
@@ -14258,6 +14302,18 @@ static int run_main(int argc, char** original_argv) {
                 nvme_store = std::make_shared<xe2::NvmePrefixStore>(std::move(ncfg));
                 prefix_cache.attach_tier3(nvme_store);
             }
+            std::unique_ptr<xe2::NvmeIdlePersister> idle_persist;
+            if (nvme_store && nvme_idle_persist_cli.enabled) {
+                idle_persist = std::make_unique<xe2::NvmeIdlePersister>(prefix_cache, *nvme_store, nvme_idle_persist_cli);
+                auto act = idle_persist->activity();
+                hcfg.prefix_idle_request_begin = [act] { act->begin(); };
+                hcfg.prefix_idle_request_end = [act] { act->end(); };
+                hcfg.prefix_cache_idle_persist = [p = idle_persist.get()] {
+                    const auto s = p->stats();
+                    return HttpServerConfig::PrefixIdlePersistStats{s.idle_persisted, s.idle_skipped_dedup, s.idle_write_bytes};
+                };
+                idle_persist->start();
+            }
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
             hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
@@ -14298,6 +14354,8 @@ static int run_main(int argc, char** original_argv) {
                 t3_note = " + nvme tier3=" + nvme_store->config().dir + " (quota=" +
                           std::to_string(nvme_prefix_cli.max_gb) + " GiB, io=" +
                           xe2::nvme_io_mode_name(nvme_store->io_mode()) + ")";
+                if (nvme_idle_persist_cli.enabled)
+                    t3_note += " idle_persist=" + std::to_string(nvme_idle_persist_cli.idle_ms) + "ms";
             }
             if (prefix_cache_system_map > 0)
                 t3_note += " + system_map=" + std::to_string(prefix_cache_system_map) + " pinned";

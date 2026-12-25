@@ -988,6 +988,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return entries_.size();
     }
+    std::vector<std::shared_ptr<const Q4PrefixEntry>> ram_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return {entries_.begin(), entries_.end()};
+    }
     size_t system_map_limit() const {
         std::lock_guard<std::mutex> lk(mu_);
         return system_map_limit_;
@@ -1004,9 +1008,6 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return system_map_hits_;
     }
-    // Capture-refusal telemetry for /metrics. A refusal is put() declining an over-budget
-    // snapshot; it is not a lookup miss. Reported together so an operator can tell whether the
-    // host-RAM budget is binding, which no existing metric reveals.
     Q4CaptureRefusalStats capture_refusal_stats() const {
         std::lock_guard<std::mutex> lk(mu_);
         return Q4CaptureRefusalStats{capture_refused, capture_refused_max_bytes, capture_refused_max_tokens};

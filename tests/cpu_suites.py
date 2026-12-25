@@ -108,6 +108,7 @@ SUITES = [
     cpp("test_moe_w3a8_fused_gu_cpu", flags=["-ffp-contract=off"]),
     cpp("test_ngram_nvme_cpu", flags=PTHREAD),
     cpp("test_nvme_prefix_cache_cpu", flags=PTHREAD),
+    cpp("test_nvme_idle_persist_cpu", flags=PTHREAD),
     cpp("test_ple_simd_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"], flags=PTHREAD,
         env_runs=[{}, {"XE_PLE_SCALAR": "1"}]),
     cpp("test_prefill_abort_gate_cpu"),
