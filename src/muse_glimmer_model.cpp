@@ -1577,12 +1577,15 @@ struct MuseGlimmerModel::Impl {
         // the binding wire format. The INT8 BCS pack is align16(rows*H) int8 bytes
         // + rows*4 per-row float scales (6660 * rows for H = 6656, ~half of
         // tp_slot_bytes), so max(tp_slot_bytes, pack_b_full) == tp_slot_bytes for
-        // every standard prefill_chunk_cap (64..2048, all exact 64 KiB multiples).
-        // The 64 KiB round-up is pure CCS tail headroom (intel-xpu gotchas:
-        // exact-sized dynamic buffers trigger intermittent `EngineClass: 5 ccs`
-        // page faults when the write length lands within ~a page of a GPU page
-        // boundary), and the fail-closed check below guards any future format
-        // that outgrows the slot.
+        // every row count. The 64 KiB round-up is pure CCS tail headroom
+        // (intel-xpu gotchas: exact-sized dynamic buffers trigger intermittent
+        // `EngineClass: 5 ccs` page faults when the write length lands within
+        // ~a page of a GPU page boundary). It is NOT a no-op: the default caps
+        // (2048/4096) happen to be exact 64 KiB multiples, but
+        // XE_MG_PREFILL_CHUNK accepts any 64..4096, and a non-multiple cap
+        // (e.g. 1000 rows -> 13,312,000 bytes) would otherwise leave the slot
+        // tail unpadded. The fail-closed check in tp2_allreduce_inplace guards
+        // any future format that outgrows the slot.
         const size_t pack_b_full = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 15ULL) & ~15ULL) +
                                     (size_t)tp_max_rows * sizeof(float);
         tp_epoch_bytes = ((std::max(tp_slot_bytes, pack_b_full) + (64ULL << 10) - 1) & ~((64ULL << 10) - 1));
@@ -1591,9 +1594,7 @@ struct MuseGlimmerModel::Impl {
         tp_recv_dev[1] = static_cast<uint8_t*>(recv_slab) + tp_epoch_bytes;
         void* host_slab = nullptr;
         if (opt.tp_peer->p2p) {
-            const size_t pack_b = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 15ULL) & ~15ULL) +
-                                  (size_t)tp_max_rows * sizeof(float);
-            tp_pack_local_dev = rt->alloc_device_peer(pack_b, 4096);
+            tp_pack_local_dev = rt->alloc_device_peer(pack_b_full, 4096);
             tp_flags_dev      = rt->alloc_device_peer(64, 64);
             tp_sync_dev       = rt->alloc_device_peer(256, 64);
             tp_peer_bufs_dev  = rt->alloc_device_peer(2 * sizeof(uint64_t), 64);
@@ -1678,10 +1679,11 @@ struct MuseGlimmerModel::Impl {
                     const size_t packed_bytes = ((((size_t)nr * (size_t)D) + 15ULL) & ~15ULL) +
                                                 (size_t)nr * sizeof(float);
                     // Fail-closed (contracts §3): the packed shard must fit the epoch slot.
-                    // A sizing mismatch here used to manifest as a wild CCS write ->
-                    // ZE_RESULT_ERROR_DEVICE_LOST (0x70000001); assert instead so it throws clean.
+                    // A sizing mismatch here would manifest as a wild CCS write ->
+                    // ZE_RESULT_ERROR_DEVICE_LOST (0x70000001); throw clean instead.
                     // (The observed crash was the non-P2P host_slab / tp_peer_host stride
-                    // mismatch fixed in init_tp2_buffers; this guard covers the P2P pack.)
+                    // mismatch fixed in init_tp2_buffers; this guard covers the P2P pack,
+                    // which is ~half of tp_slot_bytes and cannot overflow the slot today.)
                     if (packed_bytes > tp_epoch_bytes) {
                         throw std::runtime_error("Fail-closed: TP i8 pack exceeds epoch slot (" +
                                                  std::to_string(packed_bytes) + " > " + std::to_string(tp_epoch_bytes) + ")");
