@@ -466,6 +466,11 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_NC_TP_NO_SLOT_MTP` | NemoChonk `--tp 2` with `--max-concurrent >= 2`: `1` turns off the batched MTP draft of shared steps |
 | `XE_NC_PROFILE_STEPS` | NemoChonk `--moe-hot-profile`: decode steps between two saves of the expert counts (default `2000`) |
 | `XE_NC_STEP_PROF=1` | NemoChonk: one stderr line per decode step with wall time, experts read from RAM and transfer wait |
+| `XE_NC_NO_BLOCKMAX_TOPK`, `XE_NC_NO_DECODE_BM_TOPK` | NemoChonk diagnostic rollback: `1` disables the exact 2-stage block-max radix top-K on long-context prefill (`seq_len > 8 * topk`) or replay-safe `128-GRF` decode (`nc_dsa_topk_blockmax{,_dec}`) |
+| `XE_NC_NO_FP8_ATTN_V2`, `XE_NC_NO_TP_IDX_SHARD` | NemoChonk diagnostic rollback: `1` disables the `> 80K` direct-FP8 8-SG MQA prefill kernel (`nc_dsa_mqa_attn_fp8_xmx_prefill_v2`) or `50/50` `--tp 2` indexer sharding above `seq_len > 8 * topk` |
+| `XE_NC_NO_CHUNK6144`, `XE_NC_NO_WY_L2_SLICE` | NemoChonk diagnostic rollback: `1` caps resident prefill chunks at `4096` instead of `6144` or disables `512`-row L2 slicing in GDP WY prefill |
+| `XE_NC_NO_X3_RAW_PRE`, `XE_NC_SYNC_BCS_DECODE` | NemoChonk EXL3 / 3-tier diagnostic rollback: `1` reverts EXL3 MoE prefill from `exl3_mul1_moe_pre_raw_t256_b*` (`nc_exl3_expert_rot_f16_asum`) to `k_x3_pre`, or restores per-wave host `sync()` instead of event-chained `finish_decode_waves` |
+| `XE_NC_EXACT_MTP_DRAFT`, `XE_NC_MINP_MARGIN` | NemoChonk speculative diagnostics: `XE_NC_EXACT_MTP_DRAFT=1` reads full MTP draft logits instead of skipping full-vocab D2H; `XE_NC_MINP_MARGIN` overrides the compact Min-P gather margin (default `6.0`) |
 | `XE_DFLASH_BATCH_PROPOSE`, `XE_MTP_BATCH_DRAFT` | Batched multi-slot drafting (default on) |
 | `XE_NO_TP2_SWARM`, `XE_EXPERIMENTAL_TP2_SWARM` | Resident Qwen4 `--dflash` with `--tp 2` and `--max-concurrent 2..16` is enabled by default (`XE_NO_TP2_SWARM=1` or `XE_EXPERIMENTAL_TP2_SWARM=0` disables it; not with expert caching or `--loop`). Draft rows share the decode batch with the busy slots |
 | `XE_GLM5_PP_HOST_BOUNCE` | `1`: force pinned-host relay for GLM-5.3 `--pp 2` small-row activation handoffs instead of direct P2P copy (diagnostic rollback) |

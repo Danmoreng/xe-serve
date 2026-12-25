@@ -226,6 +226,9 @@ public:
     void dflash_sampling(float temperature, float min_p);
     void dflash_commit(int pos, int count);
     int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);
+    void dflash_predict_candidates(int anchor, int pos, int k, std::vector<NemoChonkTopKRow>& out_candidates);
+    NcDFlashTree dflash_propose_from_candidates(int anchor, int k, const std::vector<NemoChonkTopKRow>& candidates,
+                                                bool branch, float temperature, const NcDFlashDraw& draw = {});
     NcDFlashTree dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
                              const NcDFlashDraw& draw = {});
     void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows);
@@ -351,17 +354,13 @@ public:
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }
     bool has_dflash() const;
-    void dflash_sampling(float temperature, float min_p) { stages_[0]->dflash_sampling(temperature, min_p); }
+    void dflash_sampling(float temperature, float min_p);
     void dflash_commit(int pos, int count);
     int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);
     NcDFlashTree dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
-                             const NcDFlashDraw& draw = {}) {
-        return stages_[0]->dflash_plan(anchor, pos, k, branch, temperature, draw);
-    }
-    void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows) {
-        stages_[0]->tree_forward(anchor, pos, plan, rows);
-    }
-    void tree_commit(int pos, const NcDFlashTree& plan, int last) { stages_[0]->tree_commit(pos, plan, last); }
+                             const NcDFlashDraw& draw = {});
+    void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows);
+    void tree_commit(int pos, const NcDFlashTree& plan, int last);
     bool has_mtp() const;
     int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const NemoChonkModel::MtpSampleFn& sample_fn,
