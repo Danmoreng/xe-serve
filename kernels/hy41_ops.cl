@@ -235,8 +235,148 @@ kernel void hy41_ihc_head_bf16(const global ushort* streams,
     const global ushort* sr = streams + (size_t)row * (size_t)flat_dim;
 
     local float part_sq[8];
-    local float part[8];
+    local float part[4][8];
     local float pre_w[8];
+
+    if ((H & 7) == 0 && hc_mult > 0 && hc_mult <= 4) {
+        const int flat_vec = flat_dim >> 3;
+        const global uint4* sr4 = (const global uint4*)sr;
+        float sq = 0.0f;
+        float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+        for (int v = lid; v < flat_vec; v += 128) {
+            const uint4 u = sr4[v];
+            const float f0 = as_float(u.s0 << 16);
+            const float f1 = as_float(u.s0 & 0xFFFF0000u);
+            const float f2 = as_float(u.s1 << 16);
+            const float f3 = as_float(u.s1 & 0xFFFF0000u);
+            const float f4 = as_float(u.s2 << 16);
+            const float f5 = as_float(u.s2 & 0xFFFF0000u);
+            const float f6 = as_float(u.s3 << 16);
+            const float f7 = as_float(u.s3 & 0xFFFF0000u);
+            sq = fma(f0, f0, sq); sq = fma(f1, f1, sq);
+            sq = fma(f2, f2, sq); sq = fma(f3, f3, sq);
+            sq = fma(f4, f4, sq); sq = fma(f5, f5, sq);
+            sq = fma(f6, f6, sq); sq = fma(f7, f7, sq);
+
+            const size_t fn_v2 = (size_t)v * 2u;
+            {
+                const global float4* fn4 = (const global float4*)hc_fn + fn_v2;
+                const float4 a = fn4[0]; const float4 b = fn4[1];
+                dot0 = fma(f0, a.s0, dot0); dot0 = fma(f1, a.s1, dot0);
+                dot0 = fma(f2, a.s2, dot0); dot0 = fma(f3, a.s3, dot0);
+                dot0 = fma(f4, b.s0, dot0); dot0 = fma(f5, b.s1, dot0);
+                dot0 = fma(f6, b.s2, dot0); dot0 = fma(f7, b.s3, dot0);
+            }
+            if (hc_mult > 1) {
+                const global float4* fn4 = (const global float4*)(hc_fn + (size_t)flat_dim) + fn_v2;
+                const float4 a = fn4[0]; const float4 b = fn4[1];
+                dot1 = fma(f0, a.s0, dot1); dot1 = fma(f1, a.s1, dot1);
+                dot1 = fma(f2, a.s2, dot1); dot1 = fma(f3, a.s3, dot1);
+                dot1 = fma(f4, b.s0, dot1); dot1 = fma(f5, b.s1, dot1);
+                dot1 = fma(f6, b.s2, dot1); dot1 = fma(f7, b.s3, dot1);
+            }
+            if (hc_mult > 2) {
+                const global float4* fn4 = (const global float4*)(hc_fn + (size_t)2u * (size_t)flat_dim) + fn_v2;
+                const float4 a = fn4[0]; const float4 b = fn4[1];
+                dot2 = fma(f0, a.s0, dot2); dot2 = fma(f1, a.s1, dot2);
+                dot2 = fma(f2, a.s2, dot2); dot2 = fma(f3, a.s3, dot2);
+                dot2 = fma(f4, b.s0, dot2); dot2 = fma(f5, b.s1, dot2);
+                dot2 = fma(f6, b.s2, dot2); dot2 = fma(f7, b.s3, dot2);
+            }
+            if (hc_mult > 3) {
+                const global float4* fn4 = (const global float4*)(hc_fn + (size_t)3u * (size_t)flat_dim) + fn_v2;
+                const float4 a = fn4[0]; const float4 b = fn4[1];
+                dot3 = fma(f0, a.s0, dot3); dot3 = fma(f1, a.s1, dot3);
+                dot3 = fma(f2, a.s2, dot3); dot3 = fma(f3, a.s3, dot3);
+                dot3 = fma(f4, b.s0, dot3); dot3 = fma(f5, b.s1, dot3);
+                dot3 = fma(f6, b.s2, dot3); dot3 = fma(f7, b.s3, dot3);
+            }
+        }
+        sq = sub_group_reduce_add(sq);
+        dot0 = sub_group_reduce_add(dot0);
+        dot1 = sub_group_reduce_add(dot1);
+        dot2 = sub_group_reduce_add(dot2);
+        dot3 = sub_group_reduce_add(dot3);
+        if (lane == 0) {
+            part_sq[sg] = sq;
+            part[0][sg] = dot0;
+            part[1][sg] = dot1;
+            part[2][sg] = dot2;
+            part[3][sg] = dot3;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0 && lane < 4) {
+            float sq_tot = 0.0f;
+            float dtot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sq_tot += part_sq[i];
+                dtot += part[lane][i];
+            }
+            if (lane < hc_mult) {
+                const float r = rsqrt(sq_tot / (float)flat_dim + norm_eps);
+                pre_w[lane] = sigmoid_f((dtot * r) * hc_scale[0] + hc_base[lane]) + hc_eps;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const float pw0 = pre_w[0];
+        const float pw1 = (hc_mult > 1) ? pre_w[1] : 0.0f;
+        const float pw2 = (hc_mult > 2) ? pre_w[2] : 0.0f;
+        const float pw3 = (hc_mult > 3) ? pre_w[3] : 0.0f;
+        const int n_vec = H >> 3;
+        global uint4* yr4 = (global uint4*)(out + (size_t)row * (size_t)H);
+        for (int v = lid; v < n_vec; v += 128) {
+            float acc[8];
+            const uint4 u0 = sr4[v];
+            acc[0] = pw0 * as_float(u0.s0 << 16);
+            acc[1] = pw0 * as_float(u0.s0 & 0xFFFF0000u);
+            acc[2] = pw0 * as_float(u0.s1 << 16);
+            acc[3] = pw0 * as_float(u0.s1 & 0xFFFF0000u);
+            acc[4] = pw0 * as_float(u0.s2 << 16);
+            acc[5] = pw0 * as_float(u0.s2 & 0xFFFF0000u);
+            acc[6] = pw0 * as_float(u0.s3 << 16);
+            acc[7] = pw0 * as_float(u0.s3 & 0xFFFF0000u);
+            if (hc_mult > 1) {
+                const uint4 u1 = sr4[(size_t)n_vec + (size_t)v];
+                acc[0] = fma(pw1, as_float(u1.s0 << 16), acc[0]);
+                acc[1] = fma(pw1, as_float(u1.s0 & 0xFFFF0000u), acc[1]);
+                acc[2] = fma(pw1, as_float(u1.s1 << 16), acc[2]);
+                acc[3] = fma(pw1, as_float(u1.s1 & 0xFFFF0000u), acc[3]);
+                acc[4] = fma(pw1, as_float(u1.s2 << 16), acc[4]);
+                acc[5] = fma(pw1, as_float(u1.s2 & 0xFFFF0000u), acc[5]);
+                acc[6] = fma(pw1, as_float(u1.s3 << 16), acc[6]);
+                acc[7] = fma(pw1, as_float(u1.s3 & 0xFFFF0000u), acc[7]);
+            }
+            if (hc_mult > 2) {
+                const uint4 u2 = sr4[(size_t)(2 * n_vec) + (size_t)v];
+                acc[0] = fma(pw2, as_float(u2.s0 << 16), acc[0]);
+                acc[1] = fma(pw2, as_float(u2.s0 & 0xFFFF0000u), acc[1]);
+                acc[2] = fma(pw2, as_float(u2.s1 << 16), acc[2]);
+                acc[3] = fma(pw2, as_float(u2.s1 & 0xFFFF0000u), acc[3]);
+                acc[4] = fma(pw2, as_float(u2.s2 << 16), acc[4]);
+                acc[5] = fma(pw2, as_float(u2.s2 & 0xFFFF0000u), acc[5]);
+                acc[6] = fma(pw2, as_float(u2.s3 << 16), acc[6]);
+                acc[7] = fma(pw2, as_float(u2.s3 & 0xFFFF0000u), acc[7]);
+            }
+            if (hc_mult > 3) {
+                const uint4 u3 = sr4[(size_t)(3 * n_vec) + (size_t)v];
+                acc[0] = fma(pw3, as_float(u3.s0 << 16), acc[0]);
+                acc[1] = fma(pw3, as_float(u3.s0 & 0xFFFF0000u), acc[1]);
+                acc[2] = fma(pw3, as_float(u3.s1 << 16), acc[2]);
+                acc[3] = fma(pw3, as_float(u3.s1 & 0xFFFF0000u), acc[3]);
+                acc[4] = fma(pw3, as_float(u3.s2 << 16), acc[4]);
+                acc[5] = fma(pw3, as_float(u3.s2 & 0xFFFF0000u), acc[5]);
+                acc[6] = fma(pw3, as_float(u3.s3 << 16), acc[6]);
+                acc[7] = fma(pw3, as_float(u3.s3 & 0xFFFF0000u), acc[7]);
+            }
+            yr4[v] = (uint4)((uint)f2bf(acc[0]) | ((uint)f2bf(acc[1]) << 16),
+                             (uint)f2bf(acc[2]) | ((uint)f2bf(acc[3]) << 16),
+                             (uint)f2bf(acc[4]) | ((uint)f2bf(acc[5]) << 16),
+                             (uint)f2bf(acc[6]) | ((uint)f2bf(acc[7]) << 16));
+        }
+        return;
+    }
 
     float sq = 0.0f;
     float dot[4];
@@ -257,11 +397,11 @@ kernel void hy41_ihc_head_bf16(const global ushort* streams,
 
     for (int k = 0; k < hc_mult; ++k) {
         float d = sub_group_reduce_add(dot[k]);
-        if (lane == 0) part[sg] = d;
+        if (lane == 0) part[0][sg] = d;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (lid == 0) {
             float dtot = 0.0f;
-            for (int i = 0; i < 8; ++i) dtot += part[i];
+            for (int i = 0; i < 8; ++i) dtot += part[0][i];
             pre_w[k] = sigmoid_f((dtot * r) * hc_scale[0] + hc_base[k]) + hc_eps;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -810,21 +950,70 @@ kernel void hy41_mla_out_gate_bf16(const global ushort* out_latent,
     const global ushort* ol = out_latent + (size_t)mh * (size_t)kv_lora;
     const global ushort* wv = kv_b_weight + ((size_t)h * (size_t)(nope_dim + v_dim) + (size_t)(nope_dim + v)) * (size_t)kv_lora;
     float acc = 0.0f;
-    int c = 0;
-    for (; c + 127 < kv_lora; c += 128) {
-        const ushort8 ov = intel_sub_group_block_read_us8(ol + c);
-        const ushort8 w8 = intel_sub_group_block_read_us8(wv + c);
-        acc = fma(bf2f(ov.s0), bf2f(w8.s0), acc);
-        acc = fma(bf2f(ov.s1), bf2f(w8.s1), acc);
-        acc = fma(bf2f(ov.s2), bf2f(w8.s2), acc);
-        acc = fma(bf2f(ov.s3), bf2f(w8.s3), acc);
-        acc = fma(bf2f(ov.s4), bf2f(w8.s4), acc);
-        acc = fma(bf2f(ov.s5), bf2f(w8.s5), acc);
-        acc = fma(bf2f(ov.s6), bf2f(w8.s6), acc);
-        acc = fma(bf2f(ov.s7), bf2f(w8.s7), acc);
-    }
-    for (int ci = c + lane; ci < kv_lora; ci += SG) {
-        acc = fma(bf2f(ol[ci]), bf2f(wv[ci]), acc);
+    if (kv_lora == 512) {
+        const ushort8 ov0 = intel_sub_group_block_read_us8(ol + 0);
+        const ushort8 w0  = intel_sub_group_block_read_us8(wv + 0);
+        const ushort8 ov1 = intel_sub_group_block_read_us8(ol + 128);
+        const ushort8 w1  = intel_sub_group_block_read_us8(wv + 128);
+
+        acc = fma(bf2f(ov0.s0), bf2f(w0.s0), acc);
+        acc = fma(bf2f(ov0.s1), bf2f(w0.s1), acc);
+        acc = fma(bf2f(ov0.s2), bf2f(w0.s2), acc);
+        acc = fma(bf2f(ov0.s3), bf2f(w0.s3), acc);
+        acc = fma(bf2f(ov0.s4), bf2f(w0.s4), acc);
+        acc = fma(bf2f(ov0.s5), bf2f(w0.s5), acc);
+        acc = fma(bf2f(ov0.s6), bf2f(w0.s6), acc);
+        acc = fma(bf2f(ov0.s7), bf2f(w0.s7), acc);
+
+        const ushort8 ov2 = intel_sub_group_block_read_us8(ol + 256);
+        const ushort8 w2  = intel_sub_group_block_read_us8(wv + 256);
+
+        acc = fma(bf2f(ov1.s0), bf2f(w1.s0), acc);
+        acc = fma(bf2f(ov1.s1), bf2f(w1.s1), acc);
+        acc = fma(bf2f(ov1.s2), bf2f(w1.s2), acc);
+        acc = fma(bf2f(ov1.s3), bf2f(w1.s3), acc);
+        acc = fma(bf2f(ov1.s4), bf2f(w1.s4), acc);
+        acc = fma(bf2f(ov1.s5), bf2f(w1.s5), acc);
+        acc = fma(bf2f(ov1.s6), bf2f(w1.s6), acc);
+        acc = fma(bf2f(ov1.s7), bf2f(w1.s7), acc);
+
+        const ushort8 ov3 = intel_sub_group_block_read_us8(ol + 384);
+        const ushort8 w3  = intel_sub_group_block_read_us8(wv + 384);
+
+        acc = fma(bf2f(ov2.s0), bf2f(w2.s0), acc);
+        acc = fma(bf2f(ov2.s1), bf2f(w2.s1), acc);
+        acc = fma(bf2f(ov2.s2), bf2f(w2.s2), acc);
+        acc = fma(bf2f(ov2.s3), bf2f(w2.s3), acc);
+        acc = fma(bf2f(ov2.s4), bf2f(w2.s4), acc);
+        acc = fma(bf2f(ov2.s5), bf2f(w2.s5), acc);
+        acc = fma(bf2f(ov2.s6), bf2f(w2.s6), acc);
+        acc = fma(bf2f(ov2.s7), bf2f(w2.s7), acc);
+
+        acc = fma(bf2f(ov3.s0), bf2f(w3.s0), acc);
+        acc = fma(bf2f(ov3.s1), bf2f(w3.s1), acc);
+        acc = fma(bf2f(ov3.s2), bf2f(w3.s2), acc);
+        acc = fma(bf2f(ov3.s3), bf2f(w3.s3), acc);
+        acc = fma(bf2f(ov3.s4), bf2f(w3.s4), acc);
+        acc = fma(bf2f(ov3.s5), bf2f(w3.s5), acc);
+        acc = fma(bf2f(ov3.s6), bf2f(w3.s6), acc);
+        acc = fma(bf2f(ov3.s7), bf2f(w3.s7), acc);
+    } else {
+        int c = 0;
+        for (; c + 127 < kv_lora; c += 128) {
+            const ushort8 ov = intel_sub_group_block_read_us8(ol + c);
+            const ushort8 w8 = intel_sub_group_block_read_us8(wv + c);
+            acc = fma(bf2f(ov.s0), bf2f(w8.s0), acc);
+            acc = fma(bf2f(ov.s1), bf2f(w8.s1), acc);
+            acc = fma(bf2f(ov.s2), bf2f(w8.s2), acc);
+            acc = fma(bf2f(ov.s3), bf2f(w8.s3), acc);
+            acc = fma(bf2f(ov.s4), bf2f(w8.s4), acc);
+            acc = fma(bf2f(ov.s5), bf2f(w8.s5), acc);
+            acc = fma(bf2f(ov.s6), bf2f(w8.s6), acc);
+            acc = fma(bf2f(ov.s7), bf2f(w8.s7), acc);
+        }
+        for (int ci = c + lane; ci < kv_lora; ci += SG) {
+            acc = fma(bf2f(ol[ci]), bf2f(wv[ci]), acc);
+        }
     }
     acc = sub_group_reduce_add(acc);
     if (lane == 0) {

@@ -299,6 +299,11 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     mod_hy41_128_ = l0_.load_module(kernel_dir, "hy41_ops_decode128");
     mod_hy41_xmx_ = l0_.load_module(kernel_dir, "hy41_xmx_ops");
     try {
+        mod_hy41_xmx_128_ = l0_.load_module(kernel_dir, "hy41_xmx_ops_decode128");
+    } catch (...) {
+        mod_hy41_xmx_128_ = mod_hy41_xmx_;
+    }
+    try {
         mod_glm5_ = l0_.load_module(kernel_dir, "glm5_next_ops_decode128");
     } catch (...) {
         mod_glm5_ = l0_.load_module(kernel_dir, "glm5_next_ops");
@@ -317,7 +322,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
         }
     }
 
-    // All 18 DFly2.1 kernels in hy41_dfly_ops.cl
+    // All 19 DFly2.1 kernels in hy41_dfly_ops.cl
     k_embed_block_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_embed_block_bf16");
     k_fuse012_prep_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fuse012_prep_bf16");
     k_fuse012_apply_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fuse012_apply_bf16");
@@ -329,6 +334,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_dfly_fp8_lm_head_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fp8_lm_head_f32");
     k_dfly_fp8_linear_mr_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fp8_linear_mr_bf16");
     k_dfly_fp8_lm_head_mr_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_fp8_lm_head_mr_f32");
+    k_dfly_fp8_xmx_m8_ = l0_.try_get_kernel(mod_dfly_, "hy41_dfly_fp8_xmx_m8_bf16");
     k_argmax_val_s2_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_argmax_val_s2_f32");
     k_verify_from_argmax_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_verify_from_argmax");
     k_build_idx_table_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_build_idx_table");
@@ -347,6 +353,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_mla_attn_g8_reduce_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_reduce_bf16");
     k_mla_out_gate_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_out_gate_bf16");
     k_mla_out_gate_xmx_ = l0_.try_get_kernel(mod_hy41_xmx_, "hy41_mla_out_gate_xmx_bf16");
+    k_mla_out_gate_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_mla_out_gate_xmx_m8_bf16");
     k_fp8_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_fp8_b128_linear_bf16");
     k_fp8_xmx_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16");
     k_bf16_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_linear_bf16");
@@ -799,7 +806,7 @@ void Hy41DflyDrafter::alloc_scratch() {
     d_lc_act_ = alloc_dev((size_t)cfg_.dfly.logit_correction_intermediate_size * sizeof(uint16_t));
     d_lc_low_ = alloc_dev((size_t)cfg_.dfly.logit_correction_rank * sizeof(uint16_t));
 
-    const size_t full_wg = (size_t)((cfg_.vocab_size + 1023) / 1024);
+    const size_t full_wg = (size_t)((cfg_.vocab_size + 255) / 256);
     const size_t wg_elems = std::max<size_t>(4096u, (size_t)kMaxVerifyRows * full_wg);
     d_wg_max_val_ = alloc_dev(wg_elems * sizeof(float));
     d_wg_max_idx_ = alloc_dev(wg_elems * sizeof(int32_t));
@@ -818,12 +825,19 @@ void Hy41DflyDrafter::alloc_scratch() {
 }
 
 void Hy41DflyDrafter::launch_linear(const Hy41DflyLinear& lin, void* x, void* y, int M) {
+    static const bool no_dfly_xmx_m8 = env_flag_on("XE_HY41_NO_DFLY_XMX_M8");
     if (lin.is_fp8) {
         if (M > 16 && lin.scale_f32) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;
             l0_.launch(k_fp8_xmx_, gx, gy, 1, 128, 1, 1,
+                       x, lin.w, lin.scale_f32, y, M, lin.N, lin.K, out_f32);
+        } else if (M >= 4 && lin.scale_f32 && k_dfly_fp8_xmx_m8_ != nullptr && !no_dfly_xmx_m8) {
+            const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
+            const uint32_t gy = (uint32_t)((M + 7) / 8);
+            const int out_f32 = 0;
+            l0_.launch(k_dfly_fp8_xmx_m8_, gx, gy, 1, 64, 1, 1,
                        x, lin.w, lin.scale_f32, y, M, lin.N, lin.K, out_f32);
         } else if (M > 1) {
             const uint32_t gx = (uint32_t)((lin.N + 7) / 8);
@@ -836,7 +850,7 @@ void Hy41DflyDrafter::launch_linear(const Hy41DflyLinear& lin, void* x, void* y,
                        x, lin.w, lin.scale, y, M, lin.N, lin.K);
         }
     } else {
-        if (M > 16) {
+        if (M > 16 && (lin.K & 31) == 0) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             l0_.launch(k_bf16_xmx_, gx, gy, 1, 64, 1, 1,
@@ -945,7 +959,20 @@ void Hy41DflyDrafter::run_layer(int layer_idx,
 
     const int zero_nope_dim = 0;
     static const bool no_dfly_xmx = env_flag_on("XE_HY41_NO_DFLY_XMX");
-    if (B >= 4 && k_mla_out_gate_xmx_ != nullptr && !no_dfly_xmx) {
+    static const bool no_mla_out_xmx_m8 = env_flag_on("XE_HY41_NO_MLA_OUT_XMX_M8");
+    if (B > 16 && k_mla_out_gate_xmx_ != nullptr && !no_dfly_xmx) {
+        l0_.launch(k_mla_out_gate_xmx_,
+                   (uint32_t)((cfg_.v_head_dim + 63) / 64), (uint32_t)((B + 31) / 32), (uint32_t)n_heads,
+                   128, 1, 1,
+                   d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
+                   B, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
+    } else if (B >= 4 && k_mla_out_gate_xmx_m8_ != nullptr && !no_dfly_xmx && !no_mla_out_xmx_m8) {
+        l0_.launch(k_mla_out_gate_xmx_m8_,
+                   (uint32_t)((cfg_.v_head_dim + 31) / 32), (uint32_t)((B + 7) / 8), (uint32_t)n_heads,
+                   32, 1, 1,
+                   d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
+                   B, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
+    } else if (B >= 4 && k_mla_out_gate_xmx_ != nullptr && !no_dfly_xmx) {
         l0_.launch(k_mla_out_gate_xmx_,
                    (uint32_t)((cfg_.v_head_dim + 63) / 64), (uint32_t)((B + 31) / 32), (uint32_t)n_heads,
                    128, 1, 1,
@@ -1034,12 +1061,21 @@ void Hy41DflyDrafter::enqueue_backbone_and_lm_head(int B,
     // 5. Batched lm_head over draft slots -> d_base_logits_ [n_drafts, local_vocab_] FP32.
     const int row_base = cfg_.dfly.sample_from_anchor ? 0 : 1;
     void* draft_hidden_base = static_cast<uint16_t*>(d_norm_) + (size_t)row_base * (size_t)H;
+    static const bool no_dfly_xmx_m8 = env_flag_on("XE_HY41_NO_DFLY_XMX_M8");
     if (dfly_lm_head_.w) {
         if (dfly_lm_head_.is_fp8 && n_drafts > 16 && dfly_lm_head_.scale_f32) {
             const uint32_t gx = (uint32_t)((V + 63) / 64);
             const uint32_t gy = (uint32_t)((n_drafts + 31) / 32);
             const int out_f32 = 1;
             l0_.launch(k_fp8_xmx_, gx, gy, 1, 128, 1, 1,
+                       draft_hidden_base, dfly_lm_head_.w, dfly_lm_head_.scale_f32, d_base_logits_,
+                       n_drafts, V, H, out_f32);
+        } else if (dfly_lm_head_.is_fp8 && n_drafts >= 4 && dfly_lm_head_.scale_f32 &&
+                   k_dfly_fp8_xmx_m8_ != nullptr && !no_dfly_xmx_m8) {
+            const uint32_t gx = (uint32_t)((V + 63) / 64);
+            const uint32_t gy = (uint32_t)((n_drafts + 7) / 8);
+            const int out_f32 = 1;
+            l0_.launch(k_dfly_fp8_xmx_m8_, gx, gy, 1, 64, 1, 1,
                        draft_hidden_base, dfly_lm_head_.w, dfly_lm_head_.scale_f32, d_base_logits_,
                        n_drafts, V, H, out_f32);
         } else if (dfly_lm_head_.is_fp8 && n_drafts > 1) {
@@ -1072,6 +1108,7 @@ void Hy41DflyDrafter::enqueue_logit_correction_tp1(int B, int n_drafts) {
     const float eps = cfg_.dfly.rms_norm_eps;
     const int row_base = cfg_.dfly.sample_from_anchor ? 0 : 1;
     const int n_wg = (V + 1023) / 1024;
+    const int n_wg_lc = (V + 255) / 256;
     const int lc_inter = cfg_.dfly.logit_correction_intermediate_size;
     const int lc_rank = cfg_.dfly.logit_correction_rank;
     const bool use_lc = cfg_.dfly.enable_logit_correction && (lc_out_proj_.w_packed != nullptr);
@@ -1091,13 +1128,13 @@ void Hy41DflyDrafter::enqueue_logit_correction_tp1(int B, int n_drafts) {
                 : static_cast<void*>(static_cast<int32_t*>(d_draft_ids_) + (s - 1));
             l0_.launch(k_lc_prep_, 2, 1, 1, 128, 1, 1,
                        h_row, prev_ptr, embed_tokens_, lc_hidden_norm_, lc_embed_norm_, d_lc_cat_, H, eps);
-            l0_.launch(k_lc_gate_up_, (uint32_t)((lc_inter + 7) / 8), 1, 1, 128, 1, 1,
+            l0_.launch(k_lc_gate_up_, (uint32_t)((lc_inter + 7) / 8), 1, 1, 64, 1, 1,
                        d_lc_cat_, lc_gate_proj_.w_packed, lc_gate_proj_.w_scale,
                        lc_up_proj_.w_packed, lc_up_proj_.w_scale, d_lc_act_, lc_inter, 2 * H);
             l0_.launch(k_lc_down_, (uint32_t)((lc_rank + 1) / 2), 1, 1, 32, 1, 1,
                        d_lc_act_, lc_down_proj_.w_packed, lc_down_proj_.w_scale, d_lc_low_, lc_rank, lc_inter);
             if (use_fused_lc_argmax) {
-                l0_.launch(k_lc_out_add_argmax_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
+                l0_.launch(k_lc_out_add_argmax_s1_, (uint32_t)n_wg_lc, 1, 1, 128, 1, 1,
                            d_lc_low_, lc_out_proj_.w_packed, lc_out_proj_.w_scale, lc_slot_scale_,
                            base_row, d_wg_max_val_, d_wg_max_idx_, lc_slot, V, lc_rank);
                 did_s1 = true;
@@ -1113,8 +1150,9 @@ void Hy41DflyDrafter::enqueue_logit_correction_tp1(int B, int n_drafts) {
             l0_.launch(k_argmax_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
                        logits_for_argmax, d_wg_max_val_, d_wg_max_idx_, V, n_wg);
         }
+        const int s2_n_wg = did_s1 ? n_wg_lc : n_wg;
         l0_.launch(k_argmax_s2_, 1, 1, 1, 256, 1, 1,
-                   d_wg_max_val_, d_wg_max_idx_, dst_tok, n_wg);
+                   d_wg_max_val_, d_wg_max_idx_, dst_tok, s2_n_wg);
     }
 
     // Single 28-byte D2H into pinned Host USM (recordable inside L0 graph!)
@@ -1128,6 +1166,7 @@ void Hy41DflyDrafter::enqueue_logit_correction_tp2_p2p(int B, int n_drafts) {
     const float eps = cfg_.dfly.rms_norm_eps;
     const int row_base = cfg_.dfly.sample_from_anchor ? 0 : 1;
     const int n_wg = (V + 1023) / 1024;
+    const int n_wg_lc = (V + 255) / 256;
     const int lc_inter = cfg_.dfly.logit_correction_intermediate_size;
     const int lc_rank = cfg_.dfly.logit_correction_rank;
     const bool use_lc = cfg_.dfly.enable_logit_correction && (lc_out_proj_.w_packed != nullptr);
@@ -1148,13 +1187,13 @@ void Hy41DflyDrafter::enqueue_logit_correction_tp2_p2p(int B, int n_drafts) {
                 : static_cast<void*>(static_cast<int32_t*>(d_draft_ids_) + (s - 1));
             l0_.launch(k_lc_prep_, 2, 1, 1, 128, 1, 1,
                        h_row, prev_ptr, embed_tokens_, lc_hidden_norm_, lc_embed_norm_, d_lc_cat_, H, eps);
-            l0_.launch(k_lc_gate_up_, (uint32_t)((lc_inter + 7) / 8), 1, 1, 128, 1, 1,
+            l0_.launch(k_lc_gate_up_, (uint32_t)((lc_inter + 7) / 8), 1, 1, 64, 1, 1,
                        d_lc_cat_, lc_gate_proj_.w_packed, lc_gate_proj_.w_scale,
                        lc_up_proj_.w_packed, lc_up_proj_.w_scale, d_lc_act_, lc_inter, 2 * H);
             l0_.launch(k_lc_down_, (uint32_t)((lc_rank + 1) / 2), 1, 1, 32, 1, 1,
                        d_lc_act_, lc_down_proj_.w_packed, lc_down_proj_.w_scale, d_lc_low_, lc_rank, lc_inter);
             if (use_fused_lc_argmax) {
-                l0_.launch(k_lc_out_add_argmax_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
+                l0_.launch(k_lc_out_add_argmax_s1_, (uint32_t)n_wg_lc, 1, 1, 128, 1, 1,
                            d_lc_low_, lc_out_proj_.w_packed, lc_out_proj_.w_scale, lc_slot_scale_,
                            base_row, d_wg_max_val_, d_wg_max_idx_, lc_slot, V, lc_rank);
                 did_s1 = true;
@@ -1170,9 +1209,10 @@ void Hy41DflyDrafter::enqueue_logit_correction_tp2_p2p(int B, int n_drafts) {
             l0_.launch(k_argmax_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
                        logits_for_argmax, d_wg_max_val_, d_wg_max_idx_, V, n_wg);
         }
+        const int s2_n_wg = did_s1 ? n_wg_lc : n_wg;
         l0_.launch(k_tp2_argmax_p2p_, 1, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, st.peer_bufs_dev, st.peer_flags_dev, st.sync_dev,
-                   dst_tok, n_wg, vocab_offset_, tp_rank_, slot_stride_elems);
+                   dst_tok, s2_n_wg, vocab_offset_, tp_rank_, slot_stride_elems);
     }
 
     // Single 28-byte D2H into pinned Host USM (recordable inside L0 graph — zero host syncs!)
@@ -1186,6 +1226,7 @@ std::vector<int32_t> Hy41DflyDrafter::run_logit_correction_tp2(int B, int n_draf
     const float eps = cfg_.dfly.rms_norm_eps;
     const int row_base = cfg_.dfly.sample_from_anchor ? 0 : 1;
     const int n_wg = (V + 1023) / 1024;
+    const int n_wg_lc = (V + 255) / 256;
     const int lc_inter = cfg_.dfly.logit_correction_intermediate_size;
     const int lc_rank = cfg_.dfly.logit_correction_rank;
     const bool use_lc = cfg_.dfly.enable_logit_correction && (lc_out_proj_.w_packed != nullptr);
@@ -1214,13 +1255,13 @@ std::vector<int32_t> Hy41DflyDrafter::run_logit_correction_tp2(int B, int n_draf
             h_tp2_prev_tok_[0] = (s == 0) ? graph_cache_.meta()->tok_ids[0] : drafts[(size_t)(s - 1)];
             l0_.launch(k_lc_prep_, 2, 1, 1, 128, 1, 1,
                        h_row, h_tp2_prev_tok_, embed_tokens_, lc_hidden_norm_, lc_embed_norm_, d_lc_cat_, H, eps);
-            l0_.launch(k_lc_gate_up_, (uint32_t)((lc_inter + 7) / 8), 1, 1, 128, 1, 1,
+            l0_.launch(k_lc_gate_up_, (uint32_t)((lc_inter + 7) / 8), 1, 1, 64, 1, 1,
                        d_lc_cat_, lc_gate_proj_.w_packed, lc_gate_proj_.w_scale,
                        lc_up_proj_.w_packed, lc_up_proj_.w_scale, d_lc_act_, lc_inter, 2 * H);
             l0_.launch(k_lc_down_, (uint32_t)((lc_rank + 1) / 2), 1, 1, 32, 1, 1,
                        d_lc_act_, lc_down_proj_.w_packed, lc_down_proj_.w_scale, d_lc_low_, lc_rank, lc_inter);
             if (use_fused_lc_argmax) {
-                l0_.launch(k_lc_out_add_argmax_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
+                l0_.launch(k_lc_out_add_argmax_s1_, (uint32_t)n_wg_lc, 1, 1, 128, 1, 1,
                            d_lc_low_, lc_out_proj_.w_packed, lc_out_proj_.w_scale, lc_slot_scale_,
                            base_row, d_wg_max_val_, d_wg_max_idx_, lc_slot, V, lc_rank);
                 did_s1 = true;
@@ -1235,8 +1276,9 @@ std::vector<int32_t> Hy41DflyDrafter::run_logit_correction_tp2(int B, int n_draf
             l0_.launch(k_argmax_s1_, (uint32_t)n_wg, 1, 1, 256, 1, 1,
                        logits_for_argmax, d_wg_max_val_, d_wg_max_idx_, V, n_wg);
         }
+        const int s2_n_wg = did_s1 ? n_wg_lc : n_wg;
         l0_.launch(k_argmax_val_s2_, 1, 1, 1, 256, 1, 1,
-                   d_wg_max_val_, d_wg_max_idx_, d_verify_vals_, d_verify_preds_, n_wg, vocab_offset_);
+                   d_wg_max_val_, d_wg_max_idx_, d_verify_vals_, d_verify_preds_, s2_n_wg, vocab_offset_);
         l0_.d2h(h_argmax_vals_, d_verify_vals_, sizeof(float));
         l0_.d2h(h_argmax_ids_, d_verify_preds_, sizeof(int32_t));
         l0_.sync();

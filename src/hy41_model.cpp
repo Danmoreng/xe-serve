@@ -349,6 +349,8 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     // XMX prefill + runtime INT8 dense kernels
     k_i8_gemv_ = l0_.get_kernel(mod_hy41_xmx_128_, "hy41_i8_gemv_bf16");
     k_i8_lm_head_ = l0_.get_kernel(mod_hy41_xmx_128_, "hy41_i8_lm_head_f32");
+    k_i8_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_i8_xmx_m8_bf16");
+    k_mla_out_gate_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_mla_out_gate_xmx_m8_bf16");
     k_i8_xmx_ = l0_.get_kernel(mod_hy41_xmx_, "hy41_i8_xmx_gemm_bf16");
     k_moe_xmx32_gu_ = l0_.get_kernel(mod_hy41_xmx_, "hy41_xmx32x64_int4_g128_gu_swiglu");
     k_moe_xmx32_down_ = l0_.get_kernel(mod_hy41_xmx_, "hy41_xmx32x64_int4_g128_down_scatter");
@@ -2104,11 +2106,18 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
         void* bptr = lin.bias ? lin.bias : d_dummy_;
         const int is_g128 = (lin.i8_group_size == 128) ? 1 : 0;
         const int has_b = lin.bias ? 1 : 0;
+        static const bool no_i8_xmx_m8 = env_flag_on("XE_HY41_NO_I8_XMX_M8");
         if (M > 16) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;
             l0_.launch(k_i8_xmx_, gx, gy, 1, 128, 1, 1,
+                       x, lin.w, lin.scale_f32, bptr, y, M, lin.N, lin.K, is_g128, has_b, out_f32);
+        } else if (M >= 4 && lin.N >= 2048 && k_i8_xmx_m8_ != nullptr && !no_i8_xmx_m8) {
+            const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
+            const uint32_t gy = (uint32_t)((M + 7) / 8);
+            const int out_f32 = 0;
+            l0_.launch(k_i8_xmx_m8_, gx, gy, 1, 64, 1, 1,
                        x, lin.w, lin.scale_f32, bptr, y, M, lin.N, lin.K, is_g128, has_b, out_f32);
         } else {
             const uint32_t gx = (uint32_t)((lin.N + 7) / 8);
@@ -2116,7 +2125,7 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
                        x, lin.w, lin.scale_f32, bptr, y, M, lin.N, lin.K, is_g128, has_b);
         }
     } else {
-        if (M > 16 && !lin.bias) {
+        if (M > 16 && !lin.bias && (lin.K & 31) == 0) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             l0_.launch(k_bf16_xmx_, gx, gy, 1, 64, 1, 1,
@@ -2166,12 +2175,21 @@ void Hy41Engine::launch_lm_head(void* x, void* logits_out, int M) {
     }
     if (lm_head_i8_) {
         const int is_g128 = 1;
+        static const bool no_i8_xmx_m8 = env_flag_on("XE_HY41_NO_I8_XMX_M8");
         if (M > 16) {
             const uint32_t gx = (uint32_t)((V + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int has_b = 0;
             const int out_f32 = 1;
             l0_.launch(k_i8_xmx_, gx, gy, 1, 128, 1, 1,
+                       x, lm_head_i8_, lm_head_i8_scale_, d_dummy_, logits_out,
+                       M, V, H, is_g128, has_b, out_f32);
+        } else if (M >= 4 && k_i8_xmx_m8_ != nullptr && !no_i8_xmx_m8) {
+            const uint32_t gx = (uint32_t)((V + 63) / 64);
+            const uint32_t gy = (uint32_t)((M + 7) / 8);
+            const int has_b = 0;
+            const int out_f32 = 1;
+            l0_.launch(k_i8_xmx_m8_, gx, gy, 1, 64, 1, 1,
                        x, lm_head_i8_, lm_head_i8_scale_, d_dummy_, logits_out,
                        M, V, H, is_g128, has_b, out_f32);
         } else {
@@ -2532,7 +2550,20 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
     // 7. V up-projection (pure W_v with nope_dim=0) * sigmoid(gate) -> o_proj (+ optional TP=2 P2P AllReduce)
     const int zero_nope_dim = 0;
     static const bool no_mla_out_xmx = env_flag_on("XE_HY41_NO_MLA_OUT_XMX");
-    if (M > 16 || (!no_mla_out_xmx && M >= 4 && k_mla_out_gate_xmx_ != nullptr)) {
+    static const bool no_mla_out_xmx_m8 = env_flag_on("XE_HY41_NO_MLA_OUT_XMX_M8");
+    if (M > 16) {
+        l0_.launch(k_mla_out_gate_xmx_,
+                   (uint32_t)((cfg_.v_head_dim + 63) / 64), (uint32_t)((M + 31) / 32), (uint32_t)n_heads,
+                   128, 1, 1,
+                   d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
+                   M, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
+    } else if (!no_mla_out_xmx && !no_mla_out_xmx_m8 && M >= 4 && k_mla_out_gate_xmx_m8_ != nullptr) {
+        l0_.launch(k_mla_out_gate_xmx_m8_,
+                   (uint32_t)((cfg_.v_head_dim + 31) / 32), (uint32_t)((M + 7) / 8), (uint32_t)n_heads,
+                   32, 1, 1,
+                   d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
+                   M, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
+    } else if (!no_mla_out_xmx && M >= 4 && k_mla_out_gate_xmx_ != nullptr) {
         l0_.launch(k_mla_out_gate_xmx_,
                    (uint32_t)((cfg_.v_head_dim + 63) / 64), (uint32_t)((M + 31) / 32), (uint32_t)n_heads,
                    128, 1, 1,

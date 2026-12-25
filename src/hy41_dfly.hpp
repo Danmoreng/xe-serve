@@ -258,6 +258,7 @@ private:
     ze_module_handle_t mod_dfly_ = nullptr;
     ze_module_handle_t mod_hy41_128_ = nullptr;
     ze_module_handle_t mod_hy41_xmx_ = nullptr;
+    ze_module_handle_t mod_hy41_xmx_128_ = nullptr;
     ze_module_handle_t mod_glm5_ = nullptr;
     ze_module_handle_t mod_mg_ = nullptr;
     ze_module_handle_t mod_mg_128_ = nullptr;
@@ -274,6 +275,7 @@ private:
     ze_kernel_handle_t k_dfly_fp8_lm_head_ = nullptr;
     ze_kernel_handle_t k_dfly_fp8_linear_mr_ = nullptr;
     ze_kernel_handle_t k_dfly_fp8_lm_head_mr_ = nullptr;
+    ze_kernel_handle_t k_dfly_fp8_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_argmax_val_s2_ = nullptr;
     ze_kernel_handle_t k_tp2_argmax_p2p_ = nullptr;
     ze_kernel_handle_t k_verify_from_argmax_ = nullptr;
@@ -292,6 +294,7 @@ private:
     ze_kernel_handle_t k_mla_attn_g8_reduce_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_xmx_ = nullptr;
+    ze_kernel_handle_t k_mla_out_gate_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_fp8_linear_ = nullptr;
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_linear_ = nullptr;

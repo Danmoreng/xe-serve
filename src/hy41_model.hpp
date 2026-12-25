@@ -326,6 +326,7 @@ private:
     ze_kernel_handle_t k_mla_absorb_q_xmx_ = nullptr;
     ze_kernel_handle_t k_mla_attn_prefill_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_xmx_ = nullptr;
+    ze_kernel_handle_t k_mla_out_gate_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk_ = nullptr;
@@ -337,6 +338,7 @@ private:
     ze_kernel_handle_t k_i8_gemv_ = nullptr;
     ze_kernel_handle_t k_i8_lm_head_ = nullptr;
     ze_kernel_handle_t k_i8_xmx_ = nullptr;
+    ze_kernel_handle_t k_i8_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_lm_head_ = nullptr;
     ze_kernel_handle_t k_swiglu_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;

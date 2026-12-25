@@ -11,16 +11,18 @@
 // Targets: bmg_g21 / bmg_g31 / portable SPIR-V (0 B spill, zero FP64, max 128 WI/WG, SG=16 everywhere).
 //
 // Two GRF builds from one source:
-//   - hy41_xmx_ops_decode128 (-DHY41_XMX_DECODE128_ONLY): 2 lean 128-GRF decode kernels (0 B spill)
+//   - hy41_xmx_ops_decode128 (-DHY41_XMX_DECODE128_ONLY): 4 lean 128-GRF decode kernels (0 B spill)
 //       1. hy41_i8_gemv_bf16                  — High-MBU 128-GRF INT8 per-row/g128 GEMV (M=1..3)
 //       2. hy41_i8_lm_head_f32                — High-MBU 128-GRF INT8 per-row/g128 lm_head -> FP32 logits
-//   - hy41_xmx_ops (-cl-intel-256-GRF-per-thread): all 8 kernels (0 B spill)
-//       3. hy41_i8_xmx_gemm_bf16              — 32M x 64N 2D-swizzled XMX DPAS INT8 per-row/g128 GEMM
-//       4. hy41_xmx32x64_int4_g128_gu_swiglu  — 32M x 64N 2D-swizzled XMX DPAS INT4 g128 LatentMoE gate_up+SwiGLU
-//       5. hy41_xmx32x64_int4_g128_down_scatter — 32M x 64N 2D-swizzled XMX DPAS INT4 g128 LatentMoE down+scatter
-//       6. hy41_mla_absorb_q_xmx_bf16         — 32M x 64N XMX DPAS MLA W_k absorption + q_rot copy
-//       7. hy41_mla_out_gate_xmx_bf16         — 32M x 64N XMX DPAS MLA W_v up-projection + fused sigmoid gate
-//       8. hy41_mla_attn_prefill_bf16         — 8-head cooperative SLM + XMX DPAS MLA attention w/ learnable sink
+//       3. hy41_i8_xmx_m8_bf16                — Zero-SLM 128-GRF M<=8 XMX DPAS INT8 per-row/g128 GEMM
+//       4. hy41_mla_out_gate_xmx_m8_bf16      — Zero-SLM 128-GRF M<=8 XMX DPAS MLA W_v + sigmoid gate
+//   - hy41_xmx_ops (-cl-intel-256-GRF-per-thread): all 10 kernels (0 B spill)
+//       5. hy41_i8_xmx_gemm_bf16              — 32M x 64N 2D-swizzled XMX DPAS INT8 per-row/g128 GEMM
+//       6. hy41_xmx32x64_int4_g128_gu_swiglu  — 32M x 64N 2D-swizzled XMX DPAS INT4 g128 LatentMoE gate_up+SwiGLU
+//       7. hy41_xmx32x64_int4_g128_down_scatter — 32M x 64N 2D-swizzled XMX DPAS INT4 g128 LatentMoE down+scatter
+//       8. hy41_mla_absorb_q_xmx_bf16         — 32M x 64N XMX DPAS MLA W_k absorption + q_rot copy
+//       9. hy41_mla_out_gate_xmx_bf16         — 32M x 64N XMX DPAS MLA W_v up-projection + fused sigmoid gate
+//      10. hy41_mla_attn_prefill_bf16         — 8-head cooperative SLM + XMX DPAS MLA attention w/ learnable sink
 // ============================================================================================================
 
 #define HYX_SG 16
@@ -238,6 +240,254 @@ kernel void hy41_i8_lm_head_f32(
     }
 
     if (lane == 0) logits[(size_t)m * (size_t)N + (size_t)n] = acc;
+}
+
+// ============================================================================================================
+// 2b. Zero-SLM 128-GRF Xe2 XMX DPAS INT8 per-row / g128 GEMM tailored for M <= 8 (DFly verify M=4..16).
+//     Zero SLM, zero barriers, 100% active lanes, 32-byte/lane cache-line-paired INT8 loads + L1-hot
+//     intel_sub_group_block_read_us2 activation loads -> hardware BF16 DPAS (8M x 16N x 16K).
+//     Grid: (ceil(N / 64), ceil(M / 8), 1), Local: (64, 1, 1) (4 SGs x 16 cols = 64 cols/WG).
+// ============================================================================================================
+inline int8 hyx_unpack16_i8_to_bf16_b(uint4 wv) {
+    const char16 c = as_char16(wv);
+    return (int8)(
+        (int)(hyx_i8_to_bf16_bits(c.s0) | (hyx_i8_to_bf16_bits(c.s1) << 16)),
+        (int)(hyx_i8_to_bf16_bits(c.s2) | (hyx_i8_to_bf16_bits(c.s3) << 16)),
+        (int)(hyx_i8_to_bf16_bits(c.s4) | (hyx_i8_to_bf16_bits(c.s5) << 16)),
+        (int)(hyx_i8_to_bf16_bits(c.s6) | (hyx_i8_to_bf16_bits(c.s7) << 16)),
+        (int)(hyx_i8_to_bf16_bits(c.s8) | (hyx_i8_to_bf16_bits(c.s9) << 16)),
+        (int)(hyx_i8_to_bf16_bits(c.sa) | (hyx_i8_to_bf16_bits(c.sb) << 16)),
+        (int)(hyx_i8_to_bf16_bits(c.sc) | (hyx_i8_to_bf16_bits(c.sd) << 16)),
+        (int)(hyx_i8_to_bf16_bits(c.se) | (hyx_i8_to_bf16_bits(c.sf) << 16)));
+}
+
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(HYX_SG)))
+kernel void hy41_i8_xmx_m8_bf16(
+    const global ushort* restrict x,
+    const global char*   restrict w,
+    const global float*  restrict w_scale,
+    const global ushort* restrict bias,
+    global ushort*       restrict y,
+    const int M, const int N, const int K,
+    const int is_g128, const int has_bias, const int out_f32
+) {
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n_base = (int)get_group_id(0) << 6;
+    const int m0   = (int)get_group_id(1) << 3;
+    const int col  = n_base + (sg << 4) + lane;
+    if (n_base >= N || m0 >= M) return;
+
+    const int wcol = min(col, N - 1);
+    const int ksb  = (K + 127) >> 7;
+    const global char* wrow = w + (size_t)wcol * (size_t)K;
+    const global float* sc_row = is_g128 ? (w_scale + (size_t)wcol * (size_t)ksb) : (w_scale + (size_t)wcol);
+
+    const global ushort* x0 = x + (size_t)min(m0 + 0, M - 1) * (size_t)K;
+    const global ushort* x1 = x + (size_t)min(m0 + 1, M - 1) * (size_t)K;
+    const global ushort* x2 = x + (size_t)min(m0 + 2, M - 1) * (size_t)K;
+    const global ushort* x3 = x + (size_t)min(m0 + 3, M - 1) * (size_t)K;
+    const global ushort* x4 = x + (size_t)min(m0 + 4, M - 1) * (size_t)K;
+    const global ushort* x5 = x + (size_t)min(m0 + 5, M - 1) * (size_t)K;
+    const global ushort* x6 = x + (size_t)min(m0 + 6, M - 1) * (size_t)K;
+    const global ushort* x7 = x + (size_t)min(m0 + 7, M - 1) * (size_t)K;
+
+    float8 acc = (float8)(0.0f);
+
+    if ((K & 127) == 0) {
+        const global uint4* w4 = (const global uint4*)wrow;
+        for (int kb = 0; kb < ksb; ++kb) {
+            float8 blk = is_g128 ? (float8)(0.0f) : acc;
+            const int k_base = kb << 7;
+            const int w_base = kb << 3;
+            #pragma unroll 4
+            for (int ks = 0; ks < 4; ++ks) {
+                const int k0 = k_base + (ks << 5);
+                const uint4 wv0 = w4[w_base + (ks << 1) + 0];
+                const uint4 wv1 = w4[w_base + (ks << 1) + 1];
+
+                const ushort2 r0 = intel_sub_group_block_read_us2(x0 + k0);
+                const ushort2 r1 = intel_sub_group_block_read_us2(x1 + k0);
+                const ushort2 r2 = intel_sub_group_block_read_us2(x2 + k0);
+                const ushort2 r3 = intel_sub_group_block_read_us2(x3 + k0);
+                const ushort2 r4 = intel_sub_group_block_read_us2(x4 + k0);
+                const ushort2 r5 = intel_sub_group_block_read_us2(x5 + k0);
+                const ushort2 r6 = intel_sub_group_block_read_us2(x6 + k0);
+                const ushort2 r7 = intel_sub_group_block_read_us2(x7 + k0);
+
+                const short8 a0 = (short8)((short)r0.s0, (short)r1.s0, (short)r2.s0, (short)r3.s0,
+                                           (short)r4.s0, (short)r5.s0, (short)r6.s0, (short)r7.s0);
+                const int8 b0 = hyx_unpack16_i8_to_bf16_b(wv0);
+                blk = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, blk);
+
+                const short8 a1 = (short8)((short)r0.s1, (short)r1.s1, (short)r2.s1, (short)r3.s1,
+                                           (short)r4.s1, (short)r5.s1, (short)r6.s1, (short)r7.s1);
+                const int8 b1 = hyx_unpack16_i8_to_bf16_b(wv1);
+                blk = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, blk);
+            }
+            if (is_g128) {
+                acc = fma(blk, (float8)(sc_row[kb]), acc);
+            } else {
+                acc = blk;
+            }
+        }
+    } else {
+        for (int kb = 0; kb < ksb; ++kb) {
+            float8 blk = is_g128 ? (float8)(0.0f) : acc;
+            const int k_base = kb << 7;
+            for (int ks = 0; ks < 8; ++ks) {
+                const int k0 = k_base + (ks << 4);
+                if (k0 >= K) break;
+                const int kl = k0 + lane;
+                const short8 a = (kl < K)
+                    ? (short8)((short)x0[kl], (short)x1[kl], (short)x2[kl], (short)x3[kl],
+                               (short)x4[kl], (short)x5[kl], (short)x6[kl], (short)x7[kl])
+                    : (short8)(0);
+                uint bp[8];
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    const int kk = k0 + (p << 1);
+                    const uint lo = (kk < K) ? hyx_i8_to_bf16_bits(wrow[kk]) : 0u;
+                    const uint hi = (kk + 1 < K) ? hyx_i8_to_bf16_bits(wrow[kk + 1]) : 0u;
+                    bp[p] = lo | (hi << 16);
+                }
+                const int8 b = (int8)((int)bp[0], (int)bp[1], (int)bp[2], (int)bp[3],
+                                      (int)bp[4], (int)bp[5], (int)bp[6], (int)bp[7]);
+                blk = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, blk);
+            }
+            if (is_g128) {
+                acc = fma(blk, (float8)(sc_row[kb]), acc);
+            } else {
+                acc = blk;
+            }
+        }
+    }
+
+    if (!is_g128) acc *= (float8)(sc_row[0]);
+    if (has_bias) acc += (float8)(hyx_bf2f(bias[wcol]));
+
+    if (col < N) {
+        const float av[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
+        if (out_f32) {
+            global float* yf = (global float*)y;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (m0 + r < M) yf[(size_t)(m0 + r) * (size_t)N + (size_t)col] = av[r];
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (m0 + r < M) y[(size_t)(m0 + r) * (size_t)N + (size_t)col] = hyx_f2bf(av[r]);
+            }
+        }
+    }
+}
+
+// ============================================================================================================
+// 2c. Zero-SLM 128-GRF Xe2 XMX DPAS MLA W_v Up-Projection + Fused Sigmoid Gate tailored for M <= 8.
+//     Zero SLM, zero barriers, zero weight unpacking (64B full cache-line uint4 x 4 BF16 W_v reads/lane ->
+//     2x hardware BF16 DPAS per K=32 step!). Local=(32,1,1) (2 SGs x 16 cols = 32 cols/WG) -> 64 WGs on TP=2!
+//     Grid: (ceil(v_dim / 32), ceil(M / 8), n_heads), Local: (32, 1, 1).
+// ============================================================================================================
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(HYX_SG)))
+kernel void hy41_mla_out_gate_xmx_m8_bf16(
+    const global ushort* restrict out_latent,   // [M, n_heads, kv_lora] BF16
+    const global ushort* restrict kv_b_weight,  // [n_heads, nope_dim + v_dim, kv_lora] BF16
+    const global ushort* restrict gate_buf,     // [M, n_heads, v_dim] BF16
+    global ushort*       restrict out,          // [M, n_heads, v_dim] BF16
+    const int M, const int n_heads,
+    const int nope_dim, const int v_dim, const int kv_lora
+) {
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int v_base = (int)get_group_id(0) << 5;
+    const int m0   = (int)get_group_id(1) << 3;
+    const int h    = (int)get_group_id(2);
+    const int col  = v_base + (sg << 4) + lane;
+    if (v_base >= v_dim || m0 >= M || h >= n_heads) return;
+
+    const int wcol = min(col, v_dim - 1);
+    const size_t ol_row_stride  = (size_t)n_heads * (size_t)kv_lora;
+    const size_t out_row_stride = (size_t)n_heads * (size_t)v_dim;
+    const global ushort* ol_h = out_latent + (size_t)h * (size_t)kv_lora;
+    const global ushort* wv = kv_b_weight
+        + ((size_t)h * (size_t)(nope_dim + v_dim) + (size_t)(nope_dim + wcol)) * (size_t)kv_lora;
+
+    const global ushort* x0 = ol_h + (size_t)min(m0 + 0, M - 1) * ol_row_stride;
+    const global ushort* x1 = ol_h + (size_t)min(m0 + 1, M - 1) * ol_row_stride;
+    const global ushort* x2 = ol_h + (size_t)min(m0 + 2, M - 1) * ol_row_stride;
+    const global ushort* x3 = ol_h + (size_t)min(m0 + 3, M - 1) * ol_row_stride;
+    const global ushort* x4 = ol_h + (size_t)min(m0 + 4, M - 1) * ol_row_stride;
+    const global ushort* x5 = ol_h + (size_t)min(m0 + 5, M - 1) * ol_row_stride;
+    const global ushort* x6 = ol_h + (size_t)min(m0 + 6, M - 1) * ol_row_stride;
+    const global ushort* x7 = ol_h + (size_t)min(m0 + 7, M - 1) * ol_row_stride;
+
+    float8 acc = (float8)(0.0f);
+    if ((kv_lora & 31) == 0) {
+        const global uint4* wp = (const global uint4*)wv;
+        for (int k0 = 0; k0 < kv_lora; k0 += 32) {
+            const int w_idx = k0 >> 3;
+            const uint4 p0 = wp[w_idx + 0];
+            const uint4 p1 = wp[w_idx + 1];
+            const uint4 p2 = wp[w_idx + 2];
+            const uint4 p3 = wp[w_idx + 3];
+
+            const ushort2 r0 = intel_sub_group_block_read_us2(x0 + k0);
+            const ushort2 r1 = intel_sub_group_block_read_us2(x1 + k0);
+            const ushort2 r2 = intel_sub_group_block_read_us2(x2 + k0);
+            const ushort2 r3 = intel_sub_group_block_read_us2(x3 + k0);
+            const ushort2 r4 = intel_sub_group_block_read_us2(x4 + k0);
+            const ushort2 r5 = intel_sub_group_block_read_us2(x5 + k0);
+            const ushort2 r6 = intel_sub_group_block_read_us2(x6 + k0);
+            const ushort2 r7 = intel_sub_group_block_read_us2(x7 + k0);
+
+            const short8 a0 = (short8)((short)r0.s0, (short)r1.s0, (short)r2.s0, (short)r3.s0,
+                                       (short)r4.s0, (short)r5.s0, (short)r6.s0, (short)r7.s0);
+            const int8 b0 = as_int8((uint8)(p0, p1));
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, acc);
+
+            const short8 a1 = (short8)((short)r0.s1, (short)r1.s1, (short)r2.s1, (short)r3.s1,
+                                       (short)r4.s1, (short)r5.s1, (short)r6.s1, (short)r7.s1);
+            const int8 b1 = as_int8((uint8)(p2, p3));
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, acc);
+        }
+    } else {
+        for (int k0 = 0; k0 < kv_lora; k0 += 16) {
+            const int kl = k0 + lane;
+            const short8 a = (kl < kv_lora)
+                ? (short8)((short)x0[kl], (short)x1[kl], (short)x2[kl], (short)x3[kl],
+                           (short)x4[kl], (short)x5[kl], (short)x6[kl], (short)x7[kl])
+                : (short8)(0);
+            uint bp[8];
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int kk = k0 + (p << 1);
+                const uint lo = (kk < kv_lora) ? (uint)wv[kk] : 0u;
+                const uint hi = (kk + 1 < kv_lora) ? (uint)wv[kk + 1] : 0u;
+                bp[p] = lo | (hi << 16);
+            }
+            const int8 b = (int8)((int)bp[0], (int)bp[1], (int)bp[2], (int)bp[3],
+                                  (int)bp[4], (int)bp[5], (int)bp[6], (int)bp[7]);
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, acc);
+        }
+    }
+
+    if (col < v_dim) {
+        const float av[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
+        const global ushort* g_head = gate_buf + (size_t)h * (size_t)v_dim;
+        global ushort*       y_head = out + (size_t)h * (size_t)v_dim;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) {
+                const size_t idx = (size_t)row * out_row_stride + (size_t)col;
+                const float g = hyx_sigmoid(hyx_bf2f(g_head[idx]));
+                y_head[idx] = hyx_f2bf(hyx_bfr(av[r]) * g);
+            }
+        }
+    }
 }
 
 #ifndef HY41_XMX_DECODE128_ONLY
