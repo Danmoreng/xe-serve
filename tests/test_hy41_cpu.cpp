@@ -299,12 +299,49 @@ static void test_dfly_top64_mass_exact_parity() {
     }
 }
 
+static void test_dfly_backoff_k7_policy() {
+    const SpecBackoffConfig cfg = hy41_dfly_backoff_config(/*strict_override=*/false);
+    assert(cfg.collapse_rate <= 0.05 + 1e-9);
+    assert(cfg.recover_rate <= 0.10 + 1e-9);
+    assert(cfg.max_cool == 8);
+
+    // Sustained 1/7 (14.3% -> 2.0 tok/step) must NEVER trigger low-EMA collapse under K=7 policy
+    SpecAdaptiveBackoff bo(cfg);
+    for (int i = 0; i < 40; ++i) {
+        assert(bo.choose_k(7) == 7);
+        bo.on_round(7, 1);
+    }
+    assert(!bo.blocked());
+
+    // After 6 consecutive 0/7 rounds, enters cooldown, ticks 2 steps, then a single 1/7 probe recovers!
+    for (int i = 0; i < 6; ++i) bo.on_round(7, 0);
+    assert(bo.blocked());
+    assert(bo.choose_k(7) == 0);
+    while (bo.blocked()) bo.tick();
+    assert(bo.probing());
+    bo.on_round(7, 1);
+    assert(!bo.blocked());
+    assert(!bo.probing());
+    assert(bo.recoveries() == 1);
+
+    // Strict override preserves legacy SpecBackoffConfig::default_config() (recover_rate=0.25)
+    const SpecBackoffConfig strict = hy41_dfly_backoff_config(/*strict_override=*/true);
+    assert(strict.recover_rate >= 0.25 - 1e-9);
+    SpecAdaptiveBackoff bo_strict(strict);
+    for (int i = 0; i < strict.zero_streak_limit; ++i) bo_strict.on_round(7, 0);
+    assert(bo_strict.blocked());
+    while (bo_strict.blocked()) bo_strict.tick();
+    bo_strict.on_round(7, 1); // 1/7 = 0.143 < 0.25 -> re-enters cooldown under strict policy
+    assert(bo_strict.blocked());
+}
+
 int main() {
     test_config_valid();
     test_config_fail_closed();
     test_engram_pcg64_exact();
     test_engram_hash_streaming();
     test_dfly_top64_mass_exact_parity();
+    test_dfly_backoff_k7_policy();
     std::printf("test_hy41_cpu: ALL PASSED\n");
     return 0;
 }

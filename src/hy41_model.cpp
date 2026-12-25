@@ -980,13 +980,29 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
             const int n_heads = (cfg_.engram_max_ngram_size - 1) * cfg_.engram_n_head_per_ngram;
             const int hdim = cfg_.engram_n_embed_per_ngram / cfg_.engram_n_head_per_ngram;
 
-            auto upload_bf16_from_e = [&](const std::string& name) -> void* {
-                const auto& tv = estore.get(name);
-                std::vector<uint16_t> buf(tv.nbytes / sizeof(uint16_t));
-                estore.read_tensor(tv, buf.data());
-                if (tv.dtype == "F16") {
-                    for (uint16_t& v : buf) v = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(v));
+            auto pick_e_store = [&](const std::string& name) -> const SafetensorsStore& {
+                return store.has(name) ? store : estore;
+            };
+            auto has_e = [&](const std::string& name) -> bool {
+                return store.has(name) || estore.has(name);
+            };
+            auto read_bf16_from_e = [&](const std::string& name, uint16_t* dst, size_t count) {
+                const SafetensorsStore& src = pick_e_store(name);
+                const auto& tv = src.get(name);
+                if (tv.nbytes != count * sizeof(uint16_t)) {
+                    throw std::runtime_error("hy_v4_flash: Engram tensor byte size mismatch for " + name);
                 }
+                src.read_tensor(tv, dst);
+                if (tv.dtype == "F16") {
+                    for (size_t i = 0; i < count; ++i) dst[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(dst[i]));
+                }
+            };
+            auto upload_bf16_from_e = [&](const std::string& name) -> void* {
+                const SafetensorsStore& src = pick_e_store(name);
+                const auto& tv = src.get(name);
+                const size_t count = tv.nbytes / sizeof(uint16_t);
+                std::vector<uint16_t> buf(count);
+                read_bf16_from_e(name, buf.data(), count);
                 void* ptr = alloc_dev(tv.nbytes);
                 l0_.h2d(ptr, buf.data(), tv.nbytes);
                 l0_.sync();
@@ -994,82 +1010,87 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
             };
             auto load_e_linear = [&](const std::string& pfx) -> Hy41Linear {
                 Hy41Linear lin;
-                const auto& wtv = estore.get(pfx + ".weight");
+                const SafetensorsStore& src = pick_e_store(pfx + ".weight");
+                const auto& wtv = src.get(pfx + ".weight");
                 lin.N = (int)wtv.shape[0];
                 lin.K = (int)wtv.shape[1];
                 lin.w = upload_bf16_from_e(pfx + ".weight");
-                if (estore.has(pfx + ".bias")) lin.bias = upload_bf16_from_e(pfx + ".bias");
+                if (has_e(pfx + ".bias")) lin.bias = upload_bf16_from_e(pfx + ".bias");
                 return lin;
             };
 
-            std::vector<uint16_t> stacked_hn((size_t)n_heads * (size_t)hdim);
-            for (int h = 0; h < n_heads; ++h) {
-                estore.read_tensor(estore.get(ep + ".lookup_per_head_norms." + std::to_string(h) + ".weight"),
-                                   stacked_hn.data() + (size_t)h * (size_t)hdim);
+            if (has_e(ep + ".head_norm.weight")) {
+                lw.engram.lookup_per_head_norms = upload_bf16_from_e(ep + ".head_norm.weight");
+            } else {
+                std::vector<uint16_t> stacked_hn((size_t)n_heads * (size_t)hdim);
+                for (int h = 0; h < n_heads; ++h) {
+                    read_bf16_from_e(ep + ".lookup_per_head_norms." + std::to_string(h) + ".weight",
+                                     stacked_hn.data() + (size_t)h * (size_t)hdim, (size_t)hdim);
+                }
+                lw.engram.lookup_per_head_norms = alloc_dev(stacked_hn.size() * sizeof(uint16_t));
+                l0_.h2d(lw.engram.lookup_per_head_norms, stacked_hn.data(), stacked_hn.size() * sizeof(uint16_t));
+                l0_.sync();
             }
-            lw.engram.lookup_per_head_norms = alloc_dev(stacked_hn.size() * sizeof(uint16_t));
-            l0_.h2d(lw.engram.lookup_per_head_norms, stacked_hn.data(), stacked_hn.size() * sizeof(uint16_t));
-            l0_.sync();
 
             lw.engram.value_proj = load_e_linear(ep + ".value_proj");
-            std::vector<uint16_t> st_nk((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
-            std::vector<uint16_t> st_nq((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
-            std::vector<uint16_t> st_hs((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
-            const auto& k0tv = estore.get(ep + ".key_projs.0.weight");
-            const int kp_N = (int)k0tv.shape[0];
-            const int kp_K = (int)k0tv.shape[1];
-            const bool kp_has_bias = estore.has(ep + ".key_projs.0.bias");
-            std::vector<uint16_t> st_kw((size_t)cfg_.hc_mult * (size_t)kp_N * (size_t)kp_K);
-            std::vector<uint16_t> st_kb(kp_has_bias ? (size_t)cfg_.hc_mult * (size_t)kp_N : 0);
-            for (int s = 0; s < cfg_.hc_mult; ++s) {
-                const std::string kp_pfx = ep + ".key_projs." + std::to_string(s);
-                const auto& wtv = estore.get(kp_pfx + ".weight");
-                uint16_t* wdst = st_kw.data() + (size_t)s * (size_t)kp_N * (size_t)kp_K;
-                estore.read_tensor(wtv, wdst);
-                if (wtv.dtype == "F16") {
-                    for (size_t i = 0; i < (size_t)kp_N * (size_t)kp_K; ++i) {
-                        wdst[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(wdst[i]));
+            if (has_e(ep + ".key_proj.weight")) {
+                // Compact EXL3 checkpoint layout: stacked [hc_mult * H, K] key_proj, [hc_mult, H] norms & branch_scales.
+                lw.engram.key_projs_stacked = load_e_linear(ep + ".key_proj");
+                lw.engram.norm_key = upload_bf16_from_e(ep + ".norm_key.weight");
+                lw.engram.norm_query = upload_bf16_from_e(ep + ".norm_query.weight");
+                lw.engram.hc_scales = upload_bf16_from_e(ep + ".branch_scales");
+                lw.engram.pre_gamma = upload_bf16_from_e(ep + ".unified_pre_gamma");
+            } else {
+                std::vector<uint16_t> st_nk((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
+                std::vector<uint16_t> st_nq((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
+                std::vector<uint16_t> st_hs((size_t)cfg_.hc_mult * (size_t)cfg_.hidden_size);
+                const SafetensorsStore& k0s = pick_e_store(ep + ".key_projs.0.weight");
+                const auto& k0tv = k0s.get(ep + ".key_projs.0.weight");
+                const int kp_N = (int)k0tv.shape[0];
+                const int kp_K = (int)k0tv.shape[1];
+                const bool kp_has_bias = has_e(ep + ".key_projs.0.bias");
+                std::vector<uint16_t> st_kw((size_t)cfg_.hc_mult * (size_t)kp_N * (size_t)kp_K);
+                std::vector<uint16_t> st_kb(kp_has_bias ? (size_t)cfg_.hc_mult * (size_t)kp_N : 0);
+                for (int s = 0; s < cfg_.hc_mult; ++s) {
+                    const std::string kp_pfx = ep + ".key_projs." + std::to_string(s);
+                    read_bf16_from_e(kp_pfx + ".weight",
+                                     st_kw.data() + (size_t)s * (size_t)kp_N * (size_t)kp_K,
+                                     (size_t)kp_N * (size_t)kp_K);
+                    if (kp_has_bias) {
+                        read_bf16_from_e(kp_pfx + ".bias",
+                                         st_kb.data() + (size_t)s * (size_t)kp_N,
+                                         (size_t)kp_N);
                     }
+                    read_bf16_from_e(ep + ".norm_key." + std::to_string(s) + ".weight",
+                                     st_nk.data() + (size_t)s * (size_t)cfg_.hidden_size, (size_t)cfg_.hidden_size);
+                    read_bf16_from_e(ep + ".norm_query." + std::to_string(s) + ".weight",
+                                     st_nq.data() + (size_t)s * (size_t)cfg_.hidden_size, (size_t)cfg_.hidden_size);
+                    read_bf16_from_e(ep + ".unified_per_hc_scales." + std::to_string(s),
+                                     st_hs.data() + (size_t)s * (size_t)cfg_.hidden_size, (size_t)cfg_.hidden_size);
                 }
+                lw.engram.key_projs_stacked.N = cfg_.hc_mult * kp_N;
+                lw.engram.key_projs_stacked.K = kp_K;
+                lw.engram.key_projs_stacked.w = alloc_dev(st_kw.size() * sizeof(uint16_t));
                 if (kp_has_bias) {
-                    const auto& btv = estore.get(kp_pfx + ".bias");
-                    uint16_t* bdst = st_kb.data() + (size_t)s * (size_t)kp_N;
-                    estore.read_tensor(btv, bdst);
-                    if (btv.dtype == "F16") {
-                        for (size_t i = 0; i < (size_t)kp_N; ++i) {
-                            bdst[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(bdst[i]));
-                        }
+                    lw.engram.key_projs_stacked.bias = alloc_dev(st_kb.size() * sizeof(uint16_t));
+                }
+                lw.engram.norm_key = alloc_dev(st_nk.size() * sizeof(uint16_t));
+                lw.engram.norm_query = alloc_dev(st_nq.size() * sizeof(uint16_t));
+                lw.engram.hc_scales = alloc_dev(st_hs.size() * sizeof(uint16_t));
+                lw.engram.pre_gamma = upload_bf16_from_e(ep + ".unified_pre_gamma");
+                {
+                    L0Runtime::DmaUnwindGuard dma_guard(l0_);
+                    l0_.h2d(lw.engram.key_projs_stacked.w, st_kw.data(), st_kw.size() * sizeof(uint16_t));
+                    l0_.sync();
+                    if (kp_has_bias) {
+                        l0_.h2d(lw.engram.key_projs_stacked.bias, st_kb.data(), st_kb.size() * sizeof(uint16_t));
+                        l0_.sync();
                     }
-                }
-                estore.read_tensor(estore.get(ep + ".norm_key." + std::to_string(s) + ".weight"),
-                                   st_nk.data() + (size_t)s * (size_t)cfg_.hidden_size);
-                estore.read_tensor(estore.get(ep + ".norm_query." + std::to_string(s) + ".weight"),
-                                   st_nq.data() + (size_t)s * (size_t)cfg_.hidden_size);
-                estore.read_tensor(estore.get(ep + ".unified_per_hc_scales." + std::to_string(s)),
-                                   st_hs.data() + (size_t)s * (size_t)cfg_.hidden_size);
-            }
-            lw.engram.key_projs_stacked.N = cfg_.hc_mult * kp_N;
-            lw.engram.key_projs_stacked.K = kp_K;
-            lw.engram.key_projs_stacked.w = alloc_dev(st_kw.size() * sizeof(uint16_t));
-            if (kp_has_bias) {
-                lw.engram.key_projs_stacked.bias = alloc_dev(st_kb.size() * sizeof(uint16_t));
-            }
-            lw.engram.norm_key = alloc_dev(st_nk.size() * sizeof(uint16_t));
-            lw.engram.norm_query = alloc_dev(st_nq.size() * sizeof(uint16_t));
-            lw.engram.hc_scales = alloc_dev(st_hs.size() * sizeof(uint16_t));
-            lw.engram.pre_gamma = upload_bf16_from_e(ep + ".unified_pre_gamma");
-            {
-                L0Runtime::DmaUnwindGuard dma_guard(l0_);
-                l0_.h2d(lw.engram.key_projs_stacked.w, st_kw.data(), st_kw.size() * sizeof(uint16_t));
-                l0_.sync();
-                if (kp_has_bias) {
-                    l0_.h2d(lw.engram.key_projs_stacked.bias, st_kb.data(), st_kb.size() * sizeof(uint16_t));
+                    l0_.h2d(lw.engram.norm_key, st_nk.data(), st_nk.size() * sizeof(uint16_t));
+                    l0_.h2d(lw.engram.norm_query, st_nq.data(), st_nq.size() * sizeof(uint16_t));
+                    l0_.h2d(lw.engram.hc_scales, st_hs.data(), st_hs.size() * sizeof(uint16_t));
                     l0_.sync();
                 }
-                l0_.h2d(lw.engram.norm_key, st_nk.data(), st_nk.size() * sizeof(uint16_t));
-                l0_.h2d(lw.engram.norm_query, st_nq.data(), st_nq.size() * sizeof(uint16_t));
-                l0_.h2d(lw.engram.hc_scales, st_hs.data(), st_hs.size() * sizeof(uint16_t));
-                l0_.sync();
             }
         }
 
@@ -3403,9 +3424,90 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
                 }
                 moe_vram_hits_ += (uint64_t)n_hit;
             } else {
-                // Frequency-gated admission + zero-CCS-barrier early BCS0 H2D overlapped with dense/shared + Wave 0!
+                // Frequency-gated admission + zero-host-wait GPU-chained 2-bank ring streaming!
+                // Eliminates cold-miss D2D+D2H thrashing (f==1 evicting f==0 slots every step), CCS->BCS
+                // serialization barriers, per-wave event_host_sync/l0_.sync(), and 4-byte vmap H2D storms.
+                // Rollback escape hatch: XE_HY41_NO_EXL3_FAST_MISS=1 restores legacy wave loop.
+                static const bool no_fast_miss = env_flag_on("XE_HY41_NO_EXL3_FAST_MISS");
                 constexpr int kDemoteCap = 16;
                 uint8_t* slab_u8 = static_cast<uint8_t*>(d_expert_slab_);
+                const int n_miss_waves = (n_miss + kDemoteCap - 1) / kDemoteCap;
+                bool pure_ring_stream = false;
+                if (!no_fast_miss && exl3_ring_base_ > 0 && l0_.has_copy_engine() && n_miss_waves <= 40) {
+                    if (M > 1) {
+                        pure_ring_stream = true;
+                    } else {
+                        pure_ring_stream = true;
+                        for (int i = 0; i < n_miss; ++i) {
+                            const int key = lo_idx * exl3_local_E_ + miss_lsl[(size_t)i];
+                            if (vram_lru_->hit_freq(key) >= 3u) {
+                                pure_ring_stream = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (pure_ring_stream) {
+                    // Zero-demote, zero-CCS-barrier, zero-host-wait GPU-chained 2-bank ring streaming.
+                    // Wave 0 (Bank 0) & Wave 1 (Bank 1) start on BCS IMMEDIATELY while CCS runs shared MLP + hits;
+                    // Waves >= 2 wait strictly on GPU for CCS completion of (mw - 2) via copy_event(16 + mw*2).
+                    const uint64_t host_epoch = (k_cpu > 0) ? cpu_host_epoch : (++step_epoch_);
+                    const bool use_bcs1 = l0_.has_dual_copy_engine();
+                    auto& miss_vslots = exl3_miss_vslots_;
+
+                    auto submit_miss_ring_wave = [&](int mw) {
+                        const int mw0 = mw * kDemoteCap;
+                        const int mw1 = std::min(n_miss, mw0 + kDemoteCap);
+                        const int mwn = mw1 - mw0;
+                        const int bank = mw & 1;
+                        ze_event_handle_t ev_done = l0_.copy_event((uint32_t)(16 + mw * 2));
+                        ze_event_handle_t ev_h2d  = l0_.copy_event((uint32_t)(16 + mw * 2 + 1));
+                        l0_.event_host_reset(ev_done);
+                        l0_.event_host_reset(ev_h2d);
+                        if (mw >= 2) {
+                            ze_event_handle_t ev_prev_done = l0_.copy_event((uint32_t)(16 + (mw - 2) * 2));
+                            if (use_bcs1) l0_.bcs2_wait(ev_prev_done);
+                            else l0_.bcs_wait(ev_prev_done);
+                        }
+                        for (int i = 0; i < mwn; ++i) {
+                            const int cur_lsl = miss_lsl[(size_t)(mw0 + i)];
+                            const int key = lo_idx * exl3_local_E_ + cur_lsl;
+                            const int src_hs = host_lru_->lookup(key);
+                            if (src_hs < 0) throw std::runtime_error("Hy41 EXL3 exclusive invariant violated: key missing from host_lru");
+                            vram_lru_->note_hit(key);
+                            host_lru_->pin(src_hs, host_epoch);
+                            const int rslot = exl3_ring_base_ + bank * kDemoteCap + i;
+                            ze_event_handle_t sig = (i + 1 == mwn) ? ev_h2d : nullptr;
+                            if (use_bcs1) l0_.h2d_bcs2(slab_u8 + (size_t)rslot * sb, host_slot_ptr(src_hs), sb, sig);
+                            else l0_.h2d_bcs(slab_u8 + (size_t)rslot * sb, host_slot_ptr(src_hs), sb, sig);
+                        }
+                    };
+
+                    submit_miss_ring_wave(0);
+                    if (n_miss_waves >= 2) submit_miss_ring_wave(1);
+
+                    launch_dense_and_shared(k_cpu == 0);
+                    build_and_upload_meta();
+                    if (n_hit > 0) launch_dec_wave(0, n_hit, hit_vslots);
+
+                    for (int mw = 0; mw < n_miss_waves; ++mw) {
+                        const int mw0 = mw * kDemoteCap;
+                        const int mw1 = std::min(n_miss, mw0 + kDemoteCap);
+                        const int mwn = mw1 - mw0;
+                        const int bank = mw & 1;
+                        if (mw >= 2) submit_miss_ring_wave(mw);
+                        l0_.ccs_wait(l0_.copy_event((uint32_t)(16 + mw * 2 + 1)));
+                        miss_vslots.resize((size_t)mwn);
+                        for (int i = 0; i < mwn; ++i) {
+                            miss_vslots[(size_t)i] = exl3_ring_base_ + bank * kDemoteCap + i;
+                        }
+                        launch_dec_wave(n_hit + mw0, n_hit + mw1, miss_vslots);
+                        if (mw + 2 < n_miss_waves) {
+                            l0_.ccs_barrier_signal(l0_.copy_event((uint32_t)(16 + mw * 2)));
+                        }
+                    }
+                } else {
                 for (int mw0 = 0; mw0 < n_miss; mw0 += kDemoteCap) {
                     const int mw1 = std::min(n_miss, mw0 + kDemoteCap);
                     const int mwn = mw1 - mw0;
@@ -3449,9 +3551,12 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
 
                         const uint32_t f = std::min<uint32_t>(65000u, (uint32_t)vram_lru_->hit_freq(key) + 1u);
                         int evicted_k = -1;
-                        const int vs = (exl3_ring_base_ > 0)
-                            ? vram_lru_->take_victim_lfu(epoch, 8, &evicted_k, nullptr, (uint16_t)(f - 1u))
-                            : vram_lru_->take_victim_lfu(epoch, 8, &evicted_k);
+                        const bool allow_promote = no_fast_miss || (M == 1 && f >= 4u);
+                        const int vs = (!allow_promote && exl3_ring_base_ > 0)
+                            ? -1
+                            : ((exl3_ring_base_ > 0)
+                                ? vram_lru_->take_victim_lfu(epoch, 8, &evicted_k, nullptr, (uint16_t)(f - 1u))
+                                : vram_lru_->take_victim_lfu(epoch, 8, &evicted_k));
                         if (vs < 0) {
                             vram_lru_->note_hit(key);
                             const int rslot = exl3_ring_base_ + ring_bank * kDemoteCap + ring_used++;
@@ -3577,6 +3682,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
                         exl3_pending_evict_host_keys_.clear();
                         launch_dec_wave(n_hit + mw0, n_hit + mw1, miss_vslots);
                     }
+                }
                 }
                 moe_vram_hits_ += (uint64_t)n_hit;
                 moe_ram_hits_ += (uint64_t)n_miss;

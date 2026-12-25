@@ -97,6 +97,25 @@ struct Hy41DflyOptions {
 };
 #endif
 
+// DFly2.1 K=7 adaptive backoff config: on K=7 (1 verify pass = 8 tokens ~= 1.25-1.35x serial cost),
+// even 1/7 accepted (rate = 0.143 -> 2.0 tok/step) already beats serial. Default SpecBackoffConfig
+// (recover_rate=0.25, collapse_rate=0.12, max_cool=32) starved DFly2.1 on 58% of T>0 tokens.
+// Escape hatch: XE_HY41_DFLY_STRICT_BACKOFF=1 restores SpecBackoffConfig::default_config().
+inline SpecBackoffConfig hy41_dfly_backoff_config(bool strict_override = false) {
+    if (strict_override || env_flag_on("XE_HY41_DFLY_STRICT_BACKOFF")) {
+        return SpecAdaptiveBackoff::default_config();
+    }
+    SpecBackoffConfig cfg = SpecAdaptiveBackoff::default_config();
+    cfg.zero_streak_limit = 6;
+    cfg.first_cool = 2;
+    cfg.max_cool = 8;
+    cfg.min_window_rounds = 12;
+    cfg.collapse_rate = 0.05;
+    cfg.recover_rate = 0.10;
+    cfg.ema_alpha = 0.20;
+    return cfg;
+}
+
 // Bit-exact greedy (ndiff=0) & unbiased sampled verification of a DFly2.1 K-token verify block.
 // `target_logits` has shape [(n_drafts + 1), vocab_size] where row i is target logits after verifying token i.
 // Always applies `clamp_spec_accepted_tokens` so tokens past EOS or max_tokens never commit to KV/Engram state.

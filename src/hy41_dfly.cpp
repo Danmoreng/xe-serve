@@ -273,6 +273,7 @@ Hy41DflyDrafter::Hy41DflyDrafter(L0Runtime& l0,
       max_seq_(max_seq),
       tp_rank_(opt.tp_rank),
       tp_size_(opt.tp_size),
+      backoff_(hy41_dfly_backoff_config()),
       embed_tokens_(shared_embed_tokens),
       shared_lm_head_bf16_(shared_lm_head_bf16),
       d_inv_freq_dsa_(d_inv_freq_dsa) {
