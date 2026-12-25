@@ -856,7 +856,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
 
     const auto t_dec0 = now();
     const int k_max = std::min(draft_k, drafter.max_draft());
-    xe2::SpecAdaptiveBackoff spec_backoff;
+    xe2::SpecAdaptiveBackoff spec_backoff = xe2::speculative_dflash_backoff(k_max);
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int remaining = max_tokens - (int)gen.size();
         int k_cap = std::min(k_max, remaining - 1);
@@ -3009,7 +3009,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
     int next_toks[8];
 
     auto t_dec0 = std::chrono::steady_clock::now();
-    xe2::SpecAdaptiveBackoff spec_backoff;
+    xe2::SpecAdaptiveBackoff spec_backoff = xe2::speculative_dflash_backoff(std::min(dspark_k, 7));
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         int remaining = max_tokens - (int)gen.size();
         int k_cap = std::min(dspark_k, std::min(7, remaining - 1));
