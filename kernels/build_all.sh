@@ -106,10 +106,10 @@ TARGETS = [
     ("qwen4_loop", "qwen4_loop.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      8, True, None),
-    # 11 vision/M-RoPE kernels (incl. single-launch vis_sdpa_xmx_bf16).
+    # 18 vision/M-RoPE kernels (incl. 2D-block vis_gemm_bf16_bias_2d, vis_sdpa_xmx_bf16/q128, GPU patchify/diff/sparse ViT).
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     11, True, None),
+     18, True, None),
     # 38 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
