@@ -154,5 +154,42 @@ Measured live on `1×` & `2× Intel Arc Pro B70` (`bmg_g31`, `Muse-Glimmer-1.5-3
   2. **Sharpened tree temperature (`XE_MUSE_TREE_TEMP=0.45, XE_MUSE_TREE_SLOPE=0.025`) at `T = 1.0`:** over-sharpening starves entropy-matched branches under coupled Gumbel-Max, regressing `1×` 512-tok mixed by **`-12.2%`** (`97.43 -> 85.56` pooled) and CLI 96-tok from `7.92 -> 6.79 t/s`. Always keep `XE_MUSE_TREE_TEMP=1.0, XE_MUSE_TREE_SLOPE=0.0`.
   3. **Default-ON INT4-g128 draft LM head (`XE_MUSE_DFLASH_W4_HEAD=1`, `681 MiB` `1×` / `341 MiB`/card `2×`):** INT4-g128 head quantization degrades draft logit ranking (`-0.61 t/s` CLI 96-tok, `-3.4%` `1×` median, `-6.5%` `2×` pooled vs exact 6-bpw EXL3 head) more than the `~1 ms` head speedup saves. Keep strictly opt-in (`OFF` by default).
   4. **Naive scalar INT8-g32 P2P wire transport (`XE_MUSE_TP_WIRE_I8=1`):** scalar byte pack/unpack overhead exceeded PCIe BF16 transfer savings (`-3.1%`); coalesced `uint4` SLM-staged variant remains opt-in only.
+  5. **Lossy W4A4 / INT4 / `i6_g64` opt-in prefill shortcuts:** permanently banned under the repo-wide **Always Highest Quality + Highest Speed Out of the Box** law (`W4A4 row` collapses real-logit quality with `KL=1.29, PPL +230.6%`; `W4A4 g256/g512` still degrade `PPL +3.9%..+6.76%`). Keep all prefill optimizations strictly on the default highest-quality `INT8` path (`exl3_dp_gemm_i8_row` bit-exact staggered B-tile load + `c0..c3`/`d0..d3` DPAS scheduling + prologue prefetch, `r64_h4` 32/32-SG XMX attention, fused INT8 prep & BCS P2P overlap).
+  6. **Concurrent cross-queue async P2P prefill (`XE_MG_PP_ASYNC_P2P=1`):** cyclic cross-queue `ccs_wait`/`ccs_reset_event` between GPUs can stall on compute-runtime `< 26.44`; keep opt-in (`OFF` by default) while `WAVE_HOST` pinned relay (`<0.8%` on 16K) handles `PP >= 2` prefill and sequential `CrossDevice` P2P handles `PP >= 2` decode.
+
+---
+
+## 8. Wave-2 Default Out-of-the-Box Receipts (`1×` & `2× Arc Pro B70`)
+
+Measured live on `Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`25.16B` dense = `50.33 GFLOP/tok`) across `1×` and `2× Intel Arc Pro B70` (`bmg_g31`, `230 W` TDP/GPU), **100% default highest-quality `INT8` prefill (zero opt-in env flags, zero W4A4/INT4 shortcuts)**:
+
+### Default Out-of-the-Box `INT8` Prefill (`1×` / `--tp 2` / `--pp 2`, exact passkey `XE2-MUSE-994218`, `first_tok=178878` on `4K`/`16K`)
+
+| Topology | Prompt | Default `INT8` Prefill | Latency | Recall / Verification |
+|---|---:|---:|---:|---|
+| `1× B70` | `4,605` tok (`4K`) | **`2,946.7 tok/s`** | `1.56 s` | Exact `XE2-MUSE-994218` (`first_tok=178878`) |
+| `1× B70` | `17,889` tok (`16K`) | **`2,858.4 tok/s`** | `6.26 s` | Exact `XE2-MUSE-994218` (`first_tok=178878`) |
+| `2× B70 --tp 2` | `4,605` tok (`4K`) | **`3,909.7 tok/s`** | `1.18 s` | Exact `XE2-MUSE-994218` (`first_tok=178878`) |
+| `2× B70 --tp 2` | `17,889` tok (`16K`) | **`3,909.4 tok/s`** | `4.58 s` | Exact `XE2-MUSE-994218` (`first_tok=178878`) |
+| `2× B70 --pp 2` | `4,605` tok (`4K`) | **`4,151.0 tok/s`** | `1.11 s` | Exact `XE2-MUSE-994218` (`first_tok=178878`) |
+| `2× B70 --pp 2` | `17,889` tok (`16K`) | **`4,793.2 tok/s`** | `3.73 s` | Exact `XE2-MUSE-994218` (`first_tok=178878`) |
+| `2× B70 --pp 2` | `32,768` tok (`--bench-depth`) | **`4,756.6 tok/s`** | `6.89 s` | Clean `32K` sweep (`first_tok=153675`) |
+
+- **Key Wave-2 default out-of-the-box optimizations:** `mg_gqa_prefill_xmx_r64_h4_bc32_d128` (`Local=512`, `32/32` SGs, `-20.8%` attention time on 4K chunk-0), bit-exact staggered B-tile load + `c0..c3`/`d0..d3` DPAS scheduling + prologue prefetch in default `exl3_dp_gemm_i8_row`, fused `mg_attn_sigmoid_gate_had128_actq_row` (default INT8 `o_proj` prep), hoisted `native_exp2`+`sincos` in `mg_qk_norm_rope_kv_bf16` (`-22%`), default INT8 g128 TP2 P2P AllReduce + CCS/BCS sliced overlap (`mg_tp2_ar_pack_i8_g128_p2p` + `mg_tp2_ar_unpack_add_i8_g128_post_pre_norm_bf16`), balanced uniform `PP=2` micro-batch chunk sizing + `CrossDevice` event pool fix for `PP=2` P2P decode, and `exl3_quad_dec_b{6,8,10}` + fused decode norm+EXL3-rot+asum (`mg_post_norm_add_pre_norm_exl3_rot_asum_bf16`, `mg_tp2_ar_p2p_post_pre_norm_exl3_rot_asum_bf16`, `mg_gqa_splitkv_s2_gate_exl3_rot_sum_bf16`).
+
+### Real Model-Card Decode (`T=1.0, top_p=0.95, top_k=64`, `--no-think`, `XE_MUSE_SPEC_POLICY=0`, `512` tok)
+
+| Topology | Assistant (`--dflash-k 15`) | Code (`512` tok) | Math (`512` tok) | Prose (`512` tok) |
+|---|---|---:|---:|---:|
+| `1× B70` | `EXL3-5.0bpw` | `90.73 tok/s` (`3.99 t/s`) | **`188.20 tok/s`** (`8.24 t/s`) | `76.47 tok/s` (`3.36 t/s`) |
+| `1× B70` | `INT4` (`fractional_q4`) | `87.12 tok/s` (`3.83 t/s`) | **`183.30 tok/s`** (`7.98 t/s`) | `77.53 tok/s` (`3.41 t/s`) |
+| `2× B70 --tp 2` | `EXL3-5.0bpw` | **`185.10 tok/s`** (`5.49 t/s`) | **`299.31 tok/s`** (`8.81 t/s`) | **`132.33 tok/s`** (`3.95 t/s`) |
+| `2× B70 --tp 2` | `INT4` (`fractional_q4`) | `174.70 tok/s` (`5.16 t/s`) | **`311.18 tok/s`** (`9.12 t/s`) | `125.64 tok/s` (`3.75 t/s`) |
+
+### Hardened Parity & Production Matrix
+- **Hardened parity (`tests/xe_exact_parity_harness.py --family muse --full --axes spec_vs_serial`):** **`80/80` PASS (`ndiff = 0`)** — `40/40` on `1× B70` + `40/40` on `2× B70 --tp 2` (`36/36` Greedy + `44/44` real `T=1.0` sampled across both Thinking OFF and Thinking ON, 0 vacuous responses).
+- **`TP=2 C=8` HTTP Continuous Batching (`--tp 2 --max-concurrent 8 --kv-quant int4`):** **`352.94 agg tok/s`** (`8/8` valid completions, `1,024` tokens in `2.90 s`, `8.85 GiB` weights + `0.74 GiB` KV/GPU).
+- **`256K` Q4 KV fit (`1× B70 --max-seq 262144 --kv-quant int4`):** PASS (`15.18 GiB` weights + `1.24 GiB` Q4 KV, `3,009.3 tok/s` INT8 prefill, `XE2-MUSE-994218` exact).
+- **Day-0 Native 50L Vision (`1× B70`):** PASS (`3.58 GiB` VRAM, `4,239` tokens in `1,472.2 ms` = `2,879.4 tok/s`, verbatim OCR).
 
 

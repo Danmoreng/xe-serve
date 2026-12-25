@@ -920,13 +920,13 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     // INT8 prefill kernels: only looked up when the policy can reach them (an explicit int8 policy, or auto when the
     // quality gate made INT8 the auto choice for <= 5 bpw projections).
     const Exl3PrefillDtype policy = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
-    const bool explicit_i8_or_i4 = (policy == Exl3PrefillDtype::Int8 || policy == Exl3PrefillDtype::Int4);
+    const bool explicit_i8 = (policy == Exl3PrefillDtype::Int8);
     exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
-    exl3_dp_int8_ = explicit_i8_or_i4 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
-    if (explicit_i8_or_i4 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+    exl3_dp_int8_ = explicit_i8 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
+    if (explicit_i8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
         k_exl3_in_i8_ = zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
     }
-    if (explicit_i8_or_i4) {
+    if (explicit_i8) {
         for (size_t i = 0; i < (size_t)kExl3NumI8Bitrates; ++i) {
             const std::string nm = std::string("exl3_mul1_dense_pre_i8_") + kBitNames[i];
             k_exl3_dense_pre_i8_[i] = zero_spill(l0_.get_kernel(mod_exl3_, nm), nm);
@@ -934,8 +934,7 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     }
     // L2-strip dequant-once engine (kernels/exl3_dense_prefill_l2.cl): prefill chunks of >= exl3_dp_min_rows(path) rows.
     if (exl3_dp_enabled_) {
-        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_,
-                                        policy == Exl3PrefillDtype::Int4);
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
         exl3_dp_attach_decode128_prep(l0_, exl3_dp_, mod_exl3_128_);
     }
 }
@@ -1961,7 +1960,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         d_exl3_a_f16_ = l0_.alloc_device(exl3_rows * exl3_dims.max_k * 2, 64);
         d_exl3_part_out_ = l0_.alloc_device(exl3_rows * (size_t)exl3_dims.max_part_n * 2, 64);
         exl3_part_out_rows_ = exl3_rows;
-        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int4 ||
+        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 ||
             (exl3_dp_enabled_ && exl3_dp_int8_)) {
             d_exl3_sx_ = l0_.alloc_device(M * (size_t)(exl3_dims.max_k / 128) * sizeof(float), 64);
             d_exl3_xhat_ = l0_.alloc_device(M * sizeof(float), 64);
@@ -2410,8 +2409,8 @@ void Qwen3HybridEngine::launch_exl3_linear(const Q3PackedLinear& lin, void* x, v
         // Prefill chunks: decode the part once per N-strip into an L2-resident scratch and run one XMX GEMM per strip.
         // The fused epilogue writes straight into the output row (ldc = lin.N, col_off = part.col_offset): no staging copy.
         if (!use_dec && exl3_dp_enabled_) {
-            const Exl3DpPath dp = exl3_dp_choose_opt(exl3_prefill_dtype_, kExl3DpAutoInt8, exl3_dp_.int4_enabled,
-                                                     part.bits2, M, part.N, part.K);
+            const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype_, kExl3DpAutoInt8,
+                                                 part.bits2, M, part.N, part.K);
             if (dp != Exl3DpPath::Legacy) {
                 Exl3DpPart dpp;
                 dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
@@ -2656,8 +2655,8 @@ void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void
         bool did_exl3_sliced = false;
         if (!prequant && lin.is_exl3() && lin.exl3_parts.size() == 1 && exl3_dp_enabled_ && M > max_decode_batch_) {
             const Q4Exl3Part& part = lin.exl3_parts[0];
-            const Exl3DpPath dp = exl3_dp_choose_opt(exl3_prefill_dtype_, kExl3DpAutoInt8, exl3_dp_.int4_enabled,
-                                                     part.bits2, M, part.N, part.K);
+            const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype_, kExl3DpAutoInt8,
+                                                 part.bits2, M, part.N, part.K);
             if (dp != Exl3DpPath::Legacy) {
                 Exl3DpPart dpp;
                 dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
@@ -3124,29 +3123,10 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             !env_flag_on("XE_NO_EXL3_FUSED_GU") && lw.mlp_down.exl3_parts.size() == 1) {
             const Q4Exl3Part& part = lw.mlp_down.exl3_parts[0];
             if (part.K == I) {
-                const Exl3DpPath dp = exl3_dp_choose_opt(exl3_prefill_dtype_, kExl3DpAutoInt8, exl3_dp_.int4_enabled,
-                                                         part.bits2, M, part.N, part.K);
-                if (dp == Exl3DpPath::StripInt4) {
-                    const Exl3I4Mode i4m = exl3_dp_resolve_i4_mode(exl3_dp_, part.K);
-                    if (i4m == Exl3I4Mode::G256 && exl3_dp_.prep_silu_gu_i4_g256 != nullptr) {
-                        fused_exl3_down = true;
-                        fused_exl3_down_path = Exl3DpPath::StripInt4;
-                        k_fused_down = exl3_dp_.prep_silu_gu_i4_g256;
-                        fused_down_lws = 128u;
-                    } else if (i4m == Exl3I4Mode::G512 && exl3_dp_.prep_silu_gu_i4_g512 != nullptr) {
-                        fused_exl3_down = true;
-                        fused_exl3_down_path = Exl3DpPath::StripInt4;
-                        k_fused_down = exl3_dp_.prep_silu_gu_i4_g512;
-                        fused_down_lws = 128u;
-                    } else if (i4m == Exl3I4Mode::Row && part.K <= 18432 &&
-                               exl3_dp_.prep_silu_gu_i4_row != nullptr) {
-                        fused_exl3_down = true;
-                        fused_exl3_down_path = Exl3DpPath::StripInt4;
-                        k_fused_down = exl3_dp_.prep_silu_gu_i4_row;
-                        fused_down_lws = 256u;
-                    }
-                } else if (dp == Exl3DpPath::StripInt8 && part.K == I && part.K <= 18432 &&
-                           exl3_dp_.row_i8_enabled && exl3_dp_.prep_silu_gu_i8_row != nullptr) {
+                const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype_, kExl3DpAutoInt8,
+                                                     part.bits2, M, part.N, part.K);
+                if (dp == Exl3DpPath::StripInt8 && part.K == I && part.K <= 18432 &&
+                    exl3_dp_.row_i8_enabled && exl3_dp_.prep_silu_gu_i8_row != nullptr) {
                     fused_exl3_down = true;
                     fused_exl3_down_path = Exl3DpPath::StripInt8;
                     k_fused_down = exl3_dp_.prep_silu_gu_i8_row;

@@ -5,7 +5,7 @@
 ## 1. Architecture & EXL3 prefill precision (`src/gemma4_model.*`, `src/gemma4_config.hpp`)
 
 - Read exact sliding/full attention cadence, head widths (`gemma4_config.hpp` dynamically guards projected head widths across `E2B`/`E4B`/`12B`/`26B-A4B`/`31B`), and shared-KV ownership (`--kv-dtype bf16-shared` / `int8-shared`) fail-closed from config.
-- **Dense `12B` EXL3 prefill rule:** `--exl3-prefill-dtype auto` keeps Gemma-4 `12B` on **exact FP16 L2-Strip** (`default chunk 1536..2048`) because its `48`-layer BF16 residual + logit softcap amplifies INT8 noise past the `2.0e-3` KL gate (`int8`/`int4` are strictly opt-in).
+- **Dense `12B` EXL3 prefill rule:** `--exl3-prefill-dtype auto` keeps Gemma-4 `12B` on **exact FP16 L2-Strip** (`default chunk 1536..2048`) because its `48`-layer BF16 residual + logit softcap amplifies INT8 noise past the `2.0e-3` KL gate (`int8` is opt-in; lossy `int4`/W4A4 was permanently removed).
 - **Single-sync sampled top-K replay (`v0.17.0`) & `4×` split-K `D=512` `128-GRF` SLM FlashDecoding (`v0.19.0`, `attn_gqa_slm_*_d512`):** lifts `12B` `32K bf16-shared + DFlash K=4` **`56.21 → 63.76 tok/s` (`+13.43%`, `+0.00 GiB` VRAM, `ndiff = 0`)** and adds `XE_G4_PLE_DTYPE=int8` residency helper for `E2B`/`E4B`.
 
 ## 2. Drafters (`DFlash` & `26B-A4B` Assistant MTP) & Tier-2 COW prefix cache

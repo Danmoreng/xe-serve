@@ -9616,7 +9616,9 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         }
     } cache_guard{prefix_cache, &cache_committed};
 
-    const auto plan = xe2::muse_batch::plan_prefill(prompt, system_prefix_tokens, think_open_id, assistant_id);
+    const auto plan = xe2::muse_batch::plan_prefill(
+        prompt, system_prefix_tokens, think_open_id, assistant_id,
+        xe2::muse_batch::strict_prefix_replay_enabled());
     if (prefix_cache && prefix_cache->enabled()) {
         if (parking) parking->select(*prefix_cache, cache_key, spec_on);
         MuseSnapPtr snap;
@@ -10613,11 +10615,10 @@ static void print_usage() {
         "                                env alias XE_PREFILL_LAYER_SLICE=N) so concurrent decode interleaves between\n"
         "                                layer slices (<= 15 ms p99 TBT target during long prefill; bit-exact ndiff = 0).\n"
         "                                Rejects --pp, --tp > 1, and --loop.\n"
-        "  --prefill-precision auto|bf16|int8|int4  Global prefill (M > 16) compute precision policy (env: XE_PREFILL_PRECISION).\n"
+        "  --prefill-precision auto|bf16|int8  Global prefill (M > 16) compute precision policy (env: XE_PREFILL_PRECISION).\n"
         "                                auto (default): engine native default. bf16: exact BF16/FP16 everywhere.\n"
         "                                int8: 367 TOPS s8 x s8 INT8 prefill (L2-strip on BF16 models, direct s8 x s8 on native INT8, W8A8 on EXL3).\n"
-        "                                int4: 734 TOPS H128 s4 x s4 INT4 prefill on EXL3 dense projections (INT8 fallback where INT4 is unsupported).\n"
-        "  --exl3-prefill-dtype auto|int8|int4|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (env: XE_EXL3_PREFILL_DTYPE).\n"
+        "  --exl3-prefill-dtype auto|int8|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (env: XE_EXL3_PREFILL_DTYPE).\n"
         "                                auto (default): Zero-Bias W8 x g128 A8 for <=5 bpw Qwen4 routed MoE and INT8 L2-strip dequant-once DPAS\n"
         "                                for <=5 bpw Qwen3.5/3.8 hybrid & Llama (XE_EXL3_DENSE_STRIP=0 disables strips); exact FP16 DPAS for Gemma-4\n"
         "                                (exact FP16 L2-strip at --prefill-chunk >= 1536) and >=6 bpw. int8: force INT8 for <=5 bpw; fp16: exact FP16.\n"
@@ -11183,8 +11184,8 @@ static int run_main(int argc, char** original_argv) {
     bool moe_host_off = false;                   // deepseek_v41: --moe-host-gb off (disables persistent host tier)
     std::optional<xe2::TpRatio> tp_ratio;   // --tp-ratio A:B|auto
     std::optional<std::string> tp_collective_dtype_arg; // --tp-collective-dtype bf16|int8
-    std::optional<std::string> prefill_precision_arg;   // --prefill-precision auto|bf16|int8|int4
-    std::optional<std::string> exl3_prefill_dtype_arg;  // --exl3-prefill-dtype auto|int8|int4|fp16
+    std::optional<std::string> prefill_precision_arg;   // --prefill-precision auto|bf16|int8
+    std::optional<std::string> exl3_prefill_dtype_arg;  // --exl3-prefill-dtype auto|int8|fp16
     int max_concurrent = 1;
     int decode_steps_per_prefill = 1;
     std::optional<int> prefill_layer_slice_arg; // --prefill-layer-slice N (0 = off, 1..num_layers up to 64); env XE_PREFILL_LAYER_SLICE
@@ -12090,12 +12091,15 @@ static int run_main(int argc, char** original_argv) {
     const bool muse_batch_mode = muse_glimmer_type && max_concurrent > 1;
     if (muse_batch_mode && (cli_sampling.repetition_guard || cli_sampling.max_generation_seconds > 0))
         throw std::runtime_error("Muse batching does not support --repetition-guard or --max-generation-seconds");
-    if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > 32 || tp_size != 1 ||
+    const int muse_batch_max_c = (tp_size == 2) ? 16 : 32;
+    if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > muse_batch_max_c ||
+                            (tp_size != 1 && tp_size != 2) ||
                             pp_auto || (pp_set && pp_size != 1) ||
                             (kv_quant_str != "int4" && kv_quant_str != "bf16") ||
                             thinking_token_budget > 0 || prefill_chunk > 0)) {
-        throw std::runtime_error("Muse batching requires serve, 1 GPU, --max-concurrent 2..32, "
-                                 "--kv-quant int4|bf16, automatic prefill and no thinking budget");
+        throw std::runtime_error("Muse batching requires serve, 1 GPU (--max-concurrent 2..32) "
+                                 "or --tp 2 (--max-concurrent 2..16), --kv-quant int4|bf16, "
+                                 "automatic prefill and no thinking budget");
     }
     if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
         throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int4, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
@@ -13872,7 +13876,7 @@ static int run_main(int argc, char** original_argv) {
                 xe2::MuseGlimmerVisionEncoder* vp = mg_vision.get();
                 hc.vision_image_cache_stats = [vp] { return vp->image_cache_stats(); };
                 if (muse_batch_mode) {
-                    auto budget = std::make_shared<xe2::muse_batch::VisionBudget>();
+                    auto budget = std::make_shared<xe2::muse_batch::VisionBudget>(max_concurrent);
                     hc.prepare_muse_vision = [vp, budget](GenerateRequest& r) {
                         return xe2::muse_batch::prepare_vision(r, *vp, budget);
                     };
@@ -13882,14 +13886,11 @@ static int run_main(int argc, char** original_argv) {
                 };
             }
             if (muse_batch_mode) {
-                const bool zc_on = pipe.batch_model().kv_zc_enabled();
+                const bool zc_on = pipe.kv_zc_enabled();
                 hc.max_concurrent = max_concurrent;
                 const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
                 const int mg_think_open = tok.reasoning_block(model_type).open_id;
                 hc.prefix_cache = prefix_cache_enabled;
-                if (zc_on) {
-                    hc.prefix_cache_bytes = [&pipe] { return pipe.batch_model().zc_cache_bytes(); };
-                }
                 hc.thinking_budget_enforced = false;
                 const bool adaptive = eff_dflash_k > 0 && !set_dflash_k;
                 xe2::muse_batch::PrefixCacheOptions pc_opt;
@@ -13897,17 +13898,46 @@ static int run_main(int argc, char** original_argv) {
                 pc_opt.total_budget_bytes = mg_pc_budget;
                 pc_opt.think_open_id = mg_think_open;
                 pc_opt.assistant_id = tok.token_to_id("assistant");
+                size_t ram_budget_bytes = 0;
+                if (prefix_cache_enabled && pipe.tp2() && !zc_on) {
+                    if (prefix_cache_mb >= 0) {
+                        ram_budget_bytes = (size_t)prefix_cache_mb << 20;
+                    } else {
+                        const uint64_t avail = xe2::mem_available_bytes();
+                        const uint64_t auto_b = avail > 0 ? std::min<uint64_t>(avail / 4, 32ULL << 30) : (4ULL << 30);
+                        ram_budget_bytes = (size_t)std::max<uint64_t>(auto_b, 1024ULL << 20);
+                    }
+                }
+                xe2::MuseRamPrefixCache ram_cache(ram_budget_bytes);
+                const bool park_en = pipe.tp2() && !zc_on &&
+                    !(std::getenv("XE_MG_NO_RAM_PARK") && std::strcmp(std::getenv("XE_MG_NO_RAM_PARK"), "1") == 0);
+                xe2::muse_batch::RamBatchConfig ram_cfg;
+                if (pipe.tp2() && !zc_on) {
+                    ram_cfg.ram_cache = &ram_cache;
+                    ram_cfg.enable_parking = park_en;
+                    ram_cfg.think_open_id = mg_think_open;
+                    hc.prefix_cache = ram_cache.enabled();
+                    hc.prefix_cache_bytes = [&ram_cache] { return ram_cache.resident_bytes(); };
+                } else if (zc_on) {
+                    hc.prefix_cache_bytes = [&pipe] { return pipe.zc_cache_bytes(); };
+                }
                 const std::string pc_desc = zc_on
                     ? (prefix_cache_enabled ? "zero-copy paged" : "off")
-                    : (prefix_cache_enabled
-                           ? ("on" + (mg_pc_budget > 0 ? " (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)" : ""))
-                           : "off");
-                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache %s\n",
-                            max_concurrent, xe2::muse_quant_format_name(pipe.config().quant_format),
-                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "", pc_desc.c_str());
-                return xe2::muse_batch::run(pipe.batch_model(), hc, eos_ids, eff_dflash_k, adaptive,
+                    : (pipe.tp2()
+                           ? (ram_cache.enabled()
+                                  ? ("COW RAM (" + std::to_string(ram_budget_bytes >> 20) + " MiB)")
+                                  : "off")
+                           : (prefix_cache_enabled
+                                  ? ("on" + (mg_pc_budget > 0 ? " (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)" : ""))
+                                  : "off"));
+                std::printf("[Muse] %d slots (%s, %s, kv=%s), shared DFlash K=%d%s, prefix cache %s, overflow park %s\n",
+                            max_concurrent, pipe.tp2() ? "TP=2" : "1x GPU",
+                            xe2::muse_quant_format_name(pipe.config().quant_format),
+                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "",
+                            pc_desc.c_str(), park_en ? "ON" : "OFF");
+                return xe2::muse_batch::run(pipe, hc, eos_ids, eff_dflash_k, adaptive,
                     [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); },
-                    xe2::muse_batch::NoEvents{}, pc_opt);
+                    xe2::muse_batch::NoEvents{}, pc_opt, ram_cfg);
             }
             const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
             MuseLineageCache mg_pc(prefix_cache_enabled, mg_pc_budget);
