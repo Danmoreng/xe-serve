@@ -1610,7 +1610,7 @@ struct MuseGlimmerModel::Impl {
             tp_host_buf[1] = static_cast<uint8_t*>(host_slab) + tp_epoch_bytes;
         }
         opt.tp_peer->publish_rank(opt.tp_rank, recv_slab, tp_flags_dev, host_slab,
-                                  tp_slot_bytes, tp_max_rows,
+                                  2 * tp_epoch_bytes, tp_max_rows,
                                   (size_t)tp_max_rows * (size_t)cfg.hidden_size, opt.tp_size);
     }
 
