@@ -1181,6 +1181,41 @@ static void test_crc32c_exactness() {
     CHECK(incremental_ok);
 }
 
+static void test_multichunk_prefetch_round_trip() {
+    TempDir td("multichunk");
+    const auto layout = Q4KvLayout::symmetric(Q4KvQuant::Bf16);
+    const uint64_t model_hash = compute_q4_model_identity_hash(
+        "/models/qwen4-35b-a3b", 40, 2048, 2, 256, 248320, 1, 1, 1, "multichunk");
+    NvmePrefixConfig cfg;
+    cfg.dir = td.str();
+    cfg.max_bytes = 128ULL << 20;
+    cfg.model_identity_hash = model_hash;
+    cfg.kv_layout = layout;
+    const auto tokens = make_tokens(9000, 320);
+    auto orig = make_rich_entry(tokens, layout, GdnStateDtype::F32, false, false, 0, 1, 9u << 20, 4242u);
+    std::vector<int> followup = tokens;
+    followup.push_back(7);
+
+    auto load_once = [&]() {
+        NvmePrefixStore store(cfg);
+        const std::string key = store.make_entry_key(*orig);
+        CHECK(store.spill_sync(orig));
+        CHECK(store.stats().cur_disk_bytes > kXep3IoChunk);
+        NvmeLoadStatus lstat = NvmeLoadStatus::NotFound;
+        auto loaded = store.load_entry_from_file(
+            store.entry_path_for_key(key), GdnStateDtype::F32, &followup, orig->images, false, false, &lstat);
+        CHECK(lstat == NvmeLoadStatus::Ok);
+        CHECK(loaded != nullptr);
+        if (loaded) CHECK(entry_equal(*orig, *loaded));
+    };
+
+    ::unsetenv("XE_XEP3_PREFETCH");
+    load_once();
+    CHECK(::setenv("XE_XEP3_PREFETCH", "0", 1) == 0);
+    load_once();
+    ::unsetenv("XE_XEP3_PREFETCH");
+}
+
 int main() {
     SECTION("Round-trip XEP3 spill & reload (BF16, INT8, k8v4, GDN BF16 S_state, restart)",
             test_round_trip_all_formats);
@@ -1201,6 +1236,8 @@ int main() {
             test_cli_and_env_validation);
     SECTION("CRC32C exactness: check vector, unaligned/random sizes, incremental chain, SSE4.2 fallback equality",
             test_crc32c_exactness);
+    SECTION("Multi-chunk XEP3 restore with prefetch on and serial rollback",
+            test_multichunk_prefetch_round_trip);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;
