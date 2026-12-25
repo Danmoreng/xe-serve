@@ -9,7 +9,7 @@ Fastest way for humans and coding agents to find the exact doc or skill without 
 | **Copy-paste the exact command for my GPU + RAM** | [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md#0-quick-copy-paste-i-have-x-gpu--y-ram--run-this) |
 | **See what's new in `v0.19.0` & when to turn on each flag** | [`AGENT-UPGRADE-v0.19.0.md`](AGENT-UPGRADE-v0.19.0.md) *(prior: [`AGENT-UPGRADE-v0.18.0.md`](AGENT-UPGRADE-v0.18.0.md))* |
 | **Look up a CLI flag or `XE_*` environment variable** | [`CLI-REFERENCE.md`](CLI-REFERENCE.md) |
-| **Pick a quant tier or convert a Hugging Face model to EXL3** | [`QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md) · [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) |
+| **Pick a quant tier, check B70 bandwidth/power physics, or convert to EXL3** | [`QUANTIZATION-ROOFLINE.md`](QUANTIZATION-ROOFLINE.md) · [`QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md) · [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) |
 | **Check real-sampling benchmarks or release measurement rules** | [`BENCHMARKS.md`](BENCHMARKS.md) · [`RELEASE-CONDITIONS.md`](RELEASE-CONDITIONS.md) |
 | **Understand speculative decoding (MTP, DFlash-2, Glimpse, DSpark, SoloSpec)** | [`DRAFTING-ARCHITECTURE.md`](DRAFTING-ARCHITECTURE.md) · [`GLIMPSE-TRAINING-GUIDE.md`](GLIMPSE-TRAINING-GUIDE.md) |
 | **Run on a Lunar Lake / Panther Lake Linux laptop iGPU (UMA)** | [`LAPTOP-IGPU-GUIDE.md`](LAPTOP-IGPU-GUIDE.md) |
@@ -25,6 +25,7 @@ Fastest way for humans and coding agents to find the exact doc or skill without 
 | [`AGENT-UPGRADE-v0.19.0.md`](AGENT-UPGRADE-v0.19.0.md) | `v0.19.0` E2E Before/After table, opt-in flag rules, per-model flags, hardware caveats. | Looking for older releases (see `AGENT-UPGRADE-v0.5.0.md`–`v0.18.0.md`). |
 | [`CLI-REFERENCE.md`](CLI-REFERENCE.md) | Exhaustive reference for every CLI command, flag, HTTP limit, and `XE_*` env var. | You only need a quick card recipe. |
 | [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) | Native EXL3 (`mul1`) conversion, compatibility checks (`xe_check_hf_quant.py`), and recipes across 9 families. | Using pre-quantized HF checkpoints directly. |
+| [`QUANTIZATION-ROOFLINE.md`](QUANTIZATION-ROOFLINE.md) | Xe2 GDDR6 roofline math, `4 bpw` EXL3 MBU & quality, and live Linux `hwmon` Watt / `J/tok` comparisons (EXL3 vs MXFP4, speculative energy). | Not auditing quant bandwidth or power. |
 | [`QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md) | Unified `effective_bpw` census (`xe_census.py`) and EXL3/XeBit quality-vs-VRAM ladders. | Already picked a checkpoint. |
 | [`QUANTIZING-MODELS.md`](QUANTIZING-MODELS.md) | Offline quantization scripts (GPTQ, XeBit, PLE tables, sidecar extractors). | Not building custom quant packs. |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | Full real-sampling `4K–256K` curves, community submissions, and `xe-serve bench` / `xecores.com` schema. | Not auditing or submitting benchmark numbers. |
