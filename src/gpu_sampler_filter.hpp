@@ -6,11 +6,15 @@
 #include "sampler.hpp"
 #include "sampling_params.hpp"
 #include "structured_output.hpp"
+#include "xe_core/coupled_gumbel.hpp"
+#include "xe_core/step_graph_key.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -147,10 +151,11 @@ inline bool apply_gpu_filter_plan_cpu_ref(float* logits, int V, const GpuLogitFi
 }
 
 // Device-side wrapper. Runtime must outlive the object; the pinned host stamp and device slab are
-// persistent runtime allocations rather than per-request temporary DMA buffers. apply() only enqueues
-// work: it performs no sync or readback, rejects graph recording, and refuses reuse while an upload may
-// still be outstanding. Call after_sync() only after the caller's ordinary immediate-list synchronization
-// (for example the existing top-k readback sync). Command-submit failures propagate through Runtime.
+// persistent runtime allocations rather than per-request temporary DMA buffers.
+// Double-buffered (2 slots):
+//   - Legacy apply() / after_sync() operate on slot 0 with exact base pointers (100% backwards-compatible).
+//   - Zero-wait graph-recordable path: prepare_upload_slot(slot, ...) packs and uploads outside the graph
+//     (or on immediate/BCS), then launch_slot(logits, ..., prepared) launches inside recorded or immediate lists.
 template<class Runtime, class Module>
 class GpuLogitFilterDevice {
     using Kernel = decltype(std::declval<Runtime&>().try_get_kernel(std::declval<Module>(), ""));
@@ -159,9 +164,23 @@ class GpuLogitFilterDevice {
     Kernel sparse_ = nullptr, mask_ = nullptr;
     std::byte* host_ = nullptr;
     std::byte* device_ = nullptr;
+    size_t slot_bytes_ = 0;
     size_t alloc_bytes_ = 0;
-    bool pending_ = false;
+    std::array<bool, 2> pending_{false, false};
+
+    std::byte* host_slot(int slot) const noexcept { return host_ + static_cast<size_t>(slot & 1) * slot_bytes_; }
+    std::byte* device_slot(int slot) const noexcept { return device_ + static_cast<size_t>(slot & 1) * slot_bytes_; }
+
 public:
+    struct PreparedSlot {
+        int slot = 0;
+        int n = 0;
+        size_t mask_offset = 0;
+        bool has_bitmask = false;
+        int veto = -1;
+        size_t upload_bytes = 0;
+    };
+
     GpuLogitFilterDevice(Runtime& rt, Module mod_xe2_256, std::type_identity_t<Module> mod_xe2_128, int vocab_size)
         : rt_(rt), vocab_(vocab_size) {
         for (auto mod_xe2_cand : {mod_xe2_128, mod_xe2_256}) {
@@ -171,16 +190,26 @@ public:
             if (sparse_ && mask_) break;
         }
         if (!sparse_ || !mask_ || vocab_ <= 0) return;
-        alloc_bytes_ = 12u * (GpuLogitFilterPlan::kMaxSparseItems + 1) + 4u * (1 + (vocab_ - 1) / 32);
+        const size_t raw_slot = 12u * (GpuLogitFilterPlan::kMaxSparseItems + 1) + 4u * (1 + (vocab_ - 1) / 32);
+        slot_bytes_ = (raw_slot + 63u) & ~size_t(63u);
+        alloc_bytes_ = 2u * slot_bytes_;
         host_ = static_cast<std::byte*>(rt_.alloc_host(alloc_bytes_));
-        device_ = static_cast<std::byte*>(rt_.alloc_device(alloc_bytes_));
+        try {
+            device_ = static_cast<std::byte*>(rt_.alloc_device(alloc_bytes_));
+        } catch (...) {
+            if constexpr (requires { rt_.free_host(host_); }) {
+                if (host_) { try { rt_.free_host(host_); } catch (...) {} }
+            }
+            host_ = nullptr;
+            throw;
+        }
     }
     ~GpuLogitFilterDevice() {
         try {
             if constexpr (requires { rt_.free_host(host_); rt_.free_device(device_, alloc_bytes_); }) {
-                if (pending_) {
+                if (pending_[0] || pending_[1]) {
                     if constexpr (requires { rt_.sync(); }) rt_.sync();
-                    pending_ = false;
+                    pending_ = {false, false};
                 }
                 if (host_) rt_.free_host(host_);
                 if (device_) rt_.free_device(device_, alloc_bytes_);
@@ -191,17 +220,27 @@ public:
     GpuLogitFilterDevice(const GpuLogitFilterDevice&) = delete;
     GpuLogitFilterDevice& operator=(const GpuLogitFilterDevice&) = delete;
     bool available() const { return device_ != nullptr; }
+    size_t slot_stride_bytes() const noexcept { return slot_bytes_; }
+    bool slot_pending(int slot) const noexcept { return pending_[static_cast<size_t>(slot & 1)]; }
+
     // Only after the caller's normal immediate-list sync, e.g. for top-k readback.
-    void after_sync() { pending_ = false; }
-    bool apply(void* logits, int row_stride, int row, const GpuLogitFilterPlan& plan, GrammarGpuMaskView mask = {}) {
-        if (!available() || pending_ || !logits || row < 0 || row_stride < vocab_ ||
-            rt_.active_cl_ != rt_.cmdlist_ || !gpu_filter_compatible(plan, vocab_, mask)) return false;
+    void after_sync() { pending_[0] = false; }
+    void after_sync_slot(int slot) { pending_[static_cast<size_t>(slot & 1)] = false; }
+    void after_sync_all() { pending_ = {false, false}; }
+
+    // Packs host buffer and uploads to device slot. Safe to call on immediate or BCS before graph replay.
+    bool prepare_upload_slot(int slot, const GpuLogitFilterPlan& plan, GrammarGpuMaskView mask,
+                             PreparedSlot& out) {
+        const int s = slot & 1;
+        if (!available() || pending_[s] || !gpu_filter_compatible(plan, vocab_, mask)) return false;
         const bool bits = mask.kind != GrammarGpuMaskView::Kind::Passthrough;
         const int veto = mask.suppressed_token_id >= 0 ? mask.suppressed_token_id : plan.suppressed_token_id();
         const int n = static_cast<int>(plan.items().size());
-        auto* ids = reinterpret_cast<int32_t*>(host_);
-        auto* adds = reinterpret_cast<float*>(host_ + 4 * n);
-        auto* reps = reinterpret_cast<float*>(host_ + 8 * n);
+        std::byte* hbase = host_slot(s);
+        std::byte* dbase = device_slot(s);
+        auto* ids = reinterpret_cast<int32_t*>(hbase);
+        auto* adds = reinterpret_cast<float*>(hbase + 4 * n);
+        auto* reps = reinterpret_cast<float*>(hbase + 8 * n);
         bool counted = false;
         for (int i = 0; i < n; ++i) {
             const auto& t = plan.items()[i];
@@ -218,17 +257,257 @@ public:
         }
         const size_t offset = 12u * (n + counted);
         const size_t mask_bytes = bits ? 4u * mask.num_words : 0;
-        if (bits) std::memcpy(host_ + offset, mask.bitmask_words, mask_bytes);
+        if (bits) std::memcpy(hbase + offset, mask.bitmask_words, mask_bytes);
         if (offset + mask_bytes) {
-            rt_.h2d(device_, host_, offset + mask_bytes);
-            pending_ = true;
+            rt_.h2d(dbase, hbase, offset + mask_bytes);
+            pending_[s] = true;
         }
-        if (n) rt_.launch(sparse_, (n + 127) / 128, 1, 1, 128, 1, 1,
-                         logits, device_, device_ + 8 * n, device_ + 4 * n, n, vocab_, row_stride, row);
-        if (bits || (veto >= 0 && veto < vocab_))
-            rt_.launch(mask_, bits ? (uint32_t(vocab_) + 127) / 128 : 1u, 1, 1, 128, 1, 1,
-                       logits, bits ? device_ + offset : device_, vocab_, veto, int(bits), row_stride, row);
+        out = PreparedSlot{s, n, offset, bits, veto, offset + mask_bytes};
         return true;
+    }
+
+    // Launches filter kernels onto rt_.active_cl_ (works in BOTH immediate and recorded command lists!).
+    bool launch_slot(void* logits, int row_stride, int row, const PreparedSlot& ps) {
+        if (!available() || !logits || row < 0 || row_stride < vocab_) return false;
+        std::byte* dbase = device_slot(ps.slot);
+        if (ps.n) {
+            rt_.launch(sparse_, static_cast<uint32_t>((ps.n + 127) / 128), 1, 1, 128, 1, 1,
+                       logits, dbase, dbase + 8 * ps.n, dbase + 4 * ps.n, ps.n, vocab_, row_stride, row);
+        }
+        if (ps.has_bitmask || (ps.veto >= 0 && ps.veto < vocab_)) {
+            rt_.launch(mask_, ps.has_bitmask ? (static_cast<uint32_t>(vocab_) + 127u) / 128u : 1u, 1, 1, 128, 1, 1,
+                       logits, ps.has_bitmask ? (dbase + ps.mask_offset) : dbase, vocab_, ps.veto,
+                       static_cast<int>(ps.has_bitmask), row_stride, row);
+        }
+        return true;
+    }
+
+    // Legacy immediate-list single-slot path (slot 0, exact base pointers).
+    bool apply(void* logits, int row_stride, int row, const GpuLogitFilterPlan& plan, GrammarGpuMaskView mask = {}) {
+        if (!available() || pending_[0] || !logits || row < 0 || row_stride < vocab_ ||
+            rt_.active_cl_ != rt_.cmdlist_ || !gpu_filter_compatible(plan, vocab_, mask)) return false;
+        PreparedSlot ps{};
+        if (!prepare_upload_slot(0, plan, mask, ps)) return false;
+        return launch_slot(logits, row_stride, row, ps);
+    }
+};
+
+// CPU reference oracle matching OpenCL kernel `xe2_sample_top64_draw` bit-for-bit.
+inline core::XeSamplerOutDev top64_draw_cpu_ref(const float* top_val, const int32_t* top_idx,
+                                                int K, int top_k_limit, bool use_mass,
+                                                float mass_val, float nan_flag,
+                                                float temperature, float top_p, float min_p,
+                                                uint64_t key, uint64_t pos) noexcept {
+    core::XeSamplerOutDev out{};
+    int k_eff = std::min(K, 64);
+    if (top_k_limit > 0 && top_k_limit < k_eff) k_eff = top_k_limit;
+    if (k_eff <= 0 || !top_val || !top_idx || (use_mass && nan_flag != 0.0f) || !std::isfinite(top_val[0])) {
+        out.token_id = (k_eff > 0 && top_idx) ? top_idx[0] : 0;
+        out.token_logit = (k_eff > 0 && top_val) ? top_val[0] : -std::numeric_limits<float>::infinity();
+        out.row_max = -std::numeric_limits<float>::infinity();
+        out.flags = core::kXeSampleOutFlagFallbackCpu | core::kXeSampleOutFlagNonFinite;
+        return out;
+    }
+    const float mx = top_val[0];
+    if (temperature <= 0.0f || k_eff == 1) {
+        out.token_id = top_idx[0];
+        out.token_logit = mx;
+        out.row_max = mx;
+        out.total_mass = 1.0f;
+        out.accepted_prob = 1.0f;
+        out.flags = 0u;
+        return out;
+    }
+    const float inv_t = 1.0f / temperature;
+    std::array<float, 64> w{};
+    float sum_k = 0.0f;
+    int finite_k = 0;
+    for (int i = 0; i < k_eff; ++i) {
+        const float v = top_val[i];
+        if (!std::isfinite(v)) break;
+        w[i] = std::exp((v - mx) * inv_t);
+        sum_k += w[i];
+        finite_k = i + 1;
+    }
+    if (finite_k <= 0 || !(sum_k > 0.0f)) {
+        out.token_id = top_idx[0];
+        out.token_logit = mx;
+        out.row_max = mx;
+        out.flags = core::kXeSampleOutFlagFallbackCpu | core::kXeSampleOutFlagNonFinite;
+        return out;
+    }
+    const float full_mass = use_mass ? mass_val : sum_k;
+    const float norm_mass = (full_mass > sum_k) ? full_mass : sum_k;
+    const float min_w = (min_p > 0.0f) ? (min_p * w[0]) : 0.0f;
+
+    int kept = 0;
+    float kept_sum = 0.0f;
+    float cdf = 0.0f;
+    const bool apply_top_p = (top_p > 0.0f && top_p < 1.0f);
+    for (int i = 0; i < finite_k; ++i) {
+        if (i > 0 && min_w > 0.0f && w[i] < min_w) break;
+        kept = i + 1;
+        kept_sum += w[i];
+        cdf += w[i] / norm_mass;
+        if (apply_top_p && cdf >= top_p) break;
+    }
+    if (use_mass && apply_top_p && cdf < top_p && kept == finite_k) {
+        out.token_id = top_idx[0];
+        out.token_logit = mx;
+        out.row_max = mx;
+        out.total_mass = norm_mass;
+        out.flags = core::kXeSampleOutFlagFallbackCpu;
+        return out;
+    }
+    const float u = core::sample_step_uniform01(key, pos);
+    const float target = u * kept_sum;
+    float acc = 0.0f;
+    int chosen = kept - 1;
+    for (int i = 0; i < kept; ++i) {
+        acc += w[i];
+        if (acc >= target) { chosen = i; break; }
+    }
+    out.token_id = top_idx[chosen];
+    out.token_logit = top_val[chosen];
+    out.row_max = mx;
+    out.total_mass = norm_mass;
+    out.accepted_prob = w[chosen] / kept_sum;
+    out.flags = 0u;
+    return out;
+}
+
+// Zero-wait in-graph GPU sampler device wrapper: binds the 5 zero-spill `xe2_sample_*` kernels
+// so engines can run multi-row softmax mass, Coupled Gumbel-Max argmax, or GPU top-64 nucleus/min-p
+// draws inside a recorded command list and read back only 64 B/row (`XeSamplerOutDev`).
+// Rollback switch: XE_GPU_SAMPLE_DRAW=0 disables the device draw path.
+template<class Runtime, class Module>
+class GpuZeroWaitSamplerDevice {
+    using Kernel = decltype(std::declval<Runtime&>().try_get_kernel(std::declval<Module>(), ""));
+    Runtime& rt_;
+    int max_rows_ = 0;
+    int num_wg_ = 0;
+    bool enabled_ = true;
+    Kernel k_mass_s1_ = nullptr;
+    Kernel k_mass_s2_ = nullptr;
+    Kernel k_gumbel_s1_ = nullptr;
+    Kernel k_gumbel_s2_ = nullptr;
+    Kernel k_top64_draw_ = nullptr;
+
+    void* d_mass_part_ = nullptr;   // [max_rows, 2 * num_wg] float
+    void* d_mass_out_ = nullptr;    // [max_rows, 2] float
+    void* d_gumbel_val_ = nullptr;  // [max_rows, num_wg] float
+    void* d_gumbel_idx_ = nullptr;  // [max_rows, num_wg] int32
+    void* d_packets_ = nullptr;     // [max_rows] XeSamplerOutDev (64 B/row)
+    core::XeSamplerOutDev* h_packets_ = nullptr;
+    size_t mass_part_bytes_ = 0;
+    size_t mass_out_bytes_ = 0;
+    size_t gumbel_val_bytes_ = 0;
+    size_t gumbel_idx_bytes_ = 0;
+    size_t packets_bytes_ = 0;
+
+public:
+    GpuZeroWaitSamplerDevice(Runtime& rt, Module mod_xe2_256, std::type_identity_t<Module> mod_xe2_128,
+                             int max_rows = 32, int num_wg = 64)
+        : rt_(rt), max_rows_(std::max(1, max_rows)), num_wg_(std::clamp(num_wg, 1, 256)) {
+        const char* env = std::getenv("XE_GPU_SAMPLE_DRAW");
+        if (env && env[0] == '0' && env[1] == '\0') {
+            enabled_ = false;
+            return;
+        }
+        for (auto cand : {mod_xe2_128, mod_xe2_256}) {
+            if (!cand) continue;
+            k_mass_s1_ = rt_.try_get_kernel(cand, "xe2_sample_mass_rows_s1");
+            k_mass_s2_ = rt_.try_get_kernel(cand, "xe2_sample_mass_rows_s2");
+            k_gumbel_s1_ = rt_.try_get_kernel(cand, "xe2_sample_gumbel_argmax_s1");
+            k_gumbel_s2_ = rt_.try_get_kernel(cand, "xe2_sample_gumbel_argmax_s2");
+            k_top64_draw_ = rt_.try_get_kernel(cand, "xe2_sample_top64_draw");
+            if (k_mass_s1_ && k_mass_s2_ && k_gumbel_s1_ && k_gumbel_s2_ && k_top64_draw_) break;
+        }
+        if (!k_mass_s1_ || !k_mass_s2_ || !k_gumbel_s1_ || !k_gumbel_s2_ || !k_top64_draw_) return;
+        mass_part_bytes_ = static_cast<size_t>(max_rows_) * static_cast<size_t>(2 * num_wg_) * sizeof(float);
+        mass_out_bytes_ = static_cast<size_t>(max_rows_) * 2u * sizeof(float);
+        gumbel_val_bytes_ = static_cast<size_t>(max_rows_) * static_cast<size_t>(num_wg_) * sizeof(float);
+        gumbel_idx_bytes_ = static_cast<size_t>(max_rows_) * static_cast<size_t>(num_wg_) * sizeof(int32_t);
+        packets_bytes_ = static_cast<size_t>(max_rows_) * sizeof(core::XeSamplerOutDev);
+        try {
+            d_mass_part_ = rt_.alloc_device(mass_part_bytes_);
+            d_mass_out_ = rt_.alloc_device(mass_out_bytes_);
+            d_gumbel_val_ = rt_.alloc_device(gumbel_val_bytes_);
+            d_gumbel_idx_ = rt_.alloc_device(gumbel_idx_bytes_);
+            d_packets_ = rt_.alloc_device(packets_bytes_);
+            h_packets_ = static_cast<core::XeSamplerOutDev*>(rt_.alloc_host(packets_bytes_));
+        } catch (...) {
+            release_allocs();
+            throw;
+        }
+    }
+
+    ~GpuZeroWaitSamplerDevice() { release_allocs(); }
+
+private:
+    void release_allocs() noexcept {
+        try {
+            if constexpr (requires { rt_.free_host(h_packets_); rt_.free_device(d_packets_, packets_bytes_); }) {
+                if (h_packets_) { rt_.free_host(h_packets_); h_packets_ = nullptr; }
+                if (d_packets_) { rt_.free_device(d_packets_, packets_bytes_); d_packets_ = nullptr; }
+                if (d_gumbel_idx_) { rt_.free_device(d_gumbel_idx_, gumbel_idx_bytes_); d_gumbel_idx_ = nullptr; }
+                if (d_gumbel_val_) { rt_.free_device(d_gumbel_val_, gumbel_val_bytes_); d_gumbel_val_ = nullptr; }
+                if (d_mass_out_) { rt_.free_device(d_mass_out_, mass_out_bytes_); d_mass_out_ = nullptr; }
+                if (d_mass_part_) { rt_.free_device(d_mass_part_, mass_part_bytes_); d_mass_part_ = nullptr; }
+            }
+        } catch (...) {
+        }
+    }
+
+public:
+
+    GpuZeroWaitSamplerDevice(const GpuZeroWaitSamplerDevice&) = delete;
+    GpuZeroWaitSamplerDevice& operator=(const GpuZeroWaitSamplerDevice&) = delete;
+
+    bool available() const noexcept { return enabled_ && d_packets_ != nullptr && h_packets_ != nullptr; }
+    int max_rows() const noexcept { return max_rows_; }
+    void* dev_mass_out() const noexcept { return d_mass_out_; }
+    void* dev_packets() const noexcept { return d_packets_; }
+    const core::XeSamplerOutDev* host_packets() const noexcept { return h_packets_; }
+
+    bool enqueue_mass_rows(const void* d_logits, const void* d_top_val,
+                           int rows, int vocab, int row_stride, int topk_stride, float temperature) {
+        if (!available() || !d_logits || !d_top_val || rows <= 0 || rows > max_rows_ ||
+            vocab <= 0 || row_stride < vocab || !(temperature > 0.0f)) return false;
+        rt_.launch(k_mass_s1_, static_cast<uint32_t>(num_wg_), static_cast<uint32_t>(rows), 1,
+                   256, 1, 1, d_logits, d_top_val, d_mass_part_, vocab, row_stride, topk_stride, temperature);
+        rt_.launch(k_mass_s2_, 1, static_cast<uint32_t>(rows), 1,
+                   256, 1, 1, d_mass_part_, d_mass_out_, num_wg_);
+        return true;
+    }
+
+    bool enqueue_coupled_gumbel_rows(const void* d_logits, int rows, int vocab, int row_stride,
+                                     float temperature, uint64_t key, uint64_t base_pos) {
+        if (!available() || !d_logits || rows <= 0 || rows > max_rows_ ||
+            vocab <= 0 || row_stride < vocab || !(temperature > 0.0f)) return false;
+        const float inv_temp = 1.0f / temperature;
+        rt_.launch(k_gumbel_s1_, static_cast<uint32_t>(num_wg_), static_cast<uint32_t>(rows), 1,
+                   256, 1, 1, d_logits, d_gumbel_val_, d_gumbel_idx_, vocab, row_stride, inv_temp, key, base_pos);
+        rt_.launch(k_gumbel_s2_, 1, static_cast<uint32_t>(rows), 1,
+                   256, 1, 1, d_gumbel_val_, d_gumbel_idx_, d_logits, d_packets_, num_wg_, row_stride);
+        return true;
+    }
+
+    bool enqueue_top64_draw_rows(const void* d_top_val, const void* d_top_idx,
+                                 int rows, int K, int topk_stride, int top_k_limit, bool use_mass,
+                                 float temperature, float top_p, float min_p,
+                                 uint64_t key, uint64_t base_pos) {
+        if (!available() || !d_top_val || !d_top_idx || rows <= 0 || rows > max_rows_ || K <= 0) return false;
+        rt_.launch(k_top64_draw_, 1, static_cast<uint32_t>(rows), 1,
+                   16, 1, 1, d_top_val, d_top_idx, d_mass_out_, d_packets_,
+                   K, topk_stride, top_k_limit, static_cast<int>(use_mass),
+                   temperature, top_p, min_p, key, base_pos);
+        return true;
+    }
+
+    void enqueue_readback_packets(int rows) {
+        if (!available() || rows <= 0 || rows > max_rows_) return;
+        rt_.d2h(h_packets_, d_packets_, static_cast<size_t>(rows) * sizeof(core::XeSamplerOutDev));
     }
 };
 
