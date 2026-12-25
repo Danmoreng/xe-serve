@@ -155,7 +155,7 @@ struct Job {
         if (adaptive) {
             if (active > 6) return 0;
             if (active <= 4)
-                cap = reduced ? min(K, 3) : active == 1 ? min(K, 7) : active == 3 ? min(K, 4) : min(K, 3);
+                cap = reduced ? min(K, 3) : min(K, (16 / active) - 1);
             else
                 cap = min(K, (16 / active) - 1);
         } else if (active * (cap + 1) > 64) {

@@ -1635,7 +1635,7 @@ struct MuseGlimmerModel::Impl {
             h_step_meta = static_cast<MuseStepMeta*>(rt->alloc_host(sizeof(MuseStepMeta)));
             *h_step_meta = MuseStepMeta{};
             d_step_meta = rt->alloc_device(sizeof(MuseStepMeta));
-            h_graph_tok_ids = static_cast<int32_t*>(rt->alloc_host((size_t)kMaxVerify * sizeof(int32_t)));
+            h_graph_tok_ids = static_cast<int32_t*>(rt->alloc_host((size_t)kMaxBatchRows * sizeof(int32_t)));
             h_df_meta = static_cast<int32_t*>(rt->alloc_host(4ULL * sizeof(int32_t)));
             d_df_meta = rt->alloc_device(4ULL * sizeof(int32_t));
             h_compact_path = static_cast<int32_t*>(rt->alloc_host((size_t)kMaxVerify * sizeof(int32_t)));
@@ -1876,6 +1876,7 @@ struct MuseGlimmerModel::Impl {
     void ensure_batch_scratch(int need_rows) {
         if (need_rows > batch_meta_cap) {
             rt->sync();
+            clear_recorded_graphs();
             const int cap = std::max(need_rows, std::max(64, batch_meta_cap * 2));
             if (d_slot_ids) rt->free_device(d_slot_ids, (size_t)batch_meta_cap * sizeof(int32_t));
             if (d_pos_ids)  rt->free_device(d_pos_ids,  (size_t)batch_meta_cap * sizeof(int32_t));
@@ -3198,12 +3199,14 @@ struct MuseGlimmerModel::Impl {
         ensure_scratch(M);
         if (multi_span) {
             ensure_batch_scratch(M);
-            int row = 0;
-            for (const auto& span : spans) {
-                for (int r = 0; r < span.rows; ++r) {
-                    h_slot_ids[row] = span.slot;
-                    h_pos_ids[row]  = span.position + r;
-                    ++row;
+            if (!recording) {
+                int row = 0;
+                for (const auto& span : spans) {
+                    for (int r = 0; r < span.rows; ++r) {
+                        h_slot_ids[row] = span.slot;
+                        h_pos_ids[row]  = span.position + r;
+                        ++row;
+                    }
                 }
             }
             rt->h2d(d_slot_ids, h_slot_ids, (size_t)M * sizeof(int32_t));
@@ -3222,6 +3225,8 @@ struct MuseGlimmerModel::Impl {
                     std::memcpy(h_graph_tok_ids, tokens.data(), (size_t)M * sizeof(int32_t));
                 }
                 rt->h2d(d_step_meta, h_step_meta, sizeof(MuseStepMeta));
+                rt->h2d(d_tok_ids, h_graph_tok_ids, (size_t)M * sizeof(int32_t));
+            } else if (recording && multi_span) {
                 rt->h2d(d_tok_ids, h_graph_tok_ids, (size_t)M * sizeof(int32_t));
             } else if (slots > 1 && h_tok_ring != nullptr && M <= h_tok_ring_stride) {
                 // Event-guarded rotating pinned host ring so consecutive prefill_batch() chunks
@@ -4116,6 +4121,91 @@ struct MuseGlimmerModel::Impl {
         }
         last_argmax_v = h_top64_vals[(size_t)(nrows - 1) * 64ULL];
         return h_top64_ids[(size_t)(nrows - 1) * 64ULL] + v_off;
+    }
+
+    bool can_use_batch_graph(int M, bool all_logits, const MuseGlimmerStageState* io,
+                             const MuseGlimmerVisionContext* vision) const {
+        if (!use_graph || slots <= 1 || zc) return false;
+        if (M < 2 || M > kMaxBatchRows || !all_logits) return false;
+        if (lb != 0 || le != cfg.num_hidden_layers || opt.tp_size > 1) return false;
+        if (io != nullptr || (vision != nullptr && vision->active()) || rt->ts_enabled_) return false;
+        return h_graph_tok_ids != nullptr;
+    }
+
+    // L0 recorded command-list replay for multi-slot decode/verify (spans.size() > 1, M <= kMaxBatchRows).
+    // All multi-slot kernels read slot/pos arrays from device memory, so ONE recorded graph per total
+    // batch size M serves every slot combination and sequence position with a single GPU submission!
+    void run_batch_graph_and_readback(const std::vector<int32_t>& tokens, std::vector<Span> spans,
+                                      std::vector<MuseGlimmerTopKRow>& out_topk_rows) {
+        const int M = (int)tokens.size();
+        ensure_scratch(M);
+        ensure_batch_scratch(M);
+        if (exl3_ready) {
+            const int df_k = df.loaded ? std::max(n_taps * cfg.hidden_size, df.inter_local) : 0;
+            const int max_k = std::max({cfg.hidden_size, inter_local, hq_local * cfg.head_dim, df_k});
+            ensure_exl3_a_f16((size_t)std::max(M, kMaxVerify) * (size_t)max_k * sizeof(uint16_t));
+        }
+        if (lora_max_rank > 0) ensure_lora_scratch(M);
+        if (imm_dirty) {
+            rt->sync();
+            imm_dirty = false;
+        }
+
+        std::memcpy(h_graph_tok_ids, tokens.data(), (size_t)M * sizeof(int32_t));
+        int row = 0;
+        for (const auto& span : spans) {
+            for (int r = 0; r < span.rows; ++r) {
+                h_slot_ids[row] = span.slot;
+                h_pos_ids[row]  = span.position + r;
+                ++row;
+            }
+        }
+
+        const uint64_t gkey = (1ULL << 63) | (uint64_t(M) << 4) | 1ULL;
+        auto it = fwd_graphs.find(gkey);
+        ze_command_list_handle_t cl = nullptr;
+        if (it != fwd_graphs.end()) {
+            cl = it->second;
+        } else {
+            cl = rt->begin_record();
+            try {
+                pending = spans;
+                (void)run_layers(tokens, 0, nullptr, nullptr, nullptr, /*use_meta=*/false, /*recording=*/true);
+                launch_lm_head_top64_f32(d_h, M, (float)cfg.output_multiplier, cfg.final_logit_softcapping,
+                                         /*allow_xmx=*/xmx_verify);
+                rt->d2h(h_top64_ids,  d_top64_ids,  (size_t)M * 64ULL * sizeof(int32_t));
+                rt->d2h(h_top64_vals, d_top64_vals, (size_t)M * 64ULL * sizeof(float));
+                rt->end_record(cl);
+            } catch (...) {
+                pending.clear();
+                rt->abort_record();
+                rt->destroy_recorded(cl);
+                throw;
+            }
+            fwd_graphs.emplace(gkey, cl);
+        }
+
+        rt->execute_recorded(cl);
+        post_meta_seq = 0;
+        last_logits_raw_exl3 = can_use_exl3_strided_top64((float)cfg.output_multiplier, cfg.final_logit_softcapping);
+        if (df.loaded) {
+            df.last_tap_rows = M;
+            df.last_tap_pos0 = 0;
+        }
+        last = std::move(spans);
+
+        out_topk_rows.resize((size_t)M);
+        const int cnt = std::min(64, v_local);
+        for (int r = 0; r < M; ++r) {
+            auto& tr = out_topk_rows[(size_t)r];
+            tr.count = cnt;
+            for (int i = 0; i < cnt; ++i) {
+                tr.idx[i] = h_top64_ids[(size_t)r * 64ULL + (size_t)i] + v_off;
+                tr.val[i] = h_top64_vals[(size_t)r * 64ULL + (size_t)i];
+            }
+            tr.tail_bound = (cnt > 0) ? tr.val[cnt - 1] : -1e38f;
+        }
+        last_argmax_v = h_top64_vals[(size_t)(M - 1) * 64ULL];
     }
 
     // 1-launch multi-layer KV compaction for non-identity tree paths (pos0 + path_nodes[d] -> pos0 + d).
@@ -5479,6 +5569,13 @@ void MuseGlimmerModel::forward_topk(const std::vector<int32_t>& tokens, int star
     auto& d = *impl_;
     // Per-kernel GPU timestamps for speculative verify steps (M <= 32): XE_SERVE_TS_PROFILE=1 XE_MG_TS_ALL=1.
     const bool ts_verify = (int)tokens.size() <= kMaxVerify && env_flag_on("XE_MG_TS_ALL") && rt_->ts_enabled_;
+    if (!ts_verify && d.slots > 1 && d.pending.size() > 1 &&
+        d.can_use_batch_graph((int)tokens.size(), all_rows, io, vision)) {
+        auto spans = std::move(d.pending);
+        d.pending.clear();
+        d.run_batch_graph_and_readback(tokens, std::move(spans), out_rows);
+        return;
+    }
     if (!ts_verify && d.can_use_fwd_graph((int)tokens.size(), all_rows, false, false, io, nullptr, vision)) {
         (void)d.run_fwd_graph_and_readback(tokens, start_pos, nullptr, all_rows,
                                            nullptr, nullptr, &out_rows);

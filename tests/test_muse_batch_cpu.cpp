@@ -949,7 +949,7 @@ int main() {
     for (int active = 1; active <= 4; ++active) {
         const int depth = j.depth(active, 7, true);
         assert(depth > 0 && active * (depth + 1) <= 16);
-        constexpr int limits[] = {7, 3, 4, 3};
+        constexpr int limits[] = {7, 7, 4, 3};
         assert(depth == limits[active - 1]);
         assert(j.depth(active, 3, false) == 3);
         j.reduced = true;
