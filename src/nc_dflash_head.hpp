@@ -47,7 +47,7 @@ class NcDFlashHead {
     // Diagnostic only. Read the *uncorrected* 64th score so the same test as
     // qwen4_topk64_s2_fast counts rows requiring at least one exact refill.
     // Run the previous 32-way sort on the same logits for a bitwise check.
-    void audit(L0Runtime& rt, int n, void* logits, void* pv, void* pi, void* wv, void* wi,
+    void audit(L0Runtime& rt, int n, int vocab, int n_chunks, void* logits, void* pv, void* pi, void* wv, void* wi,
                void* ov, void* oi, ze_kernel_handle_t ref1, ze_kernel_handle_t ref2,
                float* values, int* ids) {
         std::array<float, capacity * chunks> witness_v;
@@ -55,15 +55,15 @@ class NcDFlashHead {
         std::array<float, capacity * width> v;
         std::array<int, capacity * width> i;
         L0Runtime::DmaUnwindGuard guard(rt);
-        rt.launch(unchecked_merge_, 1, n, 1, 256, 1, 1, pv, pi, ov, oi, chunks, width);
-        rt.d2h(witness_v.data(), wv, n * chunks * sizeof(float));
-        rt.d2h(witness_i.data(), wi, n * chunks * sizeof(int));
+        rt.launch(unchecked_merge_, 1, n, 1, 256, 1, 1, pv, pi, ov, oi, n_chunks, width);
+        rt.d2h(witness_v.data(), wv, n * n_chunks * sizeof(float));
+        rt.d2h(witness_i.data(), wi, n * n_chunks * sizeof(int));
         rt.d2h(v.data(), ov, n * width * sizeof(float));
         rt.d2h(i.data(), oi, n * width * sizeof(int));
         rt.sync();
         for (int r = 0; r < n; ++r) {
             const int last = (r + 1) * width - 1;
-            for (int p = r * chunks; p < (r + 1) * chunks; ++p) {
+            for (int p = r * n_chunks; p < (r + 1) * n_chunks; ++p) {
                 if (nc_topk_better(witness_v[p], witness_i[p], v[last], i[last])) {
                     ++fallback_;
                     break;
@@ -74,8 +74,8 @@ class NcDFlashHead {
         std::copy_n(values, n * K, v.data());
         std::copy_n(ids, n * K, i.data());
         const auto start = Clock::now();
-        rt.launch(ref1, chunks, n, 1, 256, 1, 1, logits, pv, pi, V, K, chunks);
-        rt.launch(ref2, 1, n, 1, 256, 1, 1, pv, pi, ov, oi, chunks * K, K, V);
+        rt.launch(ref1, n_chunks, n, 1, 256, 1, 1, logits, pv, pi, vocab, K, n_chunks);
+        rt.launch(ref2, 1, n, 1, 256, 1, 1, pv, pi, ov, oi, n_chunks * K, K, vocab);
         rt.d2h(values, ov, n * K * sizeof(float));
         rt.d2h(ids, oi, n * K * sizeof(int));
         rt.sync();
@@ -120,23 +120,25 @@ public:
     void collect(L0Runtime& rt, int n, int vocab, int offset, void* logits, void* pv, void* pi,
                  void* wv, void* wi, void* ov, void* oi, ze_kernel_handle_t ref1, ze_kernel_handle_t ref2,
                  float* values, int* ids, std::vector<NemoChonkTopKRow>& out) {
-        if (vocab != V || offset != 0 || n < 1 || n > capacity || !values || !ids)
+        const int n_chunks = (vocab + 2047) / 2048;
+        if (vocab <= 0 || vocab > V || (vocab % 2048) != 0 || (n_chunks % 4) != 0 ||
+            offset < 0 || offset + vocab > V || n < 1 || n > capacity || !values || !ids)
             throw std::logic_error("NemoChonk DFlash2: invalid fused head layout");
         Clock::time_point start{};
         if (unchecked_merge_) { rt.sync(); start = Clock::now(); }
-        rt.launch(fast1_, chunks / 4, n, 1, 64, 1, 1, logits, pv, pi, wv, wi, V, chunks);
-        rt.launch(fast2_, 1, n, 1, 256, 1, 1, pv, pi, wv, wi, logits, values, ids, V, chunks, K);
+        rt.launch(fast1_, n_chunks / 4, n, 1, 64, 1, 1, logits, pv, pi, wv, wi, vocab, n_chunks);
+        rt.launch(fast2_, 1, n, 1, 256, 1, 1, pv, pi, wv, wi, logits, values, ids, vocab, n_chunks, K);
         rt.sync();
         if (unchecked_merge_) {
             fast_us_ += std::chrono::duration<double, std::micro>(Clock::now() - start).count();
-            audit(rt, n, logits, pv, pi, wv, wi, ov, oi, ref1, ref2, values, ids);
+            audit(rt, n, vocab, n_chunks, logits, pv, pi, wv, wi, ov, oi, ref1, ref2, values, ids);
         }
         out.resize((size_t)n);
         for (int r = 0; r < n; ++r) {
             auto& dst = out[(size_t)r];
             dst.count = K;
             std::copy_n(values + r * K, K, dst.val);
-            std::copy_n(ids + r * K, K, dst.idx);
+            for (int j = 0; j < K; ++j) dst.idx[j] = ids[r * K + j] + offset;
             dst.tail_bound = dst.val[K - 1];
         }
     }

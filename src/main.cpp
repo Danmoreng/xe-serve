@@ -3215,7 +3215,7 @@ static void put_qwen4_midprompt_snapshot(xe2::Q4PrefixCache& cache, EngineT& eng
                                          const std::vector<int>& prompt, int len, int chunk_cap, bool with_mtp,
                                          std::span<const xe2::Qwen4ImageKey> images) {
     const int take = plan.checkpoint_len(len, chunk_cap);
-    if (take <= 0 || !xe2::q4_image_prefix_boundary(images, take, with_mtp) ||
+    if (!xe2::q4_allow_midprompt_snapshot(take) || !xe2::q4_image_prefix_boundary(images, take, with_mtp) ||
         engine.prefix_snapshot_bytes(take, with_mtp) > cache.max_bytes())
         return;
     try {
@@ -3765,8 +3765,8 @@ private:
             engine_.abort_prefill_layer_slice();
         }
         engine_.drain_deferred();
-        engine_.flush_async_prefix_entry();
         if (error) {
+            engine_.flush_async_prefix_entry();
             log_job_end(*j, "error", "none");
             slot_live_[(size_t)j->slot_id].invalidate();
             free_slots.push_back(j->slot_id);
@@ -3815,8 +3815,11 @@ private:
             if (engine_.kv_zc_enabled()) engine_.zc_log_stats("job-end");
         }
         log_job_end(*j, j->cancelled.load(std::memory_order_relaxed) ? "cancelled" : "ok", j->finish_reason.c_str());
-        free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
+        // Complete any end-of-prompt host snapshot after the response stats are published so the
+        // snapshot copy is not charged to decode_ms, but before the slot can be reused.
+        engine_.flush_async_prefix_entry();
+        free_slots.push_back(j->slot_id);
         xe2::host_profile_report("scheduler window");
     }
 
@@ -8919,8 +8922,12 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            std::vector<std::vector<float>>& q_probs) {
                     if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
                     if (turn && !turn->mtp_allowed()) return 0;
+                    // Rejection sampling is exact for any proposal distribution q as long as q is the one drawn from,
+                    // so avoid full-vocab D2H + sync stalls on MTP draft rows whenever the GPU top-K gather is non-empty.
+                    const bool exact_mtp_draft = std::getenv("XE_NC_EXACT_MTP_DRAFT") != nullptr &&
+                                                 std::string(std::getenv("XE_NC_EXACT_MTP_DRAFT")) == "1";
                     auto sample_tk = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
-                        if (topk_row_is_exact(row)) {
+                        if (row.count > 0 && (!exact_mtp_draft || topk_row_is_exact(row))) {
                             return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
                         }
                         std::vector<float> full_row;
@@ -10230,7 +10237,7 @@ static void print_usage() {
         "  xe-serve env <harness|openai> [--port 8000] [--api-key <key>]\n"
         "  xe-serve stop [--port 8000] [--all]\n"
         "  xe-serve addon list | path|install|remove <loop|dflash> [--model <dir>] [--depth 2|3]\n"
-        "  xe-serve [serve] --model <dir> [--auto] [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
+        "  xe-serve [serve] --model <dir> [--auto|--no-auto] [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
@@ -10726,6 +10733,7 @@ static int run_main(int argc, char** original_argv) {
     xe2::mask_secret_argv(argc, original_argv);
     {
         bool want_auto_profile = false;
+        bool no_auto_profile = false;
         std::string auto_model_dir;
         std::vector<std::string> filtered;
         filtered.reserve(argv.size());
@@ -10739,12 +10747,22 @@ static int run_main(int argc, char** original_argv) {
                 want_auto_profile = true;
                 continue;
             }
+            if (argv[i] == "--no-auto") {
+                no_auto_profile = true;
+                continue;
+            }
             if (argv[i] == "--model" && i + 1 < argv.size()) {
                 auto_model_dir = argv[i + 1];
             }
             filtered.push_back(argv[i]);
         }
         argv = std::move(filtered);
+        if (!want_auto_profile && !no_auto_profile && xe2::autoprofile::is_bare_serve_command(argv) &&
+            !auto_model_dir.empty() &&
+            (std::filesystem::exists(auto_model_dir + "/config.json") ||
+             std::filesystem::exists(auto_model_dir + "/params.json"))) {
+            want_auto_profile = true;
+        }
         if (want_auto_profile) {
             const bool has_help = std::any_of(argv.begin() + 1, argv.end(), [](const std::string& s) {
                 return s == "-h" || s == "--help";
@@ -13183,9 +13201,10 @@ static int run_main(int argc, char** original_argv) {
         const xe2::NemoChonkConfig nc_cfg = xe2::NemoChonkConfig::from_dir(model_dir);
         const bool nc_df = !dflash2_dir.empty();
         if (nc_df) {
-            if (max_concurrent > 1 || tp_size > 1 || ep_size > 1 || po.pp > 1 || selected.size() > 1 ||
+            const bool valid_gpu_cfg = (tp_size == 1 && selected.size() <= 1) || (tp_size == 2 && selected.size() == 2);
+            if (max_concurrent > 1 || !valid_gpu_cfg || ep_size > 1 || po.pp > 1 ||
                 !dflash2_lmhead_path.empty() || !dflash_vocab_map.empty() || (mtp_k_set && mtp_k > 0))
-                throw std::invalid_argument("NemoChonk --dflash2 needs one GPU, one slot, the target head and no --mtp-k > 0");
+                throw std::invalid_argument("NemoChonk --dflash2 needs 1x GPU or --tp 2 (2 GPUs), one slot, the target head and no --mtp-k > 0");
             if (!set_draft_k) draft_k = 7;
             po.model.dflash2_dir = dflash2_dir;
             po.model.verify_rows = draft_k + 1;
