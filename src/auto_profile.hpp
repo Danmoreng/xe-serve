@@ -64,7 +64,8 @@ inline bool is_bare_serve_command(const std::vector<std::string>& argv) {
             have_model = true;
             continue;
         }
-        if (flag == "--port" || flag == "--host" || flag == "--served-model-name" || flag == "--api-key") {
+        if (flag == "--port" || flag == "--host" || flag == "--served-model-name" || flag == "--api-key" ||
+            flag == "--device" || flag == "--devices") {
             if (eq == std::string::npos) {
                 if (i + 1 >= argv.size()) return false;
                 ++i;

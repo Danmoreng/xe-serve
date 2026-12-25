@@ -210,6 +210,8 @@ int main() {
         assert(is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4"}));
         assert(is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--port", "8000"}));
         assert(is_bare_serve_command({"xe-serve", "serve", "--host=127.0.0.1", "--model=/models/qwen4", "--api-key", "k"}));
+        assert(is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--device", "0"}));
+        assert(is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--devices=0"}));
         assert(!is_bare_serve_command({"xe-serve", "run", "--model", "/models/qwen4"}));
         assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--max-seq", "32768"}));
         assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "/models/qwen4", "--auto"}));

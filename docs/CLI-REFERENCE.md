@@ -15,7 +15,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `xe-serve quickstart` | Detect GPU + RAM, print exact download and launch commands |
 | `xe-serve doctor` | Diagnose Arc Battlemage Linux setup pitfalls and print the recommended launch command (`--json --kernels <dir> --models-dir <dir> --model <dir> --moe-cpu-cold auto\|on\|off --no-color`) |
 | `xe-serve update` | Check GitHub Releases and upgrade cleanly in place (`--check --prebuilt --pre --json`; weights stay 100% compatible) |
-| `xe-serve serve --model <dir>` | Zero-flag launch: a bare invocation auto-maps local GPUs/RAM via `doctor` and applies the recommended topology, KV, context, and MTP defaults (explicit CLI flags always override; `--no-auto` disables this). Serves a built-in chat page at `GET /ui` (also `/`) on the same port. |
+| `xe-serve serve --model <dir>` | Zero-flag launch: a bare invocation auto-maps local GPUs/RAM via `doctor` and applies the recommended topology, KV, context, and MTP defaults (explicit CLI flags always override; `--no-auto` disables this; `--device`/`--devices` are accepted as topology selectors). Serves a built-in chat page at `GET /ui` (also `/`) on the same port. |
 | `xe-serve run --model <dir>` | Explicit zero-flag alias for `xe-serve serve --auto --model <dir>` |
 | `xe-serve launcher` / `ui` | Embedded zero-dep Web UI & process manager (`--host 127.0.0.1 --port 8080 --serve-port 8000 --models-dir ~/models --api-key <key> --open`) |
 | `xe-serve inspect <dir> [--verify-sha256] [--json]` | Audit a checkpoint (counts EXL3 `.trellis` groups; fails closed on legacy or non-`mul1` files) |
