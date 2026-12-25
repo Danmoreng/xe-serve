@@ -65,7 +65,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | Option | Default | Notes |
 |---|---|---|
 | `--model <dir>` | required | Architecture detected fail-closed |
-| `--auto` / `--no-auto` | bare `serve --model <dir>`: on | Map GPUs, VRAM, host RAM, and checkpoint via `xe-serve doctor` and auto-apply recommended `--tp`/`--pp`, `--kv-quant`, `--max-seq`, `--moe-host-gb`, and `--mtp-k` flags (explicit CLI flags always win; a bare `xe-serve serve --model <dir>` enables this automatically, and `--no-auto` turns it off) |
+| `--auto` / `--no-auto` | bare `serve --model <dir>`: on | Map GPUs, VRAM, host RAM, and checkpoint via `xe-serve doctor` and auto-apply recommended `--tp`/`--pp`, `--kv-quant`, `--max-seq`, `--moe-host-gb`, and `--mtp-k` flags (explicit CLI flags always win; a bare `xe-serve serve --model <dir>` enables this automatically, and `--no-auto` turns it off). The hardware policy is sized to the selected device budget (`--device 0` = one card, `--devices 0,1` / `--tp 2` = two cards), and local DFlash/assistant or MTP sidecars are auto-discovered when present |
 | `--kernels <dir>` | auto | Override kernel-pack directory |
 | `--device <id>` / `--devices <csv\|all\|auto>` | `0` | Physical Level-Zero ordinals: `auto` picks the highest-VRAM P2P homogeneous clique for `--tp`; `all` alone means `--pp auto` |
 | `--tp <N>` | `1` | Tensor parallel (`2`): Qwen4 MoE & `Qwen3.8-Flash-Next 180B` (`qwen4_exp`, incl. EXL3), Meta Muse Glimmer 1.5 (`30B`, GPU-Direct P2P with `XE_TP_NO_P2P=1` fallback), Mistral 5 / NemoChonk (`Nano 95B` & `Flash 422B`, incl. EXL3, with `--max-concurrent` up to 16), and Qwen3.5/3.8 hybrid |

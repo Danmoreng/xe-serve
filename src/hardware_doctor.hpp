@@ -105,7 +105,7 @@ struct Options {
     AccessProbe access_probe;
     StorageTotalProbe storage_total_probe;
     HostReadProbe host_read_probe;
-    TopologyProbe topology_probe;
+    TopologyProbe topology_probe; int topology_gpu_count_override = 0; uint64_t topology_vram_bytes_override = 0; // selected-card budget (0 = all)
     std::string ngram_table;
     std::function<uint64_t(const std::string&)> block_size_probe;  // st_blksize, zero if unavailable
 };
@@ -1427,6 +1427,7 @@ inline Report collect_report(const Options& input_opts) {
         topo.cpu = hwpolicy::detect_cpu(proc, sys);
         topo.mem = hwpolicy::detect_host_memory(proc, sys);
         topo.gpu = gpu_topology(gpus);
+        topo.gpu.count = (opt.topology_gpu_count_override > 0 && topo.gpu.count > opt.topology_gpu_count_override) ? opt.topology_gpu_count_override : topo.gpu.count; topo.gpu.vram_bytes = opt.topology_vram_bytes_override > 0 ? opt.topology_vram_bytes_override : topo.gpu.vram_bytes;
         topo.storage = storage_info;
 
         std::ostringstream cpu_line;

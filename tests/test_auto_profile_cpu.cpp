@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 static bool contains_arg(const std::vector<std::string>& v, const std::string& s) {
@@ -220,6 +223,94 @@ int main() {
         assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "--port", "1"}));
         assert(!is_bare_serve_command({"xe-serve", "serve", "--model", "/m", "--prompt", "hi"}));
         assert(!is_bare_serve_command({"xe-serve", "serve", "--port", "8000"}));
+    }
+
+    // 9. Device-count awareness: --device/--devices/--tp size the policy to the selected cards.
+    {
+        std::vector<xe2::TopologyGpu> devs(2);
+        devs[0].index = 0; devs[0].vram_bytes = 32ULL << 30;
+        devs[1].index = 1; devs[1].vram_bytes = 32ULL << 30;
+        auto sel = select_topology({"xe-serve", "serve", "--model", "/m", "--device", "0"}, devs);
+        assert(sel.explicit_selection && sel.count == 1 && sel.vram_bytes == (32ULL << 30));
+        sel = select_topology({"xe-serve", "serve", "--model", "/m", "--devices", "0,1"}, devs);
+        assert(sel.explicit_selection && sel.count == 2);
+        sel = select_topology({"xe-serve", "serve", "--model", "/m", "--devices=1"}, devs);
+        assert(sel.explicit_selection && sel.count == 1 && sel.vram_bytes == (32ULL << 30));
+        sel = select_topology({"xe-serve", "serve", "--model", "/m", "--tp", "2"}, devs);
+        assert(sel.explicit_selection && sel.count == 2);
+        sel = select_topology({"xe-serve", "serve", "--model", "/m"}, devs);
+        assert(!sel.explicit_selection && sel.count == 0);
+    }
+
+    // 10. Sidecar discovery: matching assistant dir (same quant family) and 1207 MTP weights.
+    {
+        const std::filesystem::path root = std::filesystem::temp_directory_path() /
+            ("xe-auto-sidecar-" + std::to_string((long long)::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        const auto model = root / "Muse-Glimmer-1.5-30B-EXL3-4.0bpw";
+        const auto asst_good = root / "Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw";
+        const auto asst_wrong = root / "Muse-Glimmer-1.5-30B-INT4-assistant";
+        std::filesystem::create_directories(model, ec);
+        std::filesystem::create_directories(asst_good, ec);
+        std::filesystem::create_directories(asst_wrong, ec);
+        { std::ofstream(model / "config.json") << "{}"; }
+        { std::ofstream(asst_good / "config.json") << "{}"; }
+        { std::ofstream(asst_wrong / "config.json") << "{}"; }
+        auto sc = discover_sidecars(model.string());
+        assert(sc.dflash_dir == asst_good.string());
+        const auto qmodel = root / "Qwen4-35B-A3B-EXL3-4.17bpw";
+        const auto side = root / "Qwen4-35B-A3B-sidecars";
+        std::filesystem::create_directories(qmodel, ec);
+        std::filesystem::create_directories(side, ec);
+        { std::ofstream(side / "qwen4_mtp_1207_xebit4.safetensors") << "x"; }
+        sc = discover_sidecars(qmodel.string());
+        assert(sc.dflash_dir.empty());
+        assert(sc.mtp_weights == (side / "qwen4_mtp_1207_xebit4.safetensors").string());
+        std::filesystem::remove_all(root, ec);
+    }
+
+    // 11. Single-card Qwen4 plan picks qwen4-32gb (INT8 KV, 256K, slice 2), and applies
+    //     a discovered MTP sidecar when no DFlash assistant directory exists.
+    {
+        Topology t;
+        t.gpu.count = 1;
+        t.gpu.vram_bytes = 32ULL << 30;
+        t.mem.total = 64ULL << 30;
+        ModelProfile m;
+        m.model_type = "qwen4_moe";
+        const Decision cold = resolve_cpu_cold(CpuColdRequest::Off, t, m);
+        const Recommendation rec = recommend(t, m, cold);
+        const AutoPlan plan = plan_from_recommendation(rec, {"xe-serve", "serve", "--model", "/m"}, false, nullptr,
+                                                       "", "/models/qwen4_mtp_1207_xebit4.safetensors");
+        assert(plan.profile == "qwen4-32gb");
+        assert(contains_pair(plan.applied_args, "--kv-quant", "int8"));
+        assert(contains_pair(plan.applied_args, "--max-seq", "262144"));
+        assert(contains_pair(plan.applied_args, "--prefill-layer-slice", "2"));
+        assert(contains_pair(plan.applied_args, "--mtp-weights", "/models/qwen4_mtp_1207_xebit4.safetensors"));
+        assert(contains_pair(plan.applied_args, "--mtp-k", "2"));
+        assert(!contains_arg(plan.applied_args, "--dflash"));
+    }
+
+    // 12. Muse plan substitutes the discovered assistant directory for <assistant-dir>.
+    {
+        Topology t;
+        t.gpu.count = 1;
+        t.gpu.vram_bytes = 32ULL << 30;
+        t.mem.total = 64ULL << 30;
+        ModelProfile m;
+        m.model_type = "muse_glimmer";
+        m.format = ModelFormat::Exl3Mul1;
+        m.weights_bytes = 17ULL << 30;
+        const Decision cold = resolve_cpu_cold(CpuColdRequest::Off, t, m);
+        const Recommendation rec = recommend(t, m, cold);
+        const AutoPlan plan = plan_from_recommendation(rec, {"xe-serve", "serve", "--model", "/m"}, true, nullptr,
+                                                       "/models/muse-assistant-EXL3", "");
+        assert(plan.profile == "muse-glimmer-15-32gb");
+        assert(contains_pair(plan.applied_args, "--dflash", "/models/muse-assistant-EXL3"));
+        assert(contains_pair(plan.applied_args, "--dflash-k", "15"));
+        assert(contains_pair(plan.applied_args, "--kv-quant", "int4"));
+        assert(contains_pair(plan.applied_args, "--max-seq", "262144"));
     }
 
     std::printf("test_auto_profile_cpu: ALL PASS\n");

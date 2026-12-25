@@ -99,6 +99,7 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
     <div class="controls">
       <label>Temperature <input id="temperature" type="number" min="0" max="2" step="0.05" value="1.0"></label>
       <label>Top-p <input id="topP" type="number" min="0.05" max="1" step="0.01" value="0.95"></label>
+      <label>Top-k <input id="topK" type="number" min="0" max="2048" step="1" value="20" title="Model-card defaults: 20 (Qwen4/Qwen3), 64 (Muse Glimmer); 0 = server default"></label>
       <label>Max tokens <input id="maxTokens" type="number" min="1" max="32768" step="1" value="1024"></label>
       <label>Thinking
         <select id="thinking">
@@ -107,6 +108,9 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
           <option value="off">off</option>
         </select>
       </label>
+    </div>
+    <div class="controls" style="margin-top:-4px">
+      <span title="Real model-card sampling defaults; adjust per model family">Model-card defaults: T=1.0 · top_p=0.95 · top_k=20 (Muse Glimmer 64)</span>
     </div>
     <div class="inputrow">
       <textarea id="prompt" rows="2" placeholder="Type a message. Enter sends, Shift+Enter adds a line." aria-label="Message"></textarea>
@@ -178,7 +182,14 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
     sendBtn.disabled = true; stopBtn.disabled = false;
     controller = new AbortController();
     const started = performance.now();
-    let firstTokenMs = null, reasoningText = "", contentText = "", tokens = 0;
+    let firstTokenMs = null, reasoningText = "", contentText = "", tokens = 0, streamChars = 0;
+    function liveStatus() {
+      const elapsed = (performance.now() - started) / 1000;
+      const est = Math.max(1, Math.round(streamChars / 4));
+      const rate = elapsed > 0 ? est / elapsed : 0;
+      setStatus("streaming… " + (firstTokenMs !== null ? "first token " + Math.round(firstTokenMs) + " ms · " : "") +
+                "~" + rate.toFixed(1) + " tok/s (live)");
+    }
 
     const payload = {
       model: modelId || undefined,
@@ -192,6 +203,8 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
     else {
       payload.temperature = temp;
       payload.top_p = Math.max(0.05, Math.min(1, Number($("topP").value) || 0.95));
+      const topK = Math.max(0, Math.floor(Number($("topK").value) || 0));
+      if (topK > 0) payload.top_k = topK;
     }
     const think = $("thinking").value;
     if (think === "on" || think === "off") payload.chat_template_kwargs = { enable_thinking: think === "on" };
@@ -227,15 +240,19 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
           if (!choice) continue;
           const delta = choice.delta || {};
           if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+            if (firstTokenMs === null) firstTokenMs = performance.now() - started;
             reasoningText += delta.reasoning_content;
+            streamChars += delta.reasoning_content.length;
             view.thinking.style.display = "block";
             view.thinking.textContent = reasoningText;
           }
           if (typeof delta.content === "string" && delta.content) {
             if (firstTokenMs === null) firstTokenMs = performance.now() - started;
             contentText += delta.content;
+            streamChars += delta.content.length;
             view.body.textContent = contentText;
           }
+          if (streamChars > 0) liveStatus();
           scrollBottom();
         }
       }

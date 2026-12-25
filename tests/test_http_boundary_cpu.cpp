@@ -1959,6 +1959,10 @@ int main() {
             check(header_of(r, "Content-Type") == "text/html; charset=utf-8", "chat UI is text/html", r);
             check(has(body_of(r), "xe-serve") && has(body_of(r), "/v1/chat/completions"),
                   "chat UI contains the app shell and API endpoint");
+            check(has(body_of(r), "id=\"topK\"") && has(body_of(r), "Model-card defaults:"),
+                  "chat UI exposes model-card sampling defaults and top-k control");
+            check(has(body_of(r), "liveStatus") && has(body_of(r), "first token"),
+                  "chat UI reports live streaming TTFT/tok-s then final stats");
             check(!has(body_of(r), "https://") && !has(body_of(r), "http://"),
                   "chat UI makes no external requests");
         }

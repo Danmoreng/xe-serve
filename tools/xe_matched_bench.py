@@ -465,7 +465,8 @@ def chat_completion(base: str, model: str, prompt: str, max_tokens: int, temp: f
     text = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
     usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
     lp = choices[0].get("logprobs") if isinstance(choices[0].get("logprobs"), dict) else {}
-    return {
+    timings = obj.get("timings") if isinstance(obj.get("timings"), dict) else {}
+    out = {
         "ok": True,
         "status": status,
         "text": text,
@@ -473,6 +474,10 @@ def chat_completion(base: str, model: str, prompt: str, max_tokens: int, temp: f
         "completion_tokens": usage.get("completion_tokens"),
         "logprobs_content": lp.get("content") if isinstance(lp.get("content"), list) else [],
     }
+    for key in ("spec_drafted", "spec_accepted"):
+        if type(timings.get(key)) is int:
+            out[key] = timings[key]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +699,33 @@ def topk_kl(a: List[Dict[str, Any]], b: List[Dict[str, Any]], eps: float = 1e-9)
     return 0.5 * (kl_ab + kl_ba)
 
 
+def js_divergence(a: List[Dict[str, Any]], b: List[Dict[str, Any]], eps: float = 1e-9) -> Optional[float]:
+    """Jensen-Shannon divergence (base 2, bounded [0, 1]) between top-K logprob distributions."""
+    if not a or not b:
+        return None
+    pa = {it["token"]: math.exp(float(it["logprob"])) for it in a
+          if isinstance(it, dict) and isinstance(it.get("token"), str) and isinstance(it.get("logprob"), (int, float))}
+    pb = {it["token"]: math.exp(float(it["logprob"])) for it in b
+          if isinstance(it, dict) and isinstance(it.get("token"), str) and isinstance(it.get("logprob"), (int, float))}
+    if not pa or not pb:
+        return None
+    keys = set(pa) | set(pb)
+    sa = sum(pa.get(k, eps) for k in keys)
+    sb = sum(pb.get(k, eps) for k in keys)
+    if sa <= 0 or sb <= 0:
+        return None
+    m = {k: 0.5 * (pa.get(k, eps) / sa + pb.get(k, eps) / sb) for k in keys}
+    js = 0.0
+    for k in keys:
+        qa = pa.get(k, eps) / sa
+        qb = pb.get(k, eps) / sb
+        if qa > 0:
+            js += 0.5 * qa * math.log2(qa / m[k])
+        if qb > 0:
+            js += 0.5 * qb * math.log2(qb / m[k])
+    return max(0.0, js)
+
+
 def total_variation(counts_a: Dict[str, int], counts_b: Dict[str, int]) -> Optional[float]:
     na, nb = sum(counts_a.values()), sum(counts_b.values())
     if na <= 0 or nb <= 0:
@@ -764,6 +796,8 @@ def run_spec_proof(serial_base: str, spec_base: str, serial_model: str, spec_mod
     kl_rows: List[Dict[str, Any]] = []
     first_a: Dict[str, int] = {}
     first_b: Dict[str, int] = {}
+    drafted_total = 0
+    accepted_total = 0
     for p in prompts[:max(1, min(2, len(prompts)))]:
         for seed in seeds[:max(2, min(6, len(seeds)))]:
             prompt = _cold_prefix(nonce, f"kl-{p['id']}-{seed}") + p["prompt"]
@@ -772,8 +806,13 @@ def run_spec_proof(serial_base: str, spec_base: str, serial_model: str, spec_mod
             if not (a.get("ok") and b.get("ok")):
                 kl_rows.append({"id": p["id"], "seed": seed, "error": a.get("error") or b.get("error")})
                 continue
+            if type(b.get("spec_drafted")) is int and b["spec_drafted"] >= 0:
+                drafted_total += b["spec_drafted"]
+                if type(b.get("spec_accepted")) is int:
+                    accepted_total += b["spec_accepted"]
             ca, cb = a.get("logprobs_content") or [], b.get("logprobs_content") or []
             kls: List[float] = []
+            jss: List[float] = []
             max_delta = 0.0
             for pos in range(min(len(ca), len(cb))):
                 ja, jb = ca[pos], cb[pos]
@@ -784,6 +823,9 @@ def run_spec_proof(serial_base: str, spec_base: str, serial_model: str, spec_mod
                 kl = topk_kl(ta, tb)
                 if kl is not None:
                     kls.append(kl)
+                js = js_divergence(ta, tb)
+                if js is not None:
+                    jss.append(js)
                 if isinstance(ja.get("logprob"), (int, float)) and isinstance(jb.get("logprob"), (int, float)):
                     max_delta = max(max_delta, abs(float(ja["logprob"]) - float(jb["logprob"])))
                 if pos == 0:
@@ -797,19 +839,27 @@ def run_spec_proof(serial_base: str, spec_base: str, serial_model: str, spec_mod
                 "id": p["id"], "seed": seed, "positions_compared": len(kls),
                 "mean_symmetric_kl": round(statistics.mean(kls), 9) if kls else None,
                 "max_symmetric_kl": round(max(kls), 9) if kls else None,
+                "mean_js_divergence": round(statistics.mean(jss), 9) if jss else None,
+                "max_js_divergence": round(max(jss), 9) if jss else None,
                 "max_abs_logprob_delta": round(max_delta, 6),
             })
 
     tvs = [r["mean_symmetric_kl"] for r in kl_rows if isinstance(r.get("mean_symmetric_kl"), (int, float))]
+    jss = [r["mean_js_divergence"] for r in kl_rows if isinstance(r.get("mean_js_divergence"), (int, float))]
+    drafted = drafted_total
+    accepted = accepted_total
     greedy_pass = sum(1 for r in greedy_rows if r.get("greedy_pass"))
     seed_pass = sum(1 for r in seed_rows if r.get("equal"))
     first_token_tv = total_variation(first_a, first_b)
     mean_kl = statistics.mean(tvs) if tvs else None
     max_kl = max(tvs) if tvs else None
+    mean_js = statistics.mean(jss) if jss else None
+    max_js = max(jss) if jss else None
     verdict_pass = (
         greedy_rows and greedy_pass == len(greedy_rows)
         and seed_rows and seed_pass == len(seed_rows)
         and mean_kl is not None and mean_kl <= 1e-4
+        and mean_js is not None and mean_js <= 1e-4
     )
     return {
         "status": "ok" if (greedy_rows and seed_rows and kl_rows) else "error",
@@ -828,13 +878,19 @@ def run_spec_proof(serial_base: str, spec_base: str, serial_model: str, spec_mod
         "distribution_check": {
             "mean_topk_symmetric_kl": round(mean_kl, 9) if mean_kl is not None else None,
             "max_topk_symmetric_kl": round(max_kl, 9) if max_kl is not None else None,
+            "mean_topk_js_divergence": round(mean_js, 9) if mean_js is not None else None,
+            "max_topk_js_divergence": round(max_js, 9) if max_js is not None else None,
             "first_token_tv_distance": round(first_token_tv, 6) if first_token_tv is not None else None,
             "first_token_counts_serial": first_a,
             "first_token_counts_spec": first_b,
             "rows": kl_rows,
         },
+        "spec_acceptance": {
+            "drafted": drafted, "accepted": accepted,
+            "accept_rate_pct": round(100.0 * accepted / drafted, 2) if drafted > 0 else None,
+        },
         "sampling": {"temp": temp, "top_p": top_p, "top_k": top_k, "thinking": thinking,
-                     "greedy_max_tokens": max_tokens, "modes": {"T>0": "seeded agreement + top-K KL",
+                     "greedy_max_tokens": max_tokens, "modes": {"T>0": "seeded agreement + top-K KL/JS",
                                                                  "T=0": "parity only"}},
     }
 
@@ -924,15 +980,46 @@ def build_markdown(report: Dict[str, Any]) -> str:
         g = proof.get("greedy_parity", {})
         sd = proof.get("seeded_t_gt_0", {})
         d = proof.get("distribution_check", {})
+        acc = proof.get("spec_acceptance", {})
         lines.append("## Lossless Speculative Decoding Proof (Serial vs Speculative)")
         lines.append("")
-        lines.append(f"- Verdict: **{'PASS' if proof.get('verdict_pass') else 'FAIL'}**")
-        lines.append(f"- Greedy parity: `{g.get('passed')}/{g.get('prompts')}` prompts exact, "
-                     f"total `ndiff={g.get('total_token_ndiff')}` (greedy is a correctness check, not a speed headline)")
-        lines.append(f"- Seeded `T>0` seed-coupled agreement: `{sd.get('passed')}/{sd.get('comparisons')}` "
-                     f"({sd.get('agreement_pct')}%) across seeds `{sd.get('seeds')}`")
-        lines.append(f"- Top-K symmetric KL: mean `{d.get('mean_topk_symmetric_kl')}`, max `{d.get('max_topk_symmetric_kl')}`; "
-                     f"first-token TV distance `{d.get('first_token_tv_distance')}`")
+        lines.append("| Check | Result | Required | Pass |")
+        lines.append("|---|---|---|---|")
+        lines.append(f"| Greedy token parity (`T=0`) | `{g.get('passed')}/{g.get('prompts')}` exact, total `ndiff={g.get('total_token_ndiff')}` | all prompts, `ndiff=0` | "
+                     f"{'PASS' if g.get('prompts') and g.get('passed') == g.get('prompts') else 'FAIL'} |")
+        lines.append(f"| Seeded `T>0` seed-coupled agreement | `{sd.get('passed')}/{sd.get('comparisons')}` ({sd.get('agreement_pct')}%) | 100% | "
+                     f"{'PASS' if sd.get('comparisons') and sd.get('passed') == sd.get('comparisons') else 'FAIL'} |")
+        lines.append(f"| Top-K symmetric KL (mean / max) | `{d.get('mean_topk_symmetric_kl')}` / `{d.get('max_topk_symmetric_kl')}` | mean `<= 1e-4` | "
+                     f"{'PASS' if isinstance(d.get('mean_topk_symmetric_kl'), (int, float)) and d['mean_topk_symmetric_kl'] <= 1e-4 else 'FAIL'} |")
+        lines.append(f"| Top-K JS divergence (mean / max) | `{d.get('mean_topk_js_divergence')}` / `{d.get('max_topk_js_divergence')}` | mean `<= 1e-4` | "
+                     f"{'PASS' if isinstance(d.get('mean_topk_js_divergence'), (int, float)) and d['mean_topk_js_divergence'] <= 1e-4 else 'FAIL'} |")
+        lines.append(f"| First-token TV distance | `{d.get('first_token_tv_distance')}` | reported | info |")
+        lines.append(f"| Speculative draft acceptance | `{acc.get('accepted')}/{acc.get('drafted')}` ({acc.get('accept_rate_pct')}%) | reported | info |")
+        lines.append(f"| **Overall verdict** | **{'PASS' if proof.get('verdict_pass') else 'FAIL'}** | all required rows PASS | **{'PASS' if proof.get('verdict_pass') else 'FAIL'}** |")
+        lines.append("")
+        if g.get("rows"):
+            lines.append("<details><summary>Per-prompt greedy parity and seeded rows</summary>")
+            lines.append("")
+            lines.append("| Prompt | Greedy `ndiff` | Source |")
+            lines.append("|---|---:|---|")
+            for r in g["rows"]:
+                lines.append(f"| `{r.get('id')}` | {r.get('token_ndiff', 'n/a')} | {r.get('token_parity_source', 'n/a')} |")
+            lines.append("")
+            lines.append("| Prompt | Seed | Equal | Source |")
+            lines.append("|---|---:|---|---|")
+            for r in sd.get("rows", []):
+                lines.append(f"| `{r.get('id')}` | {r.get('seed')} | {'yes' if r.get('equal') else 'no'} | {r.get('source', 'n/a')} |")
+            lines.append("")
+            lines.append("</details>")
+            lines.append("")
+    checks = report.get("auto_512_checks")
+    if checks:
+        lines.append("## Auto-512 Flagship Protocol Checks")
+        lines.append("")
+        lines.append(f"- Verdict: **{'PASS' if checks.get('verdict_pass') else 'FAIL'}**")
+        for key, val in checks.items():
+            if key != "verdict_pass":
+                lines.append(f"- `{key}`: {val}")
         lines.append("")
     return "\n".join(lines) + "\n"
 
@@ -948,6 +1035,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     if any(s not in valid for s in suites):
         print(f"ERROR: --suite must be a comma list of {sorted(valid)}", file=sys.stderr)
         return 2
+    auto512 = bool(getattr(args, "auto_512", False))
+    if auto512:
+        if args.copy_lookup_state == "on":
+            print("ERROR: --auto-512 requires copy lookup OFF (do not pass --copy-lookup-state on)", file=sys.stderr)
+            return 2
+        if args.temp <= 0:
+            print("ERROR: --auto-512 requires real model-card sampling T > 0", file=sys.stderr)
+            return 2
+        args.temp = 1.0
+        args.top_p = 0.95
+        args.repeats = 3
+        args.max_tokens = 512
+        args.gsm8k_tokens = 512
+        args.copy_tokens = 512
+        args.thinking = "on"
+        args.copy_lookup_state = "off"
     if args.repeats < 1:
         print("ERROR: --repeats must be >= 1", file=sys.stderr)
         return 2
@@ -970,8 +1073,23 @@ def cmd_run(args: argparse.Namespace) -> int:
             "thinking": args.thinking,
             "nonce": nonce,
             "note": args.note,
+            "auto_512": auto512,
         },
     }
+    if auto512:
+        report["meta"]["protocol"] = {
+            "name": "auto-512-flagship",
+            "max_tokens": 512,
+            "gsm8k_tokens": 512,
+            "copy_tokens": 512,
+            "repeats": 3,
+            "temp": 1.0,
+            "top_p": 0.95,
+            "top_k": args.top_k,
+            "thinking": "on",
+            "copy_lookup": "off",
+            "cached_tokens_required": 0,
+        }
     if "mixed" in suites:
         print(f"[mixed] 5-domain suite: {len(MIXED_PROMPTS)} prompts x {args.repeats} repeats...", flush=True)
         report["mixed"] = _run_suite(base, model, MIXED_PROMPTS, args.max_tokens, args.temp, args.top_p,
@@ -995,6 +1113,31 @@ def cmd_run(args: argparse.Namespace) -> int:
         report["context"] = run_context_suite(base, model, depths, args.ctx_tokens, args.temp, args.top_p,
                                               args.top_k, args.seed, args.thinking, args.api_key,
                                               nonce, args.timeout)
+    rc = 0
+    if auto512:
+        cached_max = 0
+        for sec in ("mixed", "gsm8k", "copy_lookup"):
+            if isinstance(report.get(sec), dict):
+                cached_max = max(cached_max, int(report[sec].get("summary", {}).get("cached_tokens_max") or 0))
+        if isinstance(report.get("context"), dict):
+            for p in report["context"].get("points", []):
+                if p.get("status") == "ok":
+                    cached_max = max(cached_max, int(p.get("cached_tokens") or 0))
+        checks = {
+            "temp_gt_0": args.temp > 0,
+            "top_p_in_range": 0 < args.top_p <= 1,
+            "max_tokens_512": args.max_tokens == 512 and args.gsm8k_tokens == 512 and args.copy_tokens == 512,
+            "repeats_3": args.repeats == 3,
+            "thinking_on": args.thinking == "on",
+            "copy_lookup_off": args.copy_lookup_state == "off",
+            "cached_tokens_zero": cached_max == 0,
+            "cached_tokens_max_seen": cached_max,
+        }
+        checks["verdict_pass"] = all(v for k, v in checks.items() if k != "cached_tokens_max_seen")
+        report["auto_512_checks"] = checks
+        if not checks["verdict_pass"]:
+            print(f"ERROR: --auto-512 protocol check failed: {checks}", file=sys.stderr)
+            rc = 1
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1005,7 +1148,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         md.parent.mkdir(parents=True, exist_ok=True)
         md.write_text(build_markdown(report))
         print(f"Wrote Markdown -> {md}")
-    return 0
+    return rc
 
 
 def cmd_spec_proof(args: argparse.Namespace) -> int:
@@ -1109,6 +1252,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--depths", type=parse_depths, default=DEFAULT_DEPTHS, help="Comma list e.g. 4K,16K,32K,64K,128K,256K")
     p_run.add_argument("--copy-lookup-state", choices=["off", "on", "unknown"], default="unknown",
                        help="Declared copy-lookup setting of the server under test (headline is always OFF)")
+    p_run.add_argument("--auto-512", action="store_true",
+                       help="Flagship protocol: T=1.0, top_p=0.95, max_tokens=512 (mixed/gsm8k/copy), "
+                            "repeats=3, thinking on, copy_lookup off, cached_tokens==0 assertion")
     p_run.add_argument("--nonce", default="", help="Deterministic cold-session nonce")
     p_run.add_argument("--note", default="", help="Free-form provenance note (hardware/power cap/build)")
     p_run.set_defaults(func=cmd_run)

@@ -56,9 +56,12 @@ def test_helpers_kl_ndiff_tv() -> None:
 
     ta = [{"token": "x", "logprob": -0.1}, {"token": "y", "logprob": -2.3}]
     assert abs(mb.topk_kl(ta, ta)) < 1e-12
+    assert abs(mb.js_divergence(ta, ta)) < 1e-12
     tb = [{"token": "x", "logprob": -2.3}, {"token": "y", "logprob": -0.1}]
     assert mb.topk_kl(ta, tb) > 0.1
+    assert 0.0 < mb.js_divergence(ta, tb) <= 1.0
     assert mb.topk_kl([], ta) is None
+    assert mb.js_divergence([], ta) is None
 
     assert mb.total_variation({"x": 2}, {"x": 2}) == 0.0
     assert mb.total_variation({"x": 2}, {"y": 2}) == 1.0
@@ -180,7 +183,10 @@ def test_spec_proof_pass_and_fail() -> None:
 
     def common(base, model, prompt, max_tokens, temp, top_p, top_k, api_key, seed, thinking,
                logprobs, top_logprobs, timeout):
-        return {"ok": True, **make_content(["A", "B", "C"])}
+        out = {"ok": True, **make_content(["A", "B", "C"])}
+        if base == "http://t/v1":
+            out.update(spec_drafted=3, spec_accepted=2)
+        return out
 
     prompts = [{"id": "p1", "prompt": "hello"}]
     with patch.object(mb, "chat_completion", side_effect=common):
@@ -190,11 +196,14 @@ def test_spec_proof_pass_and_fail() -> None:
     assert res["greedy_parity"]["total_token_ndiff"] == 0
     assert res["seeded_t_gt_0"]["agreement_pct"] == 100.0
     assert res["distribution_check"]["mean_topk_symmetric_kl"] == 0.0
+    assert res["distribution_check"]["mean_topk_js_divergence"] == 0.0
+    assert res["spec_acceptance"]["accept_rate_pct"] == 66.67
     md = mb.build_markdown({"meta": {"suite_version": "x", "timestamp_utc": "now", "model": "m",
                                     "temp": 1, "top_p": 0.95, "top_k": 20, "seed": 1,
                                     "repeats": 1, "thinking": "default"},
                             "spec_proof": res})
     assert "**PASS**" in md
+    assert "| Check | Result | Required | Pass |" in md and "Top-K JS divergence" in md
 
     def differing(base, model, prompt, max_tokens, temp, top_p, top_k, api_key, seed, thinking,
                   logprobs, top_logprobs, timeout):
@@ -268,6 +277,66 @@ def test_end_to_end_stub_http_server() -> None:
 def test_cli_rejects_greedy_speed_headline() -> None:
     with patch.object(sys, "argv", ["xe_matched_bench.py", "run", "--temp", "0"]):
         assert mb.main() == 2
+    with patch.object(sys, "argv", ["xe_matched_bench.py", "run", "--auto-512", "--copy-lookup-state", "on"]):
+        assert mb.main() == 2
+
+
+def test_auto_512_protocol() -> None:
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._json({"data": [{"id": "stub-model"}]})
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert req["temperature"] == 1.0 and req["top_p"] == 0.95
+            assert req["max_tokens"] == 512 and req.get("seed") is not None
+            assert req.get("chat_template_kwargs", {}).get("enable_thinking") is True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            def ev(obj):
+                self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
+            ev({"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]})
+            ev({"choices": [], "usage": {"prompt_tokens": 30, "completion_tokens": 512,
+                                         "prompt_tokens_details": {"cached_tokens": 0}},
+                "timings": {"prompt_per_second": 900.0, "predicted_per_second": 60.0}})
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "auto512.json"
+            md = Path(td) / "auto512.md"
+            with patch.object(sys, "argv", ["xe_matched_bench.py", "run", "--url", f"http://127.0.0.1:{port}/v1",
+                                            "--suite", "mixed", "--auto-512", "--nonce", "auto512",
+                                            "--out", str(out), "--md", str(md)]):
+                assert mb.main() == 0
+            report = json.loads(out.read_text())
+            assert report["meta"]["auto_512"] is True
+            assert report["meta"]["repeats"] == 3
+            assert report["meta"]["temp"] == 1.0 and report["meta"]["top_p"] == 0.95
+            assert report["mixed"]["summary"]["ok_runs"] == 30
+            checks = report["auto_512_checks"]
+            assert checks["verdict_pass"] is True and checks["cached_tokens_zero"] is True
+            assert checks["max_tokens_512"] and checks["repeats_3"] and checks["copy_lookup_off"]
+            assert "Auto-512 Flagship Protocol Checks" in md.read_text()
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 if __name__ == "__main__":
