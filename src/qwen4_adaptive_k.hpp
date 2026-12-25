@@ -427,10 +427,11 @@ public:
         if (step < kWarmupSteps) {
             // Warmup: full depth, gather data — but still respect the 64-row
             // batched-verify cap: hand out k_cap to as many slots as fit, then
-            // 1 (the mandatory bonus row) to the rest.
+            // 1 (the mandatory bonus row) to the rest. Row accounting matches
+            // m_total(): a slot at depth k costs k+1 rows, so depth 1 costs 2.
             std::vector<int> warm(size_t(C), 1);
-            int rows = C; // one bonus row per slot
-            for (int s = 0; s < C && rows + k_cap <= 64; ++s) {
+            int rows = 2 * C;
+            for (int s = 0; s < C && rows + (k_cap - 1) <= 64; ++s) {
                 warm[size_t(s)] = k_cap;
                 rows += k_cap - 1;
             }
