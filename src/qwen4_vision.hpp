@@ -30,6 +30,50 @@ struct Qwen4MRoPEPlan {
     int32_t mrope_delta = 0;
 };
 
+// Pixel layout for zero-decode raw frame ingestion (RGB24 / RGBX32 / BGRX32).
+enum class RawPixelFormat : int {
+    Rgb24  = 0, // 3 bytes/pixel: R, G, B
+    Rgbx32 = 1, // 4 bytes/pixel: R, G, B, X/A
+    Bgrx32 = 2, // 4 bytes/pixel: B, G, R, X/A (Wayland/X11/DRM capture native)
+};
+
+inline int raw_pixel_bytes(RawPixelFormat fmt) noexcept {
+    return fmt == RawPixelFormat::Rgb24 ? 3 : 4;
+}
+
+// Per-stage timing breakdown for one Qwen4 visual encode (milliseconds).
+struct Qwen4VisionTiming {
+    double decode_img_ms = 0.0;
+    double resize_ms = 0.0;
+    double patchify_ms = 0.0;
+    double diff_ms = 0.0;
+    double vit_ms = 0.0;
+    double total_ms = 0.0;
+    int grid_h = 0;
+    int grid_w = 0;
+    int num_tokens = 0;
+    int dirty_tokens = 0;
+    bool cache_hit = false;
+    bool gpu_patchify = false;
+    bool sparse_vit = false;
+
+    void accumulate(const Qwen4VisionTiming& o) noexcept {
+        decode_img_ms += o.decode_img_ms;
+        resize_ms += o.resize_ms;
+        patchify_ms += o.patchify_ms;
+        diff_ms += o.diff_ms;
+        vit_ms += o.vit_ms;
+        total_ms += o.total_ms;
+        num_tokens += o.num_tokens;
+        dirty_tokens += o.dirty_tokens;
+        grid_h = o.grid_h;
+        grid_w = o.grid_w;
+        cache_hit = cache_hit && o.cache_hit;
+        gpu_patchify = gpu_patchify || o.gpu_patchify;
+        sparse_vit = sparse_vit || o.sparse_vit;
+    }
+};
+
 // One encoded image ready to scatter into a Qwen4 prompt.
 struct Qwen4ImageInput {
     int grid_h = 0;
@@ -207,6 +251,17 @@ bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
                              int32_t image_token_id = 248056,
                              int spatial_merge_size = 2);
 
+// Sparse-capable M-RoPE planner: when sparse_tile_ids[img_idx] is non-empty, the corresponding
+// <|image_pad|> span has length sparse_tile_ids[img_idx].size() and each token receives its exact
+// original 2D (bh, bw) super-patch coordinate while advancing current_pos by max(llm_h, llm_w).
+bool compute_mrope_positions_sparse(const std::vector<int32_t>& prompt_ids,
+                                    const std::vector<std::pair<int, int>>& image_grids_hw,
+                                    const std::vector<std::vector<int32_t>>& sparse_tile_ids,
+                                    Qwen4MRoPEPlan& out_plan,
+                                    std::string& err,
+                                    int32_t image_token_id = 248056,
+                                    int spatial_merge_size = 2);
+
 // Resolves vision weights path: returns explicit_vision_path if provided (failing closed if missing),
 // else auto-discovers model.visual.* inside model_dir or model_dir/qwen4_vision.safetensors.
 std::string discover_vision_weights_path(const std::string& model_dir,
@@ -254,6 +309,7 @@ public:
     Qwen4VisionEncoder& operator=(const Qwen4VisionEncoder&) = delete;
 
     Qwen4ImageCache::Stats image_cache_stats() const { return image_cache_.stats(); }
+    const Qwen4VisionTiming& last_timing() const noexcept { return last_timing_; }
     VisionWeightResidency residency() const { return residency_; }
     // Bytes of ViT weights held in host RAM (0 under `vram`).
     uint64_t host_weight_bytes() const { return host_weights_ ? (uint64_t)host_layout_.total_bytes : 0; }
@@ -266,11 +322,43 @@ public:
     bool encode_image(const uint8_t* bytes, size_t len,
                       int& out_grid_h, int& out_grid_w,
                       std::vector<uint16_t>& out_embeds_bf16,
-                      std::string& err);
+                      std::string& err,
+                      Qwen4VisionTiming* out_timing = nullptr);
+
+    // Zero-decode raw pixel frame encode (RGB24 / RGBX32 / BGRX32).
+    // When width & height are multiples of patch_size*merge_size (32) and fit [min_pixels, max_pixels],
+    // bypasses CPU decode, resize, and patchify completely via GPU vis_rgb_to_patches_bf16.
+    bool encode_raw_frame(const uint8_t* pixels, int width, int height, int stride_bytes,
+                          RawPixelFormat fmt,
+                          int& out_grid_h, int& out_grid_w,
+                          std::vector<uint16_t>& out_embeds_bf16,
+                          std::string& err,
+                          Qwen4VisionTiming* out_timing = nullptr);
+
+    // GPU 32x32 dirty-tile diff between cur_pixels and prev_pixels (both same 32-aligned dims & format).
+    // Outputs a byte mask [blocks_h * blocks_w] (1 = dirty, 0 = static) and returns true when GPU path ran.
+    bool diff_raw_frames_32x32(const uint8_t* cur_pixels, const uint8_t* prev_pixels,
+                               int width, int height, int stride_bytes, RawPixelFormat fmt,
+                               int thresh_l1_sum, std::vector<uint8_t>& out_tile_dirty);
+
+    // Sparse ViT encode on a subset of 32x32 super-patch tile IDs (bh * blocks_w + bw) from a 32-aligned raw frame.
+    // Runs GPU sparse patchify + 27L ViT + merger on only tile_ids.size()*4 patches while preserving full-frame
+    // bilinear pos_embed and 2D axial RoPE coordinates. Returns [tile_ids.size() * out_hidden_size] BF16.
+    bool encode_raw_frame_sparse_tiles(const uint8_t* pixels, int width, int height, int stride_bytes,
+                                       RawPixelFormat fmt, const std::vector<int32_t>& tile_ids,
+                                       std::vector<uint16_t>& out_embeds_bf16,
+                                       std::string& err,
+                                       Qwen4VisionTiming* out_timing = nullptr);
+
+    bool has_sparse_kernels() const noexcept {
+        return k_diff_tiles_ != nullptr && k_rgb_to_sparse_patches_ != nullptr &&
+               k_pos_add_sparse_ != nullptr && k_rope_2d_sparse_ != nullptr;
+    }
 
     Qwen4ImageCache::Embeddings prompt_embeddings(
         const Sha256Digest& digest, const uint8_t* bytes, size_t len,
-        int grid_h, int grid_w, int tokens, std::string& err);
+        int grid_h, int grid_w, int tokens, std::string& err,
+        Qwen4VisionTiming* out_timing = nullptr);
 
     // Runs 27L ViT + merger directly on pre-built [grid_h*grid_w, 1536] BF16 patches.
     // Optional debug outputs receive post-pos_embed and post-block0 FP32 activations when non-null.
@@ -307,11 +395,18 @@ private:
     ze_kernel_handle_t k_pos_add_ = nullptr;
     ze_kernel_handle_t k_ln_ = nullptr;
     ze_kernel_handle_t k_gemm_ = nullptr;
+    ze_kernel_handle_t k_gemm_2d_ = nullptr; // Zero-SLM 128x128 2D-block-read XMX BF16 GEMM
     ze_kernel_handle_t k_rope_2d_ = nullptr;
     ze_kernel_handle_t k_qk_ = nullptr;
     ze_kernel_handle_t k_softmax_ = nullptr;
     ze_kernel_handle_t k_pv_ = nullptr;
-    ze_kernel_handle_t k_sdpa_ = nullptr; // Single-launch fused online-softmax XMX FlashAttention
+    ze_kernel_handle_t k_sdpa_ = nullptr;      // Single-launch fused XMX FlashAttention (64 queries/WG)
+    ze_kernel_handle_t k_sdpa_q128_ = nullptr; // Single-launch fused XMX FlashAttention (128 queries/WG, 2x K/V reuse)
+    ze_kernel_handle_t k_rgb_to_patches_ = nullptr;
+    ze_kernel_handle_t k_diff_tiles_ = nullptr;
+    ze_kernel_handle_t k_rgb_to_sparse_patches_ = nullptr;
+    ze_kernel_handle_t k_pos_add_sparse_ = nullptr;
+    ze_kernel_handle_t k_rope_2d_sparse_ = nullptr;
 
     // Device weights (~852 MiB total BF16). Under `ram` they point into d_arena_[0/1] for the staged group.
     void* d_patch_w_ = nullptr;
@@ -344,6 +439,7 @@ private:
     size_t scratch_bytes_ = 0;
     uint64_t transient_vram_bytes_ = 0;
     uint64_t transient_vram_peak_ = 0;
+    Qwen4VisionTiming last_timing_{};
 
     // Lazily grown scratch buffers
     int scratch_cap_patches_ = 0;
@@ -357,6 +453,17 @@ private:
     void* d_scores_     = nullptr;
     void* d_probs_      = nullptr;
     void* d_reciprocals_ = nullptr;
+    // Reusable GPU staging buffers for raw-frame patchify / 32x32 diff / sparse tile encode
+    void*  d_frame_cur_ = nullptr;
+    size_t d_frame_cur_bytes_ = 0;
+    void*  d_frame_prev_ = nullptr;
+    size_t d_frame_prev_bytes_ = 0;
+    void*  d_tile_dirty_ = nullptr;
+    size_t d_tile_dirty_bytes_ = 0;
+    void*  d_tile_ids_ = nullptr;
+    size_t d_tile_ids_bytes_ = 0;
+    void*  d_patch_coords_ = nullptr;
+    size_t d_patch_coords_bytes_ = 0;
     std::vector<void*> weight_allocs_;
     std::vector<void*> scratch_allocs_;
 
@@ -370,6 +477,8 @@ private:
     void account_transient();
     void ensure_scratch(int n_patches);
     void free_scratch();
+    void ensure_frame_buf(void*& ptr, size_t& cap_bytes, size_t need_bytes);
+    void free_frame_buffers();
     // `ram` path: the arena(s) and RoPE table of one encode, and the group staging that fills them.
     // upload_inv_freq() serves both residencies.
     void upload_inv_freq();
@@ -379,6 +488,9 @@ private:
     void encode_patches_impl(const uint16_t* patches_bf16, int grid_h, int grid_w,
                              std::vector<uint16_t>& out_embeds_bf16,
                              std::vector<float>* dbg_after_pe, std::vector<float>* dbg_after_b0);
+    void encode_d_qkv_impl(int N, int grid_h, int grid_w, void* d_patch_coords,
+                           std::vector<uint16_t>& out_embeds_bf16,
+                           std::vector<float>* dbg_after_pe, std::vector<float>* dbg_after_b0);
     void encode_patches_cpu(const uint16_t* patches_bf16, int grid_h, int grid_w,
                             std::vector<uint16_t>& out_embeds_bf16,
                             std::vector<float>* dbg_after_pe, std::vector<float>* dbg_after_b0);

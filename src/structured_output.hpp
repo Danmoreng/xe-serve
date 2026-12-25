@@ -37,7 +37,7 @@ std::shared_ptr<LiveRepoConstraintRuntime> create_live_repo_runtime(const Tokeni
                                                                     const std::string& root);
 
 struct StructuredConstraintSpec {
-    enum class Mode { None, JsonObject, JsonSchema };
+    enum class Mode { None, JsonObject, JsonSchema, Ril };
     Mode mode = Mode::None;
     std::shared_ptr<const JsonGrammar> grammar;
 };

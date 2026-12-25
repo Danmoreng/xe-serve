@@ -52,6 +52,7 @@
 #include "qwen3_dflash2.hpp"
 #include "qwen4_model.hpp"
 #include "qwen4_vision.hpp"
+#include "frame_ingest.hpp"
 #include "webp_dynload.hpp"
 #include "../third_party/stb_image.h"
 #include "qwen4_adaptive_k.hpp"
@@ -3295,31 +3296,42 @@ class Qwen4PromptVision {
 public:
     xe2::Qwen4VisionContext context;
     std::vector<xe2::Qwen4ImageKey> keys;
+    xe2::Qwen4VisionTiming timing{};
 
     Qwen4PromptVision() = default;
 
     Qwen4PromptVision(xe2::Qwen4VisionEncoder* encoder, const std::vector<int32_t>& prompt,
                       const std::vector<RequestImage>& images) : encoder_(encoder), images_(&images) {
         if (images.empty()) return;
-        if (!encoder_) {
-            throw std::runtime_error("Multimodal request received but Qwen4 vision encoder is not loaded");
-        }
-        const int32_t img_tok = encoder_->cfg_.image_token_id;
+        const int32_t img_tok = encoder_ ? encoder_->cfg_.image_token_id : 248056;
+        const int merge_size = encoder_ ? encoder_->cfg_.spatial_merge_size : 2;
         std::vector<std::pair<int, int>> grids;
+        std::vector<std::vector<int32_t>> sparse_tiles;
         grids.reserve(images.size());
+        sparse_tiles.reserve(images.size());
         for (const auto& image : images) {
+            if (image.precomputed_embeds) {
+                grids.emplace_back(image.grid_h, image.grid_w);
+                sparse_tiles.push_back(image.sparse_tile_ids);
+                keys.push_back({image.precomputed_digest, 0, image.num_tokens, image.grid_h, image.grid_w});
+                continue;
+            }
+            if (!encoder_) {
+                throw std::runtime_error("Multimodal request received but Qwen4 vision encoder is not loaded");
+            }
             int gh = 0, gw = 0, count = 0;
             std::string err;
             if (!encoder_->probe_image_tokens(image.bytes.data(), image.bytes.size(), gh, gw, count, err)) {
                 throw std::runtime_error("Vision probe failed: " + err);
             }
             grids.emplace_back(gh, gw);
+            sparse_tiles.emplace_back();
             keys.push_back({xe2::sha256_bytes(image.bytes), 0, count, gh, gw});
         }
         xe2::Qwen4MRoPEPlan plan;
         std::string err;
-        if (!xe2::vision::compute_mrope_positions(prompt, grids, plan, err,
-                                                 img_tok, encoder_->cfg_.spatial_merge_size)) {
+        if (!xe2::vision::compute_mrope_positions_sparse(prompt, grids, sparse_tiles, plan, err,
+                                                         img_tok, merge_size)) {
             throw std::runtime_error("M-RoPE alignment failed: " + err);
         }
         size_t image_index = 0;
@@ -3341,20 +3353,148 @@ public:
 
     void encode_suffix(int cached_tokens) {
         embeds_.resize(keys.size());
+        timing = xe2::Qwen4VisionTiming{};
+        timing.cache_hit = true;
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto& key = keys[i];
             if (key.prompt_pos + key.num_tokens <= cached_tokens) continue;
             const auto& image = (*images_)[i];
+            if (image.precomputed_embeds) {
+                embeds_[i] = image.precomputed_embeds;
+                xe2::Qwen4VisionTiming item_tm{};
+                item_tm.decode_img_ms = image.precomputed_decode_ms;
+                item_tm.resize_ms = image.precomputed_resize_ms;
+                item_tm.patchify_ms = image.precomputed_patchify_ms;
+                item_tm.diff_ms = image.precomputed_diff_ms;
+                item_tm.vit_ms = image.precomputed_vit_ms;
+                item_tm.total_ms = image.precomputed_total_ms;
+                item_tm.grid_h = image.grid_h;
+                item_tm.grid_w = image.grid_w;
+                item_tm.num_tokens = image.num_tokens;
+                item_tm.dirty_tokens = image.precomputed_dirty_tokens;
+                timing.accumulate(item_tm);
+                context.spans[i].embeds_bf16 = embeds_[i]->data();
+                continue;
+            }
             std::string err;
             auto& embeds = embeds_[i];
+            xe2::Qwen4VisionTiming item_tm{};
             embeds = encoder_->prompt_embeddings(
                 key.digest, image.bytes.data(), image.bytes.size(),
-                key.grid_h, key.grid_w, key.num_tokens, err);
+                key.grid_h, key.grid_w, key.num_tokens, err, &item_tm);
             if (!embeds) {
                 throw std::runtime_error("Vision encode failed for image " + std::to_string(i) + ": " + err);
             }
+            timing.accumulate(item_tm);
             context.spans[i].embeds_bf16 = embeds->data();
         }
+    }
+
+    void apply_timing(GenerateStats* st) const noexcept {
+        if (!st) return;
+        st->vision_ms += timing.total_ms;
+        st->vision_decode_ms += timing.decode_img_ms;
+        st->vision_resize_ms += timing.resize_ms;
+        st->vision_patchify_ms += timing.patchify_ms;
+        st->vision_diff_ms += timing.diff_ms;
+        st->vision_vit_ms += timing.vit_ms;
+        st->vision_tokens += timing.num_tokens;
+        st->vision_dirty_tokens += timing.dirty_tokens;
+    }
+};
+
+// Owns SpatialPatchCache, async FrameIngestStore, and optional AF_UNIX FrameUnixSocketServer for Qwen4 serve.
+struct Qwen4FrameIngestRuntime {
+    xe2::SpatialPatchCache spatial_cache;
+    std::unique_ptr<xe2::FrameIngestStore> store;
+#ifndef _WIN32
+    std::unique_ptr<xe2::FrameUnixSocketServer> unix_srv;
+#endif
+
+    void attach(xe2::Qwen4VisionEncoder* enc, const std::string& socket_path, HttpServerConfig& hcfg) {
+        if (!enc) return;
+        store = std::make_unique<xe2::FrameIngestStore>(
+            [this, enc](const xe2::FrameIngestJobSpec& spec, xe2::SpatialIngestResult& out, std::string& err) -> bool {
+                if (spec.is_raw) {
+                    return spatial_cache.ingest_raw_frame(
+                        *enc, spec.session_id, spec.payload.data(), spec.width, spec.height,
+                        spec.stride_bytes, spec.fmt, spec.force_full, spec.sparse_delta, out, err);
+                }
+                auto emb = std::make_shared<std::vector<uint16_t>>();
+                int gh = 0, gw = 0;
+                xe2::Qwen4VisionTiming tm{};
+                if (!enc->encode_image(spec.payload.data(), spec.payload.size(), gh, gw, *emb, err, &tm)) {
+                    return false;
+                }
+                out = xe2::SpatialIngestResult{};
+                out.grid_h = gh;
+                out.grid_w = gw;
+                out.full_tokens = (gh / 2) * (gw / 2);
+                out.num_tokens = out.full_tokens;
+                out.sparse = false;
+                out.digest = xe2::sha256_bytes(spec.payload);
+                out.embeds_bf16 = std::move(emb);
+                out.timing = tm;
+                return true;
+            },
+            [this](const std::string& sid) { spatial_cache.drop_session(sid); });
+
+        xe2::FrameIngestStore* st = store.get();
+        hcfg.frame_resolve = [st](std::string_view fid, RequestImage& out_img, std::string& err) -> bool {
+            xe2::IngestedFrame f;
+            if (!st->resolve(fid, f, err)) return false;
+            out_img.grid_h = f.grid_h;
+            out_img.grid_w = f.grid_w;
+            out_img.num_tokens = f.num_tokens;
+            out_img.sparse_tile_ids = std::move(f.sparse_tile_ids);
+            out_img.precomputed_embeds = std::move(f.embeds_bf16);
+            out_img.precomputed_digest = f.digest;
+            out_img.precomputed_total_ms = f.timing.total_ms;
+            out_img.precomputed_decode_ms = f.timing.decode_img_ms;
+            out_img.precomputed_resize_ms = f.timing.resize_ms;
+            out_img.precomputed_patchify_ms = f.timing.patchify_ms;
+            out_img.precomputed_diff_ms = f.timing.diff_ms;
+            out_img.precomputed_vit_ms = f.timing.vit_ms;
+            out_img.precomputed_dirty_tokens = f.timing.dirty_tokens;
+            out_img.content_hash = xe2::vision::hash_bytes_fnv1a64(f.digest.data(), f.digest.size());
+            return true;
+        };
+        hcfg.frame_ingest_http = [st](bool is_raw, const std::string& sid, int w, int h, int stride, int fmt,
+                                      bool sparse_delta, bool force_full, bool async,
+                                      std::vector<uint8_t>&& payload, std::string& out_json, std::string& err) -> bool {
+            xe2::FrameIngestJobSpec spec;
+            spec.is_raw = is_raw;
+            spec.session_id = sid;
+            spec.width = w;
+            spec.height = h;
+            spec.stride_bytes = stride;
+            spec.fmt = static_cast<xe2::RawPixelFormat>(fmt);
+            spec.sparse_delta = sparse_delta;
+            spec.force_full = force_full;
+            spec.payload = std::move(payload);
+            xe2::IngestedFrame done;
+            const std::string fid = st->submit(std::move(spec), async, async ? nullptr : &done);
+            if (!async && !done.ok) {
+                err = done.error;
+                return false;
+            }
+            out_json = xe2::FrameIngestStore::format_ingest_json(fid, async, async ? nullptr : &done);
+            return true;
+        };
+#ifndef _WIN32
+        if (!socket_path.empty()) {
+            unix_srv = std::make_unique<xe2::FrameUnixSocketServer>(socket_path, *store);
+            std::string serr;
+            if (!unix_srv->start(serr)) {
+                throw std::runtime_error("Failed to start --frame-socket listener: " + serr);
+            }
+            std::printf("[vision] binary frame ingest socket listening on unix://%s (XEF1)\n", socket_path.c_str());
+        }
+#else
+        if (!socket_path.empty()) {
+            throw std::runtime_error("--frame-socket is only supported on Linux/POSIX");
+        }
+#endif
     }
 };
 
@@ -3961,6 +4101,7 @@ private:
         st.spec_batched_steps = j->spec_batched_steps;
         st.spec_rounds = j->spec_rounds;
         st.finish_reason = j->finish_reason;
+        j->vision.apply_timing(&st);
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             if (engine_.kv_zc_enabled()) engine_.zc_log_stats("job-end");
         }
@@ -6199,6 +6340,7 @@ static int run_qwen4_session(EngineT& engine,
     if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     if (vision && vision->context.active()) {
         vision->encode_suffix(cached_tokens);
+        vision->apply_timing(io.stats);
         engine.set_vision_context(vision->context);
     } else {
         engine.clear_vision_context();
@@ -7207,6 +7349,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     df.reset_history_to(prompt.data(), (int)prompt.size());
     if (vision && vision->context.active()) {
         vision->encode_suffix(cached_tokens);
+        vision->apply_timing(io.stats);
         engine.set_vision_context(vision->context);
     } else {
         engine.clear_vision_context();
@@ -10990,6 +11133,8 @@ static int run_main(int argc, char** original_argv) {
     std::string vision_residency_arg; // --vision-residency <vram|ram>; XE_VISION_RESIDENCY when the flag is absent
     bool vision_sidecar = false;
     bool vision_residency_flag = false;
+    int vision_gpu_idx = -1; // --vision-gpu <idx>: optional dedicated GPU ordinal for asymmetric ViT/ingest offload
+    std::string frame_socket_path; // --frame-socket <path>: optional AF_UNIX XEF1 binary frame ingest socket
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
     std::string verify_vision_png;
     std::string verify_vision_ref;
@@ -11313,6 +11458,8 @@ static int run_main(int argc, char** original_argv) {
             else if (dev == "cpu") vision_residency_arg = "cpu";
             else throw std::runtime_error("--vision-device must be gpu or cpu (got '" + dev + "')");
         }
+        else if (a == "--vision-gpu") vision_gpu_idx = parse_int(a, next_val(a, i));
+        else if (a == "--frame-socket") frame_socket_path = next_val(a, i);
         else if (a == "--image") cli_image_paths.push_back(next_val(a, i));
         else if (a == "--verify-vision") {
             verify_vision_png = next_val(a, i);
@@ -13109,6 +13256,7 @@ static int run_main(int argc, char** original_argv) {
                 drafter_vram_by_rank[r] = (after >= before[r]) ? (after - before[r]) : 0ULL;
             }
         }
+        std::unique_ptr<xe2::L0Runtime> vision_l0;
         std::unique_ptr<xe2::Qwen4VisionEncoder> vision_enc;
         int vision_vram_mib = 0;
         uint64_t vision_vram_bytes = 0;
@@ -13120,14 +13268,21 @@ static int run_main(int argc, char** original_argv) {
                 throw std::runtime_error("--vision requested but no qwen4_vision.safetensors found in --model or given path");
             }
             if (!resolved_vis.empty() && vision_residency != xe2::VisionWeightResidency::Auto) {
-                uint64_t vram_before = tp_engine.l0s_[0]->alloc_device_bytes_;
-                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(*tp_engine.l0s_[0], kernel_dir, resolved_vis, model_dir,
+                const bool use_dedicated_l0 = (vision_gpu_idx >= 0) || serve_mode;
+                const int vis_dev = (vision_gpu_idx >= 0) ? vision_gpu_idx : selected[0];
+                if (use_dedicated_l0 && vision_residency != xe2::VisionWeightResidency::Cpu) {
+                    vision_l0 = std::make_unique<xe2::L0Runtime>(vis_dev);
+                    vision_l0->force_spirv_ = force_spirv;
+                }
+                xe2::L0Runtime& vl0 = vision_l0 ? *vision_l0 : *tp_engine.l0s_[0];
+                uint64_t vram_before = vl0.alloc_device_bytes_;
+                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(vl0, kernel_dir, resolved_vis, model_dir,
                                                                     vision_residency, vision_image_cache_bytes);
                 if (vision_enc->cfg_.out_hidden_size != tp_engine.cfg_.hidden_size) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(tp_engine.cfg_.hidden_size) + ")");
                 }
-                const uint64_t vram_after = tp_engine.l0s_[0]->alloc_device_bytes_.load(std::memory_order_relaxed);
+                const uint64_t vram_after = vl0.alloc_device_bytes_.load(std::memory_order_relaxed);
                 vision_vram_bytes = (vram_after >= vram_before) ? (vram_after - vram_before) : 0ULL;
                 double wt_mib = (double)vision_vram_bytes / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
@@ -13259,6 +13414,8 @@ static int run_main(int argc, char** original_argv) {
             } else if (lazy_vision) {
                 hcfg.vision_probe = host_lazy_vision_probe; // host-only: never constructs the encoder or touches L0
             }
+            Qwen4FrameIngestRuntime frame_ingest_rt;
+            frame_ingest_rt.attach(vision_enc.get(), frame_socket_path, hcfg);
             std::string t3_note;
             if (nvme_store) {
                 t3_note = " + nvme tier3=" + nvme_store->config().dir + " (quota=" +
@@ -14554,6 +14711,7 @@ static int run_main(int argc, char** original_argv) {
             for (int L : dflash->cfg().target_layer_ids) std::printf(" %d", L);
             std::printf(" -> %s\n", dump_eats64_path.c_str());
         }
+        std::unique_ptr<xe2::L0Runtime> vision_l0;
         std::unique_ptr<xe2::Qwen4VisionEncoder> vision_enc;
         int vision_vram_mib = 0;
         uint64_t vision_vram_bytes = 0;
@@ -14562,17 +14720,28 @@ static int run_main(int argc, char** original_argv) {
         } else {
             std::string resolved_vis = xe2::vision::discover_vision_weights_path(model_dir, vision_path);
             if (!resolved_vis.empty() && vision_residency != xe2::VisionWeightResidency::Auto) {
-                uint64_t vram_before = l0.alloc_device_bytes_;
-                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(l0, kernel_dir, resolved_vis, model_dir,
+                const bool use_dedicated_l0 = (vision_gpu_idx >= 0) || serve_mode;
+                const int vis_dev = (vision_gpu_idx >= 0) ? vision_gpu_idx : device_idx;
+                if (use_dedicated_l0 && vision_residency != xe2::VisionWeightResidency::Cpu) {
+                    vision_l0 = std::make_unique<xe2::L0Runtime>(vis_dev);
+                    vision_l0->force_spirv_ = force_spirv;
+                }
+                xe2::L0Runtime& vl0 = vision_l0 ? *vision_l0 : l0;
+                uint64_t vram_before = vl0.alloc_device_bytes_;
+                vision_enc = std::make_unique<xe2::Qwen4VisionEncoder>(vl0, kernel_dir, resolved_vis, model_dir,
                                                                     vision_residency, vision_image_cache_bytes);
                 if (vision_enc->cfg_.out_hidden_size != engine.cfg_.hidden_size) {
                     throw std::runtime_error("Fail-closed: vision out_hidden_size (" + std::to_string(vision_enc->cfg_.out_hidden_size) +
                                              ") does not match decoder hidden_size (" + std::to_string(engine.cfg_.hidden_size) + ")");
                 }
-                const uint64_t vram_after = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
+                const uint64_t vram_after = vl0.alloc_device_bytes_.load(std::memory_order_relaxed);
                 vision_vram_bytes = (vram_after >= vram_before) ? (vram_after - vram_before) : 0ULL;
                 double wt_mib = (double)vision_vram_bytes / (1024.0 * 1024.0);
                 vision_vram_mib = (int)std::lround(wt_mib);
+                if (vision_gpu_idx >= 0 && vision_gpu_idx != device_idx) {
+                    std::printf("[vision] asymmetric GPU offload enabled: ViT + ingest on GPU %d (%s)\n",
+                                vision_gpu_idx, vl0.device_name_.c_str());
+                }
                 print_vision_enabled(*vision_enc, wt_mib, vision_reserve_bytes);
             }
         }
@@ -14673,6 +14842,8 @@ static int run_main(int argc, char** original_argv) {
             } else if (lazy_vision) {
                 hcfg.vision_probe = host_lazy_vision_probe; // host-only: never constructs the encoder or touches L0
             }
+            Qwen4FrameIngestRuntime frame_ingest_rt;
+            frame_ingest_rt.attach(vision_enc.get(), frame_socket_path, hcfg);
             std::string t3_note;
             if (nvme_store) {
                 t3_note = " + nvme tier3=" + nvme_store->config().dir + " (quota=" +

@@ -2551,6 +2551,357 @@ kernel void KNAME( \
 }
 
 #ifdef EXL3_DECODE128_ONLY
+// 128-GRF (2x occupancy) zero-SLM register-shuffle H128 W4A4 activation quantizers & fused SwiGLU twins
+// for exl3_dp_gemm_i4_g256 and exl3_dp_gemm_i4_row.
+inline int exl3_pack_i4_blk128_dec128(
+    const float v[8], const float inv_s,
+    global uchar* dst64, const int lane
+) {
+    int qsum = 0;
+    uint out_u32 = 0u;
+    const int want_src = (lane & 1) << 3;
+    const int target_j = lane >> 1;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int q = clamp((int)rint(v[j] * inv_s), -7, 7);
+        qsum += q;
+        const uint b   = ((uint)q & 0xFu) | (((uint)sub_group_shuffle_xor(q, 1) & 0xFu) << 4);
+        const uint u16 = b | (sub_group_shuffle_xor(b, 2) << 8);
+        const uint u32 = u16 | (sub_group_shuffle_xor(u16, 4) << 16);
+        const uint picked = sub_group_shuffle(u32, want_src);
+        if (target_j == j) out_u32 = picked;
+    }
+    intel_sub_group_block_write((global uint*)dst64, out_u32);
+    return sub_group_reduce_add(qsum);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_input_had128_actq_i4_g256(
+    global const ushort* restrict X_bf16,
+    global const half*   restrict Suh,
+    global uchar*        restrict A_i4,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M,
+    const int K
+) {
+    const int m      = (int)get_group_id(0);
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n_blk  = K >> 7;
+    const int n_g256 = (n_blk + 1) >> 1;
+    if (m >= M) return;
+
+    local float sg_sum[8];
+    global const ushort* xr = X_bf16 + (long)m * K;
+    global uchar*        ar = A_i4   + (long)m * (K >> 1);
+    float xhat_acc = 0.0f;
+
+    for (int g2 = sg; g2 < n_g256; g2 += 8) {
+        const int g0 = g2 * 2;
+        const bool has1 = (g0 + 1 < n_blk);
+        float v0[8], v1[8];
+        {
+            const int base0 = g0 << 7;
+            const ushort8 xraw = intel_sub_group_block_read_us8(xr + base0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + base0));
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v0[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v0, lane);
+        }
+        float amax = fmax(fmax(fmax(fabs(v0[0]), fabs(v0[1])), fmax(fabs(v0[2]), fabs(v0[3]))),
+                          fmax(fmax(fabs(v0[4]), fabs(v0[5])), fmax(fabs(v0[6]), fabs(v0[7]))));
+        if (has1) {
+            const int base1 = (g0 + 1) << 7;
+            const ushort8 xraw = intel_sub_group_block_read_us8(xr + base1);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + base1));
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v1[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v1, lane);
+            const float amax1 = fmax(fmax(fmax(fabs(v1[0]), fabs(v1[1])), fmax(fabs(v1[2]), fabs(v1[3]))),
+                                     fmax(fmax(fabs(v1[4]), fabs(v1[5])), fmax(fabs(v1[6]), fabs(v1[7]))));
+            amax = fmax(amax, amax1);
+        }
+        amax = sub_group_reduce_max(amax);
+        const float scale = (amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f;
+        const float inv_s = (scale > 0.0f)  ? (1.0f / scale) : 0.0f;
+        int qsum = exl3_pack_i4_blk128_dec128(v0, inv_s, ar + (long)g0 * 64, lane);
+        if (has1) {
+            qsum += exl3_pack_i4_blk128_dec128(v1, inv_s, ar + (long)(g0 + 1) * 64, lane);
+        }
+        xhat_acc = fma((float)qsum, scale, xhat_acc);
+        if (lane == 0) Sx[(long)g2 * M + m] = scale;
+    }
+
+    if (lane == 0) sg_sum[sg] = xhat_acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        Xhat_sum[m] = sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3]
+                    + sg_sum[4] + sg_sum[5] + sg_sum[6] + sg_sum[7];
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_input_had128_silu_mul_actq_i4_g256(
+    global const ushort* restrict Gate_bf16,
+    global const ushort* restrict Up_bf16,
+    global const half*   restrict Suh,
+    global uchar*        restrict A_i4,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M,
+    const int K
+) {
+    const int m      = (int)get_group_id(0);
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n_blk  = K >> 7;
+    const int n_g256 = (n_blk + 1) >> 1;
+    if (m >= M) return;
+
+    local float sg_sum[8];
+    global const ushort* gp = Gate_bf16 + (long)m * K;
+    global const ushort* up = Up_bf16   + (long)m * K;
+    global uchar*        ar = A_i4      + (long)m * (K >> 1);
+    float xhat_acc = 0.0f;
+
+    for (int g2 = sg; g2 < n_g256; g2 += 8) {
+        const int g0 = g2 * 2;
+        const bool has1 = (g0 + 1 < n_blk);
+        float v0[8], v1[8];
+        {
+            const int base0 = g0 << 7;
+            const ushort8 graw = intel_sub_group_block_read_us8(gp + base0);
+            const ushort8 uraw = intel_sub_group_block_read_us8(up + base0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + base0));
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float gv = intel_convert_as_bfloat16_float(graw[j]);
+                const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+                const float a  = (gv / (1.0f + native_exp(-gv))) * uv;
+                v0[j] = a * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v0, lane);
+        }
+        float amax = fmax(fmax(fmax(fabs(v0[0]), fabs(v0[1])), fmax(fabs(v0[2]), fabs(v0[3]))),
+                          fmax(fmax(fabs(v0[4]), fabs(v0[5])), fmax(fabs(v0[6]), fabs(v0[7]))));
+        if (has1) {
+            const int base1 = (g0 + 1) << 7;
+            const ushort8 graw = intel_sub_group_block_read_us8(gp + base1);
+            const ushort8 uraw = intel_sub_group_block_read_us8(up + base1);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + base1));
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float gv = intel_convert_as_bfloat16_float(graw[j]);
+                const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+                const float a  = (gv / (1.0f + native_exp(-gv))) * uv;
+                v1[j] = a * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v1, lane);
+            const float amax1 = fmax(fmax(fmax(fabs(v1[0]), fabs(v1[1])), fmax(fabs(v1[2]), fabs(v1[3]))),
+                                     fmax(fmax(fabs(v1[4]), fabs(v1[5])), fmax(fabs(v1[6]), fabs(v1[7]))));
+            amax = fmax(amax, amax1);
+        }
+        amax = sub_group_reduce_max(amax);
+        const float scale = (amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f;
+        const float inv_s = (scale > 0.0f)  ? (1.0f / scale) : 0.0f;
+        int qsum = exl3_pack_i4_blk128_dec128(v0, inv_s, ar + (long)g0 * 64, lane);
+        if (has1) {
+            qsum += exl3_pack_i4_blk128_dec128(v1, inv_s, ar + (long)(g0 + 1) * 64, lane);
+        }
+        xhat_acc = fma((float)qsum, scale, xhat_acc);
+        if (lane == 0) Sx[(long)g2 * M + m] = scale;
+    }
+
+    if (lane == 0) sg_sum[sg] = xhat_acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        Xhat_sum[m] = sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3]
+                    + sg_sum[4] + sg_sum[5] + sg_sum[6] + sg_sum[7];
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_input_had128_silu_mul_actq_i4_g256_gu(
+    global const ushort* restrict Gu_bf16,
+    global const half*   restrict Suh,
+    global uchar*        restrict A_i4,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M,
+    const int K
+) {
+    const int m      = (int)get_group_id(0);
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n_blk  = K >> 7;
+    const int n_g256 = (n_blk + 1) >> 1;
+    if (m >= M) return;
+
+    local float sg_sum[8];
+    global const ushort* gp = Gu_bf16 + (long)m * (2 * K);
+    global const ushort* up = gp + K;
+    global uchar*        ar = A_i4    + (long)m * (K >> 1);
+    float xhat_acc = 0.0f;
+
+    for (int g2 = sg; g2 < n_g256; g2 += 8) {
+        const int g0 = g2 * 2;
+        const bool has1 = (g0 + 1 < n_blk);
+        float v0[8], v1[8];
+        {
+            const int base0 = g0 << 7;
+            const ushort8 graw = intel_sub_group_block_read_us8(gp + base0);
+            const ushort8 uraw = intel_sub_group_block_read_us8(up + base0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + base0));
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float gv = intel_convert_as_bfloat16_float(graw[j]);
+                const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+                const float a  = (gv / (1.0f + native_exp(-gv))) * uv;
+                v0[j] = a * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v0, lane);
+        }
+        float amax = fmax(fmax(fmax(fabs(v0[0]), fabs(v0[1])), fmax(fabs(v0[2]), fabs(v0[3]))),
+                          fmax(fmax(fabs(v0[4]), fabs(v0[5])), fmax(fabs(v0[6]), fabs(v0[7]))));
+        if (has1) {
+            const int base1 = (g0 + 1) << 7;
+            const ushort8 graw = intel_sub_group_block_read_us8(gp + base1);
+            const ushort8 uraw = intel_sub_group_block_read_us8(up + base1);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + base1));
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float gv = intel_convert_as_bfloat16_float(graw[j]);
+                const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+                const float a  = (gv / (1.0f + native_exp(-gv))) * uv;
+                v1[j] = a * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v1, lane);
+            const float amax1 = fmax(fmax(fmax(fabs(v1[0]), fabs(v1[1])), fmax(fabs(v1[2]), fabs(v1[3]))),
+                                     fmax(fmax(fabs(v1[4]), fabs(v1[5])), fmax(fabs(v1[6]), fabs(v1[7]))));
+            amax = fmax(amax, amax1);
+        }
+        amax = sub_group_reduce_max(amax);
+        const float scale = (amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f;
+        const float inv_s = (scale > 0.0f)  ? (1.0f / scale) : 0.0f;
+        int qsum = exl3_pack_i4_blk128_dec128(v0, inv_s, ar + (long)g0 * 64, lane);
+        if (has1) {
+            qsum += exl3_pack_i4_blk128_dec128(v1, inv_s, ar + (long)(g0 + 1) * 64, lane);
+        }
+        xhat_acc = fma((float)qsum, scale, xhat_acc);
+        if (lane == 0) Sx[(long)g2 * M + m] = scale;
+    }
+
+    if (lane == 0) sg_sum[sg] = xhat_acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        Xhat_sum[m] = sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3]
+                    + sg_sum[4] + sg_sum[5] + sg_sum[6] + sg_sum[7];
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_input_had128_actq_i4_row(
+    global const ushort* restrict X_bf16,
+    global const half*   restrict Suh,
+    global uchar*        restrict A_i4,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M,
+    const int K
+) {
+    local float  slm_red[8];
+    local ushort slm_rot[8192];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+    const bool use_slm = (K <= 8192);
+
+    global const ushort* xp = X_bf16 + (long)m * K;
+    global uchar*        ar = A_i4   + (long)m * (K >> 1);
+
+    float sg_max = 0.0f;
+    float sg_ssq = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk << 7;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        }
+        exl3_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sg_max = fmax(sg_max, fabs(v[j]));
+            sg_ssq = fma(v[j], v[j], sg_ssq);
+            if (use_slm) slm_rot[k0 + j * 16 + lane] = as_ushort((half)v[j]);
+        }
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    sg_ssq = sub_group_reduce_add(sg_ssq);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < 8; ++s_i) rmax = fmax(rmax, slm_red[s_i]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = sg_ssq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float tot_ssq = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < 8; ++s_i) tot_ssq += slm_red[s_i];
+    const float rms   = sqrt(tot_ssq / (float)K);
+    const float clip  = (rms > 1e-12f) ? fmin(rmax, 3.2f * rms) : rmax;
+    const float scale = (clip > 1e-12f) ? (clip * (1.0f / 7.0f)) : 0.0f;
+    const float inv_s = (scale > 0.0f)  ? (1.0f / scale) : 0.0f;
+
+    int sg_qsum = 0;
+    if (use_slm) {
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk << 7;
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = (float)as_half(slm_rot[k0 + j * 16 + lane]);
+            sg_qsum += exl3_pack_i4_blk128_dec128(v, inv_s, ar + (long)blk * 64, lane);
+        }
+    } else {
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk << 7;
+            const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v, lane);
+            sg_qsum += exl3_pack_i4_blk128_dec128(v, inv_s, ar + (long)blk * 64, lane);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < 8; ++s_i) tot += slm_red[s_i];
+        Sx[m] = scale;
+        Xhat_sum[m] = scale * tot;
+    }
+}
+
 // Each z plane owns one independent projection. Never share the rotated input:
 // the two Suh vectors can differ even when both projections read the same X.
 __attribute__((intel_reqd_sub_group_size(16)))

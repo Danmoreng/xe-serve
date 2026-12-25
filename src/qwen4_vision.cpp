@@ -18,6 +18,7 @@
 #include "vision_sidecar.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -309,12 +310,13 @@ void build_vision_patches_bf16(const uint8_t* rgb, int h, int w, const Qwen4Visi
     }
 }
 
-bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
-                             const std::vector<std::pair<int, int>>& image_grids_hw,
-                             Qwen4MRoPEPlan& out_plan,
-                             std::string& err,
-                             int32_t image_token_id,
-                             int spatial_merge_size) {
+bool compute_mrope_positions_sparse(const std::vector<int32_t>& prompt_ids,
+                                    const std::vector<std::pair<int, int>>& image_grids_hw,
+                                    const std::vector<std::vector<int32_t>>& sparse_tile_ids,
+                                    Qwen4MRoPEPlan& out_plan,
+                                    std::string& err,
+                                    int32_t image_token_id,
+                                    int spatial_merge_size) {
     const size_t n = prompt_ids.size();
     out_plan.pos_t.assign(n, 0);
     out_plan.pos_h.assign(n, 0);
@@ -354,23 +356,54 @@ bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
             }
             const int llm_h = gh / spatial_merge_size;
             const int llm_w = gw / spatial_merge_size;
-            const size_t expected = (size_t)llm_h * (size_t)llm_w;
-            if (run_len != expected) {
-                err = "Image pad token count (" + std::to_string(run_len) +
-                      ") does not match merged grid (" + std::to_string(expected) + ")";
-                return false;
-            }
-            for (int r = 0; r < llm_h; ++r) {
-                for (int c = 0; c < llm_w; ++c) {
-                    size_t idx = i + (size_t)r * (size_t)llm_w + (size_t)c;
-                    int32_t pt = current_pos;
-                    int32_t ph = current_pos + r;
-                    int32_t pw = current_pos + c;
+            const int total_tiles = llm_h * llm_w;
+            const bool is_sparse = (img_idx < sparse_tile_ids.size() && !sparse_tile_ids[img_idx].empty());
+            if (!is_sparse) {
+                const size_t expected = (size_t)total_tiles;
+                if (run_len != expected) {
+                    err = "Image pad token count (" + std::to_string(run_len) +
+                          ") does not match merged grid (" + std::to_string(expected) + ")";
+                    return false;
+                }
+                for (int r = 0; r < llm_h; ++r) {
+                    for (int c = 0; c < llm_w; ++c) {
+                        size_t idx = i + (size_t)r * (size_t)llm_w + (size_t)c;
+                        int32_t pt = current_pos;
+                        int32_t ph = current_pos + r;
+                        int32_t pw = current_pos + c;
+                        out_plan.pos_t[idx] = pt;
+                        out_plan.pos_h[idx] = ph;
+                        out_plan.pos_w[idx] = pw;
+                        max_pos = std::max({max_pos, pt, ph, pw});
+                    }
+                }
+            } else {
+                const auto& tids = sparse_tile_ids[img_idx];
+                if (run_len != tids.size()) {
+                    err = "Sparse image pad token count (" + std::to_string(run_len) +
+                          ") does not match sparse tile list (" + std::to_string(tids.size()) + ")";
+                    return false;
+                }
+                for (size_t k = 0; k < tids.size(); ++k) {
+                    const int tid = tids[k];
+                    if (tid < 0 || tid >= total_tiles) {
+                        err = "Sparse tile ID out of bounds (" + std::to_string(tid) +
+                              " vs " + std::to_string(total_tiles) + ")";
+                        return false;
+                    }
+                    const int r = tid / llm_w;
+                    const int c = tid % llm_w;
+                    const size_t idx = i + k;
+                    const int32_t pt = current_pos;
+                    const int32_t ph = current_pos + r;
+                    const int32_t pw = current_pos + c;
                     out_plan.pos_t[idx] = pt;
                     out_plan.pos_h[idx] = ph;
                     out_plan.pos_w[idx] = pw;
                     max_pos = std::max({max_pos, pt, ph, pw});
                 }
+                // Preserve exact full-frame spatial coordinate extent for subsequent text/frames.
+                max_pos = std::max(max_pos, current_pos + std::max(llm_h, llm_w) - 1);
             }
             current_pos += std::max(llm_h, llm_w);
             ++img_idx;
@@ -384,6 +417,17 @@ bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
     }
     out_plan.mrope_delta = max_pos + 1 - (int32_t)n;
     return true;
+}
+
+bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
+                             const std::vector<std::pair<int, int>>& image_grids_hw,
+                             Qwen4MRoPEPlan& out_plan,
+                             std::string& err,
+                             int32_t image_token_id,
+                             int spatial_merge_size) {
+    static const std::vector<std::vector<int32_t>> kEmptySparse;
+    return compute_mrope_positions_sparse(prompt_ids, image_grids_hw, kEmptySparse,
+                                          out_plan, err, image_token_id, spatial_merge_size);
 }
 
 namespace {
@@ -1002,7 +1046,16 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
         const bool force_legacy = (leg_env != nullptr && std::strcmp(leg_env, "1") == 0);
         if (!force_legacy) {
             k_sdpa_ = l0_.try_get_kernel(mod_vis_, "vis_sdpa_xmx_bf16");
+            k_sdpa_q128_ = l0_.try_get_kernel(mod_vis_, "vis_sdpa_xmx_q128_bf16");
         }
+        if (!env_flag_on("XE_VISION_NO_GEMM2D")) {
+            k_gemm_2d_ = l0_.try_get_kernel(mod_vis_, "vis_gemm_bf16_bias_2d");
+        }
+        k_rgb_to_patches_        = l0_.try_get_kernel(mod_vis_, "vis_rgb_to_patches_bf16");
+        k_diff_tiles_            = l0_.try_get_kernel(mod_vis_, "vis_diff_tiles_32x32");
+        k_rgb_to_sparse_patches_ = l0_.try_get_kernel(mod_vis_, "vis_rgb_to_sparse_patches_bf16");
+        k_pos_add_sparse_        = l0_.try_get_kernel(mod_vis_, "vis_pos_embed_add_sparse_bf16");
+        k_rope_2d_sparse_        = l0_.try_get_kernel(mod_vis_, "vis_rope_2d_sparse_bf16");
     }
 
     SafetensorsStore st;
@@ -1046,6 +1099,7 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
 
 Qwen4VisionEncoder::~Qwen4VisionEncoder() {
     try {
+        free_frame_buffers();
         free_scratch();
     } catch (...) {
     }
@@ -1209,6 +1263,36 @@ void Qwen4VisionEncoder::stage_group(size_t group_offset, size_t group_bytes) {
     l0_.sync();
 }
 
+void Qwen4VisionEncoder::ensure_frame_buf(void*& ptr, size_t& cap_bytes, size_t need_bytes) {
+    if (need_bytes <= cap_bytes && ptr != nullptr) return;
+    if (ptr != nullptr) {
+        l0_.sync();
+        l0_.free_device(ptr, cap_bytes);
+        ptr = nullptr;
+        cap_bytes = 0;
+    }
+    const size_t alloc_sz = (need_bytes + 4095u) & ~size_t{4095u};
+    ptr = l0_.alloc_device(alloc_sz, 64);
+    cap_bytes = alloc_sz;
+}
+
+void Qwen4VisionEncoder::free_frame_buffers() {
+    auto release = [&](void*& ptr, size_t& cap) {
+        if (ptr != nullptr) {
+            void* p = ptr;
+            const size_t c = cap;
+            ptr = nullptr;
+            cap = 0;
+            l0_.free_device(p, c);
+        }
+    };
+    release(d_frame_cur_, d_frame_cur_bytes_);
+    release(d_frame_prev_, d_frame_prev_bytes_);
+    release(d_tile_dirty_, d_tile_dirty_bytes_);
+    release(d_tile_ids_, d_tile_ids_bytes_);
+    release(d_patch_coords_, d_patch_coords_bytes_);
+}
+
 void Qwen4VisionEncoder::release_transient() {
     // Drain both BCS copy queues and CCS compute queue before releasing transient arenas and scratch.
     try {
@@ -1217,6 +1301,7 @@ void Qwen4VisionEncoder::release_transient() {
     } catch (...) {
         return;
     }
+    free_frame_buffers();
     free_scratch();
     if (d_inv_freq_) {
         void* table = d_inv_freq_;
@@ -1277,6 +1362,11 @@ void Qwen4VisionEncoder::ensure_scratch(int n_patches) {
 
 void Qwen4VisionEncoder::launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K,
                                      Epilogue epilogue) {
+    if (k_gemm_2d_ != nullptr && (K & 15) == 0 && M >= 32) {
+        l0_.launch(k_gemm_2d_, (uint32_t)((N + 127) / 128), (uint32_t)((M + 127) / 128), 1, 128, 1, 1,
+                   A, W, bias, Y, M, N, K, static_cast<int>(epilogue));
+        return;
+    }
     l0_.launch(k_gemm_, (uint32_t)((N + 63) / 64), (uint32_t)((M + 63) / 64), 1, 128, 1, 1,
                A, W, bias, Y, M, N, K, static_cast<int>(epilogue));
 }
@@ -1314,6 +1404,21 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
         throw std::runtime_error("encode_patches: grid_h and grid_w must be positive even integers");
     }
     const int N = grid_h * grid_w;
+    const int P = cfg_.in_channels * cfg_.temporal_patch_size * cfg_.patch_size * cfg_.patch_size; // 1536
+    ensure_scratch(N);
+    // The QKV scratch can hold the patch input until the first transformer block.
+    l0_.h2d(d_qkv_, patches_bf16, (size_t)N * P * 2u);
+    l0_.sync();
+    encode_d_qkv_impl(N, grid_h, grid_w, nullptr, out_embeds_bf16, dbg_after_pe, dbg_after_b0);
+}
+
+void Qwen4VisionEncoder::encode_d_qkv_impl(int N, int grid_h, int grid_w, void* d_patch_coords,
+                                           std::vector<uint16_t>& out_embeds_bf16,
+                                           std::vector<float>* dbg_after_pe,
+                                           std::vector<float>* dbg_after_b0) {
+    if (N <= 0 || (N % 4) != 0 || grid_h <= 0 || grid_w <= 0 || (grid_h % 2) != 0 || (grid_w % 2) != 0) {
+        throw std::runtime_error("encode_d_qkv_impl: invalid patch count or grid geometry");
+    }
     const int N_merged = N / 4;
     const int D = cfg_.hidden_size;       // 1152
     const int I = cfg_.intermediate_size; // 4304
@@ -1324,7 +1429,6 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
     const int heads = cfg_.num_heads;
     const int padded_n = (N + 31) & ~31;
 
-    ensure_scratch(N);
     const bool streamed = residency_ == VisionWeightResidency::HostRam;
     bool bcs_double_buf = false;
     const int total_groups = 1 + cfg_.depth + 1; // stem + depth blocks + merger
@@ -1387,9 +1491,6 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
         }
     }
 
-    // The QKV scratch can hold the patch input until the first transformer block.
-    l0_.h2d(d_qkv_, patches_bf16, (size_t)N * P * 2u);
-    l0_.sync();
     l0_.memset_zero(d_v_, static_cast<size_t>(heads) * kVisionHeadWidth * padded_n * 2u);
 
     if (streamed) {
@@ -1400,8 +1501,13 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
     }
 
     launch_gemm(d_qkv_, d_patch_w_, d_patch_b_, d_hidden_, N, D, P);
-    l0_.launch(k_pos_add_, (uint32_t)((D + 127) / 128), (uint32_t)N, 1, 128, 1, 1,
-               d_hidden_, d_pos_emb_, N, D, grid_h, grid_w, cfg_.pos_grid_side);
+    if (d_patch_coords != nullptr) {
+        l0_.launch(k_pos_add_sparse_, (uint32_t)((D + 127) / 128), (uint32_t)N, 1, 128, 1, 1,
+                   d_hidden_, d_pos_emb_, d_patch_coords, N, D, grid_h, grid_w, cfg_.pos_grid_side);
+    } else {
+        l0_.launch(k_pos_add_, (uint32_t)((D + 127) / 128), (uint32_t)N, 1, 128, 1, 1,
+                   d_hidden_, d_pos_emb_, N, D, grid_h, grid_w, cfg_.pos_grid_side);
+    }
     if (streamed) end_streamed_group(0);
 
     if (dbg_after_pe) {
@@ -1436,10 +1542,19 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
         l0_.launch(k_ln_, (uint32_t)N, 1, 1, 256, 1, 1,
                    d_hidden_, bw.norm1_w, bw.norm1_b, d_norm_, D, eps);
         launch_gemm(d_norm_, bw.qkv_w, bw.qkv_b, d_qkv_, N, 3 * D, D);
-        l0_.launch(k_rope_2d_, (uint32_t)cfg_.num_heads, (uint32_t)N, 1, 64, 1, 1,
-                   d_qkv_, d_inv_freq_, d_q_, d_k_, d_v_, N, grid_h, grid_w, padded_n);
-        if (k_sdpa_ != nullptr) {
-            // Single-launch fused online-softmax XMX FlashAttention (27 launches/image vs 5,184-20,736!).
+        if (d_patch_coords != nullptr) {
+            l0_.launch(k_rope_2d_sparse_, (uint32_t)cfg_.num_heads, (uint32_t)N, 1, 64, 1, 1,
+                       d_qkv_, d_inv_freq_, d_patch_coords, d_q_, d_k_, d_v_, N, padded_n);
+        } else {
+            l0_.launch(k_rope_2d_, (uint32_t)cfg_.num_heads, (uint32_t)N, 1, 64, 1, 1,
+                       d_qkv_, d_inv_freq_, d_q_, d_k_, d_v_, N, grid_h, grid_w, padded_n);
+        }
+        if (k_sdpa_q128_ != nullptr) {
+            // Single-launch fused online-softmax XMX FlashAttention (128 queries/WG, 2x K/V reuse).
+            l0_.launch(k_sdpa_q128_, (uint32_t)((N + 127) / 128), (uint32_t)heads, 1, 128, 1, 1,
+                       d_q_, d_k_, d_v_, d_norm_, N, padded_n, heads);
+        } else if (k_sdpa_ != nullptr) {
+            // Backward-compatible 64 queries/WG fused online-softmax XMX FlashAttention.
             l0_.launch(k_sdpa_, (uint32_t)((N + 63) / 64), (uint32_t)heads, 1, 128, 1, 1,
                        d_q_, d_k_, d_v_, d_norm_, N, padded_n, heads);
         } else {
@@ -2282,7 +2397,15 @@ bool Qwen4VisionEncoder::probe_image_tokens(const uint8_t* bytes, size_t len,
 bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
                                       int& out_grid_h, int& out_grid_w,
                                       std::vector<uint16_t>& out_embeds_bf16,
-                                      std::string& err) {
+                                      std::string& err,
+                                      Qwen4VisionTiming* out_timing) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t0 = Clock::now();
+    Qwen4VisionTiming tm{};
+
     if (auto sidecar = process_vision_sidecar()) {
         VisionSidecar::PreprocessResult pre;
         std::string sidecar_err;
@@ -2294,6 +2417,8 @@ bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
             err = "Vision sidecar: empty patch payload";
             return false;
         }
+        const auto t_pre = Clock::now();
+        tm.decode_img_ms = ms_since(t0, t_pre);
         out_grid_h = pre.grid_h;
         out_grid_w = pre.grid_w;
         try {
@@ -2302,11 +2427,22 @@ bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
             err = std::string("Vision sidecar encode failed: ") + ex.what();
             return false;
         }
+        const auto t_end = Clock::now();
+        tm.vit_ms = ms_since(t_pre, t_end);
+        tm.total_ms = ms_since(t0, t_end);
+        tm.grid_h = out_grid_h;
+        tm.grid_w = out_grid_w;
+        tm.num_tokens = (out_grid_h / cfg_.spatial_merge_size) * (out_grid_w / cfg_.spatial_merge_size);
+        tm.dirty_tokens = tm.num_tokens;
+        last_timing_ = tm;
+        if (out_timing) *out_timing = tm;
         return true;
     }
     int src_w = 0, src_h = 0;
     std::vector<uint8_t> rgb;
     if (!vision::decode_image_rgb(bytes, len, src_w, src_h, rgb, err)) return false;
+    const auto t1 = Clock::now();
+    tm.decode_img_ms = ms_since(t0, t1);
 
     int dst_h = 0, dst_w = 0;
     if (!vision::smart_resize(src_h, src_w, cfg_.patch_size * cfg_.spatial_merge_size,
@@ -2314,23 +2450,344 @@ bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
         return false;
     }
     std::vector<uint8_t> resized;
-    vision::resize_rgb_bicubic(rgb.data(), src_w, src_h, dst_w, dst_h, resized);
+    const uint8_t* final_rgb = rgb.data();
+    if (src_w != dst_w || src_h != dst_h) {
+        vision::resize_rgb_bicubic(rgb.data(), src_w, src_h, dst_w, dst_h, resized);
+        final_rgb = resized.data();
+    }
+    const auto t2 = Clock::now();
+    tm.resize_ms = ms_since(t1, t2);
 
-    std::vector<uint16_t> patches_bf16;
-    vision::build_vision_patches_bf16(resized.data(), dst_h, dst_w, cfg_,
-                                      out_grid_h, out_grid_w, patches_bf16, nullptr);
-    encode_patches(patches_bf16.data(), out_grid_h, out_grid_w, out_embeds_bf16);
+    out_grid_h = dst_h / cfg_.patch_size;
+    out_grid_w = dst_w / cfg_.patch_size;
+    const int N = out_grid_h * out_grid_w;
+    const bool use_gpu_patch = (residency_ != VisionWeightResidency::Cpu && k_rgb_to_patches_ != nullptr &&
+                                !env_flag_on("XE_VISION_CPU_PATCHIFY"));
+    if (use_gpu_patch) {
+        const size_t img_bytes = (size_t)dst_h * (size_t)dst_w * 3u;
+        const auto run_gpu = [&]() {
+            ensure_scratch(N);
+            ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, img_bytes);
+            l0_.h2d(d_frame_cur_, final_rgb, img_bytes);
+            l0_.sync();
+            l0_.launch(k_rgb_to_patches_, (uint32_t)N, 1, 1, 256, 1, 1,
+                       d_frame_cur_, d_qkv_, N, out_grid_w, dst_w * 3, static_cast<int>(RawPixelFormat::Rgb24));
+            const auto t3 = Clock::now();
+            tm.patchify_ms = ms_since(t2, t3);
+            tm.gpu_patchify = true;
+            encode_d_qkv_impl(N, out_grid_h, out_grid_w, nullptr, out_embeds_bf16, nullptr, nullptr);
+            const auto t4 = Clock::now();
+            tm.vit_ms = ms_since(t3, t4);
+        };
+        if (residency_ == VisionWeightResidency::HostRam) {
+            try { run_gpu(); } catch (...) { try { release_transient(); } catch (...) {} throw; }
+            release_transient();
+        } else {
+            run_gpu();
+        }
+    } else {
+        std::vector<uint16_t> patches_bf16;
+        vision::build_vision_patches_bf16(final_rgb, dst_h, dst_w, cfg_,
+                                          out_grid_h, out_grid_w, patches_bf16, nullptr);
+        const auto t3 = Clock::now();
+        tm.patchify_ms = ms_since(t2, t3);
+        encode_patches(patches_bf16.data(), out_grid_h, out_grid_w, out_embeds_bf16);
+        const auto t4 = Clock::now();
+        tm.vit_ms = ms_since(t3, t4);
+    }
+
+    const auto t_end = Clock::now();
+    tm.total_ms = ms_since(t0, t_end);
+    tm.grid_h = out_grid_h;
+    tm.grid_w = out_grid_w;
+    tm.num_tokens = (out_grid_h / cfg_.spatial_merge_size) * (out_grid_w / cfg_.spatial_merge_size);
+    tm.dirty_tokens = tm.num_tokens;
+    last_timing_ = tm;
+    if (out_timing) *out_timing = tm;
+    if (env_flag_on("XE_VISION_PROFILE")) {
+        std::fprintf(stderr,
+                     "[vision-profile] %dx%d -> grid=%dx%d (%d tok, %s) decode=%.2fms resize=%.2fms "
+                     "patchify=%.2fms vit=%.2fms total=%.2fms\n",
+                     src_w, src_h, tm.grid_h, tm.grid_w, tm.num_tokens,
+                     tm.gpu_patchify ? "gpu-patch" : "cpu-patch",
+                     tm.decode_img_ms, tm.resize_ms, tm.patchify_ms, tm.vit_ms, tm.total_ms);
+    }
+    return true;
+}
+
+bool Qwen4VisionEncoder::encode_raw_frame(const uint8_t* pixels, int width, int height, int stride_bytes,
+                                          RawPixelFormat fmt,
+                                          int& out_grid_h, int& out_grid_w,
+                                          std::vector<uint16_t>& out_embeds_bf16,
+                                          std::string& err,
+                                          Qwen4VisionTiming* out_timing) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t0 = Clock::now();
+    if (!pixels || width <= 0 || height <= 0) {
+        err = "encode_raw_frame: empty pixel buffer or invalid dimensions";
+        return false;
+    }
+    const int ch = raw_pixel_bytes(fmt);
+    const int min_stride = width * ch;
+    if (stride_bytes <= 0) stride_bytes = min_stride;
+    if (stride_bytes < min_stride) {
+        err = "encode_raw_frame: stride_bytes smaller than width * channels";
+        return false;
+    }
+    const int factor = cfg_.patch_size * cfg_.spatial_merge_size; // 32
+    int dst_h = 0, dst_w = 0;
+    if (!vision::smart_resize(height, width, factor, cfg_.min_pixels, cfg_.max_pixels, dst_h, dst_w, err)) {
+        return false;
+    }
+    Qwen4VisionTiming tm{};
+    out_grid_h = dst_h / cfg_.patch_size;
+    out_grid_w = dst_w / cfg_.patch_size;
+    const int N = out_grid_h * out_grid_w;
+
+    const bool fast_aligned = (dst_w == width && dst_h == height);
+    const bool use_gpu = (residency_ != VisionWeightResidency::Cpu && k_rgb_to_patches_ != nullptr &&
+                          !env_flag_on("XE_VISION_CPU_PATCHIFY"));
+    if (fast_aligned && use_gpu) {
+        const size_t raw_bytes = (size_t)height * (size_t)stride_bytes;
+        const auto run_gpu = [&]() {
+            ensure_scratch(N);
+            ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, raw_bytes);
+            l0_.h2d(d_frame_cur_, pixels, raw_bytes);
+            l0_.sync();
+            const auto t_up = Clock::now();
+            l0_.launch(k_rgb_to_patches_, (uint32_t)N, 1, 1, 256, 1, 1,
+                       d_frame_cur_, d_qkv_, N, out_grid_w, stride_bytes, static_cast<int>(fmt));
+            tm.patchify_ms = ms_since(t0, t_up);
+            tm.gpu_patchify = true;
+            encode_d_qkv_impl(N, out_grid_h, out_grid_w, nullptr, out_embeds_bf16, nullptr, nullptr);
+            tm.vit_ms = ms_since(t_up, Clock::now());
+        };
+        if (residency_ == VisionWeightResidency::HostRam) {
+            try { run_gpu(); } catch (...) { try { release_transient(); } catch (...) {} throw; }
+            release_transient();
+        } else {
+            run_gpu();
+        }
+    } else {
+        // Convert to packed RGB24 and resize if unaligned or CPU residency.
+        std::vector<uint8_t> rgb((size_t)width * (size_t)height * 3u);
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* sr = pixels + (size_t)y * (size_t)stride_bytes;
+            uint8_t* dr = rgb.data() + (size_t)y * (size_t)width * 3u;
+            if (fmt == RawPixelFormat::Rgb24) {
+                std::memcpy(dr, sr, (size_t)width * 3u);
+            } else if (fmt == RawPixelFormat::Rgbx32) {
+                for (int x = 0; x < width; ++x) {
+                    dr[x * 3 + 0] = sr[x * 4 + 0];
+                    dr[x * 3 + 1] = sr[x * 4 + 1];
+                    dr[x * 3 + 2] = sr[x * 4 + 2];
+                }
+            } else {
+                for (int x = 0; x < width; ++x) {
+                    dr[x * 3 + 0] = sr[x * 4 + 2];
+                    dr[x * 3 + 1] = sr[x * 4 + 1];
+                    dr[x * 3 + 2] = sr[x * 4 + 0];
+                }
+            }
+        }
+        std::vector<uint8_t> resized;
+        const uint8_t* src_rgb = rgb.data();
+        if (dst_w != width || dst_h != height) {
+            vision::resize_rgb_bicubic(rgb.data(), width, height, dst_w, dst_h, resized);
+            src_rgb = resized.data();
+        }
+        const auto t_res = Clock::now();
+        tm.resize_ms = ms_since(t0, t_res);
+        if (use_gpu) {
+            const size_t rgb_bytes = (size_t)dst_h * (size_t)dst_w * 3u;
+            const auto run_gpu = [&]() {
+                ensure_scratch(N);
+                ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, rgb_bytes);
+                l0_.h2d(d_frame_cur_, src_rgb, rgb_bytes);
+                l0_.sync();
+                l0_.launch(k_rgb_to_patches_, (uint32_t)N, 1, 1, 256, 1, 1,
+                           d_frame_cur_, d_qkv_, N, out_grid_w, dst_w * 3, static_cast<int>(RawPixelFormat::Rgb24));
+                const auto t_p = Clock::now();
+                tm.patchify_ms = ms_since(t_res, t_p);
+                tm.gpu_patchify = true;
+                encode_d_qkv_impl(N, out_grid_h, out_grid_w, nullptr, out_embeds_bf16, nullptr, nullptr);
+                tm.vit_ms = ms_since(t_p, Clock::now());
+            };
+            if (residency_ == VisionWeightResidency::HostRam) {
+                try { run_gpu(); } catch (...) { try { release_transient(); } catch (...) {} throw; }
+                release_transient();
+            } else {
+                run_gpu();
+            }
+        } else {
+            std::vector<uint16_t> patches_bf16;
+            vision::build_vision_patches_bf16(src_rgb, dst_h, dst_w, cfg_, out_grid_h, out_grid_w, patches_bf16, nullptr);
+            const auto t_p = Clock::now();
+            tm.patchify_ms = ms_since(t_res, t_p);
+            encode_patches(patches_bf16.data(), out_grid_h, out_grid_w, out_embeds_bf16);
+            tm.vit_ms = ms_since(t_p, Clock::now());
+        }
+    }
+    tm.total_ms = ms_since(t0, Clock::now());
+    tm.grid_h = out_grid_h;
+    tm.grid_w = out_grid_w;
+    tm.num_tokens = (out_grid_h / cfg_.spatial_merge_size) * (out_grid_w / cfg_.spatial_merge_size);
+    tm.dirty_tokens = tm.num_tokens;
+    last_timing_ = tm;
+    if (out_timing) *out_timing = tm;
+    return true;
+}
+
+bool Qwen4VisionEncoder::diff_raw_frames_32x32(const uint8_t* cur_pixels, const uint8_t* prev_pixels,
+                                               int width, int height, int stride_bytes, RawPixelFormat fmt,
+                                               int thresh_l1_sum, std::vector<uint8_t>& out_tile_dirty) {
+    const int factor = cfg_.patch_size * cfg_.spatial_merge_size; // 32
+    if (!cur_pixels || !prev_pixels || width <= 0 || height <= 0 ||
+        (width % factor) != 0 || (height % factor) != 0) {
+        return false;
+    }
+    const int ch = raw_pixel_bytes(fmt);
+    if (stride_bytes <= 0) stride_bytes = width * ch;
+    const int blocks_w = width / factor;
+    const int blocks_h = height / factor;
+    const size_t n_tiles = (size_t)blocks_w * (size_t)blocks_h;
+    out_tile_dirty.resize(n_tiles);
+
+    if (residency_ == VisionWeightResidency::Cpu || k_diff_tiles_ == nullptr) {
+        for (int bh = 0; bh < blocks_h; ++bh) {
+            for (int bw = 0; bw < blocks_w; ++bw) {
+                uint32_t sum = 0;
+                const int y0 = bh * factor, x0 = bw * factor;
+                for (int py = 0; py < factor; ++py) {
+                    const uint8_t* cp = cur_pixels + (size_t)(y0 + py) * (size_t)stride_bytes + (size_t)x0 * (size_t)ch;
+                    const uint8_t* pp = prev_pixels + (size_t)(y0 + py) * (size_t)stride_bytes + (size_t)x0 * (size_t)ch;
+                    for (int px = 0; px < factor; ++px) {
+                        const int o = px * ch;
+                        sum += (uint32_t)std::abs((int)cp[o + 0] - (int)pp[o + 0]) +
+                               (uint32_t)std::abs((int)cp[o + 1] - (int)pp[o + 1]) +
+                               (uint32_t)std::abs((int)cp[o + 2] - (int)pp[o + 2]);
+                    }
+                }
+                out_tile_dirty[(size_t)bh * (size_t)blocks_w + (size_t)bw] = (sum > (uint32_t)thresh_l1_sum) ? 1u : 0u;
+            }
+        }
+        return false;
+    }
+
+    const size_t raw_bytes = (size_t)height * (size_t)stride_bytes;
+    ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, raw_bytes);
+    ensure_frame_buf(d_frame_prev_, d_frame_prev_bytes_, raw_bytes);
+    ensure_frame_buf(d_tile_dirty_, d_tile_dirty_bytes_, n_tiles);
+    l0_.h2d(d_frame_cur_, cur_pixels, raw_bytes);   // h2d-batch-synced
+    l0_.h2d(d_frame_prev_, prev_pixels, raw_bytes); // h2d-batch-synced
+    l0_.sync();
+    l0_.launch(k_diff_tiles_, (uint32_t)blocks_w, (uint32_t)blocks_h, 1, 256, 1, 1,
+               d_frame_cur_, d_frame_prev_, d_tile_dirty_, blocks_w, blocks_h,
+               stride_bytes, static_cast<int>(fmt), thresh_l1_sum);
+    l0_.d2h(out_tile_dirty.data(), d_tile_dirty_, n_tiles);
+    l0_.sync();
+    return true;
+}
+
+bool Qwen4VisionEncoder::encode_raw_frame_sparse_tiles(const uint8_t* pixels, int width, int height,
+                                                       int stride_bytes, RawPixelFormat fmt,
+                                                       const std::vector<int32_t>& tile_ids,
+                                                       std::vector<uint16_t>& out_embeds_bf16,
+                                                       std::string& err,
+                                                       Qwen4VisionTiming* out_timing) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t0 = Clock::now();
+    const int factor = cfg_.patch_size * cfg_.spatial_merge_size; // 32
+    if (!pixels || width <= 0 || height <= 0 || (width % factor) != 0 || (height % factor) != 0) {
+        err = "encode_raw_frame_sparse_tiles: frame dimensions must be positive multiples of 32";
+        return false;
+    }
+    if (tile_ids.empty()) {
+        out_embeds_bf16.clear();
+        return true;
+    }
+    if (residency_ == VisionWeightResidency::Cpu || !has_sparse_kernels()) {
+        err = "encode_raw_frame_sparse_tiles: GPU sparse vision kernels unavailable";
+        return false;
+    }
+    const int ch = raw_pixel_bytes(fmt);
+    if (stride_bytes <= 0) stride_bytes = width * ch;
+    const int grid_h = height / cfg_.patch_size;
+    const int grid_w = width / cfg_.patch_size;
+    const int blocks_h = grid_h / cfg_.spatial_merge_size;
+    const int blocks_w = grid_w / cfg_.spatial_merge_size;
+    const int total_tiles = blocks_h * blocks_w;
+    for (int32_t tid : tile_ids) {
+        if (tid < 0 || tid >= total_tiles) {
+            err = "encode_raw_frame_sparse_tiles: tile ID out of range";
+            return false;
+        }
+    }
+
+    const int num_tiles = static_cast<int>(tile_ids.size());
+    const int N_sparse = num_tiles * 4;
+    const size_t raw_bytes = (size_t)height * (size_t)stride_bytes;
+    Qwen4VisionTiming tm{};
+
+    const auto run_gpu = [&]() {
+        ensure_scratch(N_sparse);
+        ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, raw_bytes);
+        ensure_frame_buf(d_tile_ids_, d_tile_ids_bytes_, (size_t)num_tiles * sizeof(int32_t));
+        ensure_frame_buf(d_patch_coords_, d_patch_coords_bytes_, (size_t)N_sparse * sizeof(int32_t));
+        l0_.h2d(d_frame_cur_, pixels, raw_bytes);                                // h2d-batch-synced
+        l0_.h2d(d_tile_ids_, tile_ids.data(), (size_t)num_tiles * sizeof(int32_t)); // h2d-batch-synced
+        l0_.sync();
+        const auto t_up = Clock::now();
+        l0_.launch(k_rgb_to_sparse_patches_, (uint32_t)N_sparse, 1, 1, 256, 1, 1,
+                   d_frame_cur_, d_tile_ids_, d_qkv_, d_patch_coords_,
+                   num_tiles, blocks_w, stride_bytes, static_cast<int>(fmt));
+        tm.patchify_ms = ms_since(t0, t_up);
+        tm.gpu_patchify = true;
+        tm.sparse_vit = true;
+        encode_d_qkv_impl(N_sparse, grid_h, grid_w, d_patch_coords_, out_embeds_bf16, nullptr, nullptr);
+        tm.vit_ms = ms_since(t_up, Clock::now());
+    };
+    if (residency_ == VisionWeightResidency::HostRam) {
+        try { run_gpu(); } catch (...) { try { release_transient(); } catch (...) {} throw; }
+        release_transient();
+    } else {
+        run_gpu();
+    }
+
+    tm.total_ms = ms_since(t0, Clock::now());
+    tm.grid_h = grid_h;
+    tm.grid_w = grid_w;
+    tm.num_tokens = total_tiles;
+    tm.dirty_tokens = num_tiles;
+    last_timing_ = tm;
+    if (out_timing) *out_timing = tm;
     return true;
 }
 
 Qwen4ImageCache::Embeddings Qwen4VisionEncoder::prompt_embeddings(
     const Sha256Digest& digest, const uint8_t* bytes, size_t len,
-    int grid_h, int grid_w, int tokens, std::string& err) {
-    if (auto cached = image_cache_.find(digest)) return cached;
+    int grid_h, int grid_w, int tokens, std::string& err,
+    Qwen4VisionTiming* out_timing) {
+    if (auto cached = image_cache_.find(digest)) {
+        Qwen4VisionTiming tm{};
+        tm.grid_h = grid_h;
+        tm.grid_w = grid_w;
+        tm.num_tokens = tokens;
+        tm.cache_hit = true;
+        last_timing_ = tm;
+        if (out_timing) *out_timing = tm;
+        return cached;
+    }
 
     auto embeds = std::make_shared<std::vector<uint16_t>>();
     int actual_h = 0, actual_w = 0;
-    if (!encode_image(bytes, len, actual_h, actual_w, *embeds, err)) return {};
+    if (!encode_image(bytes, len, actual_h, actual_w, *embeds, err, out_timing)) return {};
     if (actual_h != grid_h || actual_w != grid_w ||
         embeds->size() != static_cast<size_t>(tokens) * cfg_.out_hidden_size) {
         err = "Image embedding token span mismatch";
