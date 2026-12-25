@@ -16,6 +16,7 @@
 // For single-slot prefill/decode launches, pass tbl_stride = 0 and slot_blk_ptrs = slot's row.
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
 
 inline float pg_bf16_to_f32(ushort b) { return as_float(((uint)b) << 16); }
 inline ushort pg_f32_to_bf16(float f) {
@@ -685,12 +686,12 @@ kernel void qwen4_pg_attn_gqa_i8_d256_s1(
     for (int t = s0; t < s1; ++t) {
         global const uchar* base = (global const uchar*)(ulong)row_blks[t >> 10];
         const long in_b = (long)(t & 1023) * Hkv + hkv;
-        global const char8* kptr = (global const char8*)(base + in_b * 256);
-        global const char8* vptr = (global const char8*)(base + v_off + in_b * 256);
-        const char8 k0_c = kptr[lane];
-        const char8 k1_c = kptr[16 + lane];
-        const char8 v0_c = vptr[lane];
-        const char8 v1_c = vptr[16 + lane];
+        global const uint* kbase = (global const uint*)(base + in_b * 256);
+        global const uint* vbase = (global const uint*)(base + v_off + in_b * 256);
+        const char8 k0_c = as_char8(intel_sub_group_block_read2(kbase));
+        const char8 k1_c = as_char8(intel_sub_group_block_read2(kbase + 32));
+        const char8 v0_c = as_char8(intel_sub_group_block_read2(vbase));
+        const char8 v1_c = as_char8(intel_sub_group_block_read2(vbase + 32));
         const float ks = ((global const float*)(base + ks_off))[in_b];
         const float vs = ((global const float*)(base + vs_off))[in_b];
         const float8 kf0 = convert_float8(k0_c);

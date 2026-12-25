@@ -695,12 +695,12 @@ kernel void qwen4_ms_attn_gqa_i8_d256_s1(
 
     for (int t = s0; t < s1; ++t) {
         const long kv_off = ((long)t * Hkv + hkv) * D;
-        global const char8* kptr = (global const char8*)(k_cache + kv_off);
-        global const char8* vptr = (global const char8*)(v_cache + kv_off);
-        const char8 k0_c = kptr[lane];
-        const char8 k1_c = kptr[16 + lane];
-        const char8 v0_c = vptr[lane];
-        const char8 v1_c = vptr[16 + lane];
+        global const uint* kbase = (global const uint*)(k_cache + kv_off);
+        global const uint* vbase = (global const uint*)(v_cache + kv_off);
+        const char8 k0_c = as_char8(intel_sub_group_block_read2(kbase));
+        const char8 k1_c = as_char8(intel_sub_group_block_read2(kbase + 32));
+        const char8 v0_c = as_char8(intel_sub_group_block_read2(vbase));
+        const char8 v1_c = as_char8(intel_sub_group_block_read2(vbase + 32));
         float ks = k_scale[(long)t * Hkv + hkv];
         float vs = v_scale[(long)t * Hkv + hkv];
         const float8 kf0 = convert_float8(k0_c);
