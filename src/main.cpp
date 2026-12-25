@@ -1456,7 +1456,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     std::vector<int> drafts((size_t)k_max + 1), v_toks((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     std::vector<int> accept_hist((size_t)k_max + 1, 0);
     const auto t_dec0 = now();
-    xe2::SpecAdaptiveBackoff spec_backoff;
+    xe2::SpecAdaptiveBackoff spec_backoff = xe2::speculative_dflash_backoff(k_max);
     bool mid_span_stop = false;
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int k_cap = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
@@ -2665,7 +2665,7 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
     std::vector<int> drafts(17, 0), v_toks(17, 0), v_pos(17, 0), next_toks(17, 0);
     std::vector<int> accept_hist(17, 0);
-    xe2::SpecAdaptiveBackoff spec_backoff;
+    xe2::SpecAdaptiveBackoff spec_backoff = xe2::speculative_dflash_backoff(k_max);
     const auto t_dec0 = now();
 
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {

@@ -473,12 +473,53 @@ void test_ndiff_zero_and_stopping_rule_invariance() {
     if (g_failed == before) pass("ndiff = 0 greedy state parity & zero-bias sampled stopping-rule invariance");
 }
 
+void test_dflash_breakeven_backoff() {
+    const int before = g_failed;
+    unsetenv("XE_SPEC_BACKOFF_LEGACY");
+    // Reproduce the Slot #7B LFM3-1.7B + DFlash-2 trace shape: 410 steps, K=15, 14.6% per-draft acceptance.
+    auto run = [&](SpecAdaptiveBackoff bo) {
+        std::mt19937 g(0x5eed);
+        std::binomial_distribution<int> bin(15, 0.146);
+        int drafted_rounds = 0, blocked_steps = 0, accepted = 0;
+        for (int step = 0; step < 410; ++step) {
+            const int k_cap = 15;
+            const bool blocked = bo.blocked();
+            const int k = blocked ? 0 : bo.choose_k(k_cap);
+            if (blocked) { bo.tick(); ++blocked_steps; }
+            if (k > 0) {
+                const int acc = bin(g);
+                ++drafted_rounds;
+                accepted += acc;
+                bo.on_round(k, acc);
+            }
+        }
+        return std::array<int, 3>{drafted_rounds, blocked_steps, accepted};
+    };
+    const auto legacy = run(SpecAdaptiveBackoff());
+    const auto fixed = run(speculative_dflash_backoff(15, 0.35));
+    check(legacy[0] < 100 && legacy[1] > 300,
+          "legacy fixed backoff blocks most rounds at 14.6% acceptance (drafted=" + std::to_string(legacy[0]) +
+              ", blocked=" + std::to_string(legacy[1]) + ")");
+    check(fixed[0] > 400 && fixed[1] < 10,
+          "break-even backoff keeps the profitable drafter active (drafted=" + std::to_string(fixed[0]) +
+              ", blocked=" + std::to_string(fixed[1]) + ")");
+    check(fixed[2] > legacy[2] * 2,
+          "break-even backoff accepts substantially more drafts (legacy=" + std::to_string(legacy[2]) +
+              ", fixed=" + std::to_string(fixed[2]) + ")");
+    setenv("XE_SPEC_BACKOFF_LEGACY", "1", 1);
+    const auto rolled = run(speculative_dflash_backoff(15, 0.35));
+    unsetenv("XE_SPEC_BACKOFF_LEGACY");
+    check(rolled == legacy, "XE_SPEC_BACKOFF_LEGACY=1 restores the old fixed backoff");
+    if (g_failed == before) pass("DFlash break-even backoff keeps low-acceptance K=15 drafters active (legacy rollback)");
+}
+
 } // namespace
 
 int main() {
     test_clamp_spec_accepted_tokens();
     test_backoff_high_low_probe_and_env();
     test_ndiff_zero_and_stopping_rule_invariance();
+    test_dflash_breakeven_backoff();
     if (g_failed != 0) {
         std::fprintf(stderr, "test_spec_adaptive_backoff_cpu: %d failure(s)\n", g_failed);
         return 1;
