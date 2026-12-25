@@ -17,6 +17,8 @@
 
 ## 3. Verified recipes & real-sampling receipts
 
+- **Replay, instrumentation & multi-GPU audit (Thread 5):** `[TS-MBU]` covers every dense linear (`ts_project` in the projection helper), routed experts and `lm_head.exl3`; single-sync in-graph top-K (`topk_s1/s2` + `mass_s1/s2`) is shared with Llama/Inkling-2/LFM3. Dense batching (`DenseBatchScheduler v2`, `--max-concurrent 2..16`) rejects `--tp`/`--pp`/`--dflash`/`--mtp-k` on Gemma-4 and `--prefix-cache` together with a drafter; `--dflash` is dense-only and `--dflash-k` is `1..7`. `Gemma4Engine` has no `--tp` path — use `--pp auto` only where supported, or single GPU. Graph replay is bypassed under `ts_enabled_`/`ts_decode_` (`XE_G4_TS_DECODE=1`); GPU top-K + mass readback uses one `sync()` and `m1_topk_ready_`/`m1_mass_ready_` cache.
+
 | Hardware | Launch command (`xe-serve serve --model <dir> ...`) | Verified receipt |
 |---|---|---|
 | `1× B570/B580` (`10–12 GB`) | `--kv-dtype bf16-shared --max-seq 32768 [--dflash <dir> --dflash-k 4]` | Native B580 (`#49`): `12B` `40.8 → 73.2 tok/s` DFlash `K=4` (`6.95 GiB` EXL3 fits `10 GB` B570; B570/B50 speeds unmeasured). |

@@ -15,5 +15,8 @@
 ## 3. Xe2 optimization & quantization priorities
 
 1. **Launch-bound small-model regime:** recorded graph replay (including window boundary + depth bucket + single-sync in-graph top-K), `KernelDispatchCache`, fused sandwich norms, and `--int8-lm-head` dominate (`XE_L0_SPIN_SYNC=1` is noise when memory-bound).
-2. **Quantization:** BF16 exact reference → EXL3 **`mul1`** (`0 B` spill; `mcg` is rejected fail-closed) + W8A16 `lm_head` gated on KL vs BF16.
-3. **Whole tool calling:** verify single/parallel calls, key order, reasoning split, `#203` truncation safety, and tool-choice prefill across Chat, Messages, and Responses.
+2. **Graph/eager top-K & TS-MBU contract (Thread 5 fix):** `enqueue_step_body` records `lm_head` in `[TS-MBU]` for BF16 and `--int8-lm-head` weights. Graph replay (`use_graph_replay_ && !l0_.ts_enabled_ && M <= max_decode_batch_ && compute_lm_head`) caches top-K rows and makes `read_topk_logits` validate `rows <= graph_topk64_rows_` before reuse; eager `forward_batch` now stages top-K (when `want_topk`) in the same sync as `out_next_tok`, sets `graph_topk64_valid_/rows_`, and `read_top64_and_mass_batch` runs top-K + mass on one in-order list with one `sync()`. Clear both cache fields in `reset_state()` and at the start of every `forward_batch()`; never reuse a cache for more rows than the last forward produced.
+3. **Multi-GPU scope:** LFM3 is BF16 single-GPU `C=1` DFlash only (`--dflash` rejects `--tp`/`--pp`/`--loop`/`--moecache`/`suffix`/`MTP`); do not assume TP/PP. Drafter `propose()` uses `execute_recorded` (sync per propose round) and eager fallback syncs; keep `target_.imm_dirty_` check before replay.
+4. **Quantization:** BF16 exact reference → EXL3 **`mul1`** (`0 B` spill; `mcg` is rejected fail-closed) + W8A16 `lm_head` gated on KL vs BF16.
+5. **Whole tool calling:** verify single/parallel calls, key order, reasoning split, `#203` truncation safety, and tool-choice prefill across Chat, Messages, and Responses.
+6. **Tests:** `test_lfm3_cpu`, `test_ts_mbu_cpu`, `test_engine_parity_matrix.py`; keep the LFM3 EXL3 waiver in the parity matrix (BF16-only checkpoint family).
