@@ -5,6 +5,7 @@
 #include "lfm3_dflash2.hpp"
 #include "loader_common.hpp"
 #include "int8_vnni_upload.hpp"
+#include "qwen4_exl3.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -172,6 +173,12 @@ void Lfm3Engine::load_kernels(const std::string& kernel_dir) {
     k_copy_taps_          = l0_.get_kernel(mod_lfm_, "lfm3_copy_taps_bf16");
     k_bf16_gemm_fast_     = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_fast");
     k_bf16_gemm_v2_       = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_v2");
+    k_bf16_actq_i8_       = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_actq_i8_row");
+    k_bf16_w_strip_i8_    = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_w_strip_to_i8");
+    k_i8_gemm_s8s8_       = l0_.try_get_kernel(mod_q4_, "qwen4_i8_gemm_s8s8_32x32");
+    const PrefillPrecision pp = parse_prefill_precision(std::getenv("XE_PREFILL_PRECISION"));
+    use_int8_prefill_ = (pp == PrefillPrecision::Int8 || pp == PrefillPrecision::Int4) &&
+                        k_bf16_actq_i8_ != nullptr && k_bf16_w_strip_i8_ != nullptr && k_i8_gemm_s8s8_ != nullptr;
 }
 
 void Lfm3Engine::load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir,
@@ -284,6 +291,14 @@ void Lfm3Engine::alloc_scratch_and_kv() {
     d_attn_gate_ = l0_.alloc_device(M * 32 * 2, 64);
     d_conv_bcx_  = l0_.alloc_device(M * 3 * H * 2, 64);
     d_conv_y_    = l0_.alloc_device(M * H * 2, 64);
+    if (use_int8_prefill_) {
+        const size_t max_k = std::max(H, I);
+        pre_wi8_bytes_ = std::max<size_t>(8ULL << 20, 256ULL * max_k);
+        d_pre_ai8_ = l0_.alloc_device(M * max_k, 64);
+        d_pre_sx_  = l0_.alloc_device(M * sizeof(float), 64);
+        d_pre_wi8_ = l0_.alloc_device(pre_wi8_bytes_, 64);
+        d_pre_wsc_ = l0_.alloc_device(std::max<size_t>(16384, 2 * I) * sizeof(float), 64);
+    }
 
     num_lm_wg_ = (cfg_.vocab_size + 1023) / 1024;
     const int max_lm_wg = std::max(num_lm_wg_, (cfg_.vocab_size + 127) / 128);
@@ -344,6 +359,21 @@ void Lfm3Engine::launch_dense_linear(const Lfm3Linear& lin, void* x, void* out, 
         // One XMX reduction shape for every serial/verify row count: this is the M-invariance contract.
         l0_.launch(k_linear_m16_, (uint32_t)((lin.N + 127) / 128), (uint32_t)((M + 15) / 16), 1,
                    64u, 1, 1, x, lin.bf16_w, out, M, lin.N, lin.K, 1.0f);
+        return;
+    }
+    if (use_int8_prefill_ && M >= 128 && lin.N > 512 && (lin.K % 64) == 0 && d_pre_ai8_ != nullptr) {
+        l0_.launch(k_bf16_actq_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                   x, d_pre_ai8_, d_pre_sx_, M, lin.K);
+        int strip_n = (int)(pre_wi8_bytes_ / (size_t)lin.K) & ~255;
+        if (strip_n < 256) strip_n = 256;
+        const uint32_t gy = (uint32_t)((M + 255) / 256);
+        for (int n_begin = 0; n_begin < lin.N; n_begin += strip_n) {
+            const int n_cnt = std::min(strip_n, lin.N - n_begin);
+            l0_.launch(k_bf16_w_strip_i8_, (uint32_t)n_cnt, 1u, 1u, 128u, 1u, 1u,
+                       lin.bf16_w, d_pre_wi8_, d_pre_wsc_, n_begin, n_cnt, lin.K);
+            l0_.launch(k_i8_gemm_s8s8_, (uint32_t)((n_cnt + 127) / 128), gy, 1u, 512u, 1u, 1u,
+                       d_pre_ai8_, d_pre_sx_, d_pre_wi8_, d_pre_wsc_, out, M, n_cnt, lin.K, lin.N, n_begin);
+        }
         return;
     }
     if (k_bf16_gemm_v2_ != nullptr && M >= 128 && lin.N > 512) {

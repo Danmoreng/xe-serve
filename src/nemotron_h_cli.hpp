@@ -20,7 +20,7 @@ struct NemotronHCliRequest {
     bool prefix_cache = false;  // --prefix-cache or a positive --prefix-cache-mb (the global default is not a request)
     std::string kv_dtype = "bf16", kv_quant = "bf16";
     int tp = 1, pp = 1, max_concurrent = 1;
-    int max_slots = 8;  // the engine's slot limit for --max-concurrent
+    int max_slots = 16;  // the engine's slot limit for --max-concurrent
     int mtp_k = 0;
     bool loop = false;
     bool ngram_table = false;
