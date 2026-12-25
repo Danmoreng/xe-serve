@@ -10,6 +10,7 @@
 #include "l0_runtime.hpp"
 #include "muse_glimmer_config.hpp"
 #include "muse_glimmer_vision.hpp"
+#include "muse_ram_cache.hpp"
 #include "muse_tree_spec.hpp"
 #include "sampler.hpp"
 #include "spec_adaptive_backoff.hpp"
@@ -94,6 +95,12 @@ public:
 
     // One entry per independent sequence.
     struct Span { int slot, position, rows; };
+    struct PrefillSpanReq {
+        Span span;
+        int total = 0;
+        bool capture_dflash_full = false;
+        int dflash_target_pos = -1;
+    };
     void layout(std::vector<Span> spans);
     struct Proposal {
         Span span; // anchor plus masks
@@ -110,7 +117,35 @@ public:
     void prefill_batch(Span span, const std::vector<int32_t>& tokens, int prompt_size,
                        std::vector<MuseGlimmerTopKRow>& rows,
                        const MuseGlimmerVisionContext* vision = nullptr,
-                       bool capture_dflash_full = false);
+                       bool capture_dflash_full = false,
+                       int dflash_target_pos = -1);
+    void validate_prefill_batch(Span span, const std::vector<int32_t>& tokens, int prompt_size) const;
+    void finish_prefill_batch(Span span, int prompt_size, bool capture_dflash_full = false, int dflash_target_pos = -1);
+    void validate_prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs, const std::vector<int32_t>& ids) const;
+    void forward_prefill_multi(const std::vector<PrefillSpanReq>& reqs, const std::vector<int32_t>& ids,
+                               std::vector<MuseGlimmerTopKRow>& fin_rows, std::vector<int>& fin_indices);
+    void finish_prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs);
+    void prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs, const std::vector<int32_t>& ids,
+                             std::vector<MuseGlimmerTopKRow>& fin_rows, std::vector<int>& fin_indices);
+    void sync_device();
+    int validate_propose_batch(const std::vector<Proposal>& jobs) const;
+    void propose_batch_shard(const std::vector<Proposal>& jobs, int total_rows,
+                             std::vector<MuseGlimmerTopKRow>& out_unary,
+                             std::vector<uint16_t>& out_sel_h);
+    void finish_batch_selector(const std::vector<Proposal>& jobs,
+                               const std::vector<MuseGlimmerTopKRow>& merged_unary,
+                               const std::vector<uint16_t>& sel_h);
+    void set_slot_position(int slot, int pos);
+    int dflash_sliding_window() const;
+    size_t estimate_slot_rank_bytes(int len) const;
+    MuseRankSlotSnap capture_slot_rank(int slot, int len,
+                                       const MuseRankSlotSnap* donor = nullptr,
+                                       int donor_common = 0,
+                                       uint64_t* out_d2h_bytes = nullptr);
+    bool restore_slot_rank(int slot, const MuseRankSlotSnap& snap, int restore_len,
+                           int skip_global_prefix = 0,
+                           uint64_t* out_h2d_bytes = nullptr,
+                           std::string* out_why = nullptr);
     int chunk_limit() const;
     int slot_pos(int slot) const;
     void reset_slot_kv(int slot);
@@ -306,7 +341,54 @@ public:
                              std::vector<int>& out_argmax, std::vector<float>* all_logits = nullptr);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
-                      std::vector<MuseGlimmerTopKRow>& out_rows);
+                      std::vector<MuseGlimmerTopKRow>& out_rows,
+                      const MuseGlimmerVisionContext* vision = nullptr);
+    // muse_batch::run Device interface (1x GPU 2..32 slots or TP=2 2..16 slots)
+    using Span = MuseGlimmerModel::Span;
+    using PrefillSpanReq = MuseGlimmerModel::PrefillSpanReq;
+    using Proposal = MuseGlimmerModel::Proposal;
+    int chunk_limit() const;
+    int slot_pos(int slot) const;
+    void reset_slot_kv(int slot);
+    bool kv_zc_enabled() const;
+    size_t zc_try_attach_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int sys_prefix_tokens = 0);
+    void zc_publish_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int full_end_tokens);
+    void zc_prepare_slot_write(int slot, int start_pos, int end_pos);
+    void zc_release_slot(int slot);
+    uint64_t zc_cache_bytes() const;
+    void zc_log_stats(const char* tag) const;
+    MuseGlimmerModel::StagePrefixSnap capture_slot_prefix_snapshot(int slot);
+    void restore_slot_prefix_snapshot(int slot, const MuseGlimmerModel::StagePrefixSnap& snap);
+    void layout(std::vector<Span> spans);
+    void prefill_batch(Span span, const std::vector<int32_t>& tokens, int prompt_size,
+                       std::vector<MuseGlimmerTopKRow>& rows,
+                       const MuseGlimmerVisionContext* vision = nullptr,
+                       bool capture_dflash_full = false,
+                       int dflash_target_pos = -1);
+    void prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs, const std::vector<int32_t>& ids,
+                             std::vector<MuseGlimmerTopKRow>& fin_rows, std::vector<int>& fin_indices);
+    void propose_batch(const std::vector<Proposal>& jobs);
+    void commit_batch(const std::vector<int>& counts);
+    void forward_topk(const std::vector<int32_t>& tokens, int pos, MuseGlimmerStageState* /*unused*/,
+                      bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows,
+                      const MuseGlimmerVisionContext* vision = nullptr) {
+        forward_topk(tokens, pos, all_rows, out_rows, vision);
+    }
+    void set_slot_position(int slot, int pos);
+    int dflash_sliding_window() const;
+    size_t estimate_slot_snapshot_bytes(int len) const;
+    std::shared_ptr<MuseSlotSnapshot> capture_slot_snapshot(
+        int slot, int len,
+        std::vector<int32_t> tokens,
+        std::vector<MuseImageTag> image_tags,
+        const MuseSlotSnapshot* donor = nullptr,
+        int donor_common = 0,
+        uint64_t* out_d2h_bytes = nullptr);
+    bool restore_slot_snapshot(int slot, const MuseSlotSnapshot& snap,
+                               int restore_len = -1,
+                               int skip_global_prefix = 0,
+                               uint64_t* out_h2d_bytes = nullptr,
+                               std::string* out_why = nullptr);
     void forward_argmax_tree(const MuseTreePlan& plan, int pos, std::vector<int>& out_toks);
     void forward_topk_tree(const MuseTreePlan& plan, int pos, std::vector<MuseGlimmerTopKRow>& out_rows);
     void compact_kv_tree(int pos0, const int32_t* path_nodes, int n_commit);

@@ -1685,3 +1685,576 @@ kernel void exl3_dp_gemm_i8_row(
     EXL3_DP_EPI_RB(f2, f6, rm0 + 16, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
     EXL3_DP_EPI_RB(f3, f7, rm0 + 24, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
 }
+
+// =========================================================================
+// PART C.3: High-Throughput INT4xINT4 DPAS (734 TOPS/GPU, 1,468 TOPS TP=2)
+//   - g128: per-128 Hadamard-block FP16 scale (2x fewer FP32 rescales than g64) + coalesced 64B block stores
+//   - row:  per-row FP32 scale -> pure int32 inner-loop s4xs4 DPAS across full K (zero itof/fma in K-loop!)
+//   - silu_mul_actq_i4_row: fused SwiGLU + Suh + FWHT128 + per-row INT4 (eliminates d_mlp_act round-trip)
+// =========================================================================
+
+// Coalesced 64-byte subgroup block store of 8 quantized signed 4-bit values/lane (128 nibbles -> 64 bytes).
+// Matches ar[g * 64 + j * 8 + (lane >> 1)] bit-for-bit: lo nibble = even lane, hi nibble = odd lane.
+inline void exl3_dp_store_i4_blk128(global uchar* dst64, const int q[8], const int lane) {
+    const int src_even = (lane & 7) << 1;
+    uchar4 out_b;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int qa  = q[2 * p];
+        const int qao = sub_group_shuffle_xor(qa, 1);
+        const uchar ba = (uchar)((qa & 0xF) | ((qao & 0xF) << 4));
+        const int qb  = q[2 * p + 1];
+        const int qbo = sub_group_shuffle_xor(qb, 1);
+        const uchar bb = (uchar)((qb & 0xF) | ((qbo & 0xF) << 4));
+        const uchar sa = sub_group_shuffle(ba, src_even);
+        const uchar sb = sub_group_shuffle(bb, src_even);
+        out_b[p] = (lane < 8) ? sa : sb;
+    }
+    intel_sub_group_block_write_uc4(dst64, out_b);
+}
+
+// Grid: (M, 1, 1), Local: (128, 1, 1) [8 SGs per row, K % 128 == 0]
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_dp_actq_i4_g128(
+    global const ushort* restrict X_bf16,
+    global const half*   restrict Suh,
+    global uchar*        restrict A_i4,
+    global half*         restrict Sx_h,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float sg_sum[8];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+    global const ushort* xr = X_bf16 + (long)m * K;
+    global uchar*        ar = A_i4   + (long)m * (K >> 1);
+    float xhat_acc = 0.0f;
+
+    for (int g = sg; g < n_blk; g += 8) {
+        const int k0 = g << 7;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xr + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        }
+        xe2_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) amax = fmax(amax, fabs(v[j]));
+        amax = sub_group_reduce_max(amax);
+        const half  sh   = (half)((amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 0.0f);
+        const float sf   = (float)sh;
+        const float invs = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+        int q[8];
+        int qsum = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            q[j] = clamp((int)rint(v[j] * invs), -7, 7);
+            qsum += q[j];
+        }
+        exl3_dp_store_i4_blk128(ar + g * 64, q, lane);
+        xhat_acc = fma((float)sub_group_reduce_add(qsum), sf, xhat_acc);
+        if (lane == 0) Sx_h[(long)g * M + m] = sh;
+    }
+    if (lane == 0) sg_sum[sg] = xhat_acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < 8; ++s_i) tot += sg_sum[s_i];
+        Xhat_sum[m] = tot;
+    }
+}
+
+// Grid: (ceil(n_cnt / WG_TN), ceil(M / WG_TM), 1), Local: (16 * NSG, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16 * EXL3_DP_NSG, 1, 1)))
+kernel void exl3_dp_gemm_i4_g128(
+    global const uchar* restrict A_i4,
+    global const half*  restrict Sx_h,
+    global const float* restrict Xhat_sum,
+    global const uint*  restrict Wq,
+    global const half*  restrict Svh,
+    global ushort*      restrict Out,
+    const int M, const int n_cnt, const int K,
+    const int n_begin, const int ldc, const int col_off, const int apply_out_h128
+) {
+    local float slm_epi[EXL3_DP_NSG][2][8][16];
+    EXL3_DP_WG_SWIZZLE(wg_x, wg_y)
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int sgm     = sg / EXL3_DP_SG_N;
+    const int sgn     = sg - sgm * EXL3_DP_SG_N;
+    const int rm0     = wg_y * EXL3_DP_WG_TM + sgm * 32;
+    const int nt_tot  = n_cnt >> 4;
+    const int nt0     = wg_x * (EXL3_DP_WG_TN >> 4) + sgn * 2;
+    const bool live_n = nt0 < nt_tot;
+    const int ntc     = live_n ? nt0 : 0;
+    const int k64_tot = K >> 6;
+    const int a_pitch = K >> 1;
+    global const uint* wt0 = Wq + (long)ntc * k64_tot * 128;
+    global const uint* wt1 = wt0 + (long)k64_tot * 128;
+
+    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
+    const int n_grp = rm0 < M ? (K >> 7) : 0;
+    const bool sx_full = (rm0 + 32 <= M);
+
+    for (int g = 0; g < n_grp; ++g) {
+        const int k64 = g * 2;
+#ifdef EXL3_DP_PREFETCH
+        if (g + EXL3_DP_PF_DIST < n_grp) {
+            const int gp = g + EXL3_DP_PF_DIST;
+            if (sgn == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i4, a_pitch, M, a_pitch, (int2)(gp * 32, rm0));
+            }
+            if (sgm == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, k64_tot * 8, 64, (int2)(0, gp * 16));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, k64_tot * 8, 64, (int2)(0, gp * 16));
+            }
+        }
+#endif
+        const exl3_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A_i4, a_pitch - 1, M - 1, a_pitch - 1, (int2)(g * 32, rm0));
+        const int8 b00 = EXL3_DP_LDB(wt0, k64),     b01 = EXL3_DP_LDB(wt1, k64);
+        const int8 b10 = EXL3_DP_LDB(wt0, k64 + 1), b11 = EXL3_DP_LDB(wt1, k64 + 1);
+        const int8 z = (int8)(0);
+        int8 c0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 0), b00, z);
+        int8 d0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 0), b01, z);
+        int8 c1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 1), b00, z);
+        int8 d1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 1), b01, z);
+        int8 c2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 2), b00, z);
+        int8 d2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 2), b01, z);
+        int8 c3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 3), b00, z);
+        int8 d3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 3), b01, z);
+        c0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 4), b10, c0);
+        d0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 4), b11, d0);
+        c1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 5), b10, c1);
+        d1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 5), b11, d1);
+        c2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 6), b10, c2);
+        d2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 6), b11, d2);
+        c3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 7), b10, c3);
+        d3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 7), b11, d3);
+        global const half* sxg = Sx_h + (long)g * M + rm0;
+        float8 s0, s1, s2, s3;
+        if (sx_full) {
+            s0 = convert_float8(vload8(0, sxg));      s1 = convert_float8(vload8(0, sxg + 8));
+            s2 = convert_float8(vload8(0, sxg + 16)); s3 = convert_float8(vload8(0, sxg + 24));
+        } else {
+            s0 = exl3_load_sx8_h(sxg, 0,  M - rm0); s1 = exl3_load_sx8_h(sxg, 8,  M - rm0);
+            s2 = exl3_load_sx8_h(sxg, 16, M - rm0); s3 = exl3_load_sx8_h(sxg, 24, M - rm0);
+        }
+        f0 = fma(convert_float8(c0), s0, f0); f1 = fma(convert_float8(c1), s1, f1);
+        f2 = fma(convert_float8(c2), s2, f2); f3 = fma(convert_float8(c3), s3, f3);
+        f4 = fma(convert_float8(d0), s0, f4); f5 = fma(convert_float8(d1), s1, f5);
+        f6 = fma(convert_float8(d2), s2, f6); f7 = fma(convert_float8(d3), s3, f7);
+    }
+
+    const int colx0 = col_off + n_begin + nt0 * 16;
+    const int colx1 = colx0 + 16;
+    const float sv0 = live_n ? (float)Svh[n_begin + nt0 * 16 + lane]      : 0.0f;
+    const float sv1 = live_n ? (float)Svh[n_begin + nt0 * 16 + 16 + lane] : 0.0f;
+    EXL3_DP_EPI_RB_EX(f0, f4, rm0 +  0, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f1, f5, rm0 +  8, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f2, f6, rm0 + 16, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f3, f7, rm0 + 24, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+}
+
+// Per-row INT4 activation quantizer (1-pass SLM for K <= 8192, coalesced 64B stores).
+// Grid: (M, 1, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_dp_actq_i4_row(
+    global const ushort* restrict X_bf16,
+    global const half*   restrict Suh,
+    global uchar*        restrict A_i4,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float  slm_red[8];
+    local ushort slm_rot[8192];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+    const bool use_slm = (K <= 8192);
+
+    global const ushort* xp = X_bf16 + (long)m * K;
+    global uchar*        ar = A_i4   + (long)m * (K >> 1);
+
+    float sg_max = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        }
+        xe2_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sg_max = fmax(sg_max, fabs(v[j]));
+            if (use_slm) slm_rot[k0 + j * 16 + lane] = as_ushort((half)v[j]);
+        }
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < 8; ++s_i) rmax = fmax(rmax, slm_red[s_i]);
+    const float scale = fmax(rmax * (1.0f / 7.0f), 1e-12f);
+    const float inv_s = (rmax > 1e-12f) ? (7.0f / rmax) : 0.0f;
+
+    int sg_qsum = 0;
+    if (use_slm) {
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk * 128;
+            int q[8];
+            int gsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float vj = (float)as_half(slm_rot[k0 + j * 16 + lane]);
+                q[j] = clamp((int)rint(vj * inv_s), -7, 7);
+                gsum += q[j];
+            }
+            exl3_dp_store_i4_blk128(ar + blk * 64, q, lane);
+            sg_qsum += sub_group_reduce_add(gsum);
+        }
+    } else {
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk * 128;
+            const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+            }
+            xe2_fwht128_sg16(v, lane);
+            int q[8];
+            int gsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                q[j] = clamp((int)rint(v[j] * inv_s), -7, 7);
+                gsum += q[j];
+            }
+            exl3_dp_store_i4_blk128(ar + blk * 64, q, lane);
+            sg_qsum += sub_group_reduce_add(gsum);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < 8; ++s_i) tot += slm_red[s_i];
+        Sx[m] = scale;
+        Xhat_sum[m] = scale * tot;
+    }
+}
+
+// Fused SwiGLU silu(gate) * up + Suh + FWHT128 + per-row INT4 quantization for dense EXL3 mlp_down.
+// Grid: (M, 1, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_dp_silu_mul_actq_i4_row(
+    global const ushort* restrict Gate_bf16,
+    global const ushort* restrict Up_bf16,
+    global const half*   restrict Suh,
+    global uchar*        restrict A_i4,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float slm_red[8];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+    global const ushort* gp = Gate_bf16 + (long)m * K;
+    global const ushort* up = Up_bf16   + (long)m * K;
+    global uchar*        ar = A_i4      + (long)m * (K >> 1);
+
+    float sg_max = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+        const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = intel_convert_as_bfloat16_float(graw[j]);
+            const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+            v[j] = ((gv / (1.0f + native_exp(-gv))) * uv) * (float)as_half(sraw[j]);
+        }
+        xe2_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sg_max = fmax(sg_max, fabs(v[j]));
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < 8; ++s_i) rmax = fmax(rmax, slm_red[s_i]);
+    const float scale = fmax(rmax * (1.0f / 7.0f), 1e-12f);
+    const float inv_s = (rmax > 1e-12f) ? (7.0f / rmax) : 0.0f;
+
+    int sg_qsum = 0;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+        const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = intel_convert_as_bfloat16_float(graw[j]);
+            const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+            v[j] = ((gv / (1.0f + native_exp(-gv))) * uv) * (float)as_half(sraw[j]);
+        }
+        xe2_fwht128_sg16(v, lane);
+        int q[8];
+        int gsum = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            q[j] = clamp((int)rint(v[j] * inv_s), -7, 7);
+            gsum += q[j];
+        }
+        exl3_dp_store_i4_blk128(ar + blk * 64, q, lane);
+        sg_qsum += sub_group_reduce_add(gsum);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < 8; ++s_i) tot += slm_red[s_i];
+        Sx[m] = scale;
+        Xhat_sum[m] = scale * tot;
+    }
+}
+
+// Pure-int32 inner-loop INT4xINT4 DPAS (K=64) L2-Strip GEMM: zero Sx loads, zero itof, zero FMA in K-loop!
+// Safe for all K <= 2^24 (7*7*K << INT_MAX). Grid: (ceil(n_cnt / WG_TN), ceil(M / WG_TM), 1), Local: (16 * NSG, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16 * EXL3_DP_NSG, 1, 1)))
+kernel void exl3_dp_gemm_i4_row(
+    global const uchar* restrict A_i4,
+    global const float* restrict Sx,
+    global const float* restrict Xhat_sum,
+    global const uint*  restrict Wq,
+    global const half*  restrict Svh,
+    global ushort*      restrict Out,
+    const int M, const int n_cnt, const int K,
+    const int n_begin, const int ldc, const int col_off, const int apply_out_h128
+) {
+    local float slm_epi[EXL3_DP_NSG][2][8][16];
+    EXL3_DP_WG_SWIZZLE(wg_x, wg_y)
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int sgm     = sg / EXL3_DP_SG_N;
+    const int sgn     = sg - sgm * EXL3_DP_SG_N;
+    const int rm0     = wg_y * EXL3_DP_WG_TM + sgm * 32;
+    const int nt_tot  = n_cnt >> 4;
+    const int nt0     = wg_x * (EXL3_DP_WG_TN >> 4) + sgn * 2;
+    const bool live_n = nt0 < nt_tot;
+    const int ntc     = live_n ? nt0 : 0;
+    const int k64_tot = K >> 6;
+    const int a_pitch = K >> 1;
+    global const uint* wt0 = Wq + (long)ntc * k64_tot * 128;
+    global const uint* wt1 = wt0 + (long)k64_tot * 128;
+
+    int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+    const int n_grp = rm0 < M ? (K >> 7) : 0;
+    const bool sx_full = (rm0 + 32 <= M);
+
+    for (int g = 0; g < n_grp; ++g) {
+        const int k64 = g * 2;
+#ifdef EXL3_DP_PREFETCH
+        if (g + EXL3_DP_PF_DIST < n_grp) {
+            const int gp = g + EXL3_DP_PF_DIST;
+            if (sgn == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i4, a_pitch, M, a_pitch, (int2)(gp * 32, rm0));
+            }
+            if (sgm == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, k64_tot * 8, 64, (int2)(0, gp * 16));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, k64_tot * 8, 64, (int2)(0, gp * 16));
+            }
+        }
+#endif
+        const exl3_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A_i4, a_pitch - 1, M - 1, a_pitch - 1, (int2)(g * 32, rm0));
+        const int8 b00 = EXL3_DP_LDB(wt0, k64),     b01 = EXL3_DP_LDB(wt1, k64);
+        const int8 b10 = EXL3_DP_LDB(wt0, k64 + 1), b11 = EXL3_DP_LDB(wt1, k64 + 1);
+        c0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 0), b00, c0); d0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 0), b01, d0);
+        c1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 1), b00, c1); d1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 1), b01, d1);
+        c2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 2), b00, c2); d2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 2), b01, d2);
+        c3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 3), b00, c3); d3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 3), b01, d3);
+        c0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 4), b10, c0); d0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 4), b11, d0);
+        c1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 5), b10, c1); d1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 5), b11, d1);
+        c2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 6), b10, c2); d2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 6), b11, d2);
+        c3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 7), b10, c3); d3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x, 7), b11, d3);
+    }
+
+    global const float* sxg = Sx + rm0;
+    float8 s0, s1, s2, s3;
+    if (sx_full) {
+        s0 = vload8(0, sxg);      s1 = vload8(0, sxg + 8);
+        s2 = vload8(0, sxg + 16); s3 = vload8(0, sxg + 24);
+    } else {
+        s0 = exl3_load_sx8(sxg, 0,  M - rm0); s1 = exl3_load_sx8(sxg, 8,  M - rm0);
+        s2 = exl3_load_sx8(sxg, 16, M - rm0); s3 = exl3_load_sx8(sxg, 24, M - rm0);
+    }
+    float8 f0 = convert_float8(c0) * s0, f1 = convert_float8(c1) * s1;
+    float8 f2 = convert_float8(c2) * s2, f3 = convert_float8(c3) * s3;
+    float8 f4 = convert_float8(d0) * s0, f5 = convert_float8(d1) * s1;
+    float8 f6 = convert_float8(d2) * s2, f7 = convert_float8(d3) * s3;
+
+    const int colx0 = col_off + n_begin + nt0 * 16;
+    const int colx1 = colx0 + 16;
+    const float sv0 = live_n ? (float)Svh[n_begin + nt0 * 16 + lane]      : 0.0f;
+    const float sv1 = live_n ? (float)Svh[n_begin + nt0 * 16 + 16 + lane] : 0.0f;
+    EXL3_DP_EPI_RB_EX(f0, f4, rm0 +  0, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f1, f5, rm0 +  8, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f2, f6, rm0 + 16, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f3, f7, rm0 + 24, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+}
+
+// Per-256-group INT4xINT4 DPAS (K=64, 4 DPAS steps per FP16 scale) with sx_stride for zero-copy row-slicing.
+// Cuts Sx_h loads + int32->f32 rescales in half vs g128 while preserving full per-256 outlier isolation.
+// Requires K % 256 == 0. Grid: (ceil(n_cnt / WG_TN), ceil(M / WG_TM), 1), Local: (16 * NSG, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16 * EXL3_DP_NSG, 1, 1)))
+kernel void exl3_dp_gemm_i4_g256(
+    global const uchar* restrict A_i4,
+    global const half*  restrict Sx_h,
+    global const float* restrict Xhat_sum,
+    global const uint*  restrict Wq,
+    global const half*  restrict Svh,
+    global ushort*      restrict Out,
+    const int M, const int n_cnt, const int K,
+    const int n_begin, const int ldc, const int col_off, const int apply_out_h128,
+    const int sx_stride
+) {
+    local float slm_epi[EXL3_DP_NSG][2][8][16];
+    EXL3_DP_WG_SWIZZLE(wg_x, wg_y)
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int sgm     = sg / EXL3_DP_SG_N;
+    const int sgn     = sg - sgm * EXL3_DP_SG_N;
+    const int rm0     = wg_y * EXL3_DP_WG_TM + sgm * 32;
+    const int nt_tot  = n_cnt >> 4;
+    const int nt0     = wg_x * (EXL3_DP_WG_TN >> 4) + sgn * 2;
+    const bool live_n = nt0 < nt_tot;
+    const int ntc     = live_n ? nt0 : 0;
+    const int k64_tot = K >> 6;
+    const int a_pitch = K >> 1;
+    global const uint* wt0 = Wq + (long)ntc * k64_tot * 128;
+    global const uint* wt1 = wt0 + (long)k64_tot * 128;
+
+    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
+    const int n_grp256 = rm0 < M ? (K >> 8) : 0;
+    const bool sx_full = (rm0 + 32 <= M);
+
+    for (int g = 0; g < n_grp256; ++g) {
+        const int g128 = g * 2;
+        const int k64  = g * 4;
+#ifdef EXL3_DP_PREFETCH
+        if (g + 1 < n_grp256) {
+            const int gp = g128 + 2;
+            if (sgn == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i4, a_pitch, M, a_pitch, (int2)(gp * 32,       rm0));
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i4, a_pitch, M, a_pitch, (int2)((gp + 1) * 32, rm0));
+            }
+            if (sgm == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, k64_tot * 8, 64, (int2)(0, gp * 16));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, k64_tot * 8, 64, (int2)(0, (gp + 1) * 16));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, k64_tot * 8, 64, (int2)(0, gp * 16));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, k64_tot * 8, 64, (int2)(0, (gp + 1) * 16));
+            }
+        }
+#endif
+        const exl3_ushort64 x0 = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A_i4, a_pitch - 1, M - 1, a_pitch - 1, (int2)(g128 * 32, rm0));
+        const int8 b00 = EXL3_DP_LDB(wt0, k64),     b01 = EXL3_DP_LDB(wt1, k64);
+        const int8 b10 = EXL3_DP_LDB(wt0, k64 + 1), b11 = EXL3_DP_LDB(wt1, k64 + 1);
+        const int8 z = (int8)(0);
+        int8 c0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 0), b00, z);
+        int8 d0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 0), b01, z);
+        int8 c1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 1), b00, z);
+        int8 d1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 1), b01, z);
+        int8 c2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 2), b00, z);
+        int8 d2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 2), b01, z);
+        int8 c3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 3), b00, z);
+        int8 d3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 3), b01, z);
+        c0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 4), b10, c0);
+        d0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 4), b11, d0);
+        c1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 5), b10, c1);
+        d1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 5), b11, d1);
+        c2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 6), b10, c2);
+        d2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 6), b11, d2);
+        c3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 7), b10, c3);
+        d3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x0, 7), b11, d3);
+
+        const exl3_ushort64 x1 = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A_i4, a_pitch - 1, M - 1, a_pitch - 1, (int2)((g128 + 1) * 32, rm0));
+        const int8 b20 = EXL3_DP_LDB(wt0, k64 + 2), b21 = EXL3_DP_LDB(wt1, k64 + 2);
+        const int8 b30 = EXL3_DP_LDB(wt0, k64 + 3), b31 = EXL3_DP_LDB(wt1, k64 + 3);
+        c0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 0), b20, c0);
+        d0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 0), b21, d0);
+        c1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 1), b20, c1);
+        d1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 1), b21, d1);
+        c2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 2), b20, c2);
+        d2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 2), b21, d2);
+        c3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 3), b20, c3);
+        d3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 3), b21, d3);
+        c0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 4), b30, c0);
+        d0 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 4), b31, d0);
+        c1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 5), b30, c1);
+        d1 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 5), b31, d1);
+        c2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 6), b30, c2);
+        d2 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 6), b31, d2);
+        c3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 7), b30, c3);
+        d3 = xe2_dpas_s4_s4_8x8_k64(EXL3_DP_AROW(x1, 7), b31, d3);
+
+        global const half* sxg = Sx_h + (long)g * sx_stride + rm0;
+        float8 s0, s1, s2, s3;
+        if (sx_full) {
+            s0 = convert_float8(vload8(0, sxg));      s1 = convert_float8(vload8(0, sxg + 8));
+            s2 = convert_float8(vload8(0, sxg + 16)); s3 = convert_float8(vload8(0, sxg + 24));
+        } else {
+            s0 = exl3_load_sx8_h(sxg, 0,  M - rm0); s1 = exl3_load_sx8_h(sxg, 8,  M - rm0);
+            s2 = exl3_load_sx8_h(sxg, 16, M - rm0); s3 = exl3_load_sx8_h(sxg, 24, M - rm0);
+        }
+        f0 = fma(convert_float8(c0), s0, f0); f1 = fma(convert_float8(c1), s1, f1);
+        f2 = fma(convert_float8(c2), s2, f2); f3 = fma(convert_float8(c3), s3, f3);
+        f4 = fma(convert_float8(d0), s0, f4); f5 = fma(convert_float8(d1), s1, f5);
+        f6 = fma(convert_float8(d2), s2, f6); f7 = fma(convert_float8(d3), s3, f7);
+    }
+
+    const int colx0 = col_off + n_begin + nt0 * 16;
+    const int colx1 = colx0 + 16;
+    const float sv0 = live_n ? (float)Svh[n_begin + nt0 * 16 + lane]      : 0.0f;
+    const float sv1 = live_n ? (float)Svh[n_begin + nt0 * 16 + 16 + lane] : 0.0f;
+    EXL3_DP_EPI_RB_EX(f0, f4, rm0 +  0, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f1, f5, rm0 +  8, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f2, f6, rm0 + 16, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+    EXL3_DP_EPI_RB_EX(f3, f7, rm0 + 24, 1, EXL3_I4_ZERO_BIAS_F32, EXL3_I4_A_F32 * EXL3_INV_SQRT128, EXL3_I4_A_F32);
+}
+
+

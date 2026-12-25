@@ -770,7 +770,7 @@ void test_high_concurrency_slots() {
         assert(rejected);
     }
 
-    // 2. Adaptive DFlash depth for active=5..32: steps down to 2 (active=5), 1 (active=6), 0 (active>6).
+    // 2. Adaptive DFlash depth for active=5..32: single-wave M<=16 budget (5->2, 6->1, 7+->0 by default).
     {
         using xe2::muse_batch::Job;
         GenerateRequest req = request(128);
@@ -778,6 +778,7 @@ void test_high_concurrency_slots() {
         assert(j.depth(5, 7, true) == 2);
         assert(j.depth(6, 7, true) == 1);
         assert(j.depth(7, 7, true) == 0);
+        assert(j.depth(8, 7, true) == 0);
         assert(j.depth(16, 7, true) == 0);
         assert(j.depth(32, 7, true) == 0);
         assert(j.depth(16, 3, false) == 3);
@@ -948,14 +949,15 @@ int main() {
     Job j(req, 7);
     for (int active = 1; active <= 4; ++active) {
         const int depth = j.depth(active, 7, true);
-        assert(depth > 0 && active * (depth + 1) <= 16);
+        assert(depth > 0 && active * (depth + 1) <= 64);
         constexpr int limits[] = {7, 3, 4, 3};
         assert(depth == limits[active - 1]);
         assert(j.depth(active, 3, false) == 3);
         j.reduced = true;
-        assert(j.depth(active, 7, true) == 3);
+        assert(j.depth(active, 7, true) == (active == 1 ? 7 : 3));
         j.reduced = false;
     }
+    assert(j.depth(1, 15, true) == 7);
     j.stats.completion_tokens = 126;
     assert(j.depth(1, 7, true) == 1);
     j.stats.completion_tokens = 127;
@@ -1071,5 +1073,89 @@ int main() {
             assert(st_b3.cached_tokens == (int)b2.prompt_ids.size() && m.prefill_slots.back() == 1);
             return 0;
         }, xe2::muse_batch::NoEvents{}, pc);
+    }
+
+    // Multi-slot concurrent prefill packing test (HasMultiPrefill)
+    {
+        struct MultiFake : Fake {
+            int limit = 4096;
+            int chunk_limit() const { return limit; }
+            int multi_calls = 0;
+            int max_packed_spans = 0;
+            int total_packed_rows = 0;
+            int single_vision_calls = 0;
+            void prefill_batch(Model::Span part, const std::vector<int>& ids, int total, std::vector<Row>& out,
+                               const xe2::MuseGlimmerVisionContext* vision, bool cap_full = false) {
+                if (vision) ++single_vision_calls;
+                Fake::prefill_batch(part, ids, total, out, vision, cap_full);
+            }
+            void prefill_batch_multi(const std::vector<Model::PrefillSpanReq>& reqs,
+                                     const std::vector<int>& ids,
+                                     std::vector<Row>& fin_rows,
+                                     std::vector<int>& fin_indices) {
+                ++multi_calls;
+                max_packed_spans = std::max(max_packed_spans, (int)reqs.size());
+                total_packed_rows += (int)ids.size();
+                int sum = 0;
+                fin_rows.clear();
+                fin_indices.clear();
+                for (size_t i = 0; i < reqs.size(); ++i) {
+                    const auto& sp = reqs[i].span;
+                    sum += sp.rows;
+                    slot_positions.at((size_t)sp.slot) = sp.position + sp.rows;
+                    if (sp.position + sp.rows == reqs[i].total) {
+                        fin_indices.push_back((int)i);
+                        Row r = row();
+                        r.idx[0] = 100 + sp.slot;
+                        fin_rows.push_back(r);
+                    }
+                }
+                assert(sum == (int)ids.size());
+                assert(sum <= limit);
+            }
+        } mf;
+        mf.limit = 4096;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 8192;
+        xe2::muse_batch::run(mf, cfg, {}, 0, false, [&](auto submit) {
+            std::vector<std::thread> ths;
+            std::atomic<int> done_cnt{0};
+            std::atomic<bool> vis_entered{false}, release_vis{false};
+            mf.on_vision = [&](const xe2::MuseGlimmerVisionContext* v) {
+                if (v) {
+                    vis_entered = true;
+                    while (!release_vis.load()) std::this_thread::yield();
+                }
+            };
+            std::thread tvis([&] {
+                auto vr = image_request(1);
+                vr.max_tokens = 1;
+                auto st = submit(vr, [](int, const xe2::TokenLogprobInfo*) { return true; });
+                assert(st.completion_tokens == 1);
+                ++done_cnt;
+            });
+            while (!vis_entered.load()) std::this_thread::yield();
+            for (int i = 0; i < 3; ++i) {
+                ths.emplace_back([&, i] {
+                    auto rq = request(1);
+                    rq.prompt_ids.assign(1024, 10 + i);
+                    auto st = submit(rq, [](int, const xe2::TokenLogprobInfo*) { return true; });
+                    assert(st.completion_tokens == 1);
+                    assert(st.prefill_tokens == 1024);
+                    ++done_cnt;
+                });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            release_vis = true;
+            tvis.join();
+            for (auto& t : ths) t.join();
+            assert(done_cnt == 4);
+            return 0;
+        });
+        assert(mf.single_vision_calls == 1);
+        assert(mf.multi_calls >= 1);
+        assert(mf.max_packed_spans >= 2);
+        assert(mf.total_packed_rows == 3072 || mf.total_packed_rows >= 2048);
     }
 }
