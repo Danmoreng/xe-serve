@@ -7129,6 +7129,122 @@ kernel void exl3_moe_silu_mul_had128_actq_row(
 #undef EXL3_I8U8_STEP_K64
 #undef EXL3_I8U8_DPAS_32R
 #undef EXL3_I8U8_DPAS_X
+
+#if !defined(XE_TARGET_DG2)
+// =========================================================================
+// PART 3E: 1-pass Coalesced Sorted-Pos INT8 Input (K=2560, Xe2-only)
+// =========================================================================
+
+// Sorted-position dual Gate+Up MoE input rotation -> per-row symmetric INT8 + Sx + Asum for K == 2560.
+//   1 WG per sorted pos (Local=320, 20 SGs, 1 block/SG): 100% sequential streaming writes to Out_g_i8/Out_u_i8
+//   (eliminates random InvPerm DRAM scatter) + L1-hot expert Suh_g/Suh_u + BF16 XMX DPAS H_16.
+//   Grid: (P, 1, 1), Local: (320, 1, 1), 0 B spill.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(320, 1, 1)))
+kernel void exl3_moe_input_had128_gu_pos_i8_k2560(
+    global const ushort* restrict X_bf16,   // [M, 2560] BF16
+    global const half*   restrict Suh_g,    // [E, 2560] FP16
+    global const half*   restrict Suh_u,    // [E, 2560] FP16
+    global const int*    restrict Ids,      // [P]
+    global const int*    restrict Perm,     // [P] sorted pos -> orig
+    global char*         restrict Out_g_i8, // [P, 2560] INT8
+    global char*         restrict Out_u_i8, // [P, 2560] INT8
+    global float*        restrict Sx_g,     // [P] FP32
+    global float*        restrict Sx_u,     // [P] FP32
+    global float*        restrict Asum_g,   // [P] FP32
+    global float*        restrict Asum_u,   // [P] FP32
+    const int P, const int K, const int E, const int top_k
+) {
+    local float slm_g[20];
+    local float slm_u[20];
+    const int pos  = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (pos >= P || K != 2560) return;
+    const int orig = Perm[pos];
+    const int e    = Ids[orig];
+    const int k0   = sg * 128;
+    if (e < 0 || e >= E) {
+        const uchar8 z = (uchar8)(0);
+        intel_sub_group_block_write_uc8((global uchar*)(Out_g_i8 + (long)pos * 2560 + k0), z);
+        intel_sub_group_block_write_uc8((global uchar*)(Out_u_i8 + (long)pos * 2560 + k0), z);
+        if (sg == 0 && lane == 0) {
+            Sx_g[pos] = 1e-12f; Sx_u[pos] = 1e-12f;
+            Asum_g[pos] = 0.0f; Asum_u[pos] = 0.0f;
+        }
+        return;
+    }
+    const int tok = orig / top_k;
+    const ushort8 xr  = intel_sub_group_block_read_us8(X_bf16 + (long)tok * 2560 + k0);
+    const ushort8 sgr = intel_sub_group_block_read_us8((global const ushort*)(Suh_g + (long)e * 2560 + k0));
+    const ushort8 sur = intel_sub_group_block_read_us8((global const ushort*)(Suh_u + (long)e * 2560 + k0));
+    float8 xg, xu;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float xf = intel_convert_as_bfloat16_float(xr[j]);
+        xg[j] = xf * (float)as_half(sgr[j]);
+        xu[j] = xf * (float)as_half(sur[j]);
+    }
+    const int8 h16_b = exl3_build_h16_bf16_unit(lane);
+    const float8 tg = intel_sub_group_bf16_bf16_matrix_mad_k16(exl3_f32x8_to_bf16_s8(xg), h16_b, (float8)(0.0f));
+    const float8 tu = intel_sub_group_bf16_bf16_matrix_mad_k16(exl3_f32x8_to_bf16_s8(xu), h16_b, (float8)(0.0f));
+    float vg[8], vu[8];
+    {
+        const float a0 = tg.s0 + tg.s1, a1 = tg.s0 - tg.s1, a2 = tg.s2 + tg.s3, a3 = tg.s2 - tg.s3;
+        const float a4 = tg.s4 + tg.s5, a5 = tg.s4 - tg.s5, a6 = tg.s6 + tg.s7, a7 = tg.s6 - tg.s7;
+        const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+        const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+        vg[0] = b0 + b4; vg[1] = b1 + b5; vg[2] = b2 + b6; vg[3] = b3 + b7;
+        vg[4] = b0 - b4; vg[5] = b1 - b5; vg[6] = b2 - b6; vg[7] = b3 - b7;
+    }
+    {
+        const float a0 = tu.s0 + tu.s1, a1 = tu.s0 - tu.s1, a2 = tu.s2 + tu.s3, a3 = tu.s2 - tu.s3;
+        const float a4 = tu.s4 + tu.s5, a5 = tu.s4 - tu.s5, a6 = tu.s6 + tu.s7, a7 = tu.s6 - tu.s7;
+        const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+        const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+        vu[0] = b0 + b4; vu[1] = b1 + b5; vu[2] = b2 + b6; vu[3] = b3 + b7;
+        vu[4] = b0 - b4; vu[5] = b1 - b5; vu[6] = b2 - b6; vu[7] = b3 - b7;
+    }
+    float mg = 0.0f, mu = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { mg = fmax(mg, fabs(vg[j])); mu = fmax(mu, fabs(vu[j])); }
+    mg = sub_group_reduce_max(mg);
+    mu = sub_group_reduce_max(mu);
+    if (lane == 0) { slm_g[sg] = mg; slm_u[sg] = mu; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float rmg_raw = sub_group_reduce_max(fmax(slm_g[lane], (lane < 4) ? slm_g[lane + 16] : 0.0f));
+    const float rmu_raw = sub_group_reduce_max(fmax(slm_u[lane], (lane < 4) ? slm_u[lane + 16] : 0.0f));
+    const float sc_g = fmax(rmg_raw * (EXL3_INV_SQRT128 / 127.0f), 1e-12f);
+    const float sc_u = fmax(rmu_raw * (EXL3_INV_SQRT128 / 127.0f), 1e-12f);
+    const float ig = (rmg_raw * EXL3_INV_SQRT128 > 1e-12f) ? (127.0f * native_recip(rmg_raw)) : 0.0f;
+    const float iu = (rmu_raw * EXL3_INV_SQRT128 > 1e-12f) ? (127.0f * native_recip(rmu_raw)) : 0.0f;
+    uchar8 og, ou;
+    int sum_g = 0, sum_u = 0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int qg = clamp((int)rint(vg[j] * ig), -127, 127);
+        const int qu = clamp((int)rint(vu[j] * iu), -127, 127);
+        og[j] = (uchar)(char)qg;
+        ou[j] = (uchar)(char)qu;
+        sum_g += qg;
+        sum_u += qu;
+    }
+    intel_sub_group_block_write_uc8((global uchar*)(Out_g_i8 + (long)pos * 2560 + k0), og);
+    intel_sub_group_block_write_uc8((global uchar*)(Out_u_i8 + (long)pos * 2560 + k0), ou);
+    sum_g = sub_group_reduce_add(sum_g);
+    sum_u = sub_group_reduce_add(sum_u);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) { slm_g[sg] = (float)sum_g; slm_u[sg] = (float)sum_u; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float tot = sub_group_reduce_add(slm_g[lane] + ((lane < 4) ? slm_g[lane + 16] : 0.0f));
+        if (lane == 0) { Sx_g[pos] = sc_g; Asum_g[pos] = sc_g * tot; }
+    } else if (sg == 1) {
+        const float tot = sub_group_reduce_add(slm_u[lane] + ((lane < 4) ? slm_u[lane + 16] : 0.0f));
+        if (lane == 0) { Sx_u[pos] = sc_u; Asum_u[pos] = sc_u * tot; }
+    }
+}
+#endif // !XE_TARGET_DG2
 #endif // !EXL3_DECODE128_ONLY
 
 // --- Small-M (32M tile, 128-GRF, 2x occupancy!) Grouped MoE Exact FP16 Prefill Generator ---

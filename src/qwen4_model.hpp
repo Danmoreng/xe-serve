@@ -554,6 +554,9 @@ public:
     ze_kernel_handle_t k_hc_down_w8g32_pre_m16_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m16_n160_sk2 (256-GRF, 0-spill, SK=2 16Mx160N)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n160_sk2 (256-GRF, 0-spill, SK=2 32Mx160N)
     ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M x 64H)
+    ze_kernel_handle_t k_hc_down_w8g32_a8_pre_m32_n256_ = nullptr; // qwen4_hc_down_w8g32_a8_pre_m32_n256 (367-TOPS W8g32xA8 + fused Y_lr_i8)
+    ze_kernel_handle_t k_hc_down_w8g32_a8_pre_m32_n320_ = nullptr; // qwen4_hc_down_w8g32_a8_pre_m32_n320 (367-TOPS W8g32xA8 + fused Y_lr_i8)
+    ze_kernel_handle_t k_hc_up_w8g32_a8_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_a8_pre_m64 (367-TOPS W8g32xA8, 0-SLM 64M x 64H)
     bool has_hc_g32_kernels() const {
         return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&
                k_hc_up_w8g32_dec_fast_sk4_m1_ != nullptr && k_hc_up_w8g32_dec_fast_sk4_m8_ != nullptr &&
@@ -590,6 +593,7 @@ public:
     ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_k2560_ = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_k2560_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_i8_         = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_f16_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;

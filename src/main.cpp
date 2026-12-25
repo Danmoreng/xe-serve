@@ -14478,9 +14478,11 @@ static int run_main(int argc, char** original_argv) {
                     const uint64_t ex_before = l0.alloc_device_bytes_.load(std::memory_order_relaxed);
                     drafter_ptrs[0] = dflash.get();
                     const int n_df = std::min(max_concurrent, xe2::kSwarmMaxSlots);
+                    const bool q4_enable_chain = q4_chain_default(engine.max_decode_batch_);
                     for (int s = 1; s < n_df; ++s) {
                         extra_dflash.push_back(std::make_unique<xe2::Qwen4DFlash2Drafter>(
-                            engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get()));
+                            engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get(),
+                            q4_enable_chain));
                         drafter_ptrs[(size_t)s] = extra_dflash.back().get();
                     }
                     const uint64_t ex_after = l0.alloc_device_bytes_.load(std::memory_order_relaxed);

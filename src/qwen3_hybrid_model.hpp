@@ -343,7 +343,8 @@ public:
         void* h_ag = nullptr;
         void* d_peer_norms = nullptr;
         void* peer_norm = nullptr;
-        bool sp = false, overlap = false, active_sp = false;
+        void* peer_hidden = nullptr;
+        bool sp = false, overlap = false, active_sp = false, gather_hidden_for_mtp = false;
         struct Copy { void* dst; const void* src; size_t bytes; };
         std::vector<Copy> copies;
     } tp_;
