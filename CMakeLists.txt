@@ -170,6 +170,7 @@ add_executable(xe-serve
     src/muse_glimmer_model.cpp
     src/muse_glimmer_vision.cpp
     src/nemochonk_vision.cpp
+    src/vision_sidecar.cpp
     src/gemma4_model.cpp
     src/qwen3_hybrid_model.cpp
     src/nemotron_h_model.cpp
@@ -284,6 +285,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
     add_executable(test_qwen4_vision_residency_gpu EXCLUDE_FROM_ALL
         tests/test_qwen4_vision_residency_gpu.cpp
         src/qwen4_vision.cpp
+        src/vision_sidecar.cpp
         src/safetensors.cpp
         src/l0_runtime.cpp
         src/tokenizer.cpp
@@ -300,6 +302,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_vision_gpu.cpp")
         tests/test_nemochonk_vision_gpu.cpp
         src/nemochonk_vision.cpp
         src/qwen4_vision.cpp
+        src/vision_sidecar.cpp
         src/safetensors.cpp
         src/l0_runtime.cpp
         src/tokenizer.cpp

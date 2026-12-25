@@ -22,37 +22,63 @@
 
 namespace xe2 {
 
+enum class Exl3I4Mode { G256, G512, Row, G64 };
+
 struct Exl3DpKernels {
     ze_module_handle_t module = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  strip_i4{};   // b4, b5, b6, b7, b8, b10 (opt-in 0.5 B/wt)
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  strip_i8{};   // b4, b5, b6, b7, b8, b10
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> strip_f16{};  // b4 .. b16
-    ze_kernel_handle_t gemm_i4      = nullptr;
-    ze_kernel_handle_t gemm_i8      = nullptr;
-    ze_kernel_handle_t gemm_i8_row  = nullptr;
-    ze_kernel_handle_t gemm_f16     = nullptr;
-    // Input prep kernels (prep_i4/prep_i8_row from exl3_dense_prefill_l2; prep_f16/prep_i8 from qwen4_exl3_decode128).
+    ze_kernel_handle_t gemm_i4       = nullptr;  // Local=512 g64 (FP16 Sx)
+    ze_kernel_handle_t gemm_i4_g256  = nullptr;  // Local=512 g256 (4x pure-int32 DPAS/rescale, 734 TOPS)
+    ze_kernel_handle_t gemm_i4_g512  = nullptr;  // Local=512 g512 (8x pure-int32 DPAS/rescale, 734 TOPS)
+    ze_kernel_handle_t gemm_i4_row   = nullptr;  // Local=512 per-row (0 rescales in K-loop, 734 TOPS)
+    ze_kernel_handle_t gemm_i8       = nullptr;
+    ze_kernel_handle_t gemm_i8_row   = nullptr;
+    ze_kernel_handle_t gemm_f16      = nullptr;
+    // Input prep kernels (INT4 & row-INT8 from exl3_dense_prefill_l2; prep_f16/prep_i8 from qwen4_exl3_decode128).
     ze_kernel_handle_t prep_i4               = nullptr;  // exl3_dp_actq_i4_g64
+    ze_kernel_handle_t prep_i4_g256          = nullptr;  // exl3_dp_actq_i4_g256
+    ze_kernel_handle_t prep_silu_gu_i4_g256  = nullptr;  // exl3_dp_silu_mul_actq_i4_g256_gu
+    ze_kernel_handle_t prep_i4_g512          = nullptr;  // exl3_dp_actq_i4_g512
+    ze_kernel_handle_t prep_silu_gu_i4_g512  = nullptr;  // exl3_dp_silu_mul_actq_i4_g512_gu
+    ze_kernel_handle_t prep_i4_row           = nullptr;  // exl3_dp_actq_i4_row
+    ze_kernel_handle_t prep_silu_gu_i4_row   = nullptr;  // exl3_dp_silu_mul_actq_i4_row_gu_reg
     ze_kernel_handle_t prep_i8_row           = nullptr;  // exl3_input_had128_actq_row (128-GRF) or exl3_dp_actq_i8_row
     ze_kernel_handle_t prep_silu_i8_row      = nullptr;  // exl3_dp_silu_mul_actq_i8_row (256-GRF fallback)
     ze_kernel_handle_t prep_silu_i8_row_128  = nullptr;  // exl3_input_had128_silu_mul_actq_row (128-GRF + Scratch_f16)
     ze_kernel_handle_t prep_silu_gu_i8_row   = nullptr;  // exl3_dp_silu_mul_actq_i8_row_gu_reg (register-cached fused [M, 2K] layout)
     ze_kernel_handle_t prep_f16              = nullptr;  // exl3_input_had128_bf16
     ze_kernel_handle_t prep_i8               = nullptr;  // exl3_input_had128_actq_g128
-    bool int4_enabled   = false;                // opt-in via XE_EXL3_DP_INT4=1 or want_i4
-    bool row_i8_enabled = false;                // default-ON when kernels present; rollback via XE_NO_EXL3_ROW_I8=1
-    int cores = kExl3DpCores;               // Xe cores of the device = work-groups per GEMM wave (strip planner input)
+    bool int4_enabled   = false;                         // opt-in via --prefill-precision int4 / --exl3-prefill-dtype int4 / XE_EXL3_DP_INT4=1
+    Exl3I4Mode i4_mode  = Exl3I4Mode::G256;              // selectable via XE_EXL3_I4_MODE=g256|g512|row|g64
+    bool row_i8_enabled = false;                         // default-ON when kernels present; rollback via XE_NO_EXL3_ROW_I8=1
+    int cores = kExl3DpCores;                            // Xe cores of the device = work-groups per GEMM wave (strip planner input)
     size_t max_strip_bytes = kExl3DpStripBytesMax;
     bool ready() const { return module != nullptr && gemm_f16 != nullptr; }
 };
+
+inline Exl3I4Mode exl3_dp_resolve_i4_mode(const Exl3DpKernels& k, int K) {
+    if (k.i4_mode == Exl3I4Mode::Row && k.prep_i4_row != nullptr && k.gemm_i4_row != nullptr && K <= 65536) {
+        return Exl3I4Mode::Row;
+    }
+    if (k.i4_mode == Exl3I4Mode::G512 && k.prep_i4_g512 != nullptr && k.gemm_i4_g512 != nullptr && (K % 512) == 0) {
+        return Exl3I4Mode::G512;
+    }
+    if ((k.i4_mode == Exl3I4Mode::G256 || k.i4_mode == Exl3I4Mode::G512) &&
+        k.prep_i4_g256 != nullptr && k.gemm_i4_g256 != nullptr && (K % 256) == 0) {
+        return Exl3I4Mode::G256;
+    }
+    return Exl3I4Mode::G64;
+}
 
 // Device buffers shared by all projections of one engine (sized by the caller for its largest M and K).
 struct Exl3DpScratch {
     void* strip = nullptr;  // >= exl3_dp_scratch_bytes()
     void* a_f16 = nullptr;  // [M, K] FP16 rotated activations (StripFp16)
     void* a_i8  = nullptr;  // [M, K] INT8 rotated activations (StripInt8)
-    void* sx    = nullptr;  // [K / 128, M] FP32 per-group scales (StripInt8)
-    void* xhat  = nullptr;  // [M] FP32 sum of the dequantized rotated activations (StripInt8)
+    void* sx    = nullptr;  // [K / 128, M] FP32 per-group scales (StripInt8 / StripInt4)
+    void* xhat  = nullptr;  // [M] FP32 sum of the dequantized rotated activations (StripInt8 / StripInt4)
 };
 
 struct Exl3DpPart {
@@ -66,7 +92,7 @@ struct Exl3DpPart {
     int col_off = 0;               // first output column of this part
     int apply_h128 = 1;            // 1 for every dense projection (output Hadamard)
     bool prep_done = false;        // the scratch already holds this x rotated with this suh (same M, K, path)
-    bool row_prep_done = false;    // the scratch already holds per-row INT8 (e.g. from fused SwiGLU prep)
+    bool row_prep_done = false;    // the scratch already holds per-row/super-group INT8/INT4 (e.g. from fused SwiGLU prep)
 };
 
 inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kernel_dir, bool want_i8,
@@ -76,6 +102,18 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
     const bool load_i4 = want_i4 || exl3_dp_parse_int4_env(std::getenv("XE_EXL3_DP_INT4"),
                                                            std::getenv("XE_EXL3_PREFILL_DTYPE"));
     k.int4_enabled = load_i4;
+    if (const char* force_i4_g64 = std::getenv("XE_EXL3_I4_G64");
+        force_i4_g64 != nullptr && force_i4_g64[0] == '1' && force_i4_g64[1] == '\0') {
+        k.i4_mode = Exl3I4Mode::G64;
+    }
+    if (const char* raw_mode = std::getenv("XE_EXL3_I4_MODE"); raw_mode != nullptr && raw_mode[0] != '\0') {
+        const std::string m(raw_mode);
+        if (m == "g256")      k.i4_mode = Exl3I4Mode::G256;
+        else if (m == "g512") k.i4_mode = Exl3I4Mode::G512;
+        else if (m == "row")  k.i4_mode = Exl3I4Mode::Row;
+        else if (m == "g64")  k.i4_mode = Exl3I4Mode::G64;
+        else throw std::runtime_error("Fail-closed: XE_EXL3_I4_MODE must be g256|g512|row|g64 (got '" + m + "')");
+    }
     {
         ze_device_properties_t props{};
         props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
@@ -157,6 +195,33 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
         }
         k.prep_i4 = zero_spill(l0.get_kernel(k.module, "exl3_dp_actq_i4_g64"), "exl3_dp_actq_i4_g64");
         k.gemm_i4 = zero_spill(l0.get_kernel(k.module, "exl3_dp_gemm_i4_k64"), "exl3_dp_gemm_i4_k64");
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_actq_i4_g256")) {
+            k.prep_i4_g256 = zero_spill(h, "exl3_dp_actq_i4_g256");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i4_g256_gu")) {
+            k.prep_silu_gu_i4_g256 = zero_spill(h, "exl3_dp_silu_mul_actq_i4_g256_gu");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_gemm_i4_g256")) {
+            k.gemm_i4_g256 = zero_spill(h, "exl3_dp_gemm_i4_g256");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_actq_i4_g512")) {
+            k.prep_i4_g512 = zero_spill(h, "exl3_dp_actq_i4_g512");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i4_g512_gu")) {
+            k.prep_silu_gu_i4_g512 = zero_spill(h, "exl3_dp_silu_mul_actq_i4_g512_gu");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_gemm_i4_g512")) {
+            k.gemm_i4_g512 = zero_spill(h, "exl3_dp_gemm_i4_g512");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_actq_i4_row")) {
+            k.prep_i4_row = zero_spill(h, "exl3_dp_actq_i4_row");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i4_row_gu_reg")) {
+            k.prep_silu_gu_i4_row = zero_spill(h, "exl3_dp_silu_mul_actq_i4_row_gu_reg");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(k.module, "exl3_dp_gemm_i4_row")) {
+            k.gemm_i4_row = zero_spill(h, "exl3_dp_gemm_i4_row");
+        }
     }
     return k;
 }
@@ -187,7 +252,7 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
     if (path == Exl3DpPath::Legacy || !k.ready() || !exl3_dp_shape_ok(p.N, p.K) || p.M < 1) {
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part without strip kernels or on an unsupported shape");
     }
-    if (path == Exl3DpPath::StripInt8 && k.int4_enabled && k.gemm_i4 != nullptr && p.bits2 <= 10) {
+    if (path == Exl3DpPath::StripInt8 && !p.row_prep_done && k.int4_enabled && k.gemm_i4 != nullptr && p.bits2 <= 10) {
         path = Exl3DpPath::StripInt4;
     }
     const bool i4 = path == Exl3DpPath::StripInt4;
@@ -207,11 +272,16 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part strip does not fit the scratch");
     }
 
+    const Exl3I4Mode i4m = i4 ? exl3_dp_resolve_i4_mode(k, p.K) : Exl3I4Mode::G64;
     const bool use_row_i8 = i8 && k.row_i8_enabled && (!p.prep_done || p.row_prep_done) && p.K <= 65536;
     if (p.prep_done || p.row_prep_done) {
     } else if (i4) {
-        // Reuses s.a_i8 (at half width [M, K/2]) and s.sx (exact byte match via FP16 [K/64, M]): 0 extra VRAM!
-        l0.launch(k.prep_i4, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
+        ze_kernel_handle_t kp = k.prep_i4;
+        if (i4m == Exl3I4Mode::Row)       kp = k.prep_i4_row;
+        else if (i4m == Exl3I4Mode::G512) kp = k.prep_i4_g512;
+        else if (i4m == Exl3I4Mode::G256) kp = k.prep_i4_g256;
+        // Reuses s.a_i8 (at half width [M, K/2]) and s.sx (<= [K/128, M] FP32): 0 extra VRAM!
+        l0.launch(kp, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
     } else if (use_row_i8) {
         l0.launch(k.prep_i8_row, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
     } else if (i8) {
@@ -227,7 +297,11 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
                   p.w_pack, s.strip, p.N, n_begin, n_cnt, p.K, kExl3DpBlocksPerItem);
         const uint32_t gx = (uint32_t)((n_cnt + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
         if (i4) {
-            l0.launch(k.gemm_i4, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+            ze_kernel_handle_t kg = k.gemm_i4;
+            if (i4m == Exl3I4Mode::Row)       kg = k.gemm_i4_row;
+            else if (i4m == Exl3I4Mode::G512) kg = k.gemm_i4_g512;
+            else if (i4m == Exl3I4Mode::G256) kg = k.gemm_i4_g256;
+            l0.launch(kg, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                       s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);
         } else if (use_row_i8) {
             l0.launch(k.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,

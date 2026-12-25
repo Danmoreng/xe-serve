@@ -785,6 +785,14 @@ public:
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_   = nullptr;
+    ze_kernel_handle_t k_bf16_actq_i8_   = nullptr;
+    ze_kernel_handle_t k_bf16_w_strip_i8_ = nullptr;
+    ze_kernel_handle_t k_i8_gemm_s8s8_   = nullptr;
+    bool use_int8_bf16_prefill_ = false;
+    size_t d_xi8_bytes_   = 0;
+    size_t pre_wi8_bytes_ = 0;
+    void* d_pre_wi8_      = nullptr;
+    void* d_pre_wsc_      = nullptr;
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;

@@ -7,6 +7,7 @@
 #include "safetensors.hpp"
 #include "webp_dynload.hpp"
 #include "env_flag.hpp"
+#include "vision_sidecar.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -533,8 +534,29 @@ void decode_rgb_over_white(const uint8_t* bytes, size_t len, int& w, int& h, std
 
 } // namespace
 
+static VisionSidecar::ImageSpec nemo_sidecar_spec(const NcVisionConfig& cfg) {
+    VisionSidecar::ImageSpec spec;
+    spec.model = VisionSidecar::ImageSpec::Model::Nemo;
+    spec.patch_size = cfg.patch_size;
+    spec.merge_size = cfg.spatial_merge_size;
+    spec.max_image_size = cfg.max_image_size;
+    return spec;
+}
+
 bool NemoChonkVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w, int& num_tokens,
                                          std::string& err) const {
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::ProbeResult probe;
+        std::string serr;
+        if (!sidecar->probe(bytes, len, nemo_sidecar_spec(impl_->cfg), probe, serr)) {
+            err = "Vision sidecar: " + serr;
+            return false;
+        }
+        grid_h = probe.grid_h;
+        grid_w = probe.grid_w;
+        num_tokens = probe.num_tokens;
+        return true;
+    }
     int w = 0, h = 0;
     if (!image_dims(bytes, len, w, h, err)) return false;
     ncv::request_grid(w, h, impl_->cfg, grid_h, grid_w, num_tokens);
@@ -564,10 +586,23 @@ NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t 
     // same image. Shared ownership keeps overrides valid across LRU eviction.
     std::lock_guard<std::mutex> lk(impl_->gpu_mu);
     if (auto hit = impl_->cache.recheck(digest)) return reuse(std::move(hit));
-    int w = 0, h = 0;
-    std::vector<float> rgb;
-    decode_rgb_over_white(bytes, len, w, h, rgb);
-    const auto pp = ncv::preprocess_rgb(rgb, w, h, impl_->cfg);
+    ncv::NcPreprocessed pp;
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::PreprocessResult pre;
+        std::string serr;
+        if (!sidecar->preprocess(bytes, len, nemo_sidecar_spec(impl_->cfg), pre, serr))
+            throw std::runtime_error("NemoChonkVision: " + serr);
+        pp.gh = pre.grid_h;
+        pp.gw = pre.grid_w;
+        pp.cols = pre.grid_w / std::max(1, impl_->cfg.spatial_merge_size);
+        pp.rows = pre.grid_h / std::max(1, impl_->cfg.spatial_merge_size);
+        pp.patches_bf16 = std::move(pre.patches_bf16);
+    } else {
+        int w = 0, h = 0;
+        std::vector<float> rgb;
+        decode_rgb_over_white(bytes, len, w, h, rgb);
+        pp = ncv::preprocess_rgb(rgb, w, h, impl_->cfg);
+    }
     auto embeds = std::make_shared<std::vector<uint16_t>>();
     impl_->forward(pp, *embeds);
     impl_->cache.remember(digest, embeds);

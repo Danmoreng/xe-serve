@@ -184,6 +184,75 @@ void test_hermes_json_body() {
           "hermes: string arguments keep the order");
 }
 
+Tokenizer make_byte_tokenizer();
+
+void test_empty_and_raw_tool_arguments() {
+    // Hermes string arguments: explicit empty stays empty, raw non-JSON text passes through untouched.
+    ParsedToolCall tc;
+    check(parse_tool_call_body(R"({"name":"draw","arguments":""})", draw_tools, tc) && tc.arguments_json.empty(),
+          "empty Hermes string arguments stay empty");
+    check(parse_tool_call_body(R"({"name":"draw","arguments":"  "})", draw_tools, tc) && tc.arguments_json == "  ",
+          "blank Hermes string arguments keep their text");
+    check(!parse_tool_call_body(R"({"name":"draw","arguments":"raw text, not json"})", draw_tools, tc),
+          "malformed Hermes JSON arguments stay rejected and fall back to text");
+    check(parse_tool_call_body(xml_body({{"text", ""}, {"raw", "a\nb  c"}}), draw_tools, tc) &&
+              tc.arguments_json == R"({"text":"","raw":"a\nb  c"})",
+          "empty and raw XML parameter text preserved");
+    // XML declared integer keeps arbitrary-length digits in the tool arguments.
+    const std::unordered_map<std::string, ToolParamSchema> typed{{"send", {{{"id", "integer"}, {"note", "string"}}}}};
+    check(parse_tool_call_body(
+              "<function=send>\n<parameter=id>\n123456789012345678901234567890\n</parameter>\n"
+              "<parameter=note>\n   \n</parameter>\n</function>",
+              typed, tc) &&
+              tc.arguments_json == R"({"id":123456789012345678901234567890,"note":"   "})",
+          "XML arbitrary integer and whitespace string argument preserved: " + tc.arguments_json);
+    // Incoming chat tool_calls preserve empty/raw string arguments too.
+    std::vector<ChatToolCall> calls;
+    std::string err;
+    check(parse_message_tool_calls(JsonParser::parse(R"([{"id":"c","function":{"name":"f","arguments":""}}])"), calls, err) &&
+              calls.size() == 1 && calls[0].arguments_json.empty(),
+          "incoming empty string arguments stay empty: " + err);
+    calls.clear();
+    check(!parse_message_tool_calls(JsonParser::parse(R"([{"id":"c","function":{"name":"f","arguments":"raw text"}}])"), calls, err),
+          "incoming malformed string arguments fail closed");
+    // Big integer through the object/string JSON round-trip.
+    calls.clear();
+    check(parse_message_tool_calls(JsonParser::parse_document(
+              R"([{"id":"c","function":{"name":"f","arguments":"{\"id\":123456789012345678901234567890}"}}])", false,
+              JsonParser::Order::Arguments), calls, err) &&
+              calls.size() == 1 && calls[0].arguments_json == R"({"id":123456789012345678901234567890})",
+          "incoming big integer tool argument preserved: " + calls[0].arguments_json);
+}
+
+void test_anthropic_multiblock_prompt_order() {
+    const Tokenizer tok = make_byte_tokenizer();
+    ChatTemplateOptions opt;
+    opt.enable_thinking = false;
+    ChatMessage a;
+    a.role = "assistant";
+    a.reasoning = "first";
+    a.content = "between";
+    a.tool_calls = {{"c1", "draw", R"({"y":1,"x":2})"}};
+    a.blocks = {
+        {ChatAssistantBlock::Kind::Thinking, "first exact", -1},
+        {ChatAssistantBlock::Kind::Text, "visible between", -1},
+        {ChatAssistantBlock::Kind::Thinking, "second exact", -1},
+        {ChatAssistantBlock::Kind::ToolCall, "", 0},
+    };
+    const std::vector<ChatMessage> msgs{{"user", "go"}, a};
+    const std::string prompt = tok.apply_chat_template("qwen4", msgs, opt);
+    const size_t p0 = prompt.find("first exact");
+    const size_t p1 = prompt.find("visible between");
+    const size_t p2 = prompt.find("second exact");
+    const size_t p3 = prompt.find("<tool_call>");
+    check(p0 != std::string::npos && p1 != std::string::npos && p2 != std::string::npos &&
+              p3 != std::string::npos && p0 < p1 && p1 < p2 && p2 < p3,
+          "qwen4 blocks: thinking, text, thinking, tool_use render chronologically: " + prompt);
+    check(prompt.find("first exact") != std::string::npos &&
+              prompt.find("second exact") != std::string::npos,
+          "qwen4 blocks: each thinking block keeps its exact text");
+}
+
 void test_other_endpoints() {
     // Anthropic: the tool_use `input` object a client resends becomes the ordered `arguments` string, and the
     // assistant `input` / partial_json the server emits keeps the order of the arguments it holds.
@@ -368,6 +437,36 @@ void test_http_handlers_keep_order() {
               R"(},{"type":"function_call_output","call_id":"c1","output":"ok"}]})", "responses string arguments") == want,
           "handler: Responses, string `arguments` rendered in the client's order");
 
+    {
+        // Anthropic multi-thinking-block assistant turn: exact block text and chronological order
+        // (thinking, text, thinking, tool_use) must survive translation into the Qwen4 prompt.
+        { std::lock_guard<std::mutex> lock(g_prompt_mu); g_prompt_ids.clear(); }
+        http_test::Client mc(cfg.port);
+        mc.send(http_test::post(R"({"model":"m","max_tokens":4,"messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":[
+              {"type":"thinking","thinking":"first exact"},
+              {"type":"text","text":"visible between"},
+              {"type":"thinking","thinking":"second exact"},
+              {"type":"tool_use","id":"toolu_1","name":"draw","input":{"y":1,"x":2}}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}]})", "/v1/messages"));
+        const std::string mr = mc.response();
+        check(mr.rfind("HTTP/1.1 200", 0) == 0, "handler: Anthropic multi-thinking-block turn accepted (" + mr.substr(0, 120) + ")");
+        std::string prompt;
+        { std::lock_guard<std::mutex> lock(g_prompt_mu); prompt = tok.decode(g_prompt_ids, false); }
+        const size_t p0 = prompt.find("first exact");
+        const size_t p1 = prompt.find("visible between");
+        const size_t p2 = prompt.find("second exact");
+        const size_t p3 = prompt.find("<tool_call>");
+        check(p0 != std::string::npos && p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos &&
+                  p0 < p1 && p1 < p2 && p2 < p3,
+              "handler: Anthropic multi-thinking blocks render chronologically in the Qwen4 prompt: " + prompt);
+        const auto call_order = param_names(prompt);
+        check(call_order == std::vector<std::string>({"y", "x"}),
+              "handler: Anthropic multi-thinking turn keeps tool argument order");
+    }
+
     // Responses and streams: the model generates the call as XML in the order color,x1,y1,x2; every endpoint, streaming or not,
     // must hand it back in that order (alphabetical would be color,x1,x2,y1).
     {
@@ -467,6 +566,8 @@ int main() {
     test_ordered_stringify_partial_order();
     test_hermes_json_body();
     test_other_endpoints();
+    test_empty_and_raw_tool_arguments();
+    test_anthropic_multiblock_prompt_order();
     std::printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

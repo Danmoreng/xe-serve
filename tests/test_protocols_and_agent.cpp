@@ -254,6 +254,66 @@ static void test_anthropic_sse_and_cache_tokens() {
           "anthropic JSON: usage reports exact cache_read_input_tokens and uncached input_tokens");
 }
 
+static void test_anthropic_multi_thinking_blocks() {
+    const std::string body = R"({
+      "model": "qwen4",
+      "max_tokens": 256,
+      "messages": [
+        {"role":"user","content":"continue"},
+        {"role":"assistant","content":[
+          {"type":"thinking","thinking":"first exact block\n"},
+          {"type":"text","text":"visible between"},
+          {"type":"thinking","thinking":"second exact block  "},
+          {"type":"tool_use","id":"toolu_1","name":"lookup","input":{"id":123456789012345678901234567890}}
+        ]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}
+      ]
+    })";
+    JsonVal in = JsonParser::parse(body);
+    JsonVal out;
+    std::string err;
+    std::vector<std::string> warn;
+    check(anthropic::translate_request(in, out, err, warn, true),
+          "anthropic multi-block: request translates (" + err + ")");
+    const auto& a = out.at("messages").arr[1];
+    check(a.at("_xe_content_blocks").type == JsonVal::Array && a.at("_xe_content_blocks").arr.size() == 4,
+          "anthropic multi-block: ordered content blocks preserved");
+    const auto& blocks = a.at("_xe_content_blocks").arr;
+    check(blocks[0].at("type").as_str() == "thinking" && blocks[0].at("thinking").as_str() == "first exact block\n" &&
+              blocks[1].at("type").as_str() == "text" && blocks[1].at("text").as_str() == "visible between" &&
+              blocks[2].at("type").as_str() == "thinking" && blocks[2].at("thinking").as_str() == "second exact block  " &&
+              blocks[3].at("type").as_str() == "tool_use" && blocks[3].at("name").as_str() == "lookup",
+          "anthropic multi-block: exact block texts and chronological order");
+    check(json_stringify(a.at("tool_calls").arr[0].at("function").at("arguments")).find("123456789012345678901234567890") !=
+              std::string::npos,
+          "anthropic multi-block: arbitrary-length tool input integer preserved");
+
+    // Response assembler: multiple thinking/text/tool blocks stay separate and chronological.
+    anthropic::MessageAssembler m("msg_multi", "qwen4");
+    m.start(10, 0);
+    std::string sse;
+    sse += m.thinking("first\n  ");
+    sse += m.text("middle");
+    sse += m.thinking("second  ");
+    sse += m.text("tail");
+    sse += m.tool_use(proto::ToolCallOut{"call_1", "lookup", R"({"id":123456789012345678901234567890})"});
+    sse += m.finish("tool_use", "", proto::UsageCounts{});
+    const std::string json = m.message_json("tool_use", "", proto::UsageCounts{});
+    const JsonVal parsed = JsonParser::parse(json);
+    const auto& cb = parsed.at("content").arr;
+    check(cb.size() == 5 &&
+              cb[0].at("type").as_str() == "thinking" && cb[0].at("thinking").as_str() == "first\n  " &&
+              cb[1].at("type").as_str() == "text" && cb[1].at("text").as_str() == "middle" &&
+              cb[2].at("type").as_str() == "thinking" && cb[2].at("thinking").as_str() == "second  " &&
+              cb[3].at("type").as_str() == "text" && cb[3].at("text").as_str() == "tail" &&
+              cb[4].at("type").as_str() == "tool_use",
+          "anthropic multi-block: response blocks preserve order and exact thinking text");
+    check(json.find("123456789012345678901234567890") != std::string::npos,
+          "anthropic multi-block: response tool input keeps arbitrary integer exact");
+    check(has_substr(sse, "\"type\":\"thinking_delta\"") && has_substr(sse, "\"index\":4"),
+          "anthropic multi-block: SSE emits sequential block indices");
+}
+
 // ---- 2. OpenAI Responses API tests ----------------------------------------------------------
 
 static void test_responses_request_and_sse() {
@@ -1054,6 +1114,7 @@ int main() {
     test_priority_weight_parser();
     test_anthropic_request_translation();
     test_anthropic_sse_and_cache_tokens();
+    test_anthropic_multi_thinking_blocks();
     test_responses_request_and_sse();
     test_responses_format_and_sampling();
     test_capabilities_auth_duration_and_optouts();

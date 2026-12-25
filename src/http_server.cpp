@@ -776,11 +776,14 @@ bool parse_tool_call_body(const std::string& body,
         } else if (jv.at("arguments").type == JsonVal::Object) {
             out.arguments_json = json_stringify_ordered(jv.at("arguments"));
         } else if (jv.at("arguments").type == JsonVal::String) {
-            std::string astr = ascii_trim(jv.at("arguments").str);
+            const std::string& raw_args = jv.at("arguments").str;
+            std::string astr = ascii_trim(raw_args);
             JsonVal parsed_args;
             if (astr.empty()) {
-                out.arguments_json = "{}";
-            } else if (JsonParser::try_parse_strict(astr, parsed_args, /*unique_fields=*/true, JsonParser::Order::All) && parsed_args.type == JsonVal::Object) {
+                // An explicit empty string is an empty argument payload, not the same as "{}".
+                out.arguments_json = raw_args;
+            } else if (JsonParser::try_parse_strict(astr, parsed_args, /*unique_fields=*/true, JsonParser::Order::All) &&
+                       parsed_args.type == JsonVal::Object) {
                 out.arguments_json = json_stringify_ordered(parsed_args);
             } else {
                 return false;
@@ -1534,6 +1537,12 @@ bool parse_tools_and_choice(const JsonVal& jbody,
                     return false;
                 }
                 const auto& params = fn.at("parameters");
+                try {
+                    xe2::validate_json_schema_safety(params);
+                } catch (const std::invalid_argument& ex) {
+                    err = "tools[" + std::to_string(i) + "].function.parameters: " + ex.what();
+                    return false;
+                }
                 if (params.has("properties") && params.at("properties").type == JsonVal::Object) {
                     for (const auto& kv : params.at("properties").obj) {
                         std::string ty = schema_type_of_prop(kv.second);
@@ -1656,44 +1665,89 @@ bool parse_message_tool_calls(const JsonVal& jtc_arr, std::vector<ChatToolCall>&
         } else if (fn->at("arguments").type == JsonVal::Object) {
             tc.arguments_json = json_stringify_ordered(fn->at("arguments"));
         } else if (fn->at("arguments").type == JsonVal::String) {
-            std::string astr = ascii_trim(fn->at("arguments").str);
+            const std::string& raw_args = fn->at("arguments").str;
+            std::string astr = ascii_trim(raw_args);
             if (astr.empty()) {
-                tc.arguments_json = "{}";
+                tc.arguments_json = raw_args;
             } else {
                 JsonVal parsed;
                 if (!JsonParser::try_parse_strict(astr, parsed, false, JsonParser::Order::All) || parsed.type != JsonVal::Object) {
                     err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a valid JSON object string";
                     return false;
-                }
-                tc.arguments_json = json_stringify_ordered(parsed);
-                // The O11y-1 Flash template passes a string `arguments` through as text (numbers such as 1.0 or
-                // 1e2 and escapes stay as written), so keep the client text, compacted outside strings, for that
-                // renderer when it is strict JSON. Otherwise (control characters, invalid escapes, duplicate keys)
-                // it renders the re-serialized arguments_json above, like every other path.
-                const bool keep_raw = strict_json_text(astr);
-                std::string compact;
-                compact.reserve(astr.size());
-                bool in_s = false, esc = false;
-                for (char ch : astr) {
-                    if (in_s) {
-                        compact.push_back(ch);
-                        if (esc) esc = false;
-                        else if (ch == '\\') esc = true;
-                        else if (ch == '"') in_s = false;
-                    } else if (ch == '"') {
-                        compact.push_back(ch);
-                        in_s = true;
-                    } else if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t') {
-                        compact.push_back(ch);
+                } else {
+                    tc.arguments_json = json_stringify_ordered(parsed);
+                    // The O11y-1 Flash template passes a string `arguments` through as text (numbers such as 1.0 or
+                    // 1e2 and escapes stay as written), so keep the client text, compacted outside strings, for that
+                    // renderer when it is strict JSON. Otherwise (control characters, invalid escapes, duplicate keys)
+                    // it renders the re-serialized arguments_json above, like every other path.
+                    const bool keep_raw = strict_json_text(astr);
+                    std::string compact;
+                    compact.reserve(astr.size());
+                    bool in_s = false, esc = false;
+                    for (char ch : astr) {
+                        if (in_s) {
+                            compact.push_back(ch);
+                            if (esc) esc = false;
+                            else if (ch == '\\') esc = true;
+                            else if (ch == '"') in_s = false;
+                        } else if (ch == '"') {
+                            compact.push_back(ch);
+                            in_s = true;
+                        } else if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t') {
+                            compact.push_back(ch);
+                        }
                     }
+                    if (keep_raw) tc.arguments_raw = std::move(compact);
                 }
-                if (keep_raw) tc.arguments_raw = std::move(compact);
             }
         } else {
             err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a JSON string or object";
             return false;
         }
         out.push_back(std::move(tc));
+    }
+    return true;
+}
+
+// Parses the ordered assistant block metadata emitted by the Anthropic adapter, keeping every
+// thinking/text/tool_use block exact and in order for renderers that support block sequences.
+bool parse_message_blocks(const JsonVal& jarr, ChatMessage& msg, std::string& err) {
+    if (jarr.type != JsonVal::Array) {
+        err = "_xe_content_blocks must be an array";
+        return false;
+    }
+    std::vector<size_t> used_tools;
+    auto claim_tool = [&](const std::string& id) -> int {
+        if (!id.empty()) {
+            for (size_t k = 0; k < msg.tool_calls.size(); ++k) {
+                if (std::ranges::find(used_tools, k) == used_tools.end() && msg.tool_calls[k].id == id) {
+                    used_tools.push_back(k);
+                    return (int)k;
+                }
+            }
+        }
+        for (size_t k = 0; k < msg.tool_calls.size(); ++k) {
+            if (std::ranges::find(used_tools, k) == used_tools.end()) {
+                used_tools.push_back(k);
+                return (int)k;
+            }
+        }
+        return -1;
+    };
+    for (const auto& b : jarr.arr) {
+        if (b.type != JsonVal::Object) continue;
+        const std::string ty = b.has("type") && b.at("type").type == JsonVal::String ? b.at("type").str : "";
+        if (ty == "thinking") {
+            if (b.has("thinking") && b.at("thinking").type == JsonVal::String)
+                msg.blocks.push_back({ChatAssistantBlock::Kind::Thinking, b.at("thinking").str, -1});
+        } else if (ty == "text") {
+            if (b.has("text") && b.at("text").type == JsonVal::String)
+                msg.blocks.push_back({ChatAssistantBlock::Kind::Text, b.at("text").str, -1});
+        } else if (ty == "tool_use") {
+            const std::string id = b.has("id") && b.at("id").type == JsonVal::String ? b.at("id").str : "";
+            const int ti = claim_tool(id);
+            if (ti >= 0) msg.blocks.push_back({ChatAssistantBlock::Kind::ToolCall, "", ti});
+        }
     }
     return true;
 }
@@ -2365,6 +2419,13 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                     std::string tc_err;
                     if (!parse_message_tool_calls(jm.at("tool_calls"), m.tool_calls, tc_err)) {
                         e.message = "messages[" + std::to_string(mi) + "]." + tc_err;
+                        return false;
+                    }
+                }
+                if (jm.has("_xe_content_blocks") && jm.at("_xe_content_blocks").type != JsonVal::Null) {
+                    std::string blk_err;
+                    if (!parse_message_blocks(jm.at("_xe_content_blocks"), m, blk_err)) {
+                        e.message = "messages[" + std::to_string(mi) + "]." + blk_err;
                         return false;
                     }
                 }
