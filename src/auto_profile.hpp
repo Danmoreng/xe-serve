@@ -401,19 +401,11 @@ inline AutoPlan plan_from_recommendation(const hwpolicy::Recommendation& rec,
         i += step;
     }
 
-    // If no neural drafter was injected or already planned, use a discovered MTP sidecar.
-    if (!user_set_drafter && !optional_mtp_weights.empty()) {
-        const std::set<std::string> applied = collect_cli_flags(plan.applied_args);
-        const bool has_drafter_flag = has_any_flag(applied, {"--dflash", "--dflash-k", "--mtp-k", "--mtp-weights",
-                                                             "--dspark", "--solospec"});
-        if (!has_drafter_flag) {
-            plan.applied_args.push_back("--mtp-weights");
-            plan.applied_args.push_back(optional_mtp_weights);
-            plan.applied_args.push_back("--mtp-k");
-            plan.applied_args.push_back("2");
-            mtp_added = true;
-            plan.skipped_notes.push_back("auto-discovered MTP sidecar applied (--mtp-k 2)");
-        }
+    // A discovered MTP sidecar is recorded for diagnostics but is not injected on its own:
+    // measured on 128K cold contexts it regressed Qwen4 decode 114.7 -> 13.7 tok/s vs plain
+    // INT8 KV, so auto-profile only applies neural drafters the recommendation explicitly asked for.
+    if (!optional_mtp_weights.empty() && !user_set_drafter) {
+        plan.skipped_notes.push_back("optional MTP sidecar skipped by default (pass --mtp-weights explicitly)");
     }
     (void)mtp_added;
     return plan;

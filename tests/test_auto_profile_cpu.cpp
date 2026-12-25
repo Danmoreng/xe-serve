@@ -287,8 +287,8 @@ int main() {
         assert(contains_pair(plan.applied_args, "--kv-quant", "int8"));
         assert(contains_pair(plan.applied_args, "--max-seq", "262144"));
         assert(contains_pair(plan.applied_args, "--prefill-layer-slice", "2"));
-        assert(contains_pair(plan.applied_args, "--mtp-weights", "/models/qwen4_mtp_1207_xebit4.safetensors"));
-        assert(contains_pair(plan.applied_args, "--mtp-k", "2"));
+        assert(!contains_arg(plan.applied_args, "--mtp-weights"));
+        assert(!contains_arg(plan.applied_args, "--mtp-k"));
         assert(!contains_arg(plan.applied_args, "--dflash"));
     }
 
