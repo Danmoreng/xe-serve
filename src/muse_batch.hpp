@@ -175,13 +175,18 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         int best_hit = -1;
                         int best_held = INT_MAX;
                         const bool has_vis = !next_req.images.empty();
+                        const vector<int>* next_key = !has_vis ? &next_req.prompt_ids
+                            : (next_req.muse_vision &&
+                               next_req.muse_vision->cache_key.size() == next_req.prompt_ids.size())
+                                  ? &next_req.muse_vision->cache_key
+                                  : nullptr;
                         for (int l = 0; l < n_slots; l++) {
                             if (slots[l]) continue;
                             if (!lineage_pc) {
                                 best = l;
                                 break;
                             }
-                            const int hit = has_vis ? 0 : slot_pc[(size_t)l].reusable_len(next_req.prompt_ids);
+                            const int hit = next_key ? slot_pc[(size_t)l].reusable_len(*next_key, K > 0) : 0;
                             const int held = slot_pc[(size_t)l].held_tokens();
                             if (best < 0 || hit > best_hit || (hit == best_hit && held < best_held)) {
                                 best = l;
@@ -272,8 +277,10 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         backlog += size - max(j.pos, reused);
                         if (pre < 0)
                             pre = i;
+                        const bool needs_vis_encode =
+                            j.encoding() && (!j.req.muse_vision || j.req.muse_vision->needs_encode_after(reused));
                         if (short_job < 0 && size - reused <= model.chunk_limit() &&
-                            (!j.encoding() || (j.req.images.size() == 1 && j.req.images[0].num_tokens <= 512)))
+                            (!needs_vis_encode || (j.req.images.size() == 1 && j.req.images[0].num_tokens <= 512)))
                             short_job = i;
                     } else if (j.writable()) {
                         decoding.push_back(i);
@@ -320,51 +327,72 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     }
                     int n = 0;
                     const int prev_pos = j.pos;
+                    const bool has_vis = !r.images.empty();
+                    const vector<int>* cache_key = !has_vis ? &r.prompt_ids
+                        : (r.muse_vision && r.muse_vision->cache_key.size() == r.prompt_ids.size())
+                              ? &r.muse_vision->cache_key
+                              : nullptr;
+                    if (!j.pc_checked) {
+                        j.pc_checked = true;
+                        j.plan = plan_prefill(r.prompt_ids, r.system_prefix_tokens,
+                                              pc_opt.think_open_id, pc_opt.assistant_id,
+                                              strict_prefix_replay_enabled());
+                        auto cuts_image = [&](int p) {
+                            if (muse_pos_cuts_image(j.image_tags, p)) return true;
+                            if (r.muse_vision) {
+                                for (const auto& sp : r.muse_vision->context.spans) {
+                                    if (sp.prompt_pos < p && p < sp.prompt_pos + sp.num_tokens) return true;
+                                }
+                            }
+                            return false;
+                        };
+                        if (!j.image_tags.empty() || (r.muse_vision && !r.muse_vision->context.spans.empty())) {
+                            erase_if(j.plan.ends, cuts_image);
+                            if (cuts_image(j.plan.bp.system_pos)) j.plan.bp.system_pos = 0;
+                            if (cuts_image(j.plan.bp.history_think_pos)) j.plan.bp.history_think_pos = 0;
+                            if (cuts_image(j.plan.bp.pre_think_pos)) j.plan.bp.pre_think_pos = 0;
+                        }
+                        if (!cache_key) {
+                            slot_pc[(size_t)pre].invalidate_all();
+                            if (lineage_pc) model.reset_slot_kv(pre);
+                            j.pc_active = false;
+                        } else if (lineage_pc) {
+                            Model::StagePrefixSnap snap;
+                            auto m = slot_pc[(size_t)pre].match_and_prepare(*cache_key, K > 0, &snap,
+                                [&](int len) { return j.plan.can_resume(len); });
+                            if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live &&
+                                m.matched_len == model.slot_pos(pre)) {
+                                j.pos = m.matched_len;
+                                j.stats.prefix_result = PrefixCacheResult::Live;
+                            } else if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Snapshot) {
+                                model.restore_slot_prefix_snapshot(pre, snap);
+                                j.pos = m.matched_len;
+                                j.stats.prefix_result = PrefixCacheResult::Snapshot;
+                            } else {
+                                if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live)
+                                    slot_pc[(size_t)pre].invalidate_all();
+                                model.reset_slot_kv(pre);
+                                j.pos = 0;
+                                j.stats.prefix_result = PrefixCacheResult::Miss;
+                            }
+                            if (has_vis && j.pos > 0 && !r.muse_vision->skip_cached_prefix(j.pos)) {
+                                // Fail closed if a cached prefix boundary ever landed inside an image span.
+                                slot_pc[(size_t)pre].invalidate_all();
+                                model.reset_slot_kv(pre);
+                                j.pos = 0;
+                                j.stats.prefix_result = PrefixCacheResult::Miss;
+                            }
+                            j.pc_active = true;
+                            j.stats.cached_tokens = j.pos;
+                            report_cache_read_tokens(r, j.pos);
+                        }
+                        j.save_checkpoints = j.pc_active && slot_pc[(size_t)pre].max_bytes() > 0;
+                        j.segment_start = j.pos;
+                    }
                     if (j.encoding()) {
                         r.muse_vision->advance();
                         r.muse_vision->attach_cached();
                     } else {
-                        if (!j.pc_checked) {
-                            j.pc_checked = true;
-                            j.plan = plan_prefill(r.prompt_ids, r.system_prefix_tokens,
-                                                  pc_opt.think_open_id, pc_opt.assistant_id,
-                                                  strict_prefix_replay_enabled());
-                            if (!j.image_tags.empty()) {
-                                erase_if(j.plan.ends, [&](int p) { return muse_pos_cuts_image(j.image_tags, p); });
-                                if (muse_pos_cuts_image(j.image_tags, j.plan.bp.system_pos)) j.plan.bp.system_pos = 0;
-                                if (muse_pos_cuts_image(j.image_tags, j.plan.bp.history_think_pos)) j.plan.bp.history_think_pos = 0;
-                                if (muse_pos_cuts_image(j.image_tags, j.plan.bp.pre_think_pos)) j.plan.bp.pre_think_pos = 0;
-                            }
-                            if (!r.images.empty()) {
-                                slot_pc[(size_t)pre].invalidate_all();
-                                if (lineage_pc) model.reset_slot_kv(pre);
-                                j.pc_active = false;
-                            } else if (lineage_pc) {
-                                Model::StagePrefixSnap snap;
-                                auto m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap,
-                                    [&](int len) { return j.plan.can_resume(len); });
-                                if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live &&
-                                    m.matched_len == model.slot_pos(pre)) {
-                                    j.pos = m.matched_len;
-                                    j.stats.prefix_result = PrefixCacheResult::Live;
-                                } else if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Snapshot) {
-                                    model.restore_slot_prefix_snapshot(pre, snap);
-                                    j.pos = m.matched_len;
-                                    j.stats.prefix_result = PrefixCacheResult::Snapshot;
-                                } else {
-                                    if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live)
-                                        slot_pc[(size_t)pre].invalidate_all();
-                                    model.reset_slot_kv(pre);
-                                    j.pos = 0;
-                                    j.stats.prefix_result = PrefixCacheResult::Miss;
-                                }
-                                j.pc_active = true;
-                                j.stats.cached_tokens = j.pos;
-                                report_cache_read_tokens(r, j.pos);
-                            }
-                            j.save_checkpoints = j.pc_active && slot_pc[(size_t)pre].max_bytes() > 0;
-                            j.segment_start = j.pos;
-                        }
                         const int limit = model.chunk_limit();
                         int segment_end = int(r.prompt_ids.size());
                         int next_bp = 0;
@@ -525,7 +553,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             auto snap = model.capture_slot_prefix_snapshot(pre);
                             const uint64_t sb = snap.bytes();
                             slot_pc[(size_t)pre].record_checkpoint(
-                                vector<int>(r.prompt_ids.begin(), r.prompt_ids.begin() + j.pos),
+                                vector<int>(cache_key->begin(), cache_key->begin() + j.pos),
                                 K > 0, sb, move(snap));
                         } else if (ram_cache_on && next_bp > 0 && j.pos == next_bp) {
                             capture_to_cache(pre, j, j.pos);
@@ -559,7 +587,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.slice_tokens = 0;
                         j.slice_start = now;
                         if (j.pc_active) {
-                            j.committed_tokens = r.prompt_ids;
+                            j.committed_tokens = *cache_key;
                             if (j.save_checkpoints && j.plan.bp.capture_prompt_end) {
                                 auto snap = model.capture_slot_prefix_snapshot(pre);
                                 const uint64_t sb = snap.bytes();

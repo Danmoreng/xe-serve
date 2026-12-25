@@ -25,6 +25,7 @@ struct Vision {
     std::vector<MuseImageTag> image_tags;
     std::vector<MusePreparedImage> inputs;
     std::vector<Qwen4ImageCache::Embeddings> owners;
+    std::vector<int> cache_key; // SHA-256 keyed prompt_ids for multimodal prefix caching
     std::function<Qwen4ImageCache::Embeddings(const MusePreparedImage&)> encode;
     int hidden = 0;
 
@@ -36,6 +37,7 @@ struct Vision {
         context.spans.clear();
         inputs.clear();
         owners.clear();
+        cache_key.clear();
         if (budget) {
             budget->permits.release();
             budget.reset();
@@ -43,6 +45,51 @@ struct Vision {
     }
 
     bool pending() const { return owners.size() < inputs.size(); }
+
+    // Build SHA-256 keyed prompt token IDs so multi-turn image conversations hit the prefix cache
+    // without risking cross-image collisions when two requests share identical <|patch|> spans.
+    void build_cache_key(const std::vector<int>& prompt_ids) {
+        cache_key.clear();
+        if (context.spans.empty() || context.spans.size() != inputs.size()) return;
+        std::vector<std::pair<int, int>> key_spans;
+        std::vector<uint64_t> key_digests;
+        key_spans.reserve(context.spans.size());
+        key_digests.reserve(context.spans.size());
+        for (size_t i = 0; i < context.spans.size(); ++i) {
+            uint64_t h = 0;
+            std::memcpy(&h, inputs[i].digest.data(), sizeof(h));
+            key_spans.emplace_back(context.spans[i].prompt_pos, context.spans[i].num_tokens);
+            key_digests.push_back(h);
+        }
+        cache_key = muse_vision::cache_key_prompt(prompt_ids, key_spans, key_digests);
+    }
+
+    // Returns true if any image span extends past `cached_pos` and would still need ViT encoding.
+    bool needs_encode_after(int cached_pos) const {
+        for (size_t i = owners.size(); i < context.spans.size(); ++i) {
+            const auto& sp = context.spans[i];
+            if (sp.prompt_pos + sp.num_tokens > cached_pos && !inputs[i].cached) return true;
+        }
+        return false;
+    }
+
+    // Skip ViT passes for leading images completely covered by a prefix-cache hit up to `cached_pos`.
+    // Returns false if `cached_pos` splits an image span (caller must fail closed and invalidate).
+    bool skip_cached_prefix(int cached_pos) {
+        for (const auto& sp : context.spans) {
+            if (sp.prompt_pos < cached_pos && cached_pos < sp.prompt_pos + sp.num_tokens) return false;
+        }
+        while (pending()) {
+            const size_t i = owners.size();
+            const auto& sp = context.spans.at(i);
+            if (sp.prompt_pos + sp.num_tokens > cached_pos) break;
+            inputs[i] = {};
+            owners.emplace_back();
+            // span.embeds_bf16 stays nullptr; prefill starts at >= cached_pos and never reads this span.
+        }
+        attach_cached();
+        return true;
+    }
 
     // Already resident images need no device turn, including a cached suffix
     // after a miss. Keep spans in rendered order.
@@ -114,6 +161,7 @@ inline bool prepare_vision(GenerateRequest& r, MuseGlimmerVisionEncoder& encoder
         state->inputs.push_back(std::move(image));
         std::vector<uint8_t>().swap(im.bytes);
     }
+    state->build_cache_key(r.prompt_ids);
     state->attach_cached();
     r.muse_vision = std::move(state);
     return true;
