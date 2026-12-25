@@ -197,7 +197,14 @@ int main() {
     // 3. RNG stream: jump-forward emits the same 64-token stream as serial decode for a fixed seed and leaves the
     //    sampler in the same state; skipping the forced-row draws diverges (the check has teeth).
     {
-        const auto spec = g1::response_format(g1::schema_for(g1::kToolSchemas[0], g1::Envelope::HermesJson));
+        // The weather tool's Hermes envelope with a closed "arguments" object. The stand-in model emits random
+        // keys, and a repeated key in an open object leaves a document that cannot be finished: duplicate keys
+        // are only rejected at the closing brace. With unbounded whitespace that showed up as endless padding
+        // (inside this 64-token window nothing noticed); with bounded whitespace (#297) mask() throws.
+        const auto spec = schema(
+            R"({"type":"object","properties":{"arguments":{"type":"object","properties":{"city":{"type":"string"},)"
+            R"("unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["city"],"additionalProperties":false},)"
+            R"("name":{"const":"get_weather"}},"required":["arguments","name"],"additionalProperties":false})");
         SamplingParams sampled;
         sampled.temperature = 0.8f;
         sampled.top_p = 0.95f;

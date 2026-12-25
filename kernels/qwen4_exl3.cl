@@ -2946,6 +2946,36 @@ kernel void exl3_pair_dec_b8(
                 asum0[_r] = exl3_sum_asum_parts(asum_r + (long)_r * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane);
             }
         }
+        // M=8: each of the 32 subgroups owns one row and a pair of H8 outputs.
+        // Reuse the same four-way split-K sums for the low and high columns.
+        if (M == 8 && apply_out_h128 != 0) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float v = fma(acc0[r], EXL3_C_MUL1_F32, asum0[r] * EXL3_D_MUL1_F32);
+                slm_part[ks][r][n_sg][lane] = exl3_fwht16_lane(v, lane);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            const int r = ks + ((n_sg >> 2) * 4);
+            const int low = n_sg & 3;
+            const int c = wg_n0 + low * 16 + lane;
+            float s[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s[j] = (slm_part[0][r][j][lane] + slm_part[1][r][j][lane]) +
+                       (slm_part[2][r][j][lane] + slm_part[3][r][j][lane]);
+            }
+            const float a0 = s[0] + ((low & 1) ? -s[1] : s[1]);
+            const float a1 = s[2] + ((low & 1) ? -s[3] : s[3]);
+            const float a2 = s[4] + ((low & 1) ? -s[5] : s[5]);
+            const float a3 = s[6] + ((low & 1) ? -s[7] : s[7]);
+            const float b0 = a0 + ((low & 2) ? -a1 : a1);
+            const float b1 = a2 + ((low & 2) ? -a3 : a3);
+            if (c < N)
+                EXL3_DEC_STORE_BF16(Out, (long)r * pitch + c, ((b0 + b1) * EXL3_INV_SQRT128) * (float)Svh[c]);
+            if (c + 64 < N)
+                EXL3_DEC_STORE_BF16(Out, (long)r * pitch + c + 64, ((b0 - b1) * EXL3_INV_SQRT128) * (float)Svh[c + 64]);
+            return;
+        }
         EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc0, asum0, 0, M, Out, pitch, Svh, EXL3_DEC_STORE_BF16);
         return;
     }
@@ -3188,7 +3218,9 @@ kernel void exl3_pair_sk_rot_b8(
     for (int m_base = 0; m_base < M; m_base += 8) {
         if (m_base > 0) barrier(CLK_LOCAL_MEM_FENCE);
         const int n_rows = min(8, M - m_base);
-        float8 acc = (float8)(0.0f), asum = (float8)(0.0f);
+        float8 acc = (float8)(0.0f);
+        // Match M=1: accumulate each lane across K blocks before the subgroup reduction.
+        float row_asum = 0.0f;
         __attribute__((opencl_unroll_hint(1)))
         for (int blk = ks_glob; blk < n_blk; blk += sk_step) {
             const int k0 = blk * 128;
@@ -3201,21 +3233,14 @@ kernel void exl3_pair_sk_rot_b8(
                     v[j] = intel_convert_as_bfloat16_float(x_bf[j]) * (float)as_half(s_f[j]);
                 }
                 exl3_fwht128_sg16(v, lane);
-                float rsum = 0.0f;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const ushort hb = as_ushort((half)v[j]);
                     slm_a[ks][n_sg][16 * j + lane] = hb;
-                    rsum += exl3_f16_bits_to_f32(hb);
+                    row_asum += exl3_f16_bits_to_f32(hb);
                 }
-                rsum = sub_group_reduce_add(rsum);
-                if (lane == 0) slm_asum[ks][n_sg] = rsum;
             }
             barrier(CLK_LOCAL_MEM_FENCE);
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                if (r < n_rows) asum[r] += slm_asum[ks][r];
-            }
             #pragma unroll
             for (int _hi = 0; _hi < 2; ++_hi) {
                 const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(
@@ -3241,8 +3266,13 @@ kernel void exl3_pair_sk_rot_b8(
             }
             if (blk + sk_step < n_blk) barrier(CLK_LOCAL_MEM_FENCE);
         }
+        if (n_sg < n_rows) {
+            row_asum = sub_group_reduce_add(row_asum);
+            if (lane == 0) slm_asum[ks][n_sg] = row_asum;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
         for (int _r = 0; _r < n_rows; ++_r) {
-            const float _dot_w = fma(acc[_r], EXL3_C_MUL1_F32, asum[_r] * EXL3_D_MUL1_F32);
+            const float _dot_w = fma(acc[_r], EXL3_C_MUL1_F32, slm_asum[ks][_r] * EXL3_D_MUL1_F32);
             slm_part[ks][_r][n_sg][lane] = (apply_out_h128 != 0) ? exl3_fwht16_lane(_dot_w, lane) : _dot_w;
         }
         barrier(CLK_LOCAL_MEM_FENCE);

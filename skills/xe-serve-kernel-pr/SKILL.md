@@ -23,7 +23,10 @@ Done when you can name the kernel's ms per step and the largest end-to-end gain 
 - **Work-group size:** at SIMD16 keep 256-GRF groups at `<= 512` work-items. A larger one builds cleanly and fails only at `zeKernelCreate` (`0x78000013`), so load the kernel on a GPU before you trust the build.
 - **Order is part of the contract:** keep subgroup size, reduction order and FP32 accumulation order. Keep the module's build flags, `-cl-fp32-correctly-rounded-divide-sqrt` included.
 - **Shared helpers** go in `kernels/xe2_common.h`. Before you write a decoder or converter, look there; before you change one, list every module that includes it and rebuild them all.
-- **IGC traps** (gates 18 and 19 in `tests/audit_static.py`): `dot_acc_sat` with a non-uniform `uchar4` constant, and vector-pointer casts passed to `intel_sub_group_2d_block_{read,write}*`, are miscompiled without a warning. Pass a scalar `ushort arr[]`. Do not read one base pointer through casts of different widths in one function.
+- **IGC & subgroup convergence traps** (gates 18 and 19 in `tests/audit_static.py`, plus `#460`):
+  - `dot_acc_sat` with a non-uniform `uchar4` constant, and vector-pointer casts passed to `intel_sub_group_2d_block_{read,write}*`, are miscompiled without a warning. Pass a scalar `ushort arr[]`. Do not read one base pointer through casts of different widths in one function.
+  - **Converged subgroup collectives (`#460`):** every lane must execute `sub_group_broadcast` / subgroup shuffles unconditionally before lane-dependent selection (never wrap a `sub_group_broadcast` inside `lane < 8 ? ... : ...`).
+  - **Long-context FP16 softmax underflow (`#460`):** in FP16 DPAS `P×V`, small weights (`p < 2^-14`) round to zero and vanish over `32K+` keys unless scaled into the FP16 normal range (e.g., `p * 2^14`) before `convert_half` and unscaled once on the FP32 numerator; add a `32K`-key long-tail regression case.
 - **Pointer tables:** kernels that dereference device pointers need `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE`.
 
 ## 3. Build and gate

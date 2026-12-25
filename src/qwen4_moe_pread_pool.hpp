@@ -117,7 +117,8 @@ public:
             const ssize_t n = ::pread(j.fd, target + got, j.len - got, (off_t)(j.off + got));
             if (n < 0) {
                 if (errno == EINTR) continue;
-                if (j.direct && errno == EINVAL && j.fd_buf >= 0) { fallback_buf = true; break; }
+                // EFAULT: the kernel could not pin this driver memory for O_DIRECT. A buffered read copies instead.
+                if (j.direct && (errno == EINVAL || errno == EFAULT) && j.fd_buf >= 0) { fallback_buf = true; break; }
                 throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
             }
             if (n == 0) break;   // EOF: the aligned superset may run past the end of the last tensor
@@ -139,7 +140,7 @@ public:
             got = pos;
         }
         if (got < min_bytes) throw std::runtime_error("short pread: got " + std::to_string(got) + " of " + std::to_string(min_bytes) + " bytes");
-        if (!j.dst) std::memcpy(j.copy_to + j.skew, target + j.skew, j.need);
+        if (!j.dst) std::memcpy(j.land_aligned ? j.copy_to : j.copy_to + j.skew, target + j.skew, j.need);
         if (j.drop_cache) ::posix_fadvise(j.fd, (off_t)j.off, (off_t)j.len, POSIX_FADV_DONTNEED);
     }
 

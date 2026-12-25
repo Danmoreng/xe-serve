@@ -2906,14 +2906,41 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
 
         const bool fuse_mlp_act = can_fuse_pre && lw.mlp_down.had_block == 128 &&
                                   (I % 128 == 0) && dpas_safe_lin(lw.mlp_down);
-        if (fuse_mlp_act) {
-            l0_.launch(k_silu_mul_fwht_, (uint32_t)M, 1, 1, 512, 1, 1,
-                       d_mlp_gu_, lw.mlp_down.signs, d_xi8_, d_sx_, I);
-        } else {
-            l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
-                       d_mlp_gu_, d_mlp_act_, I);
+        bool fused_exl3_down = false;
+        if (!sp && lw.mlp_down.is_exl3() && M > max_decode_batch_ && exl3_dp_enabled_ &&
+            !env_flag_on("XE_NO_EXL3_FUSED_GU") &&
+            exl3_dp_.row_i8_enabled &&
+            exl3_dp_.prep_silu_gu_i8_row != nullptr &&
+            !exl3_dp_.int4_enabled &&
+            lw.mlp_down.exl3_parts.size() == 1) {
+            const Q4Exl3Part& part = lw.mlp_down.exl3_parts[0];
+            fused_exl3_down = part.K == I && part.K <= 18432 &&
+                exl3_dp_choose(exl3_prefill_dtype_, kExl3DpAutoInt8, part.bits2, M, part.N, part.K) == Exl3DpPath::StripInt8;
         }
-        project("mlp_down", lw.mlp_down, [&] { launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp); });
+        if (fused_exl3_down) {
+            project("mlp_down", lw.mlp_down, [&] {
+                const Q4Exl3Part& part = lw.mlp_down.exl3_parts[0];
+                l0_.launch(exl3_dp_.prep_silu_gu_i8_row, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                           d_mlp_gu_, part.suh, exl3_dp_scratch_.a_i8,
+                           exl3_dp_scratch_.sx, exl3_dp_scratch_.xhat, M, part.K);
+                Exl3DpPart dpp;
+                dpp.x = nullptr; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = d_mlp_out_;
+                dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                dpp.ldc = lw.mlp_down.N; dpp.col_off = part.col_offset; dpp.apply_h128 = 1;
+                dpp.prep_done = true; dpp.row_prep_done = true;
+                exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, Exl3DpPath::StripInt8, dpp);
+                enqueue_allreduce(d_mlp_out_, M);
+            });
+        } else {
+            if (fuse_mlp_act) {
+                l0_.launch(k_silu_mul_fwht_, (uint32_t)M, 1, 1, 512, 1, 1,
+                           d_mlp_gu_, lw.mlp_down.signs, d_xi8_, d_sx_, I);
+            } else {
+                l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
+                           d_mlp_gu_, d_mlp_act_, I);
+            }
+            project("mlp_down", lw.mlp_down, [&] { launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp); });
+        }
     }
 
     if (!compute_lm_head) {

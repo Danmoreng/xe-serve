@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace xe2;
@@ -75,6 +77,83 @@ static void test_verify_chains() {
             }
         }
     }
+}
+
+// Top-K rows of a confident model: the default window holds fewer than top_k candidates. Gathering wider must certify
+// them, and every row it hands to the sampler must give the seeded draw of the full logits. Two vocabulary shards.
+static void test_widen_topk_rows() {
+    constexpr int V = 4096, K = 64;
+    struct Row {
+        int count = 0;
+        int idx[2 * K];
+        float val[2 * K];
+        float tail_bound = 0.f;
+    };
+    std::mt19937 rng(17);
+    int replaced = 0, kept = 0, not_best = 0, no_topp = 0, short_cut = 0, passes_total = 0;
+    for (int trial = 0; trial < 1200; ++trial) {
+        std::normal_distribution<float> body(-14.f, 3.f);
+        std::vector<float> logits(V);
+        for (auto& x : logits) x = body(rng);
+        if (trial % 4 == 0) for (auto& x : logits) x = std::round(x);  // ties
+        const int peak = (int)(rng() % V);
+        logits[peak] = 4.f + (float)(trial % 9);
+        // A few rivals close to the best token, so the order of the candidates decides the draw.
+        for (int i = 0; i < trial % 6; ++i) logits[rng() % V] = logits[peak] - .5f * (float)i;
+        auto gathered = [&](float width) {
+            Row m;
+            float bound[2];
+            for (int s = 0; s < 2; ++s) {
+                const float* l = logits.data() + s * V / 2;
+                const float mx = *std::max_element(l, l + V / 2);
+                std::vector<int> in;
+                for (int i = 0; i < V / 2; ++i) if (l[i] >= mx - width) in.push_back(i);
+                bound[s] = mx - width;
+                if ((int)in.size() > K) {  // the exact Top-64 of an overflowed gather
+                    std::partial_sort(in.begin(), in.begin() + K, in.end(), [&](int a, int b) { return l[a] > l[b]; });
+                    in.resize(K);
+                    bound[s] = l[in.back()];
+                }
+                for (int i : in) { m.idx[m.count] = i + s * V / 2; m.val[m.count++] = l[i]; }
+            }
+            m.tail_bound = std::max(bound[0], bound[1]);
+            return m;
+        };
+        SamplingParams sp{};
+        sp.temperature = std::array{.2f, .3f, .4f, .5f, .7f, 1.f, 2.f}[trial % 7];
+        sp.top_p = trial % 3 ? 1.f : .95f;
+        sp.top_k = 1 + trial % 45;
+        sp.min_p = trial % 5 ? 0.f : 1e-5f;
+        std::vector<Row> rows{gathered(8.f)};
+        const bool before = nc_row_certified(rows[0], sp.min_p, sp.temperature, sp.top_k);
+        const float tail = rows[0].tail_bound;
+        const int passes = nc_widen_topk_rows(rows, {{sp.min_p, sp.temperature, sp.top_p, sp.top_k}}, K,
+                                              [&](float width, std::vector<Row>& wide) { wide = {gathered(width)}; });
+        passes_total += passes;
+        CHECK(!before || passes == 0);
+        if (before) continue;
+        if (rows[0].tail_bound == tail) {  // not replaced: still uncertified, so the caller reads the full logits
+            CHECK(passes == 2 && !nc_row_certified(rows[0], sp.min_p, sp.temperature, sp.top_k));
+            ++kept;
+            continue;
+        }
+        ++replaced;
+        no_topp += sp.top_p >= 1.f;
+        short_cut += sp.temperature <= .5f;
+        CHECK(nc_row_certified(rows[0], sp.min_p, sp.temperature, sp.top_k));
+        for (int seed = 0; seed < 8; ++seed) {
+            Sampler a(1000 + seed), b(1000 + seed);
+            const int tok = b.sample_one(logits.data(), V, sp);
+            CHECK(a.sample_from_topk(rows[0].val, rows[0].idx, rows[0].count, sp) == tok);
+            not_best += tok != peak;
+        }
+    }
+    std::printf("widen: replaced=%d (top_p=1: %d, T<=0.5: %d) kept=%d passes=%d not_best=%d\n", replaced, no_topp, short_cut, kept, passes_total, not_best);
+    CHECK(replaced > 300 && no_topp > 100 && short_cut > 50 && kept > 10 && not_best > 500);
+    // Other requests never gather again.
+    std::vector<Row> none(3);
+    const std::vector<NcRowSampling> how{{0.f, .7f, 1.f, 0}, {0.f, .7f, 1.f, K}, {0.f, 0.f, 1.f, 20}};
+    CHECK(nc_widen_topk_rows(none, how, K, [](float, std::vector<Row>&) { CHECK(false); }) == 0);
 }
 
 static void test_verify_gather() {
@@ -339,29 +418,29 @@ static void test_draft_policy() {
     for (size_t w = 3; w <= 16; ++w) CHECK(!nc_slot_step_drafts(w));
 }
 
-static NcSlotsConfig cfg(int slots, int tp, int ep, bool exl3) {
+// The layout gate is the same for both checkpoints; what differs (EXL3 streams experts, the official checkpoint needs
+// them resident) is nc_slots_residency_error's job.
+static NcSlotsConfig cfg(int slots, int tp, int ep) {
     NcSlotsConfig c;
     c.slots = slots;
     c.tp_size = tp;
-    c.ep_size = ep;
+    c.ep_size = ep;  // the engine passes 1 with --tp 2 (the expert split inside --tp is not --ep)
     c.block_begin = 0;
     c.block_end = 40;
     c.num_blocks = 40;
-    c.exl3 = exl3;
     return c;
 }
 
 static void test_config_gate() {
-    CHECK(nc_slots_config_error(cfg(1, 2, 1, true)).empty());     // one slot: never gated here
-    CHECK(nc_slots_config_error(cfg(4, 1, 1, true)).empty());     // #225: EXL3 on one GPU
-    CHECK(nc_slots_config_error(cfg(16, 1, 1, true)).empty());
-    CHECK(nc_slots_config_error(cfg(16, 1, 1, false)).empty());   // non-EXL3 on one GPU (residency checked later)
-    CHECK(nc_slots_config_error(cfg(16, 2, 1, false)).empty());   // --tp 2, official checkpoint
-    CHECK(!nc_slots_config_error(cfg(17, 1, 1, false)).empty());
-    CHECK(!nc_slots_config_error(cfg(4, 2, 1, true)).empty());    // EXL3 stays single-GPU
-    CHECK(!nc_slots_config_error(cfg(4, 1, 2, false)).empty());   // --ep
-    CHECK(!nc_slots_config_error(cfg(4, 4, 1, false)).empty());
-    NcSlotsConfig pp = cfg(4, 1, 1, false);
+    CHECK(nc_slots_config_error(cfg(1, 2, 1)).empty());     // one slot: never gated here
+    CHECK(nc_slots_config_error(cfg(4, 1, 1)).empty());     // one GPU (#225)
+    CHECK(nc_slots_config_error(cfg(16, 1, 1)).empty());
+    CHECK(nc_slots_config_error(cfg(4, 2, 1)).empty());     // --tp 2: official checkpoint, or EXL3 (PR #245 split)
+    CHECK(nc_slots_config_error(cfg(16, 2, 1)).empty());    // ... with up to 16 rows
+    CHECK(!nc_slots_config_error(cfg(17, 1, 1)).empty());
+    CHECK(!nc_slots_config_error(cfg(4, 1, 2)).empty());    // pure --ep
+    CHECK(!nc_slots_config_error(cfg(4, 4, 1)).empty());    // beyond --tp 2
+    NcSlotsConfig pp = cfg(4, 1, 1);
     pp.block_end = 20;                                            // first stage of a --pp split
     CHECK(!nc_slots_config_error(pp).empty());
     pp.block_begin = 20;
@@ -459,6 +538,229 @@ static void test_slot_reclaim() {
     a.finish(clock, true);
     CHECK(Slot::reclaim(slots, pipe) && !Slot::reclaim(slots, pipe));
     CHECK((pipe.freed == std::vector<int>{0, 0, 1, 0}));
+}
+
+// KV rows of several slots as token ids: row p of a slot is valid for a prompt when it holds that prompt's token p.
+struct FakeKv {
+    std::vector<std::vector<int>> rows;
+    std::vector<int> mapped;
+    int copies = 0;
+    FakeKv(int slots, int len) : rows((size_t)slots, std::vector<int>((size_t)len, -1)), mapped((size_t)slots, len) {}
+    bool tp2() const { return false; }
+    void release_slot_memory(int s) {
+        mapped[(size_t)s] = 0;
+        std::fill(rows[(size_t)s].begin(), rows[(size_t)s].end(), -1);
+    }
+    bool slot_prefix_mapped(int s, int n) const { return n <= mapped[(size_t)s]; }
+    void copy_slot_prefix(int src, int dst, int n) {
+        ++copies;
+        std::copy_n(rows[(size_t)src].begin(), n, rows[(size_t)dst].begin());
+    }
+    void write(int s, const std::vector<int>& key, int from, int to) {
+        for (int p = from; p < to; ++p) rows[(size_t)s][(size_t)p] = key[(size_t)p];
+    }
+    bool holds(int s, const std::vector<int>& key, int n) const {
+        return std::equal(key.begin(), key.begin() + n, rows[(size_t)s].begin());
+    }
+};
+
+static std::vector<int> prompt_of(int system_id, int system_len, int tail_id, int tail_len) {
+    std::vector<int> t((size_t)system_len, system_id);
+    t.insert(t.end(), (size_t)tail_len, tail_id);
+    return t;
+}
+
+static void test_share_prefix() {
+    CHECK(nc_share_prefix_enabled(nullptr) && nc_share_prefix_enabled("1") && nc_share_prefix_enabled("00"));
+    CHECK(!nc_share_prefix_enabled("0"));
+    auto make = [](int n) {
+        Slot::List l;
+        for (int i = 0; i < n; ++i) l.push_back(std::make_unique<Slot>(true, 64));
+        return l;
+    };
+    const auto A = prompt_of(7, 10, 1, 4), B = prompt_of(7, 10, 2, 4), other = prompt_of(8, 10, 3, 4);
+    const std::vector<int> sys(A.begin(), A.begin() + 10);
+    // A busy source serves another slot; the taker becomes a source itself.
+    {
+        auto l = make(3);
+        FakeKv kv(3, 32);
+        l[0]->reserve();
+        CHECK(Slot::find_source(l, 1, B, false).slot == -1);
+        kv.write(0, A, 0, 14);
+        l[0]->cache.record_checkpoint(sys, false, 8, 42);
+        const auto src = Slot::find_source(l, 1, B, false);
+        CHECK(src.slot == 0 && src.len == 10 && src.wait < 0);
+        CHECK(Slot::find_source(l, 1, B, true).slot == -1);        // checkpoint without MTP state
+        CHECK(Slot::find_source(l, 1, other, false).slot == -1);
+        CHECK(Slot::find_source(l, 1, sys, false).slot == -1);     // one token must remain to compute
+        CHECK(Slot::take_prefix(l, kv, 1, src, B, false) && kv.holds(1, B, 10));
+        int snap = 0;
+        const auto m = l[1]->cache.match_and_prepare(B, false, &snap);
+        CHECK(m.matched_len == 10 && snap == 42);
+        l[0]->cache.invalidate_all();
+        CHECK(Slot::find_source(l, 2, A, false).slot == 1);
+        CHECK(Slot::find_source(l, 1, B, false).slot == -1);       // own prefix is as long
+    }
+    // Refusals leave the slot's own prefix alone.
+    {
+        auto l = make(2);
+        FakeKv kv(2, 32);
+        l[0]->cache.record_checkpoint(sys, false, 8, 42);
+        l[1]->cache.record_checkpoint({7, 7}, false, 8, 5);
+        const auto src = Slot::find_source(l, 1, B, false);
+        for (int unmapped : {0, 1}) {
+            kv.mapped = {32, 32};
+            kv.mapped[(size_t)unmapped] = 9;
+            CHECK(!Slot::take_prefix(l, kv, 1, src, B, false));
+        }
+        kv.mapped = {32, 32};
+        l[0]->cache.invalidate_all();                              // source gone since the search
+        CHECK(!Slot::take_prefix(l, kv, 1, src, B, false));
+        CHECK(kv.copies == 0 && l[1]->cache.reusable_len(B) == 2);
+        Slot::List off;
+        off.push_back(std::make_unique<Slot>(true, 64));
+        off.push_back(std::make_unique<Slot>(false, 0));
+        off[0]->cache.record_checkpoint(sys, false, 8, 42);
+        CHECK(Slot::find_source(off, 1, B, false).slot == -1);     // cache off
+    }
+    // Same prefix in computation: wait, unless it is no use; a request that ends or gives up releases the others.
+    {
+        auto l = make(2);
+        uint64_t clock = 0;
+        l[0]->reserve();
+        l[0]->computing = sys;
+        CHECK(Slot::find_source(l, 1, B, false).wait == 0 && Slot::find_source(l, 0, A, false).wait < 0);
+        CHECK(Slot::find_source(l, 1, B, true).wait < 0 && Slot::find_source(l, 1, other, false).wait < 0);
+        CHECK(Slot::find_source(l, 1, sys, false).wait < 0);
+        l[0]->computing_spec = true;
+        CHECK(Slot::find_source(l, 1, B, true).wait == 0);
+        l[0]->finish(clock, true);
+        CHECK(Slot::find_source(l, 1, B, true).wait < 0);
+    }
+    // Slot choice: a shared system prompt is no reason to push a conversation out, its continuation still is.
+    {
+        auto l = make(2);
+        uint64_t clock = 0;
+        l[0]->cache.record_checkpoint(sys, false, 8, 1);
+        l[0]->cache.set_live(A, false);
+        l[0]->finish(clock, true);
+        auto next = A;
+        next.push_back(9);
+        CHECK(Slot::pick(l, B) == 0 && Slot::pick(l, B, 10) == 1);
+        CHECK(Slot::pick(l, next, 10) == 0);
+        CHECK(Slot::pick(l, next, 15) == 0);                       // breakpoint placed behind the last turn
+        l[1]->reserve();
+        CHECK(Slot::pick(l, B, 10) == 0);
+    }
+    // Memory: the source goes last, but it does go.
+    {
+        auto l = make(3);
+        FakeKv kv(3, 32);
+        uint64_t clock = 0;
+        for (int i = 0; i < 3; ++i) {
+            l[(size_t)i]->cache.set_live({i, i}, false);
+            l[(size_t)i]->finish(clock, true);
+        }
+        l[2]->reserve();
+        l[2]->awaiting_admission = false;
+        CHECK(Slot::reclaim(l, kv, 0) && kv.mapped[1] == 0 && kv.mapped[0] == 32);
+        CHECK(Slot::reclaim(l, kv, 0) && kv.mapped[0] == 0 && !Slot::reclaim(l, kv, 0));
+    }
+}
+
+// Requests that start, write, end, abort and lose their memory in random order: what a slot reuses, copied or its own,
+// is always its own prompt.
+static void test_share_prefix_random() {
+    constexpr int kSlots = 5, kLen = 64;
+    uint32_t x = 1;
+    auto rnd = [&](int n) {
+        x = x * 1664525u + 1013904223u;
+        return (int)((x >> 8) % (uint32_t)n);
+    };
+    Slot::List l;
+    for (int i = 0; i < kSlots; ++i) l.push_back(std::make_unique<Slot>(true, 24)); // three checkpoints
+    FakeKv kv(kSlots, kLen);
+    std::vector<std::vector<int>> run((size_t)kSlots);
+    uint64_t clock = 0;
+    long shared = 0, wrong = 0;
+    for (int it = 0; it < 200000; ++it) {
+        const int op = rnd(8);
+        if (op < 4) {
+            const int sys_len = 8 + 8 * rnd(3);
+            const auto key = prompt_of(rnd(3), sys_len, 10 + rnd(4), 1 + rnd(12));
+            const bool spec = rnd(4) == 0;
+            const int s = Slot::pick(l, key, sys_len);
+            if (s < 0) continue;
+            auto& me = *l[(size_t)s];
+            me.reserve();
+            me.awaiting_admission = false;
+            kv.mapped[(size_t)s] = kLen;
+            const auto src = Slot::find_source(l, s, key, spec);
+            if (src.slot >= 0) {
+                if (!Slot::take_prefix(l, kv, s, src, key, spec)) ++wrong;
+                ++shared;
+            }
+            int snap = 0;
+            const auto m = me.cache.match_and_prepare(key, spec, &snap);
+            if (src.slot >= 0 && m.matched_len != src.len) ++wrong;
+            if (!kv.holds(s, key, m.matched_len)) ++wrong;
+            if (m.kind == LineagePrefixCache<int>::MatchKind::Snapshot && snap != m.matched_len) ++wrong;
+            int at = m.matched_len;
+            const int stop = rnd(5) == 0 ? rnd(sys_len) : kLen;    // aborted while computing the system prompt
+            if (sys_len > at) {
+                kv.write(s, key, at, std::min(sys_len, std::max(at, stop)));
+                if (stop < sys_len) {
+                    me.cache.invalidate_all();
+                    me.finish(clock, true);
+                    continue;
+                }
+                me.cache.record_checkpoint(std::vector<int>(key.begin(), key.begin() + sys_len), spec, 8, sys_len);
+                at = sys_len;
+            }
+            kv.write(s, key, at, (int)key.size());
+            me.cache.record_checkpoint(key, spec, 8, (int)key.size());
+            run[(size_t)s] = key;
+        } else if (op < 7) {
+            const int s = rnd(kSlots);
+            auto& me = *l[(size_t)s];
+            if (!me.busy) continue;
+            auto& t = run[(size_t)s];
+            if ((int)t.size() < kLen && rnd(3)) {
+                t.push_back(20 + rnd(5));
+                kv.write(s, t, (int)t.size() - 1, (int)t.size());
+                continue;
+            }
+            if (rnd(4) == 0) me.cache.invalidate_all();
+            else me.cache.set_live(t, false);
+            me.finish(clock, true);
+        } else if (rnd(10) == 0) {
+            (void)Slot::reclaim(l, kv, rnd(kSlots + 1) - 1);
+        }
+    }
+    CHECK(wrong == 0);
+    CHECK(shared > 1000 && kv.copies == shared);
+}
+
+// Two ranks that stop where they are told to always stop at the same block, whatever moment the client leaves.
+static void test_rank_abort() {
+    CHECK(!*NcRankAbort({}).rank(0) && !*NcRankAbort({}).rank(1));
+    int stopped = 0;
+    for (int round = 0; round < 2000; ++round) {
+        std::atomic<int> asked{0};
+        const int leave = 1 + round % 60;
+        const std::function<bool()> gone = [&] { return ++asked >= leave; }; // turns true between two questions
+        NcRankAbort both(gone);
+        int blocks[2] = {0, 0};
+        auto run = [&](int r) {
+            for (; blocks[r] < 40; ++blocks[r]) if ((*both.rank(r))()) return;
+        };
+        std::thread other([&] { run(1); });
+        run(0);
+        other.join();
+        CHECK(blocks[0] == blocks[1] && blocks[0] == std::min(leave - 1, 40));
+        stopped += blocks[0] < 40;
+    }
+    CHECK(stopped > 0);
 }
 
 static void test_reserve() {
@@ -578,6 +880,11 @@ static void test_scratch_sizing() {
     CHECK(nc_slot_scratch_rows(4096, 64, 16) == 4096);
     CHECK(nc_slot_scratch_rows(32, 64, 16) == 64);
     CHECK(nc_slot_scratch_rows(8, 0, 16) == 16);
+    // The wide sweep runs 2048-row strips even with --prefill-chunk 512 / XE_NC_PREFILL_CHUNK=256.
+    CHECK(nc_slot_scratch_rows(512, 64, 16, true) == kNcWideStrip);
+    CHECK(nc_slot_scratch_rows(256, 64, 16, true) == 2048);
+    CHECK(nc_slot_scratch_rows(4096, 64, 16, true) == 4096);
+    CHECK(nc_slot_scratch_rows(512, 64, 16, false) == 512);
     const uint64_t GiB = 1ULL << 30, MiB = 1ULL << 20;
     // Reserve after the experts: the driver margin once, plus the buffers the load allocates after the experts.
     CHECK(nc_slot_vram_reserve(GiB, 0) == GiB);
@@ -671,11 +978,59 @@ static void test_kv_layout() {
     CHECK(16 * nc_kv_slot_pages(lay, 32768, page) == 1616);          // 3.16 GiB: 448 MiB less
 }
 
+// The wide 3-tier prefill adds experts with float atomics (scheduling-dependent bits): it must not run when every
+// expert is in VRAM, so a serial run and a shared batch take the same chunked prefill.
+static void test_wide_prefill_gate() {
+    // nc_wide_sweep_enabled(tier_active, all_vram, slots, env_off, env_force)
+    CHECK(nc_wide_sweep_enabled(true, false, 1, false, false));     // one slot, experts stream: the sweep pays
+    CHECK(!nc_wide_sweep_enabled(true, true, 1, false, false));     // all in VRAM: chunked, exact
+    CHECK(!nc_wide_sweep_enabled(true, false, 2, false, false));    // several slots, even streaming: chunked, exact
+    CHECK(!nc_wide_sweep_enabled(true, false, 16, false, false));
+    CHECK(nc_wide_sweep_enabled(true, true, 1, false, true));       // XE_NC_WIDE_PREFILL=1 forces it
+    CHECK(nc_wide_sweep_enabled(true, false, 16, false, true));     // ... also with slots (no exactness then)
+    CHECK(!nc_wide_sweep_enabled(true, false, 1, true, false));     // XE_NC_NO_WIDE_PREFILL=1
+    CHECK(!nc_wide_sweep_enabled(true, false, 1, true, true));      // "never" wins over "force"
+    CHECK(!nc_wide_sweep_enabled(false, false, 1, false, true));    // no 3-tier pool
+
+    // EXL3 on one GPU reduces in router order: also with several slots, still not with every expert in VRAM.
+    CHECK(nc_wide_sweep_enabled(true, false, 16, false, false, NcWideReduce::Ordered));
+    CHECK(!nc_wide_sweep_enabled(true, true, 1, false, false, NcWideReduce::Ordered));
+    CHECK(!nc_wide_sweep_enabled(true, false, 16, true, false, NcWideReduce::Ordered));
+    // EXL3 across ranks has no reduction for the sweep: never, not even forced.
+    CHECK(!nc_wide_sweep_enabled(true, false, 1, false, false, NcWideReduce::None));
+    CHECK(!nc_wide_sweep_enabled(true, false, 1, false, true, NcWideReduce::None));
+
+    // nc_use_wide_prefill(every_stage_enabled, ep_mode, rem_toks, scratch_rows)
+    CHECK(nc_use_wide_prefill(true, false, 4096));
+    CHECK(!nc_use_wide_prefill(false, false, 4096));                // one stage disabled: no rank runs it
+    CHECK(!nc_use_wide_prefill(true, false, 2048));                 // short prompts: chunked
+    CHECK(nc_use_wide_prefill(true, false, 2049));
+    CHECK(!nc_use_wide_prefill(true, true, 32768));                 // pure --ep
+    // A frozen slot-mode scratch smaller than one 2048-row strip rules the sweep out, on every rank alike.
+    CHECK(nc_use_wide_prefill(true, false, 4096, 0));               // nothing frozen: grows on demand
+    CHECK(nc_use_wide_prefill(true, false, 4096, 2048));            // frozen with a whole strip
+    CHECK(!nc_use_wide_prefill(true, false, 4096, 512));            // --prefill-chunk 512 frozen
+}
+
+// INT8 P2P prompt collectives only when asked (or by default without the flag); BF16 matches the host relay.
+static void test_tp_collective_dtype() {
+    CHECK(nc_tp_i8_collectives(nullptr, -1));   // no flag, no env: INT8 as before
+    CHECK(!nc_tp_i8_collectives(nullptr, 0));   // --tp-collective-dtype bf16
+    CHECK(nc_tp_i8_collectives(nullptr, 1));    // --tp-collective-dtype int8
+    CHECK(nc_tp_i8_collectives("", 0) == false);
+    CHECK(!nc_tp_i8_collectives("0", 1));       // XE_NC_TP_I8_AR wins
+    CHECK(!nc_tp_i8_collectives("off", -1));
+    CHECK(nc_tp_i8_collectives("1", 0));
+}
+
 int main() {
     test_forward_replay_key();
     test_verify_chains();
     test_verify_gather();
+    test_widen_topk_rows();
     test_verify_slices();
+    test_tp_collective_dtype();
+    test_wide_prefill_gate();
     test_exl3_wide_rows();
     test_scratch_sizing();
     test_chunks();
@@ -683,6 +1038,9 @@ int main() {
     test_sampled_proposal_gate();
     test_config_gate();
     test_slot_reclaim();
+    test_share_prefix();
+    test_share_prefix_random();
+    test_rank_abort();
     test_reserve();
     test_kv_layout();
     if (g_fail) {

@@ -8,10 +8,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace xe2;
 
@@ -516,6 +520,36 @@ static void test_cache_key_prompt() {
 
 } // namespace
 
+static void test_vision_weight_formats() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("xe_muse_vision_" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const std::string q = "model.vision_tower.layers.0.attn.q_proj";
+    auto detected = [&](const std::vector<std::string>& qproj_suffixes, bool text_only = false) {
+        std::ofstream(dir / "config.json") << "{\"language_model_only\": " << (text_only ? "true" : "false")
+                                           << ", \"vision_config\": {}}";
+        std::string map = "\"model.vision_tower.patch_embedder.patch_embedding.weight\": \"a.safetensors\"";
+        for (const auto& x : qproj_suffixes) map += ", \"" + q + x + "\": \"a.safetensors\"";
+        std::ofstream(dir / "model.safetensors.index.json") << "{\"weight_map\": {" << map << "}}";
+        return MuseGlimmerVisionEncoder::has_vision_weights(dir.string());
+    };
+    const bool ok = detected({".weight"}) && detected({".weight_packed"}) &&
+                    detected({".trellis", ".suh", ".svh", ".mul1"}) &&
+                    !detected({".trellis", ".suh", ".svh", ".mcg"}) && // unsupported codebook: text-only
+                    !detected({}) && !detected({".weight"}, /*text_only=*/true);
+    fs::remove_all(dir);
+    if (!ok) throw std::runtime_error("vision weight format detection");
+
+    VisionResidencyInput in;
+    in.weights_found = in.model_supports_vision = true;
+    in.model_type = "muse_glimmer";
+    if (resolve_vision_residency(in) != VisionWeightResidency::Auto) throw std::runtime_error("default residency");
+    in.flag_given = true;
+    in.flag_value = "ram";
+    if (resolve_vision_residency(in) != VisionWeightResidency::HostRam) throw std::runtime_error("ram residency");
+    std::printf("[PASS] vision weight formats (BF16, INT4, EXL3 mul1) & residency\n");
+}
+
 int main() {
     test_public_types_and_fnv1a();
     test_smart_resize();
@@ -526,6 +560,7 @@ int main() {
     test_vision_rope_cos_sin();
     test_reference_dequant_and_pixel_shuffle();
     test_cache_key_prompt();
+    test_vision_weight_formats();
     std::printf("ALL MUSE GLIMMER VISION CPU TESTS PASSED!\n");
     return 0;
 }

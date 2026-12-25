@@ -78,7 +78,7 @@ Run **`xe-serve quickstart`** or **`xe-serve run --model <dir>`** (`serve --auto
 
 | Env Var | Default | Use ONLY when... | Safe Rollback |
 |---|---|---|---|
-| **`XE_KV_ZEROCOPY_PREFIX=1`** *(Qwen4)* | `0` | Serving `C=2..8` agents sharing a long prefix on single-rank INT8 KV (`9.45×` lower KV VRAM, `-18.1%` TTFT, `8/8` exact). | `XE_KV_ZEROCOPY_PREFIX=0` |
+| **`XE_KV_ZEROCOPY_PREFIX=1`** *(Qwen4)* | `0` | Serving `C=2..8` agents sharing a long prefix on single-rank INT8 KV without `--dflash` (`9.45×` lower KV VRAM, `-18.1%` TTFT, `8/8` exact; fails closed with `--dflash`). | `XE_KV_ZEROCOPY_PREFIX=0` |
 | **`XE_MUSE_KV_ZEROCOPY=1`** *(Muse)* | `0` | Serving `C=2..8` shared-prefix Muse sessions on `1×` GPU with BF16 KV and no `--dflash` (`-35.5%` KV VRAM, `-42.5%` TTFT). | `XE_MUSE_KV_ZEROCOPY=0` |
 | **`XE_EMBED_HOST=1`** *(Muse, `#371`)* | `0` *(Muse)* / `1` *(DS/GLM)* | Freeing **`2.50 GiB` VRAM** on Muse EXL3/BF16 checkpoints (especially `16–24 GB` Pro B50/B60) using `2.50 GiB` pinned host RAM (`ndiff = 0`). | `XE_EMBED_HOST=0` |
 | **`XE_QSA_INDEX=crht2b`** *(Qwen4)* | `bf16` | Pushing **`256K–4M` ultra-long context** on one `32 GB` card (`7.53×` smaller QSA index, `20/20` NIAH @ `131K`). | `XE_QSA_INDEX=bf16` |
@@ -96,7 +96,7 @@ Run **`xe-serve quickstart`** or **`xe-serve run --model <dir>`** (`serve --auto
 | Model | Recommended Launch Flags | Key `v0.19.0` Rule |
 |---|---|---|
 | **Qwen4-35B-A3B** (`10–16 GB` B570/B580/B50) | `[XE_HC_G32=0] --moe-cache-slots auto --moe-host-gb 4\|14\|16 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 --mtp-weights <mtp> --mtp-k 2 --kv-quant int8 --no-vision` | Cap `--moe-host-gb 4` on `16 GB` RAM (`14` on `32 GB`, `16` for `4.17` on B50); use `--vision-residency cpu` (`#333`) for zero-VRAM images and `--moe-kv-lend` on mixed-bitrate checkpoints (`#380`). |
-| **Qwen4-35B-A3B** (`24–32 GB` B60/B65/B70) | `--dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2` | Add `XE_KV_ZEROCOPY_PREFIX=1` for `C=2..8` shared-prefix swarms (`-89.4%` KV VRAM); add `XE_QSA_INDEX=crht2b` + `--kv-quant k8v4 --max-seq 1048576` for `1M–4M`. |
+| **Qwen4-35B-A3B** (`24–32 GB` B60/B65/B70) | `--dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2` | For `C=2..8` shared-prefix swarms without `--dflash`, add `XE_KV_ZEROCOPY_PREFIX=1` (`-89.4%` KV VRAM; fails closed with `--dflash`); add `XE_QSA_INDEX=crht2b` + `--kv-quant k8v4 --max-seq 1048576` for `1M–4M`. |
 | **Muse Glimmer 1.5 `30B`** | Single/speculative: `--dflash <drafter> --dflash-k 11 --kv-quant int4 --max-seq 262144` · Multi-user: `--max-concurrent 8..16` | Add `XE_EMBED_HOST=1` (`#371`) on `16–24 GB` EXL3 cards (`-2.50 GiB` VRAM); image prefix cache (`#384`) & `to=self` off-with-tools (`#358`) are automatic; add `XE_MUSE_KV_ZEROCOPY=1` (BF16 KV, no `--dflash`) for `C=2..8` shared-prefix swarms. |
 | **NemotronH / Cascade-3 `30B-A3B`** | Multi-user: `--max-concurrent 8` · Single-user fast: `--dflash <drafter> --dflash-k 7` | `--max-concurrent 8` delivers `361.07 tok/s` (`2.89×`, `8/8` exact); `--dflash` keeps SSM prefix cache ON automatically. |
 | **LiquidAI `LFM3-1.7B` (`#385`)** | `--dflash <lfm3-1.7b-dflash2-dir> --dflash-k 15 --max-seq 32768` | Day-0 BF16 + lossless `DFlash-2` (`182.16 tok/s`, `4.14 GiB` VRAM, `ndiff = 0`). |

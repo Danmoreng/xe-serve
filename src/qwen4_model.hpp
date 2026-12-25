@@ -39,6 +39,7 @@
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_prefix_upload_runs.hpp"
 #include "qwen4_tp_int8.hpp"
+#include "tp_collective.hpp"
 #include "qwen4_step_graph.hpp"
 #include "qwen4_tp_pipeline.hpp"
 #include "qwen4_loop_adapter.hpp"

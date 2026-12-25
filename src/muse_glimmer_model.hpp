@@ -10,6 +10,7 @@
 #include "l0_runtime.hpp"
 #include "muse_glimmer_config.hpp"
 #include "muse_glimmer_vision.hpp"
+#include "muse_tree_spec.hpp"
 #include "sampler.hpp"
 #include "spec_adaptive_backoff.hpp"
 
@@ -68,18 +69,21 @@ struct MuseGlimmerTopKRow {
 };
 
 // Result of one DFlash-2 speculative verification round (with clamp_spec_accepted_tokens + SpecAdaptiveBackoff).
+class MuseSpecPolicy; // src/muse_spec_policy.hpp
+
 struct MuseSpecStepResult {
     int drafted = 0;
     int accepted = 0;
     int bonus = 0;
     int n_commit = 0;
     bool used_draft = false;
+    bool copied = false;      // the drafts are a context copy, no DFlash-2 pass ran
     std::vector<int> emitted; // accepted draft tokens + bonus (clamped at EOS/max_tokens)
 };
 
 class MuseGlimmerModel {
 public:
-    static constexpr int kMaxVerify = 16;
+    static constexpr int kMaxVerify = 32;
     static constexpr int kMaxPrefill = 4096;
 
     MuseGlimmerModel(const std::string& model_dir, const MuseGlimmerOptions& opt);
@@ -133,6 +137,11 @@ public:
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, MuseGlimmerStageState* io,
                       bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows,
                       const MuseGlimmerVisionContext* vision = nullptr);
+    void forward_topk_tree(const MuseTreePlan& plan, int start_pos, MuseGlimmerStageState* io,
+                           std::vector<MuseGlimmerTopKRow>& out_rows);
+    void forward_argmax_tree(const MuseTreePlan& plan, int start_pos, MuseGlimmerStageState* io,
+                             std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
+    void compact_kv_tree(int pos0, const int32_t* path_nodes, int n_commit);
     void read_last_logits_row(int row, float* dst_shard);
 
     // Engine interface convenience helpers (decode_step / decode_verify_block / reset_kv / rollback_kv)
@@ -164,6 +173,15 @@ public:
         }
     };
 
+    // Rows [first, last) of every global-KV layer in host RAM (single slot; the SWA rings are in StagePrefixSnap).
+    struct GlobalKvRows {
+        int first = 0, last = 0;
+        std::unique_ptr<uint8_t[]> data; // buffer after buffer in for_each_global_kv() order
+    };
+    uint64_t global_kv_row_bytes() const; // 0: this KV layout has no linear rows to copy
+    GlobalKvRows read_global_kv_rows(int first, int last);
+    void write_global_kv_rows(const GlobalKvRows& rows, int limit); // only rows below `limit`
+
     StagePrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     StagePrefixSnap capture_slot_prefix_snapshot(int slot);
@@ -180,6 +198,8 @@ public:
     void dflash_reset();
     void dflash_observe_tokens(const int32_t* ids, int n);
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
+    void dflash_ingest_tree_path(int pos0, const int32_t* path_nodes, int n_commit);
+    void post_verify_commit(int pos0, const int32_t* path_nodes, int n_commit, bool do_compact);
     void dflash_ingest_host_taps(int pos0, int n_rows,
                                  const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,
                                  int row_offset = 0);
@@ -189,7 +209,8 @@ public:
     int dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                        const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
                        std::vector<std::vector<int>>* out_q_ids = nullptr,
-                       std::vector<std::vector<float>>* out_q_probs = nullptr);
+                       std::vector<std::vector<float>>* out_q_probs = nullptr,
+                       std::vector<float>* out_conf = nullptr);
     void dflash_propose_shard(int anchor_tok, int anchor_pos, int k,
                               std::vector<MuseGlimmerTopKRow>& out_unary_shards,
                               std::vector<uint16_t>& out_mask_hidden);
@@ -199,7 +220,16 @@ public:
                                std::vector<int32_t>& out_drafts,
                                const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
                                std::vector<std::vector<int>>* out_q_ids = nullptr,
-                               std::vector<std::vector<float>>* out_q_probs = nullptr);
+                               std::vector<std::vector<float>>* out_q_probs = nullptr,
+                       std::vector<float>* out_conf = nullptr);
+    int dflash_finish_tree(int anchor_tok, int anchor_pos, int k_depth, int tree_width,
+                           const std::vector<MuseGlimmerTopKRow>& merged_unary,
+                           const std::vector<uint16_t>& mask_hidden,
+                           const SamplingParams& sp, float tree_temp, bool use_tree_noise,
+                           uint64_t seed_key, MuseTreePlan& out_plan, float tree_slope = 0.0f);
+    int dflash_propose_tree(int anchor_tok, int anchor_pos, int k_depth, int tree_width,
+                            const SamplingParams& sp, float tree_temp, bool use_tree_noise,
+                            uint64_t seed_key, MuseTreePlan& out_plan, float tree_slope = 0.0f);
     std::string dflash_stats() const;
 
     // Multi-GPU PP/TP linking
@@ -277,6 +307,9 @@ public:
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<MuseGlimmerTopKRow>& out_rows);
+    void forward_argmax_tree(const MuseTreePlan& plan, int pos, std::vector<int>& out_toks);
+    void forward_topk_tree(const MuseTreePlan& plan, int pos, std::vector<MuseGlimmerTopKRow>& out_rows);
+    void compact_kv_tree(int pos0, const int32_t* path_nodes, int n_commit);
     void read_last_logits_row(int row, std::vector<float>& out_row);
     void rollback_kv(int keep_pos);
     void rollback(int keep_pos) { rollback_kv(keep_pos); }
@@ -287,17 +320,23 @@ public:
     bool has_dflash() const;
     int dflash_max_k() const;
     void dflash_ingest_committed(int pos0, int n_rows, int row_offset = 0);
+    void dflash_ingest_tree_path(int pos0, const int32_t* path_nodes, int n_commit);
+    void post_verify_commit(int pos0, const int32_t* path_nodes, int n_commit, bool do_compact);
     int dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                        const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
                        std::vector<std::vector<int>>* out_q_ids = nullptr,
-                       std::vector<std::vector<float>>* out_q_probs = nullptr);
+                       std::vector<std::vector<float>>* out_q_probs = nullptr,
+                       std::vector<float>* out_conf = nullptr);
+    int dflash_propose_tree(int anchor_tok, int anchor_pos, int k_depth, int tree_width,
+                            const SamplingParams& sp, float tree_temp, bool use_tree_noise,
+                            uint64_t seed_key, MuseTreePlan& out_plan, float tree_slope = 0.0f);
 
     // Self-contained speculative decode round with SpecAdaptiveBackoff + clamp_spec_accepted_tokens.
     MuseSpecStepResult dflash_spec_step(int anchor_tok, int anchor_pos, int k_cap,
                                         int emitted_so_far, int max_tokens,
                                         bool stop_on_eos, const std::set<int>& eos_ids,
                                         const SamplingParams& sp, Sampler& sampler,
-                                        SpecAdaptiveBackoff& backoff);
+                                        SpecAdaptiveBackoff& backoff, MuseSpecPolicy* policy = nullptr);
 
     const MuseGlimmerConfig& config() const;
     L0Runtime& primary_runtime() { return *runtimes_.at(0); }
@@ -314,6 +353,7 @@ public:
             throw std::logic_error("Muse batching requires a single GPU with multiple slots");
         return *stages_.front();
     }
+    MuseGlimmerModel* single_model() { return (stages_.size() == 1 && !tp_mode_) ? stages_.front().get() : nullptr; }
     int num_stages() const { return (int)stages_.size(); }
     bool tp2() const { return tp_mode_; }
     std::string describe() const;

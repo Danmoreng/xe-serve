@@ -11,6 +11,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_http_boundary_cpu.cpp src/http_server.cpp src/tokenizer.cpp src/structured_output.cpp -lpthread -o /tmp/t_hb
 //   /tmp/t_hb
 #include "../src/http_server.hpp"
+#include "../src/mistral_tool_constraint.hpp"
 #include "../src/model_residency.hpp"
 #include "../src/json_mini.hpp"
 #include "../src/sampler.hpp"
@@ -565,8 +566,11 @@ void test_backend_failure(int port) {
 
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "five failed requests counted");
     g_backend.fail = false;
+    const double succeeded_before = metric(port, "xe_serve_requests_succeeded_total");
     check(status_of(request(port, "/v1/completions", R"({"prompt":"a"})")) == "HTTP/1.1 200 OK", "server still serves");
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
+    check(metric(port, "xe_serve_requests_succeeded_total") == succeeded_before + 1.0,
+          "a successful request counts in xe_serve_requests_succeeded_total");
 }
 
 // --- Anthropic cache_control breakpoints and truthful cache usage ------------------------------------------
@@ -1116,6 +1120,102 @@ void test_http_topk_model_card_inheritance(int port) {
     }
 }
 
+// Mistral v15 control tokens frame whole tool calls on all three APIs.
+void test_mistral_tools(int port, const Tokenizer& tok, bool constrained) {
+    const std::string good = R"([TOOL_CALLS]edit[ARGS]{"edits":[{"x":1}],"path":"fixture"})";
+    const std::string bad = R"([TOOL_CALLS]edit[ARGS]{"edits":[{"x":1,"path":"fixture"})";
+    const struct { const char* path; std::string body; const char* call; const char* error; const char* done; } cases[] = {
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"edit"}}])",
+         R"("tool_calls")", R"("error":{)", "[DONE]"},
+        {"/v1/messages", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,"tools":[{"name":"edit","input_schema":{"type":"object"}}])",
+         R"("tool_use")", "event: error", "event: message_stop"},
+        {"/v1/responses", R"({"input":"hi","tools":[{"type":"function","name":"edit"},{"type":"function","name":"read"}])",
+         R"("function_call")", "event: response.failed", "event: response.completed"},
+    };
+    for (const auto& c : cases) for (bool stream : {false, true}) {
+        const auto send = [&](const std::string& output, const std::string& extra = "", bool controls = true) {
+            {
+                std::lock_guard lock(g_backend.mu);
+                g_backend.script = tok.encode(output, false, controls);
+            }
+            return request_closed(port, c.path, c.body + extra + (stream ? R"(,"stream":true})" : "}"));
+        };
+        const std::string label = std::string("Mistral ") + c.path + (stream ? " SSE" : " plain");
+        const bool responses = std::string_view(c.path) == "/v1/responses";
+        const auto clean = [&](const std::string& r) {
+            return !has(r, "[TOOL_CALLS]") && !has(r, "[ARGS]") && !has(r, "fixture") &&
+                   !has(r, "response.output_text.delta") && !has(r, c.call);
+        };
+        const auto ok = send(good);
+        {
+            std::lock_guard lock(g_backend.mu);
+            const auto& tools = g_backend.last.mistral_tools;
+            check(bool(tools) == constrained && (!tools || !tools->active()),
+                  label + " prepares an idle grammar when enabled", ok);
+        }
+        check(has(status_of(ok), " 200 ") && has(ok, c.call) && has(ok, R"("name":"edit")") && has(ok, "fixture") &&
+                  !has(ok, "[TOOL_CALLS]") && !has(ok, "[ARGS]") && (!stream || has(ok, c.done)),
+              label + " returns a complete edit", ok);
+        const auto failed = send(bad);
+        check(clean(failed) && (stream ? has(status_of(failed), " 200 ") && has(failed, c.error) && !has(failed, c.done) &&
+                                          (!responses || has(failed, R"("code":"invalid_tool_call")"))
+                                        : has(status_of(failed), " 500 ") && has(failed, R"("error")")),
+              label + " rejects an incomplete edit without exposing its body", failed);
+        if (std::string_view(c.path) == "/v1/chat/completions") {
+            const auto part = send(good, R"(,"stop":["CALLS]"])");
+            check(has(status_of(part), " 200 ") && clean(part) && !has(part, "[TOOL_") && has(part, R"("finish_reason":"stop")"),
+                  label + " hides a native opener cut by a stop sequence", part);
+            const auto second = send(good + "[TOOL_CALLS]read", R"(,"stop":["CALLS]read"])");
+            check(clean(second) && !has(second, "[TOOL_") && has(second, R"("finish_reason":"stop")"),
+                  label + " withholds the batch if a stop splits the next opener", second);
+            const auto example = send(good, R"(,"stop":["CALLS]"])", false);
+            check(has(example, "[TOOL_") && !has(example, c.call),
+                  label + " keeps a literal opener fragment before a stop", example);
+        }
+        if (!responses || !stream) continue;
+
+        const std::string embedded = R"({"path":"a[THINK]x[/THINK]b"})";
+        const auto named_text = send(embedded, R"(,"tool_choice":{"type":"function","name":"edit"})", false);
+        check(has(named_text, c.done) && has(named_text, c.call) && has(named_text, json_escape(embedded)),
+              label + " preserves literal reasoning delimiters inside prefilled arguments", named_text);
+        const auto direct_text = send("[TOOL_CALLS]edit[ARGS]" + embedded);
+        check(has(direct_text, c.done) && has(direct_text, c.call) && has(direct_text, json_escape(embedded)),
+              label + " preserves reasoning delimiters after the native opener", direct_text);
+
+        const auto invalid = send(R"([TOOL_CALLS]edit[ARGS]{"path":"fixture","edits":})" + good, R"(,"store":true)");
+        const auto failure = invalid.find("event: response.failed");
+        check(clean(invalid) && failure != std::string::npos && !has(invalid, c.done) &&
+                  invalid.find(R"("store":false)", failure) != std::string::npos &&
+                  invalid.find(R"("code":"invalid_tool_call")", failure) != std::string::npos,
+              label + " rejects a malformed closed object and does not store the response", invalid);
+        const auto forced = send(good.substr(good.find('{')), R"(,"tool_choice":{"type":"function","name":"edit"})");
+        {
+            std::lock_guard lock(g_backend.mu);
+            const auto& tools = g_backend.last.mistral_tools;
+            check(bool(tools) == constrained && (!tools || tools->active()),
+                  label + " named tool prefill starts inside the arguments", forced);
+        }
+        check(has(forced, c.done) && has(forced, c.call) && has(forced, "fixture") && !has(forced, "[ARGS]"),
+              label + " accepts a tool_choice prefix from the template", forced);
+        const auto pair = send(good + "next" + good);
+        const auto first = pair.find("event: response.function_call_arguments.done");
+        const auto between = pair.find("event: response.output_text.delta");
+        const auto last = pair.rfind("event: response.function_call_arguments.done");
+        check(has(pair, c.done) && first < between && between < last && last != std::string::npos,
+              label + " publishes complete calls and intervening text in order", pair);
+        const auto cut = send(good, R"(,"max_output_tokens":)" + std::to_string(tok.encode(good).size() - 1));
+        check(clean(cut) && has(cut, c.done) && has(cut, R"("status":"incomplete")") &&
+                  has(cut, R"("reason":"max_output_tokens")") && !has(cut, c.error),
+              label + " preserves the token limit without exposing a partial edit", cut);
+        const auto mixed = send(good + "[TOOL_CALLS]read");
+        check(clean(mixed) && has(mixed, c.error) && !has(mixed, c.done) && !has(mixed, "response.function_call_arguments"),
+              label + " withholds the first call when the second lacks [ARGS]", mixed);
+        const auto literal = send(good, "", false);
+        check(has(literal, c.done) && has(literal, json_escape(good)) && !has(literal, c.call),
+              label + " keeps the same spelling encoded as ordinary bytes in text", literal);
+    }
+}
+
 // --- NemotronH (nemotron_h / nemotron_h_cascade3): XML tool calling, <think> reasoning, thinking budget ids -------
 // The engine serves one sequence (src/main.cpp); what the HTTP layer decides for both variants is checked here
 // with a byte-level test tokenizer that carries the template's control tokens.
@@ -1546,7 +1646,7 @@ int main() {
     }
 
     {
-        // Byte-level vocabulary (one token per byte character) plus the NemotronH template's control tokens.
+        // Byte-level vocabulary plus the NemotronH and Mistral v15 template tokens.
         const auto dir = std::filesystem::temp_directory_path() / ("xe-http-boundary-nh-" + std::to_string(getpid()));
         std::filesystem::create_directory(dir);
         std::string vocab, added;
@@ -1576,11 +1676,21 @@ int main() {
             added += (added.empty() ? "" : ",") + std::string(R"({"id":)") + std::to_string(*slot) + R"(,"content":")" + name +
                      R"(","special":false})";
         }
+        for (const auto* name : {"<s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+                                 "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"}) {
+            added += R"(,{"id":)" + std::to_string(add_vocab(name)) + R"(,"content":")" + name + R"(","special":true})";
+        }
         std::ofstream(dir / "tokenizer.json") << R"({"added_tokens":[)" << added << R"(],"model":{"type":"BPE","vocab":{)"
                                               << vocab << R"(},"merges":[]}})";
         Tokenizer nh;
         assert(nh.load(dir.string()));
         std::filesystem::remove_all(dir);
+        for (bool enabled : {false, true}) {
+            HttpServerConfig cfg;
+            cfg.model_family = "nemochonk";
+            cfg.constrain_mistral_tools = enabled;
+            with_server(nh, cfg, [&](int port) { test_mistral_tools(port, nh, enabled); });
+        }
         for (bool is_cascade3 : {false, true}) {
             HttpServerConfig cfg;
             cfg.model_family = is_cascade3 ? "nemotron_h_cascade3" : "nemotron_h";
@@ -1838,6 +1948,37 @@ int main() {
         check(has(status_of(request(port, "/v1/completions", omitted)), " 200 "), "omitted x_priority accepted");
         check(last_priority() == 1.0, "omitted x_priority defaults to 1.0", std::to_string(last_priority()));
     });
+
+    // Built-in chat Web UI: public static page at / and /ui, self-contained (no external requests).
+    with_server(tok, HttpServerConfig{}, [](int port) {
+        for (const char* path : {"/", "/ui"}) {
+            Client c(port);
+            c.send(std::string("GET ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            const std::string r = c.response();
+            check(status_of(r) == "HTTP/1.1 200 OK", std::string("GET ") + path + " serves the chat UI");
+            check(header_of(r, "Content-Type") == "text/html; charset=utf-8", "chat UI is text/html", r);
+            check(has(body_of(r), "xe-serve") && has(body_of(r), "/v1/chat/completions"),
+                  "chat UI contains the app shell and API endpoint");
+            check(has(body_of(r), "id=\"topK\"") && has(body_of(r), "Model-card defaults:"),
+                  "chat UI exposes model-card sampling defaults and top-k control");
+            check(has(body_of(r), "liveStatus") && has(body_of(r), "first token"),
+                  "chat UI reports live streaming TTFT/tok-s then final stats");
+            check(!has(body_of(r), "https://") && !has(body_of(r), "http://"),
+                  "chat UI makes no external requests");
+        }
+    });
+    {
+        HttpServerConfig auth_cfg;
+        auth_cfg.api_key = "secret-key";
+        with_server(tok, auth_cfg, [](int port) {
+            Client ui(port);
+            ui.send("GET /ui HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            check(status_of(ui.response()) == "HTTP/1.1 200 OK", "GET /ui stays reachable with api-key (page asks for key)");
+            Client models(port);
+            models.send("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            check(status_of(models.response()) == "HTTP/1.1 401 Unauthorized", "GET /v1/models still requires the API key");
+        });
+    }
 
     if (g_failures) {
         std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);

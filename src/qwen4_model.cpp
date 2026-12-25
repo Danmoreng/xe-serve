@@ -4272,6 +4272,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     if (moe_opt_.enabled && max_decode_batch_ * cfg_.top_k > MoeDecodePlan::kMaxPairs)
         max_decode_batch_ = std::max(1, MoeDecodePlan::kMaxPairs / cfg_.top_k);
     step_decode_rows_ = max_decode_batch_;
+    if (!tp_size_supported(tp_size_)) {
+        throw std::runtime_error("Fail-closed: --tp " + std::to_string(tp_size_) +
+                                 " is unsupported: supported sizes are 1, 2 and 4");
+    }
     if (tp_size_ < 1 || tp_rank_ < 0 || tp_rank_ >= tp_size_ ||
         (cfg_.gdn_num_k_heads % tp_size_) != 0 || (cfg_.gdn_num_v_heads % tp_size_) != 0 ||
         (cfg_.num_heads % tp_size_) != 0) {
@@ -5198,16 +5202,17 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     }
     if (tp_size_ > 1) {
         tp_slot_stride_ = M * H;
-        d_tp_recv_       = l0_.alloc_device_peer((size_t)2 * tp_size_ * tp_slot_stride_ * 2, 64);
-        d_tp_flags_      = l0_.alloc_device_peer((size_t)tp_size_ * sizeof(uint32_t), 64);
+        const auto tp_lay = tp_collective_layout(tp_size_, tp_slot_stride_, max_batch_, cfg_.hc_dim());
+        d_tp_recv_       = l0_.alloc_device_peer((size_t)tp_lay.recv_host_bytes, 64);
+        d_tp_flags_      = l0_.alloc_device_peer((size_t)tp_lay.device_flag_words * sizeof(uint32_t), 64);
         d_tp_epoch_      = l0_.alloc_device(kTpEpochBytes, 64);
         d_tp_err_        = l0_.alloc_host(64, 64);
-        d_tp_peer_bufs_  = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
-        d_tp_peer_flags_ = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
-        d_tp_peer_mixed_ = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
-        d_tp_peer_state_ = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
-        l0_.memset_zero(d_tp_recv_, (size_t)2 * tp_size_ * tp_slot_stride_ * 2);
-        l0_.memset_zero(d_tp_flags_, (size_t)tp_size_ * sizeof(uint32_t));
+        d_tp_peer_bufs_  = l0_.alloc_device((size_t)tp_lay.device_flag_words * sizeof(uint64_t), 64);
+        d_tp_peer_flags_ = l0_.alloc_device((size_t)tp_lay.device_flag_words * sizeof(uint64_t), 64);
+        d_tp_peer_mixed_ = l0_.alloc_device((size_t)tp_lay.device_flag_words * sizeof(uint64_t), 64);
+        d_tp_peer_state_ = l0_.alloc_device((size_t)tp_lay.device_flag_words * sizeof(uint64_t), 64);
+        l0_.memset_zero(d_tp_recv_, (size_t)tp_lay.recv_host_bytes);
+        l0_.memset_zero(d_tp_flags_, (size_t)tp_lay.device_flag_words * sizeof(uint32_t));
         l0_.memset_zero(d_tp_epoch_, kTpEpochBytes);
         std::memset(d_tp_err_, 0, 64);
     }
@@ -5476,6 +5481,13 @@ void Qwen4Engine::alloc_scratch_and_kv() {
                 any_multi_part_exl3 = true;
                 break;
             }
+        }
+        // The MTP layer stays EXL3 while the dense spine may be i8_had128, so its multi-part q/k/v and
+        // gate/up projections need the same staging buffer at M > 1.
+        if (!any_multi_part_exl3 && cfg_.has_mtp) {
+            any_multi_part_exl3 =
+                (mtp_layer_.qkv_gate_proj.is_exl3 && mtp_layer_.qkv_gate_proj.exl3_parts.size() > 1) ||
+                (mtp_layer_.sh_gate_up.is_exl3 && mtp_layer_.sh_gate_up.exl3_parts.size() > 1);
         }
         exl3_a_f16_elems_ = a_f16_elems;
         exl3_sx_elems_   = sx_elems;
@@ -7220,14 +7232,32 @@ static std::string q4_ts_projection(const std::vector<Q4LayerWeights>& layers, c
 
 void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot, bool exact_m1,
                                 void* pre_xi8, void* pre_sx) {
-    if (lin.is_exl3) {
-        const size_t begin = l0_.ts_cursor_;
-        launch_exl3_linear(lin, x, out, M, exact_m1, /*a_f16_ready=*/(x_prerot != nullptr && x_prerot == d_exl3_a_f16_));
-        if (M == 1 && l0_.ts_mbu_active()) {
-            size_t bytes = 0;
-            for (const auto& p : lin.exl3_parts) bytes += exl3_weight_bytes(p.K, p.N, p.bits2);
-            l0_.ts_mbu_.push_back({begin, l0_.ts_cursor_, q4_ts_projection(layers_, lin) + ".exl3", bytes});
+    // One TS-MBU range per M = 1 linear launch, covering EXL3, checkpoint INT8 tiers, XeBit4,
+    // XeBit3 and BF16 alike, measured from the same cursor boundaries so the range includes
+    // every launch of the selected format (including fused rotation/quantize kernels).
+    const bool ts_track = (M == 1 && l0_.ts_mbu_active());
+    const size_t ts_begin = l0_.ts_cursor_;
+    auto ts_finish = [&]() {
+        if (!ts_track) return;
+        size_t bytes = 0;
+        std::string name = q4_ts_projection(layers_, lin);
+        if (lin.is_exl3) {
+            bytes = exl3_parts_bytes(lin.exl3_parts);
+            name += ".exl3";
+        } else if (q4_is_i8_tier(lin)) {
+            const bool had = lin.had_block != 0;
+            bytes = size_t(lin.N) * (size_t(lin.K) + sizeof(float) * (had ? 1 : lin.K / 128)) +
+                    (had && !x_prerot ? (size_t)lin.K : 0);
+            name += had ? ".int8_had128" : ".int8_g128";
+        } else {
+            bytes = packed_linear_bytes(lin);
+            name += lin.bits == 16 ? ".bf16" : lin.bits == 3 ? ".xebit3" : lin.bits == 8 ? ".int8" : ".xebit4";
         }
+        l0_.ts_mbu_.push_back({ts_begin, l0_.ts_cursor_, std::move(name), bytes});
+    };
+    auto body = [&]() {
+    if (lin.is_exl3) {
+        launch_exl3_linear(lin, x, out, M, exact_m1, /*a_f16_ready=*/(x_prerot != nullptr && x_prerot == d_exl3_a_f16_));
         return;
     }
     if (M > sx_rows_) {
@@ -7235,15 +7265,7 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
                                  " exceeds activation-scale scratch rows " + std::to_string(sx_rows_));
     }
     if (q4_is_i8_tier(lin)) {
-        const size_t begin = l0_.ts_cursor_;
         launch_i8_tier_linear(lin, x, out, M, x_prerot, pre_xi8, pre_sx);
-        if (M == 1 && l0_.ts_mbu_active()) {
-            const bool had = lin.had_block != 0;
-            const size_t bytes = size_t(lin.N) * (lin.K + sizeof(float) * (had ? 1 : lin.K / 128))
-                               + (had && !x_prerot ? lin.K : 0);
-            l0_.ts_mbu_.push_back({begin, l0_.ts_cursor_, q4_ts_projection(layers_, lin) +
-                                   (had ? ".int8_had128" : ".int8_g128"), bytes});
-        }
         return;
     }
     if (exact_m1 && M > kMaxSingleVerifyM) {
@@ -7431,6 +7453,9 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
     int dump0 = 0;
     l0_.launch(k, (uint32_t)((lin.N + wg_n * 16 - 1) / (wg_n * 16)), (uint32_t)((M + sg_m - 1) / sg_m), 1, lx, 1, 1,
                xi8_in, lin.q_pack, lin.u_pack, sx_in, lin.d_row, lin.bias_corr, out, d_ci32_dummy_, M, lin.N, lin.K, dump0);
+    };
+    body();
+    ts_finish();
 }
 
 // W8A16 INT8 tier dense projection (int8_g128 / int8_had128). Activations stay BF16 end to end.
@@ -15128,6 +15153,7 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
     const bool shadow_draft_ok = use_shadow_draft && has_shadow_lm_head_ && M >= 1 && M <= kQ4ExactVerifyRows;
     int eff_V = shadow_draft_ok ? lm_head_draft_.N : vocab_local_;
     if (tp_size_ > 1 && !use_shadow_draft) compute_topk = true;
+    const size_t head_begin = l0_.ts_cursor_;
     if (shadow_draft_ok) {
         eff_V = lm_head_draft_.N; // Slim 65,536 (or full 248,320) lossless XeBit4 shadow draft head!
         launch_linear(lm_head_draft_, h_final, d_draft_logits_bf16_, M, nullptr, M > 8);
@@ -15206,6 +15232,19 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
                    d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
+    }
+    // TS-MBU for every non-EXL3 lm_head (BF16, runtime INT8, shadow draft head). EXL3 records its own
+    // range inside launch_exl3_lm_head_logits (also used directly by the DFlash-2 drafter).
+    if (!(lm_head_exl3_.is_exl3 && !shadow_draft_ok) && !shadow_draft_ok) {
+        if (M == 1 && l0_.ts_mbu_active()) {
+            const size_t bytes = use_int8_lmh_
+                ? size_t(eff_V) * (size_t(cfg_.hidden_size) + sizeof(float))
+                : size_t(eff_V) * (size_t)cfg_.hidden_size * 2;
+            l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, use_int8_lmh_ ? "lm_head.int8" : "lm_head.bf16", bytes});
+        }
+    } else if (shadow_draft_ok && M == 1 && l0_.ts_mbu_active()) {
+        l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, "lm_head_draft",
+                               packed_linear_bytes(lm_head_draft_)});
     }
     // Short draft heads (shadow head, EXL3 prefix) propose from the base head. Verification always adds the LoRA delta.
     const bool exl3_prefix_draft = use_shadow_draft && exl3_draft_cols_ > 0;
@@ -16558,6 +16597,11 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
 }
 
 void Qwen4Engine::enable_dflash_taps(const std::vector<int>& target_layer_ids) {
+    if (kv_zc_enabled_ && !kv_host_stream_) {
+        throw std::runtime_error(
+            "Fail-closed: XE_KV_ZEROCOPY_PREFIX=1 is not compatible with --dflash "
+            "(unset XE_KV_ZEROCOPY_PREFIX or omit --dflash)");
+    }
     if (dflash_taps_ != nullptr) throw std::runtime_error("DFlash taps are already enabled");
     // Step graphs recorded before this call hold no tap copies: refuse rather than replay them.
     bool recorded = !graph_step_.empty() || !graph_offload_replay_.empty();
@@ -17083,6 +17127,7 @@ void Qwen4Engine::prefill_chunk_layer_slice(const int* tok_ids, const int* posit
         const int pos_max = positions[M - 1];
         if (pos_max >= max_seq_) throw std::runtime_error("Position exceeds max_seq");
         ensure_prefill_slice_stash();
+        if (kv_zc_enabled_) zc_prepare_slot_write(active_slot_, positions[0], pos_max + 1);
         ensure_slot_kv_capacity(active_slot_, pos_max + 1);
         invalidate_prefill_prefetch();
         eval_prefill_rows_ = 0;
@@ -18038,8 +18083,9 @@ void Qwen4Engine::setup_tp_peers(const std::vector<void*>& peer_recv_ptrs,
     const char* pf_env = std::getenv("XE_TP_P2P_POSTED_FLAG");
     tp_p2p_posted_flag_ = (pf_env != nullptr && *pf_env != '\0') ? (std::atoi(pf_env) != 0 ? 1 : 0) : 1;
     tp_ar_small_1wg_    = env_on("XE_TP_AR_SMALL_1WG") || k_tp_ar_small_rows_ == nullptr;
-    size_t recv_bytes  = (size_t)2 * tp_size_ * tp_slot_stride_ * 2;
-    size_t flag_bytes  = (size_t)tp_size_ * sizeof(uint32_t);
+    const auto tp_lay = tp_collective_layout(tp_size_, tp_slot_stride_, max_batch_, cfg_.hc_dim());
+    size_t recv_bytes  = (size_t)tp_lay.recv_host_bytes;
+    size_t flag_bytes  = (size_t)tp_lay.device_flag_words * sizeof(uint32_t);
     size_t mixed_bytes = (size_t)tp_slot_stride_ * 2;
     size_t state_bytes = (size_t)tp_slot_stride_ * 4 * 2;
     std::vector<uint64_t> rb(tp_size_), fb(tp_size_), mb(tp_size_), sb(tp_size_);
@@ -18522,6 +18568,9 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                            int max_decode_batch)
     : tp_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
     if (tp_size_ < 1) throw std::runtime_error("Qwen4TPGroup requires >= 1 device");
+    if (!tp_size_supported(tp_size_)) {
+        throw std::runtime_error("Fail-closed: Qwen4TPGroup supports --tp 1, 2 or 4 (got " + std::to_string(tp_size_) + ")");
+    }
     try {
         l0s_.resize(tp_size_);
         for (int r = 0; r < tp_size_; ++r) {
@@ -18831,11 +18880,11 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                     ranks_[r]->setup_tp_peers(rbufs, fbufs, mbufs, sbufs, true);
                 }
             } else {
-                const int slot_stride = ranks_[0]->tp_slot_stride_;
-                tp_ag_stride_ = ranks_[0]->max_batch_ * cfg_.hc_dim();
-                const size_t recv_bytes = (size_t)2 * (size_t)tp_size_ * (size_t)slot_stride * 2u;
-                h_tp_flags_bytes_       = (size_t)tp_size_ * 64u * 32u * sizeof(uint32_t);
-                const size_t ag_bytes   = (size_t)2 * (size_t)tp_ag_stride_ * 2u;
+                const auto tp_lay = tp_collective_layout(tp_size_, ranks_[0]->tp_slot_stride_, ranks_[0]->max_batch_, cfg_.hc_dim());
+                tp_ag_stride_ = (int)tp_lay.ag_stride_elems;
+                const size_t recv_bytes = (size_t)tp_lay.recv_host_bytes;
+                h_tp_flags_bytes_       = (size_t)tp_lay.host_flags_bytes;
+                const size_t ag_bytes   = (size_t)tp_lay.ag_host_bytes;
                 h_tp_recv_  = l0s_[0]->alloc_host_wc(recv_bytes, 64);
                 h_tp_flags_ = l0s_[0]->alloc_host_wc(h_tp_flags_bytes_, 64);
                 h_tp_ag_    = l0s_[0]->alloc_host_wc(ag_bytes, 64);
@@ -18986,6 +19035,7 @@ void Qwen4TPGroup::teardown() noexcept {
 }
 
 void Qwen4TPGroup::attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth) {
+    tp_require_feature(tp_size_, TpFeature::LoopAdapter);
     if (loop_depth <= 1) return;
     clear_overlap_graphs(true);
     for (auto& rk : ranks_) rk->attach_loop_adapter(kernel_dir, loop_dir, loop_depth);

@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <mutex>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -151,6 +153,59 @@ inline bool nc_row_certified(const Row& row, float min_p, float temperature, int
     return false;
 }
 
+// The gather of a shared step keeps the logits within 8 of the best one. With Top-K and no Min-P a confident row holds
+// fewer than top_k of them and is not certified, which costs a read of its full logits. These rows gather again, wider,
+// from the logits still on the GPU.
+inline constexpr float kNcWiderGathers[] = {16.f, 32.f};
+
+// Whether sampling the certified candidates draws the same token as the full logits. Sampler::build_dist keeps token-ID
+// order when Top-P is off and no more than top_k tokens pass the cutoff; sample_from_topk always sorts by weight.
+template<class Row>
+inline bool nc_topk_draw_matches_full(const Row& row, float min_p, float temperature, float top_p, int top_k) {
+    if (top_p < 1.f) return true;
+    float mx = -INFINITY;
+    for (int i = 0; i < row.count; ++i) if (std::isfinite(row.val[i])) mx = std::max(mx, row.val[i]);
+    const float cutoff = mx - 30.f * temperature;
+    const float threshold = min_p > 0.f ? std::max(cutoff, mx + temperature * std::log(min_p)) : cutoff;
+    int pass = 0;
+    for (int i = 0; i < row.count; ++i) pass += std::isfinite(row.val[i]) && row.val[i] > threshold;
+    return pass > top_k;
+}
+
+struct NcRowSampling {
+    float min_p = 0.f, temperature = 1.f, top_p = 1.f;
+    int top_k = 0;  // 0: never gathers again
+};
+
+// Replaces the rows of a finished step that Top-K could not certify. `gather(width, wide)` returns every row of the step
+// for a wider window, merged over the ranks. A row that still does not qualify is left as it was, for the full read.
+template<class Row, class Gather>
+inline int nc_widen_topk_rows(std::vector<Row>& rows, const std::vector<NcRowSampling>& how, int capacity, Gather gather) {
+    if (rows.size() != how.size()) throw std::logic_error("nemochonk: one sampling entry per shared row");
+    std::vector<size_t> open;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& h = how[i];
+        if (h.top_k > 0 && h.top_k < capacity && h.temperature > 0.f &&
+            !nc_row_certified(rows[i], h.min_p, h.temperature, h.top_k)) open.push_back(i);
+    }
+    int passes = 0;
+    std::vector<Row> wide;
+    for (const float width : kNcWiderGathers) {
+        if (open.empty()) break;
+        gather(width, wide);
+        if (wide.size() != rows.size()) throw std::logic_error("nemochonk: wrong number of gathered rows");
+        ++passes;
+        std::erase_if(open, [&](size_t i) {
+            const auto& h = how[i];
+            if (!nc_row_certified(wide[i], h.min_p, h.temperature, h.top_k) ||
+                !nc_topk_draw_matches_full(wide[i], h.min_p, h.temperature, h.top_p, h.top_k)) return false;
+            rows[i] = wide[i];
+            return true;
+        });
+    }
+    return passes;
+}
+
 // A request owns its pending row and optional bonus row. Capture full logits
 // by global batch index while the engine is still held. The next step can
 // overwrite the device buffer before this writer gets to sample its rows.
@@ -158,7 +213,7 @@ template<class Row>
 struct NcStepOutput {
     std::array<Row, 2> rows;
     std::array<std::vector<float>, 2> full;
-    float min_p = 0.0f, temperature = 1.0f;
+    float min_p = 0.0f, temperature = 1.0f, top_p = 1.0f;
     int top_k = 0;
     int shared = 0, draft_rows = 0, fallbacks = 0;
 
@@ -237,7 +292,6 @@ struct NcSlotsConfig {
     int block_begin = 0;
     int block_end = 0;
     int num_blocks = 0;
-    bool exl3 = false;
 };
 
 // Empty when the engine may hold several slots with this layout; otherwise the reason (fail-closed).
@@ -247,13 +301,15 @@ inline std::string nc_slots_config_error(const NcSlotsConfig& c) {
     if (c.block_begin != 0 || c.block_end != c.num_blocks) return "NemoChonk: several slots do not run with --pp";
     if (c.ep_size > 1) return "NemoChonk: several slots do not run with --ep";
     if (c.tp_size > 2) return "NemoChonk: several slots run on one GPU or --tp 2";
-    if (c.exl3 && c.tp_size > 1) return "NemoChonk: several slots on an EXL3 checkpoint need one GPU";
+    // EXL3 on --tp 2 (vocab-sharded head, experts e % 2 == rank in each rank's tier) runs a shared step through the
+    // per-row kernels of its serial decode: grouped EXL3 expert decode with 1..4 tokens per expert, the per-row
+    // cross-rank expert sum and the EXL3 head (tests/test_nemochonk_exl3_rowinv_ocl_cpu.cpp).
     return {};
 }
 
 // What a slot-mode load should lower when the memory does not fit.
 inline constexpr const char* kNcSlotsFitHint =
-    "lower --max-seq, XE_NC_KV_POOL_TOKENS, --max-concurrent or --prefill-chunk, or use --mtp-k 0";
+    "lower --max-seq, XE_NC_KV_POOL_TOKENS, --max-concurrent or --prefill-chunk / XE_NC_PREFILL_CHUNK, or use --mtp-k 0";
 
 // Checked once the expert tier is decided: the streamed (3-tier) expert path is validated only for EXL3.
 inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_active, double need_gib = 0.0,
@@ -302,12 +358,26 @@ inline int nc_env_prefill_chunk() {
     return 0;
 }
 
+// --tp 2 collectives of more than 32 rows (prompt chunks) through P2P: INT8 (lossy, half the bytes) or BF16, which adds
+// in the same order and precision as the host relay (XE_TP_NO_P2P=1), so both transports give the same bits.
+// XE_NC_TP_I8_AR (0/off or anything else) wins; then --tp-collective-dtype (opt: 1 int8, 0 bf16); not given: INT8.
+inline bool nc_tp_i8_collectives(const char* env, int opt) {
+    if (env != nullptr && *env) {
+        const std::string v(env);
+        return v != "0" && v != "off";
+    }
+    return opt != 0;
+}
+
 // Rows the forward scratch must hold from load on with several slots, so that no request allocates device memory:
 // a prefill chunk, an MTP catch-up of `mtp_catchup_rows` hidden states, or a shared / verify step of `step_rows`.
-inline int nc_slot_scratch_rows(int prefill_step, int mtp_catchup_rows, int step_rows) {
+// With the wide sweep enabled (`wide_sweep`, see nc_wide_sweep_enabled) the wide prefill runs strips of kNcWideStrip
+// rows whatever the prefill chunk, so the frozen scratch holds at least that many rows.
+inline int nc_slot_scratch_rows(int prefill_step, int mtp_catchup_rows, int step_rows, bool wide_sweep = false) {
     int r = prefill_step;
     if (mtp_catchup_rows > r) r = mtp_catchup_rows;
     if (step_rows > r) r = step_rows;
+    if (wide_sweep && kNcWideStrip > r) r = kNcWideStrip;
     return r;
 }
 
@@ -382,6 +452,61 @@ inline uint64_t nc_kv_pool_bytes(uint64_t pool_tokens, const NcKvLayout& l, int 
 inline uint64_t nc_kv_slot_pages(const NcKvLayout& l, int tokens, uint64_t page) {
     return (l.bytes_for(tokens) + page - 1) / page;
 }
+
+// How the wide sweep adds the experts of a token. Atomic: float atomics, the bits follow the GPU's scheduling. Ordered:
+// router order, exact (EXL3 with every expert of a layer on one rank). None: no reduction exists (EXL3 across ranks).
+enum class NcWideReduce { Atomic, Ordered, None };
+
+// Whether a stage may run the 1-sweep wide 3-tier prefill at all. The sweep reads every expert once across up to 32K
+// tokens, which pays when experts stream from RAM or disk (`all_vram` false: EXL3 has not loaded every local expert in
+// VRAM; the non-EXL3 pool always loads on demand). With atomic sums a request's logits depend on what else runs, so a
+// shared batch is no longer the serial run row by row: that sweep runs only with one slot. The ordered one runs with any
+// number of slots. Otherwise the chunked prefill runs (fixed reduction order, exact). XE_NC_WIDE_PREFILL=1 (`env_force`)
+// runs an existing sweep anyway; XE_NC_NO_WIDE_PREFILL=1 (`env_off`) never runs it. A stage with the sweep disabled
+// keeps no scratch for it (its phase arena and second stream buffer).
+inline bool nc_wide_sweep_enabled(bool tier_active, bool all_vram, int slots, bool env_off, bool env_force,
+                                  NcWideReduce reduce = NcWideReduce::Atomic) {
+    if (!tier_active || env_off || reduce == NcWideReduce::None) return false;
+    if (env_force) return true;
+    return !all_vram && (slots <= 1 || reduce == NcWideReduce::Ordered);
+}
+
+// Whether a prompt runs the wide sweep: every stage has it enabled (one decision for every rank), no pure --ep, more
+// than one strip left, and `scratch_rows`, the smallest scratch any rank froze at load (0: none frozen, the scratch
+// grows on demand), holds a whole strip.
+inline bool nc_use_wide_prefill(bool every_stage_enabled, bool ep_mode, int rem_toks, int scratch_rows = 0) {
+    if (!every_stage_enabled || ep_mode || rem_toks <= kNcWideStrip) return false;
+    return scratch_rows == 0 || scratch_rows >= kNcWideStrip;
+}
+
+// Cancellation of a forward that two ranks run in parallel. Both must leave at the same block: if each asked the client's
+// state itself, one could stop just before the other sees the cancel, and the other would wait in its next collective
+// for ever. The first rank to reach check number n asks; the other takes that answer, so both ranks must make the same
+// checks in the same order.
+class NcRankAbort {
+public:
+    // Empty when there is nothing to ask, like the callback it wraps.
+    explicit NcRankAbort(const std::function<bool()>& ask) : ask_(ask) {
+        if (!ask_) return;
+        for (int r = 0; r < 2; ++r) rank_[r] = [this, r] { return check(r); };
+    }
+    NcRankAbort(const NcRankAbort&) = delete;
+    NcRankAbort& operator=(const NcRankAbort&) = delete;
+    const std::function<bool()>* rank(int r) const { return &rank_[r]; }
+
+private:
+    bool check(int r) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t n = next_[r]++;
+        if (n == answers_.size()) answers_.push_back(ask_());
+        return answers_[n];
+    }
+    const std::function<bool()>& ask_;
+    std::function<bool()> rank_[2];
+    std::mutex mu_;
+    std::vector<bool> answers_;
+    size_t next_[2] = {0, 0};
+};
 
 // Grows the KV memory of one slot on every rank before a parallel forward. `fits(rank)` maps the memory on that rank
 // (each rank must try, so no short-circuit), `make_room()` frees an idle slot on every rank and returns false when

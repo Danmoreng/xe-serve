@@ -31,8 +31,16 @@ inline constexpr int kExl3DpWgThreads  = 16 * kExl3DpSgM * kExl3DpSgN;
 inline constexpr int kExl3DpStripAlign = 128;                   // strips are whole H128 groups
 inline constexpr int kExl3DpBlocksPerItem = 2;                  // 128-K blocks decoded per sub-group in the strip kernels
 inline constexpr int kExl3DpCores      = 32;                    // Xe cores of an Arc Pro B70 (default wave size; the loader reads the real count)
-// A 24 MiB L2 (B70) holds the strip plus the streamed activation tiles; 12 MiB was the best measured strip size.
+// MoE expert-slab cache budget (GLM-5.3 / DeepSeek grouped expert strips). Kept at the originally measured 12 MiB;
+// the dense-projection strip planner uses kExl3DpStripBytesMax below.
 inline constexpr size_t kExl3DpStripBytes = 12u << 20;
+
+// Dense strip scratch ceiling. Silicon measurement (1x Intel Arc Pro B70, Qwen3.8-27B EXL3 prefill, n=3 alternating
+// medians, ndiff = 0 greedy): production strip launches pipeline back-to-back on the in-order queue, so per-launch
+// wave geometry barely matters end-to-end, but fewer and wider strips amortize the per-strip dequant and launch
+// overheads — a 40 MiB byte-cap-only budget beats the residency-derived 12 MiB one by +1.0% prefill tok/s while
+// narrower geometries are flat. The cap exists to bound the scratch allocation.
+inline constexpr size_t kExl3DpStripBytesMax = 40u << 20;
 
 inline constexpr size_t exl3_dp_default_max_strip_bytes(uint32_t device_id, size_t l2_cache_bytes) noexcept {
     if (!l2_cache_bytes) {
@@ -42,9 +50,12 @@ inline constexpr size_t exl3_dp_default_max_strip_bytes(uint32_t device_id, size
         switch (device_id) {
             case 0xE212: return 2u << 20;  // B50
             case 0xE20B: case 0xE20C: case 0xE211: return 9u << 20;  // B570/B580/B60
-            default: return kExl3DpStripBytes;  // B65/B70 or unknown
+            default: return kExl3DpStripBytesMax;  // B65/B70 or unknown
         }
     }
+    // Wave-filling strips are silicon-verified on the 24 MiB L2 workstation cards; smaller SKUs keep the
+    // residency-conservative half-L2 cap until measured.
+    if (l2_cache_bytes >= (22u << 20)) return kExl3DpStripBytesMax;
     return std::min(kExl3DpStripBytes, l2_cache_bytes / 2);
 }
 enum class Exl3DpPath { Legacy = 0, StripInt8 = 1, StripFp16 = 2, StripInt4 = 3 };
@@ -56,6 +67,12 @@ enum class Exl3DpPath { Legacy = 0, StripInt8 = 1, StripFp16 = 2, StripInt4 = 3 
 inline constexpr int kExl3DpMinRowsInt4 = 256;
 inline constexpr int kExl3DpMinRowsInt8 = 256;
 inline constexpr int kExl3DpMinRowsFp16 = 1536;
+// INT8 on 16 Xe cores (Arc Pro B50, Muse Glimmer 30B EXL3 4.0 bpw): 120 rows 277 -> 303 ms, 146 rows 379 -> 344 ms,
+// 172 rows 414 -> 356 ms. The per-tile kernels step up at every 128 rows, so the strips start right after the first step.
+inline constexpr int kExl3DpMinRowsInt8Small = 129;
+inline constexpr int exl3_dp_min_rows_i8(int cores) noexcept {
+    return cores <= 16 ? kExl3DpMinRowsInt8Small : kExl3DpMinRowsInt8;
+}
 
 // Optimal 65536-state EXL3 MUL1 -> signed INT4 bridge constants (exact match with kernels/exl3_dense_prefill_l2.cl).
 inline constexpr float kExl3I4ScaleF32    = 0.311207248f;
@@ -114,7 +131,8 @@ inline constexpr int exl3_dp_min_rows(Exl3DpPath p) noexcept {
 }
 
 inline constexpr Exl3DpPath exl3_dp_choose(Exl3PrefillDtype policy, bool auto_int8, int bits2, int M, int N, int K,
-                                           bool is_lm_head = false) noexcept {
+                                           bool is_lm_head = false,
+                                           int min_rows_i8 = kExl3DpMinRowsInt8) noexcept {
     if (is_lm_head || !exl3_dp_shape_ok(N, K) || !exl3_valid_bits2(bits2)) return Exl3DpPath::Legacy;
     const bool i8_ok = bits2 <= 10;
     Exl3DpPath path = Exl3DpPath::StripFp16;
@@ -124,7 +142,8 @@ inline constexpr Exl3DpPath exl3_dp_choose(Exl3PrefillDtype policy, bool auto_in
         case Exl3PrefillDtype::Int4: if (i8_ok) path = Exl3DpPath::StripInt4; break;
         case Exl3PrefillDtype::Auto: if (auto_int8 && i8_ok) path = Exl3DpPath::StripInt8; break;
     }
-    return M >= exl3_dp_min_rows(path) ? path : Exl3DpPath::Legacy;
+    const int min_rows = path == Exl3DpPath::StripInt8 ? min_rows_i8 : exl3_dp_min_rows(path);
+    return M >= min_rows ? path : Exl3DpPath::Legacy;
 }
 
 // Opt-in selector unlocking StripInt4 (0.5 B/wt, 734 TOPS K=64 INT4xINT4 DPAS) while leaving Auto unchanged
@@ -167,14 +186,14 @@ inline constexpr int exl3_dp_strip_waves(int wg_cols, int wg_rows, int cores) no
 // with the fewest GEMM waves for M rows, and among those the fewest strips: on 32 cores a 2048-row chunk lands on multiples
 // of 512 columns (4 work-group columns x 8 row tiles = 32 work-groups = exactly one wave). Requires exl3_dp_shape_ok(N, K).
 inline constexpr Exl3DpStripPlan exl3_dp_plan_strips(int N, int K, Exl3DpPath path, int M = 2048, int cores = kExl3DpCores,
-                                                     size_t max_bytes = kExl3DpStripBytes) noexcept {
+                                                     size_t max_bytes = kExl3DpStripBytesMax) noexcept {
     Exl3DpStripPlan plan;
     if (path == Exl3DpPath::Legacy || !exl3_dp_shape_ok(N, K) || M < 1 || cores < 1) return plan;
     const size_t per_col = exl3_dp_bytes_per_col(K, path);
     int groups = N / kExl3DpStripAlign;
+    const int wg_rows = (M + kExl3DpWgTileM - 1) / kExl3DpWgTileM;
     // One H128 group is indivisible even if it exceeds the cache target.
     const int cap = static_cast<int>(std::clamp<size_t>(max_bytes / per_col / kExl3DpStripAlign, 1, groups));
-    const int wg_rows = (M + kExl3DpWgTileM - 1) / kExl3DpWgTileM;
     constexpr int kColsPerGroup = kExl3DpStripAlign / kExl3DpWgTileN;  // work-group columns per 128-column group (1)
     int best_c = cap, best_waves = 0, best_strips = 0;
     for (int c = cap; c >= 1; --c) {
@@ -194,7 +213,7 @@ inline constexpr Exl3DpStripPlan exl3_dp_plan_strips(int N, int K, Exl3DpPath pa
 }
 
 // Scratch the strip engine needs per engine: the widest strip over both dtypes at the default cap.
-inline constexpr size_t exl3_dp_scratch_bytes() noexcept { return kExl3DpStripBytes + 4096; }
+inline constexpr size_t exl3_dp_scratch_bytes() noexcept { return kExl3DpStripBytesMax + 4096; }
 
 // Index of a bitrate in the 6 INT8 strip kernels (b4, b5, b6, b7, b8, b10); -1 when INT8 strips do not exist for it.
 inline constexpr int exl3_dp_i8_slot(int bits2) noexcept { return exl3_i8_bits2_index(bits2); }

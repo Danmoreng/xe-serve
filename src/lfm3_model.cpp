@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -313,6 +314,7 @@ void Lfm3Engine::reset_state() {
     l0_.sync();
     imm_dirty_ = false;
     graph_topk64_valid_ = false;
+    graph_topk64_rows_ = 0;
     if (drafter_) drafter_->reset_state();
 }
 
@@ -327,6 +329,17 @@ void Lfm3Engine::enable_aux_taps(const std::vector<int>& layer_ids) {
 }
 
 void Lfm3Engine::launch_dense_linear(const Lfm3Linear& lin, void* x, void* out, int M) {
+    static const bool m16_fast = [] {
+        const char* v = std::getenv("XE_LFM3_M16_FAST");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (M <= 16 && m16_fast) {
+        // 64N x 128-thread XMX tile: 2x the active work-groups/threads of the 128N x 64-thread PLE tile for
+        // M <= 16 decode/verify, same k-ascending BF16 DPAS order (M-invariant across M=1..16).
+        l0_.launch(k_bf16_gemm_fast_, (uint32_t)((lin.N + 63) / 64), (uint32_t)((M + 63) / 64), 1,
+                   128u, 1, 1, x, lin.bf16_w, out, M, lin.N, lin.K);
+        return;
+    }
     if (M <= 16) {
         // One XMX reduction shape for every serial/verify row count: this is the M-invariance contract.
         l0_.launch(k_linear_m16_, (uint32_t)((lin.N + 127) / 128), (uint32_t)((M + 15) / 16), 1,
@@ -449,7 +462,14 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
     const int row0 = (M <= max_decode_batch_) ? 0 : (M - 1);
     void* lm_norm = static_cast<uint16_t*>(d_norm_) + (size_t)row0 * H;
     void* lm_out = logits_ptr ? logits_ptr : d_logits_;
+    const size_t head_begin = l0_.ts_cursor_;
     launch_lm_head(lm_norm, lm_out, lm_M);
+    if (M == 1 && l0_.ts_mbu_active()) {
+        const size_t bytes = use_int8_lmh_
+            ? size_t(cfg_.vocab_size) * (size_t(H) + sizeof(float))
+            : size_t(cfg_.vocab_size) * (size_t)H * 2;
+        l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, "lm_head", bytes});
+    }
     if (!use_int8_lmh_) {
         l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)lm_M, 1, 256, 1, 1,
                    lm_out, d_wg_max_val_, d_wg_max_idx_, cfg_.vocab_size, num_lm_wg_);
@@ -491,10 +511,53 @@ ze_command_list_handle_t Lfm3Engine::get_or_record_graph(int M, bool topk) {
     return cl;
 }
 
+ze_command_list_handle_t Lfm3Engine::get_or_record_mass_graph(int M, float temperature) {
+    if (graph_mass_temp_ != temperature) {
+        for (auto& cl : graph_verify_mass_) {
+            if (cl) { l0_.destroy_recorded(cl); cl = nullptr; }
+        }
+        graph_mass_temp_ = temperature;
+        graph_mass_ready_ = false;
+        graph_mass_rows_ = 0;
+    }
+    ze_command_list_handle_t& slot = graph_verify_mass_[M];
+    if (slot) return slot;
+    auto cl = l0_.begin_record();
+    try {
+        l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)M * sizeof(int));
+        l0_.h2d(d_positions_, h_graph_pos_, (size_t)M * sizeof(int));
+        enqueue_step_body(M, true, d_logits_, true);
+        l0_.d2h(h_graph_out_, d_out_tok_, (size_t)M * sizeof(int));
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)M * 64 * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)M * 64 * sizeof(int));
+        constexpr int K = 64, num_wg = GpuTop64Mass::kMassWorkGroups;
+        for (int r = 0; r < M; ++r) {
+            void* logits_row = static_cast<float*>(d_logits_) + (size_t)r * cfg_.vocab_size;
+            void* top_row = static_cast<float*>(d_topk_val_) + (size_t)r * K;
+            void* mpart_row = static_cast<float*>(d_mass_part_) + (size_t)r * (2 * num_wg);
+            void* mass_row = static_cast<float*>(d_mass_) + (size_t)r * 2;
+            l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+                       logits_row, top_row, mpart_row, cfg_.vocab_size, temperature);
+            l0_.launch(k_mass_s2_, 1, 1, 1, 256, 1, 1, mpart_row, mass_row, num_wg);
+        }
+        l0_.d2h(h_mass_, d_mass_, (size_t)M * 2 * sizeof(float));
+        l0_.end_record(cl);
+    } catch (...) {
+        l0_.abort_record();
+        try { l0_.destroy_recorded(cl); } catch (...) {}
+        throw;
+    }
+    slot = cl;
+    return cl;
+}
+
 void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                int* out_next_tokens, bool compute_lm_head,
-                               float* dump_last_logits, bool want_topk) {
+                               float* dump_last_logits, bool want_topk, float verify_mass_temp) {
     graph_topk64_valid_ = false;
+    graph_topk64_rows_ = 0;
+    graph_mass_ready_ = false;
+    graph_mass_rows_ = 0;
     if (M < 1 || M > max_batch_) throw std::runtime_error("LFM3 forward M out of range");
     for (int i = 0; i < M; ++i) {
         if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) throw std::runtime_error("LFM3 token id out of range");
@@ -508,9 +571,21 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             h_graph_tok_[i] = tok_ids[i];
             h_graph_pos_[i] = positions[i];
         }
-        ze_command_list_handle_t cl = get_or_record_graph(M, want_topk);
+        const bool use_mass_graph = want_topk && verify_mass_temp > 0.0f &&
+                                    !xe2::env_flag_on("XE_LFM3_NO_MASS_GRAPH");
+        ze_command_list_handle_t cl = use_mass_graph ? get_or_record_mass_graph(M, verify_mass_temp)
+                                                     : get_or_record_graph(M, want_topk);
         l0_.execute_recorded(cl);
-        graph_topk64_valid_ = want_topk;
+        if (use_mass_graph) {
+            graph_mass_ready_ = true;
+            graph_mass_rows_ = M;
+            graph_mass_temp_ = verify_mass_temp;
+            graph_topk64_valid_ = true;
+            graph_topk64_rows_ = M;
+        } else {
+            graph_topk64_valid_ = want_topk;
+            graph_topk64_rows_ = want_topk ? M : 0;
+        }
         if (out_next_tokens) for (int i = 0; i < M; ++i) out_next_tokens[i] = h_graph_out_[i];
         if (dump_last_logits) {
             l0_.d2h(dump_last_logits, static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size,
@@ -521,6 +596,8 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     }
 
     const int rslot = (host_ring_idx_++ & 255) * max_batch_;
+    auto t_ts0 = std::chrono::steady_clock::now();
+    if (l0_.ts_enabled_) l0_.ts_begin();
     if (host_ring_idx_ % 256 == 0) l0_.sync();
     int* ht = h_tok_ids_ + rslot;
     int* hp = h_positions_ + rslot;
@@ -529,15 +606,36 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     l0_.h2d(d_positions_, hp, (size_t)M * sizeof(int));
     imm_dirty_ = true;
     enqueue_step_body(M, compute_lm_head, compute_lm_head ? d_logits_ : nullptr, want_topk);
-    if (!compute_lm_head) return;
+    if (!compute_lm_head) {
+        if (l0_.ts_enabled_) {
+            l0_.sync();
+            const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "lfm3 M=%d pos0=%d", M, positions[0]);
+            l0_.ts_dump(tag, wms);
+        }
+        return;
+    }
     const int lm_M = (M <= max_decode_batch_) ? M : 1;
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)lm_M * sizeof(int));
+    if (want_topk) {
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)lm_M * 64 * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)lm_M * 64 * sizeof(int));
+    }
     if (dump_last_logits) {
         l0_.d2h(dump_last_logits, static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * cfg_.vocab_size,
                 (size_t)cfg_.vocab_size * sizeof(float));
     }
     l0_.sync();
     imm_dirty_ = false;
+    if (l0_.ts_enabled_) {
+        const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "lfm3 M=%d pos0=%d", M, positions[0]);
+        l0_.ts_dump(tag, wms);
+    }
+    graph_topk64_valid_ = want_topk;
+    graph_topk64_rows_ = want_topk ? lm_M : 0;
     if (out_next_tokens) {
         if (M <= max_decode_batch_) for (int i = 0; i < M; ++i) out_next_tokens[i] = h_out_tok_[i];
         else out_next_tokens[M - 1] = h_out_tok_[0];
@@ -546,7 +644,7 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
 
 void Lfm3Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
     if (rows < 1 || rows > max_logits_rows_ || K < 1 || K > 64) throw std::runtime_error("LFM3 read_topk invalid rows/K");
-    if (!graph_topk64_valid_) {
+    if (!graph_topk64_valid_ || rows > graph_topk64_rows_) {
         constexpr int tk_k = 64;
         constexpr int tk_wg = 128;
         l0_.launch(k_topk_s1_, (uint32_t)tk_wg, (uint32_t)rows, 1, 256, 1, 1,
@@ -566,11 +664,36 @@ void Lfm3Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx)
     }
 }
 
+void Lfm3Engine::read_logits_row(int row, float* dst) {
+    if (row < 0 || row >= max_logits_rows_) throw std::runtime_error("LFM3 read_logits_row out of range");
+    l0_.d2h(dst, static_cast<const float*>(d_logits_) + (size_t)row * (size_t)cfg_.vocab_size,
+            (size_t)cfg_.vocab_size * sizeof(float));
+    l0_.sync();
+}
+
 void Lfm3Engine::read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out) {
     if (rows < 1 || rows > max_logits_rows_) throw std::runtime_error("LFM3 top64 rows out of range");
-    read_topk_logits(rows, 64, h_topk_val_, h_topk_idx_);
     constexpr int K = 64;
+    if (graph_mass_ready_ && rows <= graph_mass_rows_ && temperature == graph_mass_temp_) {
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(out[r].val, h_topk_val_ + (size_t)r * K, K * sizeof(float));
+            std::memcpy(out[r].idx, h_topk_idx_ + (size_t)r * K, K * sizeof(int));
+            out[r].mass = h_mass_[(size_t)r * 2];
+            out[r].row_has_nan = h_mass_[(size_t)r * 2 + 1] != 0.0f;
+        }
+        return;
+    }
     constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
+    const bool topk_cached = graph_topk64_valid_ && rows <= graph_topk64_rows_;
+    if (!topk_cached) {
+        constexpr int tk_k = 64;
+        constexpr int tk_wg = 128;
+        l0_.launch(k_topk_s1_, (uint32_t)tk_wg, (uint32_t)rows, 1, 256, 1, 1,
+                   d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, tk_k, tk_wg);
+        l0_.launch(k_topk_s2_, (uint32_t)rows, 1, 1, 256, 1, 1,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   tk_wg * tk_k, tk_k, cfg_.vocab_size);
+    }
     for (int r = 0; r < rows; ++r) {
         void* logits_row = static_cast<float*>(d_logits_) + (size_t)r * cfg_.vocab_size;
         void* top_row = static_cast<float*>(d_topk_val_) + (size_t)r * K;
@@ -581,12 +704,16 @@ void Lfm3Engine::read_top64_and_mass_batch(int rows, float temperature, GpuTop64
         l0_.launch(k_mass_s2_, 1, 1, 1, 256, 1, 1,
                    mpart_row, mass_row, num_wg);
     }
+    if (!topk_cached) {
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)rows * K * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)rows * K * sizeof(int));
+    }
     l0_.d2h(h_mass_, d_mass_, (size_t)rows * 2 * sizeof(float));
     l0_.sync();
     for (int r = 0; r < rows; ++r) {
-        for (int k = 0; k < 64; ++k) {
-            out[r].val[k] = h_topk_val_[(size_t)r * 64 + k];
-            out[r].idx[k] = h_topk_idx_[(size_t)r * 64 + k];
+        for (int k = 0; k < K; ++k) {
+            out[r].val[k] = h_topk_val_[(size_t)r * K + k];
+            out[r].idx[k] = h_topk_idx_[(size_t)r * K + k];
         }
         out[r].mass = h_mass_[(size_t)r * 2];
         out[r].row_has_nan = h_mass_[(size_t)r * 2 + 1] != 0.0f;

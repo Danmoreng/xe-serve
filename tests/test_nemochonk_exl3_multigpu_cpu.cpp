@@ -179,6 +179,14 @@ static void test_ep_tp_sharding_and_tiers() {
     CHECK(p2_r0.vram_experts == 7424 && p2_r0.ram_experts == 0);
     CHECK(p2_r0.vram_slots == 7424 + kNcExl3ProbSlots);
     CHECK(p2_r0.host_slots == kNcExl3SpareHostSlots);
+    // --moe-host-gb off: no spare RAM slots, so a rank whose experts all fit needs no RAM tier; a tight one still does.
+    const NcExl3TierPlan p2_no_ram =
+        nc_exl3_plan_tiers(29, 512, 0, 2, one_exp_b, host_slot_b, avail_vram, 0, 10, /*host_tier_disabled=*/true);
+    CHECK(p2_no_ram.vram_slots == p2_r0.vram_slots && p2_no_ram.ram_experts == 0);
+    CHECK(p2_no_ram.host_slots == 0 && p2_no_ram.host_bytes == 0);
+    const NcExl3TierPlan p1_no_ram =
+        nc_exl3_plan_tiers(29, 512, 0, 1, one_exp_b, host_slot_b, avail_vram, 0, 10, /*host_tier_disabled=*/true);
+    CHECK(p1_no_ram.ram_experts > 0 && p1_no_ram.host_bytes > 0);  // the load refuses it
     CHECK(p2_r0.host_bytes == (uint64_t)kNcExl3SpareHostSlots * host_slot_b);
 
     // Fully resident rank with --moe-host-gb off omits spare host slots; partial residency still requires RAM.
@@ -216,7 +224,7 @@ static void test_hot_profile_paths() {
 }
 
 static void test_slots_config_and_residency_exl3_multigpu() {
-    auto mk = [](int slots, int tp, int ep, int bb, int be, bool exl3) {
+    auto mk = [](int slots, int tp, int ep, int bb, int be) {
         NcSlotsConfig c;
         c.slots = slots;
         c.tp_size = tp;
@@ -224,21 +232,20 @@ static void test_slots_config_and_residency_exl3_multigpu() {
         c.block_begin = bb;
         c.block_end = be;
         c.num_blocks = 40;
-        c.exl3 = exl3;
         return c;
     };
     // Single-slot (slots == 1) is allowed across all EXL3 multi-GPU topologies.
-    CHECK(nc_slots_config_error(mk(1, 1, 1, 0, 40, true)).empty());
-    CHECK(nc_slots_config_error(mk(1, 1, 1, 0, 20, true)).empty());   // --pp 2 stage 0
-    CHECK(nc_slots_config_error(mk(1, 1, 1, 20, 40, true)).empty());  // --pp 2 stage 1
-    CHECK(nc_slots_config_error(mk(1, 2, 1, 0, 40, true)).empty());   // --tp 2
-    CHECK(nc_slots_config_error(mk(1, 1, 2, 0, 40, true)).empty());   // --ep 2
+    CHECK(nc_slots_config_error(mk(1, 1, 1, 0, 40)).empty());
+    CHECK(nc_slots_config_error(mk(1, 1, 1, 0, 20)).empty());   // --pp 2 stage 0
+    CHECK(nc_slots_config_error(mk(1, 1, 1, 20, 40)).empty());  // --pp 2 stage 1
+    CHECK(nc_slots_config_error(mk(1, 2, 1, 0, 40)).empty());   // --tp 2
+    CHECK(nc_slots_config_error(mk(1, 1, 2, 0, 40)).empty());   // --ep 2
 
-    // Multi-slot (slots > 1): allowed on 1-GPU EXL3, fail-closed on --pp / --ep / EXL3 --tp 2.
-    CHECK(nc_slots_config_error(mk(4, 1, 1, 0, 40, true)).empty());
-    CHECK(!nc_slots_config_error(mk(4, 1, 1, 0, 20, true)).empty());
-    CHECK(!nc_slots_config_error(mk(4, 1, 2, 0, 40, true)).empty());
-    CHECK(!nc_slots_config_error(mk(4, 2, 1, 0, 40, true)).empty());
+    // Multi-slot (slots > 1): allowed on one GPU and --tp 2, fail-closed on --pp / --ep.
+    CHECK(nc_slots_config_error(mk(4, 1, 1, 0, 40)).empty());
+    CHECK(!nc_slots_config_error(mk(4, 1, 1, 0, 20)).empty());
+    CHECK(!nc_slots_config_error(mk(4, 1, 2, 0, 40)).empty());
+    CHECK(nc_slots_config_error(mk(4, 2, 1, 0, 40)).empty());
 
     // Residency gate: EXL3 streams experts by design, so tier_active is allowed.
     CHECK(nc_slots_residency_error(1, true, true).empty());

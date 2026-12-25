@@ -31,6 +31,7 @@ int main() {
     s.spec_accepted = 2;
     s.prefix_result = PrefixCacheResult::Snapshot;
     metrics->record(s);
+    metrics->record_success();
     const auto first_scrape = metrics->prometheus();
     metrics->record(GenerateStats{}); // A cancelled request that never acquired a slot.
     assert(metrics->prometheus() == first_scrape);
@@ -53,6 +54,7 @@ int main() {
                              "xe_serve_decode_tokens_total 3\n", "xe_serve_prefill_seconds_total 0.5\n",
                              "xe_serve_decode_seconds_total 0.125\n",
                              "xe_serve_spec_drafted_tokens_total 4\n", "xe_serve_spec_accepted_tokens_total 2\n",
+                             "xe_serve_requests_succeeded_total 1\n",
                              "xe_serve_prefix_cache_hits_total{tier=\"snapshot\"} 1\n",
                              "xe_serve_prefix_cache_bytes 99\n",
                              "xe_serve_kv_pool_exhausted_total 3\n"})

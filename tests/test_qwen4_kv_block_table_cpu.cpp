@@ -438,6 +438,33 @@ void test_streaming_vram_bound_and_rollback() {
     std::printf("[PASS] streaming VRAM bound, incremental growth, and demote rollback\n");
 }
 
+void test_kv_zerocopy_prefix_cli_guard() {
+    auto throws_rt = [](auto fn) {
+        try {
+            fn();
+            return false;
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+
+    // Disabled or non-Qwen4 never throws.
+    assert(!throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(false, true, true, 3, 8); }));
+    assert(!throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(true, false, true, 3, 8); }));
+
+    // Valid Qwen4 ZC combinations: multi-slot without speculation, or serial with/without MTP.
+    assert(!throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(true, true, false, 0, 8); }));
+    assert(!throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(true, true, false, 0, 1); }));
+    assert(!throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(true, true, false, 3, 1); }));
+
+    // Rejected: --dflash at any concurrency, and --mtp-k > 0 with --max-concurrent > 1.
+    assert(throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(true, true, true, 0, 1); }));
+    assert(throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(true, true, true, 0, 4); }));
+    assert(throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(true, true, true, 2, 4); }));
+    assert(throws_rt([] { xe2::q4_check_kv_zerocopy_prefix_supported(true, true, false, 2, 4); }));
+    std::printf("[PASS] XE_KV_ZEROCOPY_PREFIX CLI compatibility guard\n");
+}
+
 } // namespace
 
 int main() {
@@ -447,6 +474,7 @@ int main() {
     test_prepare_restore_partial_and_full_miss();
     test_eviction_safety_and_collision_witness();
     test_streaming_vram_bound_and_rollback();
+    test_kv_zerocopy_prefix_cli_guard();
     std::printf("[ALL PASS] test_qwen4_kv_block_table_cpu\n");
     return 0;
 }

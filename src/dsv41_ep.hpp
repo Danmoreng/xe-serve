@@ -171,6 +171,7 @@ struct Dsv41EpPeer {
     void* rank_flags[2] = {nullptr, nullptr};  // each rank's published-epoch flag array
     void* rank_host[2] = {nullptr, nullptr};   // each rank's host-fallback staging buffer (!p2p only)
     bool linked[2] = {false, false};
+    bool experts_resident[2] = {false, false}; // NemoChonk: the rank holds every routed expert in VRAM (set at load)
     // Host-fallback / pre-P2P barrier between the two worker threads (abort wakes a peer on failure).
     std::mutex mu;
     std::condition_variable cv;
