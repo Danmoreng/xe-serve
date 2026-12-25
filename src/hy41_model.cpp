@@ -3424,16 +3424,15 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
                 }
                 moe_vram_hits_ += (uint64_t)n_hit;
             } else {
-                // Frequency-gated admission + zero-host-wait GPU-chained 2-bank ring streaming!
-                // Eliminates cold-miss D2D+D2H thrashing (f==1 evicting f==0 slots every step), CCS->BCS
-                // serialization barriers, per-wave event_host_sync/l0_.sync(), and 4-byte vmap H2D storms.
-                // Rollback escape hatch: XE_HY41_NO_EXL3_FAST_MISS=1 restores legacy wave loop.
-                static const bool no_fast_miss = env_flag_on("XE_HY41_NO_EXL3_FAST_MISS");
+                // Opt-in pure ring stream (XE_HY41_EXL3_FAST_MISS=1): skips VRAM LRU promotion.
+                // Default stays on LRU-promoting wave path (Slot #16B AB/BA: 87.0% vs 76.4% VRAM hit rate,
+                // 23.69 vs 19.72 tok/s plain 1x B70 and 22.75 vs 11.94 tok/s DFly 1x B70).
+                static const bool enable_fast_miss = env_flag_on("XE_HY41_EXL3_FAST_MISS");
                 constexpr int kDemoteCap = 16;
                 uint8_t* slab_u8 = static_cast<uint8_t*>(d_expert_slab_);
                 const int n_miss_waves = (n_miss + kDemoteCap - 1) / kDemoteCap;
                 bool pure_ring_stream = false;
-                if (!no_fast_miss && exl3_ring_base_ > 0 && l0_.has_copy_engine() && n_miss_waves <= 40) {
+                if (enable_fast_miss && exl3_ring_base_ > 0 && l0_.has_copy_engine() && n_miss_waves <= 40) {
                     if (M > 1) {
                         pure_ring_stream = true;
                     } else {
@@ -3551,7 +3550,7 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
 
                         const uint32_t f = std::min<uint32_t>(65000u, (uint32_t)vram_lru_->hit_freq(key) + 1u);
                         int evicted_k = -1;
-                        const bool allow_promote = no_fast_miss || (M == 1 && f >= 4u);
+                        const bool allow_promote = !enable_fast_miss || (M == 1 && f >= 4u);
                         const int vs = (!allow_promote && exl3_ring_base_ > 0)
                             ? -1
                             : ((exl3_ring_base_ > 0)

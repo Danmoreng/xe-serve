@@ -8,12 +8,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace xe2 {
@@ -230,6 +233,24 @@ inline void decode_exl3_engram_row(const uint8_t* raw, const Hy41EngramStore::Ta
 #endif
 }
 
+inline uint64_t read_mem_available_bytes() noexcept {
+    uint64_t mem_avail_bytes = 0;
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            const char* p = line.c_str() + 13;
+            char* endp = nullptr;
+            const unsigned long long kb = std::strtoull(p, &endp, 10);
+            if (endp != p && kb > 0) {
+                mem_avail_bytes = (uint64_t)kb * 1024ULL;
+            }
+            break;
+        }
+    }
+    return mem_avail_bytes;
+}
+
 }  // namespace
 
 size_t Hy41EngramStore::auto_cache_rows_per_layer(int n_layers, int head_dim) {
@@ -247,20 +268,7 @@ size_t Hy41EngramStore::auto_cache_rows_per_layer(int n_layers, int head_dim) {
         }
     }
     if (budget_bytes == 0) {
-        uint64_t mem_avail_bytes = 0;
-        std::ifstream f("/proc/meminfo");
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.rfind("MemAvailable:", 0) == 0) {
-                const char* p = line.c_str() + 13;
-                char* endp = nullptr;
-                const unsigned long long kb = std::strtoull(p, &endp, 10);
-                if (endp != p && kb > 0) {
-                    mem_avail_bytes = (uint64_t)kb * 1024ULL;
-                }
-                break;
-            }
-        }
+        const uint64_t mem_avail_bytes = read_mem_available_bytes();
         if (mem_avail_bytes > 0) {
             budget_bytes = std::clamp<uint64_t>(mem_avail_bytes / uint64_t{16}, kMinBudget, kMaxBudget);
         } else {
@@ -534,9 +542,124 @@ Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config
         }
     }
 #endif
+
+    // Auto ram-prefault: when host RAM fits the Engram shard(s) + 8 GiB headroom,
+    // map read-only (reclaimable page cache, no mlock / no MADV_HUGEPAGE) and stream
+    // sequentially into Linux page cache asynchronously during model VRAM loading.
+    // Eliminates 9-11 ms cold NVMe page-fault spikes on unseen T>0 n-grams.
+    // Rollback: XE_HY41_NO_ENGRAM_PREFAULT=1.
+    const char* no_pf = std::getenv("XE_HY41_NO_ENGRAM_PREFAULT");
+    const bool allow_prefault = !use_direct_ && !(no_pf != nullptr && std::strcmp(no_pf, "1") == 0);
+    if (allow_prefault && !tables_.empty()) {
+        std::vector<std::pair<std::string, int>> uniq_shards;
+        uint64_t total_shard_bytes = 0;
+        bool stat_ok = true;
+        for (const auto& t : tables_) {
+            bool seen = false;
+            for (const auto& p : uniq_shards) {
+                if (p.first == t.shard_path) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                struct stat st{};
+                if (t.fd_buf < 0 || ::fstat(t.fd_buf, &st) != 0 || st.st_size <= 0) {
+                    stat_ok = false;
+                    break;
+                }
+                uniq_shards.emplace_back(t.shard_path, t.fd_buf);
+                total_shard_bytes += (uint64_t)st.st_size;
+            }
+        }
+        const uint64_t mem_avail = read_mem_available_bytes();
+        constexpr uint64_t kHeadroomBytes = 8ULL << 30;  // 8 GiB safety headroom
+        if (stat_ok && total_shard_bytes > 0 && mem_avail >= total_shard_bytes + kHeadroomBytes) {
+            bool map_ok = true;
+            for (const auto& p : uniq_shards) {
+                struct stat st{};
+                if (::fstat(p.second, &st) != 0 || st.st_size <= 0) {
+                    map_ok = false;
+                    break;
+                }
+                const size_t sz = (size_t)st.st_size;
+                void* ptr = ::mmap(nullptr, sz, PROT_READ, MAP_SHARED, p.second, 0);
+                if (ptr == MAP_FAILED) {
+                    map_ok = false;
+                    break;
+                }
+                mapped_shards_.push_back({p.first, ptr, sz});
+            }
+            if (map_ok) {
+                for (auto& t : tables_) {
+                    for (const auto& ms : mapped_shards_) {
+                        if (ms.path == t.shard_path) {
+                            const uint64_t tbl_bytes = (uint64_t)std::max<int64_t>(0, t.num_rows) * (uint64_t)t.row_bytes;
+                            if (t.base_off <= ms.size && tbl_bytes <= (uint64_t)ms.size - t.base_off) {
+                                t.mmap_base = static_cast<const uint8_t*>(ms.base) + t.base_off;
+                                t.mmap_bytes = (size_t)tbl_bytes;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (total_shard_bytes >= (64ULL << 20)) {
+                    std::fprintf(stderr,
+                                 "[Hy41-Engram] ram-prefault active (%.2f GiB mapped, %.1f GiB MemAvailable; "
+                                 "XE_HY41_NO_ENGRAM_PREFAULT=1 to disable)\n",
+                                 (double)total_shard_bytes / (1024.0 * 1024.0 * 1024.0),
+                                 (double)mem_avail / (1024.0 * 1024.0 * 1024.0));
+                }
+                prefault_thread_ = std::thread([this]() {
+                    constexpr size_t kAdvChunk = 16u << 20;   // 16 MiB WILLNEED window
+                    constexpr size_t kCheckStep = 4u << 20;   // check stop flag every 4 MiB
+                    constexpr size_t kPage = 4096u;
+                    volatile uint8_t sink = 0;
+                    for (const auto& ms : mapped_shards_) {
+                        const uint8_t* p = static_cast<const uint8_t*>(ms.base);
+                        for (size_t off = 0; off < ms.size; off += kAdvChunk) {
+                            if (stop_prefault_.load(std::memory_order_relaxed)) return;
+                            const size_t len = std::min(kAdvChunk, ms.size - off);
+                            (void)::madvise(const_cast<uint8_t*>(p + off), len, MADV_WILLNEED);
+                            for (size_t sub = 0; sub < len; sub += kCheckStep) {
+                                if (stop_prefault_.load(std::memory_order_relaxed)) return;
+                                const size_t sub_end = std::min(len, sub + kCheckStep);
+                                uint8_t acc = 0;
+                                for (size_t i = sub; i < sub_end; i += kPage) {
+                                    acc ^= p[off + i];
+                                }
+                                sink = acc;
+                            }
+                        }
+                    }
+                    (void)sink;
+                    prefault_done_.store(true, std::memory_order_release);
+                });
+            } else {
+                for (auto& ms : mapped_shards_) {
+                    if (ms.base && ms.base != MAP_FAILED) ::munmap(ms.base, ms.size);
+                }
+                mapped_shards_.clear();
+                for (auto& t : tables_) {
+                    t.mmap_base = nullptr;
+                    t.mmap_bytes = 0;
+                }
+            }
+        }
+    }
 }
 
 Hy41EngramStore::~Hy41EngramStore() {
+    stop_prefault_.store(true, std::memory_order_release);
+    if (prefault_thread_.joinable()) {
+        prefault_thread_.join();
+    }
+    for (auto& ms : mapped_shards_) {
+        if (ms.base && ms.base != MAP_FAILED) {
+            ::munmap(ms.base, ms.size);
+        }
+    }
+    mapped_shards_.clear();
     for (auto& t : tables_) {
         if (t.fd_buf >= 0) ::close(t.fd_buf);
         if (t.fd_dir >= 0) ::close(t.fd_dir);
@@ -586,6 +709,26 @@ void Hy41EngramStore::stage_row_locked(int el, int64_t r, uint16_t* dst_row) {
             hits_.fetch_add(1, std::memory_order_relaxed);
         }
         return;
+    }
+    if (t.mmap_base != nullptr) {
+        const uint64_t row_off = (uint64_t)r * (uint64_t)t.row_bytes;
+        if (row_off + (uint64_t)t.row_bytes <= (uint64_t)t.mmap_bytes) {
+            if (in_flight_[(size_t)el] >= c.cap) {
+                flush_misses_locked();
+            }
+            slot = c.alloc_or_evict(r);
+            uint16_t* slot_ptr = c.data.data() + (size_t)slot * hdim;
+            const uint8_t* raw_ptr = t.mmap_base + row_off;
+            if (t.is_exl3_trellis) {
+                decode_exl3_engram_row(raw_ptr, t, r, slot_ptr);
+            } else {
+                std::memcpy(slot_ptr, raw_ptr, t.out_row_bytes);
+            }
+            c.ref[(size_t)slot] = 1;
+            std::memcpy(dst_row, slot_ptr, t.out_row_bytes);
+            misses_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
     if (in_flight_[(size_t)el] >= c.cap) {
         flush_misses_locked();

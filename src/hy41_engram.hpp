@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace xe2 {
@@ -73,6 +74,8 @@ public:
         int fd_dir = -1;
         uint64_t base_off = 0;
         size_t align = kMoeIoAlign;
+        const uint8_t* mmap_base = nullptr;
+        size_t mmap_bytes = 0;
         std::string shard_path;
     };
 
@@ -99,6 +102,8 @@ public:
     int num_layers() const { return (int)tables_.size(); }
     size_t cache_rows_per_layer() const { return caches_.empty() ? 0 : (size_t)caches_[0].cap; }
     bool direct_io() const noexcept { return use_direct_; }
+    bool ram_prefault_active() const noexcept { return !mapped_shards_.empty(); }
+    bool ram_prefault_done() const noexcept { return prefault_done_.load(std::memory_order_acquire); }
     bool is_exl3_trellis() const noexcept { return !tables_.empty() && tables_[0].is_exl3_trellis; }
     uint64_t cache_hits() const { return hits_.load(std::memory_order_relaxed); }
     uint64_t cache_misses() const { return misses_.load(std::memory_order_relaxed); }
@@ -193,6 +198,16 @@ private:
     std::unique_ptr<Dsv41IoUring> uring_;
     Dsv41AlignedBuffer uring_bounce_;
 #endif
+    struct MappedShard {
+        std::string path;
+        void* base = nullptr;
+        size_t size = 0;
+    };
+
+    std::vector<MappedShard> mapped_shards_;
+    std::atomic<bool> stop_prefault_{false};
+    std::atomic<bool> prefault_done_{false};
+    std::thread prefault_thread_;
     std::atomic<uint64_t> hits_{0};
     std::atomic<uint64_t> misses_{0};
 };
