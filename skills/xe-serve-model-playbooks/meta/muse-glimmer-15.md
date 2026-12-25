@@ -105,7 +105,7 @@ All speed figures below use **real model-card sampling (`T=1.0, P=0.95, K=64, se
   - **EXL3 `4.0bpw` + `DFlash-2 K=11` (`5.0bpw` assistant):** `C=1` plain **`35.11` → `66.36 tok/s` (`1.89×`, `tau=3.05`, `18.8%` acc; greedy `ndiff = 0`, `128/128`, `drafted=412`)**.
   - **Continuous batching (`C=8 / C=16`):** **`221.70 tok/s` (`C=8`, `6.31×`)** / **`344.65 tok/s` (`C=16`, `9.82×`)**.
   - **Opt-in `XE_MUSE_KV_ZEROCOPY=1` (`#383`, `C=8`, `max_seq=8192`, `3,941`-tok shared prefix, BF16 KV, no `--dflash`):** `2.03 GiB` KV → **`1.22 GiB` static + `0.09 GiB` paged pool** (`-35.5%` KV VRAM, `2.50×` dedup), TTFT `20.89 → 12.02 s` (`-42.5%`, `1.74×`), agg `35.43 → 50.95 tok/s` (`1.44×`); greedy `8/8` serial exact (`7/8` concurrent `C=8`, `1` BF16 paged-vs-contiguous tie-break).
-  - **Opt-in `XE_MUSE_DFLASH_L2_HEAD=1` (`20.7 MiB` L2 shortlist head) & `--dump-eats64`:** enable L2 head only when paired with a corpus-frequency vocabulary map (`>= 92%` hit); keep OFF on cold prose.
+  - **Opt-in `XE_MUSE_DFLASH_L2_HEAD=1` (`55.25 MiB` L2 16K-shortlist head) & `--dump-eats64`:** enable L2 head only when paired with a corpus-frequency vocabulary map (`>= 92%` hit); keep OFF on cold prose.
   - **Shared kernel upgrades (`#394`, `#397`):** Muse NVFP4 inherits the 3-op signed-shift `E2M1` SWAR unpack in `xe2_common.h` (`1.06–1.13×` kernel-level, byte-identical, `0 B` spill); Muse EXL3 `mul1` inherits the branchless `b8`/`b10` decode unpack improvements (`ndiff = 0`).
 - **Parity & 0-spill verification:**
   1. `0 B` register spill on BOTH `bmg_g21` and `bmg_g31` across every dispatched kernel (`muse_glimmer_ops` 256-GRF + `muse_glimmer_ops_decode128` 128-GRF, enforced at build time and load time via `spillMemSize == 0`, zero `OpCapability Float64` in portable `.spv`).
@@ -117,19 +117,42 @@ All speed figures below use **real model-card sampling (`T=1.0, P=0.95, K=64, se
 ## 6. Tree Verification, Lossless Coupled Gumbel-Max & L0 Graph Replay
 
 - **Position-invariant L0 graph replay (`XE_MUSE_NO_GRAPH=1` to disable):**
-  - Both target decode/verify (`M <= 32`) and DFlash-2 draft proposal (`df_propose_graphs`) record reusable Level Zero command lists using device-side `MuseStepMeta` (`264 B`: `pos0`, `is_tree`, `depths[32]`, `anc_mask[32]`) and precomputed RoPE `inv_freq` tables.
+  - Target decode/verify (`M <= 32`), DFlash-2 draft proposal (`df_propose_graphs`), and post-verify commit (`post_verify_graphs`) all record reusable Level Zero command lists using device-side metadata (`MuseStepMeta` `264 B`: `pos0`, `is_tree`, `depths[32]`, `anc_mask[32]`; `MusePostMeta` `144 B`: `pos0`, `n_commit`, `do_compact`, `path_nodes[32]`) and precomputed RoPE `inv_freq` tables.
   - Because `n_splits` is fixed per layer type (`32` global / `16` SWA), a single recorded graph per `(M, all_logits)` serves all context positions `0..max_seq` and both linear and branching tree topologies with zero re-recording.
-  - Cross-queue safety invariant: any immediate-list mutation (`prefill`, `compact_kv_tree`, `dflash_ingest_*`) sets `imm_dirty = true` and drains once before `execute_recorded()`; `tp_ar_seq` is saved/restored across recording and advanced by `2 * layers.size()` per TP2 replay so host and GPU `sync[0]` stay lockstep.
+  - `post_verify_commit` fuses multi-layer KV compaction (`mg_kv_compact_{bf16,q4}_all_meta`), indexed tap gather (`mg_pack_taps_indexed_meta_bf16`), draft context projection, and direct SWA ring KV write (`mg_dflash_ctx_kv_write_meta_bf16`) into one async recorded graph submitted via `defer_last_submission()` on the same in-order replay queue (zero host stall between verify and next propose; always `drain_deferred()` before prefix snapshots or rewind).
+  - Cross-queue safety invariant: any immediate-list mutation (`prefill`, `dflash_ingest_*`) sets `imm_dirty = true` and drains once before `execute_recorded()`; `tp_ar_seq` is saved/restored across recording and advanced by `2 * layers.size()` per TP2 replay so host and GPU `sync[0]` stay lockstep.
 - **DFlash-2 best-first tree speculation & EXL3 `M <= 16` cliff (`XE_MUSE_TREE_WIDTH`):**
   - Default tree width is quant-aware: **`15` (`M = 16` total nodes) on EXL3 `mul1`**, **`23` (`M = 24`) on Q4 / NVFP4 / BF16**, **`0`** for linear chain baseline.
   - **Why `15` (`M = 16`) on EXL3:** fused EXL3 decode kernels (`exl3_pair_b8_launch`, `exl3_pair_kv_sk_b8_launch`, `exl3_silu_down_b8_launch`, and `use_dec = (M <= 16)` in `launch_exl3_linear_bf16`) only trigger for `M <= 16`. Exceeding `M = 16` on EXL3 drops onto prefill kernels (`exl3_dp` / `dense_pre_f16`), hurting latency at `M = 24` and breaking `M = 1` bit-exactness.
-  - Ancestor-bitmask Split-KV XMX (`mg_gqa_splitkv*_xmx*_meta_d128`, `r8` for `M <= 8` and `r16` for `M > 8`) writes physical slots `pos0 + m` and masks intra-block attention via `anc_mask[m]`. Non-identity accepted paths compact across all layers in 1 launch (`mg_kv_compact_bf16_all` / `mg_kv_compact_q4_all`) and gather DFlash taps via `mg_pack_taps_indexed_bf16`; identity paths (`path[i] == i`, including `n_commit = 1`) skip compaction completely.
-- **Lossless coupled Gumbel-Max at `T > 0` (`XE_MUSE_COUPLED_GUMBEL=1`, `XE_MUSE_TREE_NOISE=1`, `XE_MUSE_TREE_TEMP=1.0`):**
+  - Ancestor-bitmask Split-KV XMX (`mg_gqa_splitkv*_xmx*_meta_d128`, `r8` for `M <= 8` and `r16` for `M > 8`) writes physical slots `pos0 + m` and masks intra-block attention via `anc_mask[m]`.
+- **Lossless coupled Gumbel-Max at `T > 0` (`XE_MUSE_COUPLED_GUMBEL=1`, `XE_MUSE_TREE_NOISE=1`, `XE_MUSE_TREE_TEMP=1.0`, `XE_MUSE_TREE_SLOPE=0.0`):**
   - Under real model-card sampling (`T = 1.0, top_p = 0.95, top_k = 64`), stateless `G_t(v) = -log(-log(U_t(v)))` keyed by `(seed_key, abs_pos, tok_id)` (via SplitMix64) gives exact target marginal `Pr[argmax(log p + G) = v] == p(v)` (zero bias, verified `50K/50K` topk-vs-full bit-exact in `test_muse_tree_spec_cpu`).
-  - Sharing `G_t(v)` in the best-first tree frontier concentrates branches on the exact realizations favored at verification, while guaranteeing **bit-exact `ndiff = 0`** between `M = 1` serial (`XE_MUSE_DFLASH_SERIAL=1`) and branching tree verification at the same seed.
+  - Sharing `G_t(v)` in the best-first tree frontier concentrates branches on the exact realizations favored at verification, while guaranteeing **bit-exact `ndiff = 0`** between `M = 1` serial (`XE_MUSE_DFLASH_SERIAL=1`) and branching tree verification at the same seed on both `1×` and `2× --tp 2`.
   - Keep `XE_MUSE_SPEC_POLICY=0` (copy lookup OFF) for honest headline reporting; report copy-lookup-ON and GSM8K-only runs in separate labeled tables.
-- **TP2 P2P AllReduce + sandwich norm fusion & DFlash QKV split:**
-  - `mg_tp2_ar_p2p_post_pre_norm_bf16` fuses cross-GPU P2P BF16 AllReduce directly with post-sublayer residual add + next-sublayer pre-norm (`102` fewer kernel launches and `102` fewer full-residual DRAM round-trips per step; `XE_MUSE_NO_TP_FUSE=1` to ablate; opt-in `XE_MUSE_TP_WIRE_I8=1` uses 32-element group-scaled INT8 wire transport `mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16` for `~2×` less PCIe traffic).
+- **TP2 P2P AllReduce + sandwich norm fusion, strided EXL3 top-64 & DFlash QKV split:**
+  - `mg_tp2_ar_p2p_post_pre_norm_bf16` (with `pre_centered` flag) fuses cross-GPU P2P BF16 AllReduce directly with post-sublayer residual add + next-sublayer pre-norm across all 52 layers including Layer-51 (`post_ffn_ln` + `final_norm`, `104` fused transitions per step; `XE_MUSE_NO_TP_FUSE=1` to ablate; opt-in `XE_MUSE_TP_WIRE_I8=1` enables coalesced `uint4` SLM-staged INT8-g32 wire transport).
+  - `mg_top64_s1_strided_f32` + `mg_top64_s2_scaled_f32` fuse EXL3 `lm_head` padded-stride (`202,112` vs `202,048` vocab) top-64 extraction with `umult`/`ucap` logit scaling, eliminating the `12.9 MiB` full-vocab logit copy and intermediate scratch pass.
   - `mg_dflash_qkv_norm_rope_split_bf16` eliminates `3 × d2d_2d` per draft layer (15 device copies per propose step) and fuses QK-norm + RoPE with QKV slicing.
-  - `mg_logit_scale_softcap_f32` is `float4`-vectorized across the `248K` vocab logits.
+  - `mg_logit_scale_softcap_f32` is `float4`-vectorized across the `202,048` vocab logits.
+
+---
+
+## 7. Verified EXL3 Tree / Graph Receipts, Roofline Ceilings & Dead Ends
+
+Measured live on `1×` & `2× Intel Arc Pro B70` (`bmg_g31`, `Muse-Glimmer-1.5-30B-EXL3-4.0bpw` + `Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw`, `--kv-quant int4 --dflash-k 15`, **real `T = 1.0, top_p = 0.95, top_k = 64`**, thinking ON, `XE_MUSE_SPEC_POLICY=0` copy OFF):
+
+| Setup | Suite / Output | Baseline | Tree + L0 Graph + TP2 Fuse | Parity (`ndiff`) |
+|---|---|---:|---:|---|
+| `1× B70` | 10-prompt `mixed` `512-tok` (`xe_matched_bench.py`) | `85.16` med / `84.76` pool | **`95.15–96.95` med / `93.99–97.43` pool** (`+11.7%` to `+14.9%`; `Math 127–144`, `Tool 126–143`) | `ndiff = 0` (`96/96` `T=1.0`, `64/64` greedy) |
+| `2× B70 --tp 2` | 10-prompt `mixed` `512-tok` (`xe_matched_bench.py`) | `123.78` med / `120.27` pool | **`163.89` med / `151.45` pool** (`+32.4%` / `+25.9%`; `Math 195.4`, `Tool 201.5`, prefill `1,382`, TTFT `203 ms`) | `ndiff = 0` (`96/96` `T=1.0`, `64/64` greedy) |
+| `1× B70` (CLI) | Short coding `96-tok` (`T=1.0`, seed=42) | — | **`168.8 tok/s`** (`7.92 tok/step`) | `ndiff = 0` vs serial (`M = 1`) |
+| `2× B70 --tp 2` (CLI) | Short coding `96-tok` (`T=1.0`, seed=42) | — | **`194.0 tok/s`** (`6.33 tok/step`) | `ndiff = 0` vs serial (`M = 1`) |
+
+- **Roofline ceiling math:** Full 52-layer `M = 16` EXL3 verify + 5-layer DFlash-2 propose already runs near hardware floor (`~36–41 ms/step` on `1× B70`, `~22–24 ms/step` on `2× B70`), sustaining `168–202 tok/s` when `tok/step >= 6.3`. On `512-tok` `T = 1.0` `Chat`/`Prose`/`Code`, average accepted `tok/step` is `~3.5–4.0`, bounding `1×` to `~95–100 tok/s` and `2×` to `~160–170 tok/s`. Pushing `512-tok` mixed past `150` (`1×`) / `300` (`2×`) requires either an `M = 24..32` fast EXL3 decode kernel (removing the `M <= 16` cliff) or cutting `M = 16` EXL3 52L verify + TP2 AR latency further.
+- **Verified dead ends (keep OFF by default):**
+  1. **TP-sharding the 5-layer DFlash-2 assistant (`use_df_tp`):** adds 10 cross-GPU P2P barriers per draft call on a tiny `1.55 GiB` model, broke `2×` greedy parity at token 51, and regressed `-33.4 tok/s` (`214.9 -> 181.5`, `7.00 -> 5.73 t/s`). Keep the 5L assistant replicated on `--tp 2` while sharding only the `202K` `lm_head`.
+  2. **Sharpened tree temperature (`XE_MUSE_TREE_TEMP=0.45, XE_MUSE_TREE_SLOPE=0.025`) at `T = 1.0`:** over-sharpening starves entropy-matched branches under coupled Gumbel-Max, regressing `1×` 512-tok mixed by **`-12.2%`** (`97.43 -> 85.56` pooled) and CLI 96-tok from `7.92 -> 6.79 t/s`. Always keep `XE_MUSE_TREE_TEMP=1.0, XE_MUSE_TREE_SLOPE=0.0`.
+  3. **Default-ON INT4-g128 draft LM head (`XE_MUSE_DFLASH_W4_HEAD=1`, `681 MiB` `1×` / `341 MiB`/card `2×`):** INT4-g128 head quantization degrades draft logit ranking (`-0.61 t/s` CLI 96-tok, `-3.4%` `1×` median, `-6.5%` `2×` pooled vs exact 6-bpw EXL3 head) more than the `~1 ms` head speedup saves. Keep strictly opt-in (`OFF` by default).
+  4. **Naive scalar INT8-g32 P2P wire transport (`XE_MUSE_TP_WIRE_I8=1`):** scalar byte pack/unpack overhead exceeded PCIe BF16 transfer savings (`-3.1%`); coalesced `uint4` SLM-staged variant remains opt-in only.
+
 

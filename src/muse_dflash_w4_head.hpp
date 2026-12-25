@@ -6,11 +6,12 @@
 
 namespace xe2 {
 
-// Full-vocab (TP-sharded) INT4-g128 draft LM head for EXL3 targets:
+// Opt-in (XE_MUSE_DFLASH_W4_HEAD=1) full-vocab (TP-sharded) INT4-g128 draft LM head for EXL3 targets:
 //   Repacks ONLY [v_off .. v_off + v_local) from EXL3 lm_head directly into tiled [v_local/16, K/128, 16, 16]
-//   GPU buffers (684 MiB on 1x B70, 342 MiB/card on 2x B70 TP2; 0 MiB persistent host RAM, 0 vocab misses,
+//   GPU buffers (681.3 MiB on 1x B70, 341.0 MiB/card on 2x B70 TP2; 0 MiB persistent host RAM, 0 vocab misses,
 //   0 dirty-ring syncs), runs muse_xedraft_v2_head_w4_top16_m16 + mg_top64_merge_pairs_f32 inside the
 //   recorded DFlash-2 propose graph. Verification still uses exact 6-bpw EXL3 target lm_head (lossless!).
+//   OFF by default: exact 6-bpw EXL3 head retains better draft logit ranking on 1x/2x B70 real T=1.0 mixed.
 struct MuseDFlashW4FullHead {
     bool ready = false;
     int v_off = 0;
@@ -52,8 +53,8 @@ struct MuseDFlashW4FullHead {
     bool init(L0Runtime& rt, const std::string& kernel_dir, const std::string& model_dir,
               const MuseGlimmerConfig& cfg, const Exl3Config* exl3_cfg,
               int v_off_in, int v_local_in) {
-        if (const char* no_env = std::getenv("XE_MUSE_NO_DF_W4_HEAD");
-            no_env && no_env[0] != '\0' && std::strcmp(no_env, "0") != 0) {
+        if (const char* on_env = std::getenv("XE_MUSE_DFLASH_W4_HEAD");
+            !on_env || on_env[0] == '\0' || std::strcmp(on_env, "0") == 0) {
             return false;
         }
         if (cfg.quant_format != MuseQuantFormat::EXL3_MUL1 || exl3_cfg == nullptr) return false;

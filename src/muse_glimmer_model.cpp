@@ -889,7 +889,7 @@ struct MuseGlimmerModel::Impl {
     bool use_graph = true;     // XE_MUSE_NO_GRAPH=1 disables L0 recorded command-list graph replay
     bool use_tp_fuse = true;   // XE_MUSE_NO_TP_FUSE=1 disables fused TP2 P2P AR + sandwich norm
     bool use_tp_wire_i8 = false; // XE_MUSE_TP_WIRE_I8=1 enables INT8-g32 P2P wire compression inside fused TP2 AR
-    bool use_df_tp = true;     // XE_MUSE_NO_DF_TP=1 keeps DFlash-2 5L weights replicated on TP2
+    bool use_df_tp = false;    // 5L DFlash-2 stays replicated on TP2 (10 P2P barriers/step regressed -33 tok/s)
     bool imm_dirty = true;     // tracks pending immediate-list commands before recorded graph replay
 
     // Loaded zebin modules: 256-GRF + 128-GRF lean 0-spill decode/verify/batch kernels
@@ -4839,7 +4839,7 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     d.use_graph       = !env_flag_on("XE_MUSE_NO_GRAPH");
     d.use_tp_fuse     = !env_flag_on("XE_MUSE_NO_TP_FUSE");
     d.use_tp_wire_i8  = env_flag_on("XE_MUSE_TP_WIRE_I8");
-    d.use_df_tp       = !env_flag_on("XE_MUSE_NO_DF_TP");
+    d.use_df_tp       = false;
 
     if (opt_.tp_size != 1 && opt_.tp_size != 2) {
         throw std::runtime_error("MuseGlimmer: tp_size must be 1 or 2");
@@ -4916,7 +4916,7 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     d.use_graph       = !env_flag_on("XE_MUSE_NO_GRAPH");
     d.use_tp_fuse     = !env_flag_on("XE_MUSE_NO_TP_FUSE");
     d.use_tp_wire_i8  = env_flag_on("XE_MUSE_TP_WIRE_I8");
-    d.use_df_tp       = !env_flag_on("XE_MUSE_NO_DF_TP");
+    d.use_df_tp       = false;
 
     if (opt_.tp_size != 1 && opt_.tp_size != 2) {
         throw std::runtime_error("MuseGlimmer: tp_size must be 1 or 2");
@@ -6737,8 +6737,8 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
         const int k_depth = std::min(k_eff, dflash_max_k());
         const int tw = std::min({tw_cfg, MuseGlimmerModel::kMaxVerify - 1, max_seq_len() - anchor_pos - 2});
         if (tw > 0 && k_depth > 0) {
-            const float tree_temp = (float)env_double("XE_MUSE_TREE_TEMP", 0.45, 0.05, 10.0);
-            const float tree_slope = (float)env_double("XE_MUSE_TREE_SLOPE", 0.025, -1.0, 1.0);
+            const float tree_temp = (float)env_double("XE_MUSE_TREE_TEMP", 1.0, 0.05, 10.0);
+            const float tree_slope = (float)env_double("XE_MUSE_TREE_SLOPE", 0.0, -1.0, 1.0);
             const bool use_tree_noise = (env_int("XE_MUSE_TREE_NOISE", 1, 0, 1) != 0);
             MuseTreePlan plan;
             const int n_nodes = dflash_propose_tree(anchor_tok, anchor_pos, k_depth, tw,
