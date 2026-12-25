@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <unistd.h>
@@ -200,97 +202,237 @@ void Hy41EngramHash::hash(const int32_t* ids, int n, int start, std::vector<int6
 }
 
 #ifndef XE_HY41_ENGRAM_HASH_ONLY
+size_t Hy41EngramStore::auto_cache_rows_per_layer(int n_layers, int head_dim) {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    constexpr uint64_t kMinBudget = 128ULL * kMiB;
+    constexpr uint64_t kMaxBudget = 2048ULL * kMiB;
+    constexpr uint64_t kFallbackBudget = 256ULL * kMiB;
+
+    uint64_t budget_bytes = 0;
+    if (const char* env_mb = std::getenv("XE_HY41_ENGRAM_CACHE_MB"); env_mb != nullptr && env_mb[0] != '\0') {
+        char* endp = nullptr;
+        const unsigned long long mb = std::strtoull(env_mb, &endp, 10);
+        if (endp != env_mb && mb > 0) {
+            budget_bytes = (uint64_t)mb * kMiB;
+        }
+    }
+    if (budget_bytes == 0) {
+        uint64_t mem_avail_bytes = 0;
+        std::ifstream f("/proc/meminfo");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("MemAvailable:", 0) == 0) {
+                const char* p = line.c_str() + 13;
+                char* endp = nullptr;
+                const unsigned long long kb = std::strtoull(p, &endp, 10);
+                if (endp != p && kb > 0) {
+                    mem_avail_bytes = (uint64_t)kb * 1024ULL;
+                }
+                break;
+            }
+        }
+        if (mem_avail_bytes > 0) {
+            budget_bytes = std::clamp<uint64_t>(mem_avail_bytes / uint64_t{16}, kMinBudget, kMaxBudget);
+        } else {
+            budget_bytes = kFallbackBudget;
+        }
+    }
+
+    const uint64_t layers = (uint64_t)std::max(1, n_layers);
+    const uint64_t row_bytes = (uint64_t)std::max(1, head_dim) * (uint64_t)sizeof(uint16_t);
+    // Include payload + flat open-addressed table (2x cap * 12 B) + Clock slot arrays (~9 B)
+    const uint64_t bytes_per_slot = row_bytes + 36ULL;
+    const uint64_t per_layer_bytes = budget_bytes / layers;
+    uint64_t rows = per_layer_bytes / bytes_per_slot;
+    if (rows < 16ULL) return 16u;
+    constexpr uint64_t kMaxRows = 1ULL << 26;
+    if (rows > kMaxRows) rows = kMaxRows;
+    uint64_t p2 = 16ULL;
+    while ((p2 << 1) <= rows) p2 <<= 1;
+    return (size_t)p2;
+}
+
 void Hy41EngramStore::LayerCache::init(int capacity, int dim) {
     cap = std::max(16, capacity);
     used = 0;
-    head = tail = -1;
+    hand = 0;
     data.assign((size_t)cap * (size_t)dim, 0);
-    nodes.assign((size_t)cap, LruNode{});
-    map.clear();
-    map.reserve((size_t)cap * 2);
+    slot_row.assign((size_t)cap, kEmptyKey);
+    ref.assign((size_t)cap, 0);
+    size_t ht_cap = 32;
+    const size_t min_ht = (size_t)cap * 2u;
+    while (ht_cap < min_ht) ht_cap <<= 1;
+    ht_mask = ht_cap - 1u;
+    ht_keys.assign(ht_cap, kEmptyKey);
+    ht_slots.assign(ht_cap, -1);
 }
 
-void Hy41EngramStore::LayerCache::touch(int slot) {
-    if (slot == head) return;
-    int p = nodes[(size_t)slot].prev;
-    int n = nodes[(size_t)slot].next;
-    if (p >= 0) nodes[(size_t)p].next = n;
-    if (n >= 0) nodes[(size_t)n].prev = p;
-    if (slot == tail) tail = p;
-    nodes[(size_t)slot].prev = -1;
-    nodes[(size_t)slot].next = head;
-    if (head >= 0) nodes[(size_t)head].prev = slot;
-    head = slot;
-    if (tail < 0) tail = slot;
+void Hy41EngramStore::LayerCache::reset_entries() {
+    used = 0;
+    hand = 0;
+    std::fill(slot_row.begin(), slot_row.end(), kEmptyKey);
+    std::fill(ref.begin(), ref.end(), (uint8_t)0);
+    std::fill(ht_keys.begin(), ht_keys.end(), kEmptyKey);
+    std::fill(ht_slots.begin(), ht_slots.end(), -1);
 }
 
-int Hy41EngramStore::LayerCache::alloc_or_evict(int64_t row) {
-    int slot = -1;
-    if (used < cap) {
-        slot = used++;
-        nodes[(size_t)slot].prev = -1;
-        nodes[(size_t)slot].next = head;
-        if (head >= 0) nodes[(size_t)head].prev = slot;
-        head = slot;
-        if (tail < 0) tail = slot;
-    } else {
-        slot = tail;
-        map.erase(nodes[(size_t)slot].row);
-        touch(slot);
+int Hy41EngramStore::LayerCache::ht_find(int64_t row) const noexcept {
+    size_t idx = hash_row(row) & ht_mask;
+    for (;;) {
+        const int64_t k = ht_keys[idx];
+        if (k == row) return ht_slots[idx];
+        if (k == kEmptyKey) return -1;
+        idx = (idx + 1u) & ht_mask;
     }
-    nodes[(size_t)slot].row = row;
-    map[row] = slot;
-    return slot;
+}
+
+void Hy41EngramStore::LayerCache::ht_insert(int64_t row, int slot) noexcept {
+    size_t idx = hash_row(row) & ht_mask;
+    for (;;) {
+        const int64_t k = ht_keys[idx];
+        if (k == kEmptyKey || k == row) {
+            ht_keys[idx] = row;
+            ht_slots[idx] = slot;
+            return;
+        }
+        idx = (idx + 1u) & ht_mask;
+    }
+}
+
+void Hy41EngramStore::LayerCache::ht_erase(int64_t row) noexcept {
+    size_t idx = hash_row(row) & ht_mask;
+    for (;;) {
+        const int64_t k = ht_keys[idx];
+        if (k == kEmptyKey) return;
+        if (k == row) break;
+        idx = (idx + 1u) & ht_mask;
+    }
+    // Backward-shift deletion: zero tombstones, steady probe length forever.
+    size_t hole = idx;
+    size_t cur = (hole + 1u) & ht_mask;
+    for (;;) {
+        const int64_t k = ht_keys[cur];
+        if (k == kEmptyKey) {
+            ht_keys[hole] = kEmptyKey;
+            ht_slots[hole] = -1;
+            return;
+        }
+        const size_t nat = hash_row(k) & ht_mask;
+        if (((hole - nat) & ht_mask) < ((cur - nat) & ht_mask)) {
+            ht_keys[hole] = k;
+            ht_slots[hole] = ht_slots[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & ht_mask;
+    }
+}
+
+int Hy41EngramStore::LayerCache::alloc_or_evict(int64_t row) noexcept {
+    if (used < cap) {
+        const int slot = used++;
+        slot_row[(size_t)slot] = row;
+        ref[(size_t)slot] = 2;
+        ht_insert(row, slot);
+        return slot;
+    }
+    for (;;) {
+        const int slot = hand;
+        hand = (hand + 1 == cap) ? 0 : hand + 1;
+        uint8_t& r = ref[(size_t)slot];
+        if (r == 0) {
+            if (slot_row[(size_t)slot] != kEmptyKey) {
+                ht_erase(slot_row[(size_t)slot]);
+            }
+            slot_row[(size_t)slot] = row;
+            r = 2;
+            ht_insert(row, slot);
+            return slot;
+        }
+        if (r == 1) r = 0;
+        // r == 2: pinned in-flight miss in current wave; skip.
+    }
 }
 
 Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config& cfg, size_t cache_rows_per_layer) {
+    const int n_layers = (int)cfg.engram_layer_indices.size();
     const int hdim = cfg.engram_n_embed_per_ngram / std::max(1, cfg.engram_n_head_per_ngram);
-    tables_.resize(cfg.engram_layer_indices.size());
-    caches_.resize(cfg.engram_layer_indices.size());
+    const size_t resolved_rows =
+        (cache_rows_per_layer == 0) ? auto_cache_rows_per_layer(n_layers, hdim)
+                                    : std::min<size_t>(cache_rows_per_layer, 1ULL << 26);
 
-    bounce_cap_ = 16384;
-    bounce_raw_.resize(bounce_cap_ + kMoeIoAlign);
-    uintptr_t p = (uintptr_t)bounce_raw_.data();
-    bounce_aligned_ = (uint8_t*)((p + kMoeIoAlign - 1) & ~(uintptr_t)(kMoeIoAlign - 1));
+    const char* env_dir = std::getenv("XE_HY41_ENGRAM_DIRECT");
+    use_direct_ = (env_dir != nullptr && std::strcmp(env_dir, "1") == 0);
 
-    for (size_t el = 0; el < cfg.engram_layer_indices.size(); ++el) {
-        const int L = cfg.engram_layer_indices[el];
-        const std::string tname = "model.layers." + std::to_string(L) + ".engram_layer.multi_head_embedding.embedding.weight";
-        const auto& ti = store.get(tname);
-        if (ti.dtype != "BF16" || ti.shape.size() != 2 || ti.shape[1] != hdim) {
-            throw std::runtime_error("Hy41EngramStore: unexpected shape/dtype for " + tname);
-        }
-        Table& t = tables_[el];
-        t.layer_idx = L;
-        t.num_rows = ti.shape[0];
-        t.head_dim = hdim;
-        t.row_bytes = (size_t)hdim * sizeof(uint16_t);
-        t.shard_path = store.file_path(ti.file_idx);
-        t.base_off = ti.file_off;
-        t.fd_buf = ::open(t.shard_path.c_str(), O_RDONLY);
-        if (t.fd_buf < 0) {
-            throw std::runtime_error("Hy41EngramStore: cannot open " + t.shard_path);
-        }
-        t.fd_dir = ::open(t.shard_path.c_str(), O_RDONLY | O_DIRECT);
-        t.align = 512;
-        if (t.fd_dir >= 0) {
-            // Probe 512-byte O_DIRECT alignment; fall back to 4096 or buffered if refused
-            ssize_t r = ::pread(t.fd_dir, bounce_aligned_, 512, 0);
-            if (r < 0) {
-                t.align = 4096;
-                r = ::pread(t.fd_dir, bounce_aligned_, 4096, 0);
-                if (r < 0) {
-                    ::close(t.fd_dir);
-                    t.fd_dir = -1;
+    tables_.resize((size_t)n_layers);
+    caches_.resize((size_t)n_layers);
+    in_flight_.assign((size_t)n_layers, 0);
+    fallback_bounce_.reset(16384, 4096);
+
+    try {
+        for (size_t el = 0; el < cfg.engram_layer_indices.size(); ++el) {
+            const int L = cfg.engram_layer_indices[el];
+            const std::string tname =
+                "model.layers." + std::to_string(L) + ".engram_layer.multi_head_embedding.embedding.weight";
+            const auto& ti = store.get(tname);
+            if (ti.dtype != "BF16" || ti.shape.size() != 2 || ti.shape[1] != hdim) {
+                throw std::runtime_error("Hy41EngramStore: unexpected shape/dtype for " + tname);
+            }
+            Table& t = tables_[el];
+            t.layer_idx = L;
+            t.num_rows = ti.shape[0];
+            t.head_dim = hdim;
+            t.row_bytes = (size_t)hdim * sizeof(uint16_t);
+            t.shard_path = store.file_path(ti.file_idx);
+            t.base_off = ti.file_off;
+            t.fd_buf = ::open(t.shard_path.c_str(), O_RDONLY);
+            if (t.fd_buf < 0) {
+                throw std::runtime_error("Hy41EngramStore: cannot open " + t.shard_path);
+            }
+            t.fd_dir = -1;
+            t.align = 4096;
+            if (use_direct_) {
+                t.fd_dir = ::open(t.shard_path.c_str(), O_RDONLY | O_DIRECT);
+                t.align = 512;
+                if (t.fd_dir >= 0) {
+                    // Probe 512-byte O_DIRECT alignment; fall back to 4096 or buffered if refused
+                    ssize_t r = ::pread(t.fd_dir, fallback_bounce_.data(), 512, 0);
+                    if (r < 0) {
+                        t.align = 4096;
+                        r = ::pread(t.fd_dir, fallback_bounce_.data(), 4096, 0);
+                        if (r < 0) {
+                            ::close(t.fd_dir);
+                            t.fd_dir = -1;
+                        }
+                    }
                 }
             }
+            caches_[el].init((int)resolved_rows, hdim);
         }
-        caches_[el].init((int)cache_rows_per_layer, hdim);
+    } catch (...) {
+        for (auto& t : tables_) {
+            if (t.fd_buf >= 0) {
+                ::close(t.fd_buf);
+                t.fd_buf = -1;
+            }
+            if (t.fd_dir >= 0) {
+                ::close(t.fd_dir);
+                t.fd_dir = -1;
+            }
+        }
+        throw;
     }
+
+    miss_refs_.reserve(256);
+    ureads_.reserve(256);
+    extents_.reserve(256);
+    utasks_.reserve(kUringQueueDepth);
 #ifdef DSV41_HAVE_LINUX_IO_URING
     {
-        auto r = std::make_unique<Dsv41IoUring>(128u);
-        if (r->valid()) uring_ = std::move(r);
+        auto r = std::make_unique<Dsv41IoUring>((unsigned)kUringQueueDepth);
+        if (r->valid()) {
+            uring_ = std::move(r);
+            uring_bounce_.reset(64u * 4096u, 4096u);
+        }
     }
 #endif
 }
@@ -303,150 +445,251 @@ Hy41EngramStore::~Hy41EngramStore() {
 }
 
 void Hy41EngramStore::clear_cache() {
-    for (size_t i = 0; i < caches_.size(); ++i) {
-        caches_[i].init(caches_[i].cap, tables_[i].head_dim);
+    std::lock_guard<std::mutex> lk(io_mu_);
+    for (auto& c : caches_) {
+        c.reset_entries();
     }
-    hits_ = misses_ = 0;
+    hits_.store(0, std::memory_order_relaxed);
+    misses_.store(0, std::memory_order_relaxed);
 }
 
-void Hy41EngramStore::read_raw_row(const Table& t, int64_t row, uint16_t* dst) {
-    if (row < 0 || row >= t.num_rows) {
-        std::memset(dst, 0, t.row_bytes);
-        return;
-    }
-    const uint64_t file_off = t.base_off + (uint64_t)row * (uint64_t)t.row_bytes;
-    if (t.fd_dir >= 0) {
-        const uint64_t a = file_off & ~(uint64_t)(t.align - 1);
-        const size_t skew = (size_t)(file_off - a);
-        const size_t len = (skew + t.row_bytes + t.align - 1) & ~(t.align - 1);
-        if (len <= bounce_cap_) {
-            const ssize_t r = ::pread(t.fd_dir, bounce_aligned_, len, (off_t)a);
-            if (r >= (ssize_t)(skew + t.row_bytes)) {
-                std::memcpy(dst, bounce_aligned_ + skew, t.row_bytes);
-                return;
-            }
+void Hy41EngramStore::rollback_in_flight_locked() noexcept {
+    for (const auto& u : ureads_) {
+        LayerCache& c = caches_[(size_t)u.el];
+        if (c.ref[(size_t)u.slot] == 2) {
+            c.ht_erase(u.row);
+            c.slot_row[(size_t)u.slot] = kEmptyKey;
+            c.ref[(size_t)u.slot] = 0;
         }
     }
-    const ssize_t r = ::pread(t.fd_buf, dst, t.row_bytes, (off_t)file_off);
-    if (r != (ssize_t)t.row_bytes) {
-        throw std::runtime_error("Hy41EngramStore: short pread on " + t.shard_path);
-    }
+    miss_refs_.clear();
+    ureads_.clear();
+    extents_.clear();
+    std::fill(in_flight_.begin(), in_flight_.end(), 0);
 }
 
-void Hy41EngramStore::fetch_rows(int el, const int64_t* row_ids, int count, uint16_t* dst) {
-    const Table& t = tables_.at((size_t)el);
-    LayerCache& c = caches_.at((size_t)el);
+void Hy41EngramStore::stage_row_locked(int el, int64_t r, uint16_t* dst_row) {
+    const Table& t = tables_[(size_t)el];
+    LayerCache& c = caches_[(size_t)el];
     const size_t hdim = (size_t)t.head_dim;
 
-    struct MissRef {
-        int out_idx;
-        int64_t row;
-        int slot;
-    };
-    std::vector<MissRef> misses;
-    std::unordered_map<int64_t, int> miss_slot_map;
-    misses.reserve((size_t)count);
-
-    for (int i = 0; i < count; ++i) {
-        const int64_t r = row_ids[i];
-        if (r < 0 || r >= t.num_rows) {
-            std::memset(dst + (size_t)i * hdim, 0, t.row_bytes);
-            continue;
-        }
-        auto it = c.map.find(r);
-        if (it != c.map.end()) {
-            c.touch(it->second);
-            std::memcpy(dst + (size_t)i * hdim, c.data.data() + (size_t)it->second * hdim, t.row_bytes);
-            ++hits_;
-        } else {
-            auto mit = miss_slot_map.find(r);
-            if (mit != miss_slot_map.end()) {
-                misses.push_back({i, r, mit->second});
-            } else {
-                const int slot = c.alloc_or_evict(r);
-                miss_slot_map.emplace(r, slot);
-                misses.push_back({i, r, slot});
-                ++misses_;
-            }
-        }
+    if (r < 0 || r >= t.num_rows) {
+        std::memset(dst_row, 0, t.row_bytes);
+        return;
     }
-    if (misses.empty()) return;
-
-    // Collect unique cache-miss slots to read in parallel via 128-QD io_uring
-    struct UniqueRead {
-        int64_t row;
-        int slot;
-        uint64_t aligned_off;
-        size_t skew;
-        size_t len;
-        size_t need;
-    };
-    std::vector<UniqueRead> ureads;
-    ureads.reserve(miss_slot_map.size());
-    for (const auto& kv : miss_slot_map) {
-        const int64_t r = kv.first;
-        const int slot = kv.second;
-        const uint64_t exact_off = t.base_off + (uint64_t)r * (uint64_t)t.row_bytes;
-        if (t.fd_dir >= 0) {
-            const uint64_t a = exact_off & ~(uint64_t)(t.align - 1);
-            const size_t skew = (size_t)(exact_off - a);
-            const size_t len = (skew + t.row_bytes + t.align - 1) & ~(t.align - 1);
-            ureads.push_back({r, slot, a, skew, len, skew + t.row_bytes});
+    int slot = c.ht_find(r);
+    if (slot >= 0) {
+        if (c.ref[(size_t)slot] == 2) {
+            miss_refs_.push_back({el, slot, dst_row});
         } else {
-            ureads.push_back({r, slot, exact_off, 0, t.row_bytes, t.row_bytes});
+            c.ref[(size_t)slot] = 1;
+            std::memcpy(dst_row, c.data.data() + (size_t)slot * hdim, t.row_bytes);
+            hits_.fetch_add(1, std::memory_order_relaxed);
         }
+        return;
     }
-    std::sort(ureads.begin(), ureads.end(), [](const UniqueRead& a, const UniqueRead& b) {
-        return a.aligned_off < b.aligned_off;
-    });
+    if (in_flight_[(size_t)el] >= c.cap) {
+        flush_misses_locked();
+    }
+    slot = c.alloc_or_evict(r);
+    ++in_flight_[(size_t)el];
+    const uint64_t exact_off = t.base_off + (uint64_t)r * (uint64_t)t.row_bytes;
+    const bool direct = (use_direct_ && t.fd_dir >= 0);
+    uint64_t aligned_off = exact_off;
+    size_t len = t.row_bytes;
+    if (direct) {
+        aligned_off = exact_off & ~(uint64_t)(t.align - 1u);
+        const size_t skew = (size_t)(exact_off - aligned_off);
+        len = (skew + t.row_bytes + t.align - 1u) & ~(t.align - 1u);
+    }
+    ureads_.push_back({el, direct ? t.fd_dir : t.fd_buf, t.fd_buf, direct, (uint32_t)t.align,
+                       slot, r, exact_off, aligned_off, len, t.row_bytes});
+    miss_refs_.push_back({el, slot, dst_row});
+    misses_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Hy41EngramStore::flush_misses_locked() {
+    if (ureads_.empty()) {
+        miss_refs_.clear();
+        return;
+    }
+
+    struct RollbackGuard {
+        Hy41EngramStore* self;
+        bool active = true;
+        ~RollbackGuard() {
+            if (active) self->rollback_in_flight_locked();
+        }
+    } guard{this, true};
+
+    if (ureads_.size() > 1) {
+        std::sort(ureads_.begin(), ureads_.end(), [](const UniqueRead& a, const UniqueRead& b) {
+            if (a.fd != b.fd) return a.fd < b.fd;
+            if (a.aligned_off != b.aligned_off) return a.aligned_off < b.aligned_off;
+            return a.exact_off < b.exact_off;
+        });
+    }
+
+    // Coalesce adjacent reads within 4 KiB into single extents (capped at 64 KiB).
+    extents_.clear();
+    for (size_t i = 0; i < ureads_.size();) {
+        const UniqueRead& first = ureads_[i];
+        CoalescedExtent ext;
+        ext.fd = first.fd;
+        ext.fd_buf = first.fd_buf;
+        ext.direct = first.direct;
+        ext.align = first.align;
+        ext.off = first.aligned_off;
+        ext.first_read = i;
+        ext.read_count = 1;
+        uint64_t end_need = first.exact_off + first.row_bytes;
+        uint64_t end_len = first.aligned_off + first.len;
+
+        size_t j = i + 1;
+        while (j < ureads_.size()) {
+            const UniqueRead& nxt = ureads_[j];
+            if (nxt.fd != ext.fd || nxt.direct != ext.direct || nxt.align != ext.align) break;
+            if (nxt.aligned_off > end_len + kCoalesceGapBytes) break;
+            const uint64_t cand_end_need = std::max(end_need, nxt.exact_off + nxt.row_bytes);
+            const uint64_t cand_end_len = std::max(end_len, nxt.aligned_off + nxt.len);
+            const uint64_t cand_span = ext.direct
+                                           ? dsv41_align_up_u64(cand_end_need - ext.off, ext.align)
+                                           : (cand_end_need - ext.off);
+            if (cand_span > kMaxExtentBytes) break;
+            end_need = cand_end_need;
+            end_len = cand_end_len;
+            ++ext.read_count;
+            ++j;
+        }
+        ext.need = (size_t)(end_need - ext.off);
+        ext.len = ext.direct ? (size_t)dsv41_align_up_u64(ext.need, ext.align) : ext.need;
+        extents_.push_back(ext);
+        i = j;
+    }
+
+    auto scatter_extent = [&](const CoalescedExtent& ext, const uint8_t* base) {
+        for (size_t k = 0; k < ext.read_count; ++k) {
+            const UniqueRead& u = ureads_[ext.first_read + k];
+            LayerCache& c = caches_[(size_t)u.el];
+            const size_t hdim = (size_t)tables_[(size_t)u.el].head_dim;
+            uint16_t* slot_ptr = c.data.data() + (size_t)u.slot * hdim;
+            std::memcpy(slot_ptr, base + (size_t)(u.exact_off - ext.off), u.row_bytes);
+            c.ref[(size_t)u.slot] = 1;
+        }
+    };
 
     size_t done = 0;
 #ifdef DSV41_HAVE_LINUX_IO_URING
-    if (uring_ && uring_->valid() && ureads.size() >= 2) {
-        std::vector<Dsv41ReadTask> utasks;
-        utasks.reserve(128);
-        while (done < ureads.size()) {
-            const size_t end = std::min(ureads.size(), done + (size_t)128);
+    if (uring_ && uring_->valid() && extents_.size() >= 2) {
+        while (done < extents_.size()) {
+            const size_t end = std::min(extents_.size(), done + kUringQueueDepth);
             size_t wave_bytes = 0;
             for (size_t i = done; i < end; ++i) {
-                wave_bytes += (size_t)dsv41_align_up_u64(ureads[i].len, 4096);
+                wave_bytes += (size_t)dsv41_align_up_u64(extents_[i].len, 4096u);
             }
-            if (uring_bounce_.size() < wave_bytes) uring_bounce_.reset(wave_bytes, 4096);
-            utasks.clear();
+            if (uring_bounce_.size() < wave_bytes) uring_bounce_.reset(wave_bytes, 4096u);
+            utasks_.clear();
             size_t boff = 0;
             for (size_t i = done; i < end; ++i) {
-                const auto& u = ureads[i];
-                const bool direct = (t.fd_dir >= 0);
-                utasks.push_back({direct ? t.fd_dir : t.fd_buf, t.fd_buf, direct, (uint32_t)t.align,
-                                  u.aligned_off, u.len, u.need, uring_bounce_.data() + boff, true});
-                boff += (size_t)dsv41_align_up_u64(u.len, 4096);
+                const CoalescedExtent& ext = extents_[i];
+                // Keep page cache hot in buffered mode (drop_cache = ext.direct).
+                utasks_.push_back({ext.fd, ext.fd_buf, ext.direct, ext.align, ext.off, ext.len, ext.need,
+                                   uring_bounce_.data() + boff, ext.direct});
+                boff += (size_t)dsv41_align_up_u64(ext.len, 4096u);
             }
             std::string err;
-            const bool ran = uring_->run(
-                utasks,
-                [&](size_t li) {
-                    const auto& u = ureads[done + li];
-                    uint16_t* slot_ptr = c.data.data() + (size_t)u.slot * hdim;
-                    std::memcpy(slot_ptr, utasks[li].dst + u.skew, t.row_bytes);
-                },
-                nullptr, err);
+            const bool ran = uring_->run(utasks_, {}, nullptr, err);
             if (!ran) {
                 uring_.reset();
                 break;
             }
             if (!err.empty()) throw std::runtime_error("Hy41EngramStore: " + err);
+            for (size_t li = 0; li < utasks_.size(); ++li) {
+                scatter_extent(extents_[done + li], utasks_[li].dst);
+            }
             done = end;
         }
     }
 #endif
-    for (; done < ureads.size(); ++done) {
-        uint16_t* slot_ptr = c.data.data() + (size_t)ureads[done].slot * hdim;
-        read_raw_row(t, ureads[done].row, slot_ptr);
+    for (; done < extents_.size(); ++done) {
+        const CoalescedExtent& ext = extents_[done];
+        if (!ext.direct && ext.read_count == 1) {
+            const UniqueRead& u = ureads_[ext.first_read];
+            LayerCache& c = caches_[(size_t)u.el];
+            const size_t hdim = (size_t)tables_[(size_t)u.el].head_dim;
+            uint16_t* slot_ptr = c.data.data() + (size_t)u.slot * hdim;
+            Dsv41ReadTask rt{ext.fd, ext.fd_buf, false, ext.align, ext.off, ext.len, ext.need,
+                             reinterpret_cast<uint8_t*>(slot_ptr), false};
+            dsv41_read_task(rt);
+            c.ref[(size_t)u.slot] = 1;
+        } else {
+            const size_t need_buf = (size_t)dsv41_align_up_u64(ext.len, 4096u);
+            if (fallback_bounce_.size() < need_buf) fallback_bounce_.reset(need_buf, 4096u);
+            Dsv41ReadTask rt{ext.fd, ext.fd_buf, ext.direct, ext.align, ext.off, ext.len, ext.need,
+                             fallback_bounce_.data(), ext.direct};
+            dsv41_read_task(rt);
+            scatter_extent(ext, fallback_bounce_.data());
+        }
     }
 
-    for (const auto& m : misses) {
-        std::memcpy(dst + (size_t)m.out_idx * hdim, c.data.data() + (size_t)m.slot * hdim, t.row_bytes);
+    for (const auto& m : miss_refs_) {
+        const Table& t = tables_[(size_t)m.el];
+        const LayerCache& c = caches_[(size_t)m.el];
+        std::memcpy(m.dst, c.data.data() + (size_t)m.slot * (size_t)t.head_dim, t.row_bytes);
     }
+
+    guard.active = false;
+    miss_refs_.clear();
+    ureads_.clear();
+    extents_.clear();
+    std::fill(in_flight_.begin(), in_flight_.end(), 0);
+}
+
+void Hy41EngramStore::fetch_rows(int el, const int64_t* row_ids, int count, uint16_t* dst) {
+    if (count <= 0) return;
+    if (el < 0 || (size_t)el >= tables_.size()) {
+        throw std::out_of_range("Hy41EngramStore::fetch_rows: layer index out of range");
+    }
+    if (!row_ids || !dst) {
+        throw std::invalid_argument("Hy41EngramStore::fetch_rows: null pointer");
+    }
+    std::lock_guard<std::mutex> lk(io_mu_);
+    const size_t hdim = (size_t)tables_[(size_t)el].head_dim;
+    for (int i = 0; i < count; ++i) {
+        stage_row_locked(el, row_ids[i], dst + (size_t)i * hdim);
+    }
+    flush_misses_locked();
+}
+
+void Hy41EngramStore::fetch_all_layers(int M, int n_heads, const int64_t* engram_rows,
+                                       uint16_t* const* dst_layers, int first_el, int last_el) {
+    const int n_layers = (int)tables_.size();
+    if (M <= 0 || n_heads <= 0 || n_layers == 0) return;
+    const int lo = std::max(0, first_el);
+    const int hi = (last_el < 0) ? n_layers : std::min(last_el, n_layers);
+    if (lo >= hi) return;
+    if (!engram_rows || !dst_layers) {
+        throw std::invalid_argument("Hy41EngramStore::fetch_all_layers: null pointer");
+    }
+    for (int el = lo; el < hi; ++el) {
+        if (!dst_layers[el]) {
+            throw std::invalid_argument("Hy41EngramStore::fetch_all_layers: null dst_layers entry");
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(io_mu_);
+    for (int el = lo; el < hi; ++el) {
+        uint16_t* base_dst = dst_layers[el];
+        const size_t hdim = (size_t)tables_[(size_t)el].head_dim;
+        for (int t = 0; t < M; ++t) {
+            const int64_t* rptr = engram_rows + ((size_t)t * (size_t)n_layers + (size_t)el) * (size_t)n_heads;
+            uint16_t* tok_dst = base_dst + (size_t)t * (size_t)n_heads * hdim;
+            for (int h = 0; h < n_heads; ++h) {
+                stage_row_locked(el, rptr[h], tok_dst + (size_t)h * hdim);
+            }
+        }
+    }
+    flush_misses_locked();
 }
 #endif  // XE_HY41_ENGRAM_HASH_ONLY
 

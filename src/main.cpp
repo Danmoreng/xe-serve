@@ -2529,11 +2529,15 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
                 block_tokens.push_back(next_tok);
                 for (int32_t d : drafts) block_tokens.push_back(d);
                 const int K = (int)block_tokens.size();
-                engine.verify_block(block_tokens.data(), K, verify_logits);
-
-                const auto vr = xe2::verify_hy41_dfly_block(
-                    drafts.data(), n_drafts, verify_logits.data(), engine.config().vocab_size,
-                    sp, spec_sampler, is_greedy, gen, max_tokens, stop_on_eos, eos_ids);
+                xe2::Hy41DflyVerifyResult vr;
+                if (is_greedy && !sp.has_penalties() && sp.suppressed_token_id < 0) {
+                    vr = engine.verify_block_greedy_gpu(block_tokens.data(), K, gen, max_tokens, stop_on_eos, eos_ids);
+                } else {
+                    engine.verify_block(block_tokens.data(), K, verify_logits);
+                    vr = xe2::verify_hy41_dfly_block(
+                        drafts.data(), n_drafts, verify_logits.data(), engine.config().vocab_size,
+                        sp, spec_sampler, is_greedy, gen, max_tokens, stop_on_eos, eos_ids);
+                }
                 dfly_proposed += (uint64_t)n_drafts;
                 dfly_accepted += (uint64_t)vr.accepted;
                 ++dfly_steps;
@@ -14485,6 +14489,7 @@ static int run_main(int argc, char** original_argv) {
         hopt.int8_dense = !xe2::env_flag_on("XE_HY41_BF16_DENSE");
         hopt.prewarm_experts = !xe2::env_flag_on("XE_HY41_NO_PREWARM");
         hopt.enable_dfly = !xe2::env_flag_on("XE_HY41_NO_DFLY");
+        hopt.no_graph = no_graph;
         hopt.greedy = (sp.temperature <= 0.0f);
 
         std::vector<std::unique_ptr<xe2::L0Runtime>> extra_rts;

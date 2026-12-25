@@ -260,3 +260,213 @@ kernel void hy41_exl3_accum_lat_f32(
     const float v = W[mk] * intel_convert_as_bfloat16_float(Y[(long)p * L + col]);
     hy41_x3_atomic_add_f32(Lat + (long)tok * L + col, v);
 }
+
+// Exact IEEE-754 binary16 -> FP32 without letting IGC fold (float)(half)v back to pre-rounding FP32.
+inline float hy41_x3_f16_bits_to_f32(ushort hb) {
+    const uint s = ((uint)hb & 0x8000u) << 16;
+    const uint e = ((uint)hb >> 10) & 0x1fu;
+    const uint m = (uint)hb & 0x3ffu;
+    const uint mag_bits = ((uint)hb & 0x7fffu) << 13;
+    const float fast = as_float(mag_bits) * 0x1p112f;
+    const uint fast_bits = as_uint(fast) | s;
+    const float sub = (float)m * 5.9604644775390625e-8f;
+    const uint sub_bits = as_uint(sub) | s;
+    const uint special_bits = s | (255u << 23) | (m << 13);
+    const uint is_sub = (e == 0u) ? 0xffffffffu : 0u;
+    const uint is_special = (e == 31u) ? 0xffffffffu : 0u;
+    const uint is_normal = ~(is_sub | is_special);
+    return as_float((fast_bits & is_normal) | (sub_bits & is_sub) | (special_bits & is_special));
+}
+
+inline float hy41_x3_bf2f(ushort b) { return as_float(((uint)b) << 16); }
+inline ushort hy41_x3_f2bf(float f) {
+    uint u = as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (ushort)(u >> 16);
+}
+
+// 5. Fused dual-projection slab input Hadamard-128 rotation + hoisted exact FP16-rounded row sum.
+//    Reads X_bf16[row, K] ONCE per 128-element block, writes Out0_f16[p, K] + Asum0[p] (and Out1_f16[p, K] + Asum1[p]
+//    when Out1_f16 != 0). Pairs with exl3_mul1_moe_dec_slab_b{6,7}_ha256 so Asum is hoisted out of the K-loop.
+//    Grid: (P, 1, 1), Local: (128, 1, 1).
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void hy41_moe_rot_asum_gu_slab_bf16(
+    global const ushort* restrict X_bf16,     // [M, K] BF16
+    global const int*    restrict Rows,       // [P] token row in [0, M) (or 0 -> row = p)
+    global const int*    restrict PairSlot,   // [P] slab slot or -1
+    global const uchar*  restrict Slab,       // VRAM expert slab
+    global half*         restrict Out0_f16,   // [P, K] F16
+    global half*         restrict Out1_f16,   // [P, K] F16 (or 0 for single projection)
+    global float*        restrict Asum0,      // [P] F32
+    global float*        restrict Asum1,      // [P] F32 (ignored when Out1_f16 == 0)
+    const ulong slot_bytes,
+    const ulong suh_off0,
+    const ulong suh_off1,
+    const int P, const int K
+) {
+    local float slm_s0[8];
+    local float slm_s1[8];
+    const int p    = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (p >= P) return;
+    const int sl = PairSlot[p];
+    if (sl < 0) {
+        if (sg == 0 && lane == 0) {
+            Asum0[p] = 0.0f;
+            if (Out1_f16 != 0 && Asum1 != 0) Asum1[p] = 0.0f;
+        }
+        return;
+    }
+
+    const int row = (Rows != 0) ? Rows[p] : p;
+    const int n_blk = K >> 7;
+    global const ushort* xp = X_bf16 + (long)row * K;
+    global const uchar* slot_ptr = Slab + (ulong)(uint)sl * slot_bytes;
+    global const ushort* suh0 = (global const ushort*)(slot_ptr + suh_off0);
+    global const ushort* suh1 = (Out1_f16 != 0) ? (global const ushort*)(slot_ptr + suh_off1) : 0;
+    global ushort* op0 = (global ushort*)(Out0_f16 + (long)p * K);
+    global ushort* op1 = (Out1_f16 != 0) ? (global ushort*)(Out1_f16 + (long)p * K) : 0;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        {
+            const ushort8 s0raw = intel_sub_group_block_read_us8(suh0 + k0);
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[j] = hy41_x3_bf2f(xraw[j]) * (float)as_half(s0raw[j]);
+            }
+            hy41_x3_fwht128_sg16(v, lane);
+            ushort8 o0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const ushort hb = as_ushort((half)v[j]);
+                o0[j] = hb;
+                sum0 += hy41_x3_f16_bits_to_f32(hb);
+            }
+            intel_sub_group_block_write_us8(op0 + k0, o0);
+        }
+        if (Out1_f16 != 0) {
+            const ushort8 s1raw = intel_sub_group_block_read_us8(suh1 + k0);
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[j] = hy41_x3_bf2f(xraw[j]) * (float)as_half(s1raw[j]);
+            }
+            hy41_x3_fwht128_sg16(v, lane);
+            ushort8 o1;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const ushort hb = as_ushort((half)v[j]);
+                o1[j] = hb;
+                sum1 += hy41_x3_f16_bits_to_f32(hb);
+            }
+            intel_sub_group_block_write_us8(op1 + k0, o1);
+        }
+    }
+
+    sum0 = sub_group_reduce_add(sum0);
+    if (lane == 0) slm_s0[sg] = sum0;
+    if (Out1_f16 != 0) {
+        sum1 = sub_group_reduce_add(sum1);
+        if (lane == 0) slm_s1[sg] = sum1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0 && lane == 0) {
+        float t0 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) t0 += slm_s0[i];
+        Asum0[p] = t0;
+        if (Out1_f16 != 0 && Asum1 != 0) {
+            float t1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) t1 += slm_s1[i];
+            Asum1[p] = t1;
+        }
+    }
+}
+
+// 6. Fused clamped SwiGLU (bit-identical to dsv41_moe_swiglu_rot_slab with BF16 round trip and optional routing weight)
+//    + slab down_suh + FWHT-128 + hoisted exact FP16-rounded row sum Asum[p].
+//    Grid: (P, 1, 1), Local: (128, 1, 1).
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void hy41_moe_swiglu_rot_asum_slab(
+    global const ushort* restrict G_bf16,    // [P, I] BF16
+    global const ushort* restrict U_bf16,    // [P, I] BF16
+    global const float*  restrict rw,        // [P] F32 routing weight (used when has_w != 0)
+    global const int*    restrict PairSlot,  // [P] slab slot or -1
+    global const uchar*  restrict Slab,      // VRAM expert slab
+    global half*         restrict Out_f16,   // [P, I] F16
+    global float*        restrict Asum,      // [P] F32
+    const ulong slot_bytes,
+    const ulong suh_off,
+    const int P, const int I,
+    const float limit, const int has_w
+) {
+    local float slm_s[8];
+    const int p    = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (p >= P) return;
+    const int sl = PairSlot[p];
+    if (sl < 0) {
+        if (sg == 0 && lane == 0) Asum[p] = 0.0f;
+        return;
+    }
+
+    const int n_blk = I >> 7;
+    const float w = (has_w != 0) ? rw[p] : 1.0f;
+    global const ushort* gp  = G_bf16 + (long)p * I;
+    global const ushort* up  = U_bf16 + (long)p * I;
+    global const ushort* suh = (global const ushort*)(Slab + (ulong)(uint)sl * slot_bytes + suh_off);
+    global ushort* op        = (global ushort*)(Out_f16 + (long)p * I);
+
+    float sum = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+        const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8(suh + k0);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float gv = hy41_x3_bf2f(graw[j]);
+            float uv = hy41_x3_bf2f(uraw[j]);
+            if (limit > 0.0f) {
+                uv = clamp(uv, -limit, limit);
+                gv = fmin(gv, limit);
+            }
+            float h = (gv / (1.0f + exp(-gv))) * uv;
+            if (has_w != 0) h = w * h;
+            v[j] = hy41_x3_bf2f(hy41_x3_f2bf(h)) * (float)as_half(sraw[j]);
+        }
+        hy41_x3_fwht128_sg16(v, lane);
+        ushort8 o;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const ushort hb = as_ushort((half)v[j]);
+            o[j] = hb;
+            sum += hy41_x3_f16_bits_to_f32(hb);
+        }
+        intel_sub_group_block_write_us8(op + k0, o);
+    }
+
+    sum = sub_group_reduce_add(sum);
+    if (lane == 0) slm_s[sg] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += slm_s[i];
+        Asum[p] = tot;
+    }
+}
+

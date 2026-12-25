@@ -490,20 +490,66 @@ private:
 class Hy41EngramPrefetch {
 public:
     using FetchFn = std::function<void(int el, const int64_t* row_ids, int count, uint16_t* dst)>;
+    using BatchFetchFn = std::function<void(int M, int n_heads, const int64_t* rows,
+                                            uint16_t* const* dsts, int first_el, int last_el)>;
 
     Hy41EngramPrefetch(FetchFn fetch_fn, int n_engram_layers, int n_heads, int head_dim)
         : fetch_fn_(std::move(fetch_fn)), n_layers_(n_engram_layers), n_heads_(n_heads), head_dim_(head_dim),
-          bufs_((size_t)std::max(0, n_engram_layers)), state_((size_t)std::max(0, n_engram_layers), LayerState::Idle) {
+          bufs_((size_t)std::max(0, n_engram_layers)), dst_ptrs_((size_t)std::max(0, n_engram_layers), nullptr),
+          state_((size_t)std::max(0, n_engram_layers), LayerState::Idle) {
         if (!fetch_fn_ || n_layers_ <= 0 || n_heads_ <= 0 || head_dim_ <= 0)
             throw std::invalid_argument("Hy41EngramPrefetch: invalid geometry or null fetch_fn");
         worker_ = std::thread([this] { worker_loop(); });
     }
 
+    Hy41EngramPrefetch(BatchFetchFn batch_fetch_fn, int n_engram_layers, int n_heads, int head_dim)
+        : batch_fetch_fn_(std::move(batch_fetch_fn)), n_layers_(n_engram_layers), n_heads_(n_heads), head_dim_(head_dim),
+          bufs_((size_t)std::max(0, n_engram_layers)), dst_ptrs_((size_t)std::max(0, n_engram_layers), nullptr),
+          state_((size_t)std::max(0, n_engram_layers), LayerState::Idle) {
+        if (!batch_fetch_fn_ || n_layers_ <= 0 || n_heads_ <= 0 || head_dim_ <= 0)
+            throw std::invalid_argument("Hy41EngramPrefetch: invalid geometry or null batch_fetch_fn");
+        worker_ = std::thread([this] { worker_loop(); });
+    }
+
     template <class Store>
     static std::unique_ptr<Hy41EngramPrefetch> from_store(Store& store, int n_heads) {
-        return std::make_unique<Hy41EngramPrefetch>(
-            [&store](int el, const int64_t* r, int c, uint16_t* d) { store.fetch_rows(el, r, c, d); },
-            store.num_layers(), n_heads, store.head_dim());
+        if constexpr (requires(Store& s, int M, int nh, const int64_t* r, uint16_t* const* d, int lo, int hi) {
+                          s.fetch_all_layers(M, nh, r, d, lo, hi);
+                      }) {
+            return std::make_unique<Hy41EngramPrefetch>(
+                BatchFetchFn([&store](int M, int nh, const int64_t* r, uint16_t* const* d, int lo, int hi) {
+                    store.fetch_all_layers(M, nh, r, d, lo, hi);
+                }),
+                store.num_layers(), n_heads, store.head_dim());
+        } else {
+            return std::make_unique<Hy41EngramPrefetch>(
+                FetchFn([&store](int el, const int64_t* r, int c, uint16_t* d) { store.fetch_rows(el, r, c, d); }),
+                store.num_layers(), n_heads, store.head_dim());
+        }
+    }
+
+    // Shared factory for multi-rank TP consumption: retains shared_ptr<Store> for worker lifetime and uses
+    // single-batch fetch_all_layers() when Store provides it.
+    template <class Store>
+    static std::shared_ptr<Hy41EngramPrefetch> from_store_shared(std::shared_ptr<Store> store, int n_heads) {
+        if (!store) throw std::invalid_argument("Hy41EngramPrefetch::from_store_shared: null store");
+        const int nl = store->num_layers();
+        const int hd = store->head_dim();
+        if constexpr (requires(Store& s, int M, int nh, const int64_t* r, uint16_t* const* d, int lo, int hi) {
+                          s.fetch_all_layers(M, nh, r, d, lo, hi);
+                      }) {
+            return std::make_shared<Hy41EngramPrefetch>(
+                BatchFetchFn([st = std::move(store)](int M, int nh, const int64_t* r, uint16_t* const* d, int lo, int hi) {
+                    st->fetch_all_layers(M, nh, r, d, lo, hi);
+                }),
+                nl, n_heads, hd);
+        } else {
+            return std::make_shared<Hy41EngramPrefetch>(
+                FetchFn([st = std::move(store)](int el, const int64_t* r, int c, uint16_t* d) {
+                    st->fetch_rows(el, r, c, d);
+                }),
+                nl, n_heads, hd);
+        }
     }
 
     ~Hy41EngramPrefetch() {
@@ -521,8 +567,11 @@ public:
     Hy41EngramPrefetch& operator=(const Hy41EngramPrefetch&) = delete;
 
     // Starts prefetching Engram layers [first_el, last_el) for M tokens (layout: [(t * n_layers + el) * n_heads + h]).
-    void start_chunk(int M, const int64_t* engram_rows, int first_el = 0, int last_el = -1) {
-        if (M <= 0 || !engram_rows) throw std::invalid_argument("Hy41EngramPrefetch::start_chunk: invalid args");
+    // When pinned_dsts != nullptr and pinned_dsts[el] != nullptr, writes directly into pinned_dsts[el] (zero memcpy)
+    // and wait_layer(el) returns pinned_dsts[el]. Returns the new chunk_id (0 if [first_el, last_el) is empty).
+    uint64_t start_chunk_into(int M, const int64_t* engram_rows, uint16_t* const* pinned_dsts,
+                              int first_el = 0, int last_el = -1) {
+        if (M <= 0 || !engram_rows) throw std::invalid_argument("Hy41EngramPrefetch::start_chunk_into: invalid args");
         const int lo = std::max(0, first_el);
         const int hi = (last_el < 0) ? n_layers_ : std::min(last_el, n_layers_);
         std::unique_lock<std::mutex> lk(mu_);
@@ -531,28 +580,50 @@ public:
         first_el_ = lo;
         last_el_ = hi;
         rows_copy_.assign(engram_rows, engram_rows + (size_t)M * (size_t)n_layers_ * (size_t)n_heads_);
-        const size_t layer_elems = (size_t)M * (size_t)n_heads_ * (size_t)head_dim_;
+        layer_elems_ = (size_t)M * (size_t)n_heads_ * (size_t)head_dim_;
         for (int el = 0; el < n_layers_; ++el) {
             if (el >= lo && el < hi) {
-                bufs_[(size_t)el].resize(layer_elems);
+                if (pinned_dsts != nullptr && pinned_dsts[el] != nullptr) {
+                    dst_ptrs_[(size_t)el] = pinned_dsts[el];
+                } else {
+                    bufs_[(size_t)el].resize(layer_elems_);
+                    dst_ptrs_[(size_t)el] = bufs_[(size_t)el].data();
+                }
                 state_[(size_t)el] = LayerState::Pending;
             } else {
+                dst_ptrs_[(size_t)el] = nullptr;
                 state_[(size_t)el] = LayerState::Idle;
             }
         }
         err_ = nullptr;
         active_ = (lo < hi);
+        uint64_t cid = 0;
         if (active_) {
-            ++work_gen_;
+            cid = ++work_gen_;
+            published_gen_.store(cid, std::memory_order_release);
             lk.unlock();
             work_cv_.notify_one();
         }
+        return cid;
     }
 
-    const uint16_t* wait_layer(int el, size_t* out_elems = nullptr) {
+    // Backward-compatible chunk starter using internal host buffers.
+    uint64_t start_chunk(int M, const int64_t* engram_rows, int first_el = 0, int last_el = -1) {
+        return start_chunk_into(M, engram_rows, nullptr, first_el, last_el);
+    }
+
+    // Thread-safe for concurrent multi-rank callers (e.g. TP=2 Rank 0 and Rank 1 reading the same chunk).
+    // If expected_chunk_id > 0, waits until chunk_id >= expected_chunk_id before checking layer readiness.
+    const uint16_t* wait_layer(int el, size_t* out_elems = nullptr, uint64_t expected_chunk_id = 0) {
         if (el < 0 || el >= n_layers_) throw std::out_of_range("Hy41EngramPrefetch::wait_layer: el out of range");
         std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [this, el] { return state_[(size_t)el] != LayerState::Pending || stop_; });
+        done_cv_.wait(lk, [this, el, expected_chunk_id] {
+            if (stop_) return true;
+            if (expected_chunk_id > 0 && work_gen_ < expected_chunk_id) return false;
+            return state_[(size_t)el] != LayerState::Pending;
+        });
+        if (expected_chunk_id > 0 && work_gen_ > expected_chunk_id)
+            throw std::logic_error("Hy41EngramPrefetch::wait_layer: chunk superseded");
         if (state_[(size_t)el] == LayerState::Failed) {
             std::exception_ptr e = err_;
             lk.unlock();
@@ -561,8 +632,25 @@ public:
         }
         if (state_[(size_t)el] != LayerState::Ready)
             throw std::logic_error("Hy41EngramPrefetch::wait_layer: layer was not scheduled");
-        if (out_elems) *out_elems = bufs_[(size_t)el].size();
-        return bufs_[(size_t)el].data();
+        if (out_elems) *out_elems = layer_elems_;
+        return dst_ptrs_[(size_t)el];
+    }
+
+    // Waits until all scheduled layers in the current (or expected_chunk_id) chunk finish; rethrows worker errors.
+    void wait_all(uint64_t expected_chunk_id = 0) {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [this, expected_chunk_id] {
+            if (stop_) return true;
+            if (expected_chunk_id > 0 && work_gen_ < expected_chunk_id) return false;
+            return !active_;
+        });
+        if (expected_chunk_id > 0 && work_gen_ > expected_chunk_id)
+            throw std::logic_error("Hy41EngramPrefetch::wait_all: chunk superseded");
+        if (err_) {
+            std::exception_ptr e = err_;
+            lk.unlock();
+            std::rethrow_exception(e);
+        }
     }
 
     void cancel() {
@@ -574,6 +662,8 @@ public:
         std::unique_lock<std::mutex> lk(mu_);
         done_cv_.wait(lk, [this] { return !active_; });
     }
+    uint64_t current_chunk_id() const noexcept { return published_gen_.load(std::memory_order_acquire); }
+    bool is_batched() const noexcept { return static_cast<bool>(batch_fetch_fn_); }
     uint64_t layers_prefetched() const noexcept { return layers_prefetched_.load(std::memory_order_relaxed); }
 
 private:
@@ -593,6 +683,42 @@ private:
                 lo = first_el_;
                 hi = last_el_;
             }
+            if (batch_fetch_fn_) {
+                bool cancelled = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (stop_ || cancel_gen_ == gen) {
+                        for (int j = lo; j < hi; ++j) state_[(size_t)j] = LayerState::Idle;
+                        cancelled = true;
+                    }
+                }
+                if (!cancelled) {
+                    std::exception_ptr ex;
+                    try {
+                        batch_fetch_fn_(M, n_heads_, rows_copy_.data(), dst_ptrs_.data(), lo, hi);
+                    } catch (...) {
+                        ex = std::current_exception();
+                    }
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (ex) {
+                        err_ = ex;
+                        for (int j = lo; j < hi; ++j) state_[(size_t)j] = LayerState::Failed;
+                    } else if (stop_ || cancel_gen_ == gen) {
+                        for (int j = lo; j < hi; ++j) state_[(size_t)j] = LayerState::Idle;
+                    } else {
+                        for (int j = lo; j < hi; ++j) state_[(size_t)j] = LayerState::Ready;
+                        layers_prefetched_.fetch_add((uint64_t)(hi - lo), std::memory_order_relaxed);
+                    }
+                    active_ = false;
+                    done_cv_.notify_all();
+                } else {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    active_ = false;
+                    done_cv_.notify_all();
+                }
+                continue;
+            }
+
             for (int el = lo; el < hi; ++el) {
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -601,19 +727,21 @@ private:
                         break;
                     }
                 }
-                uint16_t* dst_layer = bufs_[(size_t)el].data();
+                uint16_t* dst_layer = dst_ptrs_[(size_t)el];
                 std::exception_ptr ex;
                 try {
                     if (M == 1) {
                         const int64_t* rptr = rows_copy_.data() + (size_t)el * (size_t)n_heads_;
                         fetch_fn_(el, rptr, n_heads_, dst_layer);
                     } else {
-                        std::vector<int64_t> flat_rows((size_t)M * (size_t)n_heads_);
+                        flat_rows_.resize((size_t)M * (size_t)n_heads_);
                         for (int t = 0; t < M; ++t) {
-                            const int64_t* rptr = rows_copy_.data() + ((size_t)t * (size_t)n_layers_ + (size_t)el) * (size_t)n_heads_;
-                            std::memcpy(flat_rows.data() + (size_t)t * (size_t)n_heads_, rptr, (size_t)n_heads_ * sizeof(int64_t));
+                            const int64_t* rptr =
+                                rows_copy_.data() + ((size_t)t * (size_t)n_layers_ + (size_t)el) * (size_t)n_heads_;
+                            std::memcpy(flat_rows_.data() + (size_t)t * (size_t)n_heads_, rptr,
+                                        (size_t)n_heads_ * sizeof(int64_t));
                         }
-                        fetch_fn_(el, flat_rows.data(), M * n_heads_, dst_layer);
+                        fetch_fn_(el, flat_rows_.data(), M * n_heads_, dst_layer);
                     }
                 } catch (...) {
                     ex = std::current_exception();
@@ -638,15 +766,20 @@ private:
     }
 
     FetchFn fetch_fn_;
+    BatchFetchFn batch_fetch_fn_;
     int n_layers_ = 0, n_heads_ = 0, head_dim_ = 0;
     std::mutex mu_;
     std::condition_variable work_cv_, done_cv_;
     std::thread worker_;
     std::vector<int64_t> rows_copy_;
+    std::vector<int64_t> flat_rows_;
     std::vector<std::vector<uint16_t>> bufs_;
+    std::vector<uint16_t*> dst_ptrs_;
     std::vector<LayerState> state_;
+    size_t layer_elems_ = 0;
     int cur_M_ = 0, first_el_ = 0, last_el_ = 0;
     uint64_t work_gen_ = 0, cancel_gen_ = 0;
+    std::atomic<uint64_t> published_gen_{0};
     bool active_ = false, stop_ = false;
     std::exception_ptr err_;
     std::atomic<uint64_t> layers_prefetched_{0};

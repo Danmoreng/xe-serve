@@ -823,7 +823,9 @@ kernel void hy41_mla_absorb_q_xmx_bf16(
     const size_t q_row_stride = (size_t)n_heads * (size_t)qk_dim;
     const size_t y_row_stride = (size_t)n_heads * (size_t)kv_dim;
     const global ushort* q_head = q_b + (size_t)h * (size_t)qk_dim;
-    const global ushort* w_head = kv_b_weight + (size_t)h * (size_t)(nope_dim + v_dim) * (size_t)kv_lora;
+    const global ushort* w_head = (v_dim == 0)
+        ? (kv_b_weight + (size_t)h * (size_t)kv_lora * (size_t)nope_dim)
+        : (kv_b_weight + (size_t)h * (size_t)(nope_dim + v_dim) * (size_t)kv_lora);
 
     const int col  = n_base + (sg_n << 4) + lane;
     const int wcol = min(col, kv_lora - 1);
@@ -866,8 +868,15 @@ kernel void hy41_mla_absorb_q_xmx_bf16(
             (short)a_slm[bank][r0 + 4][16 + lane], (short)a_slm[bank][r0 + 5][16 + lane],
             (short)a_slm[bank][r0 + 6][16 + lane], (short)a_slm[bank][r0 + 7][16 + lane]);
 
-        const int8 w0 = hyx_gather_wk_col16(w_head, wcol, k0, kv_lora);
-        const int8 w1 = hyx_gather_wk_col16(w_head, wcol, k0 + 16, kv_lora);
+        int8 w0, w1;
+        if (v_dim == 0) {
+            const global uint* wr_u = (const global uint*)(w_head + (size_t)wcol * (size_t)nope_dim + (size_t)k0);
+            w0 = as_int8(vload8(0, wr_u));
+            w1 = as_int8(vload8(0, wr_u + 8));
+        } else {
+            w0 = hyx_gather_wk_col16(w_head, wcol, k0, kv_lora);
+            w1 = hyx_gather_wk_col16(w_head, wcol, k0 + 16, kv_lora);
+        }
 
         acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, w0, acc0);
         acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, w1, acc0);

@@ -10,6 +10,7 @@
 // + Built-in DFly2.1 5-layer speculative drafter (K=8, ndiff=0 greedy + unbiased sampled)
 // + 1x GPU, --pp N|auto, and --tp 2 (with EP=2 & P2P AllReduce).
 
+#include "exl3_cpu_cold_moe.hpp"
 #include "hy41_config.hpp"
 #include "hy41_cpu_cold_moe.hpp"
 #include "hy41_dense_int8.hpp"
@@ -78,7 +79,8 @@ struct Hy41IndexerWeights {
 struct Hy41EngramGpuWeights {
     void* lookup_per_head_norms = nullptr; // BF16 [16, 96] stacked
     Hy41Linear value_proj;                 // BF16 [H, 1536] + bias [H]
-    std::array<Hy41Linear, 4> key_projs;   // BF16 [H, 1536] + bias [H]
+    std::array<Hy41Linear, 4> key_projs;   // BF16 [H, 1536] + bias [H] (unused when key_projs_stacked valid)
+    Hy41Linear key_projs_stacked;          // BF16 [4*H, 1536] + bias [4*H] (1-launch stacked keys, 0 extra VRAM)
     void* norm_key = nullptr;              // BF16 [4, H] stacked
     void* norm_query = nullptr;            // BF16 [4, H] stacked
     void* pre_gamma = nullptr;             // BF16 [H]
@@ -104,7 +106,8 @@ struct Hy41LayerWeights {
     Hy41Linear q_b_proj;
     Hy41Linear kv_a_proj_with_mqa;
     void* kv_a_layernorm = nullptr;
-    void* kv_b_weight = nullptr;    // BF16 [local_heads * (nope_dim + v_dim), kv_lora_rank]
+    void* kv_b_wk_t = nullptr;      // BF16 [local_heads, kv_lora_rank, nope_dim] (coalesced W_k^T, 0 extra VRAM)
+    void* kv_b_wv = nullptr;        // BF16 [local_heads, v_dim, kv_lora_rank] (pure W_v)
     Hy41Linear linear_gate;
     Hy41Linear o_proj;
     void* learnable_sink = nullptr; // F32 [local_heads]
@@ -162,12 +165,13 @@ struct Hy41Options {
     int prefill_chunk = 256;
     double moe_host_gb = -1.0;      // < 0: auto, 0: off
     int expert_vram_slots = -1;     // < 0: auto
-    size_t engram_cache_rows = 65536;
+    size_t engram_cache_rows = 0;   // 0: auto-size from MemAvailable / 16 (128 MiB..2 GiB) or XE_HY41_ENGRAM_CACHE_MB
     bool disable_engram = false;
     bool greedy = false;
     bool int8_dense = true;         // runtime-quantize large BF16 dense linears + lm_head to INT8 g128
     bool prewarm_experts = true;    // startup parallel O_DIRECT pre-warm of VRAM + Host RAM slabs
     bool enable_dfly = true;        // load built-in DFly2.1 5-layer drafter when present
+    bool no_graph = false;          // disable L0 recorded command-list graph replay (--no-graph)
     int layer_start = 0;            // pipeline stage start layer (inclusive)
     int layer_end = -1;             // pipeline stage end layer (exclusive; -1 = all)
     int tp_rank = 0;
@@ -185,11 +189,19 @@ public:
 
     const Hy41Config& config() const { return cfg_; }
     int max_seq() const { return max_seq_; }
+    int max_chunk() const { return max_chunk_; }
     int pos() const { return pos_; }
     void reset();
     void save_hot_profile();
 
     void link_tp();
+    std::shared_ptr<Hy41EngramStore> engram_store_shared() const { return engram_store_; }
+    std::shared_ptr<Hy41EngramPrefetch> engram_prefetch_shared() const { return engram_prefetch_; }
+    void attach_shared_engram(std::shared_ptr<Hy41EngramStore> store,
+                              std::shared_ptr<Hy41EngramPrefetch> prefetch);
+    uint64_t start_shared_engram_chunk(const int32_t* cur_toks, int chunk, int cur_pos);
+    void set_external_engram_chunk(uint64_t chunk_id) { external_engram_chunk_id_ = chunk_id; }
+    void drain_shared_engram_chunk();
 
     // Prefill `n` tokens starting at current pos_ (returns next token id if sample_last is true).
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, std::mt19937& rng,
@@ -209,6 +221,12 @@ public:
     Hy41DflyDrafter* dfly() { return dfly_.get(); }
     std::vector<int32_t> propose_dfly(int32_t anchor_tok);
     void verify_block(const int32_t* block_tokens, int K, std::vector<float>& out_local_logits);
+    // Zero-4.35MB-D2H GPU-side greedy verify: runs target verify_block forward and computes per-row local argmax
+    // (out_vals[K], out_global_ids[K]) on GPU (72 B D2H instead of 4.35 MB logits!).
+    void verify_block_argmax(const int32_t* block_tokens, int K, float* out_vals, int32_t* out_global_ids);
+    Hy41DflyVerifyResult verify_block_greedy_gpu(const int32_t* block_tokens, int K,
+                                                 int emitted_so_far, int max_tokens,
+                                                 bool stop_on_eos, const std::set<int>& eos_ids);
     void rollback_to(int new_pos, int commit_row_idx);
 
     bool is_first_stage() const { return layer_start_ == 0; }
@@ -235,13 +253,15 @@ private:
     void launch_linear_triple(const Hy41Linear& a, const Hy41Linear& b, const Hy41Linear& c,
                               void* x, void* ya, void* yb, void* yc, int M);
     void launch_lm_head(void* x, void* logits_out, int M);
-    void run_layer(int layer_idx, int M, int start_pos, const int32_t* tok_ids, const int64_t* engram_rows);
+    void run_layer(int layer_idx, int M, int start_pos, const int32_t* tok_ids, const int64_t* engram_rows,
+                   bool pre_norm_ready = false, bool* out_next_pre_norm_ready = nullptr);
     void run_engram(int layer_idx, int M, const int32_t* tok_ids, const int64_t* engram_rows);
-    void run_attention(int layer_idx, int M, int start_pos);
-    void run_moe(int layer_idx, int M);
-    void run_moe_exl3_slab(int layer_idx, int M);
+    void run_attention(int layer_idx, int M, int start_pos, bool skip_allreduce = false);
+    void run_moe(int layer_idx, int M, bool skip_allreduce = false);
+    void run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce = false);
     void prepare_layer_experts(int moe_layer_idx, const std::vector<int>& unique_eids, uint64_t epoch,
                                std::vector<int>& out_vslots, bool wait_ccs_first);
+    void verify_block_forward(const int32_t* block_tokens, int K);
     int sample_from_logits(const SamplingParams& sp, std::mt19937& rng, std::vector<float>* out_logits);
 
     L0Runtime& l0_;
@@ -273,11 +293,20 @@ private:
     ze_kernel_handle_t k_ihc_collapse_ = nullptr;
     ze_kernel_handle_t k_ihc_expand_ = nullptr;
     ze_kernel_handle_t k_ihc_head_ = nullptr;
+    ze_kernel_handle_t k_post_norm_ihc_bridge_ = nullptr;
+    ze_kernel_handle_t k_tp2_ar_post_ihc_pre_ = nullptr;
     ze_kernel_handle_t k_rope_ = nullptr;
+    ze_kernel_handle_t k_rope_dynpos_ = nullptr;
     ze_kernel_handle_t k_kv_store_ = nullptr;
+    ze_kernel_handle_t k_kv_norm_rope_store_ = nullptr;
+    ze_kernel_handle_t k_kv_norm_rope_store_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_ = nullptr;
+    ze_kernel_handle_t k_mla_absorb_q_rope_t_ = nullptr;
+    ze_kernel_handle_t k_mla_absorb_q_rope_t_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_split_ = nullptr;
+    ze_kernel_handle_t k_mla_attn_g8_split_dynpos_ = nullptr;
+    ze_kernel_handle_t k_mla_attn_g8_single_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_reduce_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_xmx_ = nullptr;
@@ -297,6 +326,7 @@ private:
     ze_kernel_handle_t k_lm_head_ = nullptr;
     ze_kernel_handle_t k_swiglu_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;
+    ze_kernel_handle_t k_router_topk_fast_sg16_ = nullptr;
     ze_kernel_handle_t k_moe_gate_up_ = nullptr;
     ze_kernel_handle_t k_moe_down_ = nullptr;
     ze_kernel_handle_t k_moe_xmx_gate_up_ = nullptr;
@@ -324,6 +354,7 @@ private:
 
     // Global weights
     void* embed_tokens_ = nullptr;
+    void* h_embed_tokens_pinned_ = nullptr; // optional pinned Host USM embed_tokens (GPU-readable, 0 VRAM!)
     std::vector<uint16_t> h_embed_tokens_; // optional host-RAM embed_tokens (saves 0.71 GiB VRAM/GPU)
     void* h_embed_stage_ = nullptr;        // pinned staging [M, hc_mult, H] BF16 for host embed lookup
     Hy41HcWeights hc_head_;
@@ -342,12 +373,14 @@ private:
     std::unique_ptr<Hy41DflyDrafter> dfly_;
     void* d_last_hidden_ = nullptr;      // BF16 [H] saved post-final_norm hidden state for DFly2.1
 
-    // Engram host state & background prefetch
+    // Engram host state & background prefetch (shared across TP=2 ranks via Hy41TpGroup)
     Hy41EngramHash engram_hash_;
-    std::unique_ptr<Hy41EngramStore> engram_store_;
-    std::unique_ptr<Hy41EngramPrefetch> engram_prefetch_;
+    std::shared_ptr<Hy41EngramStore> engram_store_;
+    std::shared_ptr<Hy41EngramPrefetch> engram_prefetch_;
     bool engram_prefetch_active_ = false;
-    void* h_engram_pinned_ = nullptr;    // pinned host buffer for zero-sync H2D
+    uint64_t engram_chunk_id_ = 0;
+    uint64_t external_engram_chunk_id_ = 0;
+    std::array<void*, 4> h_engram_pinned_layers_{nullptr, nullptr, nullptr, nullptr}; // per-Engram-layer pinned staging (zero race!)
     void* h_engram_mask_pinned_ = nullptr;
 
     // 100% VRAM-resident or exclusive global-LRU VRAM+Host-RAM EXL3 (mul1) routed MoE runtime
@@ -408,6 +441,9 @@ private:
     void* d_exl3_pair_mk_ = nullptr;
     void* d_exl3_tiles_ = nullptr;
     void* d_exl3_ntiles_ = nullptr;
+    void* d_exl3_asum_g_ = nullptr;
+    void* d_exl3_asum_u_ = nullptr;
+    void* d_exl3_asum_d_ = nullptr;
 
     // 3-tier MoE expert slab (VRAM + pinned Host RAM + parallel O_DIRECT / io_uring + BCS1 mover)
     size_t expert_slot_bytes_ = 0;
@@ -428,6 +464,13 @@ private:
     std::vector<size_t> shard_align_;
     std::unique_ptr<Hy41ColdExpertPool> cold_pool_;
     std::unique_ptr<Hy41CpuColdMoePool> cpu_cold_pool_;
+    std::unique_ptr<Exl3CpuColdMoePool> exl3_cpu_cold_pool_;
+    int exl3_cpu_cold_max_ = 0;
+    double exl3_cpu_ema_ms_ = 0.16;
+    double exl3_bcs_ema_ms_ = 0.26;
+    std::vector<Exl3CpuColdTask> exl3_cpu_tasks_;
+    std::vector<int> exl3_cpu_miss_lsl_;
+    std::vector<int> exl3_gpu_miss_lsl_;
     bool use_cpu_cold_ = true;
     void* h_latent_in_ = nullptr;        // pinned BF16 [16, 1536] for CPU cold-expert input
     void* h_latent_acc_ = nullptr;       // pinned F32  [16, 1536] for CPU cold-expert output
@@ -445,6 +488,7 @@ private:
     void* h_tok_ids_ = nullptr;
     void* d_streams_ = nullptr;          // [M, 4, H]
     void* d_post_ = nullptr;             // [M, 4] f32
+    void* d_post_alt_ = nullptr;         // [M, 4] f32 (double-buffered for zero-UB restrict bridge kernels)
     void* d_collapsed_ = nullptr;        // [M, H]
     void* d_norm_ = nullptr;             // [M, H]
     void* d_q_a_ = nullptr;              // [M, q_lora]
@@ -538,6 +582,9 @@ public:
 
     std::vector<int32_t> propose_dfly(int32_t anchor_tok);
     void verify_block(const int32_t* block_tokens, int K, std::vector<float>& out_full_logits);
+    Hy41DflyVerifyResult verify_block_greedy_gpu(const int32_t* block_tokens, int K,
+                                                 int emitted_so_far, int max_tokens,
+                                                 bool stop_on_eos, const std::set<int>& eos_ids);
     void rollback_to(int new_pos, int commit_row_idx);
 
     uint64_t moe_vram_hits() const;
@@ -545,7 +592,7 @@ public:
     uint64_t moe_nvme_reads() const;
 
 private:
-    enum class Cmd : int { None = 0, Prefill, Verify, Rollback, Reset, Stop };
+    enum class Cmd : int { None = 0, Prefill, Verify, VerifyArgmax, Rollback, Reset, Stop };
     void worker_loop();
     void dispatch_rank1(Cmd cmd);
     void wait_rank1();
@@ -566,10 +613,13 @@ private:
     // Shared command payload for rank 1
     const int32_t* cmd_tokens_ = nullptr;
     int cmd_n_ = 0;
+    int cmd_cur_pos_ = 0;
     bool cmd_sample_last_ = false;
     SamplingParams cmd_sp_{};
     uint32_t cmd_seed_ = 42u;
     std::vector<float> rank1_logits_;
+    std::array<float, 16> rank1_argmax_vals_{};
+    std::array<int32_t, 16> rank1_argmax_ids_{};
     int cmd_new_pos_ = 0;
     int cmd_commit_row_ = 0;
 };
@@ -601,6 +651,9 @@ public:
 
     std::vector<int32_t> propose_dfly(int32_t anchor_tok);
     void verify_block(const int32_t* block_tokens, int K, std::vector<float>& out_full_logits);
+    Hy41DflyVerifyResult verify_block_greedy_gpu(const int32_t* block_tokens, int K,
+                                                 int emitted_so_far, int max_tokens,
+                                                 bool stop_on_eos, const std::set<int>& eos_ids);
     void rollback_to(int new_pos, int commit_row_idx);
 
     uint64_t moe_vram_hits() const;

@@ -282,10 +282,12 @@ public:
             }
 #if defined(_ZE_API_H)
             for (int r = 0; r < 2; ++r) {
-                ze_check(zeContextMakeMemoryResident(rt.context_, rt.device_, rank_recv_[r], 2 * st.slot_bytes),
-                         "zeContextMakeMemoryResident(hy41_tp_recv)");
-                ze_check(zeContextMakeMemoryResident(rt.context_, rt.device_, rank_flags_[r], 64),
-                         "zeContextMakeMemoryResident(hy41_tp_flags)");
+                if (zeContextMakeMemoryResident(rt.context_, rt.device_, rank_recv_[r], 2 * st.slot_bytes) != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("hy_v4_flash: zeContextMakeMemoryResident(hy41_tp_recv) failed");
+                }
+                if (zeContextMakeMemoryResident(rt.context_, rt.device_, rank_flags_[r], 64) != ZE_RESULT_SUCCESS) {
+                    throw std::runtime_error("hy_v4_flash: zeContextMakeMemoryResident(hy41_tp_flags) failed");
+                }
             }
 #endif
         } else {

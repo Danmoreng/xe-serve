@@ -10,11 +10,13 @@
 #include "qwen4_moe_tiers.hpp"
 #include "safetensors.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace xe2 {
@@ -68,7 +70,12 @@ public:
         std::string shard_path;
     };
 
-    Hy41EngramStore(const SafetensorsStore& store, const Hy41Config& cfg, size_t cache_rows_per_layer = 65536);
+    // Auto-sizes per-layer row cache from /proc/meminfo (MemAvailable) or XE_HY41_ENGRAM_CACHE_MB.
+    // Default budget: clamp(MemAvailable / 16, 128 MiB, 2048 MiB) split across n_layers, rounded down to power-of-two rows.
+    static size_t auto_cache_rows_per_layer(int n_layers, int head_dim);
+
+    // Passing cache_rows_per_layer == 0 selects auto_cache_rows_per_layer().
+    Hy41EngramStore(const SafetensorsStore& store, const Hy41Config& cfg, size_t cache_rows_per_layer = 0);
     ~Hy41EngramStore();
     Hy41EngramStore(const Hy41EngramStore&) = delete;
     Hy41EngramStore& operator=(const Hy41EngramStore&) = delete;
@@ -76,44 +83,111 @@ public:
     // Fetch `count` BF16 rows for Engram layer `el` into `dst` (size >= count * head_dim uint16_t).
     void fetch_rows(int el, const int64_t* row_ids, int count, uint16_t* dst);
 
+    // Fetches rows for all layers [first_el, last_el) across M tokens in ONE combined io_uring submission.
+    // engram_rows layout: [(t * n_layers + el) * n_heads + h]
+    // dst_layers[el] must have space for M * n_heads * head_dim uint16_t (for el in [first_el, last_el)).
+    void fetch_all_layers(int M, int n_heads, const int64_t* engram_rows,
+                          uint16_t* const* dst_layers, int first_el = 0, int last_el = -1);
+
     int head_dim() const { return tables_.empty() ? 0 : tables_[0].head_dim; }
     int num_layers() const { return (int)tables_.size(); }
-    uint64_t cache_hits() const { return hits_; }
-    uint64_t cache_misses() const { return misses_; }
+    size_t cache_rows_per_layer() const { return caches_.empty() ? 0 : (size_t)caches_[0].cap; }
+    bool direct_io() const noexcept { return use_direct_; }
+    uint64_t cache_hits() const { return hits_.load(std::memory_order_relaxed); }
+    uint64_t cache_misses() const { return misses_.load(std::memory_order_relaxed); }
     void clear_cache();
 
 private:
-    struct LruNode {
-        int64_t row = -1;
-        int prev = -1;
-        int next = -1;
-    };
+    static constexpr int64_t kEmptyKey = std::numeric_limits<int64_t>::min();
+    static constexpr size_t kCoalesceGapBytes = 4096;
+    static constexpr size_t kMaxExtentBytes = 65536;
+    static constexpr size_t kUringQueueDepth = 256;
+
+    // Flat open-addressed hash table (power-of-two, backward-shift deletion, zero tombstones)
+    // paired with Clock (second-chance) replacement.
     struct LayerCache {
-        std::vector<uint16_t> data;   // [cap * head_dim]
-        std::vector<LruNode> nodes;
-        std::unordered_map<int64_t, int> map;
-        int head = -1;
-        int tail = -1;
+        std::vector<uint16_t> data;    // [cap * head_dim]
+        std::vector<int64_t> slot_row; // [cap], kEmptyKey if slot is free
+        std::vector<uint8_t> ref;      // [cap]: 0=cold, 1=referenced, 2=pinned in-flight miss
+        std::vector<int64_t> ht_keys;  // [ht_cap], kEmptyKey if empty
+        std::vector<int> ht_slots;     // [ht_cap]
+        size_t ht_mask = 0;
         int cap = 0;
         int used = 0;
+        int hand = 0;
+
+        static inline size_t hash_row(int64_t row) noexcept {
+            uint64_t x = static_cast<uint64_t>(row);
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27;
+            x *= 0x94d049bb133111ebULL;
+            x ^= x >> 31;
+            return static_cast<size_t>(x);
+        }
+
         void init(int capacity, int dim);
-        void touch(int slot);
-        int alloc_or_evict(int64_t row);
+        void reset_entries();
+        int ht_find(int64_t row) const noexcept;
+        void ht_insert(int64_t row, int slot) noexcept;
+        void ht_erase(int64_t row) noexcept;
+        int alloc_or_evict(int64_t row) noexcept;
     };
 
-    void read_raw_row(const Table& t, int64_t row, uint16_t* dst);
+    struct MissRef {
+        int el = 0;
+        int slot = 0;
+        uint16_t* dst = nullptr;
+    };
+
+    struct UniqueRead {
+        int el = 0;
+        int fd = -1;
+        int fd_buf = -1;
+        bool direct = false;
+        uint32_t align = 4096;
+        int slot = 0;
+        int64_t row = 0;
+        uint64_t exact_off = 0;
+        uint64_t aligned_off = 0;
+        size_t len = 0;
+        size_t row_bytes = 0;
+    };
+
+    struct CoalescedExtent {
+        int fd = -1;
+        int fd_buf = -1;
+        bool direct = false;
+        uint32_t align = 4096;
+        uint64_t off = 0;
+        size_t len = 0;
+        size_t need = 0;
+        size_t first_read = 0;
+        size_t read_count = 0;
+    };
+
+    void stage_row_locked(int el, int64_t r, uint16_t* dst_row);
+    void flush_misses_locked();
+    void rollback_in_flight_locked() noexcept;
 
     std::vector<Table> tables_;
     std::vector<LayerCache> caches_;
-    std::vector<uint8_t> bounce_raw_;
-    uint8_t* bounce_aligned_ = nullptr;
-    size_t bounce_cap_ = 0;
+    bool use_direct_ = false;
+    mutable std::mutex io_mu_;
+
+    // Reusable scratch buffers (0 heap allocations in steady state)
+    std::vector<int> in_flight_;
+    std::vector<MissRef> miss_refs_;
+    std::vector<UniqueRead> ureads_;
+    std::vector<CoalescedExtent> extents_;
+    std::vector<Dsv41ReadTask> utasks_;
+    Dsv41AlignedBuffer fallback_bounce_;
 #ifdef DSV41_HAVE_LINUX_IO_URING
     std::unique_ptr<Dsv41IoUring> uring_;
     Dsv41AlignedBuffer uring_bounce_;
 #endif
-    uint64_t hits_ = 0;
-    uint64_t misses_ = 0;
+    std::atomic<uint64_t> hits_{0};
+    std::atomic<uint64_t> misses_{0};
 };
 
 }  // namespace xe2

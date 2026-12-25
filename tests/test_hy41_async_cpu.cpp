@@ -314,12 +314,280 @@ static void test_engram_prefetch_worker() {
     std::printf("[PASS] Hy41EngramPrefetch (32 chunks, cancel, error propagation, zero races)\n");
 }
 
+static void test_engram_prefetch_batched_pinned_and_tp2() {
+    constexpr int n_el = 4;
+    constexpr int n_heads = 16;
+    constexpr int hdim = 96;
+
+    auto expected_val = [](int el, int64_t row, int d) -> uint16_t {
+        return (uint16_t)(((el * 131 + row * 7 + d) ^ 0x5A3C) & 0xFFFF);
+    };
+
+    // 1. Batched BatchFetchFn + start_chunk_into direct-to-pinned-buffer zero-copy path.
+    {
+        std::atomic<int> batch_calls{0};
+        Hy41EngramPrefetch pf(
+            Hy41EngramPrefetch::BatchFetchFn(
+                [&](int M, int nh, const int64_t* rows, uint16_t* const* dsts, int lo, int hi) {
+                    batch_calls.fetch_add(1, std::memory_order_relaxed);
+                    for (int el = lo; el < hi; ++el) {
+                        uint16_t* base = dsts[el];
+                        assert(base != nullptr);
+                        for (int t = 0; t < M; ++t) {
+                            const int64_t* rptr = rows + ((size_t)t * (size_t)n_el + (size_t)el) * (size_t)nh;
+                            uint16_t* tok_dst = base + (size_t)t * (size_t)nh * (size_t)hdim;
+                            for (int h = 0; h < nh; ++h) {
+                                for (int d = 0; d < hdim; ++d) {
+                                    tok_dst[(size_t)h * (size_t)hdim + (size_t)d] = expected_val(el, rptr[h], d);
+                                }
+                            }
+                        }
+                    }
+                }),
+            n_el, n_heads, hdim);
+        assert(pf.is_batched());
+
+        constexpr int max_M = 8;
+        std::array<std::vector<uint16_t>, n_el> pinned;
+        std::array<uint16_t*, n_el> pinned_ptrs{};
+        for (int el = 0; el < n_el; ++el) {
+            pinned[(size_t)el].resize((size_t)max_M * (size_t)n_heads * (size_t)hdim, 0);
+            pinned_ptrs[(size_t)el] = pinned[(size_t)el].data();
+        }
+
+        const int ms[] = {1, 2, 4, 8};
+        for (int iter = 0; iter < 16; ++iter) {
+            const int M = ms[iter % 4];
+            const int lo = (iter % 4 == 3) ? 1 : 0;
+            const int hi = (iter % 4 == 3) ? 3 : n_el;
+            std::vector<int64_t> rows((size_t)M * (size_t)n_el * (size_t)n_heads);
+            for (size_t i = 0; i < rows.size(); ++i) rows[i] = (int64_t)(iter * 29 + (int)i);
+
+            // Mix full pinned array and partial null entry (el=1 falls back to internal buffer on iter==5).
+            std::array<uint16_t*, n_el> call_ptrs = pinned_ptrs;
+            if (iter == 5) call_ptrs[1] = nullptr;
+
+            const uint64_t cid = pf.start_chunk_into(M, rows.data(), call_ptrs.data(), lo, hi);
+            assert(cid == (uint64_t)(iter + 1));
+            assert(pf.current_chunk_id() == cid);
+            pf.wait_all(cid);
+
+            for (int el = lo; el < hi; ++el) {
+                size_t elems = 0;
+                const uint16_t* got = pf.wait_layer(el, &elems, cid);
+                assert(elems == (size_t)M * (size_t)n_heads * (size_t)hdim);
+                if (call_ptrs[(size_t)el] != nullptr) {
+                    assert(got == call_ptrs[(size_t)el]);
+                } else {
+                    assert(got != nullptr && got != pinned_ptrs[(size_t)el]);
+                }
+                for (int t = 0; t < M; ++t) {
+                    for (int h = 0; h < n_heads; ++h) {
+                        const int64_t r = rows[((size_t)t * (size_t)n_el + (size_t)el) * (size_t)n_heads + (size_t)h];
+                        const uint16_t* cell = got + ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)hdim;
+                        assert(cell[0] == expected_val(el, r, 0));
+                        assert(cell[hdim - 1] == expected_val(el, r, hdim - 1));
+                    }
+                }
+            }
+        }
+        // Exactly 1 batched fetch call per chunk (not 4 serial per-layer calls).
+        assert(batch_calls.load() == 16);
+
+        // Batched error propagation via wait_layer and wait_all.
+        Hy41EngramPrefetch err_pf(
+            Hy41EngramPrefetch::BatchFetchFn([](int, int, const int64_t*, uint16_t* const*, int, int) {
+                throw std::runtime_error("batched io_uring fault");
+            }),
+            n_el, n_heads, hdim);
+        std::vector<int64_t> rows((size_t)n_el * (size_t)n_heads, 7);
+        const uint64_t cid = err_pf.start_chunk(1, rows.data());
+        bool caught_wait_all = false;
+        try {
+            err_pf.wait_all(cid);
+        } catch (const std::runtime_error& e) {
+            caught_wait_all = std::string(e.what()).find("batched io_uring fault") != std::string::npos;
+        }
+        assert(caught_wait_all);
+        bool caught_wait_layer = false;
+        try {
+            (void)err_pf.wait_layer(0, nullptr, cid);
+        } catch (const std::runtime_error& e) {
+            caught_wait_layer = std::string(e.what()).find("batched io_uring fault") != std::string::npos;
+        }
+        assert(caught_wait_layer);
+        err_pf.drain();
+    }
+
+    // 2. from_store_shared + TP=2 multi-threaded concurrent readers across 64 chunks.
+    {
+        struct MockLegacyStore {
+            int num_layers() const { return n_el; }
+            int head_dim() const { return hdim; }
+            void fetch_rows(int el, const int64_t* r, int c, uint16_t* d) {
+                for (int i = 0; i < c; ++i)
+                    for (int k = 0; k < hdim; ++k) d[(size_t)i * (size_t)hdim + (size_t)k] = (uint16_t)(el + r[i] + k);
+            }
+        };
+        auto legacy_pf = Hy41EngramPrefetch::from_store_shared(std::make_shared<MockLegacyStore>(), n_heads);
+        assert(!legacy_pf->is_batched());
+
+        struct MockBatchedStore {
+            std::atomic<int> batch_calls{0};
+            std::atomic<int> row_calls{0};
+            int num_layers() const { return n_el; }
+            int head_dim() const { return hdim; }
+            void fetch_rows(int el, const int64_t* r, int c, uint16_t* d) {
+                row_calls.fetch_add(1, std::memory_order_relaxed);
+                for (int i = 0; i < c; ++i)
+                    for (int k = 0; k < hdim; ++k)
+                        d[(size_t)i * (size_t)hdim + (size_t)k] = (uint16_t)(((el * 131 + r[i] * 7 + k) ^ 0x5A3C) & 0xFFFF);
+            }
+            void fetch_all_layers(int M, int nh, const int64_t* rows, uint16_t* const* dsts, int lo, int hi) {
+                batch_calls.fetch_add(1, std::memory_order_relaxed);
+                for (int el = lo; el < hi; ++el) {
+                    for (int t = 0; t < M; ++t) {
+                        const int64_t* rptr = rows + ((size_t)t * (size_t)n_el + (size_t)el) * (size_t)nh;
+                        uint16_t* tok_dst = dsts[el] + (size_t)t * (size_t)nh * (size_t)hdim;
+                        for (int h = 0; h < nh; ++h)
+                            for (int k = 0; k < hdim; ++k)
+                                tok_dst[(size_t)h * (size_t)hdim + (size_t)k] =
+                                    (uint16_t)(((el * 131 + rptr[h] * 7 + k) ^ 0x5A3C) & 0xFFFF);
+                    }
+                }
+            }
+        };
+
+        auto store = std::make_shared<MockBatchedStore>();
+        auto shared_pf = Hy41EngramPrefetch::from_store_shared(store, n_heads);
+        assert(shared_pf->is_batched());
+
+        constexpr int kChunks = 64;
+        constexpr int kMaxM = 4;
+        std::array<std::vector<uint16_t>, n_el> shared_pinned;
+        std::array<uint16_t*, n_el> shared_ptrs{};
+        for (int el = 0; el < n_el; ++el) {
+            shared_pinned[(size_t)el].resize((size_t)kMaxM * (size_t)n_heads * (size_t)hdim, 0);
+            shared_ptrs[(size_t)el] = shared_pinned[(size_t)el].data();
+        }
+
+        // Reusable step state synchronized via simple barrier between Rank 0 and Rank 1.
+        std::mutex step_mu;
+        std::condition_variable step_cv;
+        int phase_done = 0;
+        int cur_step = -1;
+        int step_M = 1;
+        uint64_t step_cid = 0;
+        std::vector<int64_t> step_rows;
+        std::atomic<int> rank0_ok{0}, rank1_ok{0};
+
+        auto verify_rank = [&](int rank, int step, int M, uint64_t cid, const std::vector<int64_t>& rows) {
+            for (int k = 0; k < n_el; ++k) {
+                const int el = (rank == 0) ? k : (n_el - 1 - k);
+                size_t elems = 0;
+                const uint16_t* got = shared_pf->wait_layer(el, &elems, cid);
+                assert(elems == (size_t)M * (size_t)n_heads * (size_t)hdim);
+                if (step < 32) {
+                    assert(got == shared_ptrs[(size_t)el]);
+                }
+                for (int t = 0; t < M; ++t) {
+                    for (int h = 0; h < n_heads; ++h) {
+                        const int64_t r = rows[((size_t)t * (size_t)n_el + (size_t)el) * (size_t)n_heads + (size_t)h];
+                        const uint16_t* cell = got + ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)hdim;
+                        assert(cell[0] == expected_val(el, r, 0));
+                        assert(cell[hdim / 2] == expected_val(el, r, hdim / 2));
+                        assert(cell[hdim - 1] == expected_val(el, r, hdim - 1));
+                    }
+                }
+            }
+            shared_pf->wait_all(cid);
+        };
+
+        // Rank 1 runs in its own thread; Rank 0 drives steps and consumes concurrently with Rank 1.
+        std::thread rank1([&] {
+            for (int step = 0; step < kChunks; ++step) {
+                int M = 0;
+                uint64_t cid = 0;
+                std::vector<int64_t> rows_local;
+                if (step < 32) {
+                    // Pattern A: wait for Rank 0 to publish chunk, then read concurrently.
+                    std::unique_lock<std::mutex> lk(step_mu);
+                    step_cv.wait(lk, [&] { return cur_step == step; });
+                    M = step_M;
+                    cid = step_cid;
+                    rows_local = step_rows;
+                } else {
+                    // Pattern B: Rank 1 calls wait_layer(expected_chunk_id) BEFORE Rank 0 calls start_chunk!
+                    M = (step % kMaxM) + 1;
+                    cid = (uint64_t)(step + 1);
+                    rows_local.resize((size_t)M * (size_t)n_el * (size_t)n_heads);
+                    for (size_t i = 0; i < rows_local.size(); ++i) rows_local[i] = (int64_t)(step * 37 + (int)i);
+                }
+                verify_rank(1, step, M, cid, rows_local);
+                rank1_ok.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lk(step_mu);
+                    ++phase_done;
+                }
+                step_cv.notify_all();
+                // Wait for Rank 0 to finish verifying this step before advancing to next step.
+                {
+                    std::unique_lock<std::mutex> lk(step_mu);
+                    step_cv.wait(lk, [&] { return phase_done >= (step + 1) * 2; });
+                }
+            }
+        });
+
+        for (int step = 0; step < kChunks; ++step) {
+            const int M = (step % kMaxM) + 1;
+            std::vector<int64_t> rows((size_t)M * (size_t)n_el * (size_t)n_heads);
+            for (size_t i = 0; i < rows.size(); ++i) rows[i] = (int64_t)(step * 37 + (int)i);
+            uint64_t cid = 0;
+            if (step < 32) {
+                cid = shared_pf->start_chunk_into(M, rows.data(), shared_ptrs.data());
+                assert(cid == (uint64_t)(step + 1));
+                {
+                    std::lock_guard<std::mutex> lk(step_mu);
+                    step_M = M;
+                    step_cid = cid;
+                    step_rows = rows;
+                    cur_step = step;
+                }
+                step_cv.notify_all();
+            } else {
+                // Intentionally yield briefly so Rank 1 enters wait_layer(expected_chunk_id) first.
+                if (step % 2 == 0) std::this_thread::yield();
+                cid = shared_pf->start_chunk(M, rows.data());
+                assert(cid == (uint64_t)(step + 1));
+            }
+            verify_rank(0, step, M, cid, rows);
+            rank0_ok.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::unique_lock<std::mutex> lk(step_mu);
+                ++phase_done;
+                step_cv.notify_all();
+                step_cv.wait(lk, [&] { return phase_done >= (step + 1) * 2; });
+            }
+        }
+        rank1.join();
+
+        assert(rank0_ok.load() == kChunks);
+        assert(rank1_ok.load() == kChunks);
+        assert(store->batch_calls.load() == kChunks);
+        assert(store->row_calls.load() == 0);
+        assert(shared_pf->layers_prefetched() == (uint64_t)kChunks * (uint64_t)n_el);
+    }
+
+    std::printf("[PASS] Hy41EngramPrefetch batched + start_chunk_into + TP=2 shared readers (64 chunks)\n");
+}
+
 }  // namespace
 
 int main() {
     test_cold_expert_pool_and_prewarm();
     test_bcs_expert_mover();
     test_engram_prefetch_worker();
+    test_engram_prefetch_batched_pinned_and_tp2();
     std::printf("ALL HY4.1 ASYNC CPU TESTS PASSED\n");
     return 0;
 }

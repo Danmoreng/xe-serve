@@ -291,21 +291,31 @@ inline bool exl3_pair_kv_sk_b8_launch(L0Runtime& l0, const Exl3DecSk& s,
 // Automatically uses single-pass exl3_pair_dec_b10_m16 when wave fill >= 75% (or multi-proj) and sk_b10_ha otherwise.
 inline bool exl3_b10_ha_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part& a, const Q4Exl3Part* b,
                                const void* x, void* a_f16, size_t a_f16_bytes, void* out_a, void* out_b,
-                               int M, int apply_h128 = 1) {
+                               int M, int apply_h128 = 1,
+                               const Q4Exl3Part* c = nullptr, void* out_c = nullptr) {
     if (!s.pair_b8_enabled || s.pair_rot_asum_mwg == nullptr || s.pair_asum == nullptr || a_f16 == nullptr) return false;
     if (M < 1 || M > 16 || a.bits2 != 10 || a.K <= 0 || (a.K % 128) != 0 || a.N <= 0 || (a.N % 128) != 0) return false;
     const bool has_b = (b != nullptr);
+    const bool has_c = (c != nullptr);
+    if (has_c && !has_b) return false;
     if (has_b) {
         if (b->bits2 != 10 || b->K != a.K || b->N <= 0 || (b->N % 128) != 0 || out_b == nullptr) return false;
+        if (has_c && (c->bits2 != 10 || c->K != a.K || c->N <= 0 || (c->N % 128) != 0 || out_c == nullptr)) return false;
         if (s.pair_dec_b10_m16 == nullptr) return false;
-        if (2u * (size_t)M * (size_t)a.K * sizeof(uint16_t) > a_f16_bytes) return false;
+        const size_t n_proj = has_c ? 3u : 2u;
+        if (n_proj * (size_t)M * (size_t)a.K * sizeof(uint16_t) > a_f16_bytes) return false;
         const int n_part = exl3_rot_asum_n_part(a.K);
-        l0.launch(s.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, 2u, 16u, 1u, 1u,
-                  x, a.suh, b->suh, a.suh, a_f16, s.pair_asum, M, a.K);
-        l0.launch(s.pair_dec_b10_m16, (uint32_t)((a.N + b->N) / 128), 1u, 1u, 512u, 1u, 1u,
-                  a_f16, s.pair_asum, a.w_pack, b->w_pack, a.w_pack,
-                  a.svh, b->svh, a.svh, out_a, out_b, out_a,
-                  M, a.N, b->N, 0, a.K, apply_h128, 0, n_part);
+        const void* suh2 = has_c ? c->suh : a.suh;
+        const void* w2   = has_c ? c->w_pack : a.w_pack;
+        const void* svh2 = has_c ? c->svh : a.svh;
+        void*       o2   = has_c ? out_c : out_a;
+        const int   n2   = has_c ? c->N : 0;
+        l0.launch(s.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, (uint32_t)n_proj, 16u, 1u, 1u,
+                  x, a.suh, b->suh, suh2, a_f16, s.pair_asum, M, a.K);
+        l0.launch(s.pair_dec_b10_m16, (uint32_t)((a.N + b->N + n2) / 128), 1u, 1u, 512u, 1u, 1u,
+                  a_f16, s.pair_asum, a.w_pack, b->w_pack, w2,
+                  a.svh, b->svh, svh2, out_a, out_b, o2,
+                  M, a.N, b->N, n2, a.K, apply_h128, 0, n_part);
         return true;
     }
     if ((size_t)M * (size_t)a.K * sizeof(uint16_t) > a_f16_bytes) return false;

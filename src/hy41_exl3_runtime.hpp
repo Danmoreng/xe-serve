@@ -143,6 +143,16 @@ public:
     ze_kernel_handle_t expert_rot = nullptr;
     ze_kernel_handle_t clamped_swiglu_rot = nullptr;
     ze_kernel_handle_t accum_lat_f32 = nullptr;
+    ze_kernel_handle_t moe_rot_asum_gu_slab = nullptr;
+    ze_kernel_handle_t moe_swiglu_rot_asum_slab = nullptr;
+    ze_kernel_handle_t moe_dec_slab_ha256_b6 = nullptr;
+    ze_kernel_handle_t moe_dec_slab_ha256_b7 = nullptr;
+
+    ze_kernel_handle_t moe_dec_slab_ha256(int bits2) const noexcept {
+        if (bits2 == 6) return moe_dec_slab_ha256_b6;
+        if (bits2 == 7) return moe_dec_slab_ha256_b7;
+        return nullptr;
+    }
 
     bool slab_ready() const noexcept {
         return moe_rot_slab != nullptr && moe_actq_slab != nullptr &&
@@ -207,6 +217,10 @@ public:
         expert_rot = nullptr;
         clamped_swiglu_rot = nullptr;
         accum_lat_f32 = nullptr;
+        moe_rot_asum_gu_slab = nullptr;
+        moe_swiglu_rot_asum_slab = nullptr;
+        moe_dec_slab_ha256_b6 = nullptr;
+        moe_dec_slab_ha256_b7 = nullptr;
     }
 
     void load(L0Runtime& rt, const std::string& kernel_dir, bool load_dp_strip = true) {
@@ -259,6 +273,14 @@ public:
             expert_rot = require_zero_spill(rt, mod_ops, "hy41_exl3_expert_rot_f16");
             clamped_swiglu_rot = require_zero_spill(rt, mod_ops, "hy41_exl3_clamped_swiglu_rot_f16");
             accum_lat_f32 = require_zero_spill(rt, mod_ops, "hy41_exl3_accum_lat_f32");
+            if (ze_kernel_handle_t k = rt.try_get_kernel(mod_ops, "hy41_moe_rot_asum_gu_slab_bf16")) {
+                assert_kernel_zero_spill(k, "hy41_moe_rot_asum_gu_slab_bf16");
+                moe_rot_asum_gu_slab = k;
+            }
+            if (ze_kernel_handle_t k = rt.try_get_kernel(mod_ops, "hy41_moe_swiglu_rot_asum_slab")) {
+                assert_kernel_zero_spill(k, "hy41_moe_swiglu_rot_asum_slab");
+                moe_swiglu_rot_asum_slab = k;
+            }
 
             // Load slab-indexed EXL3 MoE decode & 367-TOPS INT8 XMX prefill kernels
             if (ze_kernel_handle_t kr = rt.try_get_kernel(mod_exl3_128, "exl3_moe_input_had128_slab_bf16")) {
@@ -272,6 +294,14 @@ public:
                 for (size_t i = 0; i < kExl3AllBits2.size(); ++i) {
                     const std::string nm = "exl3_mul1_moe_dec_slab_b" + std::to_string(kExl3AllBits2[i]);
                     moe_dec_slab[i] = require_zero_spill(rt, mod_exl3_128, nm);
+                }
+                if (ze_kernel_handle_t k6 = rt.try_get_kernel(mod_exl3_128, "exl3_mul1_moe_dec_slab_b6_ha256")) {
+                    assert_kernel_zero_spill(k6, "exl3_mul1_moe_dec_slab_b6_ha256");
+                    moe_dec_slab_ha256_b6 = k6;
+                }
+                if (ze_kernel_handle_t k7 = rt.try_get_kernel(mod_exl3_128, "exl3_mul1_moe_dec_slab_b7_ha256")) {
+                    assert_kernel_zero_spill(k7, "exl3_mul1_moe_dec_slab_b7_ha256");
+                    moe_dec_slab_ha256_b7 = k7;
                 }
                 for (size_t i = 0; i < moe_pre_i8_slab.size(); ++i) {
                     const std::string nm = "exl3_mul1_moe_pre_i8_slab_b" + std::to_string(kExl3AllBits2[i]);
@@ -595,9 +625,9 @@ inline bool hy41_exl3_dense_linear_multi(L0Runtime& rt,
         return exl3_b12_ha_launch(rt, k.sk, pa, &pb, x_bf16, s.dense_a_f16(), a_f16_bytes,
                                   out_a, out_b, M, a.apply_h128, c != nullptr ? &pc : nullptr, out_c);
     }
-    if (a.bits2 == 10 && c == nullptr) {
+    if (a.bits2 == 10) {
         return exl3_b10_ha_launch(rt, k.sk, pa, &pb, x_bf16, s.dense_a_f16(), a_f16_bytes,
-                                  out_a, out_b, M, a.apply_h128);
+                                  out_a, out_b, M, a.apply_h128, c != nullptr ? &pc : nullptr, out_c);
     }
     if (a.bits2 == 8) {
         return exl3_pair_b8_launch(rt, k.sk, pa, &pb, x_bf16, s.dense_a_f16(), a_f16_bytes,

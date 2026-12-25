@@ -17,7 +17,15 @@
 //   5. hy41_dfly_lc_gate_up_swiglu_bf16- INT4 g128 symmetric gate_proj + up_proj + plain SwiGLU
 //   6. hy41_dfly_lc_down_bf16          - INT4 g128 symmetric down_proj (3072 -> rank=128)
 //   7. hy41_dfly_lc_out_add_f32        - INT4 g128 symmetric out_proj (128 -> vocab) * slot_scale + base_logits
-//   8. hy41_dfly_fp8_lm_head_f32       - FP8 E4M3 128x128 block-scaled DFly lm_head -> FP32 logits [M, V]
+//   8. hy41_dfly_fp8_lm_head_f32          - FP8 E4M3 128x128 block-scaled DFly lm_head -> FP32 logits [M, V]
+//   9. hy41_dfly_fp8_linear_mr_bf16       - multi-row (M<=16) weight-reusing FP8 128x128 linear -> BF16 [M, N]
+//  10. hy41_dfly_fp8_lm_head_mr_f32       - multi-row (M<=16) weight-reusing FP8 128x128 lm_head -> FP32 [M, V]
+//  11. hy41_dfly_argmax_val_s2_f32        - batched finite-safe stage-2 argmax outputting (val, global_id)
+//  12. hy41_dfly_verify_from_argmax       - 1-WG GPU greedy verifier (64 B D2H instead of 4.35 MB logits!)
+//  13. hy41_dfly_build_idx_table          - GPU sparse-index table builder for DFly (zero host sync)
+//  14. hy41_dfly_rope_meta_bf16           - position-indirect interleaved RoPE reading start_pos = step_meta[0]
+//  15. hy41_dfly_kv_store_meta_bf16       - position-indirect KV latent + RoPE store reading start_pos = step_meta[0]
+//  16. hy41_dfly_mla_attn_g8_split_meta_bf16 - position-indirect 8-head shared-KV split-KV absorbed MLA attention
 // ============================================================================================================
 
 #define SG 16
@@ -367,3 +375,681 @@ kernel void hy41_dfly_fp8_lm_head_f32(const global ushort* x,
     acc = sub_group_reduce_add(acc);
     if (lane == 0) logits[(size_t)m * (size_t)N + (size_t)n] = acc;
 }
+
+// ------------------------------------------------------------------------------------------------------------
+// Helper for multi-row FP8 E4M3 128x128 weight-reusing dot product (one 128-element K-block across 1 row).
+// Exact same FMA order as hy41_fp8_b128_linear_bf16 / hy41_dfly_fp8_lm_head_f32 (ndiff=0).
+// ------------------------------------------------------------------------------------------------------------
+inline float dfly_fp8_blk8_dot(const uint4 xv,
+                               const float w0, const float w1, const float w2, const float w3,
+                               const float w4, const float w5, const float w6, const float w7) {
+    float blk = 0.0f;
+    blk = fma(dfly_bf2f((ushort)(xv.s0 & 0xFFFFu)), w0, blk);
+    blk = fma(dfly_bf2f((ushort)(xv.s0 >> 16)),     w1, blk);
+    blk = fma(dfly_bf2f((ushort)(xv.s1 & 0xFFFFu)), w2, blk);
+    blk = fma(dfly_bf2f((ushort)(xv.s1 >> 16)),     w3, blk);
+    blk = fma(dfly_bf2f((ushort)(xv.s2 & 0xFFFFu)), w4, blk);
+    blk = fma(dfly_bf2f((ushort)(xv.s2 >> 16)),     w5, blk);
+    blk = fma(dfly_bf2f((ushort)(xv.s3 & 0xFFFFu)), w6, blk);
+    blk = fma(dfly_bf2f((ushort)(xv.s3 >> 16)),     w7, blk);
+    return blk;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 9. Multi-row (M <= 16) weight-reusing FP8 E4M3 128x128 block-scaled linear -> BF16 [M, N].
+//    Reads each weight row W[n, :] ONCE per 8-row tile (cuts DFly HBM traffic ~8x vs gy=M!).
+//    Grid: (ceil(N / 8), ceil(M / 8), 1), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_fp8_linear_mr_bf16(const global ushort* x,
+                                         const global uchar* w,
+                                         const global ushort* w_scale,
+                                         global ushort* y,
+                                         const int M, const int N, const int K) {
+    const int n = get_global_id(0) / SG;
+    const int m0 = (int)get_group_id(1) * 8;
+    const int lane = get_sub_group_local_id();
+    if (n >= N || m0 >= M) return;
+
+    const int m_cnt = min(8, M - m0);
+    const int k_blocks = (K + 127) >> 7;
+    const int nb = n >> 7;
+    const global uchar* wr = w + (size_t)n * (size_t)K;
+    const global ushort* sr = w_scale + (size_t)nb * (size_t)k_blocks;
+
+    const int r0 = m0;
+    const int r1 = (m_cnt > 1) ? (m0 + 1) : m0;
+    const int r2 = (m_cnt > 2) ? (m0 + 2) : m0;
+    const int r3 = (m_cnt > 3) ? (m0 + 3) : m0;
+    const int r4 = (m_cnt > 4) ? (m0 + 4) : m0;
+    const int r5 = (m_cnt > 5) ? (m0 + 5) : m0;
+    const int r6 = (m_cnt > 6) ? (m0 + 6) : m0;
+    const int r7 = (m_cnt > 7) ? (m0 + 7) : m0;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    if ((K & 127) == 0) {
+        const size_t k_vec = (size_t)(K >> 3);
+        const global uint4* x4 = (const global uint4*)x;
+        const global uint2* w2 = (const global uint2*)wr;
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const float sc = dfly_bf2f(sr[kb]);
+            const int idx = (kb << 4) + lane;
+            const uint2 wv = w2[idx];
+            const float w0 = dfly_e4m3_to_f(wv.s0 & 0xFFu);
+            const float w1 = dfly_e4m3_to_f((wv.s0 >> 8) & 0xFFu);
+            const float w2f = dfly_e4m3_to_f((wv.s0 >> 16) & 0xFFu);
+            const float w3 = dfly_e4m3_to_f((wv.s0 >> 24) & 0xFFu);
+            const float w4 = dfly_e4m3_to_f(wv.s1 & 0xFFu);
+            const float w5 = dfly_e4m3_to_f((wv.s1 >> 8) & 0xFFu);
+            const float w6 = dfly_e4m3_to_f((wv.s1 >> 16) & 0xFFu);
+            const float w7 = dfly_e4m3_to_f((wv.s1 >> 24) & 0xFFu);
+
+            a0 = fma(dfly_fp8_blk8_dot(x4[(size_t)r0 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a0);
+            if (m_cnt > 1) {
+                a1 = fma(dfly_fp8_blk8_dot(x4[(size_t)r1 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a1);
+                if (m_cnt > 2) a2 = fma(dfly_fp8_blk8_dot(x4[(size_t)r2 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a2);
+                if (m_cnt > 3) a3 = fma(dfly_fp8_blk8_dot(x4[(size_t)r3 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a3);
+                if (m_cnt > 4) a4 = fma(dfly_fp8_blk8_dot(x4[(size_t)r4 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a4);
+                if (m_cnt > 5) a5 = fma(dfly_fp8_blk8_dot(x4[(size_t)r5 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a5);
+                if (m_cnt > 6) a6 = fma(dfly_fp8_blk8_dot(x4[(size_t)r6 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a6);
+                if (m_cnt > 7) a7 = fma(dfly_fp8_blk8_dot(x4[(size_t)r7 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a7);
+            }
+        }
+    } else {
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const float sc = dfly_bf2f(sr[kb]);
+            const int k0 = kb << 7;
+            const int kend = min(k0 + 128, K);
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+            for (int k = k0 + lane; k < kend; k += SG) {
+                const float wf = dfly_e4m3_to_f((uint)wr[k]);
+                b0 = fma(dfly_bf2f(x[(size_t)r0 * (size_t)K + (size_t)k]), wf, b0);
+                if (m_cnt > 1) b1 = fma(dfly_bf2f(x[(size_t)r1 * (size_t)K + (size_t)k]), wf, b1);
+                if (m_cnt > 2) b2 = fma(dfly_bf2f(x[(size_t)r2 * (size_t)K + (size_t)k]), wf, b2);
+                if (m_cnt > 3) b3 = fma(dfly_bf2f(x[(size_t)r3 * (size_t)K + (size_t)k]), wf, b3);
+                if (m_cnt > 4) b4 = fma(dfly_bf2f(x[(size_t)r4 * (size_t)K + (size_t)k]), wf, b4);
+                if (m_cnt > 5) b5 = fma(dfly_bf2f(x[(size_t)r5 * (size_t)K + (size_t)k]), wf, b5);
+                if (m_cnt > 6) b6 = fma(dfly_bf2f(x[(size_t)r6 * (size_t)K + (size_t)k]), wf, b6);
+                if (m_cnt > 7) b7 = fma(dfly_bf2f(x[(size_t)r7 * (size_t)K + (size_t)k]), wf, b7);
+            }
+            a0 = fma(b0, sc, a0);
+            if (m_cnt > 1) a1 = fma(b1, sc, a1);
+            if (m_cnt > 2) a2 = fma(b2, sc, a2);
+            if (m_cnt > 3) a3 = fma(b3, sc, a3);
+            if (m_cnt > 4) a4 = fma(b4, sc, a4);
+            if (m_cnt > 5) a5 = fma(b5, sc, a5);
+            if (m_cnt > 6) a6 = fma(b6, sc, a6);
+            if (m_cnt > 7) a7 = fma(b7, sc, a7);
+        }
+    }
+
+    a0 = sub_group_reduce_add(a0);
+    if (lane == 0) y[(size_t)r0 * (size_t)N + (size_t)n] = dfly_f2bf(a0);
+    if (m_cnt > 1) {
+        a1 = sub_group_reduce_add(a1);
+        if (lane == 0) y[(size_t)r1 * (size_t)N + (size_t)n] = dfly_f2bf(a1);
+    }
+    if (m_cnt > 2) {
+        a2 = sub_group_reduce_add(a2);
+        if (lane == 0) y[(size_t)r2 * (size_t)N + (size_t)n] = dfly_f2bf(a2);
+    }
+    if (m_cnt > 3) {
+        a3 = sub_group_reduce_add(a3);
+        if (lane == 0) y[(size_t)r3 * (size_t)N + (size_t)n] = dfly_f2bf(a3);
+    }
+    if (m_cnt > 4) {
+        a4 = sub_group_reduce_add(a4);
+        if (lane == 0) y[(size_t)r4 * (size_t)N + (size_t)n] = dfly_f2bf(a4);
+    }
+    if (m_cnt > 5) {
+        a5 = sub_group_reduce_add(a5);
+        if (lane == 0) y[(size_t)r5 * (size_t)N + (size_t)n] = dfly_f2bf(a5);
+    }
+    if (m_cnt > 6) {
+        a6 = sub_group_reduce_add(a6);
+        if (lane == 0) y[(size_t)r6 * (size_t)N + (size_t)n] = dfly_f2bf(a6);
+    }
+    if (m_cnt > 7) {
+        a7 = sub_group_reduce_add(a7);
+        if (lane == 0) y[(size_t)r7 * (size_t)N + (size_t)n] = dfly_f2bf(a7);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 10. Multi-row (M <= 16) weight-reusing FP8 E4M3 128x128 DFly lm_head -> FP32 logits [M, N].
+//     Reads the 354 MiB FP8 lm_head ONCE across all 7 draft slots instead of 7x!
+//     Grid: (ceil(N / 8), ceil(M / 8), 1), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_fp8_lm_head_mr_f32(const global ushort* x,
+                                         const global uchar* w,
+                                         const global ushort* w_scale,
+                                         global float* logits,
+                                         const int M, const int N, const int K) {
+    const int n = get_global_id(0) / SG;
+    const int m0 = (int)get_group_id(1) * 8;
+    const int lane = get_sub_group_local_id();
+    if (n >= N || m0 >= M) return;
+
+    const int m_cnt = min(8, M - m0);
+    const int k_blocks = (K + 127) >> 7;
+    const int nb = n >> 7;
+    const global uchar* wr = w + (size_t)n * (size_t)K;
+    const global ushort* sr = w_scale + (size_t)nb * (size_t)k_blocks;
+
+    const int r0 = m0;
+    const int r1 = (m_cnt > 1) ? (m0 + 1) : m0;
+    const int r2 = (m_cnt > 2) ? (m0 + 2) : m0;
+    const int r3 = (m_cnt > 3) ? (m0 + 3) : m0;
+    const int r4 = (m_cnt > 4) ? (m0 + 4) : m0;
+    const int r5 = (m_cnt > 5) ? (m0 + 5) : m0;
+    const int r6 = (m_cnt > 6) ? (m0 + 6) : m0;
+    const int r7 = (m_cnt > 7) ? (m0 + 7) : m0;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    if ((K & 127) == 0) {
+        const size_t k_vec = (size_t)(K >> 3);
+        const global uint4* x4 = (const global uint4*)x;
+        const global uint2* w2 = (const global uint2*)wr;
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const float sc = dfly_bf2f(sr[kb]);
+            const int idx = (kb << 4) + lane;
+            const uint2 wv = w2[idx];
+            const float w0 = dfly_e4m3_to_f(wv.s0 & 0xFFu);
+            const float w1 = dfly_e4m3_to_f((wv.s0 >> 8) & 0xFFu);
+            const float w2f = dfly_e4m3_to_f((wv.s0 >> 16) & 0xFFu);
+            const float w3 = dfly_e4m3_to_f((wv.s0 >> 24) & 0xFFu);
+            const float w4 = dfly_e4m3_to_f(wv.s1 & 0xFFu);
+            const float w5 = dfly_e4m3_to_f((wv.s1 >> 8) & 0xFFu);
+            const float w6 = dfly_e4m3_to_f((wv.s1 >> 16) & 0xFFu);
+            const float w7 = dfly_e4m3_to_f((wv.s1 >> 24) & 0xFFu);
+
+            a0 = fma(dfly_fp8_blk8_dot(x4[(size_t)r0 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a0);
+            if (m_cnt > 1) {
+                a1 = fma(dfly_fp8_blk8_dot(x4[(size_t)r1 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a1);
+                if (m_cnt > 2) a2 = fma(dfly_fp8_blk8_dot(x4[(size_t)r2 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a2);
+                if (m_cnt > 3) a3 = fma(dfly_fp8_blk8_dot(x4[(size_t)r3 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a3);
+                if (m_cnt > 4) a4 = fma(dfly_fp8_blk8_dot(x4[(size_t)r4 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a4);
+                if (m_cnt > 5) a5 = fma(dfly_fp8_blk8_dot(x4[(size_t)r5 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a5);
+                if (m_cnt > 6) a6 = fma(dfly_fp8_blk8_dot(x4[(size_t)r6 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a6);
+                if (m_cnt > 7) a7 = fma(dfly_fp8_blk8_dot(x4[(size_t)r7 * k_vec + (size_t)idx], w0, w1, w2f, w3, w4, w5, w6, w7), sc, a7);
+            }
+        }
+    } else {
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const float sc = dfly_bf2f(sr[kb]);
+            const int k0 = kb << 7;
+            const int kend = min(k0 + 128, K);
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+            for (int k = k0 + lane; k < kend; k += SG) {
+                const float wf = dfly_e4m3_to_f((uint)wr[k]);
+                b0 = fma(dfly_bf2f(x[(size_t)r0 * (size_t)K + (size_t)k]), wf, b0);
+                if (m_cnt > 1) b1 = fma(dfly_bf2f(x[(size_t)r1 * (size_t)K + (size_t)k]), wf, b1);
+                if (m_cnt > 2) b2 = fma(dfly_bf2f(x[(size_t)r2 * (size_t)K + (size_t)k]), wf, b2);
+                if (m_cnt > 3) b3 = fma(dfly_bf2f(x[(size_t)r3 * (size_t)K + (size_t)k]), wf, b3);
+                if (m_cnt > 4) b4 = fma(dfly_bf2f(x[(size_t)r4 * (size_t)K + (size_t)k]), wf, b4);
+                if (m_cnt > 5) b5 = fma(dfly_bf2f(x[(size_t)r5 * (size_t)K + (size_t)k]), wf, b5);
+                if (m_cnt > 6) b6 = fma(dfly_bf2f(x[(size_t)r6 * (size_t)K + (size_t)k]), wf, b6);
+                if (m_cnt > 7) b7 = fma(dfly_bf2f(x[(size_t)r7 * (size_t)K + (size_t)k]), wf, b7);
+            }
+            a0 = fma(b0, sc, a0);
+            if (m_cnt > 1) a1 = fma(b1, sc, a1);
+            if (m_cnt > 2) a2 = fma(b2, sc, a2);
+            if (m_cnt > 3) a3 = fma(b3, sc, a3);
+            if (m_cnt > 4) a4 = fma(b4, sc, a4);
+            if (m_cnt > 5) a5 = fma(b5, sc, a5);
+            if (m_cnt > 6) a6 = fma(b6, sc, a6);
+            if (m_cnt > 7) a7 = fma(b7, sc, a7);
+        }
+    }
+
+    a0 = sub_group_reduce_add(a0);
+    if (lane == 0) logits[(size_t)r0 * (size_t)N + (size_t)n] = a0;
+    if (m_cnt > 1) {
+        a1 = sub_group_reduce_add(a1);
+        if (lane == 0) logits[(size_t)r1 * (size_t)N + (size_t)n] = a1;
+    }
+    if (m_cnt > 2) {
+        a2 = sub_group_reduce_add(a2);
+        if (lane == 0) logits[(size_t)r2 * (size_t)N + (size_t)n] = a2;
+    }
+    if (m_cnt > 3) {
+        a3 = sub_group_reduce_add(a3);
+        if (lane == 0) logits[(size_t)r3 * (size_t)N + (size_t)n] = a3;
+    }
+    if (m_cnt > 4) {
+        a4 = sub_group_reduce_add(a4);
+        if (lane == 0) logits[(size_t)r4 * (size_t)N + (size_t)n] = a4;
+    }
+    if (m_cnt > 5) {
+        a5 = sub_group_reduce_add(a5);
+        if (lane == 0) logits[(size_t)r5 * (size_t)N + (size_t)n] = a5;
+    }
+    if (m_cnt > 6) {
+        a6 = sub_group_reduce_add(a6);
+        if (lane == 0) logits[(size_t)r6 * (size_t)N + (size_t)n] = a6;
+    }
+    if (m_cnt > 7) {
+        a7 = sub_group_reduce_add(a7);
+        if (lane == 0) logits[(size_t)r7 * (size_t)N + (size_t)n] = a7;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 11. Batched finite-safe Stage-2 argmax outputting both (max_val, global_id) for TP=1 and TP=2 verify.
+//     100% bit-identical tie-breaking (lowest index, strictly finite) to CPU argmax_f32_finite.
+//     Grid: (M, 1, 1), Local: (256, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_argmax_val_s2_f32(const global float* wg_val,
+                                        const global int* wg_idx,
+                                        global float* out_val,
+                                        global int* out_idx,
+                                        const int num_wg,
+                                        const int vocab_offset) {
+    const int m = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4;
+    const int lane = lid & 15;
+    local float s_val[16];
+    local int s_idx[16];
+
+    const global float* vp = wg_val + (size_t)m * (size_t)num_wg;
+    const global int* ip = wg_idx + (size_t)m * (size_t)num_wg;
+
+    float bv = -INFINITY;
+    int bi = 0x7FFFFFFF;
+    for (int i = lid; i < num_wg; i += 256) {
+        const float v = vp[i];
+        const int idx = ip[i];
+        if (isfinite(v) && (v > bv || (v == bv && idx < bi))) {
+            bv = v;
+            bi = idx;
+        }
+    }
+    const float sg_max = sub_group_reduce_max(bv);
+    const int sg_cand = (bv == sg_max && isfinite(bv)) ? bi : 0x7FFFFFFF;
+    const int sg_win = sub_group_reduce_min(sg_cand);
+    if (lane == 0) {
+        s_val[sg] = sg_max;
+        s_idx[sg] = sg_win;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float v = s_val[lane];
+        const int idx = s_idx[lane];
+        const float gmax = sub_group_reduce_max(v);
+        const int gi = sub_group_reduce_min((v == gmax && isfinite(v)) ? idx : 0x7FFFFFFF);
+        if (lane == 0) {
+            out_val[m] = gmax;
+            out_idx[m] = (isfinite(gmax) && gi < 0x7FFFFFFF) ? (gi + vocab_offset) : vocab_offset;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 12. 1-WG GPU greedy verifier from batched argmax predictions:
+//     Reads pred_tokens[0..n_drafts] and drafts[0..n_drafts-1], writes:
+//       out_meta[0] = accepted (0 .. n_drafts)
+//       out_meta[1] = bonus    (pred_tokens[accepted])
+//       out_meta[2 .. 2 + n_drafts] = pred_tokens[0 .. n_drafts]
+//     Enables 64-byte D2H verify instead of 4.35 MB logits D2H (ndiff=0 vs verify_hy41_dfly_block!).
+//     Grid: (1, 1, 1), Local: (16, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_verify_from_argmax(const global int* pred_tokens,
+                                         const global int* drafts,
+                                         global int* out_meta,
+                                         const int n_drafts) {
+    if (get_local_id(0) != 0) return;
+    const int nd = (n_drafts > 0) ? n_drafts : 0;
+    int acc = 0;
+    int bonus = pred_tokens[0];
+    int rejected = 0;
+    for (int i = 0; i < nd; ++i) {
+        const int p = pred_tokens[i];
+        if (p == drafts[i]) {
+            ++acc;
+        } else {
+            bonus = p;
+            rejected = 1;
+            break;
+        }
+    }
+    if (!rejected) {
+        bonus = pred_tokens[nd];
+    }
+    out_meta[0] = acc;
+    out_meta[1] = bonus;
+    for (int i = 0; i <= nd; ++i) {
+        out_meta[2 + i] = pred_tokens[i];
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 13. GPU-side sparse index table builder for DFly2.1 (eliminates host memcpy + 5 mid-step syncs).
+//     Reads pos = step_meta[0], raw_len = src_len_ptr[0], copies base_len = min(raw_len, topk_w - B)
+//     indices from src_row and appends causal block tokens [pos .. pos + r] for each row r in [0..B).
+//     Grid: (B, 1, 1), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_build_idx_table(const global int* src_row,
+                                      const global int* src_len_ptr,
+                                      const global int* step_meta,
+                                      global int* dst_table,
+                                      global int* dst_lens,
+                                      const int B, const int topk_w) {
+    const int r = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    if (r >= B) return;
+
+    const int pos = step_meta[0];
+    const int raw_len = src_len_ptr[0];
+    const int cap = (topk_w > B) ? (topk_w - B) : 0;
+    const int base_len = (raw_len <= 0) ? 0 : ((raw_len < cap) ? raw_len : cap);
+    global int* dst = dst_table + (size_t)r * (size_t)topk_w;
+
+    for (int i = lid; i < base_len; i += 128) {
+        dst[i] = src_row[i];
+    }
+    const int rem = topk_w - base_len;
+    const int add_n = ((r + 1) < rem) ? (r + 1) : rem;
+    if (lid < add_n) {
+        dst[base_len + lid] = pos + lid;
+    }
+    if (lid == 0) {
+        dst_lens[r] = base_len + add_n;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 14. Position-indirect interleaved RoPE reading start_pos = step_meta[0] (enables graph replay).
+//     Grid: (ceil(M * n_heads * (rope_dim / 2) / 128), 1, 1), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_rope_meta_bf16(global ushort* x,
+                                     const global float* inv_freq,
+                                     const global int* step_meta,
+                                     const int M, const int n_heads,
+                                     const int head_dim, const int nope_dim, const int rope_dim) {
+    const int half_r = rope_dim >> 1;
+    const int gid = (int)get_global_id(0);
+    const int total = M * n_heads * half_r;
+    if (gid >= total) return;
+    const int start_pos = step_meta[0];
+    const int pair = gid % half_r;
+    const int tmp = gid / half_r;
+    const int h = tmp % n_heads;
+    const int row = tmp / n_heads;
+    const float ang = (float)(start_pos + row) * inv_freq[pair];
+    const float c = cos(ang);
+    const float s = sin(ang);
+    const size_t base = ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)head_dim + (size_t)nope_dim + (size_t)(pair * 2);
+    const float e = dfly_bf2f(x[base]);
+    const float o = dfly_bf2f(x[base + 1]);
+    x[base]     = dfly_f2bf(e * c - o * s);
+    x[base + 1] = dfly_f2bf(o * c + e * s);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 15. Position-indirect latent KV + RoPE store reading start_pos = step_meta[0] (enables graph replay).
+//     Grid: (ceil(M * (kv_lora + rope_dim) / 128), 1, 1), Local: (128, 1, 1).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_kv_store_meta_bf16(const global ushort* kv_latent_normed,
+                                         const global ushort* kv_a_raw,
+                                         const global float* inv_freq,
+                                         global ushort* kv_cache,
+                                         const global int* step_meta,
+                                         const int M, const int kv_lora, const int rope_dim, const int ring_cap) {
+    const int kv_dim = kv_lora + rope_dim;
+    const int gid = (int)get_global_id(0);
+    const int total = M * kv_dim;
+    if (gid >= total) return;
+    const int start_pos = step_meta[0];
+    const int row = gid / kv_dim;
+    const int col = gid % kv_dim;
+    const int pos = start_pos + row;
+    const int slot = (ring_cap > 0) ? (pos % ring_cap) : pos;
+    global ushort* dst = kv_cache + (size_t)slot * (size_t)kv_dim;
+    if (col < kv_lora) {
+        dst[col] = kv_latent_normed[(size_t)row * (size_t)kv_lora + (size_t)col];
+    } else {
+        const int r = col - kv_lora;
+        const int pair = r >> 1;
+        const float ang = (float)pos * inv_freq[pair];
+        const float c = cos(ang);
+        const float s = sin(ang);
+        const size_t src_base = (size_t)row * (size_t)kv_dim + (size_t)kv_lora + (size_t)(pair * 2);
+        const float e = dfly_bf2f(kv_a_raw[src_base]);
+        const float o = dfly_bf2f(kv_a_raw[src_base + 1]);
+        dst[col] = dfly_f2bf((r & 1) ? (o * c + e * s) : (e * c - o * s));
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 16. Position-indirect 8-Head Shared-KV Split-KV Absorbed MLA Attention (kv_lora=512, rope=64 -> kv_dim=576).
+//     Reads start_pos = step_meta[0] for position-invariant L0 recorded graph replay!
+//     Grid: (n_heads / 8, n_splits, M), Local: (128, 1, 1) -> 8 subgroups of 16 lanes, 0 B spill at 128 GRF.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_dfly_mla_attn_g8_split_meta_bf16(const global ushort* q_full,
+                                                  const global ushort* kv_cache,
+                                                  const global int* idx_table,
+                                                  const global int* idx_lens,
+                                                  global float* split_meta,
+                                                  global float* split_acc,
+                                                  const global int* step_meta,
+                                                  const int M, const int n_heads,
+                                                  const int ring_cap, const int window,
+                                                  const int use_indices, const int idx_width,
+                                                  const int n_splits, const float scale) {
+    const int g_head = (int)get_group_id(0);
+    const int split  = (int)get_group_id(1);
+    const int row    = (int)get_group_id(2);
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int h      = g_head * 8 + sg;
+    const int mh     = row * n_heads + h;
+    const int pos    = step_meta[0] + row;
+
+    int n_keys = 0;
+    int key_start = 0;
+    if (use_indices) {
+        n_keys = idx_lens[row];
+    } else if (ring_cap > 0) {
+        key_start = (pos + 1 > window) ? (pos + 1 - window) : 0;
+        n_keys = pos - key_start + 1;
+    } else {
+        key_start = 0;
+        n_keys = pos + 1;
+    }
+
+    const int chunk = (n_keys + n_splits - 1) / n_splits;
+    const int k_beg = split * chunk;
+    const int k_end = (k_beg + chunk < n_keys) ? (k_beg + chunk) : n_keys;
+
+    const size_t ms_idx = (size_t)mh * (size_t)n_splits + (size_t)split;
+    if (k_beg >= k_end) {
+        if (lane == 0) {
+            split_meta[ms_idx * 2 + 0] = -1e30f;
+            split_meta[ms_idx * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    const global uint* qr = (const global uint*)(q_full + (size_t)mh * (size_t)576);
+    const uint8 qb0 = intel_sub_group_block_read8(qr);
+    const uint8 qb1 = intel_sub_group_block_read8(qr + 128);
+    const uint2 qb2 = intel_sub_group_block_read2(qr + 256);
+    uint q_u[18];
+    q_u[0]  = qb0.s0; q_u[1]  = qb0.s1; q_u[2]  = qb0.s2; q_u[3]  = qb0.s3;
+    q_u[4]  = qb0.s4; q_u[5]  = qb0.s5; q_u[6]  = qb0.s6; q_u[7]  = qb0.s7;
+    q_u[8]  = qb1.s0; q_u[9]  = qb1.s1; q_u[10] = qb1.s2; q_u[11] = qb1.s3;
+    q_u[12] = qb1.s4; q_u[13] = qb1.s5; q_u[14] = qb1.s6; q_u[15] = qb1.s7;
+    q_u[16] = qb2.s0; q_u[17] = qb2.s1;
+
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    float max_l = -1e30f;
+    float sum_e = 0.0f;
+
+    local uint kv_sh[8 * 288];
+    local int valid_sh[8];
+    const global int* row_idx = use_indices ? (idx_table + (size_t)row * (size_t)idx_width) : 0;
+
+    for (int k0 = k_beg; k0 < k_end; k0 += 8) {
+        const int t_cnt = (k_end - k0 < 8) ? (k_end - k0) : 8;
+        if (sg < t_cnt) {
+            const int k = k0 + sg;
+            int slot;
+            if (use_indices) {
+                slot = row_idx[k];
+            } else if (ring_cap > 0) {
+                slot = (key_start + k) % ring_cap;
+            } else {
+                slot = key_start + k;
+            }
+            if (lane == 0) valid_sh[sg] = (slot >= 0) ? 1 : 0;
+            local uint* dst = kv_sh + sg * 288 + lane;
+            if (slot >= 0) {
+                const global uint* kr = (const global uint*)(kv_cache + (size_t)slot * (size_t)576);
+                const uint8 b0 = intel_sub_group_block_read8(kr);
+                const uint8 b1 = intel_sub_group_block_read8(kr + 128);
+                const uint2 b2 = intel_sub_group_block_read2(kr + 256);
+                dst[0  * 16] = b0.s0; dst[1  * 16] = b0.s1; dst[2  * 16] = b0.s2; dst[3  * 16] = b0.s3;
+                dst[4  * 16] = b0.s4; dst[5  * 16] = b0.s5; dst[6  * 16] = b0.s6; dst[7  * 16] = b0.s7;
+                dst[8  * 16] = b1.s0; dst[9  * 16] = b1.s1; dst[10 * 16] = b1.s2; dst[11 * 16] = b1.s3;
+                dst[12 * 16] = b1.s4; dst[13 * 16] = b1.s5; dst[14 * 16] = b1.s6; dst[15 * 16] = b1.s7;
+                dst[16 * 16] = b2.s0; dst[17 * 16] = b2.s1;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 18; ++j) dst[j * 16] = 0u;
+            }
+        } else if (lane == 0) {
+            valid_sh[sg] = 0;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (t_cnt == 8) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+            #pragma unroll 2
+            for (int j = 0; j < 18; ++j) {
+                const uint qu = q_u[j];
+                const float q0 = as_float(qu << 16);
+                const float q1 = as_float(qu & 0xFFFF0000u);
+                const int off = j * 16 + lane;
+                uint kv;
+                kv = kv_sh[0 * 288 + off]; d0 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d0));
+                kv = kv_sh[1 * 288 + off]; d1 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d1));
+                kv = kv_sh[2 * 288 + off]; d2 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d2));
+                kv = kv_sh[3 * 288 + off]; d3 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d3));
+                kv = kv_sh[4 * 288 + off]; d4 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d4));
+                kv = kv_sh[5 * 288 + off]; d5 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d5));
+                kv = kv_sh[6 * 288 + off]; d6 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d6));
+                kv = kv_sh[7 * 288 + off]; d7 = fma(q0, as_float(kv << 16), fma(q1, as_float(kv & 0xFFFF0000u), d7));
+            }
+            float sc[8];
+            sc[0] = sub_group_reduce_add(d0) * scale;
+            sc[1] = sub_group_reduce_add(d1) * scale;
+            sc[2] = sub_group_reduce_add(d2) * scale;
+            sc[3] = sub_group_reduce_add(d3) * scale;
+            sc[4] = sub_group_reduce_add(d4) * scale;
+            sc[5] = sub_group_reduce_add(d5) * scale;
+            sc[6] = sub_group_reduce_add(d6) * scale;
+            sc[7] = sub_group_reduce_add(d7) * scale;
+
+            float tile_max = -1e30f;
+            int any_valid = 0;
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (valid_sh[t]) {
+                    tile_max = fmax(tile_max, sc[t]);
+                    any_valid = 1;
+                }
+            }
+            if (any_valid) {
+                const float new_max = fmax(max_l, tile_max);
+                const float alpha = (sum_e > 0.0f) ? exp(max_l - new_max) : 0.0f;
+                float w0 = valid_sh[0] ? exp(sc[0] - new_max) : 0.0f;
+                float w1 = valid_sh[1] ? exp(sc[1] - new_max) : 0.0f;
+                float w2 = valid_sh[2] ? exp(sc[2] - new_max) : 0.0f;
+                float w3 = valid_sh[3] ? exp(sc[3] - new_max) : 0.0f;
+                float w4 = valid_sh[4] ? exp(sc[4] - new_max) : 0.0f;
+                float w5 = valid_sh[5] ? exp(sc[5] - new_max) : 0.0f;
+                float w6 = valid_sh[6] ? exp(sc[6] - new_max) : 0.0f;
+                float w7 = valid_sh[7] ? exp(sc[7] - new_max) : 0.0f;
+                sum_e = sum_e * alpha + ((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7));
+                max_l = new_max;
+                #pragma unroll 2
+                for (int j = 0; j < 16; ++j) {
+                    float a0 = acc[2 * j] * alpha;
+                    float a1 = acc[2 * j + 1] * alpha;
+                    const int off = j * 16 + lane;
+                    uint kv;
+                    kv = kv_sh[0 * 288 + off]; a0 = fma(w0, as_float(kv << 16), a0); a1 = fma(w0, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[1 * 288 + off]; a0 = fma(w1, as_float(kv << 16), a0); a1 = fma(w1, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[2 * 288 + off]; a0 = fma(w2, as_float(kv << 16), a0); a1 = fma(w2, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[3 * 288 + off]; a0 = fma(w3, as_float(kv << 16), a0); a1 = fma(w3, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[4 * 288 + off]; a0 = fma(w4, as_float(kv << 16), a0); a1 = fma(w4, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[5 * 288 + off]; a0 = fma(w5, as_float(kv << 16), a0); a1 = fma(w5, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[6 * 288 + off]; a0 = fma(w6, as_float(kv << 16), a0); a1 = fma(w6, as_float(kv & 0xFFFF0000u), a1);
+                    kv = kv_sh[7 * 288 + off]; a0 = fma(w7, as_float(kv << 16), a0); a1 = fma(w7, as_float(kv & 0xFFFF0000u), a1);
+                    acc[2 * j]     = a0;
+                    acc[2 * j + 1] = a1;
+                }
+            }
+        } else {
+            for (int t = 0; t < t_cnt; ++t) {
+                if (!valid_sh[t]) continue;
+                const local uint* kr_sh = kv_sh + t * 288 + lane;
+                float dot = 0.0f;
+                #pragma unroll 2
+                for (int j = 0; j < 18; ++j) {
+                    const uint qu = q_u[j];
+                    const uint kv = kr_sh[j * 16];
+                    dot = fma(as_float(qu << 16), as_float(kv << 16), dot);
+                    dot = fma(as_float(qu & 0xFFFF0000u), as_float(kv & 0xFFFF0000u), dot);
+                }
+                const float l = sub_group_reduce_add(dot) * scale;
+                const float new_max = fmax(max_l, l);
+                const float alpha = (sum_e > 0.0f) ? exp(max_l - new_max) : 0.0f;
+                const float w = exp(l - new_max);
+                sum_e = sum_e * alpha + w;
+                max_l = new_max;
+                #pragma unroll 2
+                for (int j = 0; j < 16; ++j) {
+                    const uint kv = kr_sh[j * 16];
+                    acc[2 * j]     = fma(w, as_float(kv << 16), acc[2 * j] * alpha);
+                    acc[2 * j + 1] = fma(w, as_float(kv & 0xFFFF0000u), acc[2 * j + 1] * alpha);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lane == 0) {
+        split_meta[ms_idx * 2 + 0] = max_l;
+        split_meta[ms_idx * 2 + 1] = sum_e;
+    }
+    if (sum_e > 0.0f) {
+        global float2* dst2 = (global float2*)(split_acc + ms_idx * (size_t)512);
+        #pragma unroll 4
+        for (int j = 0; j < 16; ++j) {
+            dst2[j * 16 + lane] = (float2)(acc[2 * j], acc[2 * j + 1]);
+        }
+    }
+}
+
