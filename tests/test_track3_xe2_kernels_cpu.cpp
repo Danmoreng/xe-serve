@@ -321,15 +321,37 @@ int exl3_mul1_q_s4(uint16_t s) {
 }
 
 void test_exl3_int4_dpas_plan_and_math() {
-    // 4a. Env switch fail-closed
-    check(!exl3_dp_parse_int4_env(nullptr, nullptr), "int4 off by default");
-    check(!exl3_dp_parse_int4_env("0", nullptr), "XE_EXL3_DP_INT4=0 -> off");
-    check(exl3_dp_parse_int4_env("1", nullptr), "XE_EXL3_DP_INT4=1 -> on");
-    check(exl3_dp_parse_int4_env(nullptr, "int4"), "XE_EXL3_PREFILL_DTYPE=int4 -> on");
-    check(exl3_dp_parse_int4_env(nullptr, "INT4"), "XE_EXL3_PREFILL_DTYPE=INT4 -> on");
-    check(!exl3_dp_parse_int4_env(nullptr, "auto"), "XE_EXL3_PREFILL_DTYPE=auto -> off");
-    expect_throw([] { exl3_dp_parse_int4_env("2", nullptr); }, "XE_EXL3_DP_INT4=2 rejected");
-    expect_throw([] { exl3_dp_parse_int4_env("yes", nullptr); }, "XE_EXL3_DP_INT4=yes rejected");
+    // 4a. Env switches fail-closed (XE_EXL3_DP_INT4, XE_PREFILL_W4A4, XE_EXL3_PREFILL_DTYPE, XE_EXL3_DP_INT4_MODE)
+    check(!exl3_dp_parse_int4_env(nullptr, nullptr, nullptr), "int4 off by default");
+    check(!exl3_dp_parse_int4_env("0", nullptr, "1"), "XE_EXL3_DP_INT4=0 overrides XE_PREFILL_W4A4=1");
+    check(exl3_dp_parse_int4_env("1", nullptr, nullptr), "XE_EXL3_DP_INT4=1 -> on");
+    check(exl3_dp_parse_int4_env(nullptr, nullptr, "1"), "XE_PREFILL_W4A4=1 -> on");
+    check(!exl3_dp_parse_int4_env(nullptr, "int4", "0"), "XE_PREFILL_W4A4=0 overrides dtype=int4");
+    check(exl3_dp_parse_int4_env(nullptr, "int4", nullptr), "XE_EXL3_PREFILL_DTYPE=int4 -> on");
+    check(exl3_dp_parse_int4_env(nullptr, "INT4", nullptr), "XE_EXL3_PREFILL_DTYPE=INT4 -> on");
+    check(!exl3_dp_parse_int4_env(nullptr, "auto", nullptr), "XE_EXL3_PREFILL_DTYPE=auto -> off");
+    expect_throw([] { exl3_dp_parse_int4_env("2", nullptr, nullptr); }, "XE_EXL3_DP_INT4=2 rejected");
+    expect_throw([] { exl3_dp_parse_int4_env("yes", nullptr, nullptr); }, "XE_EXL3_DP_INT4=yes rejected");
+    expect_throw([] { exl3_dp_parse_int4_env(nullptr, nullptr, "2"); }, "XE_PREFILL_W4A4=2 rejected");
+
+    check(exl3_dp_parse_int4_mode_env(nullptr) == Exl3DpI4Mode::G256, "default int4 mode is G256");
+    check(exl3_dp_parse_int4_mode_env("") == Exl3DpI4Mode::G256, "empty int4 mode is G256");
+    check(exl3_dp_parse_int4_mode_env("g256") == Exl3DpI4Mode::G256, "g256 -> G256");
+    check(exl3_dp_parse_int4_mode_env("auto") == Exl3DpI4Mode::G256, "auto -> G256");
+    check(exl3_dp_parse_int4_mode_env("ROW") == Exl3DpI4Mode::Row, "ROW -> Row");
+    check(exl3_dp_parse_int4_mode_env("g64") == Exl3DpI4Mode::G64, "g64 -> G64");
+    expect_throw([] { exl3_dp_parse_int4_mode_env("g128"); }, "XE_EXL3_DP_INT4_MODE=g128 rejected");
+
+    check(exl3_dp_choose_tp_slices(256, 0) == 1, "tp_slices M=256 -> 1");
+    check(exl3_dp_choose_tp_slices(512, 0) == 2, "tp_slices M=512 auto -> 2");
+    check(exl3_dp_choose_tp_slices(1024, 0) == 4, "tp_slices M=1024 auto -> 4");
+    check(exl3_dp_choose_tp_slices(4096, 0) == 4, "tp_slices M=4096 auto -> 4");
+    check(exl3_dp_choose_tp_slices(4096, 2) == 2, "tp_slices req=2 -> 2");
+    check(exl3_dp_choose_tp_slices(4096, 4) == 4, "tp_slices req=4 -> 4");
+    check(exl3_dp_choose_tp_slices(4096, 8) == 8, "tp_slices req=8 -> 8");
+    check(exl3_dp_choose_tp_slices(1024, 8) == 4, "tp_slices req=8 M=1024 clamps -> 4");
+    check(exl3_dp_choose_tp_slices(4096, 1) == 1, "tp_slices req=1 -> 1");
+    check(exl3_dp_choose_tp_slices(4000, 0) == 1, "tp_slices unaligned M=4000 -> 1");
 
     // 4b. Policy: Auto untouched, opt-in unlocks StripInt4 for bits2 <= 10 and falls back to StripFp16 above
     constexpr int kM = 2048, kN = 17408, kK = 5120;
@@ -825,6 +847,17 @@ void test_source_wiring() {
     const std::string nc_cpp = slurp("src/nemochonk_model.cpp");
     check(nc_cpp.find("run_topk64_overflow_rows") != std::string::npos, "nemochonk_model.cpp handles topk64 overflow on GPU");
     check(nc_cpp.find("nc_sort_topk_row") != std::string::npos,         "nemochonk_model.cpp sorts GPU top-K rows");
+
+    const std::string exl3_l2_cl = slurp("kernels/exl3_dense_prefill_l2.cl");
+    const std::string q4_exl3_cl = slurp("kernels/qwen4_exl3.cl");
+    const std::string mg_cl      = slurp("kernels/muse_glimmer_ops.cl");
+    const std::string exl3_hpp   = slurp("src/exl3_dense_prefill.hpp");
+    check(exl3_l2_cl.find("exl3_dp_gemm_i4_g256") != std::string::npos, "exl3_dense_prefill_l2.cl defines exl3_dp_gemm_i4_g256");
+    check(exl3_l2_cl.find("exl3_dp_gemm_i4_row") != std::string::npos,  "exl3_dense_prefill_l2.cl defines exl3_dp_gemm_i4_row");
+    check(q4_exl3_cl.find("exl3_input_had128_actq_i4_g256") != std::string::npos, "qwen4_exl3.cl defines 128-GRF actq_i4_g256 twin");
+    check(q4_exl3_cl.find("exl3_input_had128_silu_mul_actq_i4_g256") != std::string::npos, "qwen4_exl3.cl defines 128-GRF silu_mul_actq_i4_g256 twin");
+    check(exl3_hpp.find("exl3_input_had128_actq_i4_g256") != std::string::npos, "exl3_dense_prefill.hpp attaches 128-GRF W4A4 prep twins");
+    check(mg_cl.find("mg_tp2_ar_unpack_add_i8_post_pre_norm_bf16") != std::string::npos, "muse_glimmer_ops.cl defines fused TP2 unpack-add-norm");
 }
 
 } // namespace

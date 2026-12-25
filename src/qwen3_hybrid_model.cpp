@@ -928,6 +928,7 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     if (exl3_dp_enabled_) {
         exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_,
                                         policy == Exl3PrefillDtype::Int4);
+        exl3_dp_attach_decode128_prep(l0_, exl3_dp_, mod_exl3_128_);
     }
 }
 
@@ -2380,7 +2381,8 @@ void Qwen3HybridEngine::launch_exl3_linear(const Q3PackedLinear& lin, void* x, v
         // Prefill chunks: decode the part once per N-strip into an L2-resident scratch and run one XMX GEMM per strip.
         // The fused epilogue writes straight into the output row (ldc = lin.N, col_off = part.col_offset): no staging copy.
         if (!use_dec && exl3_dp_enabled_) {
-            const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype_, kExl3DpAutoInt8, part.bits2, M, part.N, part.K);
+            const Exl3DpPath dp = exl3_dp_choose_opt(exl3_prefill_dtype_, kExl3DpAutoInt8, exl3_dp_.int4_enabled,
+                                                     part.bits2, M, part.N, part.K);
             if (dp != Exl3DpPath::Legacy) {
                 Exl3DpPart dpp;
                 dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
@@ -2578,17 +2580,42 @@ void Qwen3HybridEngine::launch_row_proj_and_comm(const Q3PackedLinear& lin, void
         const auto own = q3_rows(M, shard_), other = q3_rows(M, {1 - rank, 2});
         tp_.large_slot ^= 1;
         const int slot = tp_.large_slot;
-        if (prequant) launch_dense_linear_prequant(lin, row_ptr(out, other.begin, H), other.count, other.begin);
-        else          launch_dense_linear(lin, row_ptr(x, other.begin, lin.K), row_ptr(out, other.begin, H), other.count);
-
         const size_t slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
         void* peer_dst = static_cast<uint8_t*>(tp_.peer_recv[1 - rank]) + slot_off;
         const uint32_t ev = (uint32_t)tp_.copies.size() * 2u;
-        tp_.copies.push_back({peer_dst, row_ptr(out, other.begin, H), (size_t)other.count * (size_t)H * 2u});
-        l0_.ccs_barrier_signal(l0_.copy_event(ev));
+        bool did_exl3_sliced = false;
+        if (!prequant && lin.is_exl3() && lin.exl3_parts.size() == 1 && exl3_dp_enabled_ && M > max_decode_batch_) {
+            const Q4Exl3Part& part = lin.exl3_parts[0];
+            const Exl3DpPath dp = exl3_dp_choose_opt(exl3_prefill_dtype_, kExl3DpAutoInt8, exl3_dp_.int4_enabled,
+                                                     part.bits2, M, part.N, part.K);
+            if (dp != Exl3DpPath::Legacy) {
+                Exl3DpPart dpp;
+                dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
+                dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                dpp.ldc = lin.N; dpp.col_off = part.col_offset; dpp.apply_h128 = 1;
+                const std::vector<Exl3DpRowSlice> slices = {{other.begin, other.count}, {own.begin, own.count}};
+                exl3_dp_launch_part_sliced(
+                    l0_, exl3_dp_, exl3_dp_scratch_, dp, dpp, slices,
+                    [](int, int) { return false; },
+                    [&](size_t si, int m0, int cnt) {
+                        if (si == 0) {
+                            tp_.copies.push_back({peer_dst, row_ptr(out, m0, H), (size_t)cnt * (size_t)H * 2u});
+                            l0_.ccs_barrier_signal(l0_.copy_event(ev));
+                        }
+                    });
+                did_exl3_sliced = true;
+            }
+        }
+        if (!did_exl3_sliced) {
+            if (prequant) launch_dense_linear_prequant(lin, row_ptr(out, other.begin, H), other.count, other.begin);
+            else          launch_dense_linear(lin, row_ptr(x, other.begin, lin.K), row_ptr(out, other.begin, H), other.count);
 
-        if (prequant) launch_dense_linear_prequant(lin, row_ptr(out, own.begin, H), own.count, own.begin);
-        else          launch_dense_linear(lin, row_ptr(x, own.begin, lin.K), row_ptr(out, own.begin, H), own.count);
+            tp_.copies.push_back({peer_dst, row_ptr(out, other.begin, H), (size_t)other.count * (size_t)H * 2u});
+            l0_.ccs_barrier_signal(l0_.copy_event(ev));
+
+            if (prequant) launch_dense_linear_prequant(lin, row_ptr(out, own.begin, H), own.count, own.begin);
+            else          launch_dense_linear(lin, row_ptr(x, own.begin, lin.K), row_ptr(out, own.begin, H), own.count);
+        }
 
         l0_.ccs_wait(l0_.copy_event(ev + 1u));
         l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
@@ -2906,30 +2933,83 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
 
         const bool fuse_mlp_act = can_fuse_pre && lw.mlp_down.had_block == 128 &&
                                   (I % 128 == 0) && dpas_safe_lin(lw.mlp_down);
-        bool fused_exl3_down = false;
-        if (!sp && lw.mlp_down.is_exl3() && M > max_decode_batch_ && exl3_dp_enabled_ &&
-            !env_flag_on("XE_NO_EXL3_FUSED_GU") &&
-            exl3_dp_.row_i8_enabled &&
-            exl3_dp_.prep_silu_gu_i8_row != nullptr &&
-            !exl3_dp_.int4_enabled &&
-            lw.mlp_down.exl3_parts.size() == 1) {
+        static const bool allow_rs_overlap_mlp = [] {
+            const char* e = std::getenv("XE_Q3_RS_OVERLAP");
+            return !(e && std::strcmp(e, "0") == 0);
+        }();
+        bool fused_exl3_down_i8 = false;
+        bool fused_exl3_down_i4 = false;
+        if (lw.mlp_down.is_exl3() && M > max_decode_batch_ && exl3_dp_enabled_ &&
+            !env_flag_on("XE_NO_EXL3_FUSED_GU") && lw.mlp_down.exl3_parts.size() == 1) {
             const Q4Exl3Part& part = lw.mlp_down.exl3_parts[0];
-            fused_exl3_down = part.K == I && part.K <= 18432 &&
-                exl3_dp_choose(exl3_prefill_dtype_, kExl3DpAutoInt8, part.bits2, M, part.N, part.K) == Exl3DpPath::StripInt8;
+            if (part.K == I) {
+                const Exl3DpPath dp = exl3_dp_choose_opt(exl3_prefill_dtype_, kExl3DpAutoInt8, exl3_dp_.int4_enabled,
+                                                         part.bits2, M, part.N, part.K);
+                if (dp == Exl3DpPath::StripInt4 &&
+                    exl3_dp_active_i4_mode(exl3_dp_, part.K) == Exl3DpI4Mode::G256 &&
+                    exl3_dp_.prep_silu_gu_i4_g256 != nullptr) {
+                    fused_exl3_down_i4 = true;
+                } else if (dp == Exl3DpPath::StripInt8 &&
+                           part.K == I && part.K <= 18432 &&
+                           exl3_dp_.row_i8_enabled &&
+                           exl3_dp_.prep_silu_gu_i8_row != nullptr) {
+                    fused_exl3_down_i8 = true;
+                }
+            }
         }
-        if (fused_exl3_down) {
+        if (fused_exl3_down_i4 || fused_exl3_down_i8) {
             project("mlp_down", lw.mlp_down, [&] {
                 const Q4Exl3Part& part = lw.mlp_down.exl3_parts[0];
-                l0_.launch(exl3_dp_.prep_silu_gu_i8_row, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
-                           d_mlp_gu_, part.suh, exl3_dp_scratch_.a_i8,
-                           exl3_dp_scratch_.sx, exl3_dp_scratch_.xhat, M, part.K);
+                const Exl3DpPath dp_path = fused_exl3_down_i4 ? Exl3DpPath::StripInt4 : Exl3DpPath::StripInt8;
+                auto run_fused_prep = [&](int m0, int cnt) -> bool {
+                    void* gu_s = row_ptr(d_mlp_gu_, m0, 2 * part.K);
+                    if (fused_exl3_down_i4) {
+                        l0_.launch(exl3_dp_.prep_silu_gu_i4_g256, (uint32_t)cnt, 1u, 1u, 128u, 1u, 1u,
+                                   gu_s, part.suh, exl3_dp_scratch_.a_i8,
+                                   exl3_dp_scratch_.sx, exl3_dp_scratch_.xhat, cnt, part.K);
+                    } else {
+                        l0_.launch(exl3_dp_.prep_silu_gu_i8_row, (uint32_t)cnt, 1u, 1u, 256u, 1u, 1u,
+                                   gu_s, part.suh, exl3_dp_scratch_.a_i8,
+                                   exl3_dp_scratch_.sx, exl3_dp_scratch_.xhat, cnt, part.K);
+                    }
+                    return true;
+                };
                 Exl3DpPart dpp;
                 dpp.x = nullptr; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = d_mlp_out_;
                 dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
                 dpp.ldc = lw.mlp_down.N; dpp.col_off = part.col_offset; dpp.apply_h128 = 1;
-                dpp.prep_done = true; dpp.row_prep_done = true;
-                exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, Exl3DpPath::StripInt8, dpp);
-                enqueue_allreduce(d_mlp_out_, M);
+                if (allow_rs_overlap_mlp && sp && tp_.overlap && tp_.p2p && shard_.size == 2 && M % 256 == 0) {
+                    const int rank = shard_.rank, size = shard_.size;
+                    const auto other = q3_rows(M, {1 - rank, 2});
+                    tp_.large_slot ^= 1;
+                    const int slot = tp_.large_slot;
+                    const size_t slot_off = ((size_t)slot * size + rank) * (size_t)tp_.slot_stride * 2u;
+                    void* peer_dst = static_cast<uint8_t*>(tp_.peer_recv[1 - rank]) + slot_off;
+                    const uint32_t ev = (uint32_t)tp_.copies.size() * 2u;
+                    const std::vector<Exl3DpRowSlice> slices = {{other.begin, other.count}, {own.begin, own.count}};
+                    exl3_dp_launch_part_sliced(
+                        l0_, exl3_dp_, exl3_dp_scratch_, dp_path, dpp, slices, run_fused_prep,
+                        [&](size_t si, int m0, int cnt) {
+                            if (si == 0) {
+                                tp_.copies.push_back({peer_dst, row_ptr(d_mlp_out_, m0, H), (size_t)cnt * (size_t)H * 2u});
+                                l0_.ccs_barrier_signal(l0_.copy_event(ev));
+                            }
+                        });
+                    l0_.ccs_wait(l0_.copy_event(ev + 1u));
+                    l0_.launch(k_tp_barrier_, 1, 1, 1, 1, 1, 1, tp_.d_peer_flags, tp_.d_epoch, tp_.h_err, rank, size);
+                    const int n_elems = own.count * H;
+                    const uint32_t gx = (uint32_t)(((n_elems >> 3) + 255) / 256);
+                    l0_.launch(k_tp_ar_reduce_, gx, 1u, 1u, 256u, 1u, 1u,
+                               row_ptr(d_mlp_out_, own.begin, H), tp_.d_peer_bufs, tp_.d_epoch,
+                               slot, rank, size, n_elems, tp_.slot_stride);
+                } else {
+                    run_fused_prep(0, M);
+                    dpp.prep_done = true;
+                    dpp.row_prep_done = fused_exl3_down_i8;
+                    exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, dp_path, dpp);
+                    if (sp) enqueue_reduce_scatter(d_mlp_out_, M);
+                    else    enqueue_allreduce(d_mlp_out_, M);
+                }
             });
         } else {
             if (fuse_mlp_act) {

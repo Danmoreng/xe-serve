@@ -10311,10 +10311,10 @@ static void print_usage() {
         "                                env alias XE_PREFILL_LAYER_SLICE=N) so concurrent decode interleaves between\n"
         "                                layer slices (<= 15 ms p99 TBT target during long prefill; bit-exact ndiff = 0).\n"
         "                                Rejects --pp, --tp > 1, and --loop.\n"
-        "  --exl3-prefill-dtype auto|int8|int4|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (env: XE_EXL3_PREFILL_DTYPE).\n"
+        "  --exl3-prefill-dtype auto|int8|int4|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (alias: --prefill-precision; env: XE_EXL3_PREFILL_DTYPE, XE_PREFILL_W4A4=1).\n"
         "                                auto (default): Zero-Bias W8 x g128 A8 for <=5 bpw Qwen4 routed MoE and INT8 L2-strip dequant-once DPAS\n"
-        "                                for <=5 bpw Qwen3.5/3.8 hybrid & Llama (XE_EXL3_DENSE_STRIP=0 disables strips); exact FP16 DPAS for Gemma-4\n"
-        "                                (exact FP16 L2-strip at --prefill-chunk >= 1536) and >=6 bpw. int8: force INT8 for <=5 bpw; fp16: exact FP16.\n"
+        "                                for <=5 bpw Qwen3.5/3.8 hybrid, Muse & Llama (XE_EXL3_DENSE_STRIP=0 disables strips); exact FP16 DPAS for Gemma-4\n"
+        "                                (exact FP16 L2-strip at --prefill-chunk >= 1536) and >=6 bpw. int4: opt-in H128 W4A4 s4xs4 K=64 DPAS (<=5 bpw); int8: force INT8; fp16: exact FP16.\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
         "  --dump-eats64 PATH           Qwen4 single-GPU serial CLI only: write an EATS64 Engine-as-Teacher shard\n"
         "                                (post-filter sparse target Top-64 plus BF16/FP16 target taps; observer-only).\n"
@@ -11046,7 +11046,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
         else if (a == "--tp-ratio") tp_ratio = xe2::q4_parse_tp_ratio(next_val(a, i));
         else if (a == "--tp-collective-dtype") tp_collective_dtype_arg = next_val(a, i);
-        else if (a == "--exl3-prefill-dtype") exl3_prefill_dtype_arg = next_val(a, i);
+        else if (a == "--exl3-prefill-dtype" || a == "--prefill-precision") exl3_prefill_dtype_arg = next_val(a, i);
         else if (a == "--pp") {
             const std::string v = next_val(a, i);
             if (v == "auto") { pp_auto = true; pp_set = true; }
