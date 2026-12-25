@@ -12,7 +12,6 @@
 #include "qwen4_adaptive_k.hpp"
 #include "muse_swa_dma.hpp"
 #include "env_flag.hpp"
-#include "qwen4_adaptive_k.hpp" // top_prob_t1 (XE_MUSE_ADAPTIVE_K confidence signal)
 #include "exl3_dense_dec_sk.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "safetensors.hpp"
