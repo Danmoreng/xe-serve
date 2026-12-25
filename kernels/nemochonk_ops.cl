@@ -4564,59 +4564,39 @@ kernel void nc_moe_gather_i8_g32(
     }
 }
 
+/* One row of the KS2 step: load only this row's activation/scale, then both MADs.
+   Hoisting all four rows' a/sa values (as before) kept 8 extra vectors live
+   across the whole step and spilled 256-576 B on IGC 26.44; per-row live
+   ranges keep the same per-accumulator accumulation order. */
+#define NC_I8_KS2_ROW(R, DO, RB, WA, WB, SA, SB, AA, AB) { \
+    if (DO) { \
+        const short8 a_r = NC_I8_AROW(xb, (RB) + (R)); \
+        const float8 sa_r = nc_load_f8_bounded(asp + 8 * (R), np - (m_base + 8 * (R))); \
+        AA = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a_r, WA, (int8)(0))) * SA, sa_r, AA); \
+        AB = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a_r, WB, (int8)(0))) * SB, sa_r, AB); \
+    } \
+}
 #define NC_MOE_I8_KS2_STEP(KS2, RB, A_SC, SC_STRIDE) { \
     const int soff = (KS2) * 1028 + sg_n * 512; \
     const int swo = (KS2) * 128 + sg_n * 64 + lane; \
     global const float* asp = (A_SC) + (size_t)(kb + (KS2)) * (size_t)(SC_STRIDE) + (size_t)(p0 + m_base); \
-    const short8 a0 = NC_I8_AROW(xb, (RB) + 0); \
-    const float8 sa0 = nc_load_f8_bounded(asp, np - m_base); \
-    const short8 a1 = do_m1 ? NC_I8_AROW(xb, (RB) + 1) : (short8)(0); \
-    const float8 sa1 = do_m1 ? nc_load_f8_bounded(asp + 8, np - (m_base + 8)) : (float8)(0.0f); \
-    const short8 a2 = do_m2 ? NC_I8_AROW(xb, (RB) + 2) : (short8)(0); \
-    const float8 sa2 = do_m2 ? nc_load_f8_bounded(asp + 16, np - (m_base + 16)) : (float8)(0.0f); \
-    const short8 a3 = do_m3 ? NC_I8_AROW(xb, (RB) + 3) : (short8)(0); \
-    const float8 sa3 = do_m3 ? nc_load_f8_bounded(asp + 24, np - (m_base + 24)) : (float8)(0.0f); \
     { \
         const int8 w0 = as_int8(intel_sub_group_block_read8(&W_i8[wbuf][soff])); \
         const int8 w1 = as_int8(intel_sub_group_block_read8(&W_i8[wbuf][soff + 128])); \
         const float sw0 = S_w[wbuf][swo], sw1 = S_w[wbuf][swo + 16]; \
-        { \
-            f0 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, w0, (int8)(0))) * sw0, sa0, f0); \
-            g0 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, w1, (int8)(0))) * sw1, sa0, g0); \
-        } \
-        if (do_m1) { \
-            f1 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, w0, (int8)(0))) * sw0, sa1, f1); \
-            g1 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, w1, (int8)(0))) * sw1, sa1, g1); \
-        } \
-        if (do_m2) { \
-            f2 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, w0, (int8)(0))) * sw0, sa2, f2); \
-            g2 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, w1, (int8)(0))) * sw1, sa2, g2); \
-        } \
-        if (do_m3) { \
-            f3 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, w0, (int8)(0))) * sw0, sa3, f3); \
-            g3 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, w1, (int8)(0))) * sw1, sa3, g3); \
-        } \
+        NC_I8_KS2_ROW(0, true,   (RB), w0, w1, sw0, sw1, f0, g0); \
+        NC_I8_KS2_ROW(1, do_m1,  (RB), w0, w1, sw0, sw1, f1, g1); \
+        NC_I8_KS2_ROW(2, do_m2,  (RB), w0, w1, sw0, sw1, f2, g2); \
+        NC_I8_KS2_ROW(3, do_m3,  (RB), w0, w1, sw0, sw1, f3, g3); \
     } \
     { \
         const int8 w2 = as_int8(intel_sub_group_block_read8(&W_i8[wbuf][soff + 256])); \
         const int8 w3 = as_int8(intel_sub_group_block_read8(&W_i8[wbuf][soff + 384])); \
         const float sw2 = S_w[wbuf][swo + 32], sw3 = S_w[wbuf][swo + 48]; \
-        { \
-            h0 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, w2, (int8)(0))) * sw2, sa0, h0); \
-            j0 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, w3, (int8)(0))) * sw3, sa0, j0); \
-        } \
-        if (do_m1) { \
-            h1 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, w2, (int8)(0))) * sw2, sa1, h1); \
-            j1 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, w3, (int8)(0))) * sw3, sa1, j1); \
-        } \
-        if (do_m2) { \
-            h2 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, w2, (int8)(0))) * sw2, sa2, h2); \
-            j2 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, w3, (int8)(0))) * sw3, sa2, j2); \
-        } \
-        if (do_m3) { \
-            h3 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, w2, (int8)(0))) * sw2, sa3, h3); \
-            j3 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, w3, (int8)(0))) * sw3, sa3, j3); \
-        } \
+        NC_I8_KS2_ROW(0, true,   (RB), w2, w3, sw2, sw3, h0, j0); \
+        NC_I8_KS2_ROW(1, do_m1,  (RB), w2, w3, sw2, sw3, h1, j1); \
+        NC_I8_KS2_ROW(2, do_m2,  (RB), w2, w3, sw2, sw3, h2, j2); \
+        NC_I8_KS2_ROW(3, do_m3,  (RB), w2, w3, sw2, sw3, h3, j3); \
     } \
 }
 
@@ -4876,6 +4856,7 @@ kernel void nc_mxfp4_moe_w2_grouped_i8_accum_f32(
 }
 #undef NC_MOE_XMX_I8_64X128_BODY
 #undef NC_MOE_I8_KS2_STEP
+#undef NC_I8_KS2_ROW
 #undef NC_I8_AROW
 
 // Convert accumulated FP32 latent [M, N_lat] -> BF16 rounded + RMSNorm -> BF16 [M, N_lat] (for direct-accum wide prefill).
