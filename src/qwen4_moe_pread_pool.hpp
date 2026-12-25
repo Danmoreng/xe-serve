@@ -140,7 +140,7 @@ public:
             got = pos;
         }
         if (got < min_bytes) throw std::runtime_error("short pread: got " + std::to_string(got) + " of " + std::to_string(min_bytes) + " bytes");
-        if (!j.dst) std::memcpy(j.copy_to + j.skew, target + j.skew, j.need);
+        if (!j.dst) std::memcpy(j.land_aligned ? j.copy_to : j.copy_to + j.skew, target + j.skew, j.need);
         if (j.drop_cache) ::posix_fadvise(j.fd, (off_t)j.off, (off_t)j.len, POSIX_FADV_DONTNEED);
     }
 

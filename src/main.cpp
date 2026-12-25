@@ -1458,7 +1458,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     std::vector<int> drafts((size_t)k_max + 1), v_toks((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     std::vector<int> accept_hist((size_t)k_max + 1, 0);
     const auto t_dec0 = now();
-    xe2::SpecAdaptiveBackoff spec_backoff;
+    xe2::SpecAdaptiveBackoff spec_backoff = xe2::speculative_dflash_backoff(k_max);
     bool mid_span_stop = false;
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int k_cap = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
@@ -2501,7 +2501,10 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
+    const bool gpu_pen = !gpu_tk && !io.structured && xe2::PenalizedTopK::eligible(sp) &&
+                         xe2::env_flag_on("XE_LFM3_PEN_TOPK");
     const bool gpu_nucleus = !gpu_tk && !io.structured && xe2::Sampler::nucleus_from_topk_ok(sp);
+    const bool gpu_readback = gpu_tk || gpu_pen || gpu_nucleus;
     xe2::Sampler sampler(sp, prompt);
     int nucleus_fallbacks = 0;
     Lfm3LivePrefixGuard live_guard{live};
@@ -2551,10 +2554,10 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
         const int chunk = std::min(prefill_chunk, n_prompt - pos);
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
-        const bool need_full = is_last && ((do_sample && !gpu_tk && !gpu_nucleus) || !dump_logits_path.empty());
+        const bool need_full = is_last && ((do_sample && !gpu_readback) || !dump_logits_path.empty());
         engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
                              is_last ? prefill_out.data() : nullptr, is_last,
-                             need_full ? logits_host.data() : nullptr, is_last && gpu_tk);
+                             need_full ? logits_host.data() : nullptr, is_last && gpu_readback);
         if (drafter) drafter->ingest_context(pos, chunk);
         if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         if (is_last) {
@@ -2578,6 +2581,18 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
                     engine.read_all_logits(logits_host.data(), lm_rows);
                     first_tok = xe2::sample_structured_target(sampler, logits_host.data() + (size_t)row * vocab_size,
                                                               vocab_size, sp, io.structured, eos_ids);
+                }
+            } else if (gpu_pen) {
+                const int lm_rows = chunk <= engine.max_decode_batch_ ? chunk : 1;
+                const int row = (chunk <= engine.max_decode_batch_) ? chunk - 1 : 0;
+                std::vector<float> tv((size_t)lm_rows * 64);
+                std::vector<int> ti((size_t)lm_rows * 64);
+                engine.read_topk_logits(lm_rows, 64, tv.data(), ti.data());
+                const float* vals = tv.data() + (size_t)row * 64;
+                if (!sampler.sample_penalized_topk(vals, ti.data() + (size_t)row * 64, 64, vals[63], sp, first_tok)) {
+                    engine.read_logits_row(row, logits_host.data());
+                    first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp,
+                                                              io.structured, eos_ids);
                 }
             } else {
                 first_tok = xe2::sample_structured_target(sampler, logits_host.data(),
@@ -2631,6 +2646,14 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
             if (sampler.sample_nucleus_from_topk(batch_nuc[(size_t)r], vocab_size, sp, tok)) return tok;
             ++nucleus_fallbacks;
         }
+        if (gpu_pen) {
+            if (!batch_ready) engine.read_topk_logits(r + 1, 64, batch_tk_v.data(), batch_tk_i.data());
+            const float* vals = batch_tk_v.data() + (size_t)r * 64;
+            int tok = 0;
+            if (sampler.sample_penalized_topk(vals, batch_tk_i.data() + (size_t)r * 64, 64, vals[63], sp, tok)) return tok;
+            engine.read_logits_row(r, logits_host.data());
+            return sampler.sample_one(logits_host.data(), vocab_size, sp);
+        }
         if (!full_rows_ready) {
             engine.read_all_logits(logits_host.data(), verify_rows_current);
             full_rows_ready = true;
@@ -2644,7 +2667,7 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
     std::vector<int> drafts(17, 0), v_toks(17, 0), v_pos(17, 0), next_toks(17, 0);
     std::vector<int> accept_hist(17, 0);
-    xe2::SpecAdaptiveBackoff spec_backoff;
+    xe2::SpecAdaptiveBackoff spec_backoff = xe2::speculative_dflash_backoff(k_max);
     const auto t_dec0 = now();
 
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
@@ -2671,9 +2694,9 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
         }
         const int m_ver = 1 + k;
         const auto tv = now();
-        const bool need_full = do_sample && !gpu_tk && !gpu_nucleus;
+        const bool need_full = do_sample && !gpu_readback;
         engine.forward_batch(v_toks.data(), v_pos.data(), m_ver, next_toks.data(), true,
-                             nullptr, gpu_tk || gpu_nucleus);
+                             nullptr, gpu_readback, gpu_nucleus ? sp.temperature : -1.0f);
         batch_ready = false;
         verify_rows_current = m_ver;
         full_rows_ready = false;
@@ -2686,6 +2709,9 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
             batch_ready = true;
         } else if (gpu_nucleus) {
             engine.read_top64_and_mass_batch(m_ver, sp.temperature, batch_nuc.data());
+            batch_ready = true;
+        } else if (gpu_pen) {
+            engine.read_topk_logits(m_ver, 64, batch_tk_v.data(), batch_tk_i.data());
             batch_ready = true;
         }
         const auto vr = xe2::core::xe_verify_choice_match(
@@ -10359,6 +10385,10 @@ static void print_usage() {
         "  --devices csv|all|auto        GPUs for --tp / --pp / --ep. all = choose from every visible supported GPU; auto = omit. A singleton selects\n"
         "                                one GPU without a parallel mode. A fixed parallel size picks the strongest matching cards; an explicit CSV keeps its\n"
         "                                order except under --pp auto, which may order stronger cards at the pipeline ends. `--devices all` alone means --pp auto.\n"
+        "  --tp N                        Qwen4 MoE tensor parallelism on 1, 2 or 4 matched GPUs (P2P when all peers are reachable, else Host USM;\n"
+        "                                XE_TP_NO_P2P=1 forces the relay). TP4 runs the generic N-rank peer-store / ascending-rank-sum core for\n"
+        "                                decode, verify, prefill and multi-slot serve; --dflash, --loop, --solospec, --suffix-draft, --tp-ratio,\n"
+        "                                --tp-collective-dtype int8 and XE_TP_OVERLAP stay TP2-only and fail closed on --tp 4.\n"
         "  --tp-ratio A:B|auto           Qwen4 MoE --tp 2: rank0:rank1 share of each split dimension (128-aligned). Only 1:1 (the default)\n"
         "                                runs today; other ratios and auto fail closed before model load until per-rank sharding lands.\n"
         "  --tp-collective-dtype bf16|int8  Qwen4 MoE --tp 2: dtype of prefill (M > 32 rows) all-reduce and SP RS/AG collectives. int8 sends\n"
@@ -12328,6 +12358,21 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --suffix-draft on Qwen4 MoE needs --max-concurrent 1 (the multi-slot scheduler has no suffix drafter)\n");
             return 1;
         }
+    }
+    if (tp_size > 2) {
+        // --tp 4 runs the generic N-rank peer-store / ascending-rank-sum core (decode, verify,
+        // prefill, chunked prefill, multi-slot serve). Everything still specialized to TP2
+        // fails closed before model load instead of silently mis-sharding.
+        if (want_dflash || !dflash_dir.empty() || !dflash2_dir.empty())
+            xe2::tp_require_feature(tp_size, xe2::TpFeature::DflashDrafter);
+        if (want_loop || !loop_dir.empty())
+            xe2::tp_require_feature(tp_size, xe2::TpFeature::LoopAdapter);
+        if (q4_solospec_k > 0)
+            xe2::tp_require_feature(tp_size, xe2::TpFeature::SoloSpec);
+        if (suffix_k > 0)
+            xe2::tp_require_feature(tp_size, xe2::TpFeature::SuffixDrafter);
+        if (xe2::env_flag_on("XE_DFLASH_TP"))
+            xe2::tp_require_feature(tp_size, xe2::TpFeature::DrafterShard);
     }
     const int suffix_cap = (qwen3_hybrid_type || qwen4_moe_type) ? xe2::kQ3MaxVerifyRows - 1 : 7;
     if (model_type != "inkling2_loop" && suffix_k > suffix_cap) {

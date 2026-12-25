@@ -8,12 +8,15 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <new>
 #include <random>
 #include <set>
 #include <sys/syscall.h>
+#include <vector>
 
 using namespace xe2;
 
@@ -113,6 +116,30 @@ static void test_host_tier() {
         const int vs = lt.take_victim_lfu(1, 4, &evicted);
         CHECK(vs == 3 && evicted == 3);
     }
+    // Union exclusive fallback must keep a hot expert and evict a cold one.
+    {
+        MoeHostTier lt(16, 4);
+        for (int s = 0; s < 4; ++s) lt.assign(s, s);
+        lt.seed_freq(0, 40);
+        lt.seed_freq(1, 20);
+        lt.seed_freq(2, 8);
+        lt.seed_freq(3, 1);
+        const int vs = lt.take_victim_exclusive(1, 0, [](int) { return false; });
+        CHECK(vs >= 0 && lt.key_of(vs) < 0);
+        CHECK(lt.lookup(0) >= 0 && lt.lookup(3) < 0);
+    }
+    // Full-scan LFU must evict a recently touched cold expert instead of an older hot one.
+    {
+        MoeHostTier lt(16, 4);
+        for (int s = 0; s < 4; ++s) lt.assign(s, s);
+        lt.touch(0);   // key 0 is now MRU; LRU would evict key 1
+        lt.seed_freq(0, 50);
+        lt.seed_freq(1, 40);
+        lt.seed_freq(2, 2);
+        lt.seed_freq(3, 1);
+        const int vs = lt.take_victim_exclusive(1, 0, [](int) { return false; });
+        CHECK(vs >= 0 && lt.lookup(0) >= 0 && lt.lookup(1) >= 0 && lt.lookup(3) < 0);
+    }
     std::puts("host tier: model match over 20000 ops, invariants hold");
 }
 
@@ -158,11 +185,19 @@ static Shard make_shard(const std::string& dir, int L, int E, std::vector<size_t
     return s;
 }
 
+static std::vector<uint8_t*> g_heap_blocks;
+
 static uint8_t* heap_alloc(size_t n) {
     void* p = nullptr;
     CHECK(posix_memalign(&p, kMoeIoAlign, n) == 0);
     std::memset(p, 0xA5, n);
+    g_heap_blocks.push_back(static_cast<uint8_t*>(p));
     return static_cast<uint8_t*>(p);
+}
+
+static void heap_free_all() {
+    for (uint8_t* p : g_heap_blocks) std::free(p);
+    g_heap_blocks.clear();
 }
 
 struct ImportedAllocMock {
@@ -203,6 +238,7 @@ static void check_expert(const Shard& s, int layer, int e, const uint8_t* const*
     for (int t = 0; t < s.T; ++t) {
         const auto& row = s.cold[layer][t];
         const uint64_t off = row.base_off + (uint64_t)e * row.per_expert;
+        CHECK((reinterpret_cast<uintptr_t>(src[t]) % kMoeIoAlign) == 0);
         CHECK(std::memcmp(src[t], s.bytes.data() + off, row.per_expert) == 0);
     }
 }
@@ -281,11 +317,21 @@ static void test_probe_and_failures(const std::string& dir) {
     {
         const bool direct = o_direct_ok(un.path);
         MoeTierStore st(8, un.cold, {un.path}, 4, 4, heap_alloc, un.bytes.data() + un.cold[0][0].base_off, 2);
-        CHECK(st.mode() == (direct ? MoeIoMode::Direct : MoeIoMode::Buffered));   // unaligned rows no longer force buffered mode
+        CHECK(st.mode() == (direct ? MoeIoMode::Direct : MoeIoMode::Buffered));   // unaligned rows keep Direct; dest bounce is per-job
         const int ex[1] = {5};
         std::vector<const uint8_t*> out((size_t)un.T);
         st.resolve_decode(1, ex, 1, out.data());
         check_expert(un, 1, ex[0], out.data());
+        if (direct) {
+            uint8_t* aligned = heap_alloc(st.slot_bytes() + 1);
+            std::vector<MoeReadJobDesc> jobs;
+            st.fill_read_jobs(1, 5, aligned, jobs);
+            CHECK(!jobs.empty() && jobs[0].dst == aligned && jobs[0].copy_to == nullptr);
+            jobs.clear();
+            st.fill_read_jobs(1, 5, aligned + 1, jobs);   // genuinely unaligned dest: bounce, keep Direct mode
+            CHECK(!jobs.empty() && jobs[0].dst == nullptr && jobs[0].copy_to == aligned + 1);
+            CHECK(st.mode() == MoeIoMode::Direct);
+        }
         if (!direct) CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "direct"); }));
     }
     CHECK(throws([&] { MoeTierStore bad(8, un.cold, {un.path}, 4, 4, heap_alloc, nullptr, 2, "nonsense"); }));
@@ -544,6 +590,8 @@ static void test_unaligned_direct_and_eof(const std::string& dir, bool direct_av
                 const int ex[1] = {e};
                 st.resolve_decode(l, ex, 1, out.data());
                 check_expert(sh, l, e, out.data());
+                for (int t = 0; t < sh.T; ++t)
+                    CHECK((reinterpret_cast<uintptr_t>(out[(size_t)t]) % kMoeIoAlign) == 0);
             }
         }
         std::remove(sh.path.c_str());
@@ -965,6 +1013,7 @@ int main() {
     test_prefill_warm_fill(dir);
     test_bad_alloc_partial_admission_rollback(dir);
     test_imported_host_lifecycle(dir);
+    heap_free_all();
     std::puts("MOE-TIERS-PASS");
     return 0;
 }

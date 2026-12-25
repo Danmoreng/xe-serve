@@ -17,3 +17,4 @@
 
 - **`20B`:** `16 GB` Pro B50 (tight KV, no vision) → `24–32 GB` B60/B65/B70 (comfortable single-card resident) → `2×` GPUs (high concurrency/context).
 - **`120B`:** `1× 32 GB` + `64+ GB` RAM (3-tier exclusive slab) or **`2×–4× 32 GB`** (`--pp auto --devices all` / `--ep 2`).
+- **Multi-GPU / batching audit (Thread 5):** GPT-OSS has no dedicated engine in the current 11-engine parity matrix (`test_engine_parity_matrix.py`); if ported, inherit the shared contracts: `src/tp_collective.hpp` N-rank layout/TP4 guards (never duplicate recv/flag/AG sizing), single-sync GPU top-K + mass replay, `--pp auto`/`--ep 2` only (`--ep 2` is exactly 2 ranks), and fail-closed rejections for `--tp > 2` features until N-rank collectives exist. Do not advertise `--tp 4`/`--ep 4` for any family without the shared layout tests and 4-rank constructor teardown passing.

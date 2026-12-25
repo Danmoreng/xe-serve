@@ -33,5 +33,6 @@ xe-serve serve --model ~/models/GLM-5.3-Flash-EXL3-2.5 --ep 2 \
 
 ## 4. Dead ends & verification
 
+- **Multi-GPU & graph audit (Thread 5):** GLM-5.3 supports `--pp N|auto` and pure `--ep 2`; `--tp > 1` is rejected fail-closed (`glm5_next supports --pp N|auto, batch 1, no --tp ...`), so never pass `--tp 4`. `[TS-MBU]` covers layer linears, `router.bf16`, routed EXL3 MoE and `lm_head` (`project()` with `ts_layer_ = -1` after the layer loop in `finish_logits`). `sparse_mlp` makes router ids/weights host-visible via D2H and a `router_async` `rt.sync()` per layer — required by the exclusive expert slab contract; treat any proposal to double-buffer it as a slab-contract change and verify `ndiff = 0` across EP/PP modes. PP `M>=1` P2P hand-off is the fast path (`XE_GLM5_PP_HOST_BOUNCE=1` rollback).
 - **Dead ends:** inclusive host cache when `VRAM + RAM < experts` (`XE_GLM5_INCLUSIVE_HOST=auto` gates on full fit); `XE_GLM5_DECODE_PROMOTE=0` (`17.27 -> 11.41 tok/s`); `--mtp-k >= 3` + `solospec=auto (k=7)` on `50%`-resident `64 GB` RAM (`31,864` swaps — stick to `--mtp-k 2`); single `> 4 GiB` `alloc_imported_host()` (`DEVICE_LOST`); `1`-SG scalar FP8 (`~11 GB/s`).
 - Verify changes with `test_glm5_spec_cpu`, `test_lineage_prefix_cache_cpu`, `test_fp8_xmx_gpu`, and **`xe-serve-contracts §8`**.
