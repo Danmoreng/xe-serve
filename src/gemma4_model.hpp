@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -435,7 +436,7 @@ public:
     bool  m1_topk_consumed_ = false;
     ze_command_list_handle_t graph_verify_[9][6] = {};
     ze_command_list_handle_t graph_verify_inv_[9][6] = {}; // m_invariant verify graphs
-    std::unordered_map<int, ze_command_list_handle_t> slot_graphs_; // canonical multi-slot decode graphs (key = (n << 4) | bucket)
+    std::map<std::vector<int>, ze_command_list_handle_t> slot_graphs_; // slot-exact multi-slot decode graphs (key = bucket, n, slot ids)
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
@@ -593,7 +594,7 @@ private:
     ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
     ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool m_inv);
-    ze_command_list_handle_t get_or_record_slots_graph(int n, int bucket);
+    ze_command_list_handle_t get_or_record_slots_graph(int n, const int* slot_ids, int bucket);
     void launch_layer_attn(const Gemma4LayerWeights& lw, int l, void* qkv_p, void* q_p, void* pos_p,
                            void* out_p, void* k_c, void* v_c, void* u_sc, int M,
                            int ns_sliding, int ns_full, bool m_inv);

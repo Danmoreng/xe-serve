@@ -80,15 +80,15 @@ int main() {
     {
         NemotronHCliRequest r;
         r.serve = true;
-        r.max_slots = 8;
-        for (int c : {2, 3, 8}) {
+        r.max_slots = 16;
+        for (int c : {2, 3, 8, 16}) {
             r.max_concurrent = c;
-            CHECK(nemotron_h_cli_refusal(r).empty(), "--max-concurrent 2..8 accepted by serve");
+            CHECK(nemotron_h_cli_refusal(r).empty(), "--max-concurrent 2..16 accepted by serve");
         }
-        r.max_concurrent = 9;
-        CHECK(refused(r, "at most 8"), "--max-concurrent 9 refused");
+        r.max_concurrent = 17;
+        CHECK(refused(r, "at most 16"), "--max-concurrent 17 refused");
         r.max_concurrent = 32;
-        CHECK(refused(r, "at most 8"), "--max-concurrent 32 refused");
+        CHECK(refused(r, "at most 16"), "--max-concurrent 32 refused");
         r.max_concurrent = 4;
         r.serve = false;
         CHECK(refused(r, "needs serve mode"), "--max-concurrent 4 outside serve refused");
