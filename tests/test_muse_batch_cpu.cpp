@@ -905,9 +905,103 @@ void test_cached_admission(int suffix) {
     for (const auto &row : m.commit_history) joint |= row.size() == 2;
     assert(joint == (suffix <= m.chunk_limit()));
 }
+void test_vision_prefix_cache() {
+    auto make_keyed_image_req = [](const std::vector<int>& prompt, const std::vector<int>& patch_positions,
+                                   const std::vector<uint8_t>& digest_tags, int max_toks,
+                                   std::vector<int>& encoded_tags) {
+        GenerateRequest req;
+        req.prompt_ids = prompt;
+        req.max_tokens = max_toks;
+        req.images.resize(patch_positions.size());
+        for (size_t i = 0; i < patch_positions.size(); ++i) {
+            req.prompt_ids[(size_t)patch_positions[i]] = 77;
+            req.images[i].num_tokens = 1;
+        }
+        auto v = std::make_shared<xe2::muse_batch::Vision>();
+        v->hidden = 1;
+        v->align(req, 77);
+        v->inputs.resize(patch_positions.size());
+        for (size_t i = 0; i < patch_positions.size(); ++i) {
+            v->inputs[i].num_tokens = 1;
+            v->inputs[i].digest.fill(digest_tags[i]);
+        }
+        v->build_cache_key(req.prompt_ids);
+        v->encode = [&encoded_tags](const xe2::MusePreparedImage& im) {
+            encoded_tags.push_back((int)im.digest[0]);
+            return std::make_shared<std::vector<uint16_t>>(1, (uint16_t)im.digest[0]);
+        };
+        req.muse_vision = std::move(v);
+        return req;
+    };
+
+    Fake m;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 4096;
+    pc.think_open_id = 99;
+
+    std::vector<int> encoded;
+    xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+        // Turn 1 (Conv A on slot 0): Image A at pos 4, ends with <think>=99 at pos 15.
+        std::vector<int> p1(16, 10);
+        p1.back() = 99;
+        auto r1 = make_keyed_image_req(p1, {4}, {0xA1}, 2, encoded);
+        auto st1 = submit(r1, emit);
+        assert(st1.cached_tokens == 0 && st1.prefill_tokens == 16);
+        assert(encoded.size() == 1 && encoded[0] == 0xA1);
+        assert(m.prefill_slots.back() == 0 && m.captures >= 1);
+
+        // Turn 2 (Conv A strips trailing <think> -> snapshot restore at pos 15, skips Image A!).
+        encoded.clear();
+        std::vector<int> p2(15, 10);
+        p2.push_back(30);
+        p2.push_back(31);
+        auto r2 = make_keyed_image_req(p2, {4}, {0xA1}, 1, encoded);
+        auto st2 = submit(r2, emit);
+        assert(st2.cached_tokens == 15 && st2.prefill_tokens == 2);
+        assert(encoded.empty()); // Image A was completely skipped!
+        assert(m.restores >= 1 && m.prefill_slots.back() == 0);
+
+        // Turn 3 (Conv A live extension + brand-new Image C at pos 18 -> skips Image A, encodes ONLY Image C!).
+        encoded.clear();
+        const int prev_restores = m.restores;
+        std::vector<int> p3 = p2;
+        p3.push_back(32);
+        p3.push_back(77); // Image C at pos 18
+        p3.push_back(33);
+        auto r3 = make_keyed_image_req(p3, {4, 18}, {0xA1, 0xC3}, 1, encoded);
+        auto st3 = submit(r3, emit);
+        assert(st3.cached_tokens == (int)p2.size() && st3.prefill_tokens == 3);
+        assert(encoded.size() == 1 && encoded[0] == 0xC3); // Only Image C encoded!
+        assert(m.restores == prev_restores && m.prefill_slots.back() == 0);
+
+        // Turn 4 (Different Image B at the exact same pos 4 & identical prompt_ids -> MUST NOT hit Conv A!).
+        encoded.clear();
+        auto r4 = make_keyed_image_req(p2, {4}, {0xB2}, 1, encoded);
+        auto st4 = submit(r4, emit);
+        assert(st4.cached_tokens == 0 && st4.prefill_tokens == (int)p2.size());
+        assert(encoded.size() == 1 && encoded[0] == 0xB2);
+        assert(m.prefill_slots.back() == 1); // Lands on empty slot 1, leaving Conv A on slot 0 intact!
+
+        // Turn 5 (Conv A continues again on slot 0 -> still hits live VRAM with 0 encodes!).
+        encoded.clear();
+        std::vector<int> p5 = p3;
+        p5.push_back(34);
+        auto r5 = make_keyed_image_req(p5, {4, 18}, {0xA1, 0xC3}, 1, encoded);
+        auto st5 = submit(r5, emit);
+        assert(st5.cached_tokens == (int)p3.size() && st5.prefill_tokens == 1);
+        assert(encoded.empty() && m.prefill_slots.back() == 0);
+        return 0;
+    }, xe2::muse_batch::NoEvents{}, pc);
+}
+
 } // namespace
 
 int main() {
+    test_vision_prefix_cache();
     test_cached_admission(1);
     test_cached_admission(32768);
     using xe2::muse_batch::prefill_rows;
