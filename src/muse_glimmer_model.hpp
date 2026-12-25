@@ -10,6 +10,7 @@
 #include "l0_runtime.hpp"
 #include "muse_glimmer_config.hpp"
 #include "muse_glimmer_vision.hpp"
+#include "muse_tree_spec.hpp"
 #include "sampler.hpp"
 #include "spec_adaptive_backoff.hpp"
 
@@ -82,7 +83,7 @@ struct MuseSpecStepResult {
 
 class MuseGlimmerModel {
 public:
-    static constexpr int kMaxVerify = 16;
+    static constexpr int kMaxVerify = 32;
     static constexpr int kMaxPrefill = 4096;
 
     MuseGlimmerModel(const std::string& model_dir, const MuseGlimmerOptions& opt);
@@ -136,6 +137,11 @@ public:
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, MuseGlimmerStageState* io,
                       bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows,
                       const MuseGlimmerVisionContext* vision = nullptr);
+    void forward_topk_tree(const MuseTreePlan& plan, int start_pos, MuseGlimmerStageState* io,
+                           std::vector<MuseGlimmerTopKRow>& out_rows);
+    void forward_argmax_tree(const MuseTreePlan& plan, int start_pos, MuseGlimmerStageState* io,
+                             std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
+    void compact_kv_tree(int pos0, const int32_t* path_nodes, int n_commit);
     void read_last_logits_row(int row, float* dst_shard);
 
     // Engine interface convenience helpers (decode_step / decode_verify_block / reset_kv / rollback_kv)
@@ -192,6 +198,7 @@ public:
     void dflash_reset();
     void dflash_observe_tokens(const int32_t* ids, int n);
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
+    void dflash_ingest_tree_path(int pos0, const int32_t* path_nodes, int n_commit);
     void dflash_ingest_host_taps(int pos0, int n_rows,
                                  const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,
                                  int row_offset = 0);
@@ -214,6 +221,14 @@ public:
                                std::vector<std::vector<int>>* out_q_ids = nullptr,
                                std::vector<std::vector<float>>* out_q_probs = nullptr,
                        std::vector<float>* out_conf = nullptr);
+    int dflash_finish_tree(int anchor_tok, int anchor_pos, int k_depth, int tree_width,
+                           const std::vector<MuseGlimmerTopKRow>& merged_unary,
+                           const std::vector<uint16_t>& mask_hidden,
+                           const SamplingParams& sp, float tree_temp, bool use_tree_noise,
+                           uint64_t seed_key, MuseTreePlan& out_plan);
+    int dflash_propose_tree(int anchor_tok, int anchor_pos, int k_depth, int tree_width,
+                            const SamplingParams& sp, float tree_temp, bool use_tree_noise,
+                            uint64_t seed_key, MuseTreePlan& out_plan);
     std::string dflash_stats() const;
 
     // Multi-GPU PP/TP linking
@@ -291,6 +306,9 @@ public:
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<MuseGlimmerTopKRow>& out_rows);
+    void forward_argmax_tree(const MuseTreePlan& plan, int pos, std::vector<int>& out_toks);
+    void forward_topk_tree(const MuseTreePlan& plan, int pos, std::vector<MuseGlimmerTopKRow>& out_rows);
+    void compact_kv_tree(int pos0, const int32_t* path_nodes, int n_commit);
     void read_last_logits_row(int row, std::vector<float>& out_row);
     void rollback_kv(int keep_pos);
     void rollback(int keep_pos) { rollback_kv(keep_pos); }
@@ -301,11 +319,15 @@ public:
     bool has_dflash() const;
     int dflash_max_k() const;
     void dflash_ingest_committed(int pos0, int n_rows, int row_offset = 0);
+    void dflash_ingest_tree_path(int pos0, const int32_t* path_nodes, int n_commit);
     int dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                        const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
                        std::vector<std::vector<int>>* out_q_ids = nullptr,
                        std::vector<std::vector<float>>* out_q_probs = nullptr,
                        std::vector<float>* out_conf = nullptr);
+    int dflash_propose_tree(int anchor_tok, int anchor_pos, int k_depth, int tree_width,
+                            const SamplingParams& sp, float tree_temp, bool use_tree_noise,
+                            uint64_t seed_key, MuseTreePlan& out_plan);
 
     // Self-contained speculative decode round with SpecAdaptiveBackoff + clamp_spec_accepted_tokens.
     MuseSpecStepResult dflash_spec_step(int anchor_tok, int anchor_pos, int k_cap,

@@ -108,6 +108,28 @@ All speed figures below use **real model-card sampling (`T=1.0, P=0.95, K=64, se
   - **Opt-in `XE_MUSE_DFLASH_L2_HEAD=1` (`20.7 MiB` L2 shortlist head) & `--dump-eats64`:** enable L2 head only when paired with a corpus-frequency vocabulary map (`>= 92%` hit); keep OFF on cold prose.
   - **Shared kernel upgrades (`#394`, `#397`):** Muse NVFP4 inherits the 3-op signed-shift `E2M1` SWAR unpack in `xe2_common.h` (`1.06–1.13×` kernel-level, byte-identical, `0 B` spill); Muse EXL3 `mul1` inherits the branchless `b8`/`b10` decode unpack improvements (`ndiff = 0`).
 - **Parity & 0-spill verification:**
-  1. `0 B` register spill on BOTH `bmg_g21` and `bmg_g31` across every dispatched kernel (`muse_glimmer_ops` 256-GRF + `muse_glimmer_ops_decode128` 128-GRF, enforced at build time and load time via `spillMemSize == 0`).
+  1. `0 B` register spill on BOTH `bmg_g21` and `bmg_g31` across every dispatched kernel (`muse_glimmer_ops` 256-GRF + `muse_glimmer_ops_decode128` 128-GRF, enforced at build time and load time via `spillMemSize == 0`, zero `OpCapability Float64` in portable `.spv`).
   2. Bit-exact greedy speculative parity (`ndiff = 0`): `1×` serial vs `DFlash-2 K=11` **`63/63`**, `2× --tp 2` serial vs `DFlash-2 K=15` **`63/63`**, native 50L Vision serial vs `DFlash-2 K=11` **`25/25`** + verbatim OCR on non-square shapes & bar charts; Needle-in-a-Haystack **`4/4` (`100%`)** exact recall (`8K` `int4`, `64K` `int4` & `bf16`, `256K` `2× --tp 2` `int4`).
   3. **Hard precision rule:** `W4A4` activation quantization on `W4A8`/BF16 QAT checkpoints is permanently banned (caused false refusal on a benign coding prompt) and completely absent from the codebase.
+
+---
+
+## 6. Tree Verification, Lossless Coupled Gumbel-Max & L0 Graph Replay
+
+- **Position-invariant L0 graph replay (`XE_MUSE_NO_GRAPH=1` to disable):**
+  - Both target decode/verify (`M <= 32`) and DFlash-2 draft proposal (`df_propose_graphs`) record reusable Level Zero command lists using device-side `MuseStepMeta` (`264 B`: `pos0`, `is_tree`, `depths[32]`, `anc_mask[32]`) and precomputed RoPE `inv_freq` tables.
+  - Because `n_splits` is fixed per layer type (`32` global / `16` SWA), a single recorded graph per `(M, all_logits)` serves all context positions `0..max_seq` and both linear and branching tree topologies with zero re-recording.
+  - Cross-queue safety invariant: any immediate-list mutation (`prefill`, `compact_kv_tree`, `dflash_ingest_*`) sets `imm_dirty = true` and drains once before `execute_recorded()`; `tp_ar_seq` is saved/restored across recording and advanced by `2 * layers.size()` per TP2 replay so host and GPU `sync[0]` stay lockstep.
+- **DFlash-2 best-first tree speculation & EXL3 `M <= 16` cliff (`XE_MUSE_TREE_WIDTH`):**
+  - Default tree width is quant-aware: **`15` (`M = 16` total nodes) on EXL3 `mul1`**, **`23` (`M = 24`) on Q4 / NVFP4 / BF16**, **`0`** for linear chain baseline.
+  - **Why `15` (`M = 16`) on EXL3:** fused EXL3 decode kernels (`exl3_pair_b8_launch`, `exl3_pair_kv_sk_b8_launch`, `exl3_silu_down_b8_launch`, and `use_dec = (M <= 16)` in `launch_exl3_linear_bf16`) only trigger for `M <= 16`. Exceeding `M = 16` on EXL3 drops onto prefill kernels (`exl3_dp` / `dense_pre_f16`), hurting latency at `M = 24` and breaking `M = 1` bit-exactness.
+  - Ancestor-bitmask Split-KV XMX (`mg_gqa_splitkv*_xmx*_meta_d128`, `r8` for `M <= 8` and `r16` for `M > 8`) writes physical slots `pos0 + m` and masks intra-block attention via `anc_mask[m]`. Non-identity accepted paths compact across all layers in 1 launch (`mg_kv_compact_bf16_all` / `mg_kv_compact_q4_all`) and gather DFlash taps via `mg_pack_taps_indexed_bf16`; identity paths (`path[i] == i`, including `n_commit = 1`) skip compaction completely.
+- **Lossless coupled Gumbel-Max at `T > 0` (`XE_MUSE_COUPLED_GUMBEL=1`, `XE_MUSE_TREE_NOISE=1`, `XE_MUSE_TREE_TEMP=1.0`):**
+  - Under real model-card sampling (`T = 1.0, top_p = 0.95, top_k = 64`), stateless `G_t(v) = -log(-log(U_t(v)))` keyed by `(seed_key, abs_pos, tok_id)` (via SplitMix64) gives exact target marginal `Pr[argmax(log p + G) = v] == p(v)` (zero bias, verified `50K/50K` topk-vs-full bit-exact in `test_muse_tree_spec_cpu`).
+  - Sharing `G_t(v)` in the best-first tree frontier concentrates branches on the exact realizations favored at verification, while guaranteeing **bit-exact `ndiff = 0`** between `M = 1` serial (`XE_MUSE_DFLASH_SERIAL=1`) and branching tree verification at the same seed.
+  - Keep `XE_MUSE_SPEC_POLICY=0` (copy lookup OFF) for honest headline reporting; report copy-lookup-ON and GSM8K-only runs in separate labeled tables.
+- **TP2 P2P AllReduce + sandwich norm fusion & DFlash QKV split:**
+  - `mg_tp2_ar_p2p_post_pre_norm_bf16` fuses cross-GPU P2P BF16 AllReduce directly with post-sublayer residual add + next-sublayer pre-norm (`102` fewer kernel launches and `102` fewer full-residual DRAM round-trips per step; `XE_MUSE_NO_TP_FUSE=1` to ablate; opt-in `XE_MUSE_TP_WIRE_I8=1` uses 32-element group-scaled INT8 wire transport `mg_tp2_ar_p2p_i8_g32_post_pre_norm_bf16` for `~2×` less PCIe traffic).
+  - `mg_dflash_qkv_norm_rope_split_bf16` eliminates `3 × d2d_2d` per draft layer (15 device copies per propose step) and fuses QK-norm + RoPE with QKV slicing.
+  - `mg_logit_scale_softcap_f32` is `float4`-vectorized across the `248K` vocab logits.
+
