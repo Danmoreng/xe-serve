@@ -27,7 +27,7 @@ Consolidated `params.json` + Tekken v15 (`src/nemochonk_config.hpp`): `dim % 128
 
 ## 3. Quality Pareto & `xe-serve doctor` fit
 
-Prefer held-out KL/Top-1 vs BF16, `-cc 4096` calibration on hybrid/sparse models (Qwen4 sparse QSA starts at `pos 2051`), `>= 2.5 bpw` outer MoE layers, `tools/xe_census.py` `effective_bpw` after download, and real model-card sampling. Map host fit via `xe-serve doctor --model <dir> --json`:
+Prefer held-out KL/Top-1 vs BF16, `-cc 4096` calibration on hybrid/sparse models (Qwen4 sparse QSA starts at `pos 2051`), `>= 2.5 bpw` outer MoE layers, `tools/xe_census.py` `effective_bpw` after download, and real model-card sampling (`T > 0`, thinking state recorded; greedy `T=0` only for `ndiff = 0`). For a quant candidate, run the separated regimes in `python3 tools/xe_matched_bench.py run --url http://127.0.0.1:8000/v1 --suite mixed,gsm8k,copy,context` (5-domain mixed headline, 20-problem GSM8K-style and copy-lookup code-edit kept separate, cold `4K→256K+` context curve with `cached_tokens == 0` enforced) and prove speculative paths preserve the target distribution with `tools/xe_matched_bench.py spec-proof` (greedy token `ndiff = 0`, seeded `T > 0` agreement, top-K logprob KL, first-token TV). These matched real-sampling runs are the evidence; `xe-serve serve --model <dir>` auto-profiles the checkpoint (`--no-auto` disables) and serves the built-in `/ui` chat page. Map host fit via `xe-serve doctor --model <dir> --json`:
 
 | Hardware | RAM | Best first checks (NVMe required for offload; SATA = resident only) |
 |---|---:|---|
@@ -41,4 +41,4 @@ Prefer held-out KL/Top-1 vs BF16, `-cc 4096` calibration on hybrid/sparse models
 - **DeepSeek-V4.1 `1214`:** `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000` (`2.5 bpw`, `171.4 + 189 GiB` Engram + `3 bpw` DSpark) · `...-EXL3-v3-2.9bpw` (`199 + 189 GiB`) · `joaosump/...-EXL3-2.25bpw` (`150 + 189 GiB`, **no `mtp.*`**).
 - **Qwen4-35B-A3B EXL3 v3 (`Mia-AiLab/...-EXL3-v3-*`):** `12GB`/`16GB`/`3.0bpw`/`3.5bpw`/`24GB` (bundle vision, MTP, `exl3_ngram_trellis`).
 - **Mistral 5 / NemoChonk:** `NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL` (`58 GiB`) · `...Flash.422BA24B.MXFP4-MiSTRAL` (`241 GiB`).
-- **Red flags:** missing `quantization_config.json`, `codebook: mcg|3inst`, `mtp_bits` without `mtp.*`, unverified `1214`/`1017` Engram match, missing NemoChonk `params.json`, disk quotes omitting PLE/Engram, or greedy `T=0` speed marketing.
+- **Red flags:** missing `quantization_config.json`, `codebook: mcg|3inst`, `mtp_bits` without `mtp.*`, unverified `1214`/`1017` Engram match, missing NemoChonk `params.json`, disk quotes omitting PLE/Engram, greedy `T=0` speed marketing, mixed-regime headline numbers (GSM8K-only / copy-lookup / chat blended into one rate), undisclosed `top_k`/thinking/output length/concurrency or `T=0` vs `T>0` conflation, and speculative `ndiff = 0` claims with no `T > 0` seeded/KL distribution proof.
