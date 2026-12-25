@@ -516,6 +516,130 @@ void test_config_hf_exl3() {
     assert(fails(text, "\"moe_expert_latent_dim\": 768", "\"moe_expert_latent_dim\": 800"));
 }
 
+static uint32_t ord_key_ref(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+static std::vector<int> exact_topk_ref(const std::vector<float>& scores, int lim, int topk) {
+    std::vector<int> idx;
+    idx.reserve((size_t)lim);
+    for (int t = 0; t < lim; ++t) {
+        if (scores[(size_t)t] > -std::numeric_limits<float>::infinity()) idx.push_back(t);
+    }
+    const int k = std::min(topk, (int)idx.size());
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) {
+        const uint32_t ka = ord_key_ref(scores[(size_t)a]);
+        const uint32_t kb = ord_key_ref(scores[(size_t)b]);
+        return (ka != kb) ? (ka > kb) : (a < b);
+    });
+    idx.resize((size_t)k);
+    std::sort(idx.begin(), idx.end());
+    idx.resize((size_t)topk, -1);
+    return idx;
+}
+
+static std::vector<int> blockmax_topk_sim(const std::vector<float>& scores, int lim, int topk) {
+    const int nb = (lim + 7) >> 3;
+    std::vector<float> bm((size_t)nb, -std::numeric_limits<float>::infinity());
+    for (int bi = 0; bi < nb; ++bi) {
+        float m = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < 8; ++j) {
+            const int t = bi * 8 + j;
+            if (t < lim) m = std::max(m, scores[(size_t)t]);
+        }
+        bm[(size_t)bi] = m;
+    }
+    std::vector<int> surv;
+    bool use_surv = false;
+    if (nb > topk) {
+        std::vector<uint32_t> fin_b;
+        for (int bi = 0; bi < nb; ++bi) {
+            if (bm[(size_t)bi] > -std::numeric_limits<float>::infinity()) fin_b.push_back(ord_key_ref(bm[(size_t)bi]));
+        }
+        if (fin_b.empty()) return std::vector<int>((size_t)topk, -1);
+        const bool b_all = ((int)fin_b.size() <= topk);
+        uint32_t t_tile = 0u;
+        if (!b_all) {
+            std::nth_element(fin_b.begin(), fin_b.begin() + (topk - 1), fin_b.end(), std::greater<uint32_t>());
+            t_tile = fin_b[(size_t)(topk - 1)];
+        }
+        for (int bi = 0; bi < nb; ++bi) {
+            const float v = bm[(size_t)bi];
+            if (v > -std::numeric_limits<float>::infinity() && (b_all || ord_key_ref(v) >= t_tile)) {
+                surv.push_back(bi);
+            }
+        }
+        if ((int)surv.size() <= 4096) use_surv = true;
+    }
+    std::vector<int> cands;
+    if (use_surv) {
+        for (int bi : surv) {
+            for (int j = 0; j < 8; ++j) {
+                const int t = bi * 8 + j;
+                if (t < lim && scores[(size_t)t] > -std::numeric_limits<float>::infinity()) cands.push_back(t);
+            }
+        }
+    } else {
+        for (int t = 0; t < lim; ++t) {
+            if (scores[(size_t)t] > -std::numeric_limits<float>::infinity()) cands.push_back(t);
+        }
+    }
+    const int k = std::min(topk, (int)cands.size());
+    std::partial_sort(cands.begin(), cands.begin() + k, cands.end(), [&](int a, int b) {
+        const uint32_t ka = ord_key_ref(scores[(size_t)a]);
+        const uint32_t kb = ord_key_ref(scores[(size_t)b]);
+        return (ka != kb) ? (ka > kb) : (a < b);
+    });
+    cands.resize((size_t)k);
+    std::sort(cands.begin(), cands.end());
+    cands.resize((size_t)topk, -1);
+    return cands;
+}
+
+void test_dsa_topk_blockmax_exactness() {
+    std::mt19937 rng(202604);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    constexpr int K = 64;
+    // Random Gaussian, quantized-tie-heavy, partial-block, sparse-finite, all -INF, and all-equal fallback cases.
+    for (int lim : {17, 64, 65, 512, 513, 2051, 4096, 4099}) {
+        std::vector<float> s((size_t)lim);
+        for (int i = 0; i < lim; ++i) s[(size_t)i] = nd(rng);
+        assert(blockmax_topk_sim(s, lim, K) == exact_topk_ref(s, lim, K));
+        // Heavy threshold ties (quantized into 16 discrete buckets)
+        for (int i = 0; i < lim; ++i) s[(size_t)i] = std::floor(nd(rng) * 4.0f);
+        assert(blockmax_topk_sim(s, lim, K) == exact_topk_ref(s, lim, K));
+    }
+    // Real topk=2048 at >16K keys (exercises Stage 1 pruning)
+    {
+        const int lim = 33003;
+        std::vector<float> s((size_t)lim);
+        for (int i = 0; i < lim; ++i) s[(size_t)i] = nd(rng);
+        assert(blockmax_topk_sim(s, lim, 2048) == exact_topk_ref(s, lim, 2048));
+        // All equal finite scores -> total_surv > 4096 exact fallback
+        std::fill(s.begin(), s.end(), 1.25f);
+        assert(blockmax_topk_sim(s, lim, 2048) == exact_topk_ref(s, lim, 2048));
+        // All -INF -> empty (-1 fill)
+        std::fill(s.begin(), s.end(), -std::numeric_limits<float>::infinity());
+        assert(blockmax_topk_sim(s, lim, 2048) == exact_topk_ref(s, lim, 2048));
+        // Sparse finite entries (< topk) -> b_all path
+        for (int i = 0; i < 300; ++i) s[(size_t)(i * 107)] = (float)(i % 13);
+        assert(blockmax_topk_sim(s, lim, 2048) == exact_topk_ref(s, lim, 2048));
+    }
+}
+
+void test_tp2_indexer_split_coverage() {
+    for (int sparse_m = 64; sparse_m <= 4096; ++sparse_m) {
+        int m_split = ((sparse_m / 2) + 31) & ~31;
+        if (m_split >= sparse_m) m_split = sparse_m / 2;
+        assert(m_split > 0 && m_split < sparse_m);
+        assert(m_split % 32 == 0);
+        const int r0_m = m_split, r1_m = sparse_m - m_split;
+        assert(r0_m + r1_m == sparse_m);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -527,6 +651,8 @@ int main() {
     test_indexer_batch_rows();
     test_router_score_vs_logit_bias();
     test_cpu_cold_mxfp4_parity();
+    test_dsa_topk_blockmax_exactness();
+    test_tp2_indexer_split_coverage();
     std::puts("test_nemochonk_cpu: ALL PASSED");
     return 0;
 }

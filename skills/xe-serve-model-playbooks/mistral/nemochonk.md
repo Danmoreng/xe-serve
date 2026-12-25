@@ -26,6 +26,11 @@ Consolidated `params.json` + **Tekken v15** (`vocab = 262,144`, untied `FP32` lo
 5. **Default-ON small-M grouped MTP-K3 verify** (`nc_moe_group_small_m`) + fused `nc_tp2_ar_latent_rmsnorm` / `nc_wide_write_read_rmsnorm_bf16` + sorted GPU Top-64 overflow rows (`run_topk64_overflow_rows`, `512 B` D2H/row).
 6. **1-sweep `16K–64K` Wide Prefill on `> VRAM` Flash `422B`** (Prefill Slab Loans + `io_uring` `128-QD` `PRE_COLD` + `--moe-hot-profile` + lossless `XE_NC_MTP_CONF=0.50`).
 7. **Single-sync `LineagePrefixCache` capture & restore** (no redundant pre-D2H `sync()`; only genuine `BCS -> CCS` and P2P barriers remain).
+8. **Long-context (`4K -> 256K -> 1M`) DSA prefill & EXL3 offload fast paths (`0 B` spill `bmg_g21`/`bmg_g31`):**
+   - `nc_dsa_idx_score_fp8_xmx_bm` (`32Q×128K` L2-ordered XMX DPAS FP8 indexer + transposed bank-conflict-free `Q_slm` + fused 8-key causal `block_max`) paired with mathematically exact 2-stage `nc_dsa_topk_blockmax` (`8`-bank SLM histograms `hist[8][256]`, ascending `surv[4096]` compaction with exact fallback; `XE_NC_NO_BLOCKMAX_TOPK=1` rollback).
+   - `nc_dsa_mqa_attn_fp8_xmx_prefill_v2` (8-SG direct-FP8 `528 B/row` XMX MQA prefill eliminating the `~80K` BF16 KV dequant scratch cliff and skipping full-sequence KV dequant when `dense_m == 0`; `XE_NC_NO_FP8_ATTN_V2=1` rollback).
+   - `50/50` TP2 sharding of the replicated DSA indexer + top-K across ranks via `tp2_exchange_bytes` (P2P BCS + Host-USM relay under `XE_TP_NO_P2P=1`; `XE_NC_NO_TP_IDX_SHARD=1` rollback) + `64 MiB` resident (`!tier.active`) indexer score buffer (`64` rows @ `256K`).
+   - Double-buffered device `s_x3_ids` on async dual-stripe EXL3 offload prefill, fused `k_x3_expert_rot` on EXL3 offload `x3_run_wave`/`x3_run_tiles`, and 2D-batched `run_topk64_overflow_rows` for real-sampling verify batches.
 
 ## 3. Fail-closed Nano vs Flash `params.json` differences (`src/nemochonk_config.hpp`)
 
