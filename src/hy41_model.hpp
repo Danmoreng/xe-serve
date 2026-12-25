@@ -230,6 +230,15 @@ public:
     Hy41DflyVerifyResult verify_block_greedy_gpu(const int32_t* block_tokens, int K,
                                                  int emitted_so_far, int max_tokens,
                                                  bool stop_on_eos, const std::set<int>& eos_ids);
+    // Zero-4.35MB-D2H GPU-side sampled (T > 0) verify: computes per-row top-64 + logit mass (520 B/row D2H)
+    // and only falls back to read_logits_row() for uncertified rows (<1% at T=1.0, top_p=0.95).
+    void compute_top64_mass_rows(int n_rows, float temperature, GpuTop64Mass* out_rows);
+    void verify_block_top64_mass(const int32_t* block_tokens, int K, float temperature, GpuTop64Mass* out_rows);
+    void read_logits_row(int row, std::vector<float>& out_local_logits);
+    Hy41DflyVerifyResult verify_block_sampled_gpu(const int32_t* block_tokens, int K,
+                                                  const SamplingParams& sp, Sampler& sampler,
+                                                  int emitted_so_far, int max_tokens,
+                                                  bool stop_on_eos, const std::set<int>& eos_ids);
     void rollback_to(int new_pos, int commit_row_idx);
 
     bool is_first_stage() const { return layer_start_ == 0; }
@@ -257,9 +266,12 @@ private:
                               void* x, void* ya, void* yb, void* yc, int M);
     void launch_lm_head(void* x, void* logits_out, int M);
     void run_layer(int layer_idx, int M, int start_pos, const int32_t* tok_ids, const int64_t* engram_rows,
-                   bool pre_norm_ready = false, bool* out_next_pre_norm_ready = nullptr);
+                   bool pre_norm_ready = false, bool* out_next_pre_norm_ready = nullptr,
+                   bool capture_dfly_idx = true);
+    void prepare_engram_for_graph(const int32_t* tok_ids, int M, int cur_pos);
     void run_engram(int layer_idx, int M, const int32_t* tok_ids, const int64_t* engram_rows);
-    void run_attention(int layer_idx, int M, int start_pos, bool skip_allreduce = false);
+    void run_attention(int layer_idx, int M, int start_pos, bool skip_allreduce = false,
+                       bool capture_dfly_idx = true);
     void run_moe(int layer_idx, int M, bool skip_allreduce = false);
     void run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce = false);
     void prepare_layer_experts(int moe_layer_idx, const std::vector<int>& unique_eids, uint64_t epoch,
@@ -280,6 +292,8 @@ private:
     bool graph_recording_ = false;
     int max_seq_ = 32768;
     int max_chunk_ = 256;
+    int idx_score_tile_rows_ = 1;
+    int idx_score_max_groups_ = 1;
     int swa_ring_cap_ = 512;
     int layer_start_ = 0;
     int layer_end_ = 0;
@@ -328,10 +342,13 @@ private:
     ze_kernel_handle_t k_mla_out_gate_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_xmx_ = nullptr;
     ze_kernel_handle_t k_mla_attn_prefill_ = nullptr;
+    ze_kernel_handle_t k_mla_attn_prefill_swa_m4_ = nullptr;
+    ze_kernel_handle_t k_mla_attn_prefill_dsa_h32_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_xmx_ = nullptr;
     ze_kernel_handle_t k_mla_out_gate_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
+    ze_kernel_handle_t k_idx_score_xmx_ = nullptr;
     ze_kernel_handle_t k_idx_topk_ = nullptr;
     ze_kernel_handle_t k_exl3_plan_slab_small_ = nullptr;
     ze_kernel_handle_t k_fp8_linear_ = nullptr;
@@ -365,11 +382,14 @@ private:
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_mass_s1_ = nullptr;
+    ze_kernel_handle_t k_mass_s2_ = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_ = nullptr;
     ze_kernel_handle_t k_tp2_barrier_ = nullptr;
     ze_kernel_handle_t k_router_logits_ = nullptr;
     ze_kernel_handle_t k_router_logits_xmx_m8_ = nullptr;
     ze_kernel_handle_t k_router_logits_xmx_m8_k16_ = nullptr;
+    ze_kernel_handle_t k_router_logits_xmx_prefill_ = nullptr;
     ze_kernel_handle_t k_router_topk_fast_ = nullptr;
     ze_kernel_handle_t k_ihc_dot_ = nullptr;
     ze_kernel_handle_t k_ihc_apply_ = nullptr;
@@ -559,6 +579,8 @@ private:
     void* d_out_tok_ = nullptr;
     void* d_topk_val_ = nullptr;
     void* d_topk_idx_ = nullptr;
+    void* d_mass_part_ = nullptr;
+    void* d_mass_out_ = nullptr;
 
     std::vector<int32_t> h_topk_ids_;
     std::vector<float> h_topk_w_;
@@ -611,6 +633,10 @@ public:
     Hy41DflyVerifyResult verify_block_greedy_gpu(const int32_t* block_tokens, int K,
                                                  int emitted_so_far, int max_tokens,
                                                  bool stop_on_eos, const std::set<int>& eos_ids);
+    Hy41DflyVerifyResult verify_block_sampled_gpu(const int32_t* block_tokens, int K,
+                                                  const SamplingParams& sp, Sampler& sampler,
+                                                  int emitted_so_far, int max_tokens,
+                                                  bool stop_on_eos, const std::set<int>& eos_ids);
     void rollback_to(int new_pos, int commit_row_idx);
 
     uint64_t moe_vram_hits() const;
@@ -618,7 +644,7 @@ public:
     uint64_t moe_nvme_reads() const;
 
 private:
-    enum class Cmd : int { None = 0, Prefill, ProposeDfly, Verify, VerifyArgmax, Rollback, Reset, Stop };
+    enum class Cmd : int { None = 0, Prefill, ProposeDfly, Verify, VerifyArgmax, VerifyTop64Mass, ReadLogitsRow, Rollback, Reset, Stop };
     void worker_loop();
     void dispatch_rank1(Cmd cmd);
     void wait_rank1();
@@ -642,12 +668,16 @@ private:
     int cmd_n_ = 0;
     int cmd_cur_pos_ = 0;
     bool cmd_sample_last_ = false;
+    bool cmd_want_logits_ = false;
+    float cmd_temp_ = 0.0f;
+    int cmd_row_idx_ = 0;
     SamplingParams cmd_sp_{};
     uint32_t cmd_seed_ = 42u;
     int32_t cmd_anchor_tok_ = 0;
     std::vector<float> rank1_logits_;
     std::array<float, 16> rank1_argmax_vals_{};
     std::array<int32_t, 16> rank1_argmax_ids_{};
+    std::array<GpuTop64Mass, 16> rank1_top64_{};
     int cmd_new_pos_ = 0;
     int cmd_commit_row_ = 0;
 };
@@ -682,6 +712,10 @@ public:
     Hy41DflyVerifyResult verify_block_greedy_gpu(const int32_t* block_tokens, int K,
                                                  int emitted_so_far, int max_tokens,
                                                  bool stop_on_eos, const std::set<int>& eos_ids);
+    Hy41DflyVerifyResult verify_block_sampled_gpu(const int32_t* block_tokens, int K,
+                                                  const SamplingParams& sp, Sampler& sampler,
+                                                  int emitted_so_far, int max_tokens,
+                                                  bool stop_on_eos, const std::set<int>& eos_ids);
     void rollback_to(int new_pos, int commit_row_idx);
 
     uint64_t moe_vram_hits() const;

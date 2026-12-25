@@ -2529,9 +2529,15 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
                 block_tokens.push_back(next_tok);
                 for (int32_t d : drafts) block_tokens.push_back(d);
                 const int K = (int)block_tokens.size();
+                const bool use_gpu_sampled_verify =
+                    !is_greedy && !xe2::env_flag_on("XE_HY41_NO_GPU_SAMPLED_VERIFY") &&
+                    ((sp.uses_gpu_topk() && sp.suppressed_token_id < 0) || xe2::Sampler::nucleus_from_topk_ok(sp));
                 xe2::Hy41DflyVerifyResult vr;
                 if (is_greedy && !sp.has_penalties() && sp.suppressed_token_id < 0) {
                     vr = engine.verify_block_greedy_gpu(block_tokens.data(), K, gen, max_tokens, stop_on_eos, eos_ids);
+                } else if (use_gpu_sampled_verify) {
+                    vr = engine.verify_block_sampled_gpu(block_tokens.data(), K, sp, spec_sampler,
+                                                         gen, max_tokens, stop_on_eos, eos_ids);
                 } else {
                     engine.verify_block(block_tokens.data(), K, verify_logits);
                     vr = xe2::verify_hy41_dfly_block(

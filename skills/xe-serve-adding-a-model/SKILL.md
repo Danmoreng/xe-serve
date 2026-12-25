@@ -1,13 +1,33 @@
 ---
 name: xe-serve-adding-a-model
-description: Use when adding a new model architecture, checkpoint variant, or sidecar to xe-serve — covering fail-closed detection, Day-0 Xe2 defaults, 12 banned anti-patterns, 1x->Nx multi-GPU, Day-0 vision, whole tool-calling, and the >=70% roofline gate.
+description: Use when adding a new model architecture, checkpoint variant, or sidecar to xe-serve — covering §0 mandatory champion-engine audit (6 axes + across-context X-Ray gate), fail-closed detection, Day-0 Xe2 defaults, 15 banned anti-patterns, 1x->Nx multi-GPU, Day-0 vision, whole tool-calling, and the >=70% roofline gate.
 ---
 
 # xe-serve adding a model
 
-> **Jump:** §1 Day-0 Xe2 defaults · §2 11 banned anti-patterns · §3 EXL3, QAT & multi-GPU · §4 8-step wiring checklist · §5 Pre-publish gate
+> **Jump:** §0 Audit champion engines first · §1 Day-0 Xe2 defaults · §2 15 banned anti-patterns · §3 EXL3, QAT & multi-GPU · §4 8-step wiring checklist · §5 Pre-publish gate
 
 Classify the work first and keep categories separate: **(1)** new architecture, **(2)** dimension/cadence variant, **(3)** quant packaging, **(4)** tokenizer/chat-template variant, or **(5)** drafter/MTP/loop/vision sidecar.
+
+## 0. Audit & reuse existing champion engines FIRST (mandatory before coding)
+
+**Before writing a single line of a new model engine or `.cl` kernel**, classify the incoming model along all **6 axes** below and **read the existing champion implementation in `xe-serve` FIRST**. Never write a weaker per-model loop, scalar fallback, or static scratch layout when a proven champion path already exists in the repo.
+
+| Axis | Champion reference(s) to read FIRST | Mandatory Day-0 rule |
+|---|---|---|
+| **1. MoE size & offload tier** (VRAM / RAM / NVMe) | `src/deepseek_v41_model.cpp` (`loan_pool()` / `begin_prefill_loan()` / `end_prefill_loan()`, `dsv41_moe_plan` + `dsv41_moe_prefill_block` in `src/dsv41_moe_prefill.hpp`, 3-tier `MoeHostTier`, `HostPinBudget` in `src/host_pin_budget.hpp`, zero-host-wait double-buffered BCS ring); `src/hy41_model.cpp` (2-slab mixed-bitrate EXL3 packing, dynamic prefill slab loan, zero-sync GPU-side `bcs_ring_` wave pipeline) | Match offload architecture to model size on Day 0: INT8 XMX + L2-Strip prefill (`dsv41_moe_prefill_block`), exclusive `<= 2 GiB` `HostPinBudget` slabs, Union 3-tier residency, and GPU-chained `bcs_ring_` prefetching — never reinvent a serial H2D-per-expert loop. |
+| **2. Attention family** (MLA / DSA sparse / SWA / GQA / Hybrid GDN-SSM) | **MLA + SWA / Dense prefill:** `kernels/nemochonk_ops.cl` (`nc_dsa_mqa_attn_bf16_xmx_prefill_m4`), `kernels/hy41_xmx_ops.cl` (`hy41_mla_attn_prefill_swa_m4_bf16`).<br>**DSA sparse prefill:** `kernels/deepseek_v41_ops.cl` (`dsv41_sparse_attn`), `kernels/hy41_xmx_ops.cl` (`hy41_mla_attn_prefill_dsa_h32_bf16`).<br>**Compressed / paged DSA Indexer:** `kernels/qwen4_paged_kv.cl` (`qwen4_pg_idx_score_xmx`), `kernels/nemochonk_ops.cl` (`nc_dsa_idx_score_fp8_xmx`), `kernels/hy41_xmx_ops.cl` (`hy41_idx_score_groups_xmx_f32`).<br>**Decode MLA / GQA:** `kernels/hy41_ops.cl` (`g8_split` + `reduce`, `*_dynpos`), `kernels/xe2_ops.cl` (`attn_gqa_slm_*`).<br>**Hybrid GDN / SSM:** `src/qwen4_model.*`, `src/nemotron_h_model.*` (chunkwise WY XMX DPAS). | **MLA/SWA/Dense prefill:** ALWAYS multi-Q (`Br >= 4`) shared-KV XMX DPAS — NEVER 1-Q-row scalar or 8-head prefill.<br>**DSA sparse:** gather sparse KV ONCE across `16–32` heads/WG (`4×–8×` less gather traffic).<br>**DSA Indexer:** ALWAYS XMX DPAS + causal triangle skip + **tiled score buffer (`<= 32 MiB`)** so `128K–256K` never wastes VRAM.<br>**Decode:** split-K (`g8_split` + `reduce`) + dynamic-position L0-graph-safe kernels (`*_dynpos`). |
+| **3. MoE Router & Top-K** | `kernels/hy41_xmx_ops.cl` (`hy41_router_logits_xmx_m8_k16_f32`, `hy41_router_logits_xmx_prefill_f32`) | ALWAYS ship **BOTH** a decode XMX router (`m8_k16`) AND a prefill `32M × 64N` XMX router (`hy41_router_logits_xmx_prefill_f32`) on Day 0 — NEVER fall back to scalar GEMV for `M > 16`. |
+| **4. Host/GPU Wait Elimination** (Zero-Wait Rule) | `src/hy41_model.cpp` (`ev_topk`, merged per-layer `tab`, `bcs_ring_`), `src/deepseek_v41_model.cpp`, `src/spin_wait.hpp` | **Three hard bans:**<br>1. NEVER call draining `l0_.sync()` before launching independent dense/shared MLP work — signal a non-draining `ev_topk` event, enqueue dense/shared immediately on CCS, then spin-wait `ev_topk`.<br>2. NEVER put `event_host_sync()` inside a prefill MoE wave loop — pre-build ONE merged `tab` buffer per layer and chain `bcs_ring_` via pure GPU-side events.<br>3. Skip non-final D2H diagnostic/speculator copies on intermediate prefill chunks. |
+| **5. Scratch vs Decode VRAM Budget** (Dynamic Prefill Scratch / Slab Loan & Disjoint `phase_arena`) | `src/deepseek_v41_model.cpp` (`loan_pool()` / `begin_prefill_loan()` / `end_prefill_loan()`), `src/hy41_model.cpp` (`phase_arena` + dynamic prefill slab loan) | NEVER statically allocate `M=2048` prefill scratch permanently at startup when MoE offload is active — alias disjoint lifetime phases (Engram / Attention / MLP) inside one 256 B-aligned `phase_arena`, keep permanent scratch sized to decode/verify (`M <= 16`) so decode maximizes VRAM expert residency, and dynamically grow/loan prefill scratch (`4096–8192+` chunks) only during `prefill()` so RAM-offloaded experts stream once per chunk instead of `2–4×`. |
+| **6. Speculative Decoding & Multi-GPU** | `dspark` (`src/deepseek_v41_model.cpp`), `dfly` (`src/hy41_dfly.hpp` / `src/hy41_model.cpp`), `glimpse`/`dflash` (`src/qwen4_*`, `src/muse_glimmer_*`, `src/nemotron_h_dflash.*`), `src/hy41_tp.hpp` (P2P AllReduce + L0-recorded graphs) | Wire speculative drafters (`ndiff = 0` greedy parity **PLUS** lossless `T > 0` distribution/coupled-seed check) and `--tp 2` P2P AllReduce + L0-recorded command-list graphs from the closest shipped champion pattern instead of leaving single-GPU or ungraphed decode paths. |
+
+### Mandatory Day-0 Across-Context X-Ray & Honest-Sampling Gate (not just short prompts!)
+
+Before declaring a new model optimized or merge-ready, run `XE_SERVE_TS_PROFILE=1` on **BOTH decode AND prefill** across **`4K / 16K / 32K / 64K / 128K` (up to model max context)** on **BOTH `1× B70` (offload regime) AND `2× B70 --tp 2`**:
+- **Blocker #1:** Any single kernel consuming **`> 15%`** of prefill or decode time at any context point (`4K -> 128K+`).
+- **Blocker #2:** Any host sync (`l0_.sync()` / `event_host_sync()`) inside a layer or MoE wave loop.
+- **Blocker #3 (Honest Sampling):** NEVER publish `--greedy` (`temp=0`) `tok/s` as a headline speed figure. Use `--greedy` strictly for deterministic `ndiff = 0` parity; report headline decode `tok/s` at real model-card `T > 0` sampling (`3` seeds median, cold prompts) and prove speculative decoding is lossless at both greedy (`ndiff = 0`) and `T > 0`.
 
 ## 1. Day-0 universal Xe2 defaults (mandatory)
 
@@ -54,4 +74,4 @@ Classify the work first and keep categories separate: **(1)** new architecture, 
 
 ## 5. Pre-publish gate
 
-Run the canonical ladder in **`xe-serve-contracts §8`**, verify `[TS-MBU] >= 80%` + `[TS-PROFILE]` zero-sync prefill + `8K`/`64K`/`256K` Needle-in-a-Haystack recall, pass an independent adversarial check (**`ndiff = 0`** + **`>= 70%` achievable roofline**), and update `README.md` (`<= 200` lines), `AGENTS.md`, `CHANGELOG.md`, and `skills/xe-serve-model-playbooks/` with zero privacy leaks.
+Run the canonical ladder in **`xe-serve-contracts §8`**, pass the **§0 Across-Context X-Ray Gate** (`XE_SERVE_TS_PROFILE=1` across `4K/16K/32K/64K/128K+` decode & prefill on `1× B70` offload + `2× B70 --tp 2`; zero `> 15%` single-kernel hotspots, zero layer/wave host syncs), verify `[TS-MBU] >= 80%` + `8K`/`64K`/`256K` Needle-in-a-Haystack recall, pass an independent adversarial check (**`ndiff = 0`** + **`>= 70%` achievable roofline**), and update `README.md` (`<= 200` lines), `AGENTS.md`, `CHANGELOG.md`, and `skills/xe-serve-model-playbooks/` with zero privacy leaks.

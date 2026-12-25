@@ -470,3 +470,59 @@ kernel void hy41_moe_swiglu_rot_asum_slab(
     }
 }
 
+// 7. Wave-12b 4-in-1 fused MoE latent accumulation + BF16 round + routed_up_proj Suh*FWHT-128 + hoisted Asum_part.
+//    Replaces k_zero_f32_ + dsv41_moe_accum_block_bf16 + k_f32_to_bf16_ + exl3_pair_rot_asum_mwg on static-VRAM
+//    EXL3 MoE layers (-123 launches/step, 16-lane coalesced block_read_us8, 0-ULP bit-exact).
+//    Grid: (L / 128, M, 1), Local: (16, 1, 1). Writes A_f16[M, L] and Asum_part[M, 64] (n_part = L / 128).
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void hy41_moe_accum_rot_asum_f16(
+    global const ushort* restrict yp,         // [P, L] BF16 expert down outputs
+    global const int*    restrict order,      // [M * top_k] expert pair indices
+    global const half*   restrict suh,        // [L] F16 (routed_up_proj.suh)
+    global half*         restrict a_f16,      // [M, L] F16 rotated input for routed_up_proj
+    global float*        restrict asum_part,  // [M, 64] F32 partial row sums (stride = 64)
+    const int M, const int L, const int top_k, const int P
+) {
+    const int blk  = (int)get_group_id(0);
+    const int m    = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
+    if (m >= M) return;
+
+    const int k0 = blk * 128;
+    float acc[8];
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) acc[u] = 0.0f;
+
+    const int base = m * top_k;
+    for (int j = 0; j < top_k; ++j) {
+        const int r = order[base + j];
+        if (r >= 0 && r < P) {
+            const ushort8 yraw = intel_sub_group_block_read_us8(yp + (size_t)r * (size_t)L + (size_t)k0);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) acc[u] += hy41_x3_bf2f(yraw[u]);
+        }
+    }
+
+    const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(suh + k0));
+    float v[8];
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        v[u] = hy41_x3_bf2f(hy41_x3_f2bf(acc[u])) * (float)as_half(sraw[u]);
+    }
+    hy41_x3_fwht128_sg16(v, lane);
+
+    ushort8 out_h;
+    float sg_sum = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const ushort hb = as_ushort((half)v[u]);
+        out_h[u] = hb;
+        sg_sum += hy41_x3_f16_bits_to_f32(hb);
+    }
+    intel_sub_group_block_write_us8((global ushort*)(a_f16 + (size_t)m * (size_t)L + (size_t)k0), out_h);
+    sg_sum = sub_group_reduce_add(sg_sum);
+    if (lane == 0) asum_part[(size_t)m * 64u + (size_t)blk] = sg_sum;
+}
+
+

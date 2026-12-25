@@ -2,6 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #include "hy41_engram.hpp"
+#ifndef XE_HY41_ENGRAM_HASH_ONLY
+#include "qwen4_ngram_exl3_lru.hpp"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -202,6 +205,33 @@ void Hy41EngramHash::hash(const int32_t* ids, int n, int start, std::vector<int6
 }
 
 #ifndef XE_HY41_ENGRAM_HASH_ONLY
+namespace {
+
+inline int find_exl3_head(const Hy41EngramStore::Table& t, int64_t row) noexcept {
+    const int nh = (int)t.head_offsets.size();
+    for (int h = 0; h < nh; ++h) {
+        if (row >= t.head_offsets[(size_t)h] &&
+            row < t.head_offsets[(size_t)h] + t.head_vocab_sizes[(size_t)h]) {
+            return h;
+        }
+    }
+    return 0;
+}
+
+inline void decode_exl3_engram_row(const uint8_t* raw, const Hy41EngramStore::Table& t,
+                                   int64_t row, uint16_t* dst) noexcept {
+    const int h = find_exl3_head(t, row);
+    const float* bias_f32 = t.head_bias_f32.data() + (size_t)h * (size_t)t.head_dim;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    static const Exl3NgramDecodeRawFn fn = exl3_ngram_select_decode_fn();
+    fn(raw, t.head_dim, t.exl3_k, bias_f32, dst);
+#else
+    exl3_ngram_decode_raw_scalar(raw, t.head_dim, t.exl3_k, bias_f32, dst);
+#endif
+}
+
+}  // namespace
+
 size_t Hy41EngramStore::auto_cache_rows_per_layer(int n_layers, int head_dim) {
     constexpr uint64_t kMiB = 1024ULL * 1024ULL;
     constexpr uint64_t kMinBudget = 128ULL * kMiB;
@@ -368,22 +398,91 @@ Hy41EngramStore::Hy41EngramStore(const SafetensorsStore& store, const Hy41Config
     in_flight_.assign((size_t)n_layers, 0);
     fallback_bounce_.reset(16384, 4096);
 
+    const int n_heads = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_head_per_ngram;
     try {
         for (size_t el = 0; el < cfg.engram_layer_indices.size(); ++el) {
             const int L = cfg.engram_layer_indices[el];
-            const std::string tname =
-                "model.layers." + std::to_string(L) + ".engram_layer.multi_head_embedding.embedding.weight";
-            const auto& ti = store.get(tname);
-            if (ti.dtype != "BF16" || ti.shape.size() != 2 || ti.shape[1] != hdim) {
-                throw std::runtime_error("Hy41EngramStore: unexpected shape/dtype for " + tname);
-            }
+            const std::string base_name =
+                "model.layers." + std::to_string(L) + ".engram_layer.multi_head_embedding.embedding";
+            const std::string tname = base_name + ".weight";
+            const std::string trellis_name = base_name + ".trellis";
             Table& t = tables_[el];
             t.layer_idx = L;
-            t.num_rows = ti.shape[0];
             t.head_dim = hdim;
-            t.row_bytes = (size_t)hdim * sizeof(uint16_t);
-            t.shard_path = store.file_path(ti.file_idx);
-            t.base_off = ti.file_off;
+            t.out_row_bytes = (size_t)hdim * sizeof(uint16_t);
+            int ti_file_idx = -1;
+            uint64_t ti_file_off = 0;
+
+            if (store.has(tname)) {
+                const auto& ti = store.get(tname);
+                if (ti.dtype != "BF16" || ti.shape.size() != 2 || ti.shape[1] != hdim) {
+                    throw std::runtime_error("Hy41EngramStore: unexpected shape/dtype for " + tname);
+                }
+                t.num_rows = ti.shape[0];
+                t.row_bytes = t.out_row_bytes;
+                t.is_exl3_trellis = false;
+                ti_file_idx = ti.file_idx;
+                ti_file_off = ti.file_off;
+            } else if (store.has(trellis_name)) {
+                const auto& md = store.metadata();
+                auto req_meta = [&](const char* k) -> std::string {
+                    auto it = md.find(k);
+                    if (it == md.end()) {
+                        throw std::runtime_error("Hy41EngramStore: exl3_ngram_trellis missing metadata key '" +
+                                                 std::string(k) + "'");
+                    }
+                    return it->second;
+                };
+                if (req_meta("format") != "exl3_ngram_trellis" || req_meta("version") != "1" ||
+                    req_meta("codebook") != "mul1") {
+                    throw std::runtime_error("Hy41EngramStore: unsupported exl3_ngram_trellis format/version/codebook");
+                }
+                const int K = std::stoi(req_meta("K"));
+                const int row_dim = std::stoi(req_meta("row_dim"));
+                if (K < 1 || K > 8 || row_dim != hdim || row_dim > 256 || (row_dim * K) % 16 != 0) {
+                    throw std::runtime_error("Hy41EngramStore: unsupported exl3_ngram_trellis K/row_dim");
+                }
+                const size_t disk_row_bytes = 2u + (size_t)row_dim * (size_t)K / 8u;
+                const auto& ti = store.get(trellis_name);
+                if ((ti.dtype != "I16" && ti.dtype != "U16") || ti.shape.size() != 2 ||
+                    (size_t)ti.shape[1] * 2u != disk_row_bytes) {
+                    throw std::runtime_error("Hy41EngramStore: unexpected shape/dtype for " + trellis_name);
+                }
+                const auto& hb = store.get(base_name + ".head_bias");
+                if (hb.dtype != "F16" || hb.shape.size() != 2 || hb.shape[0] != n_heads || hb.shape[1] != hdim) {
+                    throw std::runtime_error("Hy41EngramStore: head_bias shape/dtype mismatch for layer " +
+                                             std::to_string(L));
+                }
+                std::vector<uint16_t> hb_f16((size_t)n_heads * (size_t)hdim);
+                store.read_tensor(hb, hb_f16.data());
+                t.head_bias_f32.resize(hb_f16.size());
+                for (size_t i = 0; i < hb_f16.size(); ++i) {
+                    t.head_bias_f32[i] = exl3_f16_to_f32(hb_f16[i]);
+                }
+                const auto& hoff = store.get(base_name + ".head_offsets");
+                const auto& hvs = store.get(base_name + ".head_vocab_sizes");
+                if (hoff.dtype != "I64" || hvs.dtype != "I64" ||
+                    hoff.nbytes != (size_t)n_heads * sizeof(int64_t) ||
+                    hvs.nbytes != (size_t)n_heads * sizeof(int64_t)) {
+                    throw std::runtime_error("Hy41EngramStore: head_offsets/head_vocab_sizes mismatch for layer " +
+                                             std::to_string(L));
+                }
+                t.head_offsets.resize((size_t)n_heads);
+                t.head_vocab_sizes.resize((size_t)n_heads);
+                store.read_tensor(hoff, t.head_offsets.data());
+                store.read_tensor(hvs, t.head_vocab_sizes.data());
+                t.num_rows = ti.shape[0];
+                t.row_bytes = disk_row_bytes;
+                t.is_exl3_trellis = true;
+                t.exl3_k = K;
+                ti_file_idx = ti.file_idx;
+                ti_file_off = ti.file_off;
+            } else {
+                throw std::runtime_error("Hy41EngramStore: missing both " + tname + " and " + trellis_name);
+            }
+
+            t.shard_path = store.file_path(ti_file_idx);
+            t.base_off = ti_file_off;
             t.fd_buf = ::open(t.shard_path.c_str(), O_RDONLY);
             if (t.fd_buf < 0) {
                 throw std::runtime_error("Hy41EngramStore: cannot open " + t.shard_path);
@@ -474,7 +573,7 @@ void Hy41EngramStore::stage_row_locked(int el, int64_t r, uint16_t* dst_row) {
     const size_t hdim = (size_t)t.head_dim;
 
     if (r < 0 || r >= t.num_rows) {
-        std::memset(dst_row, 0, t.row_bytes);
+        std::memset(dst_row, 0, t.out_row_bytes);
         return;
     }
     int slot = c.ht_find(r);
@@ -483,7 +582,7 @@ void Hy41EngramStore::stage_row_locked(int el, int64_t r, uint16_t* dst_row) {
             miss_refs_.push_back({el, slot, dst_row});
         } else {
             c.ref[(size_t)slot] = 1;
-            std::memcpy(dst_row, c.data.data() + (size_t)slot * hdim, t.row_bytes);
+            std::memcpy(dst_row, c.data.data() + (size_t)slot * hdim, t.out_row_bytes);
             hits_.fetch_add(1, std::memory_order_relaxed);
         }
         return;
@@ -570,10 +669,16 @@ void Hy41EngramStore::flush_misses_locked() {
     auto scatter_extent = [&](const CoalescedExtent& ext, const uint8_t* base) {
         for (size_t k = 0; k < ext.read_count; ++k) {
             const UniqueRead& u = ureads_[ext.first_read + k];
+            const Table& t = tables_[(size_t)u.el];
             LayerCache& c = caches_[(size_t)u.el];
-            const size_t hdim = (size_t)tables_[(size_t)u.el].head_dim;
+            const size_t hdim = (size_t)t.head_dim;
             uint16_t* slot_ptr = c.data.data() + (size_t)u.slot * hdim;
-            std::memcpy(slot_ptr, base + (size_t)(u.exact_off - ext.off), u.row_bytes);
+            const uint8_t* raw_ptr = base + (size_t)(u.exact_off - ext.off);
+            if (t.is_exl3_trellis) {
+                decode_exl3_engram_row(raw_ptr, t, u.row, slot_ptr);
+            } else {
+                std::memcpy(slot_ptr, raw_ptr, t.out_row_bytes);
+            }
             c.ref[(size_t)u.slot] = 1;
         }
     };
@@ -613,7 +718,9 @@ void Hy41EngramStore::flush_misses_locked() {
 #endif
     for (; done < extents_.size(); ++done) {
         const CoalescedExtent& ext = extents_[done];
-        if (!ext.direct && ext.read_count == 1) {
+        const bool single_bf16 =
+            (!ext.direct && ext.read_count == 1 && !tables_[(size_t)ureads_[ext.first_read].el].is_exl3_trellis);
+        if (single_bf16) {
             const UniqueRead& u = ureads_[ext.first_read];
             LayerCache& c = caches_[(size_t)u.el];
             const size_t hdim = (size_t)tables_[(size_t)u.el].head_dim;
@@ -635,7 +742,7 @@ void Hy41EngramStore::flush_misses_locked() {
     for (const auto& m : miss_refs_) {
         const Table& t = tables_[(size_t)m.el];
         const LayerCache& c = caches_[(size_t)m.el];
-        std::memcpy(m.dst, c.data.data() + (size_t)m.slot * (size_t)t.head_dim, t.row_bytes);
+        std::memcpy(m.dst, c.data.data() + (size_t)m.slot * (size_t)t.head_dim, t.out_row_bytes);
     }
 
     guard.active = false;

@@ -170,6 +170,94 @@ Hy41DflyVerifyResult verify_hy41_dfly_tp2_preds(const int* drafts,
                                        emitted_so_far, max_tokens, stop_on_eos, eos_ids);
 }
 
+Hy41DflyVerifyResult verify_hy41_dfly_from_top64_mass(
+    const int* drafts,
+    int n_drafts,
+    const GpuTop64Mass* s0,
+    int V0,
+    const GpuTop64Mass* s1,
+    int V1,
+    const SamplingParams& sp,
+    Sampler& sampler,
+    const std::function<void(int, std::vector<float>&)>& fetch_full_row,
+    int emitted_so_far,
+    int max_tokens,
+    bool stop_on_eos,
+    const std::set<int>& eos_ids,
+    int* out_fallback_rows) {
+    if (n_drafts < 0) n_drafts = 0;
+    const bool use_topk = sp.uses_gpu_topk() && sp.suppressed_token_id < 0;
+    const bool use_nucleus = !use_topk && Sampler::nucleus_from_topk_ok(sp);
+    const int V_total = s1 ? (V0 + V1) : V0;
+
+    std::vector<float> full_row;
+    int fallback_rows = 0;
+
+    auto sample_row = [&](int r) -> int {
+        if (use_topk) {
+            constexpr int K = GpuTop64Mass::K;
+            if (!s1) {
+                if (!s0[r].row_has_nan) {
+                    return sampler.sample_from_topk(s0[r].val, s0[r].idx, K, sp);
+                }
+            } else if (!s0[r].row_has_nan && !s1[r].row_has_nan) {
+                struct Cand { float v; int id; };
+                std::array<Cand, 2 * K> merged{};
+                int n = 0;
+                for (int i = 0; i < K; ++i) {
+                    if (std::isfinite(s0[r].val[i])) merged[(size_t)n++] = {s0[r].val[i], s0[r].idx[i]};
+                }
+                for (int i = 0; i < K; ++i) {
+                    if (std::isfinite(s1[r].val[i])) merged[(size_t)n++] = {s1[r].val[i], s1[r].idx[i]};
+                }
+                std::sort(merged.begin(), merged.begin() + n, [](const Cand& a, const Cand& b) {
+                    return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
+                });
+                const int m = std::min(K, n);
+                std::array<float, K> mv{};
+                std::array<int, K> mi{};
+                for (int i = 0; i < m; ++i) {
+                    mv[(size_t)i] = merged[(size_t)i].v;
+                    mi[(size_t)i] = merged[(size_t)i].id;
+                }
+                if (m > 0) {
+                    return sampler.sample_from_topk(mv.data(), mi.data(), m, sp);
+                }
+            }
+        } else if (use_nucleus) {
+            int sampled = 0;
+            const bool ok = s1
+                ? sampler.sample_nucleus_from_tp2_topk(s0[r], V0, s1[r], V1, sp, sampled)
+                : sampler.sample_nucleus_from_topk(s0[r], V0, sp, sampled);
+            if (ok) return sampled;
+        }
+        ++fallback_rows;
+        fetch_full_row(r, full_row);
+        return sampler.sample_one(full_row.data(), V_total, sp);
+    };
+
+    int n_acc = 0;
+    int bonus = 0;
+    bool rejected = false;
+    for (int i = 0; i < n_drafts; ++i) {
+        const int sampled = sample_row(i);
+        if (sampled == drafts[i]) {
+            ++n_acc;
+        } else {
+            bonus = sampled;
+            rejected = true;
+            break;
+        }
+    }
+    if (!rejected) {
+        bonus = sample_row(n_drafts);
+    }
+    if (out_fallback_rows) *out_fallback_rows = fallback_rows;
+    return finalize_verify_result(drafts, n_acc, bonus, emitted_so_far, max_tokens, stop_on_eos, eos_ids);
+}
+
+#ifndef XE_HY41_DFLY_VERIFY_ONLY
+
 Hy41DflyDrafter::Hy41DflyDrafter(L0Runtime& l0,
                                  const Hy41Config& cfg,
                                  const SafetensorsStore& store,
@@ -1613,5 +1701,7 @@ void Hy41DflyDrafter::argmax_rows_gpu(void* d_local_logits,
         std::memcpy(out_global_ids, h_argmax_ids_, (size_t)n_rows * sizeof(int32_t));
     }
 }
+
+#endif  // XE_HY41_DFLY_VERIFY_ONLY
 
 }  // namespace xe2

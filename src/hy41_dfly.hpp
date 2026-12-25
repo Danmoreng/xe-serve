@@ -15,15 +15,18 @@
 //   - Zero-sync L0 recorded command-list graph replay via `Hy41StepGraphCache` + `Hy41TpGraphCoordinator`
 
 #include "hy41_config.hpp"
+#include "sampler.hpp"
+#include "spec_adaptive_backoff.hpp"
+#ifndef XE_HY41_DFLY_VERIFY_ONLY
 #include "hy41_step_graph.hpp"
 #include "hy41_tp.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
-#include "sampler.hpp"
-#include "spec_adaptive_backoff.hpp"
+#endif
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -81,6 +84,7 @@ struct Hy41DflyVerifyResult {
     std::vector<int> emitted;  // exact tokens to emit: drafts[0..accepted-1] + bonus
 };
 
+#ifndef XE_HY41_DFLY_VERIFY_ONLY
 struct Hy41DflyOptions {
     bool offload_lm_head_host = false;                 // keep private FP8 dfly_lm_head_ in pinned Host USM (saves 354 MiB VRAM)
     bool use_graph = true;                             // enable zero-sync L0 recorded graph replay in propose()
@@ -91,6 +95,7 @@ struct Hy41DflyOptions {
     Hy41TpComm::RankState* tp_state = nullptr;         // rank's linked Hy41TpComm::RankState
     Hy41TpGraphCoordinator* tp_graph_coord = nullptr;  // optional 2-phase TP=2 graph barrier coordinator
 };
+#endif
 
 // Bit-exact greedy (ndiff=0) & unbiased sampled verification of a DFly2.1 K-token verify block.
 // `target_logits` has shape [(n_drafts + 1), vocab_size] where row i is target logits after verifying token i.
@@ -130,6 +135,28 @@ Hy41DflyVerifyResult verify_hy41_dfly_tp2_preds(const int* drafts,
                                                 bool stop_on_eos,
                                                 const std::set<int>& eos_ids);
 
+// Bit-exact sampled (T > 0) verification of a DFly2.1 K-token verify block from GPU-computed top-64 + logit mass
+// (`GpuTop64Mass`, 520 B/row instead of 524 KiB/row full logits D2H — 1,008x less PCIe traffic + 0 CPU full-vocab
+// softmax). Supports both 1x GPU (`s1 == nullptr`, `V0 == vocab_size`) and TP=2 (`s1 != nullptr`, `V0 + V1 == vocab`).
+// Whenever a row is not strictly certified by the GPU top-64 + mass bound (0 RNG draws consumed), `fetch_full_row(row, buf)`
+// fetches ONLY that single row's full vocab logits for exact `Sampler::sample_one`.
+Hy41DflyVerifyResult verify_hy41_dfly_from_top64_mass(
+    const int* drafts,
+    int n_drafts,
+    const GpuTop64Mass* s0,
+    int V0,
+    const GpuTop64Mass* s1,
+    int V1,
+    const SamplingParams& sp,
+    Sampler& sampler,
+    const std::function<void(int, std::vector<float>&)>& fetch_full_row,
+    int emitted_so_far,
+    int max_tokens,
+    bool stop_on_eos,
+    const std::set<int>& eos_ids,
+    int* out_fallback_rows = nullptr);
+
+#ifndef XE_HY41_DFLY_VERIFY_ONLY
 class Hy41DflyDrafter {
 public:
     static constexpr int kMaxVerifyRows = 16;
@@ -384,5 +411,6 @@ private:
     int32_t* h_argmax_ids_ = nullptr;     // int32 [kMaxVerifyRows]
     int32_t* h_tp2_prev_tok_ = nullptr;   // int32 [1] for TP=2 LC chain
 };
+#endif  // XE_HY41_DFLY_VERIFY_ONLY
 
 }  // namespace xe2

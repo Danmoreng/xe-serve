@@ -62,7 +62,13 @@ public:
         int layer_idx = -1;
         int64_t num_rows = 0;
         int head_dim = 96;
-        size_t row_bytes = 192;    // head_dim * sizeof(uint16_t)
+        size_t row_bytes = 192;      // on-disk bytes per row (192 for BF16, 2 + head_dim*K/8 for EXL3 trellis)
+        size_t out_row_bytes = 192;  // decoded BF16 bytes per row (head_dim * sizeof(uint16_t))
+        bool is_exl3_trellis = false;
+        int exl3_k = 0;
+        std::vector<float> head_bias_f32;       // [n_heads * head_dim] for EXL3 trellis
+        std::vector<int64_t> head_offsets;      // [n_heads] row range starts
+        std::vector<int64_t> head_vocab_sizes;  // [n_heads] row range lengths
         int fd_buf = -1;
         int fd_dir = -1;
         uint64_t base_off = 0;
@@ -93,6 +99,7 @@ public:
     int num_layers() const { return (int)tables_.size(); }
     size_t cache_rows_per_layer() const { return caches_.empty() ? 0 : (size_t)caches_[0].cap; }
     bool direct_io() const noexcept { return use_direct_; }
+    bool is_exl3_trellis() const noexcept { return !tables_.empty() && tables_[0].is_exl3_trellis; }
     uint64_t cache_hits() const { return hits_.load(std::memory_order_relaxed); }
     uint64_t cache_misses() const { return misses_.load(std::memory_order_relaxed); }
     void clear_cache();

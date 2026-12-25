@@ -145,6 +145,7 @@ public:
     ze_kernel_handle_t accum_lat_f32 = nullptr;
     ze_kernel_handle_t moe_rot_asum_gu_slab = nullptr;
     ze_kernel_handle_t moe_swiglu_rot_asum_slab = nullptr;
+    ze_kernel_handle_t moe_accum_rot_asum = nullptr;
     ze_kernel_handle_t moe_dec_slab_ha256_b6 = nullptr;
     ze_kernel_handle_t moe_dec_slab_ha256_b6_fast = nullptr;
     ze_kernel_handle_t moe_dec_slab_ha256_b7 = nullptr;
@@ -196,40 +197,18 @@ public:
             if (sk.strip != nullptr) rt_->free_device(sk.strip);
         }
         rt_ = nullptr;
-        mod_exl3 = nullptr;
-        mod_exl3_128 = nullptr;
-        mod_ops = nullptr;
-        mod_dsv41 = nullptr;
-        dense_in_f16 = nullptr;
-        dense_in_i8 = nullptr;
-        dense_dec.fill(nullptr);
-        lmhead_dec.fill(nullptr);
-        dense_pre_i8.fill(nullptr);
-        dense_pre_f16.fill(nullptr);
+        mod_exl3 = mod_exl3_128 = mod_ops = mod_dsv41 = nullptr;
+        dense_in_f16 = dense_in_i8 = nullptr;
+        dense_dec.fill(nullptr); lmhead_dec.fill(nullptr);
+        dense_pre_i8.fill(nullptr); dense_pre_f16.fill(nullptr);
         sk = Exl3DecSk{};
-        moe_dec.fill(nullptr);
-        moe_pre_f16.fill(nullptr);
-        moe_pre32_f16.fill(nullptr);
-        moe_rot_slab = nullptr;
-        moe_actq_slab = nullptr;
-        moe_dec_slab_b3 = nullptr;
-        moe_dec_slab.fill(nullptr);
-        moe_pre_i8_slab.fill(nullptr);
-        moe_strip_i8_slab.fill(nullptr);
-        moe_gemm_i8_grp = nullptr;
-        dsv41_swiglu = nullptr;
-        dsv41_swiglu_rot_slab = nullptr;
-        dsv41_swiglu_rot_actq_slab = nullptr;
-        dsv41_accum_block = nullptr;
-        plan_small = nullptr;
-        expert_rot = nullptr;
-        clamped_swiglu_rot = nullptr;
-        accum_lat_f32 = nullptr;
-        moe_rot_asum_gu_slab = nullptr;
-        moe_swiglu_rot_asum_slab = nullptr;
-        moe_dec_slab_ha256_b6 = nullptr;
-        moe_dec_slab_ha256_b6_fast = nullptr;
-        moe_dec_slab_ha256_b7 = nullptr;
+        moe_dec.fill(nullptr); moe_pre_f16.fill(nullptr); moe_pre32_f16.fill(nullptr);
+        moe_rot_slab = moe_actq_slab = moe_dec_slab_b3 = moe_gemm_i8_grp = nullptr;
+        moe_dec_slab.fill(nullptr); moe_pre_i8_slab.fill(nullptr); moe_strip_i8_slab.fill(nullptr);
+        dsv41_swiglu = dsv41_swiglu_rot_slab = dsv41_swiglu_rot_actq_slab = dsv41_accum_block = nullptr;
+        plan_small = expert_rot = clamped_swiglu_rot = accum_lat_f32 = nullptr;
+        moe_rot_asum_gu_slab = moe_swiglu_rot_asum_slab = moe_accum_rot_asum = nullptr;
+        moe_dec_slab_ha256_b6 = moe_dec_slab_ha256_b6_fast = moe_dec_slab_ha256_b7 = nullptr;
     }
 
     void load(L0Runtime& rt, const std::string& kernel_dir, bool load_dp_strip = true) {
@@ -289,6 +268,10 @@ public:
             if (ze_kernel_handle_t k = rt.try_get_kernel(mod_ops, "hy41_moe_swiglu_rot_asum_slab")) {
                 assert_kernel_zero_spill(k, "hy41_moe_swiglu_rot_asum_slab");
                 moe_swiglu_rot_asum_slab = k;
+            }
+            if (ze_kernel_handle_t k = rt.try_get_kernel(mod_ops, "hy41_moe_accum_rot_asum_f16")) {
+                assert_kernel_zero_spill(k, "hy41_moe_accum_rot_asum_f16");
+                moe_accum_rot_asum = k;
             }
 
             // Load slab-indexed EXL3 MoE decode & 367-TOPS INT8 XMX prefill kernels
@@ -506,27 +489,65 @@ private:
 
 inline Q4Exl3Part hy41_exl3_to_q4_part(const Hy41Exl3DenseLinear& lin) noexcept {
     Q4Exl3Part p{};
-    p.w_pack = lin.w_pack;
-    p.suh = lin.suh;
-    p.svh = lin.svh;
-    p.N = lin.N;
-    p.K = lin.K;
-    p.bits2 = lin.bits2;
-    p.col_offset = 0;
+    p.w_pack = lin.w_pack; p.suh = lin.suh; p.svh = lin.svh;
+    p.N = lin.N; p.K = lin.K; p.bits2 = lin.bits2; p.col_offset = 0;
     return p;
+}
+
+inline int hy41_exl3_b12_sk_override(const Exl3DecSk& sk, int N, int K) noexcept {
+    static const bool no_b12_exact_sk = env_flag_on("XE_HY41_NO_B12_EXACT_SK");
+    if (no_b12_exact_sk || !sk.enabled || sk.target_wgs < 48) return 0;
+    const int def_sk = exl3_dec_sk_split(N, K, sk.target_wgs);
+    const int n_wg = (N + 127) / 128, n_blk = K / 128;
+    if (N >= 3072 && n_blk <= 16) return 1;
+    if (def_sk > 1 && (n_blk % (4 * def_sk)) != 0 && (n_blk % 4) == 0) {
+        const int exact_sk = n_blk / 4;
+        if (exact_sk >= 2 && exact_sk <= 8 && n_wg * exact_sk <= sk.target_wgs &&
+            exl3_dec_sk_part_bytes(exact_sk, 16, N) <= exl3_dec_sk_max_part_bytes(sk.target_wgs)) {
+            return exact_sk;
+        }
+    }
+    return 0;
+}
+
+// Fused SwiGLU (silu(g) * u) + EXL3 b12/b8 down_proj for M <= 16 (eliminates separate hy41_swiglu_bf16 launch).
+inline bool hy41_exl3_silu_down_linear(L0Runtime& rt, const Hy41Exl3Kernels& k, const Hy41Exl3Scratch& s,
+                                       const Hy41Exl3DenseLinear& down, const void* g_bf16, const void* u_bf16,
+                                       void* out_bf16, int M) {
+    if (!k.ready() || !s.ready() || !down.valid() || M < 1 || M > 16 || M > s.max_rows() || down.K > s.max_dense_k()) {
+        return false;
+    }
+    const size_t a_f16_bytes = (size_t)s.max_rows() * (size_t)s.max_dense_k() * sizeof(uint16_t);
+    const Q4Exl3Part pd = hy41_exl3_to_q4_part(down);
+    if (down.bits2 == 12) {
+        return exl3_silu_down_b12_launch(rt, k.sk, pd, g_bf16, u_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16,
+                                         M, down.apply_h128, hy41_exl3_b12_sk_override(k.sk, down.N, down.K));
+    }
+    if (down.bits2 == 8) {
+        return exl3_silu_down_b8_launch(rt, k.sk, pd, g_bf16, u_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16,
+                                        M, down.apply_h128);
+    }
+    return false;
+}
+
+// Launches EXL3 b12 dense projection when `s.dense_a_f16()` and `k.sk.pair_asum` were already populated
+// by a fused producer (e.g. hy41_moe_accum_rot_asum_f16) with `n_part` slices.
+inline bool hy41_exl3_dense_linear_prerot(L0Runtime& rt, const Hy41Exl3Kernels& k, const Hy41Exl3Scratch& s,
+                                          const Hy41Exl3DenseLinear& lin, void* out_bf16, int M, int n_part) {
+    if (!k.ready() || !s.ready() || !lin.valid() || lin.bits2 != 12 ||
+        M < 1 || M > 16 || M > s.max_rows() || lin.K > s.max_dense_k()) {
+        return false;
+    }
+    return exl3_b12_ha_launch_prerot(rt, k.sk, hy41_exl3_to_q4_part(lin), s.dense_a_f16(), out_bf16, M, n_part,
+                                     lin.apply_h128, hy41_exl3_b12_sk_override(k.sk, lin.N, lin.K));
 }
 
 // Launches one EXL3 dense linear projection (x_bf16 [M, K] -> out_bf16 [M, N]).
 // Automatically routes M <= 16 through 128-GRF hoisted-Asum / Split-K decode (M-invariant ndiff=0) and
 // M > 16 through L2-strip DPAS (when loaded & eligible) or 256-GRF prefill.
-inline void hy41_exl3_dense_linear(L0Runtime& rt,
-                                   const Hy41Exl3Kernels& k,
-                                   const Hy41Exl3Scratch& s,
-                                   const Hy41Exl3DenseLinear& lin,
-                                   const void* x_bf16,
-                                   void* out_bf16,
-                                   int M,
-                                   bool use_i8_prefill = true) {
+inline void hy41_exl3_dense_linear(L0Runtime& rt, const Hy41Exl3Kernels& k, const Hy41Exl3Scratch& s,
+                                   const Hy41Exl3DenseLinear& lin, const void* x_bf16, void* out_bf16,
+                                   int M, bool use_i8_prefill = true) {
     if (!k.ready() || !s.ready() || !lin.valid()) {
         hy41_exl3_fail("hy41_exl3_dense_linear called with uninitialized kernels, scratch, or weights");
     }
@@ -543,29 +564,19 @@ inline void hy41_exl3_dense_linear(L0Runtime& rt,
         const size_t a_f16_bytes =
             static_cast<size_t>(s.max_rows()) * static_cast<size_t>(s.max_dense_k()) * sizeof(uint16_t);
         const Q4Exl3Part pa = hy41_exl3_to_q4_part(lin);
-        if (lin.bits2 == 10 &&
-            exl3_b10_ha_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
-                               M, lin.apply_h128)) {
-            return;
+        if (lin.bits2 == 10) {
+            static const int b10_sk_n3072 = []() {
+                const char* e = std::getenv("XE_HY41_B10_SK_N3072");
+                return (e && e[0]) ? std::atoi(e) : 0;
+            }();
+            const int sk_ovr = (b10_sk_n3072 > 0 && lin.N == 3072 && lin.K >= 4096) ? b10_sk_n3072 : 0;
+            if (exl3_b10_ha_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
+                                   M, lin.apply_h128, nullptr, nullptr, sk_ovr)) {
+                return;
+            }
         }
         if (lin.bits2 == 12) {
-            int sk_ovr = 0;
-            static const bool no_b12_exact_sk = env_flag_on("XE_HY41_NO_B12_EXACT_SK");
-            if (!no_b12_exact_sk && k.sk.enabled && k.sk.target_wgs >= 48) {
-                const int def_sk = exl3_dec_sk_split(lin.N, lin.K, k.sk.target_wgs);
-                const int n_wg = (lin.N + 127) / 128;
-                const int n_blk = lin.K / 128;
-                if (lin.N >= 3072 && n_blk <= 16) {
-                    // Single-pass avoids Split-K FP32 partial traffic and 41 reduce launches on short-K wide b12 projections.
-                    sk_ovr = 1;
-                } else if (def_sk > 1 && (n_blk % (4 * def_sk)) != 0 && (n_blk % 4) == 0) {
-                    const int exact_sk = n_blk / 4;
-                    if (exact_sk >= 2 && exact_sk <= 8 && n_wg * exact_sk <= k.sk.target_wgs &&
-                        exl3_dec_sk_part_bytes(exact_sk, 16, lin.N) <= exl3_dec_sk_max_part_bytes(k.sk.target_wgs)) {
-                        sk_ovr = exact_sk;
-                    }
-                }
-            }
+            const int sk_ovr = hy41_exl3_b12_sk_override(k.sk, lin.N, lin.K);
             if (exl3_b12_ha_launch(rt, k.sk, pa, nullptr, x_bf16, s.dense_a_f16(), a_f16_bytes, out_bf16, nullptr,
                                    M, lin.apply_h128, nullptr, nullptr, sk_ovr)) {
                 return;
@@ -809,21 +820,11 @@ inline void hy41_exl3_moe_decode_small(L0Runtime& rt,
 
 // Grouped EXL3 MoE prefill using pre-planned sorted pairs and 128-pair tiles (from GPU prefill planner).
 // Accumulates weighted expert outputs into `d_lat_acc` [M, L] F32; caller must zero `d_lat_acc` first.
-inline void hy41_exl3_moe_prefill_grouped(L0Runtime& rt,
-                                          const Hy41Exl3Kernels& k,
-                                          const Hy41Exl3Scratch& s,
-                                          const Hy41Exl3MoeWeights& moe,
-                                          const void* d_pair_slots,
-                                          const void* d_pair_tok,
-                                          const void* d_pair_mk,
-                                          const void* d_tiles,
-                                          const void* d_ntiles,
-                                          const void* d_topk_w,
-                                          const void* d_x_latent,
-                                          void* d_lat_acc,
-                                          int P,
-                                          int max_tiles,
-                                          float swiglu_limit) {
+inline void hy41_exl3_moe_prefill_grouped(L0Runtime& rt, const Hy41Exl3Kernels& k, const Hy41Exl3Scratch& s,
+                                          const Hy41Exl3MoeWeights& moe, const void* d_pair_slots,
+                                          const void* d_pair_tok, const void* d_pair_mk, const void* d_tiles,
+                                          const void* d_ntiles, const void* d_topk_w, const void* d_x_latent,
+                                          void* d_lat_acc, int P, int max_tiles, float swiglu_limit) {
     if (!k.ready() || !s.ready() || !moe.valid()) {
         hy41_exl3_fail("hy41_exl3_moe_prefill_grouped called with uninitialized kernels, scratch, or weights");
     }

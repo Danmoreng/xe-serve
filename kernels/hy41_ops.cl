@@ -3210,22 +3210,20 @@ kernel void hy41_router_topk_fast_f32(
     const global float* pr = probs  + (size_t)row * (size_t)E;
     const global float* sc = scores + (size_t)row * (size_t)E;
 
-    local float sm_v[2][8];
-    local int   sm_i[2][8];
+    local float cand_v[8 * 16];
+    local int   cand_i[8 * 16];
 
     if (E <= 512 && top_k <= 16) {
-        const int i0 = lid;
-        const int i1 = lid + 128;
-        const int i2 = lid + 256;
-        const int i3 = lid + 384;
+        int i0 = (lid < E) ? lid : E;
+        int i1 = (lid + 128 < E) ? (lid + 128) : E;
+        int i2 = (lid + 256 < E) ? (lid + 256) : E;
+        int i3 = (lid + 384 < E) ? (lid + 384) : E;
         float v0 = (i0 < E) ? sc[i0] : -1e30f;
         float v1 = (i1 < E) ? sc[i1] : -1e30f;
         float v2 = (i2 < E) ? sc[i2] : -1e30f;
         float v3 = (i3 < E) ? sc[i3] : -1e30f;
 
-        int   my_id = 0;
-        float my_w  = 0.0f;
-        float wsum  = 0.0f;
+        // Stage 1: each SG independently extracts its local top_k in descending (score, -idx) order (0 barriers).
         for (int k = 0; k < top_k; ++k) {
             float cm = v0;
             int   ci = i0;
@@ -3235,36 +3233,43 @@ kernel void hy41_router_topk_fast_f32(
 
             const float sg_v = sub_group_reduce_max(cm);
             const int   sg_i = sub_group_reduce_min((cm == sg_v) ? ci : E);
-            const int   buf  = k & 1;
             if (lane == 0) {
-                sm_v[buf][sg] = sg_v;
-                sm_i[buf][sg] = sg_i;
+                cand_v[sg * 16 + k] = sg_v;
+                cand_i[sg * 16 + k] = sg_i;
             }
-            barrier(CLK_LOCAL_MEM_FENCE);
-
-            const float sv    = (lane < 8) ? sm_v[buf][lane] : -1e30f;
-            const int   si    = (lane < 8) ? sm_i[buf][lane] : E;
-            const float win_v = sub_group_reduce_max(sv);
-            const int   win_i = sub_group_reduce_min((sv == win_v) ? si : E);
-
-            if (sg == 0) {
-                const float pw0 = (lane == 0) ? pr[win_i] : 0.0f;
-                const float pw  = sub_group_broadcast(pw0, 0);
-                if (lane == k) {
-                    my_id = win_i;
-                    my_w  = pw;
-                }
-                wsum += pw;
-            }
-            if (win_i == i0) v0 = -1e30f;
-            else if (win_i == i1) v1 = -1e30f;
-            else if (win_i == i2) v2 = -1e30f;
-            else if (win_i == i3) v3 = -1e30f;
+            if (sg_i == i0)      { v0 = -1e30f; i0 = E; }
+            else if (sg_i == i1) { v1 = -1e30f; i1 = E; }
+            else if (sg_i == i2) { v2 = -1e30f; i2 = E; }
+            else if (sg_i == i3) { v3 = -1e30f; i3 = E; }
         }
-        if (sg == 0 && lane < top_k) {
-            const float denom = norm_topk ? (wsum + 1e-20f) : 1.0f;
-            topk_ids[(size_t)row * (size_t)top_k + (size_t)lane] = my_id;
-            topk_weights[(size_t)row * (size_t)top_k + (size_t)lane] = (my_w / denom) * route_scale;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Stage 2: SG 0 performs 8-way sorted merge of the 8 SGs' local top_k lists (0 barriers, 0-ULP tie-break).
+        if (sg == 0) {
+            int   pos   = 0;
+            float cur_v = (lane < 8 && top_k > 0) ? cand_v[lane * 16] : -1e30f;
+            int   cur_i = (lane < 8 && top_k > 0) ? cand_i[lane * 16] : E;
+            int   my_id = 0;
+            for (int k = 0; k < top_k; ++k) {
+                const float win_v = sub_group_reduce_max(cur_v);
+                const int   win_i = sub_group_reduce_min((cur_v == win_v) ? cur_i : E);
+                if (lane == k) my_id = win_i;
+                if (lane < 8 && cur_i == win_i && win_i < E) {
+                    ++pos;
+                    cur_v = (pos < top_k) ? cand_v[lane * 16 + pos] : -1e30f;
+                    cur_i = (pos < top_k) ? cand_i[lane * 16 + pos] : E;
+                }
+            }
+            const float my_w = (lane < top_k && my_id < E) ? pr[my_id] : 0.0f;
+            float wsum = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                wsum += sub_group_broadcast(my_w, (uint)k);
+            }
+            if (lane < top_k) {
+                const float denom = norm_topk ? (wsum + 1e-20f) : 1.0f;
+                topk_ids[(size_t)row * (size_t)top_k + (size_t)lane] = my_id;
+                topk_weights[(size_t)row * (size_t)top_k + (size_t)lane] = (my_w / denom) * route_scale;
+            }
         }
         return;
     }

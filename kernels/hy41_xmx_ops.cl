@@ -2257,4 +2257,837 @@ kernel void hy41_mla_attn_prefill_bf16(
     }
 }
 
+// ============================================================================================================
+// 9. 32M x 64N 2D-Swizzled Xe2 XMX DPAS BF16 MoE Router Logits + Sigmoid + e_bias (Prefill, 256-GRF).
+//    Double-buffered a_slm[2][32][34] (4.25 KiB SLM), FP32 accumulation over H step 32, fused sigmoid + bias.
+//    Grid: (ceil(E / 64), ceil(M / 32), 1), Local: (128, 1, 1).
+// ============================================================================================================
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(HYX_SG)))
+kernel void hy41_router_logits_xmx_prefill_f32(
+    const global ushort* restrict x,
+    const global ushort* restrict w,
+    const global float*  restrict e_bias,
+    global float*        restrict probs_out,
+    global float*        restrict scores_out,
+    const int M, const int H, const int E
+) {
+    const int num_pid_n = (E + 63) >> 6;
+    const int num_pid_m = (M + 31) >> 5;
+    const int pid = (int)get_group_id(0) + (int)get_group_id(1) * num_pid_n;
+    const int GROUP_M = 8;
+    const int num_pid_in_group = GROUP_M * num_pid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * GROUP_M;
+    const int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
+    const int pid_m = first_pid_m + (pid % group_size_m);
+    const int pid_n = (pid % num_pid_in_group) / group_size_m;
+    const int n_base = pid_n << 6;
+    const int m_base = pid_m << 5;
+    if (n_base >= E || m_base >= M) return;
+
+    local ushort a_slm[2][32][34];
+
+    const int lid   = (int)get_local_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int sg_n  = sg >> 1;
+    const int sg_m  = sg & 1;
+    const bool two_m = (M - m_base) > 16;
+    const int r0    = two_m ? (sg_m << 4) : (sg_m << 3);
+
+    const int ar = lid >> 2;
+    const int ac = (lid & 3) << 3;
+    const int gm = m_base + ar;
+
+    const int col  = n_base + (sg_n << 4) + lane;
+    const int wcol = min(col, E - 1);
+    const global ushort* w_row = w + (size_t)wcol * (size_t)H;
+    const bool aligned_w = ((((ulong)w | (ulong)(H << 1)) & 15ul) == 0ul);
+
+    float8 acc0 = (float8)(0.0f);
+    float8 acc1 = (float8)(0.0f);
+    int step = 0;
+
+    for (int k0 = 0; k0 < H; k0 += 32) {
+        const int bank = step & 1;
+        ++step;
+
+        if (gm < M && k0 + ac + 8 <= H) {
+            const ushort8 av = vload8(0, x + (size_t)gm * (size_t)H + (size_t)(k0 + ac));
+            a_slm[bank][ar][ac + 0] = av.s0;
+            a_slm[bank][ar][ac + 1] = av.s1;
+            a_slm[bank][ar][ac + 2] = av.s2;
+            a_slm[bank][ar][ac + 3] = av.s3;
+            a_slm[bank][ar][ac + 4] = av.s4;
+            a_slm[bank][ar][ac + 5] = av.s5;
+            a_slm[bank][ar][ac + 6] = av.s6;
+            a_slm[bank][ar][ac + 7] = av.s7;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int kk = k0 + ac + j;
+                a_slm[bank][ar][ac + j] = (gm < M && kk < H) ? x[(size_t)gm * (size_t)H + (size_t)kk] : (ushort)0;
+            }
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (m_base + r0 < M) {
+            const short8 a00 = (short8)(
+                (short)a_slm[bank][r0 + 0][lane], (short)a_slm[bank][r0 + 1][lane],
+                (short)a_slm[bank][r0 + 2][lane], (short)a_slm[bank][r0 + 3][lane],
+                (short)a_slm[bank][r0 + 4][lane], (short)a_slm[bank][r0 + 5][lane],
+                (short)a_slm[bank][r0 + 6][lane], (short)a_slm[bank][r0 + 7][lane]);
+            const short8 a01 = (short8)(
+                (short)a_slm[bank][r0 + 0][16 + lane], (short)a_slm[bank][r0 + 1][16 + lane],
+                (short)a_slm[bank][r0 + 2][16 + lane], (short)a_slm[bank][r0 + 3][16 + lane],
+                (short)a_slm[bank][r0 + 4][16 + lane], (short)a_slm[bank][r0 + 5][16 + lane],
+                (short)a_slm[bank][r0 + 6][16 + lane], (short)a_slm[bank][r0 + 7][16 + lane]);
+
+            int8 w0, w1;
+            if (aligned_w && k0 + 32 <= H) {
+                const global uint4* wp = (const global uint4*)(w_row + k0);
+                w0 = as_int8((uint8)(wp[0], wp[1]));
+                w1 = as_int8((uint8)(wp[2], wp[3]));
+            } else {
+                uint bp[16];
+                #pragma unroll
+                for (int p = 0; p < 16; ++p) {
+                    const int kk = k0 + (p << 1);
+                    const uint lo = (kk < H) ? (uint)w_row[kk] : 0u;
+                    const uint hi = (kk + 1 < H) ? (uint)w_row[kk + 1] : 0u;
+                    bp[p] = lo | (hi << 16);
+                }
+                w0 = as_int8((uint8)(bp[0], bp[1], bp[2], bp[3], bp[4], bp[5], bp[6], bp[7]));
+                w1 = as_int8((uint8)(bp[8], bp[9], bp[10], bp[11], bp[12], bp[13], bp[14], bp[15]));
+            }
+
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, w0, acc0);
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, w1, acc0);
+
+            if (two_m && m_base + r0 + 8 < M) {
+                const int r1 = r0 + 8;
+                const short8 a10 = (short8)(
+                    (short)a_slm[bank][r1 + 0][lane], (short)a_slm[bank][r1 + 1][lane],
+                    (short)a_slm[bank][r1 + 2][lane], (short)a_slm[bank][r1 + 3][lane],
+                    (short)a_slm[bank][r1 + 4][lane], (short)a_slm[bank][r1 + 5][lane],
+                    (short)a_slm[bank][r1 + 6][lane], (short)a_slm[bank][r1 + 7][lane]);
+                const short8 a11 = (short8)(
+                    (short)a_slm[bank][r1 + 0][16 + lane], (short)a_slm[bank][r1 + 1][16 + lane],
+                    (short)a_slm[bank][r1 + 2][16 + lane], (short)a_slm[bank][r1 + 3][16 + lane],
+                    (short)a_slm[bank][r1 + 4][16 + lane], (short)a_slm[bank][r1 + 5][16 + lane],
+                    (short)a_slm[bank][r1 + 6][16 + lane], (short)a_slm[bank][r1 + 7][16 + lane]);
+                acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, w0, acc1);
+                acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a11, w1, acc1);
+            }
+        }
+    }
+
+    if (col < E) {
+        const float eb = e_bias[col];
+        const float v0[8] = {acc0.s0, acc0.s1, acc0.s2, acc0.s3, acc0.s4, acc0.s5, acc0.s6, acc0.s7};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m_base + r0 + r;
+            if (row < M) {
+                const float p = hyx_sigmoid(v0[r]);
+                const size_t idx = (size_t)row * (size_t)E + (size_t)col;
+                probs_out[idx] = p;
+                scores_out[idx] = p + eb;
+            }
+        }
+        if (two_m) {
+            const float v1[8] = {acc1.s0, acc1.s1, acc1.s2, acc1.s3, acc1.s4, acc1.s5, acc1.s6, acc1.s7};
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int row = m_base + r0 + 8 + r;
+                if (row < M) {
+                    const float p = hyx_sigmoid(v1[r]);
+                    const size_t idx = (size_t)row * (size_t)E + (size_t)col;
+                    probs_out[idx] = p;
+                    scores_out[idx] = p + eb;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================================================
+// 10. 16-Query x 128-Group Xe2 XMX DPAS Compressed Indexer Scorer (Prefill, 256-GRF, 8.4 KiB SLM).
+//     Drop-in replacement for hy41_idx_score_groups_f32:
+//       scores_out[row, g] = sum_h (head_w[row, h] * rsqrt(n_heads * head_dim)) * relu(q[row, h] . gk[g])
+//     for g < (start_pos + row) / kpool, else -1e30f.
+//     Loads each lane's group_keys[g, 0..127] ONCE into registers (16x less group_keys bandwidth + XMX DPAS).
+//     Grid: (ceil(n_groups / 128), ceil(M / 16), 1), Local: (128, 1, 1).
+// ============================================================================================================
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(HYX_SG)))
+kernel void hy41_idx_score_groups_xmx_f32(
+    const global ushort* restrict q_idx,
+    const global ushort* restrict head_w,
+    const global ushort* restrict group_keys,
+    global float*        restrict scores_out,
+    const int start_pos, const int M,
+    const int n_groups, const int kpool,
+    const int n_heads, const int head_dim
+) {
+    local ushort q_slm[2][16][130];
+    local float  hw_slm[2][16];
+
+    const int g_base = (int)get_group_id(0) << 7;
+    const int m_base = (int)get_group_id(1) << 4;
+    const int lid    = (int)get_local_id(0);
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nm     = min(16, M - m_base);
+    if (g_base >= n_groups || nm <= 0) return;
+
+    const int g0 = g_base + (sg << 4);
+    const int g  = g0 + lane;
+    const int max_own_group = (start_pos + m_base + nm - 1) / kpool;
+
+    // Causal early-out: entire 128-group tile is at or beyond the latest query's own group.
+    if (g_base >= max_own_group) {
+        if (g < n_groups) {
+            for (int r = 0; r < nm; ++r) {
+                scores_out[(size_t)(m_base + r) * (size_t)n_groups + (size_t)g] = -1e30f;
+            }
+        }
+        return;
+    }
+
+    const float wscale = rsqrt((float)n_heads * (float)head_dim);
+
+    if (head_dim == 128) {
+        const bool sg_active = (g0 < n_groups) && (g0 < max_own_group);
+        const bool g_active  = (g < n_groups) && (g < max_own_group);
+
+        // Load this lane's group_keys[g, 0..127] ONCE into 8x int8 (64 DWORDs = 64 GRFs).
+        int8 gk0 = (int8)(0), gk1 = (int8)(0), gk2 = (int8)(0), gk3 = (int8)(0);
+        int8 gk4 = (int8)(0), gk5 = (int8)(0), gk6 = (int8)(0), gk7 = (int8)(0);
+        if (g_active) {
+            const global uint* gku = (const global uint*)(group_keys + (size_t)g * (size_t)128);
+            gk0 = as_int8(vload8(0, gku));
+            gk1 = as_int8(vload8(1, gku));
+            gk2 = as_int8(vload8(2, gku));
+            gk3 = as_int8(vload8(3, gku));
+            gk4 = as_int8(vload8(4, gku));
+            gk5 = as_int8(vload8(5, gku));
+            gk6 = as_int8(vload8(6, gku));
+            gk7 = as_int8(vload8(7, gku));
+        }
+
+        const int qr = lid >> 3;         // 0..15 row within tile
+        const int qc = (lid & 7) << 4;   // 0, 16, ..., 112 (16 ushorts/WI)
+
+        float8 tot0 = (float8)(0.0f);
+        float8 tot1 = (float8)(0.0f);
+
+        for (int h = 0; h < n_heads; ++h) {
+            const int bank = h & 1;
+            if (lid < 16) {
+                hw_slm[bank][lid] = (lid < nm)
+                    ? (hyx_bf2f(head_w[(size_t)(m_base + lid) * (size_t)n_heads + (size_t)h]) * wscale)
+                    : 0.0f;
+            }
+            if (qr < nm) {
+                const global ushort* qh = q_idx + ((size_t)(m_base + qr) * (size_t)n_heads + (size_t)h) * (size_t)128 + (size_t)qc;
+                const ushort8 v0 = vload8(0, qh);
+                const ushort8 v1 = vload8(1, qh);
+                q_slm[bank][qr][qc + 0]  = v0.s0; q_slm[bank][qr][qc + 1]  = v0.s1;
+                q_slm[bank][qr][qc + 2]  = v0.s2; q_slm[bank][qr][qc + 3]  = v0.s3;
+                q_slm[bank][qr][qc + 4]  = v0.s4; q_slm[bank][qr][qc + 5]  = v0.s5;
+                q_slm[bank][qr][qc + 6]  = v0.s6; q_slm[bank][qr][qc + 7]  = v0.s7;
+                q_slm[bank][qr][qc + 8]  = v1.s0; q_slm[bank][qr][qc + 9]  = v1.s1;
+                q_slm[bank][qr][qc + 10] = v1.s2; q_slm[bank][qr][qc + 11] = v1.s3;
+                q_slm[bank][qr][qc + 12] = v1.s4; q_slm[bank][qr][qc + 13] = v1.s5;
+                q_slm[bank][qr][qc + 14] = v1.s6; q_slm[bank][qr][qc + 15] = v1.s7;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) q_slm[bank][qr][qc + j] = (ushort)0;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            if (sg_active) {
+                float8 dot0 = (float8)(0.0f);
+                #define HYX_IDX_DPAS(D0, GKV, RBASE, ACC) { \
+                    const int dcol = (D0) + lane; \
+                    const short8 qa = (short8)( \
+                        (short)q_slm[bank][(RBASE) + 0][dcol], (short)q_slm[bank][(RBASE) + 1][dcol], \
+                        (short)q_slm[bank][(RBASE) + 2][dcol], (short)q_slm[bank][(RBASE) + 3][dcol], \
+                        (short)q_slm[bank][(RBASE) + 4][dcol], (short)q_slm[bank][(RBASE) + 5][dcol], \
+                        (short)q_slm[bank][(RBASE) + 6][dcol], (short)q_slm[bank][(RBASE) + 7][dcol]); \
+                    (ACC) = intel_sub_group_bf16_bf16_matrix_mad_k16(qa, (GKV), (ACC)); \
+                }
+                HYX_IDX_DPAS(0,   gk0, 0, dot0);
+                HYX_IDX_DPAS(16,  gk1, 0, dot0);
+                HYX_IDX_DPAS(32,  gk2, 0, dot0);
+                HYX_IDX_DPAS(48,  gk3, 0, dot0);
+                HYX_IDX_DPAS(64,  gk4, 0, dot0);
+                HYX_IDX_DPAS(80,  gk5, 0, dot0);
+                HYX_IDX_DPAS(96,  gk6, 0, dot0);
+                HYX_IDX_DPAS(112, gk7, 0, dot0);
+
+                const float8 hw0 = (float8)(
+                    hw_slm[bank][0], hw_slm[bank][1], hw_slm[bank][2], hw_slm[bank][3],
+                    hw_slm[bank][4], hw_slm[bank][5], hw_slm[bank][6], hw_slm[bank][7]);
+                tot0 = fma(fmax(dot0, (float8)(0.0f)), hw0, tot0);
+
+                if (nm > 8) {
+                    float8 dot1 = (float8)(0.0f);
+                    HYX_IDX_DPAS(0,   gk0, 8, dot1);
+                    HYX_IDX_DPAS(16,  gk1, 8, dot1);
+                    HYX_IDX_DPAS(32,  gk2, 8, dot1);
+                    HYX_IDX_DPAS(48,  gk3, 8, dot1);
+                    HYX_IDX_DPAS(64,  gk4, 8, dot1);
+                    HYX_IDX_DPAS(80,  gk5, 8, dot1);
+                    HYX_IDX_DPAS(96,  gk6, 8, dot1);
+                    HYX_IDX_DPAS(112, gk7, 8, dot1);
+
+                    const float8 hw1 = (float8)(
+                        hw_slm[bank][8],  hw_slm[bank][9],  hw_slm[bank][10], hw_slm[bank][11],
+                        hw_slm[bank][12], hw_slm[bank][13], hw_slm[bank][14], hw_slm[bank][15]);
+                    tot1 = fma(fmax(dot1, (float8)(0.0f)), hw1, tot1);
+                }
+                #undef HYX_IDX_DPAS
+            }
+        }
+
+        if (g < n_groups) {
+            const float t0[8] = {tot0.s0, tot0.s1, tot0.s2, tot0.s3, tot0.s4, tot0.s5, tot0.s6, tot0.s7};
+            const int n0 = min(8, nm);
+            for (int r = 0; r < n0; ++r) {
+                const int row = m_base + r;
+                const int own_group = (start_pos + row) / kpool;
+                scores_out[(size_t)row * (size_t)n_groups + (size_t)g] = (g < own_group) ? t0[r] : -1e30f;
+            }
+            if (nm > 8) {
+                const float t1[8] = {tot1.s0, tot1.s1, tot1.s2, tot1.s3, tot1.s4, tot1.s5, tot1.s6, tot1.s7};
+                for (int r = 8; r < nm; ++r) {
+                    const int row = m_base + r;
+                    const int own_group = (start_pos + row) / kpool;
+                    scores_out[(size_t)row * (size_t)n_groups + (size_t)g] = (g < own_group) ? t1[r - 8] : -1e30f;
+                }
+            }
+        }
+    } else {
+        // Generic head_dim fallback (exact parity with hy41_idx_score_groups_f32).
+        if (g < n_groups) {
+            const global ushort* gk = group_keys + (size_t)g * (size_t)head_dim;
+            for (int r = 0; r < nm; ++r) {
+                const int row = m_base + r;
+                const int own_group = (start_pos + row) / kpool;
+                if (g >= own_group) {
+                    scores_out[(size_t)row * (size_t)n_groups + (size_t)g] = -1e30f;
+                    continue;
+                }
+                const global ushort* hw = head_w + (size_t)row * (size_t)n_heads;
+                float total = 0.0f;
+                for (int h = 0; h < n_heads; ++h) {
+                    const global ushort* qh = q_idx + ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
+                    float dot = 0.0f;
+                    for (int d = 0; d < head_dim; ++d) {
+                        dot = fma(hyx_bf2f(qh[d]), hyx_bf2f(gk[d]), dot);
+                    }
+                    if (dot > 0.0f) {
+                        total = fma(hyx_bf2f(hw[h]) * wscale, dot, total);
+                    }
+                }
+                scores_out[(size_t)row * (size_t)n_groups + (size_t)g] = total;
+            }
+        }
+    }
+}
+
+// ============================================================================================================
+// 11. Multi-Q (Br=4) x 8-Head Shared-KV Xe2 XMX DPAS MLA Prefill Attention for SWA & Dense (!use_indices).
+//     16 SGs = 4 Q-rows x 4 dim-slices (128 output cols/SG, Q resident in GRF -> 0 B Q SLM!).
+//     Shares ONE Bk=32 cooperative KV load (kv_slm[288][33] = 37.1 KiB + s_slm = 16 KiB -> 53.1 KiB SLM,
+//     2 WGs/XeCore = 100% 256-GRF occupancy!) across 4 Q-rows x 8 heads -> 4x less KV BW & 2x fewer barriers.
+//     Requires kv_lora <= 512, kv_lora + rope_dim <= 576, both multiples of 16.
+//     Grid: (ceil(n_heads / 8), ceil(M / 4), 1), Local: (256, 1, 1).
+// ============================================================================================================
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(HYX_SG)))
+kernel void hy41_mla_attn_prefill_swa_m4_bf16(
+    const global ushort* restrict q_full,
+    const global ushort* restrict kv_cache,
+    const global float*  restrict sinks,
+    const global int*    restrict idx_table,
+    const global int*    restrict idx_lens,
+    global ushort*       restrict out_latent,
+    const int start_pos, const int M, const int n_heads,
+    const int kv_lora, const int rope_dim,
+    const int ring_cap, const int window,
+    const int use_indices, const int idx_width,
+    const float scale
+) {
+    (void)idx_table;
+    (void)idx_lens;
+    (void)use_indices;
+    (void)idx_width;
+
+    const int h0   = (int)get_group_id(0) << 3;
+    const int row0 = (int)get_group_id(1) << 2;
+    const int sg   = (int)get_sub_group_id();        // 0..15
+    const int lane = (int)get_sub_group_local_id();  // 0..15
+    if (h0 >= n_heads || row0 >= M) return;
+
+    const int q_sg    = sg >> 2;  // 0..3: Q row within tile
+    const int d_slice = sg & 3;   // 0..3: dim slice (144 QK dims, 128 V cols)
+    const int row     = row0 + q_sg;
+    const bool row_valid = (row < M);
+    const int last_valid_row = min(M - 1, row0 + 3);
+
+    const int kv_dim   = kv_lora + rope_dim;
+    const int kv_pairs = kv_dim >> 1;
+    const float LOG2E  = 1.4426950408889634f;
+
+    // 37.1 KiB packed KV tile (zero bank conflicts) + 16 KiB QK^T score reduction = 53.1 KiB SLM (2 WGs/XeCore).
+    local uint  kv_slm[288][33];
+    local float s_slm[4][4][8][32];
+
+    // Load this SG's 8 Q-heads x 9 chunks (144 dims) directly into GRF (0 B Q SLM!).
+    short8 q_reg[9];
+    #pragma unroll
+    for (int ci = 0; ci < 9; ++ci) q_reg[ci] = (short8)(0);
+    if (row_valid) {
+        const global ushort* q_row = q_full + (size_t)row * (size_t)n_heads * (size_t)kv_dim;
+        #pragma unroll
+        for (int ci = 0; ci < 9; ++ci) {
+            const int k0 = ((ci << 2) + d_slice) << 4;
+            if (k0 < kv_dim) {
+                ushort qa[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int h = h0 + r;
+                    qa[r] = (h < n_heads) ? q_row[(size_t)h * (size_t)kv_dim + (size_t)(k0 + lane)] : (ushort)0;
+                }
+                q_reg[ci] = as_short8(vload8(0, qa));
+            }
+        }
+    }
+
+    // Union key range [k_min .. k_max] across valid rows in [row0 .. last_valid_row].
+    const int k_min = (ring_cap > 0) ? max(0, (start_pos + row0) + 1 - window) : 0;
+    const int k_max = start_pos + last_valid_row;
+    const int my_k_start = (ring_cap > 0) ? max(0, (start_pos + row) + 1 - window) : 0;
+    const int my_k_end   = start_pos + row;
+
+    // Online softmax state initialized with exact learnable sink logits.
+    float max_l[8];
+    float sum_e[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        max_l[r] = (h0 + r < n_heads) ? sinks[h0 + r] : -1e30f;
+        sum_e[r] = 1.0f;
+    }
+
+    // 8 x 16 = 128 output cols of kv_lora per SG.
+    float8 o_acc[8];
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) o_acc[blk] = (float8)(0.0f);
+
+    const int c_base    = d_slice << 7;
+    const int half_lane = lane >> 1;
+    const int odd_lane  = lane & 1;
+
+    for (int k_base = k_min; k_base <= k_max; k_base += 32) {
+        // 1. Cooperative load of 32 KV rows: 16 SGs x 2 keys/SG, coalesced 64B bursts, 0 bank conflicts.
+        for (int kt = 0; kt < 2; ++kt) {
+            const int key_local = (sg << 1) + kt;
+            const int k_abs = k_base + key_local;
+            if (k_abs <= k_max) {
+                const int slot = (ring_cap > 0) ? (k_abs % ring_cap) : k_abs;
+                const global uint* kr = (const global uint*)(kv_cache + (size_t)slot * (size_t)kv_dim);
+                for (int p = lane; p < kv_pairs; p += HYX_SG) {
+                    kv_slm[p][key_local] = kr[p];
+                }
+            } else {
+                for (int p = lane; p < kv_pairs; p += HYX_SG) {
+                    kv_slm[p][key_local] = 0u;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const bool tile_active = row_valid && (k_base <= my_k_end) && (k_base + 31 >= my_k_start);
+
+        // 2. XMX DPAS QK^T: 4 dim-slices compute partial float8 [8 heads, 32 keys].
+        if (tile_active) {
+            float8 qk0 = (float8)(0.0f);
+            float8 qk1 = (float8)(0.0f);
+            #pragma unroll
+            for (int ci = 0; ci < 9; ++ci) {
+                const int k0 = ((ci << 2) + d_slice) << 4;
+                if (k0 < kv_dim) {
+                    const int p0 = k0 >> 1;
+                    const int8 kb0 = (int8)(
+                        (int)kv_slm[p0 + 0][lane], (int)kv_slm[p0 + 1][lane],
+                        (int)kv_slm[p0 + 2][lane], (int)kv_slm[p0 + 3][lane],
+                        (int)kv_slm[p0 + 4][lane], (int)kv_slm[p0 + 5][lane],
+                        (int)kv_slm[p0 + 6][lane], (int)kv_slm[p0 + 7][lane]);
+                    qk0 = intel_sub_group_bf16_bf16_matrix_mad_k16(q_reg[ci], kb0, qk0);
+                    const int8 kb1 = (int8)(
+                        (int)kv_slm[p0 + 0][16 + lane], (int)kv_slm[p0 + 1][16 + lane],
+                        (int)kv_slm[p0 + 2][16 + lane], (int)kv_slm[p0 + 3][16 + lane],
+                        (int)kv_slm[p0 + 4][16 + lane], (int)kv_slm[p0 + 5][16 + lane],
+                        (int)kv_slm[p0 + 6][16 + lane], (int)kv_slm[p0 + 7][16 + lane]);
+                    qk1 = intel_sub_group_bf16_bf16_matrix_mad_k16(q_reg[ci], kb1, qk1);
+                }
+            }
+            s_slm[q_sg][d_slice][0][lane] = qk0.s0; s_slm[q_sg][d_slice][0][16 + lane] = qk1.s0;
+            s_slm[q_sg][d_slice][1][lane] = qk0.s1; s_slm[q_sg][d_slice][1][16 + lane] = qk1.s1;
+            s_slm[q_sg][d_slice][2][lane] = qk0.s2; s_slm[q_sg][d_slice][2][16 + lane] = qk1.s2;
+            s_slm[q_sg][d_slice][3][lane] = qk0.s3; s_slm[q_sg][d_slice][3][16 + lane] = qk1.s3;
+            s_slm[q_sg][d_slice][4][lane] = qk0.s4; s_slm[q_sg][d_slice][4][16 + lane] = qk1.s4;
+            s_slm[q_sg][d_slice][5][lane] = qk0.s5; s_slm[q_sg][d_slice][5][16 + lane] = qk1.s5;
+            s_slm[q_sg][d_slice][6][lane] = qk0.s6; s_slm[q_sg][d_slice][6][16 + lane] = qk1.s6;
+            s_slm[q_sg][d_slice][7][lane] = qk0.s7; s_slm[q_sg][d_slice][7][16 + lane] = qk1.s7;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 3. Unified 32-key online softmax + XMX DPAS P @ V (single rescale per 32 keys!).
+        if (tile_active) {
+            const int ka0 = k_base + lane;
+            const int ka1 = k_base + 16 + lane;
+            const bool valid0 = (ka0 >= my_k_start) && (ka0 <= my_k_end);
+            const bool valid1 = (ka1 >= my_k_start) && (ka1 <= my_k_end);
+
+            ushort p0_bf[8], p1_bf[8];
+            float  alpha_v[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float l0 = (s_slm[q_sg][0][r][lane] + s_slm[q_sg][1][r][lane])
+                         + (s_slm[q_sg][2][r][lane] + s_slm[q_sg][3][r][lane]);
+                float l1 = (s_slm[q_sg][0][r][16 + lane] + s_slm[q_sg][1][r][16 + lane])
+                         + (s_slm[q_sg][2][r][16 + lane] + s_slm[q_sg][3][r][16 + lane]);
+                l0 = valid0 ? (l0 * scale) : -1e30f;
+                l1 = valid1 ? (l1 * scale) : -1e30f;
+                const float tile_max = sub_group_reduce_max(fmax(l0, l1));
+                const float new_max  = fmax(max_l[r], tile_max);
+                const float alpha    = native_exp2((max_l[r] - new_max) * LOG2E);
+                const float w0 = valid0 ? native_exp2((l0 - new_max) * LOG2E) : 0.0f;
+                const float w1 = valid1 ? native_exp2((l1 - new_max) * LOG2E) : 0.0f;
+                sum_e[r] = sum_e[r] * alpha + sub_group_reduce_add(w0 + w1);
+                max_l[r] = new_max;
+                alpha_v[r] = alpha;
+                p0_bf[r] = hyx_f2bf(w0);
+                p1_bf[r] = hyx_f2bf(w1);
+            }
+
+            const float8 av = (float8)(alpha_v[0], alpha_v[1], alpha_v[2], alpha_v[3],
+                                       alpha_v[4], alpha_v[5], alpha_v[6], alpha_v[7]);
+            const short8 pa0 = (short8)((short)p0_bf[0], (short)p0_bf[1], (short)p0_bf[2], (short)p0_bf[3],
+                                        (short)p0_bf[4], (short)p0_bf[5], (short)p0_bf[6], (short)p0_bf[7]);
+            const short8 pa1 = (short8)((short)p1_bf[0], (short)p1_bf[1], (short)p1_bf[2], (short)p1_bf[3],
+                                        (short)p1_bf[4], (short)p1_bf[5], (short)p1_bf[6], (short)p1_bf[7]);
+
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                o_acc[blk] *= av;
+                const int c0 = c_base + (blk << 4);
+                if (c0 < kv_lora) {
+                    const int pr = (c0 >> 1) + half_lane;
+                    uint vb[8];
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const uint u0 = kv_slm[pr][2 * t + 0];
+                        const uint u1 = kv_slm[pr][2 * t + 1];
+                        const uint v0 = odd_lane ? (u0 >> 16) : (u0 & 0xFFFFu);
+                        const uint v1 = odd_lane ? (u1 >> 16) : (u1 & 0xFFFFu);
+                        vb[t] = v0 | (v1 << 16);
+                    }
+                    o_acc[blk] = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                        pa0, as_int8((uint8)(vb[0], vb[1], vb[2], vb[3], vb[4], vb[5], vb[6], vb[7])), o_acc[blk]);
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const uint u0 = kv_slm[pr][16 + 2 * t + 0];
+                        const uint u1 = kv_slm[pr][16 + 2 * t + 1];
+                        const uint v0 = odd_lane ? (u0 >> 16) : (u0 & 0xFFFFu);
+                        const uint v1 = odd_lane ? (u1 >> 16) : (u1 & 0xFFFFu);
+                        vb[t] = v0 | (v1 << 16);
+                    }
+                    o_acc[blk] = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                        pa1, as_int8((uint8)(vb[0], vb[1], vb[2], vb[3], vb[4], vb[5], vb[6], vb[7])), o_acc[blk]);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // 4. Normalize by 1/sum_e and write out_latent [M, n_heads, kv_lora].
+    if (row_valid) {
+        float inv_s[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) inv_s[r] = 1.0f / sum_e[r];
+        global ushort* y_row = out_latent + (size_t)row * (size_t)n_heads * (size_t)kv_lora;
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) {
+            const int col = c_base + (blk << 4) + lane;
+            if (col < kv_lora) {
+                const float8 ov = o_acc[blk];
+                const float av_out[8] = {ov.s0, ov.s1, ov.s2, ov.s3, ov.s4, ov.s5, ov.s6, ov.s7};
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int h = h0 + r;
+                    if (h < n_heads) {
+                        y_row[(size_t)h * (size_t)kv_lora + (size_t)col] = hyx_f2bf(av_out[r] * inv_s[r]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================================================
+// 12. 32-Head/WG Sparse DSA Xe2 XMX DPAS MLA Prefill Attention (use_indices != 0, also supports dense).
+//     16 SGs = 4 head-groups (32 heads total) x 4 dim-slices (128 output cols/SG, Q resident in GRF).
+//     Shares ONE Bk=32 sparse KV gather across 32 Q-heads -> 4x less sparse KV gather traffic on 1x & 2x B70!
+//     Requires kv_lora <= 512, kv_lora + rope_dim <= 576, both multiples of 16.
+//     Grid: (ceil(n_heads / 32), M, 1), Local: (256, 1, 1).
+// ============================================================================================================
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(HYX_SG)))
+kernel void hy41_mla_attn_prefill_dsa_h32_bf16(
+    const global ushort* restrict q_full,
+    const global ushort* restrict kv_cache,
+    const global float*  restrict sinks,
+    const global int*    restrict idx_table,
+    const global int*    restrict idx_lens,
+    global ushort*       restrict out_latent,
+    const int start_pos, const int M, const int n_heads,
+    const int kv_lora, const int rope_dim,
+    const int ring_cap, const int window,
+    const int use_indices, const int idx_width,
+    const float scale
+) {
+    const int wg_h0 = (int)get_group_id(0) << 5;
+    const int row   = (int)get_group_id(1);
+    const int sg    = (int)get_sub_group_id();        // 0..15
+    const int lane  = (int)get_sub_group_local_id();  // 0..15
+    if (wg_h0 >= n_heads || row >= M) return;
+
+    const int hg      = sg >> 2;  // 0..3: 8-head group within 32 heads
+    const int d_slice = sg & 3;   // 0..3: dim slice (144 QK dims, 128 V cols)
+    const int h0      = wg_h0 + (hg << 3);
+    const bool hg_valid = (h0 < n_heads);
+
+    const int kv_dim   = kv_lora + rope_dim;
+    const int kv_pairs = kv_dim >> 1;
+    const int pos      = start_pos + row;
+    const float LOG2E  = 1.4426950408889634f;
+
+    // 37.1 KiB packed KV tile + 16 KiB QK^T score reduction + 32 B validity mask = 53.2 KiB SLM (2 WGs/XeCore).
+    local uint  kv_slm[288][33];
+    local float s_slm[4][4][8][32];
+    local uchar k_valid[32];
+
+    // Load this SG's 8 Q-heads x 9 chunks (144 dims) directly into GRF.
+    short8 q_reg[9];
+    #pragma unroll
+    for (int ci = 0; ci < 9; ++ci) q_reg[ci] = (short8)(0);
+    if (hg_valid) {
+        const global ushort* q_row = q_full + (size_t)row * (size_t)n_heads * (size_t)kv_dim;
+        #pragma unroll
+        for (int ci = 0; ci < 9; ++ci) {
+            const int k0 = ((ci << 2) + d_slice) << 4;
+            if (k0 < kv_dim) {
+                ushort qa[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int h = h0 + r;
+                    qa[r] = (h < n_heads) ? q_row[(size_t)h * (size_t)kv_dim + (size_t)(k0 + lane)] : (ushort)0;
+                }
+                q_reg[ci] = as_short8(vload8(0, qa));
+            }
+        }
+    }
+
+    int n_keys = 0;
+    int key_start = 0;
+    if (use_indices) {
+        n_keys = idx_lens[row];
+    } else if (ring_cap > 0) {
+        key_start = (pos + 1 > window) ? (pos + 1 - window) : 0;
+        n_keys = pos - key_start + 1;
+    } else {
+        key_start = 0;
+        n_keys = pos + 1;
+    }
+    const global int* row_idx = use_indices ? (idx_table + (size_t)row * (size_t)idx_width) : 0;
+
+    // Online softmax state initialized with exact learnable sink logits.
+    float max_l[8];
+    float sum_e[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        max_l[r] = (h0 + r < n_heads) ? sinks[h0 + r] : -1e30f;
+        sum_e[r] = 1.0f;
+    }
+
+    // 8 x 16 = 128 output cols of kv_lora per SG.
+    float8 o_acc[8];
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) o_acc[blk] = (float8)(0.0f);
+
+    const int c_base    = d_slice << 7;
+    const int half_lane = lane >> 1;
+    const int odd_lane  = lane & 1;
+
+    for (int k_tile = 0; k_tile < n_keys; k_tile += 32) {
+        // 1. Cooperative gather of 32 sparse KV rows: 16 SGs x 2 keys/SG -> shared across all 32 Q-heads!
+        for (int kt = 0; kt < 2; ++kt) {
+            const int key_local = (sg << 1) + kt;
+            const int k_idx = k_tile + key_local;
+            int slot = -1;
+            if (k_idx < n_keys) {
+                if (use_indices) slot = row_idx[k_idx];
+                else if (ring_cap > 0) slot = (key_start + k_idx) % ring_cap;
+                else slot = key_start + k_idx;
+            }
+            if (lane == 0) k_valid[key_local] = (slot >= 0) ? (uchar)1 : (uchar)0;
+            if (slot >= 0) {
+                const global uint* kr = (const global uint*)(kv_cache + (size_t)slot * (size_t)kv_dim);
+                for (int p = lane; p < kv_pairs; p += HYX_SG) {
+                    kv_slm[p][key_local] = kr[p];
+                }
+            } else {
+                for (int p = lane; p < kv_pairs; p += HYX_SG) {
+                    kv_slm[p][key_local] = 0u;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const bool valid0 = (k_valid[lane] != 0);
+        const bool valid1 = (k_valid[16 + lane] != 0);
+        if (!sub_group_any(valid0 || valid1)) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            continue;
+        }
+
+        // 2. XMX DPAS QK^T across 4 head-groups x 4 dim-slices.
+        if (hg_valid) {
+            float8 qk0 = (float8)(0.0f);
+            float8 qk1 = (float8)(0.0f);
+            #pragma unroll
+            for (int ci = 0; ci < 9; ++ci) {
+                const int k0 = ((ci << 2) + d_slice) << 4;
+                if (k0 < kv_dim) {
+                    const int p0 = k0 >> 1;
+                    const int8 kb0 = (int8)(
+                        (int)kv_slm[p0 + 0][lane], (int)kv_slm[p0 + 1][lane],
+                        (int)kv_slm[p0 + 2][lane], (int)kv_slm[p0 + 3][lane],
+                        (int)kv_slm[p0 + 4][lane], (int)kv_slm[p0 + 5][lane],
+                        (int)kv_slm[p0 + 6][lane], (int)kv_slm[p0 + 7][lane]);
+                    qk0 = intel_sub_group_bf16_bf16_matrix_mad_k16(q_reg[ci], kb0, qk0);
+                    const int8 kb1 = (int8)(
+                        (int)kv_slm[p0 + 0][16 + lane], (int)kv_slm[p0 + 1][16 + lane],
+                        (int)kv_slm[p0 + 2][16 + lane], (int)kv_slm[p0 + 3][16 + lane],
+                        (int)kv_slm[p0 + 4][16 + lane], (int)kv_slm[p0 + 5][16 + lane],
+                        (int)kv_slm[p0 + 6][16 + lane], (int)kv_slm[p0 + 7][16 + lane]);
+                    qk1 = intel_sub_group_bf16_bf16_matrix_mad_k16(q_reg[ci], kb1, qk1);
+                }
+            }
+            s_slm[hg][d_slice][0][lane] = qk0.s0; s_slm[hg][d_slice][0][16 + lane] = qk1.s0;
+            s_slm[hg][d_slice][1][lane] = qk0.s1; s_slm[hg][d_slice][1][16 + lane] = qk1.s1;
+            s_slm[hg][d_slice][2][lane] = qk0.s2; s_slm[hg][d_slice][2][16 + lane] = qk1.s2;
+            s_slm[hg][d_slice][3][lane] = qk0.s3; s_slm[hg][d_slice][3][16 + lane] = qk1.s3;
+            s_slm[hg][d_slice][4][lane] = qk0.s4; s_slm[hg][d_slice][4][16 + lane] = qk1.s4;
+            s_slm[hg][d_slice][5][lane] = qk0.s5; s_slm[hg][d_slice][5][16 + lane] = qk1.s5;
+            s_slm[hg][d_slice][6][lane] = qk0.s6; s_slm[hg][d_slice][6][16 + lane] = qk1.s6;
+            s_slm[hg][d_slice][7][lane] = qk0.s7; s_slm[hg][d_slice][7][16 + lane] = qk1.s7;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 3. Unified 32-key online softmax + XMX DPAS P @ V (single rescale per 32 keys!).
+        if (hg_valid) {
+            ushort p0_bf[8], p1_bf[8];
+            float  alpha_v[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float l0 = (s_slm[hg][0][r][lane] + s_slm[hg][1][r][lane])
+                         + (s_slm[hg][2][r][lane] + s_slm[hg][3][r][lane]);
+                float l1 = (s_slm[hg][0][r][16 + lane] + s_slm[hg][1][r][16 + lane])
+                         + (s_slm[hg][2][r][16 + lane] + s_slm[hg][3][r][16 + lane]);
+                l0 = valid0 ? (l0 * scale) : -1e30f;
+                l1 = valid1 ? (l1 * scale) : -1e30f;
+                const float tile_max = sub_group_reduce_max(fmax(l0, l1));
+                const float new_max  = fmax(max_l[r], tile_max);
+                const float alpha    = native_exp2((max_l[r] - new_max) * LOG2E);
+                const float w0 = valid0 ? native_exp2((l0 - new_max) * LOG2E) : 0.0f;
+                const float w1 = valid1 ? native_exp2((l1 - new_max) * LOG2E) : 0.0f;
+                sum_e[r] = sum_e[r] * alpha + sub_group_reduce_add(w0 + w1);
+                max_l[r] = new_max;
+                alpha_v[r] = alpha;
+                p0_bf[r] = hyx_f2bf(w0);
+                p1_bf[r] = hyx_f2bf(w1);
+            }
+
+            const float8 av = (float8)(alpha_v[0], alpha_v[1], alpha_v[2], alpha_v[3],
+                                       alpha_v[4], alpha_v[5], alpha_v[6], alpha_v[7]);
+            const short8 pa0 = (short8)((short)p0_bf[0], (short)p0_bf[1], (short)p0_bf[2], (short)p0_bf[3],
+                                        (short)p0_bf[4], (short)p0_bf[5], (short)p0_bf[6], (short)p0_bf[7]);
+            const short8 pa1 = (short8)((short)p1_bf[0], (short)p1_bf[1], (short)p1_bf[2], (short)p1_bf[3],
+                                        (short)p1_bf[4], (short)p1_bf[5], (short)p1_bf[6], (short)p1_bf[7]);
+
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                o_acc[blk] *= av;
+                const int c0 = c_base + (blk << 4);
+                if (c0 < kv_lora) {
+                    const int pr = (c0 >> 1) + half_lane;
+                    uint vb[8];
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const uint u0 = kv_slm[pr][2 * t + 0];
+                        const uint u1 = kv_slm[pr][2 * t + 1];
+                        const uint v0 = odd_lane ? (u0 >> 16) : (u0 & 0xFFFFu);
+                        const uint v1 = odd_lane ? (u1 >> 16) : (u1 & 0xFFFFu);
+                        vb[t] = v0 | (v1 << 16);
+                    }
+                    o_acc[blk] = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                        pa0, as_int8((uint8)(vb[0], vb[1], vb[2], vb[3], vb[4], vb[5], vb[6], vb[7])), o_acc[blk]);
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const uint u0 = kv_slm[pr][16 + 2 * t + 0];
+                        const uint u1 = kv_slm[pr][16 + 2 * t + 1];
+                        const uint v0 = odd_lane ? (u0 >> 16) : (u0 & 0xFFFFu);
+                        const uint v1 = odd_lane ? (u1 >> 16) : (u1 & 0xFFFFu);
+                        vb[t] = v0 | (v1 << 16);
+                    }
+                    o_acc[blk] = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                        pa1, as_int8((uint8)(vb[0], vb[1], vb[2], vb[3], vb[4], vb[5], vb[6], vb[7])), o_acc[blk]);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // 4. Normalize by 1/sum_e and write out_latent [M, n_heads, kv_lora].
+    if (hg_valid) {
+        float inv_s[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) inv_s[r] = 1.0f / sum_e[r];
+        global ushort* y_row = out_latent + (size_t)row * (size_t)n_heads * (size_t)kv_lora;
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) {
+            const int col = c_base + (blk << 4) + lane;
+            if (col < kv_lora) {
+                const float8 ov = o_acc[blk];
+                const float av_out[8] = {ov.s0, ov.s1, ov.s2, ov.s3, ov.s4, ov.s5, ov.s6, ov.s7};
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int h = h0 + r;
+                    if (h < n_heads) {
+                        y_row[(size_t)h * (size_t)kv_lora + (size_t)col] = hyx_f2bf(av_out[r] * inv_s[r]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #endif  // HY41_XMX_DECODE128_ONLY

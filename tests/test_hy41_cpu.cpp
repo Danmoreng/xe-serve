@@ -6,11 +6,18 @@
 //  2. Exact bit-for-bit NumPy PCG64 hash multiplier derivation (`hy41_draw_hash_multipliers`).
 //  3. Hy41EngramHash document-local n-gram hashing & history truncation.
 
+#ifndef XE_HY41_DFLY_VERIFY_ONLY
+#define XE_HY41_DFLY_VERIFY_ONLY
+#endif
 #include "hy41_config.hpp"
+#include "hy41_dfly.hpp"
 #include "hy41_engram.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -175,11 +182,129 @@ static void test_engram_hash_streaming() {
     }
 }
 
+static GpuTop64Mass make_shard_top64_mass(const float* logits, int V, int vocab_offset, float temp) {
+    GpuTop64Mass gm{};
+    std::vector<int> ord((size_t)V);
+    std::iota(ord.begin(), ord.end(), 0);
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+        const float va = std::isfinite(logits[a]) ? logits[a] : -std::numeric_limits<float>::infinity();
+        const float vb = std::isfinite(logits[b]) ? logits[b] : -std::numeric_limits<float>::infinity();
+        return (va != vb) ? (va > vb) : (a < b);
+    });
+    for (int i = 0; i < GpuTop64Mass::K; ++i) {
+        if (i < V) {
+            gm.val[i] = logits[ord[(size_t)i]];
+            gm.idx[i] = vocab_offset + ord[(size_t)i];
+        } else {
+            gm.val[i] = -std::numeric_limits<float>::infinity();
+            gm.idx[i] = vocab_offset + V;
+        }
+    }
+    const float mx = gm.val[0];
+    float mass = 0.0f;
+    bool has_nan = false;
+    for (int i = 0; i < V; ++i) {
+        const float v = logits[i];
+        if (std::isnan(v)) { has_nan = true; continue; }
+        if (std::isfinite(v) && temp > 0.0f) {
+            const float d = (v - mx) / temp;
+            if (d > -30.0f) mass += std::exp(d);
+        }
+    }
+    gm.mass = mass;
+    gm.row_has_nan = has_nan;
+    return gm;
+}
+
+static void test_dfly_top64_mass_exact_parity() {
+    constexpr int V = 2048;
+    constexpr int V0 = V / 2;
+    constexpr int V1 = V - V0;
+    constexpr int K = 8;
+    constexpr int n_drafts = K - 1;
+    std::vector<float> logits((size_t)K * (size_t)V, -25.0f);
+    std::mt19937 gen(1337u);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    for (int r = 0; r < K; ++r) {
+        for (int i = 0; i < V; ++i) {
+            logits[(size_t)r * V + (size_t)i] = -12.0f + nd(gen);
+        }
+        // Sharp peaks so nucleus top_p=0.95 certifies inside top-64 on rows 0..5,
+        // and leave row 6 flat across 200 tokens to force exact single-row fallback.
+        if (r < 6) {
+            for (int j = 0; j < 8; ++j) {
+                const int idx = (r * 317 + j * 131) % V;
+                logits[(size_t)r * V + (size_t)idx] = 8.0f - 0.6f * (float)j;
+            }
+        } else {
+            for (int j = 0; j < 200; ++j) {
+                logits[(size_t)r * V + (size_t)(j * 7)] = 4.0f;
+            }
+        }
+    }
+
+    const int drafts[n_drafts] = {0, 317, 634, 951, 1268, 1585, 1902};
+    const std::set<int> eos_ids{2047};
+
+    auto run_case = [&](const SamplingParams& sp, bool expect_fallback_possible) {
+        std::vector<GpuTop64Mass> single((size_t)K);
+        std::vector<GpuTop64Mass> s0((size_t)K), s1((size_t)K);
+        for (int r = 0; r < K; ++r) {
+            const float* row = logits.data() + (size_t)r * V;
+            single[(size_t)r] = make_shard_top64_mass(row, V, 0, sp.temperature);
+            s0[(size_t)r] = make_shard_top64_mass(row, V0, 0, sp.temperature);
+            s1[(size_t)r] = make_shard_top64_mass(row + V0, V1, V0, sp.temperature);
+        }
+        auto fetch = [&](int r, std::vector<float>& out) {
+            out.assign(logits.begin() + (ptrdiff_t)((size_t)r * V),
+                       logits.begin() + (ptrdiff_t)((size_t)(r + 1) * V));
+        };
+
+        for (uint32_t seed : {42u, 101u, 999u}) {
+            Sampler ref_s(seed), s_1x(seed), s_tp2(seed);
+            const auto ref = verify_hy41_dfly_block(drafts, n_drafts, logits.data(), V,
+                                                    sp, ref_s, false, 0, 64, true, eos_ids);
+            int fb1 = 0, fb2 = 0;
+            const auto got1 = verify_hy41_dfly_from_top64_mass(
+                drafts, n_drafts, single.data(), V, nullptr, 0,
+                sp, s_1x, fetch, 0, 64, true, eos_ids, &fb1);
+            const auto got2 = verify_hy41_dfly_from_top64_mass(
+                drafts, n_drafts, s0.data(), V0, s1.data(), V1,
+                sp, s_tp2, fetch, 0, 64, true, eos_ids, &fb2);
+            assert(got1.accepted == ref.accepted && got1.bonus == ref.bonus &&
+                   got1.n_commit == ref.n_commit && got1.emitted == ref.emitted);
+            assert(got2.accepted == ref.accepted && got2.bonus == ref.bonus &&
+                   got2.n_commit == ref.n_commit && got2.emitted == ref.emitted);
+            if (!expect_fallback_possible) {
+                assert(fb1 == 0 && fb2 == 0);
+            }
+        }
+    };
+
+    // Case 1: Model-card nucleus sampling (T=1.0, top_p=0.95, top_k=0) — certified zero-fallback on peaked rows
+    {
+        SamplingParams sp;
+        sp.temperature = 1.0f;
+        sp.top_p = 0.95f;
+        sp.top_k = 0;
+        run_case(sp, true);
+    }
+    // Case 2: Model-card top_k<=64 + top_p=0.95 — strictly zero fallback
+    {
+        SamplingParams sp;
+        sp.temperature = 1.0f;
+        sp.top_p = 0.95f;
+        sp.top_k = 40;
+        run_case(sp, false);
+    }
+}
+
 int main() {
     test_config_valid();
     test_config_fail_closed();
     test_engram_pcg64_exact();
     test_engram_hash_streaming();
+    test_dfly_top64_mass_exact_parity();
     std::printf("test_hy41_cpu: ALL PASSED\n");
     return 0;
 }

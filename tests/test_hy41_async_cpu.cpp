@@ -8,7 +8,9 @@
 //  3. Hy41BcsExpertMover batched BCS1 / BCS0 / ComputeList routing & event ordering (zero host sync on wait_ccs).
 //  4. Hy41EngramPrefetch concurrent background worker (condition_variable, zero races, cancel/drain/error propagation).
 
+#include "hy41_engram.hpp"
 #include "hy41_moe_async.hpp"
+#include "qwen4_ngram_exl3_lru.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -581,6 +583,165 @@ static void test_engram_prefetch_batched_pinned_and_tp2() {
     std::printf("[PASS] Hy41EngramPrefetch batched + start_chunk_into + TP=2 shared readers (64 chunks)\n");
 }
 
+static void test_engram_store_exl3_trellis() {
+    constexpr int n_layers = 2;
+    constexpr int layer_ids[n_layers] = {1, 11};
+    constexpr int n_heads = 16;
+    constexpr int hdim = 96;
+    constexpr int K = 3;
+    constexpr size_t row_bytes = 2 + hdim * K / 8;  // 38 bytes = 19 uint16 words
+    constexpr int rows_per_head = 4;
+    constexpr int total_rows = n_heads * rows_per_head;
+
+    auto build_safetensors = [&](const std::string& codebook_meta,
+                                 std::vector<std::vector<uint8_t>>& out_raw_layers,
+                                 std::vector<std::vector<float>>& out_bias_f32) -> std::string {
+        std::vector<uint8_t> blob;
+        std::string json = "{\"__metadata__\":{\"format\":\"exl3_ngram_trellis\",\"version\":\"1\",\"K\":\"3\","
+                           "\"codebook\":\"" + codebook_meta + "\",\"row_dim\":\"96\"}";
+        auto add_tensor = [&](const std::string& name, const std::string& dtype,
+                              const std::vector<int64_t>& shape, const void* data, size_t nbytes) {
+            const size_t off0 = blob.size();
+            blob.insert(blob.end(), static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + nbytes);
+            const size_t off1 = blob.size();
+            json += ",\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+            for (size_t i = 0; i < shape.size(); ++i) {
+                if (i) json += ",";
+                json += std::to_string(shape[i]);
+            }
+            json += "],\"data_offsets\":[" + std::to_string(off0) + "," + std::to_string(off1) + "]}";
+        };
+
+        out_raw_layers.assign(n_layers, {});
+        out_bias_f32.assign(n_layers, {});
+        for (int el = 0; el < n_layers; ++el) {
+            const std::string pref =
+                "model.layers." + std::to_string(layer_ids[el]) + ".engram_layer.multi_head_embedding.embedding";
+            std::vector<uint16_t> hb_f16((size_t)n_heads * (size_t)hdim);
+            out_bias_f32[(size_t)el].resize(hb_f16.size());
+            for (int h = 0; h < n_heads; ++h) {
+                for (int d = 0; d < hdim; ++d) {
+                    const uint16_t bits = (uint16_t)(0x3800u + (((el * 31 + h * 7 + d) & 0xFF) << 2));
+                    hb_f16[(size_t)h * (size_t)hdim + (size_t)d] = bits;
+                    out_bias_f32[(size_t)el][(size_t)h * (size_t)hdim + (size_t)d] = exl3_f16_to_f32(bits);
+                }
+            }
+            std::vector<int64_t> offs(n_heads), vsz(n_heads);
+            for (int h = 0; h < n_heads; ++h) {
+                offs[(size_t)h] = (int64_t)h * rows_per_head;
+                vsz[(size_t)h] = rows_per_head;
+            }
+            out_raw_layers[(size_t)el] = make_shard_bytes((size_t)total_rows * row_bytes, (uint32_t)(7001 + el * 97));
+            // Write valid positive FP16 scales in word 0 of each row.
+            for (int r = 0; r < total_rows; ++r) {
+                const uint16_t sc = (uint16_t)(0x3400u + ((r * 13 + el * 5) & 0x3FF));
+                std::memcpy(out_raw_layers[(size_t)el].data() + (size_t)r * row_bytes, &sc, 2);
+            }
+            add_tensor(pref + ".head_bias", "F16", {n_heads, hdim}, hb_f16.data(), hb_f16.size() * 2);
+            add_tensor(pref + ".head_offsets", "I64", {n_heads}, offs.data(), offs.size() * 8);
+            add_tensor(pref + ".head_vocab_sizes", "I64", {n_heads}, vsz.data(), vsz.size() * 8);
+            add_tensor(pref + ".trellis", "I16", {total_rows, (int64_t)(row_bytes / 2)},
+                       out_raw_layers[(size_t)el].data(), out_raw_layers[(size_t)el].size());
+        }
+        json += "}";
+        std::vector<uint8_t> file_bytes(8 + json.size() + blob.size());
+        const uint64_t hlen = (uint64_t)json.size();
+        std::memcpy(file_bytes.data(), &hlen, 8);
+        std::memcpy(file_bytes.data() + 8, json.data(), json.size());
+        std::memcpy(file_bytes.data() + 8 + json.size(), blob.data(), blob.size());
+        std::string path;
+        int fd = write_temp_file(file_bytes, path);
+        ::close(fd);
+        return path;
+    };
+
+    Hy41Config cfg;
+    cfg.engram_layer_indices = {1, 11};
+    cfg.engram_max_ngram_size = 3;
+    cfg.engram_n_head_per_ngram = 8;
+    cfg.engram_n_embed_per_ngram = 768;
+
+    std::vector<std::vector<uint8_t>> raw_layers;
+    std::vector<std::vector<float>> bias_f32;
+    const std::string good_path = build_safetensors("mul1", raw_layers, bias_f32);
+    struct UnlinkGuard {
+        std::string p;
+        ~UnlinkGuard() {
+            if (!p.empty()) ::unlink(p.c_str());
+        }
+    } good_guard{good_path};
+
+    SafetensorsStore st;
+    st.open_file(good_path);
+    Hy41EngramStore store(st, cfg, 64);
+    st.close_all();
+    assert(store.is_exl3_trellis());
+    assert(store.num_layers() == n_layers);
+    assert(store.head_dim() == hdim);
+
+    // Verify fetch_all_layers across M=2 tokens, all 16 heads, 2 layers (cache miss -> decode),
+    // then repeat (100% cache hit) and verify bit-exact 0-ULP parity against scalar reference!
+    constexpr int M = 2;
+    std::vector<int64_t> rows((size_t)M * (size_t)n_layers * (size_t)n_heads);
+    for (int t = 0; t < M; ++t) {
+        for (int el = 0; el < n_layers; ++el) {
+            for (int h = 0; h < n_heads; ++h) {
+                rows[((size_t)t * (size_t)n_layers + (size_t)el) * (size_t)n_heads + (size_t)h] =
+                    (int64_t)h * rows_per_head + ((t + el + h) % rows_per_head);
+            }
+        }
+    }
+    std::vector<uint16_t> out0((size_t)M * (size_t)n_heads * (size_t)hdim, 0xBEEF);
+    std::vector<uint16_t> out1((size_t)M * (size_t)n_heads * (size_t)hdim, 0xBEEF);
+    uint16_t* dsts[2] = {out0.data(), out1.data()};
+    store.fetch_all_layers(M, n_heads, rows.data(), dsts, 0, n_layers);
+    assert(store.cache_misses() > 0);
+    const uint64_t hits_before = store.cache_hits();
+    std::vector<uint16_t> out0_hit(out0.size(), 0);
+    std::vector<uint16_t> out1_hit(out1.size(), 0);
+    uint16_t* dsts_hit[2] = {out0_hit.data(), out1_hit.data()};
+    store.fetch_all_layers(M, n_heads, rows.data(), dsts_hit, 0, n_layers);
+    assert(store.cache_hits() == hits_before + (uint64_t)(M * n_layers * n_heads));
+    assert(out0 == out0_hit && out1 == out1_hit);
+
+    for (int el = 0; el < n_layers; ++el) {
+        const uint16_t* got_base = (el == 0) ? out0.data() : out1.data();
+        for (int t = 0; t < M; ++t) {
+            for (int h = 0; h < n_heads; ++h) {
+                const int64_t r = rows[((size_t)t * (size_t)n_layers + (size_t)el) * (size_t)n_heads + (size_t)h];
+                uint16_t ref[hdim];
+                exl3_ngram_decode_raw_scalar(raw_layers[(size_t)el].data() + (size_t)r * row_bytes, hdim, K,
+                                             bias_f32[(size_t)el].data() + (size_t)h * (size_t)hdim, ref);
+                const uint16_t* got = got_base + ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)hdim;
+                assert(std::memcmp(got, ref, sizeof(ref)) == 0);
+            }
+        }
+    }
+
+    // Out-of-range row must zero full out_row_bytes (192 B), not disk row_bytes (38 B).
+    std::vector<uint16_t> oob(hdim, 0xABCD);
+    const int64_t bad_r = total_rows + 5;
+    store.fetch_rows(0, &bad_r, 1, oob.data());
+    for (uint16_t v : oob) assert(v == 0);
+
+    // Fail-closed rejection on unsupported codebook ("mcg").
+    std::vector<std::vector<uint8_t>> dummy_raw;
+    std::vector<std::vector<float>> dummy_bias;
+    const std::string bad_path = build_safetensors("mcg", dummy_raw, dummy_bias);
+    UnlinkGuard bad_guard{bad_path};
+    SafetensorsStore bad_st;
+    bad_st.open_file(bad_path);
+    bool rejected = false;
+    try {
+        Hy41EngramStore bad_store(bad_st, cfg, 16);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    bad_st.close_all();
+    assert(rejected);
+    std::printf("[PASS] Hy41EngramStore EXL3 exl3_ngram_trellis (0-ULP scalar parity, cache hit/miss, OOB zero, fail-closed)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -588,6 +749,7 @@ int main() {
     test_bcs_expert_mover();
     test_engram_prefetch_worker();
     test_engram_prefetch_batched_pinned_and_tp2();
+    test_engram_store_exl3_trellis();
     std::printf("ALL HY4.1 ASYNC CPU TESTS PASSED\n");
     return 0;
 }
