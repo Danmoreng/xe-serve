@@ -250,7 +250,7 @@ public:
             sk = exl3_dec_sk_load(rt, mod_exl3_128);
             if (load_dp_strip && exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"))) {
                 const bool dense_auto_i8 = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
-                sk.prefill = exl3_dp_load_kernels(rt, kernel_dir, dense_auto_i8, dense_in_f16, dense_in_i8, false);
+                sk.prefill = exl3_dp_load_kernels(rt, kernel_dir, dense_auto_i8, dense_in_f16, dense_in_i8);
                 exl3_dp_attach_decode128_prep(rt, sk.prefill, mod_exl3_128);
                 sk.strip = rt.alloc_device(exl3_dp_scratch_bytes(), 64);
             }

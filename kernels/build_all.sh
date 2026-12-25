@@ -129,11 +129,11 @@ TARGETS = [
          "q4df_gconv_post_add_rmsnorm_inj_bf16",
          "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_", "q4df_i8_lm_head_inplace_",
      )),
-    # Loaded only for the drafter XMX/W4 switches (14 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64 + 3 opt-in XeDraft-v2 head kernels);
+    # Loaded only for the drafter XMX/W4 switches (12 = 9 + 3 opt-in XeDraft-v2 head kernels);
     # install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     14, False, ("q4df_", "xedraft_v2_head_")),
+     12, False, ("q4df_", "xedraft_v2_head_")),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      14, True, None),
@@ -285,25 +285,23 @@ TARGETS = [
     # 94 = 92 + 2 (exl3_mul1_moe_dec_slab_b6_ha256, exl3_mul1_moe_dec_slab_b7_ha256).
     # 95 = 94 + 1 (exl3_mul1_moe_dec_slab_b6_ha256_fast).
     # 98 = 95 + 3 (exl3_mul1_moe_dec_slab_{b4,b5,b7}_ha256_fast).
-    # 102 = 98 + 4 (128-GRF W4A4 H128 prep twins: actq_i4_g256, silu_mul_actq_i4_g256{,_gu}, actq_i4_row).
-    # 106 = 102 + 4 (exl3_quad_rot_asum_mwg + exl3_quad_dec_b{6,8,10}).
+    # 102 = 98 + 4 (exl3_quad_rot_asum_mwg + exl3_quad_dec_b{6,8,10}).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     106, False, (
+     102, False, (
          "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 36 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
-    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
-    #    + INT8 row pure-int32 GEMM + FP16 GEMM + INT4 g64 actq + INT4 K=64 DPAS GEMM
-    # 45 = 36 baseline + 9 Wave-2 734 TOPS INT4xINT4 K=64 (Local=512: row/g256/g512 actq, fused SwiGLU actq, GEMM).
-    # 47 = 45 + 2 separate-buffer fused SwiGLU+H128+INT4 K=64 prep kernels (exl3_dp_silu_mul_actq_i4_g256, _g512) for Muse.
+    # 28 = 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16) + 6 INT8 slab strip dequant (b4..b10)
+    #    + INT8 g128 GEMM + INT8 g128 grouped GEMM + FP16 GEMM
+    #    + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
+    #    + INT8 row pure-int32 GEMM
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     47, True, None),
+     28, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
@@ -350,7 +348,7 @@ TARGETS = [
     # Optional XeDraft-v2 L2-resident 16K INT4 g128 shortlist draft head (kernels/xedraft_v2_l2_head.cl): pure 128-GRF, 0-spill gated.
     ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     6, True, None),
+     5, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

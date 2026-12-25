@@ -3553,7 +3553,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_i8_gemm_s8s8_   = l0_.try_get_kernel(mod_q4_, "qwen4_i8_gemm_s8s8_32x32");
     {
         const PrefillPrecision pp = parse_prefill_precision(std::getenv("XE_PREFILL_PRECISION"));
-        use_int8_bf16_prefill_ = (pp == PrefillPrecision::Int8 || pp == PrefillPrecision::Int4) &&
+        use_int8_bf16_prefill_ = (pp == PrefillPrecision::Int8) &&
                                  k_bf16_actq_i8_ != nullptr && k_bf16_w_strip_i8_ != nullptr &&
                                  k_i8_gemm_s8s8_ != nullptr;
     }
@@ -4035,10 +4035,8 @@ void Qwen4Engine::load_exl3_kernels() {
     if (exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"))) {
         const bool dense_auto_i8 = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
         exl3_sk_.prefill = exl3_dp_load_kernels(l0_, kernel_dir_,
-                                                 dense_auto_i8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 ||
-                                                     exl3_prefill_dtype_ == Exl3PrefillDtype::Int4,
-                                                 k_exl3_in_f16_, k_exl3_in_i8_,
-                                                 exl3_prefill_dtype_ == Exl3PrefillDtype::Int4);
+                                                 dense_auto_i8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int8,
+                                                 k_exl3_in_f16_, k_exl3_in_i8_);
         exl3_dp_attach_decode128_prep(l0_, exl3_sk_.prefill, mod_exl3_128_);
         exl3_sk_.strip = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
     }
@@ -7682,8 +7680,8 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
         }
         if (!use_dec && exl3_sk_.prefill.ready()) {
             static const bool dense_auto_i8 = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
-            const auto path = exl3_dp_choose_opt(exl3_prefill_dtype_, dense_auto_i8, exl3_sk_.prefill.int4_enabled,
-                                                 part.bits2, M, part.N, part.K);
+            const auto path = exl3_dp_choose(exl3_prefill_dtype_, dense_auto_i8,
+                                             part.bits2, M, part.N, part.K);
             if (path != Exl3DpPath::Legacy) {
                 const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
                 exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, path,
@@ -13687,7 +13685,7 @@ bool Qwen4Engine::try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* 
     }();
     if (no_cache_i8u8 || no_i8u8_gen || no_i8u8_gu || no_i8u8_dn || use_t32 || no_fused_pre ||
         exl3_prefill_dtype_ == Exl3PrefillDtype::Fp16 || rows <= 0 || nt <= 0 ||
-        (!all_f16 && exl3_prefill_dtype_ != Exl3PrefillDtype::Int8 && exl3_prefill_dtype_ != Exl3PrefillDtype::Int4)) {
+        (!all_f16 && exl3_prefill_dtype_ != Exl3PrefillDtype::Int8)) {
         return false;
     }
     const int layer_idx = (!layers_.empty() && &lw >= layers_.data() && &lw < layers_.data() + layers_.size())
