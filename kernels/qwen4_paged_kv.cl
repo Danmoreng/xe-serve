@@ -16,6 +16,7 @@
 // For single-slot prefill/decode launches, pass tbl_stride = 0 and slot_blk_ptrs = slot's row.
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
 
 inline float pg_bf16_to_f32(ushort b) { return as_float(((uint)b) << 16); }
 inline ushort pg_f32_to_bf16(float f) {
@@ -614,6 +615,19 @@ kernel void qwen4_pg_idx_score_xmx(
 //    Exact same arithmetic & reduction order as qwen4_ms_attn_gqa_i8_d256_s1.
 //    Grid: (num_splits, Hkv, M), Local: (gqa * 16, 1, 1)
 // -------------------------------------------------------------------------
+// block_read2 returns uint[lane] and uint[lane+16], not contiguous char8[lane] bytes.
+inline char8 q4_i8_char8_from_br2(uint2 packed, int lane) {
+    const uint i0 = (uint)(lane & 7) * 2u;
+    const uint i1 = i0 + 1u;
+    const uint s0a = intel_sub_group_shuffle(packed.s0, i0);
+    const uint s0b = intel_sub_group_shuffle(packed.s0, i1);
+    const uint s1a = intel_sub_group_shuffle(packed.s1, i0);
+    const uint s1b = intel_sub_group_shuffle(packed.s1, i1);
+    const uint lo = lane < 8 ? s0a : s1a;
+    const uint hi = lane < 8 ? s0b : s1b;
+    return as_char8((uint2)(lo, hi));
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_pg_attn_gqa_i8_d256_s1(
     global const ushort* restrict q_in,      // [M, Hq, D] BF16
@@ -685,12 +699,12 @@ kernel void qwen4_pg_attn_gqa_i8_d256_s1(
     for (int t = s0; t < s1; ++t) {
         global const uchar* base = (global const uchar*)(ulong)row_blks[t >> 10];
         const long in_b = (long)(t & 1023) * Hkv + hkv;
-        global const char8* kptr = (global const char8*)(base + in_b * 256);
-        global const char8* vptr = (global const char8*)(base + v_off + in_b * 256);
-        const char8 k0_c = kptr[lane];
-        const char8 k1_c = kptr[16 + lane];
-        const char8 v0_c = vptr[lane];
-        const char8 v1_c = vptr[16 + lane];
+        global const uint* kbase = (global const uint*)(base + in_b * 256);
+        global const uint* vbase = (global const uint*)(base + v_off + in_b * 256);
+        const char8 k0_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(kbase), lane);
+        const char8 k1_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(kbase + 32), lane);
+        const char8 v0_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(vbase), lane);
+        const char8 v1_c = q4_i8_char8_from_br2(intel_sub_group_block_read2(vbase + 32), lane);
         const float ks = ((global const float*)(base + ks_off))[in_b];
         const float vs = ((global const float*)(base + vs_off))[in_b];
         const float8 kf0 = convert_float8(k0_c);

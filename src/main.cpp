@@ -36,6 +36,7 @@
 #include "llama_model.hpp"
 #include "lfm3_model.hpp"
 #include "lfm3_dflash2.hpp"
+#include "hy41_model.hpp"
 #include "nc_dflash_layout.hpp"
 #include "mem_summary.hpp"
 #include "quickstart_advisor.hpp"
@@ -304,7 +305,8 @@ static xe2::SamplingParams load_model_card_sampling(const std::string& model_dir
     if (do_sample) {
         sp.temperature = j.has("temperature") ? (float)j.at("temperature").as_double() : 1.0f;
         sp.top_p = j.has("top_p") ? (float)j.at("top_p").as_double() : 1.0f;
-        sp.top_k = j.has("top_k") ? (int)j.at("top_k").as_int() : 0;
+        const int gc_top_k = j.has("top_k") ? (int)j.at("top_k").as_int() : 0;
+        sp.top_k = (gc_top_k < 0) ? 0 : gc_top_k;  // HF generation_config uses -1 for disabled
     } else {
         sp.temperature = 0.0f;
     }
@@ -432,6 +434,21 @@ static bool prefill_aborted(const SessionIO& io, int pos, int n_prompt,
     if (io.stats) io.stats->prefill_tokens = pos - cached_tokens;
     if (!io.quiet) xe2::core::xe_print_prefill_aborted(pos, n_prompt);
     return true;
+}
+
+// Drain any in-flight Qwen4 prefix snapshot before the next request can overwrite KV, then drop live
+// reuse of the cancelled prompt. Completed chunk snapshots may still be stored; a torn D2H is not.
+template <typename EngineT>
+static void q4_abort_prefill_cleanup(EngineT& engine, xe2::Q4LiveSlotState* live_state) {
+    if constexpr (requires { engine.flush_async_prefix_entry(); }) {
+        try {
+            engine.flush_async_prefix_entry();
+        } catch (...) {
+            if constexpr (requires { engine.cancel_async_prefix_entry(); })
+                engine.cancel_async_prefix_entry();
+        }
+    }
+    if (live_state) live_state->invalidate();
 }
 
 using SimpleLivePrefixState = xe2::core::LivePrefixState;
@@ -2480,6 +2497,134 @@ struct Lfm3LivePrefixGuard {
         if (live && !keep) live->clear();
     }
 };
+
+static int run_hy41_session(xe2::Hy41Pipeline& engine,
+                            const std::vector<int32_t>& prompt,
+                            int max_tokens, bool stop_on_eos,
+                            const std::set<int32_t>& eos_ids,
+                            const xe2::SamplingParams& sp,
+                            const std::string& dump_logits_path,
+                            SessionIO& io) {
+    if (prompt.empty() || (int)prompt.size() >= engine.max_seq()) {
+        throw std::runtime_error("hy_v4_flash: prompt must be 1.." + std::to_string(engine.max_seq() - 1) + " tokens");
+    }
+    engine.reset();
+    xe2::Sampler sampler(sp, prompt);
+    std::vector<float> logits;
+    std::vector<float>* lp = dump_logits_path.empty() ? nullptr : &logits;
+
+    auto t0 = std::chrono::steady_clock::now();
+    int32_t next_tok = engine.prefill(prompt.data(), (int)prompt.size(), sp, sampler, true, lp);
+    auto t1 = std::chrono::steady_clock::now();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (!dump_logits_path.empty() && !logits.empty()) {
+        std::ofstream lf(dump_logits_path, std::ios::binary);
+        lf.write(reinterpret_cast<const char*>(logits.data()), (std::streamsize)(logits.size() * sizeof(float)));
+    }
+
+    const bool use_dfly = engine.has_dfly() && !io.structured && !sp.reports_logprobs() &&
+                          !xe2::env_flag_on("XE_HY41_NO_DFLY");
+    const bool is_greedy = (sp.temperature <= 0.0f);
+    int gen = 0;
+    uint64_t dfly_proposed = 0, dfly_accepted = 0, dfly_steps = 0;
+    std::vector<float> verify_logits;
+    std::vector<int32_t> block_tokens;
+
+    auto td0 = std::chrono::steady_clock::now();
+    while (gen < max_tokens && engine.pos() < engine.max_seq()) {
+        if (stop_on_eos && eos_ids.count(next_tok)) break;
+        if (io.should_abort()) break;
+        ++gen;
+        if (io.on_token && !io.on_token(next_tok, nullptr)) break;
+        if (gen >= max_tokens || engine.pos() >= engine.max_seq()) break;
+
+        if (use_dfly && engine.dfly() && !engine.dfly()->backoff().blocked() &&
+            engine.pos() + engine.dfly()->block_size() <= engine.max_seq()) {
+            const int start_pos = engine.pos();
+            auto drafts = engine.propose_dfly(next_tok);
+            const int n_drafts = (int)drafts.size();
+            if (n_drafts > 0) {
+                block_tokens.clear();
+                block_tokens.push_back(next_tok);
+                for (int32_t d : drafts) block_tokens.push_back(d);
+                const int K = (int)block_tokens.size();
+                const bool use_gpu_sampled_verify =
+                    !is_greedy && !xe2::env_flag_on("XE_HY41_NO_GPU_SAMPLED_VERIFY") &&
+                    ((sp.uses_gpu_topk() && sp.suppressed_token_id < 0) || xe2::Sampler::nucleus_from_topk_ok(sp));
+                xe2::Hy41DflyVerifyResult vr;
+                if (is_greedy && !sp.has_penalties() && sp.suppressed_token_id < 0) {
+                    vr = engine.verify_block_greedy_gpu(block_tokens.data(), K, gen, max_tokens, stop_on_eos, eos_ids);
+                } else if (use_gpu_sampled_verify) {
+                    vr = engine.verify_block_sampled_gpu(block_tokens.data(), K, sp, sampler,
+                                                         gen, max_tokens, stop_on_eos, eos_ids);
+                } else {
+                    engine.verify_block(block_tokens.data(), K, verify_logits);
+                    vr = xe2::verify_hy41_dfly_block(
+                        drafts.data(), n_drafts, verify_logits.data(), engine.config().vocab_size,
+                        sp, sampler, is_greedy, gen, max_tokens, stop_on_eos, eos_ids);
+                }
+                dfly_proposed += (uint64_t)n_drafts;
+                dfly_accepted += (uint64_t)vr.accepted;
+                ++dfly_steps;
+                engine.dfly()->backoff().on_round(n_drafts, vr.accepted);
+
+                if (vr.n_commit <= 0) {
+                    engine.rollback_to(start_pos, -1);
+                    break;
+                }
+                engine.rollback_to(start_pos + vr.n_commit, vr.n_commit - 1);
+
+                // Emit accepted drafts [0..vr.accepted-1], then set next_tok = vr.bonus for next loop head
+                bool stopped = false;
+                for (int i = 0; i < vr.accepted; ++i) {
+                    const int32_t tok = drafts[(size_t)i];
+                    if (stop_on_eos && eos_ids.count(tok)) { stopped = true; break; }
+                    if (io.should_abort()) { stopped = true; break; }
+                    ++gen;
+                    if (io.on_token && !io.on_token(tok, nullptr)) { stopped = true; break; }
+                    if (gen >= max_tokens) { stopped = true; break; }
+                }
+                if (stopped) break;
+                next_tok = vr.bonus;
+                continue;
+            }
+        } else if (use_dfly && engine.dfly() && engine.dfly()->backoff().blocked()) {
+            engine.dfly()->backoff().tick();
+        }
+        next_tok = engine.decode_step(next_tok, sp, sampler, nullptr);
+    }
+    auto td1 = std::chrono::steady_clock::now();
+    const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    if (io.stats) {
+        io.stats->prompt_tokens = (int)prompt.size();
+        io.stats->prefill_tokens = (int)prompt.size();
+        io.stats->completion_tokens = gen;
+        io.stats->prefill_ms = prefill_ms;
+        io.stats->decode_ms = decode_ms;
+    } else if (!io.quiet) {
+        if (dfly_steps > 0) {
+            std::fprintf(stderr,
+                         "\n[Hy4.1] prompt=%zu (%.1f tok/s) gen=%d (%.2f tok/s) | dfly acc=%llu/%llu (%.1f%%, %.2f tok/step) | moe vram=%llu ram=%llu nvme=%llu\n",
+                         prompt.size(), prefill_ms > 0 ? prompt.size() * 1000.0 / prefill_ms : 0.0,
+                         gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
+                         (unsigned long long)dfly_accepted, (unsigned long long)dfly_proposed,
+                         dfly_proposed > 0 ? 100.0 * (double)dfly_accepted / (double)dfly_proposed : 0.0,
+                         (double)(dfly_accepted + dfly_steps) / (double)dfly_steps,
+                         (unsigned long long)engine.moe_vram_hits(),
+                         (unsigned long long)engine.moe_ram_hits(),
+                         (unsigned long long)engine.moe_nvme_reads());
+        } else {
+            std::fprintf(stderr, "\n[Hy4.1] prompt=%zu (%.1f tok/s) gen=%d (%.2f tok/s) | moe vram=%llu ram=%llu nvme=%llu\n",
+                         prompt.size(), prefill_ms > 0 ? prompt.size() * 1000.0 / prefill_ms : 0.0,
+                         gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
+                         (unsigned long long)engine.moe_vram_hits(),
+                         (unsigned long long)engine.moe_ram_hits(),
+                         (unsigned long long)engine.moe_nvme_reads());
+        }
+    }
+    return 0;
+}
 
 static int run_lfm3_session(xe2::Lfm3Engine& engine,
                             xe2::Lfm3DFlash2Drafter* drafter,
@@ -6008,6 +6153,7 @@ static int run_qwen4_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    q4_abort_prefill_cleanup(engine, nullptr);  // drain a prior cancelled capture before restore/reset
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys, engine.gdn_state_dtype()) : 0;
         const bool paged_kv = xe2::q4_engine_paged_kv(engine);
@@ -6116,7 +6262,10 @@ static int run_qwen4_session(EngineT& engine,
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens, image_keys);
     const bool pc_snapshots_active = pc_on && (prefix_cache->max_bytes() > 0);
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            q4_abort_prefill_cleanup(engine, live_state);
+            return 0;
+        }
         if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_snapshots_active) {
             const int lm_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
             const bool lm_want_lm = !use_mtp;
@@ -6131,7 +6280,10 @@ static int run_qwen4_session(EngineT& engine,
                                                      io.abort_probe, /*feed_mtp=*/use_mtp)
                 : 0;
             if (lm_done > 0) pos += lm_done;
-            if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+            if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+                q4_abort_prefill_cleanup(engine, live_state);
+                return 0;
+            }
             if (lm_done > 0) {
                 if (pos < n_prompt) continue;
                 if (!dump_logits_path.empty()) {
@@ -6188,6 +6340,7 @@ static int run_qwen4_session(EngineT& engine,
                         io.abort_probe, /*feed_mtp=*/use_mtp);
                     if (pp_done < 0) {
                         prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens);
+                        q4_abort_prefill_cleanup(engine, live_state);
                         return 0;
                     }
                     if (pp_done > 0) {
@@ -7013,6 +7166,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    q4_abort_prefill_cleanup(engine, nullptr);  // drain a prior cancelled capture before restore/reset
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true, image_keys, engine.gdn_state_dtype()) : 0;
         auto snap = prefix_cache->find_best(prompt, false, true,
@@ -7126,7 +7280,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         df.ingest_context(p.pos0, p.n, p.r0, async_ok && defer);
     };
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            q4_abort_prefill_cleanup(engine, live_state);
+            return 0;
+        }
         int chunk = (plan.system_len > 0)
             ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
             : checkpoint.chunk_size(pos, prefill_chunk);
@@ -11627,6 +11784,7 @@ static int run_main(int argc, char** original_argv) {
     const bool glm5_type = (model_type == "glm5_next" || model_type == "glm5_next_text");
     const bool nemochonk_type = (model_type == "nemochonk");
     const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
+    const bool hy41_type = (model_type == "hy_v4_flash");
     // XE_GLM5_EP: GLM-5.3's env alias for --ep (XE_DSV41_EP still accepted; --ep flag wins over both).
     if (glm5_type && ep_arg.empty()) {
         const char* ge = std::getenv("XE_GLM5_EP");
@@ -11663,8 +11821,8 @@ static int run_main(int argc, char** original_argv) {
         }
         (void)xe2::dsv41_ep_validate(ep_size, pp_auto ? 2 : pp_size, tp_size, ep_nd, ep_explicit);
     }
-    if (!dsv41_type && !glm5_type && !nemochonk_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
-        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1/GLM-5.3/NemoChonk only (got model_type=" + model_type + ")");
+    if (!dsv41_type && !glm5_type && !nemochonk_type && !hy41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
+        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1/GLM-5.3/NemoChonk/Hy4.1 only (got model_type=" + model_type + ")");
     }
     if ((glm5_type || nemochonk_type) && (!engram_dirs.empty() || engram_format_arg != "auto" || moe_cache_bias > 0.0f)) {
         throw std::runtime_error("--engram-dir / --engram-format / --moe-cache-bias are DeepSeek-V4.1 only");
@@ -11976,8 +12134,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_cache.enabled) throw std::runtime_error("--moe-kv-lend needs --moe-cache-slots <N|auto>: it sizes the expert cache");
     }
     if (!moe_cache.hot_profile.empty()) {
-        if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type) {
-            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk only (got model_type=" + model_type + ")");
+        if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type && !hy41_type) {
+            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk / Hy4.1 only (got model_type=" + model_type + ")");
         }
         if (qwen4_moe_type && !moe_cache.enabled) {
             throw std::runtime_error("--moe-hot-profile on Qwen4 MoE needs --moe-cache-slots <N|auto>");
@@ -11990,8 +12148,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_host_arg.empty() && moe_host_arg != "auto") {
             throw std::runtime_error("--moe-host-gb is Qwen4 MoE only; Gemma-4 does not use the Qwen4 host expert tier");
         }
-    } else if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type && moe_cache.host_gb >= 0.0) {
-        throw std::runtime_error("--moe-host-gb is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk only (got model_type=" + model_type + ")");
+    } else if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type && !hy41_type && moe_cache.host_gb >= 0.0) {
+        throw std::runtime_error("--moe-host-gb is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk / Hy4.1 only (got model_type=" + model_type + ")");
     }
     const bool dense_batch = max_concurrent > 1 && xe2::dense_batch_model(model_type);
     if (dense_batch) {
@@ -12092,7 +12250,7 @@ static int run_main(int argc, char** original_argv) {
     if (muse_glimmer_type && prefill_chunk > 4096) {
         throw std::runtime_error("--prefill-chunk must be in 0..4096 on muse_glimmer (got " + std::to_string(prefill_chunk) + ")");
     }
-    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && !muse_glimmer_type &&
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && !muse_glimmer_type && !hy41_type &&
         model_type != "nemotron_h" && model_type != "inkling2_loop" && model_type != "lfm3" && prefill_chunk > 128) {
         // Gemma-4, Llama/Qwen3 and LFM3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3/LFM3 up to 2048).
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk, muse_glimmer and lfm3");
@@ -12729,7 +12887,7 @@ static int run_main(int argc, char** original_argv) {
         pp_size = plan.pp();
         if (plan.moe_cache) moe_cache.enabled = true;   // slots stay auto (0) and --moe-host-gb stays auto unless the user set them
         selected = plan.devices;
-        if (pp_size > 1) {
+        if (pp_size > 1 && !hy41_type) {
             pp_split_arg = xe2::topology_ids(std::vector<int>(plan.bounds.begin() + 1, plan.bounds.end() - 1));
         }
         auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
@@ -13899,7 +14057,7 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     };
 
-    if (tp_size > 1) {
+    if (tp_size > 1 && !hy41_type) {
         if (!qwen4_full_type && !qwen3_hybrid_type) {
             std::fprintf(stderr, "Error: --tp > 1 is currently supported on qwen4_moe and qwen3_5 (got %s)\n", model_type.c_str());
             return 1;
@@ -14012,7 +14170,7 @@ static int run_main(int argc, char** original_argv) {
         return serve_qwen4_group(ep_engine, chunk, "EP", ep_size);
     }
 
-    if (pp_size > 1) {
+    if (pp_size > 1 && !hy41_type) {
         if (!qwen4_moe_type) {
             std::fprintf(stderr, "Error: --pp > 1 is currently supported on Qwen4 MoE model types (got %s)\n", model_type.c_str());
             return 1;
@@ -14739,6 +14897,60 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     }
 
+
+    if (model_type == "hy_v4_flash") {
+        if (max_concurrent != 1 || (tp_size != 1 && tp_size != 2) || suffix_k > 0 || mtp_k > 0 || want_loop) {
+            throw std::runtime_error("Hy4.1-flash supports 1x GPU, --tp 2, or --pp N|auto (no --loop/--max-concurrent > 1 yet)");
+        }
+        xe2::Hy41Options hopt;
+        hopt.max_seq = max_seq;
+        hopt.prefill_chunk = (prefill_chunk > 0) ? prefill_chunk : 2048;
+        hopt.moe_host_gb = moe_host_off ? 0.0 : moe_cache.host_gb;
+        hopt.expert_vram_slots = expert_vram_slots;
+        hopt.moe_hot_profile = moe_cache.hot_profile;
+        hopt.disable_engram = xe2::env_flag_on("XE_HY41_NO_ENGRAM");
+        hopt.int8_dense = !xe2::env_flag_on("XE_HY41_BF16_DENSE");
+        hopt.prewarm_experts = !xe2::env_flag_on("XE_HY41_NO_PREWARM");
+        hopt.enable_dfly = !xe2::env_flag_on("XE_HY41_NO_DFLY");
+        hopt.no_graph = no_graph;
+        hopt.greedy = (sp.temperature <= 0.0f);
+
+        std::vector<std::unique_ptr<xe2::L0Runtime>> extra_rts;
+        std::vector<xe2::L0Runtime*> rts;
+        rts.push_back(&l0);
+        const bool use_tp = (tp_size == 2);
+        const int want_gpus = use_tp ? 2 : (pp_auto ? (int)selected.size() : std::max(1, pp_size));
+        if (want_gpus > 1) {
+            if ((int)selected.size() < want_gpus) {
+                throw std::runtime_error("Hy4.1-flash needs at least " + std::to_string(want_gpus) + " visible GPUs");
+            }
+            for (int i = 1; i < want_gpus; ++i) {
+                auto rt = std::make_unique<xe2::L0Runtime>(selected[(size_t)i]);
+                rts.push_back(rt.get());
+                extra_rts.push_back(std::move(rt));
+            }
+        }
+        xe2::Hy41Pipeline engine(rts, model_dir, kernel_dir, hopt, use_tp);
+        if (serve_mode) {
+            auto hcfg = make_http_cfg(engine.max_seq());
+            hcfg.prefix_cache = false;
+            hcfg.drafter = engine.has_dfly() ? "dfly2.1" : "none";
+            hcfg.thinking_budget_enforced = false;
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                run_hy41_session(engine, req.prompt_ids, req.max_tokens, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                engine.save_hot_profile();
+                return st;
+            });
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_hy41_session(engine, prompt, max_tokens, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+        engine.save_hot_profile();
+        finish_cli_io(dec);
+        return rc;
+    }
 
     if (model_type == "lfm3") {
         if (kv_dtype_str != "bf16" || kv_quant_explicit) {
