@@ -1185,6 +1185,18 @@ kernel void mg_attn_sigmoid_gate_strided_bf16(
 // 11-12. Fused QK-Norm + Optional Half-Split RoPE + KV Cache Store (BF16 & QAT fractional_q4 gs=32)
 // ============================================================================================================
 
+// Initialize the meta kernels' table once with the same device pow as prefill and
+// continuous batching. Host powf can differ by an ulp before position scaling.
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_rope_inv_freq(
+    global float* restrict inv_freq, const float rope_theta, const int D
+) {
+    const int i = (int)get_global_id(0);
+    if (i < D / 2)
+        inv_freq[i] = pow(rope_theta, -(float)(2 * i) / (float)D);
+}
+
 // 11. Fused weightless QK-norm (Q * qk_scale, K) + optional half-split RoPE + BF16 KV store at (pos0+m)%ring_cap.
 // Grid: (H_q + H_kv, M, 1), Local: (64, 1, 1)
 __attribute__((reqd_work_group_size(64, 1, 1)))

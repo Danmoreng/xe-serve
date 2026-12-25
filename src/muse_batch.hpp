@@ -33,6 +33,63 @@ inline int prefill_rows(int limit, int pos, int remaining, bool decoding) {
         return 2048;
     return rows;
 }
+// A live turn contains decode rows. Short replies can also be replayed with
+// the same projections (EXL3 switches after 16 rows) and split-KV attention.
+// For long replies, restore before the turn and run bulk prefill instead of
+// replaying thousands of rows through decode kernels.
+struct PrefillPlan {
+    LineageBreakpoints bp{};
+    vector<int> ends;
+    vector<pair<int, int>> bulk_replies;
+
+    bool can_resume(int len) const {
+        for (auto [start, end] : bulk_replies)
+            if (start < len && len <= end) return false;
+        return true;
+    }
+    bool checkpoint(int pos) const {
+        return pos > 0 && (pos == bp.system_pos || pos == bp.history_think_pos || pos == bp.pre_think_pos);
+    }
+    int next_checkpoint(int pos) const {
+        for (int end : {bp.system_pos, bp.history_think_pos, bp.pre_think_pos})
+            if (end > pos) return end;
+        return 0;
+    }
+};
+inline PrefillPlan plan_prefill(const vector<int>& ids, int system, int start_id, int assistant_id) {
+    PrefillPlan plan;
+    plan.bp = plan_lineage_breakpoints(ids, 0, system, start_id, /*allow_checkpoints=*/true);
+    const int n = int(ids.size());
+    if (assistant_id >= 0 && start_id >= 0) {
+        for (int i = 0; i + 1 < n; ) {
+            if (ids[i] != start_id || ids[i + 1] != assistant_id) {
+                ++i;
+                continue;
+            }
+            // Reasoning, commentary, tool calls and the final reply can all
+            // belong to one generation. A hit in the last part includes the rest.
+            const int start = i;
+            if (start > 0) plan.ends.push_back(start);
+            ++i;
+            while (i < n && (ids[i] != start_id || (i + 1 < n && ids[i + 1] == assistant_id))) ++i;
+            constexpr int max_replay = 128; // bound the cost to eight decode-sized chunks
+            if (i - start > max_replay) {
+                plan.bulk_replies.emplace_back(start, i);
+            } else {
+                for (int p = start + 16; p < i; p += 16) plan.ends.push_back(p);
+            }
+            if (i < n) plan.ends.push_back(i);
+        }
+    }
+    // Explicit cache_control may put the system boundary after earlier replies.
+    const auto& bp = plan.bp;
+    for (int end : {bp.system_pos, bp.history_think_pos, bp.pre_think_pos}) {
+        if (end <= 0) continue;
+        auto at = lower_bound(plan.ends.begin(), plan.ends.end(), end);
+        if (at == plan.ends.end() || *at != end) plan.ends.insert(at, end);
+    }
+    return plan;
+}
 struct Job {
     const GenerateRequest &req;
     mutex output_mu;
@@ -140,8 +197,10 @@ struct Job {
     bool started = false;
     bool pc_checked = false;
     bool pc_active = false;
+    bool save_checkpoints = false;
+    int segment_start = 0;
     bool prefill_done = false;
-    LineageBreakpoints bp{};
+    PrefillPlan plan;
     vector<int> committed_tokens;
     bool encoding() const { return req.muse_vision && req.muse_vision->pending(); }
     // Hint for scheduling only. The prefix cache still validates the actual restore.
@@ -221,6 +280,7 @@ struct PrefixCacheOptions {
     bool enabled = false;
     uint64_t total_budget_bytes = 0; // total host-RAM checkpoint budget across all slots
     int think_open_id = -1;
+    int assistant_id = -1;
 };
 // The caller owns the server lifetime. All HTTP workers finish before serve returns.
 template<class Device, class Serve, class Events = NoEvents>
@@ -413,13 +473,16 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     } else {
                         if (!j.pc_checked) {
                             j.pc_checked = true;
+                            j.plan = plan_prefill(r.prompt_ids, r.system_prefix_tokens,
+                                                  pc_opt.think_open_id, pc_opt.assistant_id);
                             if (!r.images.empty()) {
                                 slot_pc[(size_t)pre].invalidate_all();
                                 if (lineage_pc) model.reset_slot_kv(pre);
                                 j.pc_active = false;
                             } else if (lineage_pc) {
                                 Model::StagePrefixSnap snap;
-                                auto m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap);
+                                auto m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap,
+                                    [&](int len) { return j.plan.can_resume(len); });
                                 if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live &&
                                     m.matched_len == model.slot_pos(pre)) {
                                     j.pos = m.matched_len;
@@ -438,27 +501,17 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 j.pc_active = true;
                                 j.stats.cached_tokens = j.pos;
                                 report_cache_read_tokens(r, j.pos);
-                                j.bp = plan_lineage_breakpoints(
-                                    r.prompt_ids, j.pos, r.system_prefix_tokens, pc_opt.think_open_id,
-                                    slot_pc[(size_t)pre].max_bytes() > 0);
                             }
+                            j.save_checkpoints = j.pc_active && slot_pc[(size_t)pre].max_bytes() > 0;
+                            j.segment_start = j.pos;
                         }
-                        const int limit = model.chunk_limit();
-                        n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
-                        int next_bp = 0;
-                        if (j.pc_active) {
-                            if (j.bp.system_pos > j.pos && j.bp.system_pos <= j.pos + n)
-                                next_bp = j.bp.system_pos;
-                            else if (j.bp.history_think_pos > j.pos && j.bp.history_think_pos <= j.pos + n)
-                                next_bp = j.bp.history_think_pos;
-                            else if (j.bp.pre_think_pos > j.pos && j.bp.pre_think_pos <= j.pos + n)
-                                next_bp = j.bp.pre_think_pos;
-                            if (next_bp > 0) n = next_bp - j.pos;
-                        }
-                        const int upcoming_bp = (j.bp.system_pos > j.pos) ? j.bp.system_pos
-                                              : (j.bp.history_think_pos > j.pos) ? j.bp.history_think_pos
-                                              : (j.bp.pre_think_pos > j.pos) ? j.bp.pre_think_pos : 0;
-                        const bool need_df_full = (upcoming_bp > 0) && (j.pos + n > upcoming_bp - 4096);
+                        const auto& ends = j.plan.ends;
+                        const auto next = upper_bound(ends.begin(), ends.end(), j.pos);
+                        const int segment_end = next == ends.end() ? int(r.prompt_ids.size()) : *next;
+                        const int next_bp = j.plan.next_checkpoint(j.pos);
+                        n = prefill_rows(model.chunk_limit(), j.pos - j.segment_start,
+                                         segment_end - j.pos, !decoding.empty());
+                        const bool need_df_full = j.save_checkpoints && next_bp > 0 && j.pos + n > next_bp - 4096;
                         vector<int> ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
                         if (need_df_full) {
                             model.prefill_batch({pre, j.pos, n}, ids, r.prompt_ids.size(), rows,
@@ -469,7 +522,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                         j.pos += n;
                         j.stats.prefill_tokens += n;
-                        if (next_bp > 0 && j.pc_active) {
+                        if (j.pos == segment_end) j.segment_start = j.pos;
+                        if (j.pos == next_bp && j.save_checkpoints) {
                             auto snap = model.capture_slot_prefix_snapshot(pre);
                             const uint64_t sb = snap.bytes();
                             slot_pc[(size_t)pre].record_checkpoint(
@@ -504,7 +558,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         if (j.pc_active) {
                             j.committed_tokens = r.prompt_ids;
                             j.prefill_done = true;
-                            if (j.bp.capture_prompt_end) {
+                            if (j.save_checkpoints && j.plan.bp.capture_prompt_end) {
                                 auto snap = model.capture_slot_prefix_snapshot(pre);
                                 const uint64_t sb = snap.bytes();
                                 slot_pc[(size_t)pre].record_checkpoint(j.committed_tokens, K > 0, sb, move(snap));

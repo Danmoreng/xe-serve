@@ -905,9 +905,105 @@ void test_cached_admission(int suffix) {
     for (const auto &row : m.commit_history) joint |= row.size() == 2;
     assert(joint == (suffix <= m.chunk_limit()));
 }
+
+// A short answer and its reasoning replay with decode projections. An
+// explicit cache_control boundary may occur after those messages.
+void test_replay_assistant_history() {
+    using xe2::muse_batch::plan_prefill;
+    std::vector<int> ids(1335, 11);
+    for (int p : {100, 171, 1330}) {
+        ids[p] = 99;
+        ids[p + 1] = 42;
+    }
+    ids[180] = 99;
+    ids[181] = 12; // user
+    auto plan = plan_prefill(ids, 1027, 99, 42);
+    assert((plan.ends == std::vector<int>{100, 116, 132, 148, 164, 180, 1027, 1330}));
+    assert(plan.can_resume(144) && plan.can_resume(177));
+    assert(plan.next_checkpoint(0) == 1027 && plan.next_checkpoint(1027) == 1330);
+    assert(!plan.checkpoint(100) && !plan.checkpoint(180));
+    assert(plan.bp.capture_prompt_end);
+    assert(plan_prefill(ids, 0, -1, -1).ends.empty());
+
+    // Long forced-tool header. The last segment still produces logits.
+    ids.resize(1371, 11);
+    plan = plan_prefill(ids, 0, 99, 42);
+    assert(plan.ends.back() == 1362);
+    ids.back() = 99;
+    assert(plan_prefill(ids, 0, 99, 42).ends.back() == 1370);
+
+    // A long generated answer uses bulk prefill. Both the live suffix and
+    // the prompt-end checkpoint are inside that turn. Restore its parent.
+    ids[180] = 11;
+    ids[400] = 99;
+    ids[401] = 12;
+    ids.resize(1335);
+    plan = plan_prefill(ids, 0, 99, 42);
+    assert((plan.ends == std::vector<int>{100, 400, 1330}));
+    assert(plan.can_resume(100) && !plan.can_resume(399) && plan.can_resume(1330));
+    using Cache = xe2::LineagePrefixCache<int>;
+    Cache cache;
+    auto prefix = [&](int n) { return std::vector<int>(ids.begin(), ids.begin() + n); };
+    assert(cache.record_checkpoint(prefix(100), true, 4, 100));
+    assert(cache.record_checkpoint(prefix(105), true, 4, 105));
+    cache.set_live(prefix(395), true);
+    int snap = -1;
+    auto hit = cache.match_and_prepare(ids, true, &snap, [&](int n) { return plan.can_resume(n); });
+    assert(hit.kind == Cache::MatchKind::Snapshot && hit.matched_len == 100 && snap == 100);
+    assert(cache.num_checkpoints() == 1 && cache.saved_tokens == 100);
+}
+
+// The last Muse message header can leave only five prefill tokens. Changing
+// the checkpoint budget must not change the compute segments on a cold miss.
+void test_cache_independent_prefill() {
+    for (int mode : {0, 1, 2}) {
+        Fake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::PrefixCacheOptions pc;
+        pc.enabled = mode != 0;
+        pc.total_budget_bytes = mode == 2 ? 4096 : 0;
+        pc.think_open_id = 99;
+        xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+            GenerateRequest r;
+            r.prompt_ids.assign(90, 10);
+            r.prompt_ids[85] = 99;
+            r.max_tokens = 2;
+            auto cold = submit(r, emit);
+            assert(cold.cached_tokens == 0 && cold.prefill_tokens == 90);
+            assert((m.prefill_starts == std::vector<int>{0, 64, 85}));
+            assert((m.captures > 0) == (mode == 2));
+            m.prefill_starts.clear();
+            auto repeat = submit(r, emit);
+            if (mode == 2) {
+                assert(repeat.cached_tokens == 85 && repeat.prefill_tokens == 5);
+                assert((m.prefill_starts == std::vector<int>{85}));
+            } else {
+                assert(repeat.cached_tokens == 0 && m.captures == 0);
+                assert((m.prefill_starts == std::vector<int>{0, 64, 85}));
+            }
+            // An unaligned system boundary starts a fresh segment. A prior
+            // message header and a final open marker must both be honored.
+            m.prefill_starts.clear();
+            r.prompt_ids.assign(1190, 11);
+            r.system_prefix_tokens = 1027;
+            r.prompt_ids[1110] = r.prompt_ids.back() = 99;
+            auto changed = submit(r, emit);
+            assert(changed.cached_tokens == 0 && changed.prefill_tokens == 1190);
+            std::vector<int> expected;
+            for (int p = 0; p < 1027; p += 64) expected.push_back(p);
+            expected.insert(expected.end(), {1027, 1091, 1110, 1174, 1189});
+            assert(m.prefill_starts == expected);
+            return 0;
+        }, xe2::muse_batch::NoEvents{}, pc);
+    }
+}
 } // namespace
 
 int main() {
+    test_replay_assistant_history();
+    test_cache_independent_prefill();
     test_cached_admission(1);
     test_cached_admission(32768);
     using xe2::muse_batch::prefill_rows;
