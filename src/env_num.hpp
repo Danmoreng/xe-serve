@@ -45,13 +45,21 @@ inline bool only_decimal_chars(const char* v, bool allow_exponent) {
     return true;
 }
 
+inline const char* raw(const char* name) { return std::getenv(name); }
+
 } // namespace env_detail
+
+// Optional string environment variable. Unset or empty -> "".
+inline std::string env_str(const char* name) {
+    const char* v = env_detail::raw(name);
+    return (v != nullptr && v[0] != '\0') ? std::string(v) : std::string();
+}
 
 // Unset -> dflt. Otherwise the whole value must be a decimal integer inside [lo, hi]: plain digits with an
 // optional leading '+'/'-' only, no padding, no hex, no unit suffix.
 inline long long env_int(const char* name, long long dflt, long long lo, long long hi,
                          EmptyIs empty = EmptyIs::Default) {
-    const char* v = std::getenv(name);
+    const char* v = env_detail::raw(name);
     if (v == nullptr || (v[0] == '\0' && empty == EmptyIs::Default)) return dflt;
     if (v[0] == '\0') {
         throw std::runtime_error("Fail-closed: " + std::string(name) + " is set but empty (expected an integer in [" +
@@ -73,7 +81,7 @@ inline long long env_int(const char* name, long long dflt, long long lo, long lo
 // and "8x" are rejected instead of becoming 0.0, inf, inf and 8.0.
 inline double env_double(const char* name, double dflt, double lo, double hi,
                          EmptyIs empty = EmptyIs::Default) {
-    const char* v = std::getenv(name);
+    const char* v = env_detail::raw(name);
     if (v == nullptr || (v[0] == '\0' && empty == EmptyIs::Default)) return dflt;
     if (v[0] == '\0') {
         throw std::runtime_error("Fail-closed: " + std::string(name) + " is set but empty (expected a number in " +
@@ -93,7 +101,7 @@ inline double env_double(const char* name, double dflt, double lo, double hi,
 // Boolean switch. Unset/"" -> off. Accepted spellings are 0/1, true/false, yes/no, on/off in any case;
 // anything else (including " 1", "01", "enabled", "2") stops startup so a typo cannot be read as "on".
 inline bool env_bool(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = env_detail::raw(name);
     if (v == nullptr || v[0] == '\0') return false;
     const auto eq = [v](const char* lit) { return std::strcmp(v, lit) == 0; };
     if (eq("1") || eq("true") || eq("TRUE") || eq("True") || eq("yes") || eq("YES") || eq("Yes") ||

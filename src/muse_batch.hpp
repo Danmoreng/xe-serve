@@ -58,6 +58,11 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             }
             if (j->stats.completion_tokens > 0)
                 j->stats.decode_ms = since(j->decode);
+            if (err == nullptr && !j->cancelled && j->prefill_done &&
+                ram_cfg.ngram_pool && ram_cfg.ngram_pool->enabled() && j->spec_policy_on) {
+                const auto& hist = j->spec_policy.history_tokens();
+                if (hist.size() >= 5) ram_cfg.ngram_pool->ingest_document(hist.data(), hist.size());
+            }
             slots[i].reset();
             j->finish(err);
         };
@@ -663,30 +668,39 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     continue;
                 }
                 if (try_single_active_slot_turbo(model, cfg, eos, K, adaptive, decoding, slots, meta, slot_tick,
-                                                 ram_cache_on, track_ram_tokens, rows, send, capture_to_cache)) {
+                                                 ram_cache_on, track_ram_tokens, rows, send, capture_to_cache,
+                                                 ram_cfg.ngram_pool)) {
                     continue;
                 }
 
                 vector<Model::Proposal> proposals;
+                int extra_copy_budget = max(0, 16 - (int)decoding.size());
                 for (int i : decoding) {
                     auto &j = *slots[i];
                     auto &r = j.req;
                     int k = j.depth(decoding.size(), K, adaptive);
+                    const int rem_toks = min(r.max_tokens - j.stats.completion_tokens - 1,
+                                             cfg.max_seq - j.pos - 2);
                     j.drafts.clear();
                     j.ids.clear();
                     j.probs.clear();
                     j.spec_copy_active = false;
-                    if (k > 0 && j.spec_policy_on) {
-                        j.spec_policy.propose_copy(k, j.drafts);
-                        if (!j.drafts.empty()) {
-                            j.spec_copy_active = true;
-                            k = (int)j.drafts.size();
-                            if (r.sampling.temperature > 0) {
-                                j.ids.reserve((size_t)k);
-                                j.probs.reserve((size_t)k);
-                                for (int d = 0; d < k; ++d) {
-                                    j.ids.push_back({j.drafts[(size_t)d]});
-                                    j.probs.push_back({1.0f});
+                    if (j.spec_policy_on && rem_toks > 0) {
+                        const int copy_cap = (k > 0) ? min(k, rem_toks)
+                                                     : min({extra_copy_budget, 4, rem_toks});
+                        if (copy_cap > 0) {
+                            j.spec_policy.propose_copy(copy_cap, j.drafts);
+                            if (!j.drafts.empty()) {
+                                j.spec_copy_active = true;
+                                if (k == 0) extra_copy_budget -= (int)j.drafts.size();
+                                k = (int)j.drafts.size();
+                                if (r.sampling.temperature > 0) {
+                                    j.ids.reserve((size_t)k);
+                                    j.probs.reserve((size_t)k);
+                                    for (int d = 0; d < k; ++d) {
+                                        j.ids.push_back({j.drafts[(size_t)d]});
+                                        j.probs.push_back({1.0f});
+                                    }
                                 }
                             }
                         }
@@ -842,6 +856,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             r.prompt_ids.size() + r.max_tokens > size_t(cfg.max_seq))
             throw runtime_error("Muse batching: greedy or top_k 1..64 required");
         auto j = make_shared<Job>(r, K);
+        if (ram_cfg.ngram_pool && ram_cfg.ngram_pool->enabled()) {
+            j->spec_policy.set_ram_pool(ram_cfg.ngram_pool);
+        }
         auto queue_event = [&](bool cancel) {
             lock_guard lock(mu);
             if (cancel) {

@@ -18,6 +18,7 @@
 //
 // XE_MUSE_SPEC_POLICY=0 turns both parts off.
 #include "env_flag.hpp"
+#include "xe_ram_ngram.hpp"
 
 #include <algorithm>
 #include <array>
@@ -51,6 +52,7 @@ public:
         for (size_t i = 0; i < n; ++i) append(t[i]);
     }
     int size() const { return (int)toks_.size(); }
+    const std::vector<int32_t>& tokens() const { return toks_; }
 
     // Copies up to `cap` tokens that followed the longest earlier match of the tail (the latest one among equals)
     // into out. Returns the match length, 0 when there is none. A match that runs into the tail repeats its period.
@@ -103,28 +105,115 @@ public:
             conf_n_[(size_t)b] = kPrior;
         }
         copy_len_ = kCopyPrior;
+        ram_copy_len_ = kRamCopyPrior;
     }
+
+    void set_ram_pool(const XeRamNgramPool* pool) noexcept { pool_ = pool; }
+    const XeRamNgramPool* ram_pool() const noexcept { return pool_; }
+    const std::vector<int32_t>& history_tokens() const noexcept { return ctx_.tokens(); }
 
     void observe(const int* t, size_t n) { ctx_.append(t, n); }
     void observe(int t) { ctx_.append(t); }
 
     // Context copy for this round, or an empty `out` when a DFlash-2 round is expected to emit tokens faster.
     void propose_copy(int cap, std::vector<int32_t>& out) {
+        propose_copy_with_pool(cap, pool_, out);
+    }
+
+    // Hybrid in-context + shared Host-RAM n-gram pool copy proposal.
+    // Selects the higher expected token rate between local context and host-RAM pool,
+    // only skipping DFlash-2 when the copy rate strictly beats the calibrated DFlash-2 rate.
+    void propose_copy_with_pool(int cap, const XeRamNgramPool* pool, std::vector<int32_t>& out) {
         cap = std::min(cap, kMaxDraft);
-        const int m = ctx_.find(cap, out);
+        out.clear();
         copy_bin_ = -1;
-        if (m == 0) return;
-        const int b = bin_of(m);
-        const double want = copy_len_[(size_t)b];
-        const int k = std::min(cap, want >= 4.0 ? kMaxDraft : 7);
-        const double copy_rate = (1.0 + std::min(want, (double)k)) / (1.0 + kRow * k);
+        copy_from_pool_ = false;
+        if (cap <= 0) return;
+
         const double draft_rate = (1.0 + draft_len_) / (1.0 + kDraftPass + kRow * draft_k_);
-        if (copy_rate <= draft_rate) {
-            out.clear();
-            return;
+
+        std::vector<int32_t> local_out;
+        const int m_local = ctx_.find(cap, local_out);
+        double local_rate = 0.0;
+        int local_k = 0, local_b = -1;
+        if (m_local > 0 && !local_out.empty()) {
+            local_b = bin_of(m_local);
+            const double want = copy_len_[(size_t)local_b];
+            local_k = std::min({cap, (int)local_out.size(), want >= 4.0 ? kMaxDraft : 7});
+            local_rate = (1.0 + std::min(want, (double)local_k)) / (1.0 + kRow * local_k);
         }
-        out.resize((size_t)k);
-        copy_bin_ = b;
+
+        std::vector<int32_t> pool_out;
+        double pool_rate = 0.0;
+        int pool_k = 0, pool_b = -1;
+        // Skip probing the shared host-RAM pool when local context already has a strong >= 8-token match.
+        // Require >= 8 matched tokens from the shared pool to bypass DFlash-2 so common 5-gram boilerplate
+        // across multi-million-token repositories never triggers false-positive bypasses.
+        if (m_local < 8 && pool && pool->enabled() && ctx_.size() >= 8) {
+            const auto& toks = ctx_.tokens();
+            const int tail_len = std::min((int)toks.size(), XeRamNgramPool::kMaxMatch);
+            const int m_pool = pool->lookup(toks.data() + toks.size() - tail_len, tail_len, cap, pool_out, 8);
+            if (m_pool >= 8 && m_pool > m_local && !pool_out.empty()) {
+                pool_b = bin_of(m_pool);
+                const double want = ram_copy_len_[(size_t)pool_b];
+                pool_k = std::min({cap, (int)pool_out.size(), want >= 4.0 ? kMaxDraft : 7});
+                pool_rate = (1.0 + std::min(want, (double)pool_k)) / (1.0 + kRow * pool_k);
+            }
+        }
+
+        if (local_rate <= draft_rate && pool_rate <= draft_rate) return;
+        if (local_rate >= pool_rate) {
+            local_out.resize((size_t)local_k);
+            out = std::move(local_out);
+            copy_bin_ = local_b;
+            copy_from_pool_ = false;
+        } else {
+            pool_out.resize((size_t)pool_k);
+            out = std::move(pool_out);
+            copy_bin_ = pool_b;
+            copy_from_pool_ = true;
+        }
+    }
+
+    // Suggest a zero-extra-GPU-row suffix branch to graft into DFlash-2's MuseTreePlan
+    // when a strong match (>= 8 tokens) exists but did not skip DFlash-2.
+    // Short 3..7 token matches are NOT grafted into full M=16 trees because DFlash-2 Tree-15
+    // branches outperform heuristic n-grams on Code/Tool workloads.
+    int suggest_tree_graft(int cap, const XeRamNgramPool* pool,
+                           std::vector<int32_t>& out, float& out_step_prob) const {
+        out.clear();
+        out_step_prob = 0.0f;
+        cap = std::min(cap, kMaxDraft);
+        if (cap <= 0) return 0;
+
+        std::vector<int32_t> local_out;
+        const int m_local = ctx_.find(cap, local_out);
+        double local_want = 0.0;
+        if (m_local >= 8 && !local_out.empty()) {
+            local_want = copy_len_[(size_t)bin_of(m_local)];
+        }
+
+        std::vector<int32_t> pool_out;
+        int m_pool = 0;
+        double pool_want = 0.0;
+        if (m_local < 8 && pool && pool->enabled() && ctx_.size() >= 8) {
+            const auto& toks = ctx_.tokens();
+            const int tail_len = std::min((int)toks.size(), XeRamNgramPool::kMaxMatch);
+            m_pool = pool->lookup(toks.data() + toks.size() - tail_len, tail_len, cap, pool_out, 8);
+            if (m_pool >= 8 && m_pool > m_local && !pool_out.empty()) {
+                pool_want = ram_copy_len_[(size_t)bin_of(m_pool)];
+            }
+        }
+
+        if (local_want <= 0.0 && pool_want <= 0.0) return 0;
+        if (local_want >= pool_want && m_local >= 8) {
+            out = std::move(local_out);
+            out_step_prob = (float)std::clamp(local_want / (local_want + 1.0), 0.35, 0.90);
+            return m_local;
+        }
+        out = std::move(pool_out);
+        out_step_prob = (float)std::clamp(pool_want / (pool_want + 1.0), 0.35, 0.90);
+        return m_pool;
     }
 
     // How many of the k proposed drafts the target verifies, 1..k. conf[d]: see the exactness note above.
@@ -144,7 +233,8 @@ public:
         if (copy_bin_ < 0) return;
         // A fully accepted copy would have gone on: count it as the longest one.
         const double got = accepted >= drafted ? (double)kMaxDraft : (double)accepted;
-        double& e = copy_len_[(size_t)copy_bin_];
+        auto& tbl = copy_from_pool_ ? ram_copy_len_ : copy_len_;
+        double& e = tbl[(size_t)copy_bin_];
         e += kCopyAlpha * (got - e);
     }
     void on_draft_round(const float* conf, int verified, int accepted) {
@@ -159,7 +249,10 @@ public:
         draft_len_ += kDraftAlpha * ((double)accepted - draft_len_);
         draft_k_ += kDraftAlpha * ((double)verified - draft_k_);
         // Classes a request stopped using drift back to their prior and are tried again.
-        for (size_t b = 0; b < copy_len_.size(); ++b) copy_len_[b] += kCopyDrift * (kCopyPrior[b] - copy_len_[b]);
+        for (size_t b = 0; b < copy_len_.size(); ++b) {
+            copy_len_[b] += kCopyDrift * (kCopyPrior[b] - copy_len_[b]);
+            ram_copy_len_[b] += kCopyDrift * (kRamCopyPrior[b] - ram_copy_len_[b]);
+        }
     }
 
     int k_draft() const { return k_draft_; }
@@ -173,7 +266,11 @@ private:
     static constexpr double kPrior = 8.0, kConfDecay = 0.98;
     static constexpr double kCopyAlpha = 0.3, kCopyDrift = 0.01, kDraftAlpha = 0.1;
     // Expected accepted drafts by match length 3-4, 5-7, 8-15, 16-31, 32+.
-    static constexpr std::array<double, 5> kCopyPrior{1.5, 3.0, 6.0, 9.0, 12.0};
+    // Conservative priors on short 3-7 token matches prevent JSON/code boilerplate from
+    // hijacking DFlash-2 Tree-15, while genuine >= 8-token spans still bypass immediately.
+    static constexpr std::array<double, 5> kCopyPrior{1.0, 2.5, 5.5, 9.0, 12.0};
+    // Conservative priors for cross-session / repo-seeded host-RAM pool matches.
+    static constexpr std::array<double, 5> kRamCopyPrior{0.8, 1.8, 5.0, 8.5, 11.5};
 
     static int bin_of(int m) { return m >= 32 ? 4 : m >= 16 ? 3 : m >= 8 ? 2 : m >= 5 ? 1 : 0; }
     static int conf_bin(float c) { return std::clamp((int)(c * (float)kConfBins), 0, kConfBins - 1); }
@@ -182,8 +279,11 @@ private:
     MuseContextCopy ctx_;
     std::array<double, kConfBins> conf_ok_{}, conf_n_{};
     std::array<double, 5> copy_len_{};
-    double draft_len_ = 2.0, draft_k_ = 5.0;
+    std::array<double, 5> ram_copy_len_{};
+    double draft_len_ = 3.5, draft_k_ = 15.0;
     int copy_bin_ = -1;
+    bool copy_from_pool_ = false;
+    const XeRamNgramPool* pool_ = nullptr;
 };
 
 } // namespace xe2

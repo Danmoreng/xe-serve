@@ -10088,11 +10088,20 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
             const float tree_slope = (float)env_double("XE_MUSE_TREE_SLOPE", 0.0, -1.0, 1.0);
             const bool use_tree_noise = (env_int("XE_MUSE_TREE_NOISE", 1, 0, 1) != 0);
             MuseTreePlan plan;
-            const int n_nodes = dflash_propose_tree(anchor_tok, anchor_pos, k_depth, tw,
-                                                    sp, tree_temp, use_tree_noise, seed_key, plan, tree_slope);
+            int n_nodes = dflash_propose_tree(anchor_tok, anchor_pos, k_depth, tw,
+                                              sp, tree_temp, use_tree_noise, seed_key, plan, tree_slope);
             if (n_nodes <= 1) {
                 return dflash_spec_step(anchor_tok, anchor_pos, 0, emitted_so_far, max_tokens,
                                         stop_on_eos, eos_ids, sp, sampler, backoff);
+            }
+            if (policy) {
+                std::vector<int32_t> graft_toks;
+                float graft_p = 0.0f;
+                const int graft_cap = std::min(8, std::max(0, max_tokens - emitted_so_far - 1));
+                if (graft_cap > 0 && policy->suggest_tree_graft(graft_cap, policy->ram_pool(), graft_toks, graft_p) > 0) {
+                    muse_graft_suffix_into_tree(plan, tw + 1, graft_toks.data(), (int)graft_toks.size(), graft_p, 6);
+                    n_nodes = plan.num_nodes;
+                }
             }
 
             MuseTreeVerifyResult vr;
@@ -10113,6 +10122,7 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
 
             const int raw_acc = vr.n_acc;
             backoff.on_round(k_depth, raw_acc);
+            if (policy) policy->on_tree_draft_round(n_nodes - 1, raw_acc);
             const int n_commit = clamp_spec_accepted_tokens(vr.accepted_tokens.data(), vr.n_acc, vr.bonus,
                                                             emitted_so_far, max_tokens, stop_on_eos, eos_ids);
             rollback_kv(anchor_pos + n_commit);

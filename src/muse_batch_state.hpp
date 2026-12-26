@@ -351,6 +351,7 @@ struct PrefixCacheOptions {
 
 struct RamBatchConfig {
     MuseRamPrefixCache* ram_cache = nullptr;
+    XeRamNgramPool* ngram_pool = nullptr;
     bool enable_parking = false;
     int think_open_id = -1;
     int park_slice_tokens = 128;
