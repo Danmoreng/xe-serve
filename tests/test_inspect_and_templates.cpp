@@ -63,8 +63,19 @@ static void test_qwen_tool_calls() {
                  "\n</parameter>\n<parameter=count>2</parameter>\n</function>\n" + suffix,
                  "{\"text\":\"" + literal + "\",\"count\":2}");
         }
+        // A value may quote the model's whole call format: embedded tags stay inside the value when each
+        // accepted </parameter> is followed by whitespace or a <parameter= whose remaining list parses.
+        const std::string block = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call";
+        std::string esc;
+        for (const char c : block) { if (c == '\n') esc += "\\n"; else if (c == '"') esc += "\\\""; else esc += c; }
+        test("<tool_call>\n<function=write>\n<parameter=text>\n" + block + "\n</parameter>\n</function>\n" + suffix,
+             "{\"text\":\"" + esc + "\"}");
+        test("<tool_call>\n<function=write>\n<parameter=text>\n" + block +
+             "\n</parameter>\n<parameter=count>\n2</parameter>\n</function>\n" + suffix,
+             "{\"text\":\"" + esc + "\",\"count\":2}");
         test("<tool_call><function=write><parameter=text>x</parameter>junk</parameter></function>" + suffix, "");
         test("<tool_call><function=write><parameter=text>x</parameter><parameter=text>y</parameter></function>" + suffix, "");
+        test("<tool_call>\n<function=write>\n<parameter=text>\n001\n</parameter>\n<parameter=text>\n002\n</parameter>\n</function>\n" + suffix, "");
         test("<tool_call><function=write><parameter=text>x</parameter></parameter></function>" + suffix, "");
         test("<tool_call><function=unknown></function>" + suffix, "");
         test("<tool_call><function=write><parameter=text>x</function>" + suffix, "");
@@ -91,6 +102,46 @@ static void test_qwen_tool_calls() {
             }
         }
     }
+}
+
+static void test_qwen_nested_control_markup() {
+    std::unordered_map<std::string, ToolParamSchema> tools;
+    tools["write"].param_types["path"] = "string";
+    tools["write"].param_types["content"] = "string";
+    // The model quotes its own call format and the inner </tool_call> arrives as a real control token:
+    // it must not end the call; parsing keeps collecting until a closing token whose body parses.
+    const std::vector<std::pair<int32_t, std::string>> tokens = {
+        {248058, "<tool_call>"},
+        {-1, "\n<function=write>\n<parameter=path>\ndocs/c.md\n</parameter>\n<parameter=content>\n"
+             "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"},
+        {248059, "</tool_call>"},
+        {-1, "\n</parameter>\n</function>\n"},
+        {248059, "</tool_call>"},
+    };
+    const auto feed = [&](size_t upto) {
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        std::string content;
+        std::vector<ParsedToolCall> calls;
+        for (size_t i = 0; i < upto; ++i) {
+            parser.note_visible_token(tokens[i].first, tokens[i].second);
+            auto out = parser.push(tokens[i].second);
+            content += out.content;
+            for (auto& call : out.calls) calls.push_back(std::move(call));
+        }
+        auto tail = parser.finish();
+        content += tail.content;
+        for (auto& call : tail.calls) calls.push_back(std::move(call));
+        return std::make_pair(content, calls);
+    };
+    const auto [content, calls] = feed(tokens.size());
+    assert(content.empty() && calls.size() == 1 && calls.front().name == "write");
+    assert(calls.front().arguments_json ==
+           R"({"path":"docs/c.md","content":"<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"})");
+    // A stream cut before the real closing tag still recovers the whole call.
+    const auto [cut_content, cut_calls] = feed(tokens.size() - 1);
+    assert(cut_content.empty() && cut_calls.size() == 1 && cut_calls.front().name == "write");
+    assert(cut_calls.front().arguments_json == calls.front().arguments_json);
 }
 
 static void test_mistral_tool_calls() {
@@ -128,6 +179,7 @@ static void test_mistral_tool_calls() {
 
 int main(int argc, char** argv) {
     test_qwen_tool_calls();
+    test_qwen_nested_control_markup();
     test_mistral_tool_calls();
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("xe-inspect-" + std::to_string(getpid()));
