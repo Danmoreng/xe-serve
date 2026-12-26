@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "lfm3_dflash2.hpp"
+#include "xefitq_v4_dispatch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,13 @@ inline float lfm3df_bf2f(uint16_t b) {
     return f;
 }
 
+inline uint16_t lfm3df_f2bf(float f) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    const uint32_t bias = 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>((u + bias) >> 16);
+}
+
 void need_shape(const TensorView& tv, const char* name, std::initializer_list<int64_t> shape) {
     if (tv.dtype != "BF16" || tv.shape.size() != shape.size()) {
         throw std::runtime_error(std::string("LFM3 DFlash2 expected BF16 tensor ") + name);
@@ -35,6 +43,61 @@ void need_shape(const TensorView& tv, const char* name, std::initializer_list<in
         }
         ++i;
     }
+}
+
+// Loads a candidate_selector tensor at BF16 or int8_g128 (99.02% recall contract).
+// Dequantizes int8_g128 on host at load time into BF16 so chain selection remains exact.
+bool load_selector_bf16_or_int8_g128(const SafetensorsStore& st, const std::string& name,
+                                     int rows, int cols, std::vector<uint16_t>& out, bool& used_i8) {
+    if (XeFitqV4Linear::has_layer(st, name)) {
+        throw std::runtime_error("LFM3 DFlash2 fail-closed: candidate_selector '" + name +
+                                 "' must remain BF16 or int8_g128 (XeFITQ forbidden on selector)");
+    }
+    if (st.has(name)) {
+        const auto& tv = st.get(name);
+        need_shape(tv, name.c_str(), {rows, cols});
+        const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+        out.assign(p, p + tv.nbytes / 2);
+        used_i8 = false;
+        return true;
+    }
+    const std::string q_key = st.has(name + ".int8") ? (name + ".int8")
+                            : (st.has(name + ".qweight") ? (name + ".qweight") : std::string{});
+    const std::string s_key = st.has(name + ".scale") ? (name + ".scale")
+                            : (st.has(name + ".scales") ? (name + ".scales") : std::string{});
+    if (q_key.empty() || s_key.empty()) return false;
+    const auto& tv_q = st.get(q_key);
+    const auto& tv_s = st.get(s_key);
+    if (tv_q.dtype != "I8" || tv_q.nbytes != (size_t)rows * (size_t)cols) {
+        throw std::runtime_error("LFM3 DFlash2 int8_g128 selector qweight mismatch at " + q_key);
+    }
+    constexpr int kGroup = 128;
+    const int n_groups = (cols + kGroup - 1) / kGroup;
+    std::vector<int8_t> q(tv_q.nbytes);
+    st.read_tensor(tv_q, q.data());
+    std::vector<float> scales((size_t)rows * (size_t)n_groups, 1.0f);
+    if (tv_s.dtype == "F32" && tv_s.nbytes == scales.size() * sizeof(float)) {
+        st.read_tensor(tv_s, scales.data());
+    } else if (tv_s.dtype == "F16" && tv_s.nbytes == scales.size() * sizeof(uint16_t)) {
+        std::vector<uint16_t> s16(scales.size());
+        st.read_tensor(tv_s, s16.data());
+        for (size_t i = 0; i < s16.size(); ++i) scales[i] = xefitq_v4_fp16_to_f32(s16[i]);
+    } else if (tv_s.dtype == "BF16" && tv_s.nbytes == scales.size() * sizeof(uint16_t)) {
+        std::vector<uint16_t> s16(scales.size());
+        st.read_tensor(tv_s, s16.data());
+        for (size_t i = 0; i < s16.size(); ++i) scales[i] = lfm3df_bf2f(s16[i]);
+    } else {
+        throw std::runtime_error("LFM3 DFlash2 int8_g128 selector scale mismatch at " + s_key);
+    }
+    out.resize((size_t)rows * (size_t)cols);
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            const float sc = scales[(size_t)r * (size_t)n_groups + (size_t)(c / kGroup)];
+            out[(size_t)r * (size_t)cols + (size_t)c] = lfm3df_f2bf((float)q[(size_t)r * (size_t)cols + (size_t)c] * sc);
+        }
+    }
+    used_i8 = true;
+    return true;
 }
 
 void* upload_tensor_bf16(L0Runtime& l0, const SafetensorsStore& st, const std::string& name,
@@ -108,6 +171,13 @@ void append_rows(std::vector<uint16_t>& dst, const std::vector<uint16_t>& src) {
 
 } // namespace
 
+struct Lfm3DFlash2Drafter::XeFitqState {
+    XeFitqDetectResult detect{};
+    bool selector_int8_g128 = false;
+};
+
+Lfm3DFlash2Drafter::~Lfm3DFlash2Drafter() = default;
+
 Lfm3DFlash2Drafter::Lfm3DFlash2Drafter(Lfm3Engine& target, const std::string& kernel_dir, const std::string& draft_dir)
     : target_(target), l0_(target.l0_), use_graph_(target.use_graph_replay_) {
     load_kernels(kernel_dir);
@@ -124,7 +194,8 @@ Lfm3DFlash2Drafter::Lfm3DFlash2Drafter(Lfm3Engine& target, const std::string& ke
     alloc_scratch();
     target_.enable_aux_taps(cfg_.target_layer_ids);
     l0_.sync();
-    std::printf("[lfm3-dflash2] Loaded BF16 drafter: layers=%d block=%d taps=%zu ring=%d | GPU alloc: %.2f GiB\n",
+    std::printf("[lfm3-dflash2] Loaded BF16 drafter (selector=%s): layers=%d block=%d taps=%zu ring=%d | GPU alloc: %.2f GiB\n",
+                (xefitq_ && xefitq_->selector_int8_g128) ? "int8_g128" : "BF16",
                 cfg_.num_layers, cfg_.block_size, cfg_.target_layer_ids.size(), ring_cap_,
                 l0_.alloc_device_bytes_ / 1073741824.0);
 }
@@ -155,7 +226,14 @@ void Lfm3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir) {
 
     SafetensorsStore st;
     st.open_dir(draft_dir);
-    if (st.num_tensors() != 81) {
+    const XeFitqDetectResult det = detect_xefitq_format_or_throw(st);
+    const bool has_i8_sel = st.has("candidate_selector.predecessor_codebook.int8") ||
+                            st.has("candidate_selector.predecessor_codebook.qweight") ||
+                            st.has("candidate_selector.hidden_projection.weight.int8");
+    if (det.tag == QuantFormatTag::XeFitqV4 || det.tag == QuantFormatTag::XeFitqV4p1) {
+        throw std::runtime_error("LFM3 DFlash2 fail-closed: drafter backbone must remain BF16 with BF16/int8_g128 selector (ndiff=0)");
+    }
+    if (!has_i8_sel && st.num_tensors() != 81) {
         throw std::runtime_error("LFM3 DFlash2 tensor count mismatch: got " + std::to_string(st.num_tensors()) + ", want 81");
     }
 
@@ -174,16 +252,24 @@ void Lfm3DFlash2Drafter::load_config_and_weights(const std::string& draft_dir) {
     fc_weight_     = upload_tensor_bf16(l0_, st, "fc.weight", {H, (int64_t)ntap * H});
     hidden_norm_w_ = upload_tensor_bf16(l0_, st, "hidden_norm.weight", {H});
     final_norm_w_  = upload_tensor_bf16(l0_, st, "norm.weight", {H});
-    sel_hidden_proj_ = upload_tensor_bf16(l0_, st, "candidate_selector.hidden_projection.weight", {cfg_.selector_rank, H});
     {
-        const auto& pt = st.get("candidate_selector.predecessor_codebook");
-        const auto& stv = st.get("candidate_selector.successor_codebook");
-        need_shape(pt, "candidate_selector.predecessor_codebook", {V, cfg_.selector_rank});
-        need_shape(stv, "candidate_selector.successor_codebook", {V, cfg_.selector_rank});
-        const uint16_t* pp = reinterpret_cast<const uint16_t*>(pt.data);
-        const uint16_t* sp = reinterpret_cast<const uint16_t*>(stv.data);
-        h_pred_cb_.assign(pp, pp + pt.nbytes / 2);
-        h_succ_cb_.assign(sp, sp + stv.nbytes / 2);
+        bool hp_i8 = false, pred_i8 = false, succ_i8 = false;
+        std::vector<uint16_t> h_hp;
+        if (!load_selector_bf16_or_int8_g128(st, "candidate_selector.hidden_projection.weight", cfg_.selector_rank, H, h_hp, hp_i8)) {
+            throw std::runtime_error("LFM3 DFlash2 missing candidate_selector.hidden_projection.weight");
+        }
+        sel_hidden_proj_ = upload_host(l0_, h_hp);
+        if (!load_selector_bf16_or_int8_g128(st, "candidate_selector.predecessor_codebook", V, cfg_.selector_rank, h_pred_cb_, pred_i8)) {
+            throw std::runtime_error("LFM3 DFlash2 missing candidate_selector.predecessor_codebook");
+        }
+        if (!load_selector_bf16_or_int8_g128(st, "candidate_selector.successor_codebook", V, cfg_.selector_rank, h_succ_cb_, succ_i8)) {
+            throw std::runtime_error("LFM3 DFlash2 missing candidate_selector.successor_codebook");
+        }
+        if (hp_i8 || pred_i8 || succ_i8) {
+            xefitq_ = std::make_unique<XeFitqState>();
+            xefitq_->detect = det;
+            xefitq_->selector_int8_g128 = true;
+        }
     }
 
     layers_.resize((size_t)cfg_.num_layers);
@@ -351,8 +437,7 @@ void Lfm3DFlash2Drafter::enqueue_propose() {
     const int S = 32;
     const float scale = 1.0f / std::sqrt((float)D);
 
-    l0_.launch(target_.k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
-               target_.embed_tokens_, d_block_ids_, d_h_, H, 1.0f);
+    target_.launch_embed(d_block_ids_, d_h_, B);
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[(size_t)l];
@@ -396,8 +481,7 @@ void Lfm3DFlash2Drafter::enqueue_propose() {
     // Rows 1..15 are the fifteen prediction slots. Row zero is the verified anchor embedding.
     void* h_pred = static_cast<uint16_t*>(d_norm_) + H;
     const int rows = B - 1;
-    l0_.launch(target_.k_lm_head_xmx_, (uint32_t)((cfg_.vocab_size + 127) / 128), 1, 1, 64, 1, 1,
-               h_pred, target_.lm_head_, d_logits_, rows, cfg_.vocab_size, H, 0.0f);
+    target_.launch_lm_head(h_pred, d_logits_, rows);
     const int nchunks = (cfg_.vocab_size + 1023) / 1024;
     l0_.launch(k_topk16_s1_, (uint32_t)((nchunks + 3) / 4), (uint32_t)rows, 1, 64, 1, 1,
                d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, nchunks);

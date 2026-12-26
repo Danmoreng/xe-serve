@@ -13,8 +13,14 @@
 #include "env_flag.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
+#include "prefill_precision.hpp"
 #include "safetensors.hpp"
 #include "xe_core/paged_kv_table.hpp"
+#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_format.hpp"
+#include "xefitq_v4_loader.hpp"
+#include "xefitq_v4_lora.hpp"
+#include "xefitq_v4_zipf_lmhead.hpp"
 
 #include <algorithm>
 #include <array>
@@ -134,6 +140,8 @@ struct MuseLinear {
     size_t weight_bytes = 0;
     bool q4_t16 = false;        // Q4 Wp holds 16-row tiles [N/16, K/32, 4, 16] uint32 instead of rows
     std::vector<Q4Exl3Part> exl3_parts; // EXL3 mul1 super-tile parts (when fmt == EXL3_MUL1)
+    int xefitq_id = -1;         // index into Impl::xefitq->slots when backed by XeFITQ v4.0/v4.1
+    bool is_xefitq() const noexcept { return xefitq_id >= 0; }
 };
 
 struct MuseLayerWeights {
@@ -746,6 +754,7 @@ MuseLinear load_muse_linear(L0Runtime& rt, const SafetensorsStore& st, Safetenso
 // Frees the 4 source allocations after a single synced D2D copy.
 bool try_fuse_qkvg_linear(L0Runtime& rt, MuseLinear& q, MuseLinear& k, MuseLinear& v, MuseLinear& g,
                           MuseLinear& out) {
+    if (q.is_xefitq() || k.is_xefitq() || v.is_xefitq() || g.is_xefitq()) return false;
     if (q.fmt != k.fmt || k.fmt != v.fmt || v.fmt != g.fmt) return false;
     if (q.K != k.K || k.K != v.K || v.K != g.K) return false;
     if (q.fmt != MuseQuantFormat::FRACTIONAL_Q4 && q.fmt != MuseQuantFormat::BF16) return false;
@@ -799,6 +808,7 @@ bool try_fuse_qkvg_linear(L0Runtime& rt, MuseLinear& q, MuseLinear& k, MuseLinea
 // Concatenate [mlp_gate, mlp_up] along output rows into one contiguous linear weight (0 extra VRAM!).
 // Transposed FRACTIONAL_Q4 scales/offsets [G, I] are concatenated cleanly into [G, 2*I]; frees the 2 source buffers.
 bool try_fuse_mlp_gu_linear(L0Runtime& rt, MuseLinear& g, MuseLinear& u, MuseLinear& out) {
+    if (g.is_xefitq() || u.is_xefitq()) return false;
     if (g.fmt != u.fmt || g.K != u.K || g.N != u.N) return false;
     if (g.fmt != MuseQuantFormat::FRACTIONAL_Q4 && g.fmt != MuseQuantFormat::BF16) return false;
 
@@ -881,6 +891,472 @@ MuseGlimmerTopKRow merge_tp2_topk_row(const MuseGlimmerTopKRow& r0, const MuseGl
     m.tail_bound = std::max(r0.tail_bound, r1.tail_bound);
     return m;
 }
+
+Exl3PrefillDtype resolve_muse_xefitq_policy() {
+    if (const char* e = std::getenv("XE_PREFILL_PRECISION"); e != nullptr && e[0] != '\0') {
+        return prefill_precision_to_exl3_dtype(parse_prefill_precision(e));
+    }
+    if (const char* e = std::getenv("XE_EXL3_PREFILL_DTYPE"); e != nullptr && e[0] != '\0') {
+        return parse_exl3_prefill_dtype(e);
+    }
+    return Exl3PrefillDtype::Auto;
+}
+
+MuseGlimmerConfig load_muse_config_with_xefitq(const std::string& model_dir,
+                                               bool& out_is_xefitq,
+                                               bool& out_is_v4p1) {
+    out_is_xefitq = false;
+    out_is_v4p1 = false;
+    {
+        SafetensorsStore st_det;
+        st_det.open_dir(model_dir);
+        const XeFitqDetectResult det = detect_xefitq_format_or_throw(st_det);
+        if (det.tag == QuantFormatTag::XeFitqV4 || det.tag == QuantFormatTag::XeFitqV4p1) {
+            out_is_xefitq = true;
+            out_is_v4p1 = (det.tag == QuantFormatTag::XeFitqV4p1);
+        }
+    }
+    if (!out_is_xefitq) {
+        return MuseGlimmerConfig::from_dir(model_dir);
+    }
+    try {
+        return MuseGlimmerConfig::from_dir(model_dir);
+    } catch (const std::exception&) {
+        JsonVal root;
+        if (!muse_detail::read_optional_json_file(std::filesystem::path(model_dir) / "config.json", root)) {
+            throw;
+        }
+        root.obj.erase("quantization_config");
+        if (auto it = root.obj.find("text_config"); it != root.obj.end() && it->second.type == JsonVal::Object) {
+            it->second.obj.erase("quantization_config");
+        }
+        auto has_dt = [](const JsonVal& o) {
+            return (o.has("dtype") && o.at("dtype").type == JsonVal::String && !o.at("dtype").str.empty()) ||
+                   (o.has("torch_dtype") && o.at("torch_dtype").type == JsonVal::String && !o.at("torch_dtype").str.empty());
+        };
+        const bool root_has_dt = has_dt(root);
+        const bool text_has_dt = root.has("text_config") && root.at("text_config").type == JsonVal::Object &&
+                                 has_dt(root.at("text_config"));
+        if (!root_has_dt && !text_has_dt) {
+            JsonVal dt;
+            dt.type = JsonVal::String;
+            dt.str = "bfloat16";
+            root.obj["dtype"] = std::move(dt);
+        }
+        return MuseGlimmerConfig::from_json(root, nullptr, nullptr);
+    }
+}
+
+std::string find_muse_zipf_header_key(const SafetensorsStore& st, const std::string& base) {
+    const std::string k1 = base + ".xefitq_v4p1_zipf.header";
+    if (st.has(k1)) return k1;
+    const std::string k2 = base + ".xez4.header";
+    if (st.has(k2)) return k2;
+    return {};
+}
+
+std::vector<uint16_t> decode_muse_zipf_bf16(const SafetensorsStore& st, const std::string& base,
+                                            int expect_vocab, int expect_h,
+                                            int row_off, int row_cnt) {
+    const std::string hdr_key = find_muse_zipf_header_key(st, base);
+    if (hdr_key.empty()) {
+        throw std::runtime_error("MuseGlimmer XEZ4 missing header for '" + base + "'");
+    }
+    const TensorView& tv_hdr = st.get(hdr_key);
+    if (tv_hdr.nbytes != kXez4HeaderWords * sizeof(uint32_t)) {
+        throw std::runtime_error("MuseGlimmer XEZ4 bad header size for '" + hdr_key + "'");
+    }
+    std::array<uint32_t, kXez4HeaderWords> raw_hdr{};
+    st.read_tensor(tv_hdr, raw_hdr.data());
+    XeFitqZipfHeader zh{};
+    std::string err;
+    if (!parse_xefitq_zipf_header(raw_hdr, zh, &err)) {
+        throw std::runtime_error("MuseGlimmer XEZ4 invalid header '" + hdr_key + "': " + err);
+    }
+    if (static_cast<int>(zh.vocab_size) != expect_vocab || static_cast<int>(zh.hidden_size) != expect_h ||
+        row_off < 0 || row_cnt <= 0 || row_off + row_cnt > expect_vocab) {
+        throw std::runtime_error("MuseGlimmer XEZ4 shape/slice mismatch on '" + base + "'");
+    }
+    const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
+    std::vector<uint16_t> bpw_n16(zh.num_tiers);
+    std::vector<uint32_t> offsets(zh.num_tiers + 1u);
+    std::vector<uint8_t> row_tier(zh.row_tier_bytes());
+    std::vector<uint32_t> blk_prefix(static_cast<size_t>(zh.num_blocks()) * zh.num_tiers);
+    st.read_tensor(st.get(stem + ".tier_bpw_n16"), bpw_n16.data());
+    st.read_tensor(st.get(stem + ".tier_offsets"), offsets.data());
+    st.read_tensor(st.get(stem + ".row_tier"), row_tier.data());
+    st.read_tensor(st.get(stem + ".row_tier_block_prefix"), blk_prefix.data());
+    XeFitqZipfIndex idx;
+    if (!idx.init_from_tables(zh, bpw_n16, offsets, row_tier, blk_prefix, &err)) {
+        throw std::runtime_error("MuseGlimmer XEZ4 index check failed: " + err);
+    }
+    auto read_f16_vec = [&](const std::string& key, size_t n) -> std::vector<uint16_t> {
+        const TensorView& tv = st.get(key);
+        std::vector<uint16_t> out(n, 0u);
+        if (tv.dtype == "F16" && tv.nbytes == n * 2u) {
+            st.read_tensor(tv, out.data());
+        } else if (tv.dtype == "F32" && tv.nbytes == n * 4u) {
+            std::vector<float> tmp(n, 0.0f);
+            st.read_tensor(tv, tmp.data());
+            for (size_t i = 0; i < n; ++i) out[i] = xefitq_v4_f32_to_fp16_rne(tmp[i]);
+        } else {
+            throw std::runtime_error("MuseGlimmer XEZ4 unexpected dtype/size for '" + key + "'");
+        }
+        return out;
+    };
+    std::vector<uint16_t> row_scale = read_f16_vec(stem + ".row_scale", zh.vocab_size);
+    std::vector<uint16_t> row_offset;
+    if (zh.has_row_offset() && st.has(stem + ".row_offset")) {
+        row_offset = read_f16_vec(stem + ".row_offset", zh.vocab_size);
+    }
+    std::vector<uint8_t> suh_bit1;
+    if (st.has(stem + ".suh_bit1")) {
+        suh_bit1.resize(zh.k_pad / 8u, 0u);
+        st.read_tensor(st.get(stem + ".suh_bit1"), suh_bit1.data());
+    }
+    std::vector<uint64_t> tier_u16_off(zh.num_tiers, 0u);
+    std::vector<uint16_t> payload_all;
+    if (st.has(stem + ".payload")) {
+        const TensorView& tv_p = st.get(stem + ".payload");
+        payload_all.resize(tv_p.nbytes / 2u);
+        st.read_tensor(tv_p, payload_all.data());
+        uint64_t cur = 0;
+        for (uint32_t t = 0; t < zh.num_tiers; ++t) {
+            tier_u16_off[t] = cur;
+            cur += idx.tier_payload_bytes(t) / sizeof(uint16_t);
+        }
+    } else {
+        uint64_t tot_u16 = 0;
+        for (uint32_t t = 0; t < zh.num_tiers; ++t) tot_u16 += idx.tier_payload_bytes(t) / sizeof(uint16_t);
+        payload_all.resize(tot_u16, 0u);
+        uint64_t cur = 0;
+        for (uint32_t t = 0; t < zh.num_tiers; ++t) {
+            tier_u16_off[t] = cur;
+            const TensorView& tv_t = st.get(stem + ".tier_" + std::to_string(t) + ".payload");
+            std::vector<uint16_t> tp(tv_t.nbytes / 2u);
+            st.read_tensor(tv_t, tp.data());
+            std::copy(tp.begin(), tp.end(), payload_all.begin() + static_cast<ptrdiff_t>(cur));
+            cur += tp.size();
+        }
+    }
+    std::vector<uint16_t> out_bf16((size_t)row_cnt * (size_t)zh.hidden_size, 0u);
+    std::vector<float> row_f32(zh.k_pad, 0.0f);
+    for (int r = 0; r < row_cnt; ++r) {
+        const uint32_t tok = static_cast<uint32_t>(row_off + r);
+        const uint8_t t = idx.get_row_tier(tok);
+        const size_t t_words = idx.tier_payload_bytes(t) / sizeof(uint16_t);
+        const auto t_span = std::span<const uint16_t>(payload_all.data() + tier_u16_off[t], t_words);
+        if (!idx.decode_embed_row_f32(tok, t_span, row_scale, row_offset, suh_bit1, row_f32)) {
+            throw std::runtime_error("MuseGlimmer XEZ4 decode_embed_row_f32 failed");
+        }
+        uint16_t* dst = out_bf16.data() + (size_t)r * (size_t)zh.hidden_size;
+        for (uint32_t k = 0; k < zh.hidden_size; ++k) dst[k] = mg_f2bf_cpu(row_f32[k]);
+    }
+    return out_bf16;
+}
+
+struct MuseXeFitqSlot {
+    L0Runtime* rt = nullptr;
+    XeFitqV4Linear w{};
+    void* d_suh_bf16 = nullptr;
+    size_t suh_bf16_bytes = 0;
+    std::vector<float> h_suh_f32; // populated only when XE_LORA is active, cleared after LoRA load
+    std::vector<float> h_svh_f32; // populated only when XE_LORA is active, cleared after LoRA load
+
+    MuseXeFitqSlot() = default;
+    MuseXeFitqSlot(const MuseXeFitqSlot&) = delete;
+    MuseXeFitqSlot& operator=(const MuseXeFitqSlot&) = delete;
+    MuseXeFitqSlot(MuseXeFitqSlot&& o) noexcept
+        : rt(std::exchange(o.rt, nullptr)),
+          w(std::move(o.w)),
+          d_suh_bf16(std::exchange(o.d_suh_bf16, nullptr)),
+          suh_bf16_bytes(std::exchange(o.suh_bf16_bytes, 0u)),
+          h_suh_f32(std::move(o.h_suh_f32)),
+          h_svh_f32(std::move(o.h_svh_f32)) {}
+    MuseXeFitqSlot& operator=(MuseXeFitqSlot&& o) noexcept {
+        if (this != &o) {
+            release();
+            rt = std::exchange(o.rt, nullptr);
+            w = std::move(o.w);
+            d_suh_bf16 = std::exchange(o.d_suh_bf16, nullptr);
+            suh_bf16_bytes = std::exchange(o.suh_bf16_bytes, 0u);
+            h_suh_f32 = std::move(o.h_suh_f32);
+            h_svh_f32 = std::move(o.h_svh_f32);
+        }
+        return *this;
+    }
+    ~MuseXeFitqSlot() { release(); }
+
+    void release() noexcept {
+        if (rt && d_suh_bf16) {
+            try { rt->free_device(d_suh_bf16, suh_bf16_bytes); } catch (...) {}
+        }
+        d_suh_bf16 = nullptr;
+        suh_bf16_bytes = 0;
+        w.release();
+        h_suh_f32.clear();
+        h_svh_f32.clear();
+        rt = nullptr;
+    }
+
+    size_t device_bytes() const noexcept {
+        return w.payload_bytes + w.suh_bit1_bytes + w.suh_f16_bytes +
+               w.svh_f16_bytes + w.s_row_bytes + w.warped_lut_bytes + suh_bf16_bytes;
+    }
+
+    static std::vector<float> read_sign_vec_f32(const SafetensorsStore& st, const std::string& key,
+                                                uint32_t total_len, uint32_t begin, uint32_t count) {
+        std::vector<float> out(count, 1.0f);
+        if (!st.has(key)) return out;
+        const TensorView& tv = st.get(key);
+        if (tv.dtype == "U8" && tv.nbytes == (size_t)(total_len + 7u) / 8u) {
+            std::vector<uint8_t> bits(tv.nbytes);
+            st.read_tensor(tv, bits.data());
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t k = begin + i;
+                out[i] = (((bits[k >> 3] >> (k & 7u)) & 1u) != 0u) ? -1.0f : 1.0f;
+            }
+        } else if (tv.dtype == "F16" && tv.nbytes == (size_t)total_len * 2u) {
+            std::vector<uint16_t> h(total_len);
+            st.read_tensor(tv, h.data());
+            for (uint32_t i = 0; i < count; ++i) out[i] = mg_f16_to_f32_cpu(h[begin + i]);
+        } else if (tv.dtype == "BF16" && tv.nbytes == (size_t)total_len * 2u) {
+            std::vector<uint16_t> b(total_len);
+            st.read_tensor(tv, b.data());
+            for (uint32_t i = 0; i < count; ++i) out[i] = mg_bf2f_cpu(b[begin + i]);
+        } else if (tv.dtype == "F32" && tv.nbytes == (size_t)total_len * 4u) {
+            std::vector<float> f(total_len);
+            st.read_tensor(tv, f.data());
+            for (uint32_t i = 0; i < count; ++i) out[i] = f[begin + i];
+        }
+        return out;
+    }
+
+    void load_shard(L0Runtime& r, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
+                    const std::string& base_name, const XeFitqV4ShardSpec& shard,
+                    XeFitqV4HMode h_in_mode, bool keep_host_lora_signs) {
+        MuseXeFitqSlot tmp;
+        tmp.rt = &r;
+        try {
+            tmp.w.load(r, st, stream, base_name, shard, h_in_mode);
+            const std::string hdr_key = XeFitqV4Linear::find_header_key(st, base_name);
+            const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
+            const uint32_t k_begin = tmp.w.slice.col_begin;
+            const uint32_t k_cnt = tmp.w.hdr.k_pad;
+            const uint32_t full_k = tmp.w.slice.full_k_pad;
+            std::vector<float> suh_f32;
+            if (st.has(stem + ".suh_f16")) {
+                suh_f32 = read_sign_vec_f32(st, stem + ".suh_f16", full_k, k_begin, k_cnt);
+            } else if (st.has(stem + ".suh_bit1")) {
+                suh_f32 = read_sign_vec_f32(st, stem + ".suh_bit1", full_k, k_begin, k_cnt);
+            } else if (st.has(stem + ".suh")) {
+                suh_f32 = read_sign_vec_f32(st, stem + ".suh", full_k, k_begin, k_cnt);
+            }
+            if (!suh_f32.empty()) {
+                std::vector<uint16_t> suh_bf16(k_cnt);
+                for (uint32_t i = 0; i < k_cnt; ++i) suh_bf16[i] = mg_f2bf_cpu(suh_f32[i]);
+                tmp.suh_bf16_bytes = (size_t)k_cnt * sizeof(uint16_t);
+                tmp.d_suh_bf16 = r.alloc_device(tmp.suh_bf16_bytes, 64);
+                {
+                    L0Runtime::DmaUnwindGuard guard(r);
+                    r.h2d(tmp.d_suh_bf16, suh_bf16.data(), tmp.suh_bf16_bytes);
+                    r.sync();
+                }
+            }
+            if (keep_host_lora_signs) {
+                tmp.h_suh_f32 = std::move(suh_f32);
+                const uint32_t n_begin = tmp.w.slice.row_begin;
+                const uint32_t n_cnt = tmp.w.hdr.n_pad;
+                const uint32_t full_n = tmp.w.slice.full_n_pad;
+                if (st.has(stem + ".svh")) {
+                    tmp.h_svh_f32 = read_sign_vec_f32(st, stem + ".svh", full_n, n_begin, n_cnt);
+                }
+            }
+        } catch (...) {
+            tmp.release();
+            throw;
+        }
+        *this = std::move(tmp);
+    }
+};
+
+struct MuseXeFitqScratch {
+    L0Runtime* rt = nullptr;
+    void* d_a_f16 = nullptr;
+    size_t a_f16_bytes = 0;
+    void* d_a_i8 = nullptr;
+    size_t a_i8_bytes = 0;
+    void* d_sx = nullptr;
+    size_t sx_bytes = 0;
+    void* d_strip = nullptr;
+    size_t strip_bytes = 0;
+    int cap_rows = 0;
+    int cap_k = 0;
+
+    MuseXeFitqScratch() = default;
+    MuseXeFitqScratch(const MuseXeFitqScratch&) = delete;
+    MuseXeFitqScratch& operator=(const MuseXeFitqScratch&) = delete;
+    ~MuseXeFitqScratch() { release(); }
+
+    void release() noexcept {
+        if (rt) {
+            if (d_strip) { try { rt->free_device(d_strip, strip_bytes); } catch (...) {} }
+            if (d_sx)    { try { rt->free_device(d_sx, sx_bytes); } catch (...) {} }
+            if (d_a_i8)  { try { rt->free_device(d_a_i8, a_i8_bytes); } catch (...) {} }
+            if (d_a_f16) { try { rt->free_device(d_a_f16, a_f16_bytes); } catch (...) {} }
+        }
+        d_strip = d_sx = d_a_i8 = d_a_f16 = nullptr;
+        strip_bytes = sx_bytes = a_i8_bytes = a_f16_bytes = 0;
+        cap_rows = cap_k = 0;
+        rt = nullptr;
+    }
+
+    void ensure(L0Runtime& r, int max_rows, int max_k, int max_n, int xe_cores) {
+        if (rt == &r && max_rows <= cap_rows && max_k <= cap_k && d_a_f16 != nullptr) return;
+        release();
+        rt = &r;
+        const size_t need_f16 = (size_t)max_rows * (size_t)max_k * sizeof(uint16_t);
+        const size_t need_i8  = (size_t)max_rows * (size_t)max_k;
+        const size_t need_sx  = (size_t)max_rows * (size_t)(max_k / 16 + 1) * sizeof(float);
+        const int strip_n = xefitq_v4_strip_n_for_sku(std::max(128, max_n), std::max(256, max_k),
+                                                      xe_cores, size_t(20) << 20);
+        const size_t need_strip = std::max<size_t>(size_t(4) << 20,
+                                                   (size_t)strip_n * (size_t)max_k * sizeof(uint16_t));
+        try {
+            d_a_f16 = r.alloc_device(need_f16, 64); a_f16_bytes = need_f16;
+            d_a_i8  = r.alloc_device(need_i8, 64);  a_i8_bytes  = need_i8;
+            d_sx    = r.alloc_device(need_sx, 64);  sx_bytes    = need_sx;
+            d_strip = r.alloc_device(need_strip, 64); strip_bytes = need_strip;
+            cap_rows = max_rows;
+            cap_k = max_k;
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+};
+
+struct MuseXeFitqState {
+    bool is_v4p1 = false;
+    XeFitqV4EnvFlags env{};
+    Exl3PrefillDtype policy = Exl3PrefillDtype::Auto;
+    XeFitqV4Kernels kernels{};
+    MuseXeFitqScratch scratch{};
+    std::vector<MuseXeFitqSlot> slots;
+    std::unordered_map<int, XeFitqV4LoraGpu> lora_gpu;
+
+    int add_slot(MuseXeFitqSlot&& s) {
+        const int id = static_cast<int>(slots.size());
+        slots.push_back(std::move(s));
+        return id;
+    }
+
+    void clear_host_lora_signs() {
+        for (auto& s : slots) {
+            s.h_suh_f32.clear();
+            s.h_suh_f32.shrink_to_fit();
+            s.h_svh_f32.clear();
+            s.h_svh_f32.shrink_to_fit();
+        }
+    }
+
+    bool can_triple_qkv(int q_id, int k_id, int v_id) const noexcept {
+        if (env.no_fuse || !kernels.loaded || kernels.k_triple_qkv == nullptr) return false;
+        if (q_id < 0 || k_id < 0 || v_id < 0) return false;
+        const auto& sq = slots[(size_t)q_id];
+        const auto& sk = slots[(size_t)k_id];
+        const auto& sv = slots[(size_t)v_id];
+        if (!sq.w.valid() || !sk.w.valid() || !sv.w.valid()) return false;
+        return sq.w.hdr.state_bits == 16u && sk.w.hdr.state_bits == 16u && sv.w.hdr.state_bits == 16u &&
+               sq.w.hdr.n16 == 64u && sk.w.hdr.n16 == 64u && sv.w.hdr.n16 == 64u &&
+               sq.w.hdr.k_pad == sk.w.hdr.k_pad && sk.w.hdr.k_pad == sv.w.hdr.k_pad &&
+               sk.w.hdr.n_pad == sv.w.hdr.n_pad && sq.w.hdr.n_pad >= sk.w.hdr.n_pad &&
+               !sq.w.hdr.use_h128_out() && !sk.w.hdr.use_h128_out() && !sv.w.hdr.use_h128_out() &&
+               sq.w.h_in == XeFitqV4HMode::H16 && sk.w.h_in == XeFitqV4HMode::H16 && sv.w.h_in == XeFitqV4HMode::H16 &&
+               sq.d_suh_bf16 == nullptr && sk.d_suh_bf16 == nullptr && sv.d_suh_bf16 == nullptr;
+    }
+
+    void launch_triple_qkv(L0Runtime& rt, int q_id, int k_id, int v_id,
+                           const void* x_bf16, void* out_q, void* out_k, void* out_v) const {
+        const auto& sq = slots[(size_t)q_id];
+        const auto& sk = slots[(size_t)k_id];
+        const auto& sv = slots[(size_t)v_id];
+        const int k_dim = static_cast<int>(sq.w.hdr.k_pad);
+        const int h_in_mode = (sq.w.h_in == XeFitqV4HMode::H128) ? 2 : (sq.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+        rt.launch(kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
+                  x_bf16, sq.d_suh_bf16, scratch.d_a_f16, 1, k_dim, sq.d_suh_bf16 ? 1 : 0, h_in_mode);
+        const int apply_out_h16 = (sq.w.h_out == XeFitqV4HMode::H16) ? 1 : 0;
+        xefitq_v4_launch_triple_qkv(rt, kernels, sq.w, sk.w, sv.w,
+                                    scratch.d_a_f16, sq.w.d_suh_f16,
+                                    out_q, out_k, out_v,
+                                    /*apply_in_h16=*/0, apply_out_h16, env);
+    }
+
+    bool can_pair_gateup_silu(int g_id, int u_id, bool has_down_lora) const noexcept {
+        if (!muse_xefitq_can_fuse_mlp_down(has_down_lora, env)) return false;
+        if (!kernels.loaded || kernels.k_pair_gateup_silu == nullptr) return false;
+        if (g_id < 0 || u_id < 0) return false;
+        const auto& sg = slots[(size_t)g_id];
+        const auto& su = slots[(size_t)u_id];
+        return xefitq_v4_can_pair_gateup_silu(sg.w, su.w, has_down_lora, env) &&
+               !sg.w.hdr.use_h128_out() && !su.w.hdr.use_h128_out() &&
+               sg.w.h_in == XeFitqV4HMode::H16 && su.w.h_in == XeFitqV4HMode::H16 &&
+               sg.d_suh_bf16 == nullptr && su.d_suh_bf16 == nullptr;
+    }
+
+    void launch_pair_gateup_silu(L0Runtime& rt, int g_id, int u_id,
+                                 const void* x_bf16, void* out_act_bf16) const {
+        const auto& sg = slots[(size_t)g_id];
+        const auto& su = slots[(size_t)u_id];
+        const int k_dim = static_cast<int>(sg.w.hdr.k_pad);
+        const int h_in_mode = (sg.w.h_in == XeFitqV4HMode::H128) ? 2 : (sg.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+        rt.launch(kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
+                  x_bf16, sg.d_suh_bf16, scratch.d_a_f16, 1, k_dim, sg.d_suh_bf16 ? 1 : 0, h_in_mode);
+        const int apply_out_h16 = (sg.w.h_out == XeFitqV4HMode::H16) ? 1 : 0;
+        xefitq_v4_launch_pair_gateup_silu(rt, kernels, sg.w, su.w,
+                                          scratch.d_a_f16, sg.w.d_suh_f16, out_act_bf16,
+                                          /*apply_in_h16=*/0, apply_out_h16);
+    }
+
+    void launch_linear(L0Runtime& rt, int id, const void* x_bf16, void* y_bf16, int M, int out_n) const {
+        if (M <= 0) return;
+        const auto& s = slots[(size_t)id];
+        const XeFitqV4Linear& w = s.w;
+        const int k_dim = static_cast<int>(w.hdr.k_pad);
+        const int use_suh = (s.d_suh_bf16 != nullptr) ? 1 : 0;
+        const XeFitqV4Route route = select_xefitq_v4_route(M, w.hdr, policy, /*is_gemma4_12b=*/false, env);
+        if (route == XeFitqV4Route::DecodeM1) {
+            const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+            rt.launch(kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
+                      x_bf16, s.d_suh_bf16, scratch.d_a_f16, 1, k_dim, use_suh, h_in_mode);
+            xefitq_v4_launch_decode_m1(rt, kernels, w, scratch.d_a_f16, y_bf16);
+            return;
+        }
+        const bool use_h128_in = (w.h_in == XeFitqV4HMode::H128);
+        if (route == XeFitqV4Route::VerifyXmxM2_16 &&
+            out_n == static_cast<int>(w.hdr.n_pad) && !w.hdr.use_h128_out()) {
+            xefitq_v4_launch_prefill_actq(rt, kernels, x_bf16, s.d_suh_bf16,
+                                          scratch.d_a_i8, scratch.d_sx, M, k_dim, use_h128_in, use_suh);
+            xefitq_v4_launch_verify_m2_16(rt, kernels, w, scratch.d_a_i8, scratch.d_sx, y_bf16, M);
+            return;
+        }
+        auto fp16_fallback = [&]() {
+            xefitq_v4_launch_prefill_fp16_exact(rt, kernels, w, x_bf16, s.d_suh_bf16,
+                                                scratch.d_a_f16, scratch.d_strip, scratch.strip_bytes,
+                                                nullptr, y_bf16, M, out_n, 0, use_suh);
+        };
+        if (route == XeFitqV4Route::ExactFp16) {
+            fp16_fallback();
+            return;
+        }
+        xefitq_v4_launch_prefill_actq(rt, kernels, x_bf16, s.d_suh_bf16,
+                                      scratch.d_a_i8, scratch.d_sx, M, k_dim, use_h128_in, use_suh);
+        xefitq_v4_launch_prefill_linear(rt, kernels, w, scratch.d_a_i8, scratch.d_sx,
+                                        scratch.d_strip, scratch.strip_bytes,
+                                        nullptr, y_bf16, M, out_n, 0,
+                                        policy, /*is_gemma4_12b=*/false, env, fp16_fallback);
+    }
+};
 
 } // namespace
 
@@ -1226,6 +1702,9 @@ struct MuseGlimmerModel::Impl {
     size_t exl3_a_f16_bytes = 0;
     void* d_logits_exl3_pad = nullptr;
 
+    // XeFITQ v4.0/v4.1 runtime state (allocated when detect_xefitq_format_or_throw matches)
+    std::unique_ptr<MuseXeFitqState> xefitq;
+
     // Weights
     MuseLinear embed_tokens; // present on first stage (and last stage if DFlash-2 attached)
     MuseLinear lm_head;      // present on last stage (column-sharded on TP=2)
@@ -1543,6 +2022,10 @@ struct MuseGlimmerModel::Impl {
         if (const char* esk = std::getenv("XE_MG_XMX_SPLITK")) {
             xmx_splitk_override = (std::atoi(esk) != 0) ? 1 : 0;
         }
+        if (xefitq) {
+            xefitq->kernels.try_load(*rt, opt.kernel_dir);
+            xefitq->kernels.require_loaded("MuseGlimmer");
+        }
     }
 
     bool use_q4_xmx_splitk() const noexcept {
@@ -1852,6 +2335,7 @@ struct MuseGlimmerModel::Impl {
         rel_d(link_inbox_dev[0], link_inbox_bytes);
         rel_d(link_inbox_dev[1], link_inbox_bytes);
         link_inbox_bytes = 0;
+        xefitq.reset();
     }
 
     void ensure_exl3_a_f16(size_t need) {
@@ -1895,10 +2379,15 @@ struct MuseGlimmerModel::Impl {
         d_xi8     = rt->alloc_device(xi8_bytes);
         d_xsc     = rt->alloc_device((size_t)cap * sizeof(uint16_t));
         d_xgsum   = rt->alloc_device((size_t)cap * (size_t)(max_k / 256 + 1) * sizeof(float));
-        // An EXL3 target with an EXL3 drafter has no INT4 projection.
-        if (!d_q4_strip && (cfg.quant_format != MuseQuantFormat::EXL3_MUL1 ||
+        // An EXL3 or XeFITQ target without a Q4 drafter has no INT4 projection.
+        const bool target_no_q4 = (cfg.quant_format == MuseQuantFormat::EXL3_MUL1) || (xefitq != nullptr);
+        if (!d_q4_strip && (!target_no_q4 ||
                             (df.loaded && df.cfg.quant_format != MuseQuantFormat::EXL3_MUL1))) {
             d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
+        }
+        if (xefitq) {
+            const int xe_dim = std::max({D, I, Q});
+            xefitq->scratch.ensure(*rt, cap, xe_dim, xe_dim, xefitq->kernels.xe_cores);
         }
         if (!d_skv_m) {
             skv_cap_rows = (slots > 1) ? std::max({kMaxVerify, slots, 32}) : kMaxVerify;
@@ -2389,6 +2878,83 @@ struct MuseGlimmerModel::Impl {
         return 1;
     }
 
+    // Sub-tile row-sliced XeFITQ v4 projection + BCS P2P AllReduce overlap (S=4 on M>=1024).
+    // Returns 0 = not taken, 1 = projection + AllReduce done, 2 = projection + AllReduce + fused sandwich norm done.
+    int launch_xefitq_tp2_overlap_and_allreduce(const MuseLinear& lin, void* x, void* out, int M, int D, int layer_idx,
+                                                const char* proj_name, bool allow_xmx, bool recording, bool has_lora,
+                                                void* post_w = nullptr, void* pre_w = nullptr) {
+        const int req = muse_tp_overlap_req_slices();
+        if (req < 0 || recording || has_lora || !allow_xmx || M <= 16) return 0;
+        if (opt.tp_size != 2 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || !rt->has_copy_engine()) return 0;
+        if (M > tp_max_rows || (D % 16) != 0) return 0;
+        const bool use_i8 = !tp_bf16_prefill;
+        if (use_i8 && tp_pack_local_dev == nullptr) return 0;
+        if (!lin.is_xefitq() || !xefitq) return 0;
+        const int S = exl3_dp_choose_tp_slices(M, req);
+        if (S < 2 || S > 8 || (M % S) != 0) return 0;
+
+        const int sm = M / S;
+        const size_t slice_bytes = use_i8
+            ? ((((size_t)sm * (size_t)D) + 15ULL) & ~15ULL) + (size_t)sm * sizeof(float)
+            : (size_t)sm * (size_t)D * sizeof(uint16_t);
+        if (slice_bytes * (size_t)S > tp_slot_bytes) return 0;
+
+        const uint64_t ep = ++tp_ar_seq;
+        const int slot = (int)(ep & 1ULL);
+
+        rt->ts_project(M, layer_idx, proj_name, [&] { return lin.weight_bytes; }, [&] {
+            for (int si = 0; si < S; ++si) {
+                const int m0 = si * sm;
+                const void* x_s = static_cast<const uint8_t*>(x) + (size_t)m0 * (size_t)lin.K * sizeof(uint16_t);
+                void* out_s     = static_cast<uint8_t*>(out)     + (size_t)m0 * (size_t)D * sizeof(uint16_t);
+                xefitq->launch_linear(*rt, lin.xefitq_id, x_s, out_s, sm, D);
+
+                const size_t off_s = (size_t)si * slice_bytes;
+                ze_event_handle_t ev_c2b  = rt->copy_event((uint32_t)si);
+                ze_event_handle_t ev_done = (si + 1 == S) ? rt->copy_event(9) : nullptr;
+                void* peer_s = static_cast<uint8_t*>(tp_peer_recv[slot]) + off_s;
+                if (use_i8) {
+                    void* pack_s = static_cast<uint8_t*>(tp_pack_local_dev) + off_s;
+                    rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)sm, 1, 1, 256, 1, 1, out_s, pack_s, sm, D);
+                    rt->ccs_barrier_signal(ev_c2b);
+                    rt->bcs_wait(ev_c2b);
+                    ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_xe_ov_c2b)");
+                    rt->copy_bcs(peer_s, pack_s, slice_bytes, ev_done, 0, nullptr);
+                } else {
+                    rt->ccs_barrier_signal(ev_c2b);
+                    rt->bcs_wait(ev_c2b);
+                    ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_xe_ov_c2b)");
+                    rt->copy_bcs(peer_s, out_s, slice_bytes, ev_done, 0, nullptr);
+                }
+            }
+        });
+
+        ze_event_handle_t ev_done = rt->copy_event(9);
+        rt->ccs_wait(ev_done);
+        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_done), "EventReset(mg_xe_ov_done)");
+        rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
+        rt->barrier(); // L1/L2 invalidate after peer P2P write to tp_recv_dev[slot]!
+        if (use_i8) {
+            if (post_w != nullptr && pre_w != nullptr && D <= 8192 &&
+                k_tp2_ar_unpack_add_i8_post_pre_norm != nullptr) {
+                const int64_t sb64 = (int64_t)slice_bytes;
+                rt->launch(k_tp2_ar_unpack_add_i8_post_pre_norm, (uint32_t)M, 1, 1, 256, 1, 1,
+                           d_res, out, tp_recv_dev[slot], post_w, pre_w, d_h,
+                           M, D, sm, sb64, cfg.post_norm_eps, cfg.rms_norm_eps);
+                return 2;
+            }
+            for (int si = 0; si < S; ++si) {
+                void* src_s  = static_cast<uint8_t*>(out) + (size_t)(si * sm) * (size_t)D * sizeof(uint16_t);
+                void* recv_s = static_cast<uint8_t*>(tp_recv_dev[slot]) + (size_t)si * slice_bytes;
+                rt->launch(k_tp2_ar_unpack_add_i8, (uint32_t)sm, 1, 1, 256, 1, 1, src_s, recv_s, sm, D);
+            }
+        } else {
+            const int elems = M * D;
+            rt->launch(k_tp2_ar_add, ceil_div_u32(elems, 256), 1, 1, 256, 1, 1, out, tp_recv_dev[slot], elems);
+        }
+        return 1;
+    }
+
     Exl3DpPath exl3_dp_choose_layer(int /*layer_idx*/, int bits2, int M, int N, int K) const {
         return exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true, bits2, M, N, K,
                               /*is_lm_head=*/false, exl3_dp_min_rows_i8(exl3_dp.cores));
@@ -2599,7 +3165,9 @@ struct MuseGlimmerModel::Impl {
         const int N = lin.N;
         const bool use_xmx = allow_xmx && (M >= 5);
         rt->ts_project(M, layer_idx, prof_name, [&] { return lin.weight_bytes; }, [&] {
-            if (lin.fmt == MuseQuantFormat::EXL3_MUL1) {
+            if (lin.is_xefitq() && xefitq) {
+                xefitq->launch_linear(*rt, lin.xefitq_id, x, y, M, N);
+            } else if (lin.fmt == MuseQuantFormat::EXL3_MUL1) {
                 launch_exl3_linear_bf16(lin, x, y, M, layer_idx, allow_xmx);
             } else if (lin.fmt == MuseQuantFormat::FRACTIONAL_Q4) {
                 if (lin.q4_t16) {
@@ -2843,7 +3411,7 @@ struct MuseGlimmerModel::Impl {
     }
 
     void launch_lora_apply(const MuseLayerWeights::LoraDevProj& proj, const void* x, void* dst,
-                           int M, int dst_stride, int col_offset, float scale) {
+                           int M, int dst_stride, int col_offset, float scale, int xefitq_id = -1) {
         if (!proj.active() || scale == 0.0f) return;
         ensure_lora_scratch(M);
         if (k_lora_a_proj_m8 != nullptr) {
@@ -2852,6 +3420,15 @@ struct MuseGlimmerModel::Impl {
         } else {
             rt->launch(k_lora_a_proj, (uint32_t)proj.rank, (uint32_t)M, 1u, 16u, 1u, 1u,
                        x, proj.a, d_lora_h, M, proj.in_dim, proj.rank);
+        }
+        if (xefitq_id >= 0 && xefitq && xefitq->kernels.k_lora_merge &&
+            dst_stride == proj.out_dim && col_offset == 0) {
+            auto it = xefitq->lora_gpu.find(xefitq_id);
+            if (it != xefitq->lora_gpu.end() && it->second.d_b_mat() != nullptr) {
+                xefitq_v4_launch_lora_merge(*rt, xefitq->kernels, dst, it->second.d_b_mat(), d_lora_h,
+                                            nullptr, dst, M, proj.out_dim, proj.rank, scale, /*h_mode=*/0);
+                return;
+            }
         }
         if (k_lora_b_add_bt_m8 != nullptr) {
             rt->launch(k_lora_b_add_bt_m8, (uint32_t)((proj.out_dim + 255) / 256), (uint32_t)((M + 7) / 8), 1u, 256u, 1u, 1u,
@@ -2920,41 +3497,75 @@ struct MuseGlimmerModel::Impl {
         }
         lora_max_rank = adapter.rank;
         size_t lora_bytes = 0;
-        L0Runtime::DmaUnwindGuard guard(*rt);
-        std::vector<std::vector<float>> bt_hold;
-        bt_hold.reserve(adapter.projections.size() + (adapter.has_lm_head ? 1u : 0u));
-        for (const auto& p : adapter.projections) {
-            auto& lw = layers[(size_t)(p.layer - lb)];
-            auto& dst = lw.lora[(size_t)muse_lora_module_index(p.module)];
-            const size_t ab = p.a.size() * sizeof(float);
-            const size_t bb = p.b.size() * sizeof(float);
-            dst.a = rt->alloc_device(ab);
-            dst.bt = rt->alloc_device(bb);
-            dst.rank = p.rank;
-            dst.in_dim = p.in_dim;
-            dst.out_dim = p.out_dim;
-            bt_hold.push_back(qwen4_lora_transpose_b(p.b, p.out_dim, p.rank));
-            rt->h2d(dst.a, p.a.data(), ab); // h2d-batch-synced
-            rt->h2d(dst.bt, bt_hold.back().data(), bb); // h2d-batch-synced
-            lw.lora_scale = adapter.scale;
-            lora_bytes += ab + bb;
+        {
+            L0Runtime::DmaUnwindGuard guard(*rt);
+            std::vector<std::vector<float>> bt_hold;
+            bt_hold.reserve(adapter.projections.size() + (adapter.has_lm_head ? 1u : 0u));
+            for (const auto& p : adapter.projections) {
+                auto& lw = layers[(size_t)(p.layer - lb)];
+                auto& dst = lw.lora[(size_t)muse_lora_module_index(p.module)];
+                const size_t ab = p.a.size() * sizeof(float);
+                const size_t bb = p.b.size() * sizeof(float);
+                dst.a = rt->alloc_device(ab);
+                dst.bt = rt->alloc_device(bb);
+                dst.rank = p.rank;
+                dst.in_dim = p.in_dim;
+                dst.out_dim = p.out_dim;
+                bt_hold.push_back(qwen4_lora_transpose_b(p.b, p.out_dim, p.rank));
+                rt->h2d(dst.a, p.a.data(), ab); // h2d-batch-synced
+                rt->h2d(dst.bt, bt_hold.back().data(), bb); // h2d-batch-synced
+                lw.lora_scale = adapter.scale;
+                lora_bytes += ab + bb;
+            }
+            if (adapter.has_lm_head) {
+                const auto& p = adapter.lm_head;
+                const size_t ab = p.a.size() * sizeof(float);
+                const size_t bb = p.b.size() * sizeof(float);
+                lora_lmhead.a = rt->alloc_device(ab);
+                lora_lmhead.bt = rt->alloc_device(bb);
+                lora_lmhead.rank = p.rank;
+                lora_lmhead.in_dim = p.in_dim;
+                lora_lmhead.out_dim = p.out_dim;
+                lora_lmhead_scale = adapter.scale;
+                bt_hold.push_back(qwen4_lora_transpose_b(p.b, p.out_dim, p.rank));
+                rt->h2d(lora_lmhead.a, p.a.data(), ab); // h2d-batch-synced
+                rt->h2d(lora_lmhead.bt, bt_hold.back().data(), bb); // h2d-batch-synced
+                lora_bytes += ab + bb;
+            }
+            rt->sync();
         }
-        if (adapter.has_lm_head) {
-            const auto& p = adapter.lm_head;
-            const size_t ab = p.a.size() * sizeof(float);
-            const size_t bb = p.b.size() * sizeof(float);
-            lora_lmhead.a = rt->alloc_device(ab);
-            lora_lmhead.bt = rt->alloc_device(bb);
-            lora_lmhead.rank = p.rank;
-            lora_lmhead.in_dim = p.in_dim;
-            lora_lmhead.out_dim = p.out_dim;
-            lora_lmhead_scale = adapter.scale;
-            bt_hold.push_back(qwen4_lora_transpose_b(p.b, p.out_dim, p.rank));
-            rt->h2d(lora_lmhead.a, p.a.data(), ab); // h2d-batch-synced
-            rt->h2d(lora_lmhead.bt, bt_hold.back().data(), bb); // h2d-batch-synced
-            lora_bytes += ab + bb;
+        if (xefitq) {
+            auto muse_lin_for = [](const MuseLayerWeights& lw, MuseLoraModule m) -> const MuseLinear* {
+                switch (m) {
+                    case MuseLoraModule::QProj:        return &lw.q_proj;
+                    case MuseLoraModule::KProj:        return &lw.k_proj;
+                    case MuseLoraModule::VProj:        return &lw.v_proj;
+                    case MuseLoraModule::AttnGateProj: return &lw.gate_proj;
+                    case MuseLoraModule::OProj:        return &lw.o_proj;
+                    case MuseLoraModule::MlpGateProj:  return &lw.mlp_gate;
+                    case MuseLoraModule::MlpUpProj:    return &lw.mlp_up;
+                    case MuseLoraModule::MlpDownProj:  return &lw.mlp_down;
+                    default:                           return nullptr;
+                }
+            };
+            for (const auto& p : adapter.projections) {
+                const auto& lw = layers[(size_t)(p.layer - lb)];
+                const MuseLinear* lin = muse_lin_for(lw, p.module);
+                if (!lin || !lin->is_xefitq()) continue;
+                const auto& slot = xefitq->slots[(size_t)lin->xefitq_id];
+                const uint32_t in_hdim =
+                    (slot.w.h_in == XeFitqV4HMode::H128) ? 128u : (slot.w.h_in == XeFitqV4HMode::H16 ? 16u : 0u);
+                const uint8_t out_hdim =
+                    (slot.w.h_out == XeFitqV4HMode::H128) ? 128u : (slot.w.h_out == XeFitqV4HMode::H16 ? 16u : 0u);
+                const MuseXeFitqLoraPlan plan = prepare_muse_xefitq_lora(
+                    p, adapter.scale, in_hdim, out_hdim, slot.h_suh_f32, slot.h_svh_f32, xefitq->env);
+                if (!plan.active()) continue;
+                XeFitqV4LoraGpu gpu_lora;
+                gpu_lora.upload(*rt, plan.out_dim, plan.in_dim, plan.rank, /*h_mode=*/0, plan.a_rot, plan.b_raw);
+                lora_bytes += (size_t)plan.rank * (size_t)(plan.in_dim + plan.out_dim) * sizeof(uint16_t);
+                xefitq->lora_gpu.emplace(lin->xefitq_id, std::move(gpu_lora));
+            }
         }
-        rt->sync();
         weight_vram_bytes += lora_bytes;
         std::fprintf(stderr, "[MuseLora] Loaded PEFT LoRA from %s (r=%d, alpha=%.1f, scale=%.4f, projs=%zu, lm_head=%s, %.2f MiB VRAM)\n",
                      lora_dir_env, adapter.rank, adapter.lora_alpha, adapter.scale,
@@ -3030,9 +3641,63 @@ struct MuseGlimmerModel::Impl {
         std::string pfx = "model.";
         if (st.has("model.language_model.embed_tokens.weight") ||
             st.has("model.language_model.embed_tokens.weight_packed") ||
+            !find_muse_zipf_header_key(st, "model.language_model.embed_tokens").empty() ||
+            XeFitqV4Linear::has_layer(st, "model.language_model.layers.0.self_attn.q_proj") ||
             st.has("model.language_model.layers.0.input_layernorm.weight")) {
             pfx = "model.language_model.";
         }
+
+        const bool keep_lora_signs = (std::getenv("XE_LORA") != nullptr && std::getenv("XE_LORA")[0] != '\0');
+        auto load_lin = [&](const std::string& base, int full_n, int full_k,
+                            int row_off, int loc_n, int col_off, int loc_k,
+                            XeFitqV4ShardAxis axis,
+                            bool transpose_q4_scales = true,
+                            bool host_resident = false) -> MuseLinear {
+            if (xefitq && XeFitqV4Linear::has_layer(st, base)) {
+                MuseXeFitqSlot slot;
+                const XeFitqV4ShardSpec spec{axis, opt.tp_rank, opt.tp_size};
+                slot.load_shard(*rt, st, &stream, base, spec, XeFitqV4HMode::H16, keep_lora_signs);
+                if (static_cast<int>(slot.w.hdr.k_pad) != loc_k || static_cast<int>(slot.w.hdr.n_pad) < loc_n) {
+                    throw std::runtime_error("MuseGlimmer XeFITQ shard shape mismatch for '" + base +
+                                             "': got [" + std::to_string(slot.w.hdr.n_pad) + "," +
+                                             std::to_string(slot.w.hdr.k_pad) + "], expected [" +
+                                             std::to_string(loc_n) + "," + std::to_string(loc_k) + "]");
+                }
+                const size_t dev_b = slot.device_bytes();
+                MuseLinear lin;
+                lin.fmt = MuseQuantFormat::BF16;
+                lin.N = loc_n;
+                lin.K = loc_k;
+                lin.weight_bytes = dev_b;
+                lin.xefitq_id = xefitq->add_slot(std::move(slot));
+                weight_vram_bytes += dev_b;
+                return lin;
+            }
+            if (xefitq && !find_muse_zipf_header_key(st, base).empty()) {
+                std::vector<uint16_t> bf16 = decode_muse_zipf_bf16(st, base, full_n, full_k, row_off, loc_n);
+                const size_t bytes = bf16.size() * sizeof(uint16_t);
+                MuseLinear lin;
+                lin.fmt = MuseQuantFormat::BF16;
+                lin.N = loc_n;
+                lin.K = loc_k;
+                lin.w_bytes = bytes;
+                lin.weight_bytes = bytes;
+                if (host_resident) {
+                    lin.w_dev = rt->alloc_host(bytes);
+                    std::memcpy(lin.w_dev, bf16.data(), bytes);
+                } else {
+                    lin.w_dev = rt->alloc_device(bytes);
+                    L0Runtime::DmaUnwindGuard guard(*rt);
+                    rt->h2d(lin.w_dev, bf16.data(), bytes);
+                    rt->sync();
+                    weight_vram_bytes += bytes;
+                }
+                return lin;
+            }
+            return load_muse_linear(*rt, st, stream, base, cfg.quant_format,
+                                    full_n, full_k, row_off, loc_n, col_off, loc_k,
+                                    weight_vram_bytes, exl3_cfg.get(), transpose_q4_scales, host_resident);
+        };
 
         const int D = cfg.hidden_size;
         const int I = cfg.intermediate_size;
@@ -3045,10 +3710,9 @@ struct MuseGlimmerModel::Impl {
         const bool need_embed = is_first || (is_last && !opt.dflash_dir.empty());
 
         if (need_embed) {
-            embed_tokens = load_muse_linear(*rt, st, stream, pfx + "embed_tokens", cfg.quant_format,
-                                            cfg.vocab_size, D, 0, cfg.vocab_size, 0, D, weight_vram_bytes,
-                                            nullptr, /*transpose_q4_scales=*/false,
-                                            /*host_resident=*/env_flag_on("XE_EMBED_HOST"));
+            embed_tokens = load_lin(pfx + "embed_tokens", cfg.vocab_size, D, 0, cfg.vocab_size, 0, D,
+                                    XeFitqV4ShardAxis::None, /*transpose_q4_scales=*/false,
+                                    /*host_resident=*/env_flag_on("XE_EMBED_HOST"));
         }
 
         layers.resize((size_t)(le - lb));
@@ -3117,34 +3781,34 @@ struct MuseGlimmerModel::Impl {
             lw.post_ffn_ln  = upload_bf16_vec(*rt, st, stream, *tv_po, (size_t)D);
             weight_vram_bytes += 4ULL * (size_t)D * sizeof(uint16_t);
 
-            const Exl3Config* ec = exl3_cfg.get();
-            lw.q_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.q_proj", cfg.quant_format,
-                                         Hq * HD, D, q_row_off, hq_local * HD, 0, D, weight_vram_bytes, ec);
-            lw.k_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.k_proj", cfg.quant_format,
-                                         Hkv * HD, D, kv_row_off, hkv_local * HD, 0, D, weight_vram_bytes, ec);
-            lw.v_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.v_proj", cfg.quant_format,
-                                         Hkv * HD, D, kv_row_off, hkv_local * HD, 0, D, weight_vram_bytes, ec);
+            lw.q_proj = load_lin(lp + "self_attn.q_proj", Hq * HD, D, q_row_off, hq_local * HD, 0, D,
+                                 XeFitqV4ShardAxis::RowN);
+            lw.k_proj = load_lin(lp + "self_attn.k_proj", Hkv * HD, D, kv_row_off, hkv_local * HD, 0, D,
+                                 XeFitqV4ShardAxis::RowN);
+            lw.v_proj = load_lin(lp + "self_attn.v_proj", Hkv * HD, D, kv_row_off, hkv_local * HD, 0, D,
+                                 XeFitqV4ShardAxis::RowN);
             const std::string gate_base = st.has(lp + "self_attn.gate_proj.weight") ||
                                           st.has(lp + "self_attn.gate_proj.weight_packed") ||
                                           st.has(lp + "self_attn.gate_proj.trellis") ||
-                                          st.has(lp + "self_attn.gate_proj.qweight")
+                                          st.has(lp + "self_attn.gate_proj.qweight") ||
+                                          XeFitqV4Linear::has_layer(st, lp + "self_attn.gate_proj")
                                               ? (lp + "self_attn.gate_proj")
                                               : (lp + "self_attn.output_gate_proj");
-            lw.gate_proj = load_muse_linear(*rt, st, stream, gate_base, cfg.quant_format,
-                                            Hq * HD, D, q_row_off, hq_local * HD, 0, D, weight_vram_bytes, ec);
+            lw.gate_proj = load_lin(gate_base, Hq * HD, D, q_row_off, hq_local * HD, 0, D,
+                                    XeFitqV4ShardAxis::RowN);
             // Fuse [Q | K | V | Gate] into 1 contiguous linear (0 extra VRAM, -156 launches/tok, eliminates 12% MBU K/V!)
             lw.fused_qkvg = try_fuse_qkvg_linear(*rt, lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_proj, lw.qkvg_proj);
-            lw.o_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.o_proj", cfg.quant_format,
-                                         D, Hq * HD, 0, D, q_row_off, hq_local * HD, weight_vram_bytes, ec);
+            lw.o_proj = load_lin(lp + "self_attn.o_proj", D, Hq * HD, 0, D, q_row_off, hq_local * HD,
+                                 XeFitqV4ShardAxis::ColK);
 
-            lw.mlp_gate = load_muse_linear(*rt, st, stream, lp + "mlp.gate_proj", cfg.quant_format,
-                                           I, D, inter_off, inter_local, 0, D, weight_vram_bytes, ec);
-            lw.mlp_up   = load_muse_linear(*rt, st, stream, lp + "mlp.up_proj", cfg.quant_format,
-                                           I, D, inter_off, inter_local, 0, D, weight_vram_bytes, ec);
+            lw.mlp_gate = load_lin(lp + "mlp.gate_proj", I, D, inter_off, inter_local, 0, D,
+                                   XeFitqV4ShardAxis::RowN);
+            lw.mlp_up   = load_lin(lp + "mlp.up_proj", I, D, inter_off, inter_local, 0, D,
+                                   XeFitqV4ShardAxis::RowN);
             // Fuse [mlp_gate | mlp_up] into 1 contiguous linear (0 extra VRAM, -52 launches/step, ~96% MBU at M=1!)
             lw.fused_mlp_gu = try_fuse_mlp_gu_linear(*rt, lw.mlp_gate, lw.mlp_up, lw.mlp_gu);
-            lw.mlp_down = load_muse_linear(*rt, st, stream, lp + "mlp.down_proj", cfg.quant_format,
-                                           D, I, 0, D, inter_off, inter_local, weight_vram_bytes, ec);
+            lw.mlp_down = load_lin(lp + "mlp.down_proj", D, I, 0, D, inter_off, inter_local,
+                                   XeFitqV4ShardAxis::ColK);
             tile_q4_linears({&lw.q_proj, &lw.k_proj, &lw.v_proj, &lw.gate_proj, &lw.qkvg_proj, &lw.o_proj,
                              &lw.mlp_gate, &lw.mlp_up, &lw.mlp_gu, &lw.mlp_down});
 
@@ -3199,21 +3863,24 @@ struct MuseGlimmerModel::Impl {
             final_norm = upload_bf16_vec(*rt, st, stream, *tv_fn, (size_t)D);
             weight_vram_bytes += (size_t)D * sizeof(uint16_t);
 
+            const bool lmh_has_zipf = !find_muse_zipf_header_key(st, "lm_head").empty();
+            const bool lmh_has_xev4 = XeFitqV4Linear::has_layer(st, "lm_head");
             if (st.has("lm_head.weight") || st.has("lm_head.weight_packed") ||
-                st.has("lm_head.trellis") || st.has("lm_head.qweight")) {
-                lm_head = load_muse_linear(*rt, st, stream, "lm_head", cfg.quant_format,
-                                           cfg.vocab_size, D, v_off, v_local, 0, D, weight_vram_bytes,
-                                           exl3_cfg.get());
+                st.has("lm_head.trellis") || st.has("lm_head.qweight") ||
+                lmh_has_zipf || lmh_has_xev4) {
+                if (xefitq && lmh_has_xev4 && !lmh_has_zipf && !st.has("lm_head.weight")) {
+                    throw std::runtime_error("MuseGlimmer: fail-closed: lm_head.xev4 requires XEZ4 Zipf or BF16 lm_head");
+                }
+                lm_head = load_lin("lm_head", cfg.vocab_size, D, v_off, v_local, 0, D, XeFitqV4ShardAxis::RowN);
             } else if (cfg.tie_word_embeddings) {
-                lm_head = load_muse_linear(*rt, st, stream, pfx + "embed_tokens", cfg.quant_format,
-                                           cfg.vocab_size, D, v_off, v_local, 0, D, weight_vram_bytes,
-                                           exl3_cfg.get());
+                lm_head = load_lin(pfx + "embed_tokens", cfg.vocab_size, D, v_off, v_local, 0, D, XeFitqV4ShardAxis::RowN);
             } else {
                 throw std::runtime_error("MuseGlimmer: missing lm_head weights");
             }
         }
         st.drop_pages();
         load_lora_adapter_if_requested();
+        if (xefitq) xefitq->clear_host_lora_signs();
     }
 
     // Every device buffer that holds linear global KV (row = position), with its bytes per row.
@@ -3699,52 +4366,63 @@ struct MuseGlimmerModel::Impl {
                 }
                 exl3_qkvg_rot_ready = false;
                 if (!did_quad_qkvg) {
-                    const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
-                                            !use_bf16_act && (D % 256) == 0;
-                    const bool try_qg_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
-                                             lw.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                                             lw.gate_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                                             lw.q_proj.exl3_parts.size() == 1 &&
-                                             lw.gate_proj.exl3_parts.size() == 1 &&
-                                             lw.q_proj.exl3_parts[0].bits2 == 8 &&
-                                             lw.gate_proj.exl3_parts[0].bits2 == 8;
-                    bool did_qg_pair = false;
-                    bool did_kv_pair = false;
-                    if (try_qg_pair) {
-                        rt->ts_project(M, l, "qg_proj", [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes; }, [&] {
-                            did_qg_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.q_proj.exl3_parts[0], &lw.gate_proj.exl3_parts[0],
-                                                              d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_q, d_gate, M, 1);
+                    if (M == 1 && xefitq && lw.q_proj.is_xefitq() && lw.k_proj.is_xefitq() && lw.v_proj.is_xefitq() &&
+                        xefitq->can_triple_qkv(lw.q_proj.xefitq_id, lw.k_proj.xefitq_id, lw.v_proj.xefitq_id)) {
+                        rt->ts_project(M, l, "qkv_triple", [&] {
+                            return lw.q_proj.weight_bytes + lw.k_proj.weight_bytes + lw.v_proj.weight_bytes;
+                        }, [&] {
+                            xefitq->launch_triple_qkv(*rt, lw.q_proj.xefitq_id, lw.k_proj.xefitq_id, lw.v_proj.xefitq_id,
+                                                      d_h, d_q, d_k, d_v);
                         });
-                    }
-                    if (share_qkvg && !h_i8_valid) {
-                        rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                                   d_h, d_xi8, d_xsc, d_xgsum, M, D);
-                    }
-                    if (!did_qg_pair) {
-                        launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
-                    }
-                    if (!did_kv_pair && M <= 16 && lw.k_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.v_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                        lw.k_proj.exl3_parts.size() == 1 && lw.v_proj.exl3_parts.size() == 1 &&
-                        lw.k_proj.exl3_parts[0].bits2 == 8 && lw.v_proj.exl3_parts[0].bits2 == 8) {
-                        rt->ts_project(M, l, "kv_proj", [&] { return lw.k_proj.weight_bytes + lw.v_proj.weight_bytes; }, [&] {
-                            did_kv_pair = exl3_pair_kv_sk_b8_launch(*rt, exl3_sk, lw.k_proj.exl3_parts[0], lw.v_proj.exl3_parts[0],
-                                                                    d_h, d_k, d_v, M, 1);
-                        });
-                    }
-                    if (!did_kv_pair) {
-                        launch_linear_bf16(lw.k_proj,    d_h, d_k,    M, l, "k_proj",    share_qkvg, target_allow_xmx);
-                        launch_linear_bf16(lw.v_proj,    d_h, d_v,    M, l, "v_proj",    share_qkvg, target_allow_xmx);
-                    }
-                    if (!did_qg_pair) {
-                        launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
+                        launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", false, target_allow_xmx);
+                    } else {
+                        const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
+                                                !use_bf16_act && (D % 256) == 0;
+                        const bool try_qg_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
+                                                 lw.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                                 lw.gate_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                                 lw.q_proj.exl3_parts.size() == 1 &&
+                                                 lw.gate_proj.exl3_parts.size() == 1 &&
+                                                 lw.q_proj.exl3_parts[0].bits2 == 8 &&
+                                                 lw.gate_proj.exl3_parts[0].bits2 == 8;
+                        bool did_qg_pair = false;
+                        bool did_kv_pair = false;
+                        if (try_qg_pair) {
+                            rt->ts_project(M, l, "qg_proj", [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes; }, [&] {
+                                did_qg_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.q_proj.exl3_parts[0], &lw.gate_proj.exl3_parts[0],
+                                                                  d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_q, d_gate, M, 1);
+                            });
+                        }
+                        if (share_qkvg && !h_i8_valid) {
+                            rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                                       d_h, d_xi8, d_xsc, d_xgsum, M, D);
+                        }
+                        if (!did_qg_pair) {
+                            launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
+                        }
+                        if (!did_kv_pair && M <= 16 && lw.k_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.v_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                            lw.k_proj.exl3_parts.size() == 1 && lw.v_proj.exl3_parts.size() == 1 &&
+                            lw.k_proj.exl3_parts[0].bits2 == 8 && lw.v_proj.exl3_parts[0].bits2 == 8) {
+                            rt->ts_project(M, l, "kv_proj", [&] { return lw.k_proj.weight_bytes + lw.v_proj.weight_bytes; }, [&] {
+                                did_kv_pair = exl3_pair_kv_sk_b8_launch(*rt, exl3_sk, lw.k_proj.exl3_parts[0], lw.v_proj.exl3_parts[0],
+                                                                        d_h, d_k, d_v, M, 1);
+                            });
+                        }
+                        if (!did_kv_pair) {
+                            launch_linear_bf16(lw.k_proj,    d_h, d_k,    M, l, "k_proj",    share_qkvg, target_allow_xmx);
+                            launch_linear_bf16(lw.v_proj,    d_h, d_v,    M, l, "v_proj",    share_qkvg, target_allow_xmx);
+                        }
+                        if (!did_qg_pair) {
+                            launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
+                        }
                     }
                 }
                 if (lw.lora_scale != 0.0f) {
                     const int kv_dim = hkv_local * HD;
-                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::QProj)],        d_h, d_q,    M, q_dim,  0, lw.lora_scale);
-                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::KProj)],        d_h, d_k,    M, kv_dim, 0, lw.lora_scale);
-                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::VProj)],        d_h, d_v,    M, kv_dim, 0, lw.lora_scale);
-                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::AttnGateProj)], d_h, d_gate, M, q_dim,  0, lw.lora_scale);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::QProj)],        d_h, d_q,    M, q_dim,  0, lw.lora_scale, lw.q_proj.xefitq_id);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::KProj)],        d_h, d_k,    M, kv_dim, 0, lw.lora_scale, lw.k_proj.xefitq_id);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::VProj)],        d_h, d_v,    M, kv_dim, 0, lw.lora_scale, lw.v_proj.xefitq_id);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::AttnGateProj)], d_h, d_gate, M, q_dim,  0, lw.lora_scale, lw.gate_proj.xefitq_id);
                 }
                 h_i8_valid = false;
             }
@@ -4189,18 +4867,25 @@ struct MuseGlimmerModel::Impl {
                         rt->launch(k_attn_sigmoid_gate, ceil_div_u32(q_elems, 256), 1, 1, 256, 1, 1,
                                    d_attn_o, d_gate, q_elems);
                     }
-                    o_ar_rc = launch_exl3_tp2_overlap_and_allreduce(
-                        lw.o_proj, d_attn_o, d_sub_out, M, D, l, "o_proj", target_allow_xmx, recording, has_o_lora,
-                        [](int, int) { return false; },
-                        o_fuse_norm ? lw.post_attn_ln : nullptr,
-                        o_fuse_norm ? lw.pre_ffn_ln : nullptr);
+                    if (lw.o_proj.is_xefitq()) {
+                        o_ar_rc = launch_xefitq_tp2_overlap_and_allreduce(
+                            lw.o_proj, d_attn_o, d_sub_out, M, D, l, "o_proj", target_allow_xmx, recording, has_o_lora,
+                            o_fuse_norm ? lw.post_attn_ln : nullptr,
+                            o_fuse_norm ? lw.pre_ffn_ln : nullptr);
+                    } else {
+                        o_ar_rc = launch_exl3_tp2_overlap_and_allreduce(
+                            lw.o_proj, d_attn_o, d_sub_out, M, D, l, "o_proj", target_allow_xmx, recording, has_o_lora,
+                            [](int, int) { return false; },
+                            o_fuse_norm ? lw.post_attn_ln : nullptr,
+                            o_fuse_norm ? lw.pre_ffn_ln : nullptr);
+                    }
                     if (o_ar_rc == 0) {
                         launch_linear_bf16(lw.o_proj, d_attn_o, d_sub_out, M, l, "o_proj", false, target_allow_xmx);
                     }
                 }
             }
             if (lw.lora_scale != 0.0f) {
-                launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)], d_attn_o, d_sub_out, M, D, 0, lw.lora_scale);
+                launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)], d_attn_o, d_sub_out, M, D, 0, lw.lora_scale, lw.o_proj.xefitq_id);
             }
 
             // 5. Fused sandwich norm (+ L1-hot INT8 act_quant or 512-lane EXL3 rot_asum or BCS prefill AR+norm!)
@@ -4240,7 +4925,7 @@ struct MuseGlimmerModel::Impl {
                            M, D, cfg.post_norm_eps, cfg.rms_norm_eps, 2, 1);
                 exl3_mlp_rot_ready = true;
                 h_i8_valid = false;
-            } else if (opt.tp_size > 1 && M > kMaxVerify && !next_mlp_i8 &&
+            } else if (opt.tp_size > 1 && o_ar_rc == 0 && M > kMaxVerify && !next_mlp_i8 &&
                        tp2_prefill_ar_fused_sandwich(d_sub_out, d_res, lw.post_attn_ln, lw.pre_ffn_ln, d_h,
                                                      M, D, cfg.post_norm_eps, cfg.rms_norm_eps)) {
                 h_i8_valid = false;
@@ -4293,6 +4978,11 @@ struct MuseGlimmerModel::Impl {
                     launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
                 }
             } else {
+                const bool has_down_lora = (lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
+                const bool has_gu_lora = (lw.lora_scale != 0.0f &&
+                                          (lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpGateProj)].active() ||
+                                           lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpUpProj)].active()));
+                bool xefitq_silu_done = false;
                 bool did_gu_quad = false;
                 if (can_exl3_quad_mlp_gu(lw)) {
                     const Q4Exl3Part* guparts[2] = {&lw.mlp_gate.exl3_parts[0], &lw.mlp_up.exl3_parts[0]};
@@ -4305,37 +4995,45 @@ struct MuseGlimmerModel::Impl {
                 }
                 exl3_mlp_rot_ready = false;
                 if (!did_gu_quad) {
-                    const bool try_gu_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
-                                             lw.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                                             lw.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                                             lw.mlp_gate.exl3_parts.size() == 1 &&
-                                             lw.mlp_up.exl3_parts.size() == 1 &&
-                                             lw.mlp_gate.exl3_parts[0].bits2 == 8 &&
-                                             lw.mlp_up.exl3_parts[0].bits2 == 8;
-                    bool did_gu_pair = false;
-                    if (try_gu_pair) {
-                        rt->ts_project(M, l, "mlp_gu", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
-                            did_gu_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.mlp_gate.exl3_parts[0], &lw.mlp_up.exl3_parts[0],
-                                                              d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_mlp_g, d_mlp_u, M, 1);
+                    if (M == 1 && xefitq && lw.mlp_gate.is_xefitq() && lw.mlp_up.is_xefitq() &&
+                        !has_gu_lora && muse_xefitq_can_fuse_mlp_down(has_down_lora, xefitq->env) &&
+                        xefitq->can_pair_gateup_silu(lw.mlp_gate.xefitq_id, lw.mlp_up.xefitq_id, has_down_lora)) {
+                        rt->ts_project(M, l, "mlp_gu_silu", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
+                            xefitq->launch_pair_gateup_silu(*rt, lw.mlp_gate.xefitq_id, lw.mlp_up.xefitq_id, d_h, d_mlp_act);
                         });
-                    }
-                    if (!did_gu_pair) {
-                        if (next_mlp_i8 && !h_i8_valid) {
-                            rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                                       d_h, d_xi8, d_xsc, d_xgsum, M, D);
+                        xefitq_silu_done = true;
+                    } else {
+                        const bool try_gu_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
+                                                 lw.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                                 lw.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                                 lw.mlp_gate.exl3_parts.size() == 1 &&
+                                                 lw.mlp_up.exl3_parts.size() == 1 &&
+                                                 lw.mlp_gate.exl3_parts[0].bits2 == 8 &&
+                                                 lw.mlp_up.exl3_parts[0].bits2 == 8;
+                        bool did_gu_pair = false;
+                        if (try_gu_pair) {
+                            rt->ts_project(M, l, "mlp_gu", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
+                                did_gu_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.mlp_gate.exl3_parts[0], &lw.mlp_up.exl3_parts[0],
+                                                                  d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_mlp_g, d_mlp_u, M, 1);
+                            });
                         }
-                        launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, M, l, "mlp_gate", next_mlp_i8, target_allow_xmx);
-                        launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, M, l, "mlp_up",   next_mlp_i8, target_allow_xmx);
+                        if (!did_gu_pair) {
+                            if (next_mlp_i8 && !h_i8_valid) {
+                                rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                                           d_h, d_xi8, d_xsc, d_xgsum, M, D);
+                            }
+                            launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, M, l, "mlp_gate", next_mlp_i8, target_allow_xmx);
+                            launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, M, l, "mlp_up",   next_mlp_i8, target_allow_xmx);
+                        }
                     }
                 }
-                if (lw.lora_scale != 0.0f) {
-                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpGateProj)], d_h, d_mlp_g, M, inter_local, 0, lw.lora_scale);
-                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpUpProj)],   d_h, d_mlp_u, M, inter_local, 0, lw.lora_scale);
+                if (!xefitq_silu_done && lw.lora_scale != 0.0f) {
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpGateProj)], d_h, d_mlp_g, M, inter_local, 0, lw.lora_scale, lw.mlp_gate.xefitq_id);
+                    launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpUpProj)],   d_h, d_mlp_u, M, inter_local, 0, lw.lora_scale, lw.mlp_up.xefitq_id);
                 }
                 h_i8_valid = false;
-                const bool has_down_lora = (lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)].active());
                 bool did_fused_down_prefill = false;
-                if (!has_down_lora && (lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1) &&
+                if (!xefitq_silu_done && !has_down_lora && (lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1) &&
                     target_allow_xmx && (M > 16) && exl3_dp_enabled &&
                     lw.mlp_down.exl3_parts.size() == 1 && lw.mlp_down.exl3_parts[0].K <= 65536) {
                     const auto& part = lw.mlp_down.exl3_parts[0];
@@ -4371,7 +5069,7 @@ struct MuseGlimmerModel::Impl {
                 }
                 if (!did_fused_down_prefill) {
                     bool did_silu_down = false;
-                    if (!has_down_lora && M <= 64 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    if (!xefitq_silu_done && !has_down_lora && M <= 64 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
                         lw.mlp_down.exl3_parts.size() == 1) {
                         rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
                             did_silu_down = exl3_quad_silu_down_launch(*rt, exl3_sk, lw.mlp_down.exl3_parts[0],
@@ -4385,12 +5083,20 @@ struct MuseGlimmerModel::Impl {
                         });
                     }
                     if (!did_silu_down) {
-                        const int i_elems = M * inter_local;
-                        rt->launch(k_silu_mul, ceil_div_u32(i_elems, 2048), 1, 1, 256, 1, 1,
-                                   d_mlp_g, d_mlp_u, d_mlp_act, i_elems);
-                        mlp_ar_rc = launch_exl3_tp2_overlap_and_allreduce(
-                            lw.mlp_down, d_mlp_act, d_sub_out, M, D, l, "mlp_down", target_allow_xmx, recording, has_down_lora,
-                            [](int, int) { return false; }, mlp_post_w, mlp_pre_w);
+                        if (!xefitq_silu_done) {
+                            const int i_elems = M * inter_local;
+                            rt->launch(k_silu_mul, ceil_div_u32(i_elems, 2048), 1, 1, 256, 1, 1,
+                                       d_mlp_g, d_mlp_u, d_mlp_act, i_elems);
+                        }
+                        if (lw.mlp_down.is_xefitq()) {
+                            mlp_ar_rc = launch_xefitq_tp2_overlap_and_allreduce(
+                                lw.mlp_down, d_mlp_act, d_sub_out, M, D, l, "mlp_down", target_allow_xmx, recording, has_down_lora,
+                                mlp_post_w, mlp_pre_w);
+                        } else {
+                            mlp_ar_rc = launch_exl3_tp2_overlap_and_allreduce(
+                                lw.mlp_down, d_mlp_act, d_sub_out, M, D, l, "mlp_down", target_allow_xmx, recording, has_down_lora,
+                                [](int, int) { return false; }, mlp_post_w, mlp_pre_w);
+                        }
                         if (mlp_ar_rc == 0) {
                             launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
                         }
@@ -4398,7 +5104,7 @@ struct MuseGlimmerModel::Impl {
                 }
             }
             if (lw.lora_scale != 0.0f) {
-                launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)], d_mlp_act, d_sub_out, M, D, 0, lw.lora_scale);
+                launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpDownProj)], d_mlp_act, d_sub_out, M, D, 0, lw.lora_scale, lw.mlp_down.xefitq_id);
             }
 
             // 7. Next-layer sandwich fusion (+ L1-hot INT8 act_quant or 512-lane EXL3 4-way rot_asum or BCS prefill AR+norm!)
@@ -4439,7 +5145,7 @@ struct MuseGlimmerModel::Impl {
                                M, D, cfg.post_norm_eps, cfg.rms_norm_eps, 4, 1);
                     exl3_qkvg_rot_ready = true;
                     h_i8_valid = false;
-                } else if (opt.tp_size > 1 && M > kMaxVerify && !next_qkv_i8 &&
+                } else if (opt.tp_size > 1 && mlp_ar_rc == 0 && M > kMaxVerify && !next_qkv_i8 &&
                            tp2_prefill_ar_fused_sandwich(d_sub_out, d_res, lw.post_ffn_ln, next_lw.input_ln, d_h,
                                                          M, D, cfg.post_norm_eps, cfg.rms_norm_eps)) {
                     h_i8_valid = false;
@@ -5831,7 +6537,9 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     : owned_rt_(std::make_unique<L0Runtime>(opt.device)) {
     rt_ = owned_rt_.get();
     opt_ = opt;
-    cfg_ = MuseGlimmerConfig::from_dir(model_dir);
+    bool is_xefitq = false;
+    bool is_xefitq_v4p1 = false;
+    cfg_ = load_muse_config_with_xefitq(model_dir, is_xefitq, is_xefitq_v4p1);
     lb_ = std::max(0, opt_.layer_begin);
     le_ = (opt_.layer_end < 0) ? cfg_.num_hidden_layers : std::min(opt_.layer_end, cfg_.num_hidden_layers);
     if (lb_ > le_) throw std::runtime_error("MuseGlimmer: invalid layer range");
@@ -5842,6 +6550,12 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     d.cfg = cfg_;
     d.opt = opt_;
     d.model_dir = model_dir;
+    if (is_xefitq) {
+        d.xefitq = std::make_unique<MuseXeFitqState>();
+        d.xefitq->is_v4p1 = is_xefitq_v4p1;
+        d.xefitq->env = read_xefitq_v4_env_flags();
+        d.xefitq->policy = resolve_muse_xefitq_policy();
+    }
     d.slots = opt_.batch_slots;
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
         (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
@@ -5874,7 +6588,7 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
         d.v_off = 0;
         d.v_local = cfg_.vocab_size;
     } else {
-        const int half_v = (cfg_.quant_format == MuseQuantFormat::EXL3_MUL1)
+        const int half_v = (is_xefitq || cfg_.quant_format == MuseQuantFormat::EXL3_MUL1)
                                ? (((cfg_.vocab_size / 2 + 127) / 128) * 128)
                                : ((cfg_.vocab_size + 1) / 2);
         d.v_off = (opt_.tp_rank == 0) ? 0 : half_v;
@@ -5908,7 +6622,9 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
 
 MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, const MuseGlimmerOptions& opt)
     : rt_(&rt), opt_(opt) {
-    cfg_ = MuseGlimmerConfig::from_dir(model_dir);
+    bool is_xefitq = false;
+    bool is_xefitq_v4p1 = false;
+    cfg_ = load_muse_config_with_xefitq(model_dir, is_xefitq, is_xefitq_v4p1);
     lb_ = std::max(0, opt_.layer_begin);
     le_ = (opt_.layer_end < 0) ? cfg_.num_hidden_layers : std::min(opt_.layer_end, cfg_.num_hidden_layers);
     if (lb_ > le_) throw std::runtime_error("MuseGlimmer: invalid layer range");
@@ -5919,6 +6635,12 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     d.cfg = cfg_;
     d.opt = opt_;
     d.model_dir = model_dir;
+    if (is_xefitq) {
+        d.xefitq = std::make_unique<MuseXeFitqState>();
+        d.xefitq->is_v4p1 = is_xefitq_v4p1;
+        d.xefitq->env = read_xefitq_v4_env_flags();
+        d.xefitq->policy = resolve_muse_xefitq_policy();
+    }
     d.slots = opt_.batch_slots;
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
         (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
@@ -5951,7 +6673,7 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
         d.v_off = 0;
         d.v_local = cfg_.vocab_size;
     } else {
-        const int half_v = (cfg_.quant_format == MuseQuantFormat::EXL3_MUL1)
+        const int half_v = (is_xefitq || cfg_.quant_format == MuseQuantFormat::EXL3_MUL1)
                                ? (((cfg_.vocab_size / 2 + 127) / 128) * 128)
                                : ((cfg_.vocab_size + 1) / 2);
         d.v_off = (opt_.tp_rank == 0) ? 0 : half_v;
@@ -7565,10 +8287,13 @@ int MuseGlimmerModel::vocab_shard_size() const { return impl_->v_local; }
 std::string MuseGlimmerModel::describe() const {
     char buf[256];
     const double kv_gib = (impl_->kv_vram_bytes + (impl_->zc && impl_->zc->table ? impl_->zc->table->stats().pool_vram_bytes : 0ULL)) / 1073741824.0;
+    const char* fmt_name = impl_->xefitq
+                               ? (impl_->xefitq->is_v4p1 ? "XeFITQ-v4.1" : "XeFITQ-v4.0")
+                               : muse_quant_format_name(cfg_.quant_format);
     std::snprintf(buf, sizeof(buf),
                   "gpu%d[%s] layers=%d..%d fmt=%s kv=%s tp=%d/%d weights=%.2fGiB kv=%.2fGiB %s",
                   opt_.device, rt_->device_name_.c_str(), lb_, le_,
-                  muse_quant_format_name(cfg_.quant_format),
+                  fmt_name,
                   impl_->zc ? "bf16_zc_paged" : (opt_.kv_quant == MuseKvQuant::Q4 ? "q4_global" : "bf16"),
                   opt_.tp_rank, opt_.tp_size,
                   impl_->weight_vram_bytes / 1073741824.0,
@@ -7731,7 +8456,9 @@ private:
 
 MuseGlimmerPipeline::MuseGlimmerPipeline(const std::string& model_dir, const MuseGlimmerPipelineOptions& opt)
     : opt_(opt) {
-    const MuseGlimmerConfig cfg = MuseGlimmerConfig::from_dir(model_dir);
+    bool is_xefitq = false;
+    bool is_xefitq_v4p1 = false;
+    const MuseGlimmerConfig cfg = load_muse_config_with_xefitq(model_dir, is_xefitq, is_xefitq_v4p1);
     std::vector<int> devs = opt_.devices;
     if (devs.empty()) {
         const int nd = (int)L0Runtime::probe_devices().size();
@@ -7776,7 +8503,7 @@ MuseGlimmerPipeline::MuseGlimmerPipeline(const std::string& model_dir, const Mus
     int n_stages = opt_.pp;
     if (n_stages <= 0) {
         // Estimate total weight + KV bytes and choose minimum stages that fit comfortably across available GPUs.
-        const double bpw = (cfg.quant_format == MuseQuantFormat::BF16) ? 2.0 : 0.54;
+        const double bpw = is_xefitq ? 0.54 : ((cfg.quant_format == MuseQuantFormat::BF16) ? 2.0 : 0.54);
         const uint64_t layer_params =
             (uint64_t)cfg.hidden_size * ((uint64_t)cfg.num_attention_heads * (uint64_t)cfg.head_dim * 3ULL +
                                          (uint64_t)cfg.num_key_value_heads * (uint64_t)cfg.head_dim * 2ULL +

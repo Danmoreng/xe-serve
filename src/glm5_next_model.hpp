@@ -23,7 +23,7 @@
 
 namespace xe2 {
 
-enum class Glm5QuantKind { None, Fp8Block128, Exl3Mul1 };
+enum class Glm5QuantKind { None, Fp8Block128, Exl3Mul1, XeFitqV4 };
 
 struct Glm5NextConfig {
     int vocab = 0;
@@ -99,6 +99,8 @@ struct Glm5NextConfig {
     std::string fp8_fmt;
     int fp8_block_m = 0;
     int fp8_block_n = 0;
+    std::string xefitq_wire_ver;
+    uint32_t xefitq_bpw_n16 = 0;
 
     static Glm5NextConfig from_file(const std::string& config_json);
     static Glm5NextConfig from_json_text(const std::string& json_text);

@@ -15,6 +15,8 @@
 #include "qwen4_moe_hot_profile.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
+#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_moe_slab.hpp"
 
 #include <algorithm>
 #include <array>
@@ -112,7 +114,7 @@ std::vector<float> tensor_as_f32(const TensorView& tv) {
 }
 
 struct G5Linear {
-    enum class Kind { None, BF16, FP8, EXL3 } kind = Kind::None;
+    enum class Kind { None, BF16, FP8, EXL3, XeFitqV4 } kind = Kind::None;
     int N = 0, K = 0;
     int bits2 = 0;
     void* w = nullptr;       // BF16 words or FP8 codes
@@ -121,6 +123,7 @@ struct G5Linear {
     void* suh = nullptr;
     void* svh = nullptr;
     uint64_t bytes = 0;
+    std::shared_ptr<XeFitqV4Linear> xf;
 
     bool valid() const { return kind != Kind::None; }
 };
@@ -140,6 +143,9 @@ struct G5Linear {
         df(l.pack, exl3_supertile_words(l.K, l.N, l.bits2) * 4);
         df(l.suh, (uint64_t)l.K * 2);
         df(l.svh, (uint64_t)l.N * 2);
+    } else if (l.kind == G5Linear::Kind::XeFitqV4) {
+        if (l.xf) l.xf->release();
+        l.xf.reset();
     }
     l = G5Linear{};
 }
@@ -332,10 +338,26 @@ G5Linear load_exl3_linear(L0Runtime& rt, const SafetensorsStore& st, const std::
     return l;
 }
 
+G5Linear load_xefitq_linear(L0Runtime& rt, const SafetensorsStore& st, const std::string& base,
+                            int N, int K, SafetensorsStore::H2DStream* stream = nullptr) {
+    auto xfl = std::make_shared<XeFitqV4Linear>();
+    xfl->load(rt, st, stream, base);
+    need(static_cast<int>(xfl->hdr.n_out) == N && static_cast<int>(xfl->hdr.k_in) == K,
+         "XeFITQ v4.1 shape mismatch at " + base);
+    G5Linear l;
+    l.kind = G5Linear::Kind::XeFitqV4;
+    l.N = N;
+    l.K = K;
+    l.bytes = static_cast<uint64_t>(xfl->total_vram_bytes());
+    l.xf = std::move(xfl);
+    return l;
+}
+
 G5Linear load_linear(L0Runtime& rt, const SafetensorsStore& st, const std::string& base,
                      int N, int K, bool exl3, SafetensorsStore::H2DStream* stream = nullptr,
                      int num_threads = 1) {
     if (exl3) return load_exl3_linear(rt, st, base, N, K, num_threads);
+    if (XeFitqV4Linear::has_layer(st, base)) return load_xefitq_linear(rt, st, base, N, K, stream);
     const TensorView& tw = st.get(base + ".weight");
     if (tw.dtype == "F8_E4M3") return load_fp8_linear(rt, st, base, N, K, stream);
     return load_bf16_linear(rt, st, base, N, K, stream);
@@ -416,6 +438,21 @@ struct Glm5NextModel::Impl {
     const Glm5NextOptions& opt;
     int lb = 0, le = 0;
     bool exl3 = false;
+    bool xefitq = false;
+    std::unique_ptr<XeFitqV4EngineState> xefitq_state_;
+    XeFitqV4Kernels xefitq_kernels_;
+    Exl3PrefillDtype xefitq_prefill_policy_ = Exl3PrefillDtype::Auto;
+    void* xf_h16_ = nullptr;
+    size_t xf_h16_bytes_ = 0;
+    void* xf_a8_ = nullptr;
+    size_t xf_a8_bytes_ = 0;
+    void* xf_sx_ = nullptr;
+    size_t xf_sx_bytes_ = 0;
+    void* xf_strip_ = nullptr;
+    size_t xf_strip_bytes_ = 0;
+    std::vector<XeFitqMoeMetaArena> xf_moe_meta_;
+    std::vector<XeFitqMoeSlabLayout> xf_moe_slab_layout_;
+    Glm5DirectSlabReader xf_direct_reader_;
     // Pure Expert Parallelism (--ep 2): one model per rank, full layer stack on both, routed experts split e % 2.
     int ep_size_ = 1, ep_rank_ = 0;
     Dsv41EpPeer* ep_peer_ = nullptr;
@@ -1190,6 +1227,7 @@ struct Glm5NextModel::Impl {
         }
         for (int fd : shard_fd_buf_) if (fd >= 0) ::close(fd);
         shard_fd_buf_.clear();
+        xf_direct_reader_.close_all();
         if (prof_) print_phase_profile();
         if (log_stats && (stat_vram_hits || stat_host_hits || stat_cold_reads || host_slot_map.size())) {
             const uint64_t total = stat_vram_hits + stat_host_hits + stat_cold_reads;
@@ -1234,6 +1272,10 @@ struct Glm5NextModel::Impl {
         if (h_x_cpu_) { rt.free_host(h_x_cpu_); h_x_cpu_ = nullptr; }
         if (h_cpu_acc_) { rt.free_host(h_cpu_acc_); h_cpu_acc_ = nullptr; }
         if (d_cpu_acc_) { rt.free_device(d_cpu_acc_, d_cpu_acc_bytes_); d_cpu_acc_ = nullptr; d_cpu_acc_bytes_ = 0; }
+        if (xf_h16_) { rt.free_device(xf_h16_, xf_h16_bytes_); xf_h16_ = nullptr; xf_h16_bytes_ = 0; }
+        if (xf_a8_) { rt.free_device(xf_a8_, xf_a8_bytes_); xf_a8_ = nullptr; xf_a8_bytes_ = 0; }
+        if (xf_sx_) { rt.free_device(xf_sx_, xf_sx_bytes_); xf_sx_ = nullptr; xf_sx_bytes_ = 0; }
+        if (xf_strip_) { rt.free_device(xf_strip_, xf_strip_bytes_); xf_strip_ = nullptr; xf_strip_bytes_ = 0; }
         if (router_pool) {
             if (router_ev) zeEventDestroy(router_ev);
             if (router_ev_spare) zeEventDestroy(router_ev_spare);
@@ -1536,6 +1578,59 @@ struct Glm5NextModel::Impl {
                                           rows, l.N, l.K, 1, false);
                 }
             }
+        } else if (l.kind == G5Linear::Kind::XeFitqV4) {
+            need(l.xf != nullptr && l.xf->valid(), "XeFITQ v4.1 linear is not loaded");
+            const XeFitqV4Linear& lin = *l.xf;
+            const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
+            const int k_pad = static_cast<int>(lin.hdr.k_pad);
+            const int n_pad = static_cast<int>(lin.hdr.n_pad);
+            const int max_rows = std::max(1, static_cast<int>(xf_a8_bytes_ / std::max<size_t>(1u, static_cast<size_t>(k_pad))));
+            const int row_step = out_f32 ? std::min(16, max_rows) : max_rows;
+            for (int r0 = 0; r0 < M; r0 += row_step) {
+                const int rows = std::min(row_step, M - r0);
+                const void* xr = static_cast<const uint8_t*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(l.K) * 2u;
+                void* yr_bf16 = out_f32
+                    ? lmhead_tmp
+                    : static_cast<void*>(static_cast<uint16_t*>(y) + static_cast<size_t>(r0) * static_cast<size_t>(l.N));
+                if (out_f32) {
+                    need(static_cast<size_t>(rows) * static_cast<size_t>(n_pad) <= lmhead_tmp_elems,
+                         "XeFITQ fp32 output scratch overflow N=" + std::to_string(l.N));
+                }
+                const XeFitqV4Route route = select_xefitq_v4_route(rows, lin.hdr, xefitq_prefill_policy_,
+                                                                   /*is_gemma4_12b=*/false, env);
+                if (route == XeFitqV4Route::DecodeM1) {
+                    const int h_in_mode = (lin.h_in == XeFitqV4HMode::H128) ? 2 : (lin.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+                    rt.launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
+                              xr, lin.d_suh_f16, xf_h16_, 1, k_pad, 0, h_in_mode);
+                    xefitq_v4_launch_decode_m1(rt, xefitq_kernels_, lin, xf_h16_, yr_bf16);
+                } else if (route == XeFitqV4Route::ExactFp16) {
+                    xefitq_v4_launch_prefill_fp16_exact(
+                        rt, xefitq_kernels_, lin, xr, nullptr, xf_h16_, xf_strip_,
+                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, /*use_suh=*/0);
+                } else {
+                    const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
+                    xefitq_v4_launch_prefill_actq(rt, xefitq_kernels_, xr, nullptr, xf_a8_, xf_sx_,
+                                                  rows, k_pad, use_h128, /*use_suh=*/0);
+                    if (route == XeFitqV4Route::VerifyXmxM2_16) {
+                        xefitq_v4_launch_verify_m2_16(rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, yr_bf16, rows);
+                    } else {
+                        xefitq_v4_launch_prefill_linear(
+                            rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_,
+                            nullptr, yr_bf16, rows, l.N, 0, xefitq_prefill_policy_,
+                            /*is_gemma4_12b=*/false, env, [&]() {
+                                xefitq_v4_launch_prefill_fp16_exact(
+                                    rt, xefitq_kernels_, lin, xr, nullptr, xf_h16_, xf_strip_,
+                                    xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, /*use_suh=*/0);
+                            });
+                    }
+                }
+                if (out_f32) {
+                    float* yr_f32 = static_cast<float*>(y) + static_cast<size_t>(r0) * static_cast<size_t>(l.N);
+                    const int tot = rows * l.N;
+                    rt.launch(k_.bf16_to_f32, (uint32_t)((tot + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                              lmhead_tmp, yr_f32, tot);
+                }
+            }
         } else {
             throw std::runtime_error("Fail-closed glm5_next: launching an unloaded linear");
         }
@@ -1716,12 +1811,37 @@ struct Glm5NextModel::Impl {
         const int H = cfg.hidden, I = cfg.moe_intermediate;
         const int owned_per_layer = glm5_ep_local_experts(cfg.routed_experts, ep_rank_, ep_size_);
         const int probe_expert = ep_layer() ? ep_rank_ : 0;
+        if (xefitq) {
+            xf_moe_meta_.resize((size_t)cfg.layers);
+            xf_moe_slab_layout_.resize((size_t)cfg.layers);
+        }
         for (int l = lb; l < le; ++l) {
             if (!cfg.is_sparse_mlp(l)) continue;
             ++sparse_layers;
             const std::string ep = "model.language_model.layers." + std::to_string(l) + ".mlp.experts." +
                                    std::to_string(probe_expert) + ".";
-            if (exl3) {
+            if (xefitq) {
+                const std::string hk = XeFitqV4Linear::find_header_key(st, ep + "gate_proj");
+                need(!hk.empty(), "missing XeFITQ v4.1 routed expert header at " + ep + "gate_proj");
+                std::array<uint32_t, kXeFitqV4HeaderWords> raw_hdr{};
+                st.read_tensor(st.get(hk), raw_hdr.data());
+                XeFitqV4Header hdr{};
+                std::string herr;
+                need(parse_xefitq_v4_header(raw_hdr, hdr, &herr),
+                     "invalid XeFITQ v4.1 routed expert header at " + hk + ": " + herr);
+                const XeFitqMoeExpertShape shape = (H == 4096 && I == 2048)
+                    ? xefitq_glm53_expert_shape(hdr.n16)
+                    : XeFitqMoeExpertShape{static_cast<uint32_t>(H), static_cast<uint32_t>(I),
+                                           hdr.n16, !hdr.used_fp16_sq(), true};
+                const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
+                xf_moe_slab_layout_[(size_t)l] = validate_odirect_slab(
+                    shape, static_cast<uint32_t>(cfg.routed_experts), 0, 0, zero_pad);
+                xf_moe_meta_[(size_t)l].init(shape, static_cast<uint32_t>(cfg.routed_experts));
+                max_gu_w = std::max<uint64_t>(max_gu_w, shape.gate_payload_bytes());
+                max_d_w = std::max<uint64_t>(max_d_w, shape.down_payload_bytes());
+                max_gu_aux = std::max<uint64_t>(max_gu_aux, shape.bit1_suh ? (uint64_t)H / 8ULL : (uint64_t)H * 2ULL);
+                max_d_aux = std::max<uint64_t>(max_d_aux, shape.bit1_suh ? (uint64_t)I / 8ULL : (uint64_t)I * 2ULL);
+            } else if (exl3) {
                 auto scan = [&](const std::string& p, int N, int K, uint64_t& mw) {
                     const TensorView& tt = st.get(p + ".trellis");
                     const int bits2 = (int)tt.shape[2] / 8;
@@ -1751,18 +1871,32 @@ struct Glm5NextModel::Impl {
         slab_max_d_aux = max_d_aux;
 
         uint64_t off = 0;
-        const uint64_t gu_svh = exl3 ? align256((uint64_t)I * 2ULL) : 0;
-        const uint64_t d_svh = exl3 ? align256((uint64_t)H * 2ULL) : 0;
-        slab_off_g_w = off;   off += align256(max_gu_w);
-        slab_off_g_aux = off; off += align256(max_gu_aux);
-        slab_off_g_svh = off; off += gu_svh;
-        slab_off_u_w = off;   off += align256(max_gu_w);
-        slab_off_u_aux = off; off += align256(max_gu_aux);
-        slab_off_u_svh = off; off += gu_svh;
-        slab_off_d_w = off;   off += align256(max_d_w);
-        slab_off_d_aux = off; off += align256(max_d_aux);
-        slab_off_d_svh = off; off += d_svh;
-        slab_slot_stride = align256(off);
+        if (xefitq) {
+            // Keep all three weight payload regions 4 KiB aligned for zero-pad O_DIRECT reads.
+            slab_off_g_w = off;   off += moe_align_up(max_gu_w);
+            slab_off_u_w = off;   off += moe_align_up(max_gu_w);
+            slab_off_d_w = off;   off += moe_align_up(max_d_w);
+            slab_off_g_aux = off; off += align256(max_gu_aux);
+            slab_off_g_svh = off; off += align256((uint64_t)I * 2ULL);
+            slab_off_u_aux = off; off += align256(max_gu_aux);
+            slab_off_u_svh = off; off += align256((uint64_t)I * 2ULL);
+            slab_off_d_aux = off; off += align256(max_d_aux);
+            slab_off_d_svh = off; off += align256((uint64_t)H * 2ULL);
+            slab_slot_stride = moe_align_up(off);
+        } else {
+            const uint64_t gu_svh = exl3 ? align256((uint64_t)I * 2ULL) : 0;
+            const uint64_t d_svh = exl3 ? align256((uint64_t)H * 2ULL) : 0;
+            slab_off_g_w = off;   off += align256(max_gu_w);
+            slab_off_g_aux = off; off += align256(max_gu_aux);
+            slab_off_g_svh = off; off += gu_svh;
+            slab_off_u_w = off;   off += align256(max_gu_w);
+            slab_off_u_aux = off; off += align256(max_gu_aux);
+            slab_off_u_svh = off; off += gu_svh;
+            slab_off_d_w = off;   off += align256(max_d_w);
+            slab_off_d_aux = off; off += align256(max_d_aux);
+            slab_off_d_svh = off; off += d_svh;
+            slab_slot_stride = align256(off);
+        }
 
         // Events: raw-stage lanes, then a (ready, free) pair for every wave of one streamed grouped prefill call,
         // then the cold-pipe event ring and the transactional swap A-host-ready event.
@@ -1817,7 +1951,32 @@ struct Glm5NextModel::Impl {
         for (int s = 0; s < total_alloc_slots; ++s) {
             uint8_t* sb = base + (uint64_t)s * slab_slot_stride;
             DevExpert& de = slab_slots[(size_t)s].dev;
-            if (exl3) {
+            if (xefitq) {
+                auto make_view = [&](int N, int K, uint64_t w_off, uint64_t aux_off, uint64_t svh_off,
+                                     uint64_t w_bytes, uint64_t aux_bytes) {
+                    G5Linear gl;
+                    gl.kind = G5Linear::Kind::XeFitqV4;
+                    gl.N = N; gl.K = K;
+                    gl.xf = std::make_shared<XeFitqV4Linear>();
+                    gl.xf->l0 = nullptr; // non-owning view into expert_slab
+                    gl.xf->d_payload = sb + w_off;
+                    gl.xf->payload_bytes = static_cast<size_t>(w_bytes);
+                    gl.xf->d_svh_f16 = sb + svh_off;
+                    gl.xf->svh_f16_bytes = static_cast<size_t>(N) * 2u;
+                    if (aux_bytes == static_cast<uint64_t>(K) / 8ULL) {
+                        gl.xf->d_suh_bit1 = sb + aux_off;
+                        gl.xf->suh_bit1_bytes = static_cast<size_t>(aux_bytes);
+                    } else {
+                        gl.xf->d_suh_f16 = sb + aux_off;
+                        gl.xf->suh_f16_bytes = static_cast<size_t>(aux_bytes);
+                    }
+                    gl.bytes = w_bytes + aux_bytes + static_cast<uint64_t>(N) * 2ULL;
+                    return gl;
+                };
+                de.g = make_view(I, H, slab_off_g_w, slab_off_g_aux, slab_off_g_svh, max_gu_w, max_gu_aux);
+                de.u = make_view(I, H, slab_off_u_w, slab_off_u_aux, slab_off_u_svh, max_gu_w, max_gu_aux);
+                de.d = make_view(H, I, slab_off_d_w, slab_off_d_aux, slab_off_d_svh, max_d_w, max_d_aux);
+            } else if (exl3) {
                 de.g.kind = de.u.kind = de.d.kind = G5Linear::Kind::EXL3;
                 de.g.N = I; de.g.K = H; de.g.pack = sb + slab_off_g_w; de.g.suh = sb + slab_off_g_aux; de.g.svh = sb + slab_off_g_svh;
                 de.u.N = I; de.u.K = H; de.u.pack = sb + slab_off_u_w; de.u.suh = sb + slab_off_u_aux; de.u.svh = sb + slab_off_u_svh;
@@ -1832,13 +1991,20 @@ struct Glm5NextModel::Impl {
         dev_slot_map.reserve((size_t)slots * 2);
         expert_freq_.reset((size_t)cfg.layers * (size_t)std::max(1, cfg.routed_experts));
 
-        // Cold expert reads use shared io_uring backend on the normal shard fds. Buffered io_uring reads are
-        // alignment-independent (unlike O_DIRECT) and still leave the host free while the kernel services the queue.
+        // Cold expert reads: XeFITQ v4.1 opens O_DIRECT shard fds via Glm5DirectSlabReader to bypass the
+        // buffered page-cache roof on 4 KiB-aligned NVMe slabs; buffered fds remain available as fallback.
         if (shard_fd_buf_.empty()) {
+            std::vector<std::string> shard_paths;
+            shard_paths.reserve(st.num_files());
             for (size_t i = 0; i < st.num_files(); ++i) {
-                const int fd = ::open(st.file_path((uint32_t)i).c_str(), O_RDONLY | O_CLOEXEC);
-                if (fd < 0) throw std::runtime_error("glm5_next: cannot open shard " + st.file_path((uint32_t)i));
+                const std::string sp = st.file_path((uint32_t)i);
+                shard_paths.push_back(sp);
+                const int fd = ::open(sp.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) throw std::runtime_error("glm5_next: cannot open shard " + sp);
                 shard_fd_buf_.push_back(fd);
+            }
+            if (xefitq && xf_direct_reader_.empty()) {
+                xf_direct_reader_.open_shards(shard_paths);
             }
         }
 #ifdef DSV41_HAVE_LINUX_IO_URING
@@ -1856,7 +2022,7 @@ struct Glm5NextModel::Impl {
             sigs.reserve((size_t)std::max(0, le - lb));
             for (int l = lb; l < le; ++l) {
                 sigs.push_back("L" + std::to_string(l) + ":e" + std::to_string(ep_rank_) + "/" +
-                               std::to_string(ep_size_) + ":" + (exl3 ? "exl3" : "fp8") + ":" +
+                               std::to_string(ep_size_) + ":" + (xefitq ? "xefitq_v4" : (exl3 ? "exl3" : "fp8")) + ":" +
                                std::to_string(slab_slot_stride));
             }
             const uint64_t mh = moe_hot_profile_identity(model_dir_, lb, le, cfg.routed_experts,
@@ -1952,12 +2118,35 @@ struct Glm5NextModel::Impl {
     // Thread-safe cold expert read straight into a staging slot (raw trellis for GPU repack, or CPU-packed fallback).
     RawColdMeta read_cold_expert_into(int layer, int e, uint8_t* dst, bool raw_for_gpu_repack, int pack_threads) const {
         RawColdMeta meta;
-        meta.kind = exl3 ? G5Linear::Kind::EXL3 : G5Linear::Kind::FP8;
+        meta.kind = xefitq ? G5Linear::Kind::XeFitqV4 : (exl3 ? G5Linear::Kind::EXL3 : G5Linear::Kind::FP8);
         const std::string ep = "model.language_model.layers." + std::to_string(layer) +
                                ".mlp.experts." + std::to_string(e) + ".";
         auto read_one = [&](const std::string& base, int pj, int N, int K,
                             uint64_t off_w, uint64_t off_aux, uint64_t off_svh,
                             uint64_t max_w, uint64_t max_aux) -> int {
+            if (xefitq) {
+                const std::string hk = XeFitqV4Linear::find_header_key(st, base);
+                need(!hk.empty(), "missing XeFITQ v4.1 cold expert header " + base);
+                const std::string stem = hk.substr(0, hk.size() - std::strlen(".header"));
+                const TensorView& tw = st.has(stem + ".payload") ? st.get(stem + ".payload") : st.get(stem + ".trellis");
+                const TensorView& tsvh = st.get(stem + ".svh");
+                const std::string suh_key = st.has(stem + ".suh_bit1")
+                    ? (stem + ".suh_bit1")
+                    : (st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh"));
+                const TensorView& tsuh = st.get(suh_key);
+                need(tw.nbytes <= max_w && tsuh.nbytes <= max_aux && tsvh.nbytes == static_cast<size_t>(N) * 2u,
+                     "expert XeFITQ tensor exceeds slab slot bounds: " + base);
+                if (xf_direct_reader_.can_read_direct(static_cast<uint32_t>(tw.file_idx), tw.file_off,
+                                                      dst + off_w, tw.nbytes)) {
+                    xf_direct_reader_.pread_exact(static_cast<uint32_t>(tw.file_idx), tw.file_off,
+                                                  dst + off_w, tw.nbytes);
+                } else {
+                    st.read_tensor(tw, dst + off_w);
+                }
+                st.read_tensor(tsuh, dst + off_aux);
+                st.read_tensor(tsvh, dst + off_svh);
+                return 0;
+            }
             if (exl3) {
                 const TensorView& tt = st.get(base + ".trellis");
                 const TensorView& tu = st.get(base + ".suh");
@@ -2004,16 +2193,23 @@ struct Glm5NextModel::Impl {
     }
 
 #ifdef DSV41_HAVE_LINUX_IO_URING
-    // Plan one raw expert read as io_uring tasks. The tasks use the normal buffered shard fds: unlike O_DIRECT they
-    // require no 4 KiB destination/file alignment, while still completing asynchronously in the kernel at high QD.
-    void append_cold_io_task(const TensorView& tv, uint8_t* dst, std::vector<Dsv41ReadTask>& tasks) const {
+    // Plan one raw expert read as io_uring tasks. For 4 KiB-aligned XeFITQ v4.1 expert payloads, route
+    // through the O_DIRECT fd to eliminate the buffered Linux page-cache roof; unaligned tensors stay buffered.
+    void append_cold_io_task(const TensorView& tv, uint8_t* dst, std::vector<Dsv41ReadTask>& tasks,
+                             bool prefer_direct = false) const {
         if ((size_t)tv.file_idx >= shard_fd_buf_.size() || shard_fd_buf_[(size_t)tv.file_idx] < 0) {
             throw std::runtime_error("Fail-closed glm5_next: expert tensor has no readable shard fd");
         }
         Dsv41ReadTask t;
-        t.fd = shard_fd_buf_[(size_t)tv.file_idx];
-        t.fd_buf = t.fd;
-        t.direct = false;
+        t.fd_buf = shard_fd_buf_[(size_t)tv.file_idx];
+        if (prefer_direct && xf_direct_reader_.can_read_direct(static_cast<uint32_t>(tv.file_idx),
+                                                               tv.file_off, dst, tv.nbytes)) {
+            t.fd = xf_direct_reader_.fd_for(static_cast<uint32_t>(tv.file_idx));
+            t.direct = true;
+        } else {
+            t.fd = t.fd_buf;
+            t.direct = false;
+        }
         t.off = tv.file_off;
         t.len = tv.nbytes;
         t.need = tv.nbytes;
@@ -2023,12 +2219,29 @@ struct Glm5NextModel::Impl {
 
     RawColdMeta plan_cold_expert_io(int layer, int e, uint8_t* dst, std::vector<Dsv41ReadTask>& tasks) const {
         RawColdMeta meta;
-        meta.kind = exl3 ? G5Linear::Kind::EXL3 : G5Linear::Kind::FP8;
+        meta.kind = xefitq ? G5Linear::Kind::XeFitqV4 : (exl3 ? G5Linear::Kind::EXL3 : G5Linear::Kind::FP8);
         const std::string ep = "model.language_model.layers." + std::to_string(layer) +
                                ".mlp.experts." + std::to_string(e) + ".";
         auto plan_one = [&](const std::string& base, int pj, int N, int K,
                             uint64_t off_w, uint64_t off_aux, uint64_t off_svh,
                             uint64_t max_w, uint64_t max_aux) -> int {
+            if (xefitq) {
+                const std::string hk = XeFitqV4Linear::find_header_key(st, base);
+                need(!hk.empty(), "missing XeFITQ v4.1 cold expert header " + base);
+                const std::string stem = hk.substr(0, hk.size() - std::strlen(".header"));
+                const TensorView& tw = st.has(stem + ".payload") ? st.get(stem + ".payload") : st.get(stem + ".trellis");
+                const TensorView& tsvh = st.get(stem + ".svh");
+                const std::string suh_key = st.has(stem + ".suh_bit1")
+                    ? (stem + ".suh_bit1")
+                    : (st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh"));
+                const TensorView& tsuh = st.get(suh_key);
+                need(tw.nbytes <= max_w && tsuh.nbytes <= max_aux && tsvh.nbytes == static_cast<size_t>(N) * 2u,
+                     "expert XeFITQ tensor exceeds slab slot bounds: " + base);
+                append_cold_io_task(tw, dst + off_w, tasks, /*prefer_direct=*/true);
+                append_cold_io_task(tsuh, dst + off_aux, tasks, /*prefer_direct=*/false);
+                append_cold_io_task(tsvh, dst + off_svh, tasks, /*prefer_direct=*/false);
+                return 0;
+            }
             if (exl3) {
                 const TensorView& tt = st.get(base + ".trellis");
                 const TensorView& tu = st.get(base + ".suh");
@@ -3176,7 +3389,10 @@ struct Glm5NextModel::Impl {
     void load_kda(LayerW& lw, const std::string& lp, SafetensorsStore::H2DStream& stream) {
         const std::string p = lp + "self_attn";
         const int qd = cfg.linear_qkv_dim();
-        if (exl3) {
+        if (xefitq && XeFitqV4Linear::has_layer(st, p + ".qkv_proj")) {
+            lw.kda.qkv = load_xefitq_linear(rt, st, p + ".qkv_proj", 3 * qd, cfg.hidden, &stream);
+            lw.kda.conv = upload_bf16_tensor(rt, st.get(p + ".conv1d.weight"));
+        } else if (exl3) {
             lw.kda.qkv = load_exl3_linear(rt, st, p + ".qkv_proj", 3 * qd, cfg.hidden, opt.io_threads);
             lw.kda.conv = upload_bf16_tensor(rt, st.get(p + ".conv1d.weight"));
         } else {
@@ -3919,7 +4135,31 @@ struct Glm5NextModel::Impl {
     void load_all(const std::string& model_dir) {
         model_dir_ = model_dir;
         st.open_dir(model_dir);
-        exl3 = cfg.quant == Glm5QuantKind::Exl3Mul1;
+        const XeFitqDetectResult xf_det = detect_xefitq_format_or_throw(st);
+        xefitq = (cfg.quant == Glm5QuantKind::XeFitqV4) ||
+                 (xf_det.tag == QuantFormatTag::XeFitqV4 || xf_det.tag == QuantFormatTag::XeFitqV4p1);
+        exl3 = !xefitq && (cfg.quant == Glm5QuantKind::Exl3Mul1);
+        if (xefitq) {
+            xefitq_state_ = std::make_unique<XeFitqV4EngineState>();
+            xefitq_state_->info.detect = xf_det;
+            xefitq_state_->info.num_layers = cfg.layers;
+            xefitq_state_->info.layer_start = lb;
+            xefitq_state_->info.layer_end = le;
+            xefitq_state_->env = read_xefitq_v4_env_flags();
+            xefitq_kernels_.try_load(rt, opt.kernel_dir);
+            xefitq_kernels_.require_loaded("glm5_next");
+            const size_t max_k = static_cast<size_t>(std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
+                                                               cfg.linear_qkv_dim(), cfg.attention_heads * cfg.v_head_dim}));
+            constexpr size_t kXfStripRows = 256u;
+            xf_h16_bytes_ = kXfStripRows * max_k * sizeof(uint16_t);
+            xf_a8_bytes_ = kXfStripRows * max_k;
+            xf_sx_bytes_ = kXfStripRows * std::max<size_t>(1u, max_k / 128u) * sizeof(float);
+            xf_strip_bytes_ = (12u << 20);
+            xf_h16_ = rt.alloc_device(xf_h16_bytes_, 64);
+            xf_a8_ = rt.alloc_device(xf_a8_bytes_, 64);
+            xf_sx_ = rt.alloc_device(xf_sx_bytes_, 64);
+            xf_strip_ = rt.alloc_device(xf_strip_bytes_, 64);
+        }
         mod_glm = rt.load_module(opt.kernel_dir, "glm5_next_ops",
                                  "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
         mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128",
@@ -4124,8 +4364,13 @@ struct Glm5NextModel::Impl {
             final_norm = upload_bf16_tensor(rt, st.get(root + "norm.weight"));
             // --ep 2: rank 0 owns lm_head (and the layer-N draft block); rank 1 skips both to keep its VRAM for its shard.
             if (ep_size_ <= 1 || ep_rank_ == 0) {
-                if (exl3) lm_head = load_exl3_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, opt.io_threads);
-                else lm_head = load_bf16_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, &stream);
+                if (xefitq && XeFitqV4Linear::has_layer(st, "lm_head")) {
+                    lm_head = load_xefitq_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, &stream);
+                } else if (exl3) {
+                    lm_head = load_exl3_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, opt.io_threads);
+                } else {
+                    lm_head = load_bf16_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, &stream);
+                }
             }
         }
 
@@ -7284,7 +7529,9 @@ std::string Glm5NextModel::describe() const {
            " KDA:DSA=" + std::to_string(cfg_.kda_layers.size()) + ":" +
            std::to_string(cfg_.full_attention_layers.size()) +
            " E=" + std::to_string(cfg_.routed_experts) + "/" + std::to_string(cfg_.experts_per_token) +
-           " quant=" + (cfg_.quant == Glm5QuantKind::Exl3Mul1 ? "exl3_mul1" : "fp8_e4m3") +
+           " quant=" + (cfg_.quant == Glm5QuantKind::XeFitqV4
+                            ? "xefitq_v4p1"
+                            : (cfg_.quant == Glm5QuantKind::Exl3Mul1 ? "exl3_mul1" : "fp8_e4m3")) +
            " bf16_ref=" + std::to_string(mem.total_bytes / GiB) + " GiB";
 }
 

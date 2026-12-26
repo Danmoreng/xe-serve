@@ -15,6 +15,9 @@
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_exl3_bcs_coalesce.hpp"
 #include "qwen4_exl3_mtp.hpp"
+#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_loader.hpp"
+#include "xefitq_v4_moe_slab.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -3275,10 +3278,172 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     reset_state();
 }
 
+struct Qwen4Engine::XeFitqState {
+    struct FusedPart {
+        int col_offset = 0;
+        std::shared_ptr<XeFitqV4Linear> lin;
+    };
+    bool active = false;
+    XeFitqV4EngineState engine;
+    XeFitqV4Kernels kernels;
+    Exl3PrefillDtype prefill_dtype = Exl3PrefillDtype::Auto;
+    void*  d_h16 = nullptr;
+    size_t d_h16_bytes = 0;
+    void*  d_a8 = nullptr;
+    size_t d_a8_bytes = 0;
+    void*  d_sx = nullptr;
+    size_t d_sx_bytes = 0;
+    void*  d_strip = nullptr;
+    size_t d_strip_bytes = 0;
+    std::vector<XeFitqMoeSlabLayout> moe_slabs;
+    std::vector<XeFitqMoeMetaArena>  moe_meta;
+    std::vector<size_t>              moe_row_regions;
+    std::unordered_map<const void*, std::vector<FusedPart>> linears;
+
+    void release(L0Runtime& l0) noexcept {
+        linears.clear();
+        moe_slabs.clear();
+        moe_meta.clear();
+        moe_row_regions.clear();
+        try {
+            if (d_h16)   { l0.free_device(d_h16, d_h16_bytes); d_h16 = nullptr; d_h16_bytes = 0; }
+            if (d_a8)    { l0.free_device(d_a8, d_a8_bytes); d_a8 = nullptr; d_a8_bytes = 0; }
+            if (d_sx)    { l0.free_device(d_sx, d_sx_bytes); d_sx = nullptr; d_sx_bytes = 0; }
+            if (d_strip) { l0.free_device(d_strip, d_strip_bytes); d_strip = nullptr; d_strip_bytes = 0; }
+        } catch (...) {}
+        active = false;
+    }
+};
+
+bool Qwen4Engine::is_xefitq() const noexcept {
+    return xefitq_ && xefitq_->active;
+}
+
+void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& kernel_dir) {
+    const XeFitqDetectResult det = detect_xefitq_format_or_throw(st);
+    if (det.tag != QuantFormatTag::XeFitqV4) {
+        if (xefitq_) { xefitq_->release(l0_); xefitq_.reset(); }
+        return;
+    }
+    auto xf = std::make_unique<XeFitqState>();
+    xf->active = true;
+    xf->engine.info.detect = det;
+    xf->engine.info.num_layers = cfg_.num_layers;
+    xf->engine.info.layer_start = layer_begin_;
+    xf->engine.info.layer_end = layer_end_;
+    xf->engine.info.tp_rank = tp_rank_;
+    xf->engine.info.tp_world = tp_size_;
+    xf->engine.env = read_xefitq_v4_env_flags();
+    xf->prefill_dtype = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    xf->kernels.try_load(l0_, kernel_dir);
+    xf->kernels.require_loaded("Qwen4Engine::init_xefitq");
+
+    const int max_k = std::max({cfg_.hidden_size, cfg_.qsa_q_dim(), cfg_.gdn_v_dim(),
+                                cfg_.shared_expert_intermediate_size, cfg_.moe_intermediate_size, 128});
+    const size_t h16_need = (size_t)max_batch_ * (size_t)max_k * sizeof(uint16_t);
+    const size_t a8_need  = (size_t)max_batch_ * (size_t)max_k;
+    const size_t sx_need  = (size_t)max_batch_ * sizeof(float);
+    const size_t strip_need = (size_t)1024 * (size_t)max_k * sizeof(uint16_t);
+    xf->d_h16 = l0_.alloc_device(h16_need, 64);
+    xf->d_h16_bytes = h16_need;
+    xf->d_a8 = l0_.alloc_device(a8_need, 64);
+    xf->d_a8_bytes = a8_need;
+    xf->d_sx = l0_.alloc_device(sx_need, 64);
+    xf->d_sx_bytes = sx_need;
+    xf->d_strip = l0_.alloc_device(strip_need, 64);
+    xf->d_strip_bytes = strip_need;
+
+    if (cfg_.num_experts > 0) {
+        xf->moe_slabs.resize((size_t)cfg_.num_layers);
+        xf->moe_meta.resize((size_t)cfg_.num_layers);
+        xf->moe_row_regions.assign((size_t)cfg_.num_layers, 0u);
+        for (int l = layer_begin_; l < layer_end_; ++l) {
+            const std::string lp = "model.language_model.layers." + std::to_string(l) + ".mlp.experts";
+            std::string hkey = XeFitqV4Linear::find_header_key(st, lp + ".0.gate_proj");
+            if (hkey.empty()) hkey = XeFitqV4Linear::find_header_key(st, lp + ".gate_up_proj");
+            if (hkey.empty()) continue;
+            const TensorView& hv = st.get(hkey);
+            if (hv.nbytes != kXeFitqV4HeaderBytes) {
+                throw std::runtime_error("Fail-closed: Qwen4 XeFITQ MoE header size mismatch at " + hkey);
+            }
+            uint32_t hbuf[kXeFitqV4HeaderWords]{};
+            st.read_tensor(hv, hbuf);
+            XeFitqV4Header hdr{};
+            std::string herr;
+            if (!parse_xefitq_v4_header(std::span<const uint32_t>{hbuf, kXeFitqV4HeaderWords}, hdr, &herr)) {
+                throw std::runtime_error("Fail-closed: Qwen4 XeFITQ MoE header invalid at " + hkey + ": " + herr);
+            }
+            XeFitqMoeExpertShape shape;
+            shape.hidden_size = (uint32_t)cfg_.hidden_size;
+            shape.moe_inter   = (uint32_t)cfg_.moe_intermediate_size;
+            shape.bpw_n16     = hdr.n16;
+            shape.bit1_suh    = !st.has(lp + ".0.gate_proj.suh_f16");
+            shape.share_gu_suh = true;
+            const uint64_t min_aligned = moe_align_up(shape.raw_payload_bytes());
+            xf->moe_slabs[(size_t)l] = validate_odirect_slab(
+                shape, (uint32_t)cfg_.num_experts, /*file_base_offset=*/0u, min_aligned,
+                /*require_zero_pad=*/false);
+            xf->moe_meta[(size_t)l].init(shape, (uint32_t)cfg_.num_experts);
+            xf->moe_row_regions[(size_t)l] = moe_row_region_bytes(
+                (size_t)xf->moe_slabs[(size_t)l].expert_stride_bytes);
+        }
+    }
+    xefitq_ = std::move(xf);
+    if (tp_rank_ == 0 && layer_begin_ == 0) {
+        std::fprintf(stderr, "[Qwen4-XeFITQ] XeFITQ v4.%u active (zipf=%d, zeroslm=%d, prefill-dtype=%s)\n",
+                     det.wire_ver_u32 % 10u, det.has_zipf_lmhead ? 1 : 0, det.zeroslm_3600 ? 1 : 0,
+                     exl3_prefill_dtype_name(xefitq_->prefill_dtype));
+    }
+}
+
+bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, int M) {
+    if (lin.bits != 0 || lin.is_exl3 || !xefitq_ || !xefitq_->active || lin.q_pack == nullptr) {
+        return false;
+    }
+    auto it = xefitq_->linears.find(lin.q_pack);
+    if (it == xefitq_->linears.end() || it->second.empty()) {
+        throw std::runtime_error("Fail-closed: Qwen4 XeFITQ linear handle not registered");
+    }
+    if (M <= 0) return true;
+    const XeFitqV4Kernels& k = xefitq_->kernels;
+    for (const auto& part : it->second) {
+        const XeFitqV4Linear& w = *part.lin;
+        const int k_dim = (int)w.hdr.k_pad;
+        const int use_suh = (w.d_suh_f16 != nullptr) ? 1 : 0;
+        const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
+        const int h_in_mode = use_h128 ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+        if (M == 1) {
+            if (!k.k_rot_f16) throw std::runtime_error("missing xefitq_v4_rot_f16 kernel");
+            l0_.launch(k.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
+                       x, w.d_suh_f16, xefitq_->d_h16, 1, k_dim, use_suh, h_in_mode);
+            void* dst_slice = static_cast<uint16_t*>(out) + (size_t)part.col_offset;
+            xefitq_v4_launch_decode_m1(l0_, k, w, xefitq_->d_h16, dst_slice);
+        } else {
+            xefitq_v4_launch_prefill_actq(l0_, k, x, w.d_suh_f16, xefitq_->d_a8, xefitq_->d_sx,
+                                          M, k_dim, use_h128, use_suh);
+            xefitq_v4_launch_prefill_linear(
+                l0_, k, w, xefitq_->d_a8, xefitq_->d_sx, xefitq_->d_strip, xefitq_->d_strip_bytes,
+                /*d_res_bf16=*/nullptr, out, M, lin.N, part.col_offset,
+                xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env,
+                [&]() {
+                    xefitq_v4_launch_prefill_fp16_exact(
+                        l0_, k, w, x, w.d_suh_f16, xefitq_->d_h16, xefitq_->d_strip,
+                        xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out, M,
+                        lin.N, part.col_offset, use_suh);
+                });
+        }
+    }
+    return true;
+}
+
 Qwen4Engine::~Qwen4Engine() {
     stop_snapshot_worker();
     stop_upload_worker();
     if (l0_.dma_fault_poisoned_) return;
+    if (xefitq_) {
+        xefitq_->release(l0_);
+        xefitq_.reset();
+    }
     destroy_offload_replay_graphs();
     if (h_route_ts_) { l0_.free_host(h_route_ts_); h_route_ts_ = nullptr; }
     if (offload_ev_pool_) {
@@ -4313,6 +4478,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
     const SafetensorsStore& st = shared_st ? *shared_st : (moe_owned_store_ ? *moe_owned_store_ : local_st);
     if (moe_opt_.enabled) moe_store_ = &st;
+    init_xefitq(st, kernel_dir_);
     SafetensorsStore::H2DStream weight_stream(l0_);
 
     // Load the host N-gram PLE table. Flat XE4NGR1 files remain the lowest-latency path;
@@ -4570,6 +4736,37 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     layers_.resize(cfg_.num_layers);
     const int H = cfg_.hidden_size;
     auto load_linear_auto = [&](const std::vector<std::string>& prefixes, int expected_K, int expected_N) -> Q4Linear {
+        if (is_xefitq()) {
+            int n_xf = 0;
+            for (const auto& p : prefixes) n_xf += XeFitqV4Linear::has_layer(st, p) ? 1 : 0;
+            if (n_xf > 0) {
+                if (n_xf != (int)prefixes.size()) {
+                    throw std::runtime_error("Fail-closed: fused projection mixes XeFITQ v4.1 with non-XeFITQ at " + prefixes[0]);
+                }
+                std::vector<XeFitqState::FusedPart> parts;
+                parts.reserve(prefixes.size());
+                int col_off = 0;
+                for (const auto& p : prefixes) {
+                    auto lin_ptr = std::make_shared<XeFitqV4Linear>();
+                    lin_ptr->load(l0_, st, &weight_stream, p);
+                    const int part_n = (int)lin_ptr->hdr.n_out;
+                    parts.push_back(XeFitqState::FusedPart{col_off, std::move(lin_ptr)});
+                    col_off += part_n;
+                }
+                if (col_off != expected_N) {
+                    throw std::runtime_error("Fail-closed: Qwen4 XeFITQ fused N mismatch at " + prefixes[0] +
+                                             " (got " + std::to_string(col_off) + ", expected " + std::to_string(expected_N) + ")");
+                }
+                Q4Linear out{};
+                out.bits = 0;
+                out.is_exl3 = false;
+                out.K = expected_K;
+                out.N = expected_N;
+                out.q_pack = parts[0].lin->d_payload;
+                xefitq_->linears[out.q_pack] = std::move(parts);
+                return out;
+            }
+        }
         if (is_exl3_) {
             int n_exl3 = 0;
             for (const auto& p : prefixes) n_exl3 += st.has(p + ".trellis") ? 1 : 0;
@@ -4598,6 +4795,35 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         return load_q4_linear(l0_, st, prefixes, expected_K, expected_N, i8tab, &weight_stream);
     };
     auto load_linear_col_slices_auto = [&](const std::vector<ColSliceSpec>& specs, int expected_K) -> Q4Linear {
+        if (is_xefitq()) {
+            int n_xf = 0;
+            for (const auto& sp : specs) n_xf += XeFitqV4Linear::has_layer(st, sp.prefix) ? 1 : 0;
+            if (n_xf > 0) {
+                if (n_xf != (int)specs.size()) {
+                    throw std::runtime_error("Fail-closed: fused TP column-slice mixes XeFITQ v4.1 with non-XeFITQ at " + specs[0].prefix);
+                }
+                const XeFitqV4ShardSpec shard{
+                    tp_size_ > 1 ? XeFitqV4ShardAxis::RowN : XeFitqV4ShardAxis::None,
+                    tp_rank_, tp_size_};
+                std::vector<XeFitqState::FusedPart> parts;
+                parts.reserve(specs.size());
+                int col_off = 0;
+                for (const auto& sp : specs) {
+                    auto lin_ptr = std::make_shared<XeFitqV4Linear>();
+                    lin_ptr->load(l0_, st, &weight_stream, sp.prefix, shard);
+                    parts.push_back(XeFitqState::FusedPart{col_off, std::move(lin_ptr)});
+                    col_off += sp.col_len;
+                }
+                Q4Linear out{};
+                out.bits = 0;
+                out.is_exl3 = false;
+                out.K = expected_K;
+                out.N = col_off;
+                out.q_pack = parts[0].lin->d_payload;
+                xefitq_->linears[out.q_pack] = std::move(parts);
+                return out;
+            }
+        }
         if (is_exl3_) {
             int n_exl3 = 0;
             for (const auto& sp : specs) n_exl3 += st.has(sp.prefix + ".trellis") ? 1 : 0;
@@ -4624,6 +4850,23 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         return load_q4_linear_col_slices(l0_, st, specs, expected_K, i8tab);
     };
     auto load_linear_row_slice_auto = [&](const std::string& prefix, int full_K, int k_start, int k_len, int expected_N) -> Q4Linear {
+        if (is_xefitq() && XeFitqV4Linear::has_layer(st, prefix)) {
+            const XeFitqV4ShardSpec shard{
+                tp_size_ > 1 ? XeFitqV4ShardAxis::ColK : XeFitqV4ShardAxis::None,
+                tp_rank_, tp_size_};
+            auto lin_ptr = std::make_shared<XeFitqV4Linear>();
+            lin_ptr->load(l0_, st, &weight_stream, prefix, shard);
+            Q4Linear out{};
+            out.bits = 0;
+            out.is_exl3 = false;
+            out.K = k_len;
+            out.N = expected_N;
+            out.q_pack = lin_ptr->d_payload;
+            std::vector<XeFitqState::FusedPart> parts;
+            parts.push_back(XeFitqState::FusedPart{0, std::move(lin_ptr)});
+            xefitq_->linears[out.q_pack] = std::move(parts);
+            return out;
+        }
         if (is_exl3_ && st.has(prefix + ".trellis")) {
             const Exl3TensorMeta* meta = exl3_cfg.find_matrix(prefix);
             const bool i8_eligible = exl3_dense_i8_ && meta != nullptr &&
@@ -7288,6 +7531,12 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
         if (lin.is_exl3) {
             bytes = exl3_parts_bytes(lin.exl3_parts);
             name += ".exl3";
+        } else if (lin.bits == 0 && !lin.is_exl3 && xefitq_ && xefitq_->active && lin.q_pack != nullptr) {
+            auto it = xefitq_->linears.find(lin.q_pack);
+            if (it != xefitq_->linears.end()) {
+                for (const auto& p : it->second) bytes += p.lin->payload_bytes;
+            }
+            name += ".xefitq";
         } else if (q4_is_i8_tier(lin)) {
             const bool had = lin.had_block != 0;
             bytes = size_t(lin.N) * (size_t(lin.K) + sizeof(float) * (had ? 1 : lin.K / 128)) +
@@ -7302,6 +7551,9 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
     auto body = [&]() {
     if (lin.is_exl3) {
         launch_exl3_linear(lin, x, out, M, exact_m1, /*a_f16_ready=*/(x_prerot != nullptr && x_prerot == d_exl3_a_f16_));
+        return;
+    }
+    if (launch_xefitq_linear(lin, x, out, M)) {
         return;
     }
     if (M > sx_rows_) {

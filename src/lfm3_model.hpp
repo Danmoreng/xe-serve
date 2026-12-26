@@ -161,12 +161,18 @@ public:
     int num_lm_wg_ = 0;
 
     std::unique_ptr<Lfm3DFlash2Drafter> drafter_;
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
 
     Lfm3Engine(L0Runtime& l0, const std::string& kernel_dir,
                const std::string& model_dir, int max_seq = 32768,
                const std::string& draft_dir = "", bool graph = true,
                bool int8_lm_head = false);
     ~Lfm3Engine();
+
+    bool is_xefitq() const noexcept { return xefitq_ != nullptr; }
+    void launch_embed(void* d_tok_ids, void* d_out, int M);
+    void launch_lm_head(void* norm_in, void* logits_out, int lm_M);
 
     // General prefill/decode entry used by the serial session. Positions must be contiguous.
     void forward_batch(const int* tok_ids, const int* positions, int M,
@@ -195,7 +201,6 @@ private:
     ze_command_list_handle_t get_or_record_graph(int M, bool topk);
     ze_command_list_handle_t get_or_record_mass_graph(int M, float temperature);
     void launch_dense_linear(const Lfm3Linear& lin, void* x, void* out, int M);
-    void launch_lm_head(void* norm_in, void* logits_out, int lm_M);
 };
 
 } // namespace xe2

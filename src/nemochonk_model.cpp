@@ -13,6 +13,9 @@
 #include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
+#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_loader.hpp"
+#include "xefitq_v4_moe_slab.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -222,6 +225,7 @@ struct DevLinear {
     void* svh = nullptr;
     void* w_dev = nullptr;      // BF16 [N, K], FP8 E4M3 [N, K], INT8 [N, K], or Q4_0 [N, K/2]
     void* w_sc_dev = nullptr;   // UE8M0 [N, K/32] when is_fp8, FP32 [N] when is_i8_row, or BF16 [N, K/32] when is_i4_g32
+    std::shared_ptr<XeFitqV4Linear> xefitq;
     size_t bytes = 0;
 };
 
@@ -1360,6 +1364,20 @@ struct NemoChonkModel::Impl {
 
     // EXL3 experts (qwen4_exl3.cl): input rotation, decode and prefill projections, wide-prefill accumulation
     bool x3 = false;
+    bool xefitq = false;
+    std::unique_ptr<XeFitqV4EngineState> xefitq_state_;
+    XeFitqV4Kernels xefitq_kernels_;
+    Exl3PrefillDtype xefitq_prefill_policy_ = Exl3PrefillDtype::Auto;
+    void* xf_h16_ = nullptr;
+    size_t xf_h16_bytes_ = 0;
+    void* xf_a8_ = nullptr;
+    size_t xf_a8_bytes_ = 0;
+    void* xf_sx_ = nullptr;
+    size_t xf_sx_bytes_ = 0;
+    void* xf_strip_ = nullptr;
+    size_t xf_strip_bytes_ = 0;
+    std::vector<NcXeFitqMoeLayerSlab> xf_moe_slabs_;
+    std::vector<XeFitqMoeMetaArena> xf_moe_meta_;
     NcExl3ExpertLayout x3_lay;
     ze_kernel_handle_t k_x3_rot = nullptr;
     ze_kernel_handle_t k_x3_dec[2] = {nullptr, nullptr};  // [w1, w2]
@@ -2297,6 +2315,10 @@ struct NemoChonkModel::Impl {
         }
         tier.host_chunks.clear();
         if (tier.d_demote_stage && rt) rt->free_device(tier.d_demote_stage, tier.expert_bytes);
+        if (xf_h16_ && rt) rt->free_device(xf_h16_, xf_h16_bytes_);
+        if (xf_a8_ && rt) rt->free_device(xf_a8_, xf_a8_bytes_);
+        if (xf_sx_ && rt) rt->free_device(xf_sx_, xf_sx_bytes_);
+        if (xf_strip_ && rt) rt->free_device(xf_strip_, xf_strip_bytes_);
     }
 
     void* alloc_scratch(size_t bytes) {
@@ -2784,6 +2806,18 @@ struct NemoChonkModel::Impl {
 
     DevLinear upload_linear(const SafetensorsStore& st, SafetensorsStore::H2DStream& stream,
                             const std::string& base_name, bool allow_fp8) {
+        if (xefitq && XeFitqV4Linear::has_layer(st, base_name)) {
+            auto xfl = std::make_shared<XeFitqV4Linear>();
+            xfl->load(*rt, st, &stream, base_name);
+            nc_xefitq_validate_header(xfl->hdr, base_name);
+            DevLinear lin;
+            lin.N = static_cast<int>(xfl->hdr.n_out);
+            lin.K = static_cast<int>(xfl->hdr.k_in);
+            lin.bytes = xfl->total_vram_bytes();
+            lin.xefitq = std::move(xfl);
+            weight_vram_bytes += lin.bytes;
+            return lin;
+        }
         const auto& tv = st.get(base_name + ".weight");
         DevLinear lin;
         lin.N = (int)tv.shape.at(0);
@@ -2971,7 +3005,7 @@ struct NemoChonkModel::Impl {
                     int c_stride, int c_col_off = 0, bool out_f32 = false,
                     int ts_layer = -2, const char* ts_name = nullptr) {
         const bool m16_allowed = (M > kNemoChonkRowChunk && M <= 16) && !env_flag_on("XE_NC_NO_M16_KERNELS") &&
-                                 (W.exl3_bits2 == 0) && !W.is_i4_g32 && (W.K % 128 == 0);
+                                 (W.exl3_bits2 == 0) && !W.is_i4_g32 && !W.xefitq && (W.K % 128 == 0);
         const bool can_m16 = m16_allowed && (
             W.is_i8_row ? (k_i8_row_gemv_m16 != nullptr)
             : (out_f32 && !W.is_fp8 && W.N <= 1024 && (W.K % 512 == 0)) ? (k_bf16_narrow_gemv_f32_m16 != nullptr)
@@ -2991,6 +3025,51 @@ struct NemoChonkModel::Impl {
             return;
         }
         auto dispatch = [&]() {
+            if (W.xefitq) {
+                if (out_f32 || a_stride != W.K) {
+                    throw std::runtime_error("NemoChonk XeFITQ v4.1: expected contiguous BF16 input and BF16 output");
+                }
+                const XeFitqV4Linear& lin = *W.xefitq;
+                const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
+                const int k_pad = static_cast<int>(lin.hdr.k_pad);
+                const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
+                const int use_suh = (lin.d_suh_f16 != nullptr) ? 1 : 0;
+                constexpr int kXfStripRows = 256;
+                for (int r0 = 0; r0 < M; r0 += kXfStripRows) {
+                    const int rows = std::min(kXfStripRows, M - r0);
+                    const void* xr = static_cast<const uint8_t*>(A) + static_cast<size_t>(r0) * static_cast<size_t>(a_stride) * 2u;
+                    void* yr = static_cast<uint8_t*>(C) + static_cast<size_t>(r0) * static_cast<size_t>(c_stride) * 2u;
+                    const XeFitqV4Route route = select_xefitq_v4_route(rows, lin.hdr, xefitq_prefill_policy_,
+                                                                       /*is_gemma4_12b=*/false, env);
+                    if (route == XeFitqV4Route::DecodeM1 && c_col_off == 0) {
+                        const int h_in_mode = use_h128 ? 2 : (lin.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+                        rt->launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
+                                   xr, lin.d_suh_f16, xf_h16_, 1, k_pad, use_suh, h_in_mode);
+                        xefitq_v4_launch_decode_m1(*rt, xefitq_kernels_, lin, xf_h16_, yr);
+                    } else if (route == XeFitqV4Route::ExactFp16) {
+                        xefitq_v4_launch_prefill_fp16_exact(
+                            *rt, xefitq_kernels_, lin, xr, lin.d_suh_f16, xf_h16_, xf_strip_,
+                            xf_strip_bytes_, nullptr, yr, rows, c_stride, c_col_off, use_suh);
+                    } else if (route == XeFitqV4Route::VerifyXmxM2_16 && c_col_off == 0 && c_stride == W.N) {
+                        xefitq_v4_launch_prefill_actq(*rt, xefitq_kernels_, xr, lin.d_suh_f16,
+                                                      xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);
+                        xefitq_v4_launch_verify_m2_16(*rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, yr, rows);
+                    } else {
+                        xefitq_v4_launch_prefill_actq(*rt, xefitq_kernels_, xr, lin.d_suh_f16,
+                                                      xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);
+                        xefitq_v4_launch_prefill_linear(
+                            *rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_,
+                            nullptr, yr, rows, c_stride, c_col_off, xefitq_prefill_policy_,
+                            /*is_gemma4_12b=*/false, env,
+                            [&]() {
+                                xefitq_v4_launch_prefill_fp16_exact(
+                                    *rt, xefitq_kernels_, lin, xr, lin.d_suh_f16, xf_h16_, xf_strip_,
+                                    xf_strip_bytes_, nullptr, yr, rows, c_stride, c_col_off, use_suh);
+                            });
+                    }
+                }
+                return;
+            }
             if (W.exl3_bits2 != 0) {
                 if (!out_f32 || c_col_off != 0 || a_stride != W.K || c_stride != W.N) {
                     throw std::runtime_error("NemoChonk: the EXL3 output head writes whole FP32 rows");
@@ -7348,7 +7427,21 @@ NemoChonkValidateReport NemoChonkModel::validate(const std::string& model_dir) {
     NemoChonkConfig cfg = NemoChonkConfig::from_dir(model_dir);
     SafetensorsStore st;
     st.open_dir(model_dir);
-    if (cfg.exl3_mul1) nc_exl3_attach_dense(st, cfg);
+    const XeFitqDetectResult xf_det = detect_xefitq_format_or_throw(st);
+    const bool is_xf = (xf_det.tag == QuantFormatTag::XeFitqV4 || xf_det.tag == QuantFormatTag::XeFitqV4p1);
+    if (is_xf) {
+        const auto stage_layers = nc_exl3_stage_moe_layers(cfg, 0, cfg.num_blocks(), cfg.has_mtp);
+        std::vector<std::string> moe_prefixes;
+        for (const auto& sl : stage_layers) {
+            if (nc_xefitq_has_linear(st, nc_exl3_expert_base(sl.hf_prefix, 0) + "w1")) {
+                moe_prefixes.push_back(sl.hf_prefix);
+            }
+        }
+        if (!moe_prefixes.empty()) {
+            (void)nc_xefitq_expert_layouts(st, cfg, moe_prefixes);
+        }
+    }
+    if (cfg.exl3_mul1 && !is_xf) nc_exl3_attach_dense(st, cfg);
     std::vector<NemoChonkTensorInfo> infos;
     infos.reserve(st.num_tensors());
     for (const auto& kv : st.tensors()) {
@@ -7852,7 +7945,32 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     // 2. Open safetensors & validate schema fail-closed
     SafetensorsStore st;
     st.open_dir(model_dir);
-    if (cfg.exl3_mul1) nc_exl3_attach_dense(st, cfg);
+    const XeFitqDetectResult xf_det = detect_xefitq_format_or_throw(st);
+    d.xefitq = (xf_det.tag == QuantFormatTag::XeFitqV4 || xf_det.tag == QuantFormatTag::XeFitqV4p1);
+    if (d.xefitq) {
+        d.xefitq_state_ = std::make_unique<XeFitqV4EngineState>();
+        d.xefitq_state_->info.detect = xf_det;
+        d.xefitq_state_->info.num_layers = cfg.num_blocks();
+        d.xefitq_state_->info.layer_start = d.bb;
+        d.xefitq_state_->info.layer_end = d.be;
+        d.xefitq_state_->info.tp_rank = d.tp_rank();
+        d.xefitq_state_->info.tp_world = d.tp_size();
+        d.xefitq_state_->env = read_xefitq_v4_env_flags();
+        d.xefitq_kernels_.try_load(rt, opt.kernel_dir);
+        d.xefitq_kernels_.require_loaded("nemochonk");
+        const size_t max_k = static_cast<size_t>(std::max({cfg.dim, cfg.hidden_dim, cfg.expert_hidden_dim,
+                                                           cfg.n_heads * cfg.head_dim, cfg.gdp_out_dim()}));
+        constexpr size_t kXfStripRows = 256u;
+        d.xf_h16_bytes_ = kXfStripRows * max_k * sizeof(uint16_t);
+        d.xf_a8_bytes_ = kXfStripRows * max_k;
+        d.xf_sx_bytes_ = kXfStripRows * std::max<size_t>(1u, max_k / 128u) * sizeof(float);
+        d.xf_strip_bytes_ = (12u << 20);
+        d.xf_h16_ = rt.alloc_device(d.xf_h16_bytes_, 64);
+        d.xf_a8_ = rt.alloc_device(d.xf_a8_bytes_, 64);
+        d.xf_sx_ = rt.alloc_device(d.xf_sx_bytes_, 64);
+        d.xf_strip_ = rt.alloc_device(d.xf_strip_bytes_, 64);
+    }
+    if (cfg.exl3_mul1 && !d.xefitq) nc_exl3_attach_dense(st, cfg);
     std::vector<NemoChonkTensorInfo> infos;
     infos.reserve(st.num_tensors());
     for (const auto& kv : st.tensors()) {
@@ -8128,10 +8246,26 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         }
     }
 
-    // 8. Decide 100%-resident vs 3-tier VRAM->RAM->NVMe LRU cache for routed MXFP4/EXL3 experts!
+    // 8. Decide 100%-resident vs 3-tier VRAM->RAM->NVMe LRU cache for routed MXFP4/EXL3/XeFITQ experts!
     const size_t I = (size_t)cfg.expert_hidden_dim;
     const size_t L = (size_t)cfg.expert_latent_dim;
-    const bool x3_cfg = cfg.exl3_mul1;
+    if (d.xefitq) {
+        const auto stage_layers = nc_exl3_stage_moe_layers(cfg, d.bb, d.be, load_mtp);
+        std::vector<std::string> moe_prefixes;
+        for (const auto& sl : stage_layers) {
+            if (nc_xefitq_has_linear(st, nc_exl3_expert_base(sl.hf_prefix, 0) + "w1")) {
+                moe_prefixes.push_back(sl.hf_prefix);
+            }
+        }
+        if (!moe_prefixes.empty()) {
+            d.xf_moe_slabs_ = nc_xefitq_expert_layouts(st, cfg, moe_prefixes);
+            d.xf_moe_meta_.resize(d.xf_moe_slabs_.size());
+            for (size_t li = 0; li < d.xf_moe_slabs_.size(); ++li) {
+                d.xf_moe_meta_[li].init(d.xf_moe_slabs_[li].shape, static_cast<uint32_t>(cfg.num_experts));
+            }
+        }
+    }
+    const bool x3_cfg = cfg.exl3_mul1 && !d.xefitq;
     if (x3_cfg) {
         if (d.tp_size() <= 1 && d.eff_ep_size() > 1) {
             throw std::runtime_error("NemoChonk EXL3 runs on one GPU, --pp N/auto, or --tp 2 (--ep 1)");
@@ -9305,7 +9439,7 @@ std::string NemoChonkModel::describe() const {
                   "gpu%d[%s] blocks=%d..%d %s dense=%s weights=%.2fGiB kv=%.2fGiB %s",
                   opt_.device, rt_->device_name_.c_str(), bb_, be_,
                   impl_->tier.active ? "3-tier-lru" : "100%-vram",
-                  impl_->using_fp8_dense ? "fp8" : "bf16",
+                  impl_->xefitq ? "xefitq-v4.1" : (impl_->using_fp8_dense ? "fp8" : "bf16"),
                   impl_->weight_vram_bytes / 1073741824.0,
                   impl_->kv_vram_bytes / 1073741824.0,
                   impl_->mtp.loaded ? "mtp=on" : "mtp=off");

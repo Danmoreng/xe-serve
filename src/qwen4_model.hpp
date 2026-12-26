@@ -578,6 +578,8 @@ public:
     // Native EXL3 (mul1) modules & kernels (kernels/qwen4_exl3.cl). Loaded lazily ONLY when is_exl3_ is true:
     // zero overhead on XeBit / INT8 checkpoints. Every loaded kernel is verified 0-spill via zeKernelGetProperties.
     bool is_exl3_ = false;
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
     bool exl3_loaded_ = false;
     bool exl3_dense_i8_ = true;
     int  exl3_moe_pre_tile_ = 0; // 0 = auto, 32 = force 32M (128-GRF), 128 = force 128M (256-GRF)
@@ -1769,6 +1771,7 @@ public:
     void sync_replay_queue() { l0_.sync_queue(); }
     uint64_t graph_records() const { return l0_.records_; }
     bool is_exl3() const { return is_exl3_; }
+    bool is_xefitq() const noexcept;
 
     // Native MTP step (M >= 1 for step 0 feeding accepted tokens, M=1 for chained draft steps 1..K-1)
     // Uses XeBit4 shadow lm_head for fast drafting (~0.99 ms/step) while target stays exact BF16!
@@ -1879,6 +1882,8 @@ private:
                                void* pre_xi8 = nullptr, void* pre_sx = nullptr);
     void launch_exl3_linear(const Q4Linear& lin, void* x, void* out, int M, bool exact_m1 = false,
                             bool a_f16_ready = false);
+    void init_xefitq(const SafetensorsStore& st, const std::string& kernel_dir);
+    bool launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, int M);
     struct Q4RsFuse {
         void* dst = nullptr;
         void* err_flag = nullptr;
@@ -2370,6 +2375,7 @@ public:
         return n;
     }
     bool is_exl3() const { return !ranks_.empty() && ranks_[0]->is_exl3(); }
+    bool is_xefitq() const noexcept { return !ranks_.empty() && ranks_[0]->is_xefitq(); }
     bool kv_asym() const { return ranks_[0]->kv_asym(); }
     bool mtp_batch_draft_enabled() const { return ranks_[0]->mtp_batch_draft_enabled(); }
     int mtp_batch_host_stride() const { return ranks_[0]->mtp_batch_host_stride(); }

@@ -60,6 +60,33 @@ Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::s
     SafetensorsStore store;
     store.open_dir(model_dir);
 
+    const XeFitqDetectResult xf_det = detect_xefitq_format_or_throw(store);
+    xefitq_active_ = (xf_det.tag == QuantFormatTag::XeFitqV4 || xf_det.tag == QuantFormatTag::XeFitqV4p1);
+    if (xefitq_active_) {
+        xefitq_state_ = std::make_unique<XeFitqV4EngineState>();
+        xefitq_state_->info.detect = xf_det;
+        xefitq_state_->info.num_layers = cfg_.num_hidden_layers;
+        xefitq_state_->info.layer_start = layer_start_;
+        xefitq_state_->info.layer_end = layer_end_;
+        xefitq_state_->info.tp_rank = tp_plan_.tp_rank;
+        xefitq_state_->info.tp_world = tp_plan_.tp_size;
+        xefitq_state_->env = read_xefitq_v4_env_flags();
+        xefitq_kernels_.try_load(l0_, kernel_dir);
+        xefitq_kernels_.require_loaded("hy41");
+        const size_t max_k = static_cast<size_t>(std::max({cfg_.hidden_size, cfg_.intermediate_size,
+                                                           cfg_.moe_intermediate_size, cfg_.routed_expert_hidden_size,
+                                                           cfg_.q_lora_rank, cfg_.num_attention_heads * cfg_.v_head_dim}));
+        constexpr size_t kXfStripRows = 256u;
+        xf_h16_bytes_ = kXfStripRows * max_k * sizeof(uint16_t);
+        xf_a8_bytes_ = kXfStripRows * max_k;
+        xf_sx_bytes_ = kXfStripRows * std::max<size_t>(1u, max_k / 128u) * sizeof(float);
+        xf_strip_bytes_ = (12u << 20);
+        xf_h16_ = l0_.alloc_device(xf_h16_bytes_, 64);
+        xf_a8_ = l0_.alloc_device(xf_a8_bytes_, 64);
+        xf_sx_ = l0_.alloc_device(xf_sx_bytes_, 64);
+        xf_strip_ = l0_.alloc_device(xf_strip_bytes_, 64);
+    }
+
     load_weights(store);
 
     // Load DFly2.1 built-in drafter before MoE tier auto-sizing so VRAM accounting includes DFly2.1 (~0.65-1.0 GiB).
@@ -103,7 +130,9 @@ Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::s
         tp_comm_->init_rank_l0(l0_, tp_plan_.tp_rank, max_chunk_, cfg_.hidden_size, tp_state_);
     }
 
-    if (exl3_det_.is_exl3) {
+    if (xefitq_active_) {
+        init_xefitq_moe(store, kernel_dir);
+    } else if (exl3_det_.is_exl3) {
         init_exl3_moe(store, kernel_dir);
     } else {
         init_moe_tiers(store);
@@ -113,11 +142,11 @@ Hy41Engine::Hy41Engine(L0Runtime& l0, const std::string& model_dir, const std::s
     }
 
     std::fprintf(stderr,
-                 "[Hy4.1] rank=%d/%d stage=[%d..%d) ready: max_seq=%d int8_dense=%d dfly=%d(tp=%d) exl3=%.1f "
+                 "[Hy4.1] rank=%d/%d stage=[%d..%d) ready: max_seq=%d int8_dense=%d dfly=%d(tp=%d) exl3=%.1f xefitq=%d "
                  "vram_slots=%d host_slots=%d bcs=%d graph=%d\n",
                  tp_plan_.tp_rank, tp_plan_.tp_size, layer_start_, layer_end_, max_seq_,
                  opt_.int8_dense ? 1 : 0, has_dfly() ? 1 : 0, has_dfly() ? dfly_->tp_size() : 0,
-                 exl3_moe_active_ ? exl3_det_.expert_bpw : 0.0,
+                 exl3_moe_active_ ? exl3_det_.expert_bpw : 0.0, xefitq_active_ ? 1 : 0,
                  vram_slots_, host_lru_ ? host_lru_->slots() : 0, bcs_mover_.active() ? 1 : 0,
                  target_graph_.enabled() ? 1 : 0);
 }
@@ -177,6 +206,11 @@ void Hy41Engine::free_all() {
     dfly_.reset();
     exl3_scratch_.reset();
     exl3_k_.reset();
+    if (xf_h16_) { l0_.free_device(xf_h16_, xf_h16_bytes_); xf_h16_ = nullptr; }
+    if (xf_a8_) { l0_.free_device(xf_a8_, xf_a8_bytes_); xf_a8_ = nullptr; }
+    if (xf_sx_) { l0_.free_device(xf_sx_, xf_sx_bytes_); xf_sx_ = nullptr; }
+    if (xf_strip_) { l0_.free_device(xf_strip_, xf_strip_bytes_); xf_strip_ = nullptr; }
+    xefitq_state_.reset();
     if (engram_prefetch_) engram_prefetch_->drain();
     engram_prefetch_.reset();
     engram_store_.reset();
@@ -388,7 +422,9 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
 
 void Hy41Engine::load_weights(const SafetensorsStore& store) {
     // Fail-closed EXL3 (mul1) detection: rejects unsupported codebooks (e.g. mcg) or bitrates immediately.
-    exl3_det_ = hy41_detect_exl3_checkpoint(store, cfg_);
+    if (!xefitq_active_) {
+        exl3_det_ = hy41_detect_exl3_checkpoint(store, cfg_);
+    }
     if (exl3_det_.is_exl3) {
         std::fprintf(stderr,
                      "[Hy4.1-EXL3] Detected mul1 EXL3 checkpoint (avg=%.2f bpw, g=%d/u=%d/d=%d bits2, fused=%d)\n",
@@ -564,6 +600,22 @@ void Hy41Engine::load_weights(const SafetensorsStore& store) {
                            bool allow_int8 = false, int row_off = 0, int row_cnt = -1,
                            int col_off = 0, int col_cnt = -1, int expected_full_N = -1) -> Hy41Linear {
         Hy41Linear lin;
+        if (xefitq_active_ && !load_bias && XeFitqV4Linear::has_layer(store, prefix)) {
+            XeFitqV4ShardSpec shard{};
+            if (tp_plan_.tp_size > 1) {
+                if (row_cnt > 0 && row_off >= 0 && (col_cnt <= 0)) {
+                    shard = XeFitqV4ShardSpec{XeFitqV4ShardAxis::RowN, tp_plan_.tp_rank, tp_plan_.tp_size};
+                } else if (col_cnt > 0 && col_off >= 0 && (row_cnt <= 0)) {
+                    shard = XeFitqV4ShardSpec{XeFitqV4ShardAxis::ColK, tp_plan_.tp_rank, tp_plan_.tp_size};
+                }
+            }
+            auto xfl = std::make_shared<XeFitqV4Linear>();
+            xfl->load(l0_, store, &stream, prefix, shard);
+            lin.N = static_cast<int>(xfl->slice.row_count);
+            lin.K = static_cast<int>(xfl->slice.col_count);
+            lin.xefitq = std::move(xfl);
+            return lin;
+        }
         if (store.has(prefix + ".trellis")) {
             const auto& tr = store.get(prefix + ".trellis");
             const int full_K = (int)tr.shape[0] * 16;
@@ -1284,6 +1336,39 @@ void Hy41Engine::init_moe_tiers(const SafetensorsStore& store) {
         std::fprintf(stderr, "[Hy4.1] rank=%d prewarmed vram=%d host=%d experts in %.1f ms\n",
                      tp_plan_.tp_rank, res.vram_loaded, res.host_loaded, res.elapsed_ms);
     }
+}
+
+void Hy41Engine::init_xefitq_moe(const SafetensorsStore& store, const std::string& /*kernel_dir*/) {
+    xf_moe_slabs_.assign(static_cast<size_t>(cfg_.num_hidden_layers), XeFitqMoeSlabLayout{});
+    xf_moe_meta_.resize(static_cast<size_t>(cfg_.num_hidden_layers));
+    const uint32_t Ldim = static_cast<uint32_t>(cfg_.routed_expert_hidden_size);
+    const uint32_t Idim = static_cast<uint32_t>(cfg_.moe_intermediate_size);
+    const uint32_t E = static_cast<uint32_t>(cfg_.n_routed_experts);
+    for (int L = layer_start_; L < layer_end_; ++L) {
+        if (!layers_[(size_t)L].is_moe) continue;
+        const std::string ep = "model.layers." + std::to_string(L) + ".mlp.experts.0.";
+        std::string hk = XeFitqV4Linear::find_header_key(store, ep + "gate_proj");
+        if (hk.empty()) hk = XeFitqV4Linear::find_header_key(store, ep + "gate_up_proj");
+        if (hk.empty()) continue;
+        std::array<uint32_t, kXeFitqV4HeaderWords> raw_hdr{};
+        store.read_tensor(store.get(hk), raw_hdr.data());
+        XeFitqV4Header hdr{};
+        std::string err;
+        if (!parse_xefitq_v4_header(raw_hdr, hdr, &err)) {
+            throw std::runtime_error("hy_v4_flash XeFITQ v4.1: invalid expert header '" + hk + "': " + err);
+        }
+        XeFitqMoeExpertShape shape{};
+        shape.hidden_size = Ldim;
+        shape.moe_inter = Idim;
+        shape.bpw_n16 = hdr.n16;
+        shape.bit1_suh = !hdr.used_fp16_sq();
+        shape.share_gu_suh = true;
+        const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
+        xf_moe_slabs_[(size_t)L] = validate_odirect_slab(shape, E, 0, 0, zero_pad);
+        xf_moe_meta_[(size_t)L].init(shape, E);
+    }
+    // Preserve native phase_arena + zero-sync bcs_ring_ waves for tier orchestration.
+    init_moe_tiers(store);
 }
 
 void Hy41Engine::init_exl3_moe(const SafetensorsStore& store, const std::string& kernel_dir) {
@@ -2224,6 +2309,48 @@ void Hy41Engine::save_hot_profile() {
 }
 
 void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
+    if (lin.xefitq) {
+        const XeFitqV4Linear& xfl = *lin.xefitq;
+        const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
+        const int k_pad = static_cast<int>(xfl.hdr.k_pad);
+        const bool use_h128 = (xfl.h_in == XeFitqV4HMode::H128);
+        const int use_suh = (xfl.d_suh_f16 != nullptr) ? 1 : 0;
+        constexpr int kXfStripRows = 256;
+        for (int r0 = 0; r0 < M; r0 += kXfStripRows) {
+            const int rows = std::min(kXfStripRows, M - r0);
+            const void* xr = static_cast<const uint8_t*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(lin.K) * 2u;
+            void* yr = static_cast<uint8_t*>(y) + static_cast<size_t>(r0) * static_cast<size_t>(lin.N) * 2u;
+            const XeFitqV4Route route = select_xefitq_v4_route(rows, xfl.hdr, xefitq_prefill_policy_,
+                                                               /*is_gemma4_12b=*/false, env);
+            if (route == XeFitqV4Route::DecodeM1) {
+                const int h_in_mode = use_h128 ? 2 : (xfl.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+                l0_.launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
+                           xr, xfl.d_suh_f16, xf_h16_, 1, k_pad, use_suh, h_in_mode);
+                xefitq_v4_launch_decode_m1(l0_, xefitq_kernels_, xfl, xf_h16_, yr);
+            } else if (route == XeFitqV4Route::ExactFp16) {
+                xefitq_v4_launch_prefill_fp16_exact(
+                    l0_, xefitq_kernels_, xfl, xr, xfl.d_suh_f16, xf_h16_, xf_strip_,
+                    xf_strip_bytes_, nullptr, yr, rows, lin.N, 0, use_suh);
+            } else if (route == XeFitqV4Route::VerifyXmxM2_16) {
+                xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, xr, xfl.d_suh_f16,
+                                              xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);
+                xefitq_v4_launch_verify_m2_16(l0_, xefitq_kernels_, xfl, xf_a8_, xf_sx_, yr, rows);
+            } else {
+                xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, xr, xfl.d_suh_f16,
+                                              xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);
+                xefitq_v4_launch_prefill_linear(
+                    l0_, xefitq_kernels_, xfl, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_,
+                    nullptr, yr, rows, lin.N, 0, xefitq_prefill_policy_,
+                    /*is_gemma4_12b=*/false, env,
+                    [&]() {
+                        xefitq_v4_launch_prefill_fp16_exact(
+                            l0_, xefitq_kernels_, xfl, xr, xfl.d_suh_f16, xf_h16_, xf_strip_,
+                            xf_strip_bytes_, nullptr, yr, rows, lin.N, 0, use_suh);
+                    });
+            }
+        }
+        return;
+    }
     if (lin.exl3.valid()) {
         hy41_exl3_dense_linear(l0_, exl3_k_, exl3_scratch_, lin.exl3, x, y, M, true);
         return;
