@@ -110,6 +110,44 @@ inline PrefillPlan plan_prefill(const vector<int>& ids, int system, int start_id
     return plan;
 }
 
+// XE_MUSE_ADAPTIVE_K=1: the adaptive-K stopping rule (Qwen4AdaptiveK) chooses how many
+// of the k_cap drafts each step verifies, from the drafter's own per-step confidence
+// (top_prob_t1) and a machine-level verify-cost model (Qwen4VerifyCost). Off by default;
+// the static depth() caps apply unchanged when off.
+inline bool muse_adaptive_k_enabled() {
+    const char* v = std::getenv("XE_MUSE_ADAPTIVE_K");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+// XE_MUSE_JOINT_ADMIT=1: joint admission (Option C). Requires XE_MUSE_ADAPTIVE_K=1.
+// Instead of each slot choosing its depth independently (which bypasses the policy at
+// C>1 — choose() returns k_cap whenever drafting_slots() > 1), one batched decision
+// (Qwen4AdaptiveK::choose_joint) prices every slot's marginal depth against the shared
+// batched-verify cost and admits the ratio-optimal allocation. Off by default so the
+// per-slot policy stays the A/B reference.
+inline bool muse_joint_admit_enabled() {
+    const char* v = std::getenv("XE_MUSE_JOINT_ADMIT");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+// XE_MUSE_ADAPTIVE_K_TELEMETRY: per-step adaptive-K diagnostic. Off by default while
+// adaptive-K is being validated; once it is a proven win this becomes on-by-default for
+// any Muse run with XE_MUSE_ADAPTIVE_K=1 (see the follow-up gate). The worker appends one
+// CSV line per (step, slot): step,slot,k,accepted,m_ver,then per-position "conf:accepted"
+// pairs. Used to measure the conf->acceptance correlation directly and to validate the
+// joint-admission policy against the per-slot one.
+//
+// Two env vars, kept separate so "is it on" is never confused with "where does it go":
+//   XE_MUSE_ADAPTIVE_K_TELEMETRY=1   enable (any value other than unset/empty/"0")
+//   XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE=<path>   override the output path
+// Default path is muse_adaptive_k_telemetry.csv in the current working
+// directory. Returns nullptr when telemetry is off.
+inline const char* muse_adaptive_k_telemetry_path() {
+    const char* v = std::getenv("XE_MUSE_ADAPTIVE_K_TELEMETRY");
+    if (v == nullptr || v[0] == '\0') return nullptr;            // unset or empty: off
+    if (v[0] == '0' && v[1] == '\0') return nullptr;            // explicit off
+    const char* f = std::getenv("XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE");
+    if (f != nullptr && f[0] != '\0') return f;                 // explicit path
+    return "muse_adaptive_k_telemetry.csv";       // default: cwd-relative
+}
 struct Job {
     const GenerateRequest &req;
     mutex output_mu;
