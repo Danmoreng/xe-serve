@@ -403,6 +403,7 @@ EXCLUDED = {
     "test_muse_rope_gpu": "needs an Intel GPU and compiled kernel modules (Muse RoPE consistency across decode paths)",
     "test_muse_batch_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse multi-slot XMX attention vs single-span Q4 and BF16)",
     "test_muse_q4_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse Q4 global KV attention, CPU reference, M-invariance)",
+    "test_muse_vision_fc1_gpu": "needs an Intel GPU and compiled kernel modules (Muse BF16 vision FC1 fusion parity)",
     "test_muse_vision_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse vision attention and weight GEMM)",
     "test_muse_prefix_gpu": "needs an Intel GPU, matching kernels and a Muse checkpoint for cold and seeded token traces",
     "test_muse_kv_tiles_gpu": "needs an Intel GPU and compiled kernel modules (Muse BF16 KV attention, linear vs ring cache, byte parity)",
