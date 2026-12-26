@@ -11,6 +11,8 @@
 #include "muse_glimmer_model.hpp"
 #include "muse_ram_cache.hpp"
 #include "muse_spec_policy.hpp"
+#include "muse_verify_cost.hpp" // MuseVerifyCost: runtime-sized cost model (XE_MUSE_JOINT_ADMIT)
+#include "qwen4_adaptive_k.hpp" // Qwen4AdaptiveK + Qwen4VerifyCost (XE_MUSE_ADAPTIVE_K)
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -147,6 +149,94 @@ inline const char* muse_adaptive_k_telemetry_path() {
     const char* f = std::getenv("XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE");
     if (f != nullptr && f[0] != '\0') return f;                 // explicit path
     return "muse_adaptive_k_telemetry.csv";       // default: cwd-relative
+}
+
+// XE_MUSE_ADAPTIVE_K: machine-level verify-cost model + per-step adaptive-K
+// policy, plus the opt-in telemetry sink. Owned by the single GPU worker
+// thread; read by depth() on that same thread.
+struct AdaptiveKState {
+    bool adaptive_k = false;
+    bool joint_admit = false;
+    MuseVerifyCost verify_cost;
+    Qwen4AdaptiveK adaptive_policy;
+    FILE* telemetry = nullptr;
+    uint64_t telemetry_step = 0;
+
+    AdaptiveKState(int n_slots, int K) : verify_cost(2, max(16, n_slots * (K + 1))) {
+        adaptive_k = muse_adaptive_k_enabled();
+        // XE_MUSE_JOINT_ADMIT=1 (requires adaptive_k): one batched ratio-optimal
+        // depth decision across all slots per step (choose_joint) instead of the
+        // per-slot choose() (which is bypassed at C>1). The cost model is
+        // runtime-sized to the deployment's max M so its observe() keeps the
+        // C=4 samples (m_ver up to n_slots*(K+1)) the shared model drops.
+        joint_admit = adaptive_k && muse_joint_admit_enabled();
+        // Confidence-handling levers (Muse-only; both default to the validated
+        // behaviour):
+        //   XE_MUSE_ADAPTIVE_K_CONF_W=<0..1>  down-weight self-confidence in the
+        //                                     blend (default 0.45)
+        //   XE_MUSE_ADAPTIVE_K_CALIB=1        conservative logistic recalibration
+        //                                     of conf (default off)
+        // Applied once at construction; the policy is owned by this worker thread.
+        if (const char* w = getenv("XE_MUSE_ADAPTIVE_K_CONF_W")) {
+            try { adaptive_policy.set_conf_weight(std::stod(w)); } catch (...) {}
+        }
+        if (const char* c = getenv("XE_MUSE_ADAPTIVE_K_CALIB")) {
+            adaptive_policy.set_calibrate(c[0] == '1');
+        }
+        // XE_MUSE_ADAPTIVE_K_TELEMETRY: opt-in per-step diagnostic. Owned by the
+        // GPU worker thread (the only writer). nullptr when telemetry is off, so
+        // the hot path pays one null check per step and nothing else.
+        const char* const telemetry_path = muse_adaptive_k_telemetry_path();
+        if (telemetry_path != nullptr) {
+            telemetry = fopen(telemetry_path, "a");
+            if (telemetry != nullptr) {
+                fprintf(telemetry, "# step,slot,k,accepted,m_ver,conf_accepted_pairs\n");
+                fflush(telemetry); // line-buffered visibility: analysis reads this live
+            }
+        }
+    }
+
+    // XE_MUSE_ADAPTIVE_K_TELEMETRY: one CSV line per (step, slot). conf[]
+    // holds this step's per-position selector confidence (refilled by the
+    // selector walk during propose_batch); accepted is the verify result.
+    // Positions 0..accepted-1 were accepted, accepted..k-1 rejected.
+    // conf is only populated when adaptive_k is on (Proposal::conf is
+    // passed only then), so telemetry alone reports 0.0000 per position.
+    void write_telemetry(int slot, int k, int accepted, size_t m_ver,
+                         const vector<float>& conf) {
+        if (telemetry == nullptr || k <= 0) return;
+        fprintf(telemetry, "%llu,%d,%d,%d,%d,",
+                (unsigned long long)telemetry_step, slot, k, accepted, (int)m_ver);
+        for (int d = 0; d < k; ++d)
+            fprintf(telemetry, "%s%.4f:%d", d ? ";" : "",
+                    adaptive_k && (size_t)d < conf.size() ? (double)conf[(size_t)d] : 0.0,
+                    d < accepted ? 1 : 0);
+        fputc('\n', telemetry);
+        fflush(telemetry); // line-buffered visibility: analysis reads this live
+    }
+
+    ~AdaptiveKState() {
+        if (telemetry != nullptr) fclose(telemetry);
+    }
+    AdaptiveKState(const AdaptiveKState&) = delete;
+    AdaptiveKState& operator=(const AdaptiveKState&) = delete;
+};
+
+// XE_MUSE_JOINT_ADMIT: one batched depth decision across all decoding slots.
+// Collected before the per-slot loop; each slot's k then comes from the joint
+// allocation instead of the per-slot choose() (bypassed at C>1). Empty when
+// joint admission is off, so the per-slot path below is unchanged.
+template<class JobPtr>
+inline vector<int> joint_admission_k(AdaptiveKState& state, const vector<JobPtr>& slots,
+                                     const vector<int>& decoding, int K) {
+    vector<int> joint_k;
+    if (!state.joint_admit || decoding.empty()) return joint_k;
+    std::vector<std::span<const float>> confs;
+    confs.reserve(decoding.size());
+    for (int i : decoding) confs.emplace_back(slots[size_t(i)]->conf);
+    state.verify_cost.note_submit(); // one round = the whole batched step
+    joint_k = state.adaptive_policy.choose_joint(confs, K, state.verify_cost);
+    return joint_k;
 }
 struct Job {
     const GenerateRequest &req;

@@ -35,40 +35,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
     condition_variable wake;
     deque<shared_ptr<Job>> pending;
     bool done = false;
-    // XE_MUSE_ADAPTIVE_K: machine-level verify-cost model + per-step adaptive-K policy.
-    // Owned by the single GPU worker thread; read by depth() on that same thread.
-    const bool adaptive_k = muse_adaptive_k_enabled();
-    // XE_MUSE_JOINT_ADMIT=1 (requires adaptive_k): one batched ratio-optimal depth decision
-    // across all slots per step (choose_joint) instead of the per-slot choose() (which is
-    // bypassed at C>1). The cost model is runtime-sized to the deployment's max M so its
-    // observe() keeps the C=4 samples (m_ver up to n_slots*(K+1)) the shared model drops.
-    const bool joint_admit = adaptive_k && muse_joint_admit_enabled();
-    const int cost_max_m = max(16, n_slots * (K + 1));
-    MuseVerifyCost verify_cost(2, cost_max_m); // TP2 prior; sized to the deployment's max M
-    Qwen4AdaptiveK adaptive_policy;
-    // Confidence-handling levers (Muse-only; both default to the validated behaviour):
-    //   XE_MUSE_ADAPTIVE_K_CONF_W=<0..1>  down-weight self-confidence in the blend (default 0.45)
-    //   XE_MUSE_ADAPTIVE_K_CALIB=1        conservative logistic recalibration of conf (default off)
-    // Applied once at construction; the policy is owned by this worker thread.
-    if (const char* w = getenv("XE_MUSE_ADAPTIVE_K_CONF_W")) {
-        try { adaptive_policy.set_conf_weight(std::stod(w)); } catch (...) {}
-    }
-    if (const char* c = getenv("XE_MUSE_ADAPTIVE_K_CALIB")) {
-        adaptive_policy.set_calibrate(c[0] == '1');
-    }
-    // XE_MUSE_ADAPTIVE_K_TELEMETRY: opt-in per-step diagnostic. Owned by the GPU worker
-    // thread (the only writer). nullptr when telemetry is off, so the hot path pays one
-    // null check per step and nothing else.
-    const char* const telemetry_path = muse_adaptive_k_telemetry_path();
-    FILE* telemetry = nullptr;
-    uint64_t telemetry_step = 0;
-    if (telemetry_path != nullptr) {
-        telemetry = fopen(telemetry_path, "a");
-        if (telemetry != nullptr) {
-            fprintf(telemetry, "# step,slot,k,accepted,m_ver,conf_accepted_pairs\n");
-            fflush(telemetry); // line-buffered visibility: analysis reads this live
-        }
-    }
+    AdaptiveKState adaptive_k_state(n_slots, K);
     thread gpu([&] {
         vector<shared_ptr<Job>> slots(n_slots);
         vector<SlotMeta> meta((size_t)n_slots);
@@ -704,18 +671,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 }
 
                 vector<Model::Proposal> proposals;
-                // XE_MUSE_JOINT_ADMIT: one batched depth decision across all decoding slots.
-                // Collected before the per-slot loop; each slot's k then comes from the joint
-                // allocation instead of the per-slot choose() (bypassed at C>1). Empty when
-                // joint admission is off, so the per-slot path below is unchanged.
-                vector<int> joint_k;
-                if (joint_admit && !decoding.empty()) {
-                    std::vector<std::span<const float>> confs;
-                    confs.reserve(decoding.size());
-                    for (int i : decoding) confs.emplace_back(slots[size_t(i)]->conf);
-                    verify_cost.note_submit(); // one round = the whole batched step
-                    joint_k = adaptive_policy.choose_joint(confs, K, verify_cost);
-                }
+                vector<int> joint_k = joint_admission_k(adaptive_k_state, slots, decoding, K);
                 for (size_t di = 0; di < decoding.size(); ++di) {
                     const int i = decoding[di];
                     auto &j = *slots[i];
@@ -727,12 +683,17 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     // with this step's confidence via Proposal::conf for the next step.
                     // k_cap = the configured K (the --dflash-k ceiling): the policy adapts
                     // the effective depth WITHIN [1, K], it never exceeds the ceiling.
+<<<<<<< HEAD
                     if (adaptive_k && k > 0) {
+=======
+                    // Skipped on the spec-copy path: the copy depth is the policy's own.
+                    if (adaptive_k_state.adaptive_k && k > 0 && !j.spec_copy_active) {
+>>>>>>> 23ebf56b (fix(muse): extract adaptive-K setup into AdaptiveKState (header budget))
                         if (!joint_k.empty()) {
                             k = joint_k[di]; // batched ratio-optimal allocation (Option C)
                         } else {
-                            verify_cost.note_submit();
-                            k = adaptive_policy.choose(j.conf, K, verify_cost);
+                            adaptive_k_state.verify_cost.note_submit();
+                            k = adaptive_k_state.adaptive_policy.choose(j.conf, K, adaptive_k_state.verify_cost);
                         }
                     }
                     j.drafts.clear();
@@ -744,8 +705,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
                                              sample ? &j.ids : nullptr, sample ? &j.probs : nullptr,
+<<<<<<< HEAD
                                              adaptive_k ? &j.conf : nullptr});
                     } else if (j.backoff.blocked())
+=======
+                                             adaptive_k_state.adaptive_k ? &j.conf : nullptr});
+                    } else if (!j.spec_copy_active && j.backoff.blocked())
+>>>>>>> 23ebf56b (fix(muse): extract adaptive-K setup into AdaptiveKState (header budget))
                         j.backoff.tick();
                 }
 
@@ -766,7 +732,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     // XE_MUSE_ADAPTIVE_K: time the verify forward so the cost model can
                     // learn the real verify-vs-rows curve on this machine (the TP4 "lower
                     // n is faster" effect is exactly what this measures).
-                    const bool cost_step = adaptive_k && !input.empty();
+                    const bool cost_step = adaptive_k_state.adaptive_k && !input.empty();
                     const auto cost_t0 = cost_step ? Clock::now() : Clock::time_point{};
                     model.forward_topk(input, 0, nullptr, true, rows);
                     if (cost_step) {
@@ -774,13 +740,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         const int m_ver = (int)input.size();
                         // The fixed part (draft + commit + ingest) is the step minus verify;
                         // the cost model separates them so the policy prices marginal rows.
-                        verify_cost.observe(m_ver, step_ms * 0.8, step_ms * 0.2);
+                        adaptive_k_state.verify_cost.observe(m_ver, step_ms * 0.8, step_ms * 0.2);
                         // Close the round: the next note_submit() resets slots_ to 1.
                         // Without this, slots_ grows every step and choose() bails to
                         // k_cap forever (drafting_slots() > 1). The Muse verify is a
                         // single batched forward with no per-M command-list recording,
                         // so recorded() stays all-ones (~0u).
-                        verify_cost.note_finish(~0u);
+                        adaptive_k_state.verify_cost.note_finish(~0u);
                     }
                     vector<int> counts;
                     vector<pair<int, shared_ptr<Job>>> clean_finished;
@@ -826,28 +792,11 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         // (outcome d < n_acc), so rejections at deep positions collapse their EMA
                         // instead of leaving it frozen at the 0.78 prior (which made the joint
                         // policy draft everyone to k_cap). Gated: base observe() unchanged elsewhere.
-                        if (adaptive_k) {
-                            if (joint_admit) adaptive_policy.observe_full(k, accepted);
-                            else adaptive_policy.observe(k, accepted);
+                        if (adaptive_k_state.adaptive_k) {
+                            if (adaptive_k_state.joint_admit) adaptive_k_state.adaptive_policy.observe_full(k, accepted);
+                            else adaptive_k_state.adaptive_policy.observe(k, accepted);
                         }
-                        // XE_MUSE_ADAPTIVE_K_TELEMETRY: one CSV line per (step, slot). conf[]
-                        // holds this step's per-position selector confidence (refilled by the
-                        // selector walk during propose_batch); accepted is the verify result.
-                        // Positions 0..accepted-1 were accepted, accepted..k-1 rejected.
-                        // conf is only populated when adaptive_k is on (Proposal::conf is
-                        // passed only then), so telemetry alone reports 0.0000 per position.
-                        if (telemetry != nullptr && k > 0) {
-                            fprintf(telemetry, "%llu,%d,%d,%d,%d,",
-                                    (unsigned long long)telemetry_step, i, k, accepted,
-                                    (int)input.size());
-                            for (int d = 0; d < k; ++d)
-                                fprintf(telemetry, "%s%.4f:%d", d ? ";" : "",
-                                        adaptive_k && (size_t)d < j.conf.size()
-                                            ? (double)j.conf[(size_t)d] : 0.0,
-                                        d < accepted ? 1 : 0);
-                            fputc('\n', telemetry);
-                            fflush(telemetry); // line-buffered visibility: analysis reads this live
-                        }
+                        adaptive_k_state.write_telemetry(i, k, accepted, input.size(), j.conf);
                         int count = clamp_spec_accepted_tokens(j.drafts.data(), accepted, bonus,
                                                                j.stats.completion_tokens, r.max_tokens,
                                                                r.stop_on_eos, eos);
@@ -908,7 +857,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         start += spans[n].rows;
                     }
                 }
-                    if (telemetry != nullptr) ++telemetry_step;
+                    ++adaptive_k_state.telemetry_step;
             } catch (...) {
                 // A failed shared GPU operation invalidates the device state. Fail closed.
                 lock_guard lock(mu);
@@ -930,7 +879,6 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         }
         wake.notify_one();
         gpu.join();
-        if (telemetry != nullptr) fclose(telemetry);
     };
     auto submit = [&](const GenerateRequest &r, TokenCallback cb) {
         const auto &s = r.sampling;

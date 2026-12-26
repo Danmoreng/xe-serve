@@ -7417,7 +7417,7 @@ void MuseGlimmerModel::dflash_propose_shard_slot(int slot, int anchor_tok, int a
     }
     const int ctx_pos = (d.slots == 1) ? d.df.ctx_pos : d.df_positions[(size_t)slot];
     const Proposal job{{slot, std::min(anchor_pos, ctx_pos), k_depth + 1}, anchor_tok,
-                       nullptr, nullptr, nullptr, nullptr, nullptr};
+                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     d.dflash_propose_shard(anchor_tok, anchor_pos, k_depth, out_unary_shards, out_sel_h, {&job, 1});
 }
 
