@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "muse_batch.hpp"
+#include <array>
 #include <cassert>
 #include <future>
 #include <latch>
@@ -1304,6 +1305,31 @@ int main() {
     test_cache_independent_prefill();
     test_cached_admission(1);
     test_cached_admission(32768);
+    using xe2::muse_exl3_prefill_compatible;
+    // Tiny pre-think tails can run together, but never inside a larger prefill.
+    assert(muse_exl3_prefill_compatible(2, 2, 8));
+    assert(muse_exl3_prefill_compatible(5, 5, 15));
+    assert(muse_exl3_prefill_compatible(8, 8, 16));
+    assert(!muse_exl3_prefill_compatible(5, 5, 20));
+    assert(!muse_exl3_prefill_compatible(5, 186, 191));
+    assert(!muse_exl3_prefill_compatible(186, 5, 191));
+    assert(!muse_exl3_prefill_compatible(17, 18, 35));
+    assert(!muse_exl3_prefill_compatible(64, 65, 129));
+    assert(muse_exl3_prefill_compatible(65, 65, 130));
+    assert(!muse_exl3_prefill_compatible(128, 129, 257));
+    assert(muse_exl3_prefill_compatible(181, 192, 559));
+    assert(!muse_exl3_prefill_compatible(255, 256, 511));
+    assert(muse_exl3_prefill_compatible(256, 1024, 2048));
+    assert(!muse_exl3_prefill_compatible(1535, 1536, 3071));
+    assert(muse_exl3_prefill_compatible(1536, 2048, 3584));
+    // TP2 changes the INT8 exchange format when overlap becomes available.
+    assert(!muse_exl3_prefill_compatible(1537, 2047, 3584, true));
+    assert(!muse_exl3_prefill_compatible(1536, 1537, 3073, true));
+    assert(!muse_exl3_prefill_compatible(1537, 1536, 3073, true));
+    assert(muse_exl3_prefill_compatible(1536, 2048, 3584, true));
+    assert(muse_exl3_prefill_compatible(1537, 1537, 3074, true));
+    assert(muse_exl3_prefill_compatible(1537, 2047, 3584, false));
+
     using xe2::muse_batch::prefill_rows;
     assert(prefill_rows(4096, 0, 8192, false) == 4096);
     assert(prefill_rows(4096, 0, 8192, true) == 2048);
@@ -1469,8 +1495,12 @@ int main() {
     }
 
     // Multi-slot concurrent prefill packing test (HasMultiPrefill)
-    {
+    auto check_packing = [](xe2::MuseQuantFormat quant, std::array<int, 3> sizes, int max_spans, bool use_tp = false) {
         struct MultiFake : Fake {
+            xe2::MuseGlimmerConfig cfg_val;
+            bool tensor_parallel = false;
+            bool tp2() const { return tensor_parallel; }
+            const xe2::MuseGlimmerConfig& config() const { return cfg_val; }
             int limit = 4096;
             int chunk_limit() const { return limit; }
             int multi_calls = 0;
@@ -1494,6 +1524,10 @@ int main() {
                 fin_indices.clear();
                 for (size_t i = 0; i < reqs.size(); ++i) {
                     const auto& sp = reqs[i].span;
+                    // The three test prompts fit individually, even when their sum does not.
+                    if (cfg_val.quant_format == xe2::MuseQuantFormat::EXL3_MUL1) {
+                        assert(sp.position == 0 && sp.rows == reqs[i].total);
+                    }
                     sum += sp.rows;
                     slot_positions.at((size_t)sp.slot) = sp.position + sp.rows;
                     if (sp.position + sp.rows == reqs[i].total) {
@@ -1507,6 +1541,12 @@ int main() {
                 assert(sum <= limit);
             }
         } mf;
+        mf.cfg_val.quant_format = quant;
+        mf.tensor_parallel = use_tp;
+        struct PackEvents : Events {
+            mutable std::latch submitted{4};
+            void pending_pushed() const noexcept { submitted.count_down(); }
+        } events;
         mf.limit = 4096;
         HttpServerConfig cfg;
         cfg.max_concurrent = 4;
@@ -1514,11 +1554,11 @@ int main() {
         xe2::muse_batch::run(mf, cfg, {}, 0, false, [&](auto submit) {
             std::vector<std::thread> ths;
             std::atomic<int> done_cnt{0};
-            std::atomic<bool> vis_entered{false}, release_vis{false};
+            std::latch vis_entered{1};
             mf.on_vision = [&](const xe2::MuseGlimmerVisionContext* v) {
                 if (v) {
-                    vis_entered = true;
-                    while (!release_vis.load()) std::this_thread::yield();
+                    vis_entered.count_down();
+                    events.submitted.wait();
                 }
             };
             std::thread tvis([&] {
@@ -1528,27 +1568,35 @@ int main() {
                 assert(st.completion_tokens == 1);
                 ++done_cnt;
             });
-            while (!vis_entered.load()) std::this_thread::yield();
+            vis_entered.wait();
             for (int i = 0; i < 3; ++i) {
                 ths.emplace_back([&, i] {
                     auto rq = request(1);
-                    rq.prompt_ids.assign(1024, 10 + i);
+                    rq.prompt_ids.assign(sizes[i], 10 + i);
                     auto st = submit(rq, [](int, const xe2::TokenLogprobInfo*) { return true; });
                     assert(st.completion_tokens == 1);
-                    assert(st.prefill_tokens == 1024);
+                    assert(st.prefill_tokens == sizes[i]);
                     ++done_cnt;
                 });
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
-            release_vis = true;
             tvis.join();
             for (auto& t : ths) t.join();
             assert(done_cnt == 4);
             return 0;
-        });
+        }, events);
         assert(mf.single_vision_calls == 1);
-        assert(mf.multi_calls >= 1);
-        assert(mf.max_packed_spans >= 2);
-        assert(mf.total_packed_rows == 3072 || mf.total_packed_rows >= 2048);
-    }
+        assert(mf.max_packed_spans == max_spans);
+        assert(mf.multi_calls == (max_spans ? 1 : 0));
+        if (max_spans) assert(mf.total_packed_rows == std::min(mf.limit, max_spans * sizes[0]));
+    };
+    constexpr auto exl3 = xe2::MuseQuantFormat::EXL3_MUL1;
+    check_packing(exl3, {1024, 1024, 1024}, 3);
+    check_packing(exl3, {5, 5, 5}, 3);           // short pre-think tails
+    check_packing(exl3, {192, 192, 192}, 3);     // packed sum crosses the INT8 threshold
+    check_packing(exl3, {255, 256, 5}, 0);       // three incompatible single-prompt paths
+    check_packing(exl3, {1535, 1535, 1535}, 2);  // never take a partial third prompt
+    check_packing(xe2::MuseQuantFormat::BF16, {1535, 1535, 1535}, 3);
+    check_packing(exl3, {1792, 1792, 5}, 2);        // TP1 can pack the two large chunks
+    check_packing(exl3, {1792, 1792, 5}, 0, true);  // only the joined shape is sliced on TP2
+    check_packing(exl3, {1536, 1536, 5}, 2, true);  // sliced before and after packing
 }
