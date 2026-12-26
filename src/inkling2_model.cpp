@@ -629,7 +629,6 @@ void Inkling2Engine::load_exl3_kernels(const std::string& kernel_dir) {
     // L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl; XE_EXL3_DENSE_STRIP=0 rolls back).
     exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
     exl3_dp_int8_ = (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int8) ||
-                    (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int4) ||
                     (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Auto && kInk2Exl3DpAutoInt8);
     if (exl3_dp_enabled_) {
         exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);

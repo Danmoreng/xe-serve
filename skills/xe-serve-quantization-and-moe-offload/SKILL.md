@@ -18,7 +18,7 @@ Unified metric (`tools/xe_census.py`): `effective_bpw = 8 * decoder_weight_bytes
 | **Mistral 5 / NemoChonk** (`95B`, `422B`) | **Shortcut Latent MXFP4** (`E2M1+E8M0`, `0.53125 B/wt`) + **EXL3 (`mul1`)** + **FP8 `1×32 UE8M0`** dense/GDP/DSA | Strict `params.json` (`src/nemochonk_config.hpp`); signed-shift MXFP4 SWAR unpack (`#397`); GPU-resident EXL3 planning (`#399`) when local experts fit VRAM (`XE_NC_X3_TIER=1` rollback). |
 | **DeepSeek-V4.1-Flash** (`748B 1017`, `763B 1214`) | **EXL3 (`mul1` `2.25–2.9 bpw`)** + native **FP8 / MXFP4** + external FP8 Engram | Match `1214`↔`1214` and `1017`↔`1017` Engram shards fail-closed; MXFP4 pair-unpack (`#200`). |
 | **GLM-5.3-Flash** (`318B`) | **EXL3 (`mul1` `2.5 bpw`)** + `3.0 bpw` Layer-45 MTP + native FP8 | Exclusive 3-tier slab + Compact Arena; `2× 32 GB` + `>= 64 GB` RAM. |
-| **Qwen3.5/3.8 Hybrid** (`27B`) & **Llama** (`8B`+) | **EXL3 (`mul1`)** + XeBit (`XeBit3.6m`, `XeBit4`) | `--exl3-prefill-dtype auto` = INT8 L2-Strip (`<= 5 bpw`); `int4` strictly opt-in. |
+| **Qwen3.5/3.8 Hybrid** (`27B`) & **Llama** (`8B`+) | **EXL3 (`mul1`)** + XeBit (`XeBit3.6m`, `XeBit4`) | `--exl3-prefill-dtype auto` = INT8 L2-Strip (`<= 5 bpw`); lossy `int4`/W4A4 permanently removed. |
 | **Gemma-4** (`E2B/E4B/12B/26B/31B`) | **EXL3 (`mul1`)** + `XeBit4` (`quantize_gemma4_12b_xebit4.py --gptq`) | `--exl3-prefill-dtype auto` = **exact FP16** on `12B` (48L residual + softcap amplifies INT8). |
 | **NemotronH** (`30B-A3B`) & **Inkling-2** | NemotronH: **EXL3 (`mul1`)** + `xebit4_mixed` · Inkling-2: **NVFP4/MXFP8** + **EXL3 (`mul1`)** | Fixed FP32 `add_rmsnorm_bf16` sum order on NemotronH; native XMX (`#126`, `max_m=2048`) on Inkling-2. |
 

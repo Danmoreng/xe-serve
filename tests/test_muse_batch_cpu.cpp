@@ -75,7 +75,14 @@ struct Fake {
         if (part.position + part.rows == total) out.assign(1, row());
     }
     void propose_batch(const std::vector<Model::Proposal>& proposals) {
-        for (auto& p : proposals) p.drafts->assign(p.span.rows - 1, token);
+        for (auto& p : proposals) {
+            const int k = p.span.rows - 1;
+            p.drafts->assign(k, token);
+            if (p.ids && p.probs) {
+                p.ids->assign(k, {token});
+                p.probs->assign(k, {1.0f});
+            }
+        }
     }
     void layout(const std::vector<Model::Span>& spans) { layout_rows = spans; }
     void forward_topk(const std::vector<int>& tokens, int, void*, bool, std::vector<Row>& out) {
@@ -770,7 +777,7 @@ void test_high_concurrency_slots() {
         assert(rejected);
     }
 
-    // 2. Adaptive DFlash depth for active=5..32: steps down to 2 (active=5), 1 (active=6), 0 (active>6).
+    // 2. Adaptive DFlash depth for active=5..32: single-wave M<=16 budget (5->2, 6->1, 7+->0 by default).
     {
         using xe2::muse_batch::Job;
         GenerateRequest req = request(128);
@@ -778,6 +785,7 @@ void test_high_concurrency_slots() {
         assert(j.depth(5, 7, true) == 2);
         assert(j.depth(6, 7, true) == 1);
         assert(j.depth(7, 7, true) == 0);
+        assert(j.depth(8, 7, true) == 0);
         assert(j.depth(16, 7, true) == 0);
         assert(j.depth(32, 7, true) == 0);
         assert(j.depth(16, 3, false) == 3);
@@ -905,9 +913,395 @@ void test_cached_admission(int suffix) {
     for (const auto &row : m.commit_history) joint |= row.size() == 2;
     assert(joint == (suffix <= m.chunk_limit()));
 }
+void test_vision_prefix_cache() {
+    auto make_keyed_image_req = [](const std::vector<int>& prompt, const std::vector<int>& patch_positions,
+                                   const std::vector<uint8_t>& digest_tags, int max_toks,
+                                   std::vector<int>& encoded_tags) {
+        GenerateRequest req;
+        req.prompt_ids = prompt;
+        req.max_tokens = max_toks;
+        req.images.resize(patch_positions.size());
+        for (size_t i = 0; i < patch_positions.size(); ++i) {
+            req.prompt_ids[(size_t)patch_positions[i]] = 77;
+            req.images[i].num_tokens = 1;
+        }
+        auto v = std::make_shared<xe2::muse_batch::Vision>();
+        v->hidden = 1;
+        v->align(req, 77);
+        v->inputs.resize(patch_positions.size());
+        for (size_t i = 0; i < patch_positions.size(); ++i) {
+            v->inputs[i].num_tokens = 1;
+            v->inputs[i].digest.fill(digest_tags[i]);
+        }
+        v->build_cache_key(req.prompt_ids);
+        v->encode = [&encoded_tags](const xe2::MusePreparedImage& im) {
+            encoded_tags.push_back((int)im.digest[0]);
+            return std::make_shared<std::vector<uint16_t>>(1, (uint16_t)im.digest[0]);
+        };
+        req.muse_vision = std::move(v);
+        return req;
+    };
+
+    Fake m;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 4096;
+    pc.think_open_id = 99;
+
+    std::vector<int> encoded;
+    xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+        // Turn 1 (Conv A on slot 0): Image A at pos 4, ends with <think>=99 at pos 15.
+        std::vector<int> p1(16, 10);
+        p1.back() = 99;
+        auto r1 = make_keyed_image_req(p1, {4}, {0xA1}, 2, encoded);
+        auto st1 = submit(r1, emit);
+        assert(st1.cached_tokens == 0 && st1.prefill_tokens == 16);
+        assert(encoded.size() == 1 && encoded[0] == 0xA1);
+        assert(m.prefill_slots.back() == 0 && m.captures >= 1);
+
+        // Turn 2 (Conv A strips trailing <think> -> snapshot restore at pos 15, skips Image A!).
+        encoded.clear();
+        std::vector<int> p2(15, 10);
+        p2.push_back(30);
+        p2.push_back(31);
+        auto r2 = make_keyed_image_req(p2, {4}, {0xA1}, 1, encoded);
+        auto st2 = submit(r2, emit);
+        assert(st2.cached_tokens == 15 && st2.prefill_tokens == 2);
+        assert(encoded.empty()); // Image A was completely skipped!
+        assert(m.restores >= 1 && m.prefill_slots.back() == 0);
+
+        // Turn 3 (Conv A live extension + brand-new Image C at pos 18 -> skips Image A, encodes ONLY Image C!).
+        encoded.clear();
+        const int prev_restores = m.restores;
+        std::vector<int> p3 = p2;
+        p3.push_back(32);
+        p3.push_back(77); // Image C at pos 18
+        p3.push_back(33);
+        auto r3 = make_keyed_image_req(p3, {4, 18}, {0xA1, 0xC3}, 1, encoded);
+        auto st3 = submit(r3, emit);
+        assert(st3.cached_tokens == (int)p2.size() && st3.prefill_tokens == 3);
+        assert(encoded.size() == 1 && encoded[0] == 0xC3); // Only Image C encoded!
+        assert(m.restores == prev_restores && m.prefill_slots.back() == 0);
+
+        // Turn 4 (Different Image B at the exact same pos 4 & identical prompt_ids -> MUST NOT hit Conv A!).
+        encoded.clear();
+        auto r4 = make_keyed_image_req(p2, {4}, {0xB2}, 1, encoded);
+        auto st4 = submit(r4, emit);
+        assert(st4.cached_tokens == 0 && st4.prefill_tokens == (int)p2.size());
+        assert(encoded.size() == 1 && encoded[0] == 0xB2);
+        assert(m.prefill_slots.back() == 1); // Lands on empty slot 1, leaving Conv A on slot 0 intact!
+
+        // Turn 5 (Conv A continues again on slot 0 -> still hits live VRAM with 0 encodes!).
+        encoded.clear();
+        std::vector<int> p5 = p3;
+        p5.push_back(34);
+        auto r5 = make_keyed_image_req(p5, {4, 18}, {0xA1, 0xC3}, 1, encoded);
+        auto st5 = submit(r5, emit);
+        assert(st5.cached_tokens == (int)p3.size() && st5.prefill_tokens == 1);
+        assert(encoded.empty() && m.prefill_slots.back() == 0);
+        return 0;
+    }, xe2::muse_batch::NoEvents{}, pc);
+}
+
+// By default plan_prefill aligns only on LineageBreakpoints so cold prefill never
+// slices short turns into 16-token decode chunks and live KV hits after >128-token
+// assistant replies are preserved. Opt-in strict_replay replays short turns in
+// 16-token chunks and rejects mid-bulk-reply resume via can_resume().
+void test_replay_assistant_history() {
+    using xe2::muse_batch::plan_prefill;
+    using Cache = xe2::LineagePrefixCache<int>;
+    std::vector<int> ids(1335, 11);
+    for (int p : {100, 171, 1330}) {
+        ids[p] = 99;
+        ids[p + 1] = 42;
+    }
+    ids[180] = 99;
+    ids[181] = 12; // user
+
+    // Default mode: only LineageBreakpoints, no 16-token cold slicing.
+    auto def_plan = plan_prefill(ids, 1027, 99, 42);
+    assert((def_plan.ends == std::vector<int>{1027, 1330}));
+    assert(def_plan.can_resume(144) && def_plan.can_resume(177));
+    assert(def_plan.next_checkpoint(0) == 1027 && def_plan.next_checkpoint(1027) == 1330);
+    assert(def_plan.checkpoint(1027) && def_plan.checkpoint(1330));
+    assert(!def_plan.checkpoint(100) && !def_plan.checkpoint(180));
+    assert(def_plan.bp.capture_prompt_end);
+    assert(plan_prefill(ids, 0, -1, -1).ends.empty());
+
+    // Strict diagnostic replay: short turn replays in 16-token chunks.
+    auto plan = plan_prefill(ids, 1027, 99, 42, /*strict_replay=*/true);
+    assert((plan.ends == std::vector<int>{100, 116, 132, 148, 164, 180, 1027, 1330}));
+    assert(plan.can_resume(144) && plan.can_resume(177));
+    assert(plan.next_checkpoint(0) == 1027 && plan.next_checkpoint(1027) == 1330);
+    assert(!plan.checkpoint(100) && !plan.checkpoint(180));
+    assert(plan.bp.capture_prompt_end);
+
+    // Long forced-tool header. The last segment still produces logits.
+    ids.resize(1371, 11);
+    plan = plan_prefill(ids, 0, 99, 42, /*strict_replay=*/true);
+    assert(plan.ends.back() == 1362);
+    ids.back() = 99;
+    assert(plan_prefill(ids, 0, 99, 42, /*strict_replay=*/true).ends.back() == 1370);
+
+    // A long (>128-token) generated answer:
+    // - Default mode MUST keep the live KV hit at 395 (no Turn 2+ regression).
+    // - Strict diagnostic mode rejects mid-turn resume and restores ancestor 100.
+    ids[180] = 11;
+    ids[400] = 99;
+    ids[401] = 12;
+    ids.resize(1335);
+    auto prefix = [&](int n) { return std::vector<int>(ids.begin(), ids.begin() + n); };
+
+    def_plan = plan_prefill(ids, 0, 99, 42);
+    assert((def_plan.ends == std::vector<int>{1330}));
+    assert(def_plan.can_resume(100) && def_plan.can_resume(395) && def_plan.can_resume(1330));
+    {
+        Cache live_cache;
+        assert(live_cache.record_checkpoint(prefix(100), true, 4, 100));
+        live_cache.set_live(prefix(395), true);
+        int snap = -1;
+        auto hit = live_cache.match_and_prepare(ids, true, &snap,
+                                                [&](int n) { return def_plan.can_resume(n); });
+        assert(hit.kind == Cache::MatchKind::Live && hit.matched_len == 395);
+    }
+
+    plan = plan_prefill(ids, 0, 99, 42, /*strict_replay=*/true);
+    assert((plan.ends == std::vector<int>{100, 400, 1330}));
+    assert(plan.can_resume(100) && !plan.can_resume(399) && plan.can_resume(1330));
+    Cache cache;
+    assert(cache.record_checkpoint(prefix(100), true, 4, 100));
+    assert(cache.record_checkpoint(prefix(105), true, 4, 105));
+    cache.set_live(prefix(395), true);
+    int snap = -1;
+    auto hit = cache.match_and_prepare(ids, true, &snap, [&](int n) { return plan.can_resume(n); });
+    assert(hit.kind == Cache::MatchKind::Snapshot && hit.matched_len == 100 && snap == 100);
+    assert(cache.num_checkpoints() == 1 && cache.saved_tokens == 100);
+}
+
+// The last Muse message header can leave only five prefill tokens. Changing
+// the checkpoint budget must not change the compute segments on a cold miss.
+void test_cache_independent_prefill() {
+    for (int mode : {0, 1, 2}) {
+        Fake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::PrefixCacheOptions pc;
+        pc.enabled = mode != 0;
+        pc.total_budget_bytes = mode == 2 ? 4096 : 0;
+        pc.think_open_id = 99;
+        xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+            GenerateRequest r;
+            r.prompt_ids.assign(90, 10);
+            r.prompt_ids[85] = 99;
+            r.max_tokens = 2;
+            auto cold = submit(r, emit);
+            assert(cold.cached_tokens == 0 && cold.prefill_tokens == 90);
+            assert((m.prefill_starts == std::vector<int>{0, 64, 85}));
+            assert((m.captures > 0) == (mode == 2));
+            m.prefill_starts.clear();
+            auto repeat = submit(r, emit);
+            if (mode == 2) {
+                assert(repeat.cached_tokens == 85 && repeat.prefill_tokens == 5);
+                assert((m.prefill_starts == std::vector<int>{85}));
+            } else {
+                assert(repeat.cached_tokens == 0 && m.captures == 0);
+                assert((m.prefill_starts == std::vector<int>{0, 64, 85}));
+            }
+            // An unaligned system boundary starts a fresh segment. A prior
+            // message header and a final open marker must both be honored.
+            m.prefill_starts.clear();
+            r.prompt_ids.assign(1190, 11);
+            r.system_prefix_tokens = 1027;
+            r.prompt_ids[1110] = r.prompt_ids.back() = 99;
+            auto changed = submit(r, emit);
+            assert(changed.cached_tokens == 0 && changed.prefill_tokens == 1190);
+            std::vector<int> expected;
+            for (int p = 0; p < 1027; p += 64) expected.push_back(p);
+            expected.insert(expected.end(), {1027, 1091, 1110, 1174, 1189});
+            assert(m.prefill_starts == expected);
+            return 0;
+        }, xe2::muse_batch::NoEvents{}, pc);
+    }
+}
+
+struct TreeFake : Fake {
+    xe2::MuseGlimmerConfig cfg_val{};
+    int tree_propose_calls = 0;
+    int tree_argmax_calls = 0;
+    int tree_topk_calls = 0;
+    int single_topk_calls = 0;
+    int post_commit_calls = 0;
+    int compact_commits = 0;
+    TreeFake() { cfg_val.quant_format = xe2::MuseQuantFormat::EXL3_MUL1; }
+    bool can_spec_tree() const { return true; }
+    int dflash_max_k() const { return 15; }
+    const xe2::MuseGlimmerConfig& config() const { return cfg_val; }
+    int dflash_propose_tree_slot(int /*slot*/, int anchor_tok, int /*anchor_pos*/, int k_depth, int tree_width,
+                                 const xe2::SamplingParams&, float, bool, uint64_t,
+                                 xe2::MuseTreePlan& out_plan, float) {
+        ++tree_propose_calls;
+        out_plan = xe2::MuseTreePlan{};
+        out_plan.tokens[0] = anchor_tok;
+        out_plan.parents[0] = -1;
+        out_plan.depths[0] = 0;
+        out_plan.anc_mask[0] = 1u;
+        // Build a 3-node branching tree: 0 -> 1 (wrong tok 99), 0 -> 2 (right tok 7), 2 -> 3 (right tok 7)
+        // so walking 0 -> 2 -> 3 exercises non-identity KV compaction (path = {0, 2, 3})!
+        int n = 1;
+        if (k_depth >= 1 && tree_width >= 2) {
+            out_plan.tokens[1] = 99; out_plan.parents[1] = 0; out_plan.depths[1] = 1; out_plan.anc_mask[1] = 0b0011u;
+            out_plan.tokens[2] = token; out_plan.parents[2] = 0; out_plan.depths[2] = 1; out_plan.anc_mask[2] = 0b0101u;
+            n = 3;
+            if (k_depth >= 2 && tree_width >= 3) {
+                out_plan.tokens[3] = token; out_plan.parents[3] = 2; out_plan.depths[3] = 2; out_plan.anc_mask[3] = 0b1101u;
+                n = 4;
+            }
+        }
+        out_plan.num_nodes = n;
+        return n;
+    }
+    void forward_argmax_tree_slot(int /*slot*/, const xe2::MuseTreePlan& plan, int /*start_pos*/,
+                                  std::vector<int>& out_toks) {
+        ++tree_argmax_calls;
+        out_toks.assign((size_t)plan.num_nodes, token);
+    }
+    void forward_topk_tree_slot(int /*slot*/, const xe2::MuseTreePlan& plan, int /*start_pos*/,
+                                std::vector<Row>& out_rows) {
+        ++tree_topk_calls;
+        out_rows.clear();
+        for (int n = 0; n < plan.num_nodes; ++n) {
+            Row r{};
+            r.count = 2;
+            r.idx[0] = token; r.val[0] = 2.0f;
+            r.idx[1] = 99;    r.val[1] = 1.5f;
+            out_rows.push_back(r);
+        }
+    }
+    void forward_topk_slot(int /*slot*/, const std::vector<int32_t>& tokens, int /*start_pos*/,
+                           bool all_rows, std::vector<Row>& out_rows) {
+        ++single_topk_calls;
+        const int nrows = all_rows ? (int)tokens.size() : 1;
+        out_rows.clear();
+        for (int i = 0; i < nrows; ++i) {
+            Row r{};
+            r.count = 2;
+            r.idx[0] = token; r.val[0] = 2.0f;
+            r.idx[1] = 99;    r.val[1] = 1.5f;
+            out_rows.push_back(r);
+        }
+    }
+    void post_verify_commit_slot(int slot, int pos0, const int32_t* /*path_nodes*/,
+                                 int n_commit, bool do_compact) {
+        ++post_commit_calls;
+        if (do_compact) ++compact_commits;
+        slot_positions.at((size_t)slot) = pos0 + n_commit;
+    }
+};
+
+void test_single_active_tree_turbo() {
+    static_assert(xe2::muse_batch::HasSingleSlotTreeTurbo<xe2::MuseGlimmerModel>);
+    static_assert(xe2::muse_batch::HasSingleSlotTreeTurbo<xe2::MuseGlimmerPipeline>);
+    // 1. Greedy single-active slot uses tree verify + non-identity compaction + live prefix cache!
+    {
+        setenv("XE_MUSE_SPEC_POLICY", "0", 1);
+        unsetenv("XE_MUSE_DFLASH_SERIAL");
+        TreeFake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::PrefixCacheOptions pc;
+        pc.enabled = true;
+        pc.total_budget_bytes = 4096;
+        xe2::muse_batch::run(m, cfg, {}, 7, true, [&](auto submit) {
+            auto r1 = request(10);
+            r1.prompt_ids.assign(12, 5);
+            std::vector<int> out1;
+            auto st1 = submit(r1, [&](int t, auto*) { out1.push_back(t); return true; });
+            assert(st1.completion_tokens == 10 && out1.size() == 10);
+            assert(m.tree_propose_calls > 0 && m.tree_argmax_calls > 0);
+            assert(m.post_commit_calls > 0 && m.compact_commits > 0);
+            assert(m.commit_history.empty()); // Never fell back to multi-slot commit_batch!
+
+            // Turn 2 extends Turn 1 prompt + emitted prefix -> must hit live VRAM prefix cache!
+            auto r2 = request(4);
+            r2.prompt_ids = r1.prompt_ids;
+            for (int k = 0; k < 5; ++k) r2.prompt_ids.push_back(out1[(size_t)k]);
+            r2.prompt_ids.push_back(88);
+            auto st2 = submit(r2, emit);
+            assert(st2.cached_tokens >= 12 && st2.completion_tokens == 4);
+            return 0;
+        }, xe2::muse_batch::NoEvents{}, pc);
+        unsetenv("XE_MUSE_SPEC_POLICY");
+    }
+
+    // 2. Sampled T=1.0 top_k=64: tree verify matches XE_MUSE_DFLASH_SERIAL=1 bit-for-bit!
+    {
+        setenv("XE_MUSE_SPEC_POLICY", "0", 1);
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        auto run_one = [&](bool serial) {
+            setenv("XE_MUSE_DFLASH_SERIAL", serial ? "1" : "0", 1);
+            TreeFake m;
+            std::vector<int> toks;
+            xe2::muse_batch::run(m, cfg, {}, 7, true, [&](auto submit) {
+                auto r = request(16);
+                r.prompt_ids.assign(8, 3);
+                r.sampling.temperature = 1.0f;
+                r.sampling.top_k = 64;
+                r.sampling.top_p = 0.95f;
+                r.sampling.seed = 42;
+                auto st = submit(r, [&](int t, auto*) { toks.push_back(t); return true; });
+                assert(st.completion_tokens == 16);
+                if (serial) assert(m.tree_topk_calls == 0 && m.single_topk_calls >= 15);
+                else assert(m.tree_topk_calls > 0 && m.post_commit_calls > 0);
+                return 0;
+            });
+            return toks;
+        };
+        auto tree_toks = run_one(false);
+        auto serial_toks = run_one(true);
+        assert(tree_toks == serial_toks);
+        unsetenv("XE_MUSE_DFLASH_SERIAL");
+        unsetenv("XE_MUSE_SPEC_POLICY");
+    }
+
+    // 3. Stochastic sampling with XE_MUSE_COUPLED_GUMBEL=0 falls back cleanly to batched Sampler!
+    {
+        setenv("XE_MUSE_SPEC_POLICY", "0", 1);
+        setenv("XE_MUSE_COUPLED_GUMBEL", "0", 1);
+        unsetenv("XE_MUSE_DFLASH_SERIAL");
+        TreeFake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::run(m, cfg, {}, 7, true, [&](auto submit) {
+            auto r = request(6);
+            r.prompt_ids.assign(8, 3);
+            r.sampling.temperature = 0.8f;
+            r.sampling.top_k = 64;
+            r.sampling.seed = 7;
+            auto st = submit(r, emit);
+            assert(st.completion_tokens == 6);
+            assert(m.tree_propose_calls == 0 && m.tree_argmax_calls == 0 && m.tree_topk_calls == 0);
+            assert(!m.commit_history.empty());
+            return 0;
+        });
+        unsetenv("XE_MUSE_COUPLED_GUMBEL");
+        unsetenv("XE_MUSE_SPEC_POLICY");
+    }
+}
 } // namespace
 
 int main() {
+    test_single_active_tree_turbo();
+    test_vision_prefix_cache();
+    test_replay_assistant_history();
+    test_cache_independent_prefill();
     test_cached_admission(1);
     test_cached_admission(32768);
     using xe2::muse_batch::prefill_rows;
@@ -948,14 +1342,15 @@ int main() {
     Job j(req, 7);
     for (int active = 1; active <= 4; ++active) {
         const int depth = j.depth(active, 7, true);
-        assert(depth > 0 && active * (depth + 1) <= 16);
+        assert(depth > 0 && active * (depth + 1) <= 64);
         constexpr int limits[] = {7, 7, 4, 3};
         assert(depth == limits[active - 1]);
         assert(j.depth(active, 3, false) == 3);
         j.reduced = true;
-        assert(j.depth(active, 7, true) == 3);
+        assert(j.depth(active, 7, true) == (active == 1 ? 7 : 3));
         j.reduced = false;
     }
+    assert(j.depth(1, 15, true) == 7);
     j.stats.completion_tokens = 126;
     assert(j.depth(1, 7, true) == 1);
     j.stats.completion_tokens = 127;
@@ -1071,5 +1466,89 @@ int main() {
             assert(st_b3.cached_tokens == (int)b2.prompt_ids.size() && m.prefill_slots.back() == 1);
             return 0;
         }, xe2::muse_batch::NoEvents{}, pc);
+    }
+
+    // Multi-slot concurrent prefill packing test (HasMultiPrefill)
+    {
+        struct MultiFake : Fake {
+            int limit = 4096;
+            int chunk_limit() const { return limit; }
+            int multi_calls = 0;
+            int max_packed_spans = 0;
+            int total_packed_rows = 0;
+            int single_vision_calls = 0;
+            void prefill_batch(Model::Span part, const std::vector<int>& ids, int total, std::vector<Row>& out,
+                               const xe2::MuseGlimmerVisionContext* vision, bool cap_full = false) {
+                if (vision) ++single_vision_calls;
+                Fake::prefill_batch(part, ids, total, out, vision, cap_full);
+            }
+            void prefill_batch_multi(const std::vector<Model::PrefillSpanReq>& reqs,
+                                     const std::vector<int>& ids,
+                                     std::vector<Row>& fin_rows,
+                                     std::vector<int>& fin_indices) {
+                ++multi_calls;
+                max_packed_spans = std::max(max_packed_spans, (int)reqs.size());
+                total_packed_rows += (int)ids.size();
+                int sum = 0;
+                fin_rows.clear();
+                fin_indices.clear();
+                for (size_t i = 0; i < reqs.size(); ++i) {
+                    const auto& sp = reqs[i].span;
+                    sum += sp.rows;
+                    slot_positions.at((size_t)sp.slot) = sp.position + sp.rows;
+                    if (sp.position + sp.rows == reqs[i].total) {
+                        fin_indices.push_back((int)i);
+                        Row r = row();
+                        r.idx[0] = 100 + sp.slot;
+                        fin_rows.push_back(r);
+                    }
+                }
+                assert(sum == (int)ids.size());
+                assert(sum <= limit);
+            }
+        } mf;
+        mf.limit = 4096;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 8192;
+        xe2::muse_batch::run(mf, cfg, {}, 0, false, [&](auto submit) {
+            std::vector<std::thread> ths;
+            std::atomic<int> done_cnt{0};
+            std::atomic<bool> vis_entered{false}, release_vis{false};
+            mf.on_vision = [&](const xe2::MuseGlimmerVisionContext* v) {
+                if (v) {
+                    vis_entered = true;
+                    while (!release_vis.load()) std::this_thread::yield();
+                }
+            };
+            std::thread tvis([&] {
+                auto vr = image_request(1);
+                vr.max_tokens = 1;
+                auto st = submit(vr, [](int, const xe2::TokenLogprobInfo*) { return true; });
+                assert(st.completion_tokens == 1);
+                ++done_cnt;
+            });
+            while (!vis_entered.load()) std::this_thread::yield();
+            for (int i = 0; i < 3; ++i) {
+                ths.emplace_back([&, i] {
+                    auto rq = request(1);
+                    rq.prompt_ids.assign(1024, 10 + i);
+                    auto st = submit(rq, [](int, const xe2::TokenLogprobInfo*) { return true; });
+                    assert(st.completion_tokens == 1);
+                    assert(st.prefill_tokens == 1024);
+                    ++done_cnt;
+                });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            release_vis = true;
+            tvis.join();
+            for (auto& t : ths) t.join();
+            assert(done_cnt == 4);
+            return 0;
+        });
+        assert(mf.single_vision_calls == 1);
+        assert(mf.multi_calls >= 1);
+        assert(mf.max_packed_spans >= 2);
+        assert(mf.total_packed_rows == 3072 || mf.total_packed_rows >= 2048);
     }
 }

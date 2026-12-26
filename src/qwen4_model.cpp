@@ -3553,7 +3553,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_i8_gemm_s8s8_   = l0_.try_get_kernel(mod_q4_, "qwen4_i8_gemm_s8s8_32x32");
     {
         const PrefillPrecision pp = parse_prefill_precision(std::getenv("XE_PREFILL_PRECISION"));
-        use_int8_bf16_prefill_ = (pp == PrefillPrecision::Int8 || pp == PrefillPrecision::Int4) &&
+        use_int8_bf16_prefill_ = (pp == PrefillPrecision::Int8) &&
                                  k_bf16_actq_i8_ != nullptr && k_bf16_w_strip_i8_ != nullptr &&
                                  k_i8_gemm_s8s8_ != nullptr;
     }
@@ -3973,6 +3973,9 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_down_w8g32_pre_m16_n160_sk2_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_pre_m16_n160_sk2");
     k_hc_down_w8g32_pre_m32_n160_sk2_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_pre_m32_n160_sk2");
     k_hc_up_w8g32_pre_m64_        = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_up_w8g32_pre_m64");
+    k_hc_down_w8g32_a8_pre_m32_n256_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_a8_pre_m32_n256");
+    k_hc_down_w8g32_a8_pre_m32_n320_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_a8_pre_m32_n320");
+    k_hc_up_w8g32_a8_pre_m64_        = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_up_w8g32_a8_pre_m64");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
     k_i8_row_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_prefill");
     // W8A8 prefill uses Xe2 flat LSC block reads, so the DG2/Xe1 pack omits it; i8_tier_uses_w8a8_pre()
@@ -4032,10 +4035,8 @@ void Qwen4Engine::load_exl3_kernels() {
     if (exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"))) {
         const bool dense_auto_i8 = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
         exl3_sk_.prefill = exl3_dp_load_kernels(l0_, kernel_dir_,
-                                                 dense_auto_i8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 ||
-                                                     exl3_prefill_dtype_ == Exl3PrefillDtype::Int4,
-                                                 k_exl3_in_f16_, k_exl3_in_i8_,
-                                                 exl3_prefill_dtype_ == Exl3PrefillDtype::Int4);
+                                                 dense_auto_i8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int8,
+                                                 k_exl3_in_f16_, k_exl3_in_i8_);
         exl3_dp_attach_decode128_prep(l0_, exl3_sk_.prefill, mod_exl3_128_);
         exl3_sk_.strip = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
     }
@@ -4344,7 +4345,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             ngram_ram_reserve = (size_t)(routed + (4ULL << 30));
         }
         if (ng_exl3) {
-            ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id, "", ngram_ram_reserve);
+            ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id, "", ngram_ram_reserve, -1, defer_tp_moe_);
         } else {
             ngram_table_.load_flat(ng_p, /*require_mlock=*/true, "", 256, ngram_ram_reserve);
         }
@@ -7679,8 +7680,8 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
         }
         if (!use_dec && exl3_sk_.prefill.ready()) {
             static const bool dense_auto_i8 = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
-            const auto path = exl3_dp_choose_opt(exl3_prefill_dtype_, dense_auto_i8, exl3_sk_.prefill.int4_enabled,
-                                                 part.bits2, M, part.N, part.K);
+            const auto path = exl3_dp_choose(exl3_prefill_dtype_, dense_auto_i8,
+                                             part.bits2, M, part.N, part.K);
             if (path != Exl3DpPath::Legacy) {
                 const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
                 exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, path,
@@ -7995,7 +7996,7 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                               (k_d_i8u8 != nullptr || k_d_i8u8_128 != nullptr) &&
                               k_exl3_moe_silu_row_ != nullptr;
     if (use_i8u8_gen) {
-        // Generalized Zero-Bias i8 x u8 (367 TOPS INT8 DPAS) MoE prefill for any I % 128 == 0 & any top_k (e.g. 180B I=640/384, top_k=10).
+        // Generalized Zero-Bias i8 x u8 (367 TOPS INT8 DPAS) MoE prefill.
         void* null_ptr  = nullptr;
         void* a_gate_i8 = d_exl3_a_f16_;
         void* a_up_i8   = static_cast<char*>(d_exl3_a_f16_) + (size_t)P * (size_t)eg.K;
@@ -8656,7 +8657,12 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 const char* v = std::getenv("XE_HC_PRE_M_SUB");
                 return v ? std::max(64, std::atoi(v) & ~63) : 0;
             }();
-            const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env : (w8a8 ? 512 : 1024);
+            static const bool no_hc_g32_fast = env_flag_on("XE_HC_G32_NO_FAST");
+            static const bool want_hc_g32_a8 = env_flag_on("XE_HC_G32_A8");
+            const bool allow_g32_a8 = want_hc_g32_a8 || (hc.down_proj.N == 320);
+            const bool g32_a8_sub = g32_hc && !no_hc_g32_fast && allow_g32_a8 &&
+                                    (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 || use_hc_w8a8_pre_);
+            const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env : ((w8a8 || g32_a8_sub) ? 512 : 1024);
             const int m_sub = (M > hc_m_sub) ? hc_m_sub : M;
             const bool w8a8_fused = w8a8 && (k_hc_comb_norm_actq8_inj_ != nullptr) && H <= 4096 && (H & 127) == 0 && (int)hc_thr == H / 8;
             if (w8a8 && ((!w8a8_fused && k_hc_norm_q8_pre_ == nullptr) || k_hc_down_w8a8_pre_ == nullptr || k_hc_up_w8a8_pre_ == nullptr)) {
@@ -8676,10 +8682,46 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                         const char* v = std::getenv("XE_HC_PRE_S16_MAX_M");
                         return v ? std::atoi(v) : 192;
                     }();
-                    static const bool no_hc_g32_fast = env_flag_on("XE_HC_G32_NO_FAST");
                     static const bool no_hc_m32_n256 = env_flag_on("XE_HC_NO_M32_N256");
                     static const bool no_hc_m32_n320 = env_flag_on("XE_HC_NO_M32_N320");
                     static const bool no_hc_pre_opt  = env_flag_on("XE_NO_HC_PREFILL_OPT");
+                    const bool g32_a8_want =
+                        allow_g32_a8 && !no_hc_g32_fast && ms > hc_s16_max_m_g32 &&
+                        (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 || use_hc_w8a8_pre_) &&
+                        H <= 4096 && (H & 127) == 0 && (hc.down_proj.K & 255) == 0 &&
+                        k_hc_up_w8g32_a8_pre_m64_ != nullptr &&
+                        ((hc.down_proj.N == 256 && k_hc_down_w8g32_a8_pre_m32_n256_ != nullptr) ||
+                         (hc.down_proj.N == 320 && k_hc_down_w8g32_a8_pre_m32_n320_ != nullptr));
+                    const bool g32_a8_fused =
+                        g32_a8_want && (k_hc_comb_norm_actq8_inj_ != nullptr) && (int)hc_thr == H / 8;
+                    if (g32_a8_want && (g32_a8_fused || k_hc_norm_q8_pre_ != nullptr)) {
+                        if (g32_a8_fused) {
+                            l0_.launch(k_hc_comb_norm_actq8_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
+                                       hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
+                                       d_hc_norm_, d_hc_norm_i8_, d_hc_norm_sx_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
+                        } else {
+                            l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
+                                       hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
+                                       d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
+                            l0_.launch(k_hc_norm_q8_pre_, 4u, (uint32_t)ms, 1, (uint32_t)(H / 8), 1, 1,
+                                       d_hc_norm_, d_hc_norm_i8_, d_hc_norm_sx_, H);
+                        }
+                        if (hc.down_proj.N == 256) {
+                            l0_.launch(k_hc_down_w8g32_a8_pre_m32_n256_, 1u, (uint32_t)((ms + 31) / 32), 1, 512, 1, 1,
+                                       d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                       d_hc_partial_inj_, d_hc_lr_i8_, d_hc_lr_sx_, io_s,
+                                       ms, hc.down_proj.N, hc.down_proj.K, hi);
+                        } else {
+                            l0_.launch(k_hc_down_w8g32_a8_pre_m32_n320_, 1u, (uint32_t)((ms + 31) / 32), 1, 320, 1, 1,
+                                       d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                       d_hc_partial_inj_, d_hc_lr_i8_, d_hc_lr_sx_, io_s,
+                                       ms, hc.down_proj.N, hc.down_proj.K, hi);
+                        }
+                        l0_.launch(k_hc_up_w8g32_a8_pre_m64_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 63) / 64), 1, 256, 1, 1,
+                                   d_hc_lr_i8_, d_hc_lr_sx_, hc.up_proj.q_pack, hc.up_proj.s_g32,
+                                   d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
+                        continue;
+                    }
                     l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
                                hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                                d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
@@ -13618,6 +13660,7 @@ bool Qwen4Engine::try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* 
                                                 int rows, int nt, int I, int top_k,
                                                 bool all_f16, bool use_t32,
                                                 int sg_slot, int su_slot, int sd_slot) {
+    (void)all_f16;
     static const bool no_cache_i8u8 = env_flag_on("XE_NO_EXL3_CACHE_I8U8");
     static const bool no_fused_pre  = env_flag_on("XE_EXL3_NO_FUSED_MOE_PRE");
     static const bool no_i8u8_gen   = env_flag_on("XE_EXL3_NO_I8U8_GEN");
@@ -13642,7 +13685,7 @@ bool Qwen4Engine::try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* 
     }();
     if (no_cache_i8u8 || no_i8u8_gen || no_i8u8_gu || no_i8u8_dn || use_t32 || no_fused_pre ||
         exl3_prefill_dtype_ == Exl3PrefillDtype::Fp16 || rows <= 0 || nt <= 0 ||
-        (!all_f16 && exl3_prefill_dtype_ != Exl3PrefillDtype::Int8 && exl3_prefill_dtype_ != Exl3PrefillDtype::Int4)) {
+        (!all_f16 && exl3_prefill_dtype_ != Exl3PrefillDtype::Int8)) {
         return false;
     }
     const int layer_idx = (!layers_.empty() && &lw >= layers_.data() && &lw < layers_.data() + layers_.size())
@@ -13680,14 +13723,14 @@ bool Qwen4Engine::try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* 
     const int E_slots = eg.E;
     void* null_ptr  = nullptr;
     void* null_perm = nullptr;
-    void* a_gate_i8 = d_exl3_a_f16_;
-    void* a_up_i8   = static_cast<char*>(d_exl3_a_f16_) + (size_t)rows * (size_t)eg.K;
     void* sx_g      = d_exl3_sx_;
     void* sx_u      = static_cast<float*>(d_exl3_sx_) + (size_t)rows;
     void* asum_g    = static_cast<float*>(d_exl3_sx_) + (size_t)2 * (size_t)rows;
     void* asum_u    = static_cast<float*>(d_exl3_sx_) + (size_t)3 * (size_t)rows;
     void* sx_d      = static_cast<float*>(d_exl3_sx_) + (size_t)4 * (size_t)rows;
     void* asum_d_r  = static_cast<float*>(d_exl3_sx_) + (size_t)5 * (size_t)rows;
+    void* a_gate_i8 = d_exl3_a_f16_;
+    void* a_up_i8   = static_cast<char*>(d_exl3_a_f16_) + (size_t)rows * (size_t)eg.K;
     l0_.launch(k_exl3_moe_in_gu_pos_i8_, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
                x, eg.suh, eu.suh, slot_ids, perm_w,
                a_gate_i8, a_up_i8, sx_g, sx_u, asum_g, asum_u, rows, eg.K, E_slots, top_k);
@@ -18683,7 +18726,9 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
             const int I_moe = r0.cfg_.moe_intermediate_size;
             const bool use_prefetch = env_flag_on("XE_EXL3_PREFETCH");
             const bool drop_pages = env_flag_on("XE_EVICT_WEIGHTS") || env_flag_on("XE_TP2_DROP_PAGES") ||
-                                    (!env_flag_on("XE_NO_TP2_DROP_PAGES") && host_mem_total_gib() > 0 && host_mem_total_gib() < 56);
+                                    (!env_flag_on("XE_NO_TP2_DROP_PAGES") &&
+                                     ((host_mem_total_gib() > 0 && host_mem_total_gib() < 56) ||
+                                      r0.ngram_table_.table_bytes() >= (4ULL << 30)));
 
             Exl3MoeLoadPipe pipe0(*l0s_[0]);
             // Rank 1 gets its own pinned double-buffered banks & events; share pipe0's persistent worker pool!
@@ -18901,6 +18946,9 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 std::fprintf(stderr, "[load-prof] tp2_dual: total=%.1fms pref_wait=%.1fms meta=%.1fms repack=%.1fms h2d_submit=%.1fms wait0=%.1fms wait1=%.1fms\n",
                              tot_ms, pref_ms, meta_ms, repack_ms, h2d_ms, pipe0.wait_ms, bp1.wait_ms);
             }
+        }
+        if (want_tp2_dual && !ranks_.empty()) {
+            ranks_[0]->ngram_table_.prefault_ram();
         }
 
         if (tp_size_ > 1) {

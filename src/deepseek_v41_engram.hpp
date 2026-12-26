@@ -160,6 +160,7 @@ public:
     uint64_t hits() const { return hits_; }
     uint64_t l3_hits() const { return l3_hits_; }
     uint64_t misses() const { return misses_; }
+    uint64_t eviction_steps() const { return eviction_steps_; }
     bool io_stats() const { return io_stats_; }   // XE_DSV41_ENGRAM_STATS=1
     void submit_worker_job(std::function<void()> job);   // persistent prefetch worker (internal)
     // Coalesced I/O totals of engram layer li since the last call; resets them. Same thread as fetch().
@@ -180,8 +181,9 @@ private:
     std::vector<uint64_t> stamp_;                // slot -> last use
     std::vector<L3HotSlot> l3_hot_;              // optional direct-mapped L3-resident front-cache (X3D / large L3)
     size_t l3_mask_ = 0;
-    uint64_t clock_ = 0, hits_ = 0, l3_hits_ = 0, misses_ = 0;
+    uint64_t clock_ = 0, hits_ = 0, l3_hits_ = 0, misses_ = 0, eviction_steps_ = 0;
     size_t next_free_ = 0;
+    size_t hand_ = 0;                            // eviction scan cursor; advances across misses (#491)
     bool direct_ = true;
     bool coalesce_ = true;
     bool io_stats_ = false;
