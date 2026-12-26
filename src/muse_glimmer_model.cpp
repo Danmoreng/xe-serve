@@ -9325,12 +9325,6 @@ uint64_t MuseGlimmerPipeline::zc_cache_bytes() const {
 void MuseGlimmerPipeline::zc_log_stats(const char* tag) const {
     stages_.at(0)->zc_log_stats(tag);
 }
-MuseGlimmerModel::StagePrefixSnap MuseGlimmerPipeline::capture_slot_prefix_snapshot(int slot) {
-    return stages_.at(0)->capture_slot_prefix_snapshot(slot);
-}
-void MuseGlimmerPipeline::restore_slot_prefix_snapshot(int slot, const MuseGlimmerModel::StagePrefixSnap& snap) {
-    stages_.at(0)->restore_slot_prefix_snapshot(slot, snap);
-}
 void MuseGlimmerPipeline::layout(std::vector<Span> spans) {
     if (tp_mode_) {
         auto spans1 = spans;
@@ -10427,101 +10421,6 @@ int MuseGlimmerPipeline::max_seq_len() const { return stages_.front()->max_seq_l
 // tp_parallel and merge the per-rank top-64 readback shards into full-vocab rows.
 // Single-GPU (and PP) configurations forward straight to the owning stage.
 // ============================================================================================================
-void MuseGlimmerPipeline::layout(std::vector<MuseGlimmerModel::Span> spans) {
-    if (tp_mode_) {
-        tp_parallel([&] { stages_[0]->layout(spans); }, [&] { stages_[1]->layout(spans); });
-        return;
-    }
-    stages_.front()->layout(std::move(spans));
-}
-
-void MuseGlimmerPipeline::propose_batch(const std::vector<MuseGlimmerModel::Proposal>& jobs) {
-    if (jobs.empty()) return;
-    if (tp_mode_) {
-        // The drafter is replicated (full weights on both ranks). Under TP the shard
-        // run merges per-rank top-64 unary shards on rank 0 and executes the exact
-        // candidate-selector walk there, writing drafts into the shared job vectors;
-        // rank 1 returns after publishing its shard. Both ranks run propose_batch so
-        // per-rank drafter KV rings stay in sync (ingest happens in commit_batch).
-        tp_parallel([&] { stages_[0]->propose_batch(jobs); },
-                    [&] { stages_[1]->propose_batch(jobs); });
-        return;
-    }
-    stages_.front()->propose_batch(jobs);
-}
-
-void MuseGlimmerPipeline::commit_batch(const std::vector<int>& counts) {
-    if (tp_mode_) {
-        tp_parallel([&] { stages_[0]->commit_batch(counts); },
-                    [&] { stages_[1]->commit_batch(counts); });
-        return;
-    }
-    stages_.front()->commit_batch(counts);
-}
-
-void MuseGlimmerPipeline::prefill_batch(MuseGlimmerModel::Span span, const std::vector<int32_t>& tokens, int prompt_size,
-                                        std::vector<MuseGlimmerTopKRow>& rows,
-                                        const MuseGlimmerVisionContext* vision,
-                                        bool capture_dflash_full) {
-    if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> r0, r1;
-        tp_parallel(
-            [&] { stages_[0]->prefill_batch(span, tokens, prompt_size, r0, vision, capture_dflash_full); },
-            [&] { stages_[1]->prefill_batch(span, tokens, prompt_size, r1, vision, capture_dflash_full); });
-        rows.resize(r0.size());
-        for (size_t i = 0; i < r0.size(); ++i) rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
-        return;
-    }
-    stages_.front()->prefill_batch(span, tokens, prompt_size, rows, vision, capture_dflash_full);
-}
-
-int MuseGlimmerPipeline::chunk_limit() const {
-    return tp_mode_ ? stages_[0]->chunk_limit() : stages_.front()->chunk_limit();
-}
-
-int MuseGlimmerPipeline::slot_pos(int slot) const {
-    return tp_mode_ ? stages_[0]->slot_pos(slot) : stages_.front()->slot_pos(slot);
-}
-
-void MuseGlimmerPipeline::reset_slot_kv(int slot) {
-    if (tp_mode_) {
-        tp_parallel([&] { stages_[0]->reset_slot_kv(slot); }, [&] { stages_[1]->reset_slot_kv(slot); });
-        return;
-    }
-    stages_.front()->reset_slot_kv(slot);
-}
-
-bool MuseGlimmerPipeline::kv_zc_enabled() const {
-    // Zero-copy paged global KV is TP1-only (fail-closed at load); under TP2 always false.
-    return !tp_mode_ && stages_.front()->kv_zc_enabled();
-}
-
-void MuseGlimmerPipeline::zc_release_slot(int slot) {
-    // No-op under TP2 (kv_zc_enabled() is false there so the scheduler never
-    // relies on this); forwards on the single-GPU path.
-    if (tp_mode_) {
-        (void)slot;
-        return;
-    }
-    stages_.front()->zc_release_slot(slot);
-}
-
-void MuseGlimmerPipeline::forward_topk(const std::vector<int32_t>& tokens, int start_pos,
-                                       MuseGlimmerStageState* io, bool all_rows,
-                                       std::vector<MuseGlimmerTopKRow>& out_rows,
-                                       const MuseGlimmerVisionContext* vision) {
-    if (tp_mode_) {
-        std::vector<MuseGlimmerTopKRow> r0, r1;
-        tp_parallel(
-            [&] { stages_[0]->forward_topk(tokens, start_pos, io, all_rows, r0, vision); },
-            [&] { stages_[1]->forward_topk(tokens, start_pos, io, all_rows, r1, vision); });
-        out_rows.resize(r0.size());
-        for (size_t i = 0; i < r0.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
-        return;
-    }
-    stages_.front()->forward_topk(tokens, start_pos, io, all_rows, out_rows, vision);
-}
-
 MuseGlimmerModel::StagePrefixSnap MuseGlimmerPipeline::capture_slot_prefix_snapshot(int slot) {
     if (tp_mode_) {
         MuseGlimmerModel::StagePrefixSnap s0, s1;

@@ -507,33 +507,6 @@ public:
         return *stages_.front();
     }
     MuseGlimmerModel* single_model() { return (stages_.size() == 1 && !tp_mode_) ? stages_.front().get() : nullptr; }
-    // MUSE_TP2_BATCH: TP2 multi-slot batch facade. Under --tp 2 the pipeline itself
-    // acts as the muse_batch::run Device: every batch call fans out to both ranks
-    // via tp_parallel and merges per-rank top-64 shards (merge_tp2_topk_row).
-    // Single-GPU paths forward straight to the owning stage.
-    void layout(std::vector<MuseGlimmerModel::Span> spans);
-    void propose_batch(const std::vector<MuseGlimmerModel::Proposal>& jobs);
-    void commit_batch(const std::vector<int>& counts);
-    void prefill_batch(MuseGlimmerModel::Span span, const std::vector<int32_t>& tokens, int prompt_size,
-                       std::vector<MuseGlimmerTopKRow>& rows,
-                       const MuseGlimmerVisionContext* vision = nullptr,
-                       bool capture_dflash_full = false);
-    int chunk_limit() const;
-    int slot_pos(int slot) const;
-    void reset_slot_kv(int slot);
-    bool kv_zc_enabled() const;
-    // zc_* exist on the facade so the scheduler's unguarded zc_release_slot call
-    // compiles for this Device (kv_zc_enabled() is false under TP2, so they no-op).
-    void zc_release_slot(int slot);
-    MuseGlimmerModel::StagePrefixSnap capture_slot_prefix_snapshot(int slot);
-    void restore_slot_prefix_snapshot(int slot, const MuseGlimmerModel::StagePrefixSnap& snap);
-    // Batch-shaped verify forward (the scheduler's decode loop calls this exact
-    // overload with a null StageState; the serial pipeline's 4-arg forward_topk
-    // does not match). Fans out to both ranks under TP2 and merges top-k shards.
-    void forward_topk(const std::vector<int32_t>& tokens, int start_pos,
-                      MuseGlimmerStageState* io, bool all_rows,
-                      std::vector<MuseGlimmerTopKRow>& out_rows,
-                      const MuseGlimmerVisionContext* vision = nullptr);
     int num_stages() const { return (int)stages_.size(); }
     bool tp2() const { return tp_mode_; }
     std::string describe() const;
