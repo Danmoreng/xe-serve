@@ -349,6 +349,16 @@ TARGETS = [
     ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      5, True, None),
+    # Optional XeFITQ v4.1 decode, speculative verify, Zipf-MCKP embed gather & rotated LoRA merge
+    # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    ("xefitq_v4_decode", "xefitq_v4_decode.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     12, True, None),
+    # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 + exact FP16 fallback + 1/8 bpw Bresenham strips)
+    # (kernels/xefitq_v4_prefill.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    ("xefitq_v4_prefill", "xefitq_v4_prefill.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     15, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

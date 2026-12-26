@@ -5,7 +5,7 @@ description: Use before downloading Hugging Face checkpoints — zero-shard comp
 
 # xe-serve quant finder
 
-> **Jump:** §1 Zero-shard inspector & 6 compatibility gates · §2 NemoChonk `params.json` · §3 Quality Pareto & `doctor` fit · §4 Public checkpoints & red flags
+> **Jump:** §1 Zero-shard inspector & 7 compatibility gates · §2 NemoChonk `params.json` · §3 Quality Pareto & `doctor` fit · §4 Public checkpoints & red flags
 
 ## 1. Inspect metadata before downloading shards
 
@@ -20,6 +20,7 @@ Reads only `config.json`/`params.json`, `quantization_config.json`, and safetens
 4. **MTP / DSpark:** require **both** `mtp.*` tensors and `mtp_bits` (omit `--dspark` / `--mtp-k` when `mtp.*` is absent).
 5. **Qwen4 PLE:** bundled `ngram_embedding.safetensors` must declare `format=exl3_ngram_trellis, codebook=mul1`; otherwise pair external exact `LM4` / `INT8` / `BF16` PLE (never count-pruned).
 6. **DeepSeek Engram:** match `1214`↔`1214` and `1017`↔`1017` external FP8 shards (`model-00047/00048-of-00048.safetensors`, `~189 GiB`); never mix releases.
+7. **`XeFITQ v4.0/v4.1` (`XEV4` / `XEZ4`):** require `quant_method: xefitq_v4p1` (or `xefitq_v4`), `wire_ver: "4.1"` (or `"4.0"`), valid `uint32[12]` `XEV4` headers (`n16 ∈ [24, 96]`, `state_bits ∈ {16, 18}`, `hdr[9]` bits `[23:16]` bijection with `0xFF` sentinel for `n16 ∈ [88, 96]`, `codebook_id ∈ {0,1,2,3}` with `3` only at `<= 2.25 bpw`), `warped_lut_s8` absent when `FLAG_ZEROSLM_3600` is set, and `XEZ4` `row_tier_block_prefix` present when using Zipf-MCKP tied `embed_tokens`/`lm_head`. Count **all** bytes (metadata + Zipf tables + alignment + safetensors header) when comparing `effective_bpw`.
 
 ## 2. Mistral 5 / NemoChonk `params.json` rules (`Nano 95B` & `Flash 422B`)
 
@@ -41,4 +42,4 @@ Prefer held-out KL/Top-1 vs BF16, `-cc 4096` calibration on hybrid/sparse models
 - **DeepSeek-V4.1 `1214`:** `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000` (`2.5 bpw`, `171.4 + 189 GiB` Engram + `3 bpw` DSpark) · `...-EXL3-v3-2.9bpw` (`199 + 189 GiB`) · `joaosump/...-EXL3-2.25bpw` (`150 + 189 GiB`, **no `mtp.*`**).
 - **Qwen4-35B-A3B EXL3 v3 (`Mia-AiLab/...-EXL3-v3-*`):** `12GB`/`16GB`/`3.0bpw`/`3.5bpw`/`24GB` (bundle vision, MTP, `exl3_ngram_trellis`).
 - **Mistral 5 / NemoChonk:** `NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL` (`58 GiB`) · `...Flash.422BA24B.MXFP4-MiSTRAL` (`241 GiB`).
-- **Red flags:** missing `quantization_config.json`, `codebook: mcg|3inst`, `mtp_bits` without `mtp.*`, unverified `1214`/`1017` Engram match, missing NemoChonk `params.json`, disk quotes omitting PLE/Engram, greedy `T=0` speed marketing, mixed-regime headline numbers (GSM8K-only / copy-lookup / chat blended into one rate), undisclosed `top_k`/thinking/output length/concurrency or `T=0` vs `T>0` conflation, and speculative `ndiff = 0` claims with no `T > 0` seeded/KL distribution proof.
+- **Red flags:** missing `quantization_config.json`, `codebook: mcg|3inst`, `mtp_bits` without `mtp.*`, unverified `1214`/`1017` Engram match, missing NemoChonk `params.json`, disk quotes omitting PLE/Engram, `0x4B000000` custom bias shaders, `codebook_id=3` above `2.25 bpw`, `XEV4` checkpoints omitting `svh`/`suh`/`g_scale`, `total_model_bytes` quotes hiding Zipf index/scale/header bytes, greedy `T=0` speed marketing, mixed-regime headline numbers (GSM8K-only / copy-lookup / chat blended into one rate), undisclosed `top_k`/thinking/output length/concurrency or `T=0` vs `T>0` conflation, and speculative `ndiff = 0` claims with no `T > 0` seeded/KL distribution proof.

@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#include "json_mini.hpp"
+#include "prefill_precision.hpp"
+#include "safetensors.hpp"
+#include "sha256.hpp"
+#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_format.hpp"
+#include "xefitq_v4_loader.hpp"
+#include "xefitq_v4_lora.hpp"
+#include "xefitq_v4_moe_slab.hpp"
+#include "xefitq_v4_zipf_lmhead.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace xe2;
+
+namespace {
+
+int g_fails = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        ++g_fails;
+    }
+}
+
+uint64_t xorshift64(uint64_t& s) {
+    uint64_t x = s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    s = x;
+    return x;
+}
+
+template <typename Fn>
+bool throws_any(Fn&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (...) {
+        return true;
+    }
+}
+
+// Write a minimal valid safetensors file to disk from (name, dtype, shape, raw_bytes).
+struct StEntry {
+    std::string name;
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    std::vector<uint8_t> data;
+};
+
+void write_safetensors_file(const std::filesystem::path& p, const std::vector<StEntry>& entries,
+                            const std::string& metadata_json = "") {
+    std::ostringstream hdr;
+    hdr << "{";
+    bool first = true;
+    if (!metadata_json.empty()) {
+        hdr << "\"__metadata__\":" << metadata_json;
+        first = false;
+    }
+    uint64_t off = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (!first) hdr << ",";
+        first = false;
+        const auto& e = entries[i];
+        const uint64_t end = off + e.data.size();
+        hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[";
+        for (size_t d = 0; d < e.shape.size(); ++d) {
+            if (d) hdr << ",";
+            hdr << e.shape[d];
+        }
+        hdr << "],\"data_offsets\":[" << off << "," << end << "]}";
+        off = end;
+    }
+    hdr << "}";
+    std::string hstr = hdr.str();
+    while ((hstr.size() % 8u) != 0u) hstr.push_back(' ');
+    const uint64_t hlen = hstr.size();
+
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    check(static_cast<bool>(f), "open temp safetensors for write");
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+    for (const auto& e : entries) {
+        if (!e.data.empty()) {
+            f.write(reinterpret_cast<const char*>(e.data.data()), static_cast<std::streamsize>(e.data.size()));
+        }
+    }
+    f.close();
+}
+
+template <typename T>
+std::vector<uint8_t> to_bytes(const T* ptr, size_t count) {
+    std::vector<uint8_t> out(count * sizeof(T));
+    if (!out.empty()) std::memcpy(out.data(), ptr, out.size());
+    return out;
+}
+
+void test_fp16_and_0x3600_range() {
+    for (uint32_t h = 0; h < 65536u; ++h) {
+        const uint16_t h16 = static_cast<uint16_t>(h);
+        const float f = xefitq_v4_fp16_to_f32(h16);
+        const uint16_t rt = xefitq_v4_f32_to_fp16_rne(f);
+        const uint32_t exp = (h >> 10) & 0x1Fu;
+        const uint32_t frac = h & 0x03FFu;
+        if (exp == 31u && frac != 0u) {
+            check(((rt >> 10) & 0x1Fu) == 31u && (rt & 0x03FFu) != 0u, "fp16 NaN roundtrip");
+        } else {
+            if (rt != h16) {
+                std::fprintf(stderr, "[FAIL] fp16 roundtrip h=0x%04X rt=0x%04X\n", h, rt);
+                ++g_fails;
+                break;
+            }
+        }
+    }
+    check(xefitq_v4_f32_to_fp16_rne(1.0f + 1.0f / 2048.0f) == 0x3C00u, "RNE tie-to-even 1+2^-11");
+    check(xefitq_v4_f32_to_fp16_rne(1.0f + 3.0f / 2048.0f) == 0x3C02u, "RNE tie-to-even 1+3*2^-11");
+    check(xefitq_v4_fp16_fma_rne(0x3C01u, 0x3C03u, 0xBC00u) == 0x1C01u, "FMA single-rounding exactness");
+    check(xefitq_v4_fp16_mul_rne(0x3C01u, 0x3C03u) == 0x3C04u, "FP16 mul exactness");
+    check(xefitq_v4_fp16_fma_rne(0x7C00u, 0x3C00u, 0xFC00u) == 0x7E00u, "FMA Inf-Inf NaN");
+
+    uint16_t lo = 0xFFFFu, hi = 0x0000u;
+    for (uint32_t bsum = 0; bsum <= 1020u; ++bsum) {
+        const uint16_t raw = xefitq_v4_bsum_to_3600_f16bits(bsum);
+        lo = std::min(lo, raw);
+        hi = std::max(hi, raw);
+        check(raw >= 0x3581u && raw <= 0x367Fu, "0x3600 fp16 bits stay inside [0x3581, 0x367F]");
+    }
+    check(lo == 0x3581u && hi == 0x367Fu, "0x3600 exact extrema [0x3581, 0x367F] over 1021 bsums");
+}
+
+void test_golden_lut_sha256(const std::string& golden_json_path) {
+    struct LutDigests {
+        std::string cubic02_f16;
+        std::string cubic02_f32;
+        std::string i3_f16;
+        std::string i3_f32;
+        std::string i8_3600;
+    };
+    auto compute_luts = [](int state_bits) -> LutDigests {
+        const size_t n = size_t(1u) << state_bits;
+        std::vector<uint16_t> c_f16(n), t_f16(n);
+        std::vector<float> c_f32(n), t_f32(n);
+        std::vector<int8_t> i8(n);
+        for (size_t s = 0; s < n; ++s) {
+            const uint32_t st = static_cast<uint32_t>(s);
+            c_f16[s] = xefitq_v4_eval_cubic02_f16bits(st, state_bits);
+            c_f32[s] = xefitq_v4_fp16_to_f32(c_f16[s]);
+            t_f16[s] = xefitq_v4_eval_3inst_f16bits(st, state_bits);
+            t_f32[s] = xefitq_v4_fp16_to_f32(t_f16[s]);
+            i8[s] = xefitq_v4_eval_3600_i8(st, state_bits);
+        }
+        auto hex_of = [](const void* ptr, size_t nbytes) -> std::string {
+            return sha256_hex(sha256_bytes(std::span<const uint8_t>{
+                reinterpret_cast<const uint8_t*>(ptr), nbytes}));
+        };
+        return {
+            hex_of(c_f16.data(), c_f16.size() * 2u),
+            hex_of(c_f32.data(), c_f32.size() * 4u),
+            hex_of(t_f16.data(), t_f16.size() * 2u),
+            hex_of(t_f32.data(), t_f32.size() * 4u),
+            hex_of(i8.data(), i8.size()),
+        };
+    };
+
+    const LutDigests b16 = compute_luts(16);
+    const LutDigests b18 = compute_luts(18);
+
+    // Normative SPEC_v4 Rev 2.3 SHA-256 LUT digests (0-ULP across all 65,536 B=16 + 262,144 B=18 states).
+    check(b16.cubic02_f16 == "3650bc324b0d1c044db53221618de242abc993f8a562f40544ee1d5752fdd77d", "B=16 cubic02 f16 SHA-256");
+    check(b16.cubic02_f32 == "992745a4a9e1e027d7018ad8d6991be1a20e5a7cc08a028d133bfca1534f8fe4", "B=16 cubic02 f32 SHA-256");
+    check(b16.i3_f16      == "bc48d02cb1c14939dc47b90f870dd689d63e3b1ab69a157e65538db68677a6c8", "B=16 3inst f16 SHA-256");
+    check(b16.i3_f32      == "533d7e19d43a60ddfee2a5e77279a3fdb33b652337f0768f84f441250e777e52", "B=16 3inst f32 SHA-256");
+    check(b16.i8_3600     == "2b65ec5f85bdb6668a71e6e041cec54d87f896702a6898d87ad22618ad6ac3dd", "B=16 0x3600 i8 SHA-256");
+
+    check(b18.cubic02_f16 == "4edba57d7641ce14ee0166354a61fb1ae8ff4ce1be98566b867fafe0ea096a72", "B=18 cubic02 f16 SHA-256");
+    check(b18.cubic02_f32 == "28ba33e0658167868e2174309e7767fbefd6aaf3e1777783e66731e230649acc", "B=18 cubic02 f32 SHA-256");
+    check(b18.i3_f16      == "1d6b330590a68634682d5d598fc5dbfb44172f33d6800bc73477bed8e7a3a4d9", "B=18 3inst f16 SHA-256");
+    check(b18.i3_f32      == "0f5da8b4bc8ffbb19408620277ddab48279f5cae6e8372c62a8fa419221d397c", "B=18 3inst f32 SHA-256");
+    check(b18.i8_3600     == "353f83bf9b40ae957dd040fe8eab398cbf6dc9bea217f40ea5e39af65679ec36", "B=18 0x3600 i8 SHA-256");
+
+    if (!golden_json_path.empty()) {
+        std::ifstream f(golden_json_path);
+        check(static_cast<bool>(f), "open --golden-json file");
+        if (!f) return;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        const auto root = JsonParser::parse(ss.str());
+        const auto& luts = root.at("lut_sha256");
+        check(luts.at("b16_cubic02_f16_le").as_str() == b16.cubic02_f16, "golden JSON b16_cubic02_f16_le");
+        check(luts.at("b16_cubic02_f32_le").as_str() == b16.cubic02_f32, "golden JSON b16_cubic02_f32_le");
+        check(luts.at("b16_3inst_f16_le").as_str()   == b16.i3_f16,      "golden JSON b16_3inst_f16_le");
+        check(luts.at("b16_3inst_f32_le").as_str()   == b16.i3_f32,      "golden JSON b16_3inst_f32_le");
+        check(luts.at("b16_0x3600_i8").as_str()      == b16.i8_3600,     "golden JSON b16_0x3600_i8");
+        check(luts.at("b18_cubic02_f16_le").as_str() == b18.cubic02_f16, "golden JSON b18_cubic02_f16_le");
+        check(luts.at("b18_cubic02_f32_le").as_str() == b18.cubic02_f32, "golden JSON b18_cubic02_f32_le");
+        check(luts.at("b18_3inst_f16_le").as_str()   == b18.i3_f16,      "golden JSON b18_3inst_f16_le");
+        check(luts.at("b18_3inst_f32_le").as_str()   == b18.i3_f32,      "golden JSON b18_3inst_f32_le");
+        check(luts.at("b18_0x3600_i8").as_str()      == b18.i8_3600,     "golden JSON b18_0x3600_i8");
+
+        // Cross-check K2.5 tile3_first8_states -> exact 0-ULP f16 hex and 0x3600 i8 against JSON!
+        const auto& k25_b16 = root.at("rungs").at("K2.5").at("variants").at("B16");
+        const auto& st_arr = k25_b16.at("tile3_first8_states").arr;
+        const auto& f16_arr = k25_b16.at("tile3_first8_f16_hex").arr;
+        const auto& i8_arr = k25_b16.at("tile3_first8_i8_3600").arr;
+        check(st_arr.size() == 8 && f16_arr.size() == 8 && i8_arr.size() == 8, "golden JSON K2.5 tile3 arrays");
+        for (size_t i = 0; i < 8; ++i) {
+            const uint32_t st = static_cast<uint32_t>(st_arr[i].as_int());
+            const uint16_t f16 = xefitq_v4_eval_cubic02_f16bits(st, 16);
+            const int8_t q8 = xefitq_v4_eval_3600_i8(st, 16);
+            const uint32_t expect_f16 = static_cast<uint32_t>(std::strtoul(f16_arr[i].as_str().c_str(), nullptr, 16));
+            check(f16 == static_cast<uint16_t>(expect_f16), "golden JSON K2.5 tile3 cubic02 f16 0-ULP");
+            check(static_cast<int>(q8) == static_cast<int>(i8_arr[i].as_int()), "golden JSON K2.5 tile3 0x3600 i8 0-ULP");
+        }
+        std::printf("[PASS] Live --golden-json verification succeeded against %s\n", golden_json_path.c_str());
+    }
+}
+
+void test_all_37_eighth_rungs_and_headers() {
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    uint32_t eighth_count = 0;
+    for (uint32_t n16 = kXeFitqV4MinN16; n16 <= kXeFitqV4MaxN16; ++n16) {
+        const bool is_eighth = xefitq_v4_is_eighth_grid(n16);
+        if (is_eighth) ++eighth_count;
+
+        // Bit conservation across all 256 steps of a tile.
+        int sum_bits = 0;
+        for (int t = 0; t < kXeFitqV4TileLen; ++t) {
+            const int kt = xefitq_v4_step_bits_n16(n16, t);
+            sum_bits += kt;
+            check(xefitq_v4_end_bit_at_n16(n16, t) == sum_bits, "Bresenham prefix end_bit matches cumulative sum");
+        }
+        check(sum_bits == static_cast<int>(16u * n16), "Bresenham exact bit conservation 16*n16");
+
+        // Half-integer rungs must match v4.0 alternating 0xAAAA mask!
+        if ((n16 & 15u) == 8u) {
+            check(xefitq_v4_bresenham_mask16(8u) == 0xAAAAu, "half-integer mask16 == 0xAAAA");
+        }
+
+        // Pack -> extract -> verify 0-bit roundtrip on B=16 and (where allowed) B=18.
+        std::vector<uint32_t> inputs(kXeFitqV4TileLen, 0u);
+        std::vector<uint16_t> packed(n16, 0u);
+        for (int t = 0; t < kXeFitqV4TileLen; ++t) {
+            const int kt = xefitq_v4_step_bits_n16(n16, t);
+            inputs[static_cast<size_t>(t)] = static_cast<uint32_t>(xorshift64(rng)) & ((1u << kt) - 1u);
+        }
+        check(xefitq_v4_pack_tile_n16(inputs, n16, packed), "pack_tile_n16 succeeds");
+
+        auto check_ring = [&](int state_bits) {
+            const uint32_t mask = (1u << state_bits) - 1u;
+            // Compute ground-truth circular ring states directly from packed bits.
+            uint32_t cur = 0u;
+            // Warm up with full pass so circular wrap matches t=0.
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int t = 0; t < kXeFitqV4TileLen; ++t) {
+                    const int kt = xefitq_v4_step_bits_n16(n16, t);
+                    cur = ((cur << kt) | inputs[static_cast<size_t>(t)]) & mask;
+                    if (pass == 1) {
+                        const uint32_t got = xefitq_v4_extract_state_at_n16(packed, n16, state_bits, t);
+                        check(got == cur, "random-access state extraction matches circular ring");
+                    }
+                }
+            }
+            std::vector<uint32_t> states(kXeFitqV4TileLen);
+            std::vector<uint16_t> f16(kXeFitqV4TileLen);
+            std::vector<float> f32(kXeFitqV4TileLen);
+            std::vector<int8_t> i8(kXeFitqV4TileLen);
+            check(xefitq_v4_unpack_tile_n16(packed, state_bits, n16, false, states, f16, f32, i8),
+                  "unpack_tile_n16 succeeds");
+            for (int t = 0; t < kXeFitqV4TileLen; ++t) {
+                check(f16[static_cast<size_t>(t)] == xefitq_v4_eval_cubic02_f16bits(states[static_cast<size_t>(t)], state_bits),
+                      "unpack f16 matches eval_cubic02");
+                check(i8[static_cast<size_t>(t)] == xefitq_v4_eval_3600_i8(states[static_cast<size_t>(t)], state_bits),
+                      "unpack i8 matches eval_3600");
+            }
+        };
+        check_ring(16);
+        if (n16 >= kXeFitqV4B18MinN16) check_ring(18);
+
+        // XEV4 v4.1 header roundtrip including 0xFF sentinel for n16 in [88, 96].
+        XeFitqV4Header h{};
+        h.wire_ver_raw = kXeFitqV4WireVer41;
+        h.wire_ver_u32 = kXeFitqV4WireVer41;
+        h.n_out = 128; h.k_in = 256; h.n_pad = 128; h.k_pad = 256;
+        h.state_bits = 16; h.n16 = n16;
+        h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        h.flags = kXeFitqV4FlagZeroSlm3600;
+        const auto words = make_xefitq_v4_header_words(h);
+        const uint32_t enc = (words[9] >> 16) & 0xFFu;
+        if (n16 <= kXeFitqV4InlineMaxN16) check(enc == n16 - kXeFitqV4MinN16, "hdr[9] inline n16-24 encoding");
+        else check(enc == kXeFitqV4SentinelN16, "hdr[9] 0xFF sentinel for n16 in [88,96]");
+        XeFitqV4Header parsed{};
+        std::string err;
+        check(parse_xefitq_v4_header(words, parsed, &err), "v4.1 header roundtrip parse");
+        check(parsed.n16 == n16 && parsed.p_extra == (n16 & 15u), "v4.1 parsed n16/p_extra exact");
+    }
+    check(eighth_count == 37u, "exactly 37 1/8-bpw rungs in [1.500, 6.000]");
+
+    // XFTQ 1-byte bijection across all 256 byte values.
+    for (uint32_t b = 0; b < 256u; ++b) {
+        XeFitqV4Codebook cb{};
+        uint32_t n16 = 0;
+        const bool ok = xefitq_v4_decode_xftq_byte(static_cast<uint8_t>(b), cb, n16);
+        const bool expect_ok = !((b & 3u) == 3u && (kXeFitqV4MinN16 + (b >> 2)) > kXeFitqV4PairMaxN16);
+        check(ok == expect_ok, "XFTQ byte decode codebook_id=3 <= 2.25 bpw gate");
+        if (ok) {
+            uint8_t re = 0;
+            check(xefitq_v4_encode_xftq_byte(cb, n16, re) && re == static_cast<uint8_t>(b), "XFTQ 1-byte bijection");
+        }
+    }
+}
+
+void test_zipf_lmhead() {
+    auto run_case = [&](uint32_t vocab, uint32_t num_tiers, bool nibble4) {
+        std::vector<uint8_t> tiers(vocab);
+        for (uint32_t v = 0; v < vocab; ++v) {
+            tiers[v] = static_cast<uint8_t>((v * 7u + (v >> 4)) % num_tiers);
+        }
+        std::vector<uint16_t> bpw(num_tiers);
+        for (uint32_t t = 0; t < num_tiers; ++t) bpw[t] = static_cast<uint16_t>(24u + 2u * (t % 16u));
+
+        XeFitqZipfHeader hdr{};
+        hdr.wire_ver_u32 = kXeFitqV4WireVer41;
+        hdr.vocab_size = vocab;
+        hdr.hidden_size = 240;
+        hdr.k_pad = 256;
+        hdr.num_tiers = num_tiers;
+        hdr.block_size = 64;
+        hdr.flags = (nibble4 ? kXez4FlagNibbleRowTier : 0u) | kXez4FlagHasRowOffset;
+
+        const auto hwords = make_xefitq_zipf_header_words(hdr);
+        XeFitqZipfHeader parsed{};
+        std::string err;
+        check(parse_xefitq_zipf_header(hwords, parsed, &err), "XEZ4 header roundtrip");
+
+        const auto idx = XeFitqZipfIndex::build_from_assignments(
+            parsed.vocab_size, parsed.hidden_size, parsed.k_pad, bpw, tiers, parsed.flags, parsed.block_size);
+        check(idx.row_tier.size() == parsed.row_tier_bytes(), "XEZ4 row_tier packed byte size");
+        check(idx.inv_perm.size() == vocab, "XEZ4 inv_perm size == vocab");
+        check(idx.tier_offsets.back() == vocab, "XEZ4 tier_offsets[T] == vocab");
+
+        // Verify O(1) lookup_row and inv_perm bijection on every single token across block boundaries!
+        std::vector<uint8_t> seen(vocab, 0u);
+        for (uint32_t tok = 0; tok < vocab; ++tok) {
+            const auto loc = idx.lookup_row(tok);
+            check(loc.tier == tiers[tok], "XEZ4 lookup_row tier matches");
+            check(idx.inv_perm[loc.sorted_row] == tok, "XEZ4 inv_perm[sorted_row] == token_id");
+            seen[loc.sorted_row] = 1u;
+        }
+        for (uint32_t s = 0; s < vocab; ++s) check(seen[s] == 1u, "XEZ4 sorted_row bijection");
+
+        // Verify decode_embed_row_f32 runs cleanly on a packed tier payload.
+        const uint32_t probe_tok = vocab - 13u;
+        const auto loc = idx.lookup_row(probe_tok);
+        const uint32_t n16 = idx.tier_bpw_n16[loc.tier];
+        const uint32_t tier_rows = idx.tier_offsets[loc.tier + 1u] - idx.tier_offsets[loc.tier];
+        std::vector<uint16_t> payload(size_t(tier_rows) * n16, 0x5A3Cu);
+        std::vector<uint16_t> rscale(vocab, 0x3C00u);  // 1.0f
+        std::vector<uint16_t> roff(vocab, 0x3800u);    // 0.5f
+        std::vector<uint8_t> suh((hdr.k_pad + 7u) / 8u, 0xAAu);
+        std::vector<float> out(hdr.k_pad, 0.0f);
+        check(idx.decode_embed_row_f32(probe_tok, payload, rscale, roff, suh, out), "XEZ4 decode_embed_row_f32");
+        bool finite_all = true;
+        for (uint32_t k = 0; k < hdr.hidden_size; ++k) finite_all &= std::isfinite(out[k]);
+        check(finite_all, "XEZ4 decoded embedding row finite");
+
+        // Fail-closed corrupt prefix check.
+        auto bad_prefix = idx.row_tier_block_prefix;
+        bad_prefix[num_tiers] += 1u;
+        std::string v_err;
+        XeFitqZipfIndex bad_idx{};
+        check(!bad_idx.init_from_tables(parsed, bpw, idx.tier_offsets, idx.row_tier, bad_prefix, &v_err),
+              "XEZ4 rejects corrupt row_tier_block_prefix");
+    };
+
+    run_case(600u, 8u, true);   // 4-bit nibble row_tier (T <= 16)
+    run_case(300u, 20u, false); // uint8 row_tier (T > 16)
+
+    // Fail-closed: nibble flag with T > 16 must be rejected.
+    XeFitqZipfHeader bad_h{};
+    bad_h.vocab_size = 256; bad_h.hidden_size = 256; bad_h.k_pad = 256;
+    bad_h.num_tiers = 17; bad_h.block_size = 256; bad_h.flags = kXez4FlagNibbleRowTier;
+    XeFitqZipfHeader out_h{};
+    std::string err;
+    check(!parse_xefitq_zipf_header(make_xefitq_zipf_header_words(bad_h), out_h, &err),
+          "XEZ4 rejects nibble_row_tier when num_tiers > 16");
+}
+
+void test_glm53_moe_slab_and_budget() {
+    // Prove 0 B O_DIRECT pad for ALL 37 1/8-bpw rungs (and every 1/16 rung) on GLM-5.3!
+    for (uint32_t n16 = kXeFitqV4MinN16; n16 <= kXeFitqV4MaxN16; ++n16) {
+        const auto shape = xefitq_glm53_expert_shape(n16);
+        check(shape.total_tiles() == 98304ULL, "GLM-5.3 expert has 98,304 tiles");
+        check(shape.raw_payload_bytes() == 48ULL * 4096ULL * n16, "GLM-5.3 raw_payload == 48 * 4096 * n16");
+        check(xefitq_odirect_pad_bytes(shape.raw_payload_bytes()) == 0ULL, "GLM-5.3 0 B O_DIRECT pad");
+
+        const auto layout = validate_odirect_slab(shape, 288u, 4096ULL * 16ULL);
+        check(layout.zero_pad_odirect, "GLM-5.3 validate_odirect_slab zero_pad_odirect");
+        check((layout.expert_file_offset(287u) % 4096ULL) == 0ULL, "GLM-5.3 expert 287 4 KiB aligned");
+    }
+
+    // Inline metadata breaks 4 KiB alignment (36,972 % 4096 == 108 => 3,988 B pad waste/expert).
+    check(xefitq_odirect_pad_bytes(36972ULL) == 3988ULL, "Inline metadata wastes 3,988 B/expert");
+
+    // Fail-closed misaligned offset, misaligned stride, and non-zero pad rejection!
+    const auto s4 = xefitq_glm53_expert_shape(64u);
+    check(throws_any([&] { (void)validate_odirect_slab(s4, 16u, 512ULL); }), "Rejects misaligned file_base_offset");
+    check(throws_any([&] { (void)validate_odirect_slab(s4, 16u, 4096ULL, s4.raw_payload_bytes() + 512ULL); }),
+          "Rejects misaligned expert_stride_bytes");
+    check(throws_any([&] { (void)validate_odirect_slab(s4, 16u, 4096ULL, s4.raw_payload_bytes() + 4096ULL, true); }),
+          "Rejects non-zero inter-expert padding when require_zero_pad=true");
+
+    // Non-4KiB-multiple raw payload fails closed under require_zero_pad=true (256x256 => 3*256=768 tiles => 768*2*25=38400 % 4096 != 0).
+    const XeFitqMoeExpertShape unaligned_shape{256u, 256u, 25u, true, true};
+    check(xefitq_odirect_pad_bytes(unaligned_shape.raw_payload_bytes()) != 0ULL, "unaligned_shape has non-zero pad");
+    check(throws_any([&] { (void)validate_odirect_slab(unaligned_shape, 4u, 4096ULL, 0ULL, true); }),
+          "Rejects raw_payload % 4096 != 0 under require_zero_pad=true");
+
+    // Separate RAM metadata arena roundtrip.
+    XeFitqMoeMetaArena arena;
+    arena.init(s4, 8u);
+    XeFitqV4Header eh{};
+    eh.n_out = 2048; eh.k_in = 4096; eh.n_pad = 2048; eh.k_pad = 4096; eh.n16 = 64;
+    std::vector<uint8_t> suh_gu(4096u / 8u, 0x5Au), suh_dn(2048u / 8u, 0xA5u);
+    std::vector<uint16_t> svh_g(2048u, 0x3C00u), svh_u(2048u, 0x3E00u), svh_d(4096u, 0x3A00u);
+    arena.set_expert_meta(3u, eh, eh, eh, suh_gu, suh_dn, svh_g, svh_u, svh_d);
+    check(arena.suh_gu_bytes(3u)[0] == 0x5Au && arena.suh_down_bytes(3u)[0] == 0xA5u, "RAM metadata arena roundtrip");
+
+    // <= 2 GiB chunk planner + HostPinBudget + MoeHostTier guard.
+    const uint64_t stride = s4.raw_payload_bytes(); // 12 MiB/expert at 4.0 bpw
+    const auto chunks = plan_xefitq_pinned_slab_chunks(512u, stride); // 6 GiB -> 4 chunks <= 2 GiB
+    check(chunks.size() >= 3u, "6 GiB slab splits into multiple <= 2 GiB chunks");
+    uint32_t sum_slots = 0;
+    for (const auto& c : chunks) {
+        check(c.bytes <= kXeFitqMaxPinnedChunkBytes, "Every pinned chunk <= 2 GiB");
+        check((c.bytes % 4096ULL) == 0ULL, "Every pinned chunk 4 KiB aligned");
+        sum_slots += c.num_slots;
+    }
+    check(sum_slots == 512u, "Chunk planner covers all requested slots");
+
+    HostPinBudget budget(128ULL << 20, 32ULL << 20, true); // 96 MiB usable
+    {
+        XeFitqMoeSlabBudgetGuard guard(budget, 64, 16u, stride, 0ULL, 32ULL << 20);
+        check(guard.pinned_bytes() > 0 && guard.pinned_bytes() <= (96ULL << 20), "Budget guard respects HostPinBudget");
+        check(guard.tier().slots() > 0, "Budget guard initializes MoeHostTier");
+    }
+    check(budget.used() == 0ULL, "RAII budget guard releases all pinned bytes on destruction");
+}
+
+void test_lora_involution_and_guards() {
+    auto run_hdim = [&](uint32_t h_in, uint32_t h_out) {
+        uint64_t rng = 0x1122334455667788ULL ^ (uint64_t(h_in) << 8) ^ h_out;
+        auto randf = [&]() -> float {
+            return static_cast<float>(static_cast<int32_t>(xorshift64(rng) & 0xFFFFu) - 32768) / 32768.0f;
+        };
+        const uint32_t K = 256u, N = 256u, R = 8u;
+        const float alpha = 0.75f, lora_scale = 1.25f;
+
+        std::vector<float> x(K), svh(N), A(R * K), B(N * R), base_rot(N);
+        std::vector<uint8_t> suh_bit1(K / 8u, 0u);
+        for (uint32_t k = 0; k < K; ++k) {
+            x[k] = randf();
+            if ((xorshift64(rng) & 1u) != 0u) suh_bit1[k >> 3] |= static_cast<uint8_t>(1u << (k & 7u));
+        }
+        for (uint32_t n = 0; n < N; ++n) {
+            svh[n] = (randf() >= 0.0f ? 1.0f : -1.0f) * (0.5f + std::fabs(randf()));
+            base_rot[n] = randf();
+        }
+        for (auto& v : A) v = randf();
+        for (auto& v : B) v = randf();
+
+        // x_rot = H_in(suh * x)
+        std::vector<float> x_rot = x;
+        xefitq_v4_apply_suh_bit1_f32(x_rot, suh_bit1);
+        xefitq_v4_fwht_inplace_f32(x_rot, static_cast<int>(h_in));
+
+        // base_final = svh * H_out(base_rot)
+        std::vector<float> base_final = base_rot;
+        xefitq_v4_fwht_inplace_f32(base_final, static_cast<int>(h_out));
+        for (uint32_t n = 0; n < N; ++n) base_final[n] *= svh[n];
+
+        // Unrotated ground truth: base_final + lora_scale * B @ (alpha * A @ x)
+        std::vector<float> h_ref(R, 0.0f);
+        for (uint32_t r = 0; r < R; ++r) {
+            double s = 0.0;
+            for (uint32_t k = 0; k < K; ++k) s += double(A[r * K + k]) * double(x[k]);
+            h_ref[r] = static_cast<float>(alpha * s);
+        }
+        std::vector<float> y_ref(N, 0.0f);
+        for (uint32_t n = 0; n < N; ++n) {
+            double s = base_final[n];
+            for (uint32_t r = 0; r < R; ++r) s += double(lora_scale) * double(B[n * R + r]) * double(h_ref[r]);
+            y_ref[n] = static_cast<float>(s);
+        }
+
+        const auto a_rot = precompute_xefitq_lora_a_rot_bit1(A, R, K, alpha, h_in, suh_bit1);
+        const auto b_rot = precompute_xefitq_lora_b_rot(B, N, R, h_out, svh);
+
+        // Mode 1: Input-only fusion (XE_XEFITQ_LORA_NO_DOUBLE=1, h_mode=0)
+        const auto y_in = eval_xefitq_lora_merge_f32(base_final, x_rot, a_rot, B, svh, N, K, R, lora_scale, 0);
+        // Mode 2: Double-fusion (default ON, h_mode=1 for H_16 or 2 for H_128)
+        const int hm = (h_out == 16u) ? 1 : 2;
+        const auto y_dbl = eval_xefitq_lora_merge_f32(base_rot, x_rot, a_rot, b_rot, svh, N, K, R, lora_scale, hm);
+
+        float max_err_in = 0.0f, max_err_dbl = 0.0f;
+        for (uint32_t n = 0; n < N; ++n) {
+            max_err_in = std::max(max_err_in, std::fabs(y_in[n] - y_ref[n]));
+            max_err_dbl = std::max(max_err_dbl, std::fabs(y_dbl[n] - y_ref[n]));
+        }
+        check(max_err_in < 1e-4f, "LoRA input-only involution parity (<1e-4)");
+        check(max_err_dbl < 1e-4f, "LoRA double-fusion involution parity (<1e-4)");
+
+        // Bit-exact scale == 0 short-circuit (ndiff = 0).
+        const auto y_zero = eval_xefitq_lora_merge_f32(base_final, x_rot, a_rot, B, svh, N, K, R, 0.0f, 0);
+        check(std::memcmp(y_zero.data(), base_final.data(), N * sizeof(float)) == 0,
+              "LoRA lora_scale==0 bit-exact ndiff=0");
+    };
+
+    run_hdim(16u, 16u);
+    run_hdim(128u, 128u);
+    run_hdim(16u, 128u);
+
+    // !has_down_lora guard and env flag routing.
+    XeFitqV4EnvFlags env_def{};
+    check(xefitq_can_fuse_silu_down(false, env_def), "can fuse SiLU*down without down LoRA");
+    check(!xefitq_can_fuse_silu_down(true, env_def), "must NOT fuse SiLU*down when has_down_lora=true");
+    XeFitqV4EnvFlags env_nf{}; env_nf.no_fuse = true;
+    check(!xefitq_can_fuse_silu_down(false, env_nf), "XE_XEFITQ_NO_FUSE=1 disables SiLU*down fusion");
+
+    XeFitqV4EnvFlags env_nodbl{}; env_nodbl.lora_no_double = true;
+    check(select_xefitq_lora_mode(8u, 1.0f, 16u, false, env_def) == XeFitqLoraMode::DoubleFused, "default double-fusion");
+    check(select_xefitq_lora_mode(8u, 1.0f, 16u, false, env_nodbl) == XeFitqLoraMode::InputOnly, "XE_XEFITQ_LORA_NO_DOUBLE=1");
+    check(select_xefitq_lora_mode(8u, 0.0f, 16u, false, env_def) == XeFitqLoraMode::Disabled, "scale=0 disables LoRA");
+}
+
+void test_fail_closed_safetensors_detector() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "xe_test_xefitq_v4_detect";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    auto make_hdr = [](uint32_t ver, uint32_t n16, uint32_t state_bits, XeFitqV4Codebook cb) {
+        XeFitqV4Header h{};
+        h.wire_ver_raw = ver;
+        h.wire_ver_u32 = (ver == 4u) ? 40u : ver;
+        h.n_out = 16; h.k_in = 256; h.n_pad = 16; h.k_pad = 256;
+        h.state_bits = state_bits; h.n16 = n16; h.codebook = cb;
+        return make_xefitq_v4_header_words(h);
+    };
+
+    auto run_detect = [&](const std::string& sub, const std::vector<StEntry>& entries,
+                          const std::string& meta_json = "") -> XeFitqDetectResult {
+        const auto d = tmp_dir / sub;
+        std::filesystem::create_directories(d);
+        write_safetensors_file(d / "model.safetensors", entries, meta_json);
+        SafetensorsStore st;
+        st.open_dir(d.string());
+        return detect_xefitq_format(st);
+    };
+
+    // 1. Valid v4.0 checkpoint.
+    {
+        const auto hw = make_hdr(4u, 64u, 16u, XeFitqV4Codebook::XeTrellisV4B16);
+        std::vector<uint16_t> pay(16u * 64u, 0u);
+        const auto r = run_detect("valid_v40", {
+            {"layers.0.q_proj.xefitq_v4.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+            {"layers.0.q_proj.xefitq_v4.payload", "U16", {16, 64}, to_bytes(pay.data(), pay.size())},
+        });
+        check(r.ok() && r.tag == QuantFormatTag::XeFitqV4 && r.wire_ver_u32 == 40u, "Detect valid v4.0");
+    }
+
+    // 2. Valid v4.1 checkpoint with 1/8 bpw + XEZ4 + 256-byte warped_lut_s8.
+    {
+        const auto hw = make_hdr(41u, 50u, 16u, XeFitqV4Codebook::XeTrellisV4B16); // 3.125 bpw
+        std::vector<uint16_t> pay(16u * 50u, 0u);
+        std::vector<int8_t> lut(256u, 0);
+        XeFitqZipfHeader zh{};
+        zh.wire_ver_u32 = 41u; zh.vocab_size = 64u; zh.hidden_size = 256u;
+        zh.k_pad = 256u; zh.num_tiers = 4u; zh.block_size = 64u; zh.flags = kXez4FlagNibbleRowTier;
+        const auto zw = make_xefitq_zipf_header_words(zh);
+        const auto r = run_detect("valid_v41", {
+            {"layers.0.q_proj.xefitq_v4p1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+            {"layers.0.q_proj.xefitq_v4p1.payload", "U16", {16, 50}, to_bytes(pay.data(), pay.size())},
+            {"layers.0.q_proj.xefitq_v4.warped_lut_s8", "I8", {256}, to_bytes(lut.data(), lut.size())},
+            {"embed_tokens.xefitq_v4p1_zipf.header", "U32", {8}, to_bytes(zw.data(), zw.size())},
+        });
+        check(r.ok() && r.tag == QuantFormatTag::XeFitqV4p1 && r.wire_ver_u32 == 41u &&
+              r.has_zipf_lmhead && !r.zeroslm_3600, "Detect valid v4.1 + XEZ4 + warped_lut_s8");
+    }
+
+    // 3. Fail-closed: bad magic.
+    {
+        auto hw = make_hdr(41u, 64u, 16u, XeFitqV4Codebook::XeTrellisV4B16);
+        hw[0] = 0xDEADBEEFu;
+        const auto r = run_detect("bad_magic", {
+            {"layers.0.q_proj.xefitq_v4p1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+        });
+        check(!r.ok() && r.tag == QuantFormatTag::Unknown, "Fail-closed bad magic");
+    }
+
+    // 4. Fail-closed: unsupported wire version.
+    {
+        auto hw = make_hdr(41u, 64u, 16u, XeFitqV4Codebook::XeTrellisV4B16);
+        hw[1] = 99u;
+        const auto r = run_detect("bad_ver", {
+            {"layers.0.q_proj.xefitq_v4p1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+        });
+        check(!r.ok(), "Fail-closed unsupported wire_ver=99");
+    }
+
+    // 5. Fail-closed: mixed v4.0 + v4.1 in one checkpoint.
+    {
+        const auto hw0 = make_hdr(4u, 64u, 16u, XeFitqV4Codebook::XeTrellisV4B16);
+        const auto hw1 = make_hdr(41u, 50u, 16u, XeFitqV4Codebook::XeTrellisV4B16);
+        const auto r = run_detect("mixed_ver", {
+            {"layers.0.q_proj.xefitq_v4.header", "U32", {12}, to_bytes(hw0.data(), hw0.size())},
+            {"layers.0.k_proj.xefitq_v4p1.header", "U32", {12}, to_bytes(hw1.data(), hw1.size())},
+        });
+        check(!r.ok(), "Fail-closed mixed wire_ver 40 vs 41");
+    }
+
+    // 6. Fail-closed: metadata claims XeFITQ without any header tensor.
+    {
+        std::vector<uint16_t> pay(16u * 64u, 0u);
+        const auto r = run_detect("missing_hdr", {
+            {"layers.0.q_proj.xefitq_v4.payload", "U16", {16, 64}, to_bytes(pay.data(), pay.size())},
+        }, R"({"quant_method":"xefitq_v4p1"})");
+        check(!r.ok(), "Fail-closed missing header tensor");
+    }
+
+    // 7. Fail-closed: legacy scalar *.packed_words.
+    {
+        std::vector<uint32_t> legacy(64u, 0u);
+        const auto r = run_detect("legacy_packed_words", {
+            {"layers.0.q_proj.packed_words", "U32", {64}, to_bytes(legacy.data(), legacy.size())},
+        });
+        check(!r.ok(), "Fail-closed legacy scalar packed_words rejection");
+    }
+
+    // 8. Fail-closed: codebook_id=3 at bpw > 2.25 & state_bits=18 at bpw < 3.0.
+    {
+        const auto hw_pair = make_hdr(41u, 48u, 16u, XeFitqV4Codebook::XePairV4);
+        const auto r1 = run_detect("bad_pair_gate", {
+            {"layers.0.q_proj.xefitq_v4p1.header", "U32", {12}, to_bytes(hw_pair.data(), hw_pair.size())},
+        });
+        check(!r1.ok(), "Fail-closed codebook_id=3 forbidden at bpw > 2.25");
+
+        const auto hw_b18 = make_hdr(41u, 40u, 18u, XeFitqV4Codebook::XeTrellisV4B18);
+        const auto r2 = run_detect("bad_b18_gate", {
+            {"layers.0.q_proj.xefitq_v4p1.header", "U32", {12}, to_bytes(hw_b18.data(), hw_b18.size())},
+        });
+        check(!r2.ok(), "Fail-closed state_bits=18 forbidden at bpw < 3.0");
+    }
+
+    // 9. Fail-closed: bad warped_lut_s8 size & conflicting metadata quant_method.
+    {
+        const auto hw = make_hdr(41u, 64u, 16u, XeFitqV4Codebook::XeTrellisV4B16);
+        std::vector<int8_t> bad_lut(1024u, 0);
+        const auto r1 = run_detect("bad_lut_sz", {
+            {"layers.0.q_proj.xefitq_v4p1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+            {"layers.0.q_proj.xefitq_v4.warped_lut_s8", "I8", {1024}, to_bytes(bad_lut.data(), bad_lut.size())},
+        });
+        check(!r1.ok(), "Fail-closed bad warped_lut_s8 byte size");
+
+        const auto r2 = run_detect("bad_qmethod", {
+            {"layers.0.q_proj.xefitq_v4p1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+        }, R"({"quant_method":"awq"})");
+        check(!r2.ok(), "Fail-closed conflicting metadata quant_method");
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
+void test_tp_slicing_and_routing() {
+    XeFitqV4Header h{};
+    h.wire_ver_raw = 41u; h.wire_ver_u32 = 41u;
+    h.n_out = 256u; h.k_in = 512u; h.n_pad = 256u; h.k_pad = 512u;
+    h.state_bits = 16u; h.n16 = 64u; h.words_per_tile = 64u; h.n_tiles = 512u;
+    h.flags = kXeFitqV4FlagUseH128Out;
+
+    XeFitqV4SlicePlan row_r0{}, row_r1{}, col_r0{}, col_r1{};
+    check(plan_xefitq_v4_shard_slice(h, {XeFitqV4ShardAxis::RowN, 0, 2}, row_r0), "plan RowN rank 0");
+    check(plan_xefitq_v4_shard_slice(h, {XeFitqV4ShardAxis::RowN, 1, 2}, row_r1), "plan RowN rank 1");
+    check(row_r0.row_begin == 0u && row_r0.row_count == 128u && row_r1.row_begin == 128u && row_r1.row_count == 128u,
+          "TP RowN H_128 128-aligned split");
+
+    check(plan_xefitq_v4_shard_slice(h, {XeFitqV4ShardAxis::ColK, 0, 2}, col_r0), "plan ColK rank 0");
+    check(plan_xefitq_v4_shard_slice(h, {XeFitqV4ShardAxis::ColK, 1, 2}, col_r1), "plan ColK rank 1");
+    check(col_r0.col_begin == 0u && col_r0.col_count == 256u && col_r1.col_begin == 256u && col_r1.col_count == 256u,
+          "TP ColK 256-aligned split");
+
+    std::vector<uint16_t> full_payload(size_t(h.n_tiles) * h.n16);
+    for (size_t i = 0; i < full_payload.size(); ++i) full_payload[i] = static_cast<uint16_t>(i * 131u + 7u);
+    std::vector<uint16_t> s0(col_r0.local_payload_bytes / 2u), s1(col_r1.local_payload_bytes / 2u);
+    check(slice_xefitq_v4_payload_host(full_payload, col_r0, s0), "slice ColK rank 0");
+    check(slice_xefitq_v4_payload_host(full_payload, col_r1, s1), "slice ColK rank 1");
+    check(s0.size() + s1.size() == full_payload.size(), "TP ColK sliced payloads partition full payload");
+
+    // Gemma-4 12B exact FP16 fallback under Auto, plus M-regime routing & env rollbacks.
+    XeFitqV4EnvFlags env{};
+    check(!xefitq_prefill_uses_int8(Exl3PrefillDtype::Auto, true), "Gemma-4 12B Auto -> exact FP16");
+    check(xefitq_prefill_uses_int8(Exl3PrefillDtype::Auto, false), "Non-Gemma-4-12B Auto -> INT8");
+    check(select_xefitq_v4_route(1, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DecodeM1, "M=1 -> DecodeM1");
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::VerifyXmxM2_16, "M=8 -> VerifyXmxM2_16");
+    check(select_xefitq_v4_route(24, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegM16_32, "M=24 -> DirectRegM16_32");
+    check(select_xefitq_v4_route(128, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8, "M=128 -> L2StripS8S8");
+    check(select_xefitq_v4_route(128, h, Exl3PrefillDtype::Auto, true, env) == XeFitqV4Route::ExactFp16, "Gemma-4 12B M=128 -> ExactFp16");
+
+    XeFitqV4EnvFlags env_fp16{}; env_fp16.prefill_fp16 = true;
+    check(select_xefitq_v4_route(128, h, Exl3PrefillDtype::Auto, false, env_fp16) == XeFitqV4Route::ExactFp16,
+          "XE_XEFITQ_PREFILL_FP16=1 -> ExactFp16");
+    XeFitqV4EnvFlags env_nov{}; env_nov.no_verify_xmx = true;
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env_nov) == XeFitqV4Route::DirectRegM16_32,
+          "XE_XEFITQ_NO_VERIFY_XMX=1 bypasses VerifyXmxM2_16");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string golden_json;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--golden-json") == 0) golden_json = argv[i + 1];
+    }
+
+    test_fp16_and_0x3600_range();
+    test_golden_lut_sha256(golden_json);
+    test_all_37_eighth_rungs_and_headers();
+    test_zipf_lmhead();
+    test_glm53_moe_slab_and_budget();
+    test_lora_involution_and_guards();
+    test_fail_closed_safetensors_detector();
+    test_tp_slicing_and_routing();
+
+    if (g_fails != 0) {
+        std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);
+        return 1;
+    }
+    std::printf("test_xefitq_v4_cpu: ALL PASS\n");
+    return 0;
+}

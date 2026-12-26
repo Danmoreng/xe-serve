@@ -119,4 +119,18 @@ public:
     const std::string& file_path(uint32_t idx) const { return files_.at(idx).path; }
 };
 
+enum class QuantFormatTag : uint8_t { Unknown = 0, Native = 1, Exl3Mul1 = 2, XeFitqV4 = 3, XeFitqV4p1 = 4 };
+
+struct XeFitqDetectResult {
+    QuantFormatTag tag = QuantFormatTag::Unknown;
+    uint32_t wire_ver_u32 = 0;    // 40 or 41
+    bool has_zipf_lmhead = false; // any *.xefitq_v4p1_zipf.header ("XEZ4")
+    bool zeroslm_3600 = false;    // 0 B warped_lut_s8 when true
+    std::string error;            // non-empty on fail-closed conflict
+    bool ok() const noexcept { return error.empty(); }
+};
+
+XeFitqDetectResult detect_xefitq_format(const SafetensorsStore& st);
+XeFitqDetectResult detect_xefitq_format_or_throw(const SafetensorsStore& st);
+
 } // namespace xe2

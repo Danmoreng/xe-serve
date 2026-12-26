@@ -16,11 +16,11 @@ description: Orient in src/ and kernels/, map all 11 model engines, or find whic
 | `src/device_topology.hpp`, `src/hardware_policy.hpp`, `src/hardware_doctor.hpp` | `--devices <csv\|all\|auto>` clique/ordinal selection, `xe-serve doctor --model <dir>` (GPU × RAM × CPU × NVMe × ZFS `recordsize`, kernel stems, opt-in `--moe-cpu-cold` decision). |
 | `src/main.cpp`, `src/dense_batch_scheduler.hpp`, `src/pd_http_bridge.hpp` | CLI dispatch, fail-closed `model_type` detection, `--tp`/`--pp`/`--ep` validation, `Qwen4BatchScheduler`, `DenseBatchScheduler v2` (`Llama`/`Qwen3 C=2..32` w/ live prefix, `Inkling-2 C=2..16`), live `P4DX v1` PD bridge, speculative loops. |
 | `src/http_server.*`, `src/http_worker_pool.hpp`, `src/anthropic_api.hpp`, `src/responses_api.hpp`, `src/proto_common.hpp`, `src/gpu_sampler_filter.hpp`, `src/tool_loop_guard.hpp` | Zero-Python OpenAI Chat/Completions (`reasoning_tokens` `#357`), Anthropic `/v1/messages` (incremental Qwen XML tool streaming `#253`), OpenAI `/v1/responses`, zero-D2H GPU grammar bitmask + sparse penalties + `logit_bias`, `ToolLoopGuard` (`#167`), `/v1/capabilities` (`v1`), `/v1/models`, `/tokenize`, `/health`, `/metrics` (incl. MoE cache counters `#388`), strict FIFO `GpuRequestGate`, clean `SIGINT`/`SIGTERM` teardown. |
-| `src/safetensors.*` | Streaming `H2DStream` (`O_DIRECT` + double-buffered 16 MiB aligned banks); fail-closed declared formats/geometry. |
+| `src/safetensors.*` | Streaming `H2DStream` (`O_DIRECT` + double-buffered 16 MiB aligned banks); fail-closed declared formats/geometry incl. `detect_xefitq_format()` (`wire_ver=4.0/4.1`, `XEV4`/`XEZ4`). |
 
 ## 2. All 11 engine families
 
-Engines stay separate where recurrent state, attention cadence, quant layout, and speculative rollback genuinely differ; shared Xe2 primitives (`kernels/xe2_common.h`, `qwen4_exl3*.cl`, `exl3_dense_prefill_l2.cl`, `xe2_ops.cl` SLM FlashDecoding & GPU logit filter, `LineagePrefixCache`, `SpecAdaptiveBackoff`, `KernelDispatchCache`) live once for all families.
+Engines stay separate where recurrent state, attention cadence, quant layout, and speculative rollback genuinely differ; shared Xe2 primitives (`kernels/xe2_common.h`, `qwen4_exl3*.cl`, `exl3_dense_prefill_l2.cl`, `xe2_ops.cl` SLM FlashDecoding & GPU logit filter, `LineagePrefixCache`, `SpecAdaptiveBackoff`, `KernelDispatchCache`, plus integrating `XeFITQ v4.1` `xefitq_v4_{decode,prefill}.cl` & `src/xefitq_v4_{format,loader,dispatch,zipf_lmhead,moe_slab,lora}.hpp`) live once for all families.
 
 | Engine | Primary files | Architecture & shipped capabilities |
 |---|---|---|
@@ -39,7 +39,7 @@ Engines stay separate where recurrent state, attention cadence, quant layout, an
 
 ## 3. Core invariants & top dead ends
 
-- **AOT pack (`install.sh`):** **`47` modules (`38` required + `9` optional, `141` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`, `1,280` unique kernels)**; `0 B` spill build-time + `0/47` Float64 `.spv` + load-time `spillMemSize == 0`.
+- **AOT pack (`install.sh`):** **`54` modules (`38` required + `16` optional, `114` required / `162` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`)**; `0 B` spill build-time + `0` Float64 `.spv` + load-time `spillMemSize == 0`. Adding `xefitq_v4_{decode,prefill}` brings counts to `56` modules (`38+18` optional Phase 1 → `40+16` GA, `120` required / `168` total).
 - **Hybrid boundaries:** Qwen4 QSA dense `< 2051` / sparse `>= 2051`; Muse Glimmer `13` Global-NoPE + `39` `SWA-2048`; GDN `60 MiB` FP32 (`30 MiB` `XE_GDN_SSTATE=bf16`); `--prefill-layer-slice N` cuts `1×` decode `p99 TBT` `~9×`. Never split an uncommitted recurrent pass.
 - **Memory & prefix ladder:** `VRAM (1:1 offset==0 VMEM chunks + GDDR6 Q4VramRadixCache + exclusive MoE slabs) -> <= 2 GiB pinned RAM slabs (HostPinBudget) -> O_DIRECT / io_uring NVMe`. Default-ON prefix reuse across Qwen4 Tier-1/2 COW (+ opt-in Tier-3 `XEP3 v1` NVMe), `LineagePrefixCache` (`DeepSeek`, `GLM`, `NemoChonk`, plain `NemotronH`/`Cascade-3`), Gemma-4 `gemma4_t2_v1`, and `Llama`/`Qwen3` live slots (`C=1..32`).
 - **Closed dead ends (never retry):** uncalibrated `W4A4` on `W4A8`/BF16 QAT models; direct Host-USM GPU reads for cold MoE (`-31%`); single `> 4 GiB` `alloc_imported_host()` (`DEVICE_LOST`); sub-offset (`offset > 0`) `zeVirtualMemMap` VMEM slicing on Intel NEO (`SIGSEGV` in `zeVirtualMemUnmap`); SLM LUT low-bit (`QuIP#`/`HYB-256`); Ozaki INT8 BF16 (`3–8×` slower); Blelloch GDN; cross-layer megakernels; `XE_SERVE_PROFILE=1` as wall time; coupling drafter replay to target `use_graph_replay_`; reordering NemotronH `add_rmsnorm_bf16`.
@@ -54,7 +54,8 @@ Engines stay separate where recurrent state, attention cadence, quant layout, an
 | Writing/benchmarking OpenCL `.cl` kernels | `xe-serve-kernel-pr` + `xe-serve-xe2-xmx-playbooks` |
 | `--devices`, `--tp 2`, `--pp auto`, `--ep 2`, or recorded graph replay | `xe-serve-multi-gpu-and-graphs` |
 | VMEM KV pool, rolling admission, KV quant (`k8v4`/Manifold/Q4), or prefix cache | `xe-serve-kv-and-prefix-cache` |
-| EXL3/XeBit/QAT/FP8/MXFP4 loaders, 3-tier MoE offload, `--moe-cpu-cold`, PLE | `xe-serve-quantization-and-moe-offload` |
+| EXL3/`XeFITQ v4.1`/XeBit/QAT/FP8/MXFP4 loaders, 3-tier MoE offload, `--moe-cpu-cold`, PLE | `xe-serve-quantization-and-moe-offload` |
+| Quantizing, healing, exporting, or publishing `XeFITQ v4.0/v4.1` checkpoints | `xe-serve-xefitq-quantizer` |
 | MTP, DFlash-2, Glimpse, `qwen4_tree`, DSpark, SoloSpec, or `SuffixDrafter` | `xe-serve-speculative-decoding` |
 | HTTP endpoints, tools, reasoning/budgets, GPU grammar/penalties, schedulers, PD | `xe-serve-serving-and-protocols` |
 | Picking a model/flags for a user's GPU rig or inspecting an HF quant repo | `xe-serve-rig-advisor` / `xe-serve-quant-finder` |

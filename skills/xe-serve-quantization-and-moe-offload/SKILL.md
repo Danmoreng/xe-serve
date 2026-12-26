@@ -1,11 +1,11 @@
 ---
 name: xe-serve-quantization-and-moe-offload
-description: Work on EXL3 (mul1), INT4 QAT W4A8, XeBit, FP8 1x32, or MXFP4 weight loaders, 3-tier VRAM->RAM->io_uring NVMe MoE slabs, HostPinBudget, --moe-cpu-cold, LoRA/loop adapters, or PLE n-gram tables.
+description: Work on EXL3 (mul1), XeFITQ v4.1 (XEV4/XEZ4), INT4 QAT W4A8, XeBit, FP8 1x32, or MXFP4 weight loaders, 3-tier VRAM->RAM->io_uring NVMe MoE slabs, HostPinBudget, --moe-cpu-cold, LoRA/loop adapters, or PLE n-gram tables.
 ---
 
 # xe-serve quantization and MoE offload
 
-> **Jump:** §1 10-family format matrix · §2 EXL3 (`mul1`), QAT `W4A8` & XeBit/LoRA contracts · §3 3-tier MoE offload & `HostPinBudget` · §4 PLE ladder & dead ends
+> **Jump:** §1 10-family format matrix · §2 EXL3 (`mul1`), QAT `W4A8` & XeBit/LoRA contracts · §2.1 `XeFITQ v4.1` (`XEV4`/`XEZ4`) · §3 3-tier MoE offload & `HostPinBudget` · §4 PLE ladder & dead ends
 
 Unified metric (`tools/xe_census.py`): `effective_bpw = 8 * decoder_weight_bytes / decoder_params` (PLE/Engram and MTP/shadow heads reported separately). Never infer format from filename or tensor shape.
 
@@ -27,6 +27,18 @@ Unified metric (`tools/xe_census.py`): `effective_bpw = 8 * decoder_weight_bytes
 - **EXL3 (`mul1` only, `1`-cycle `dp4a`, `0 B` SLM LUT, `~0.45 bpw` ahead of scalar XeBit):** (1) reject `mcg`/`3inst`, routed bitrates outside `{2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0}`, or mixed `q/k/v` naming the tensor; (2) keep dense spine `>= 6.0 bpw` (`XE_EXL3_DENSE_I8=1` default unpacks to `int8_had128`; `=0` keeps trellis for `1`-GPU ↔ `--tp 2` long-run token identity); (3) calibrate Qwen4 at `-cc 4096` (exercises sparse QSA `>= 2051`); (4) auto-disable incompatible embedded sidecars cleanly; (5) when all local EXL3 experts fit VRAM (e.g., NemoChonk `2× B70`), use **GPU-resident EXL3 slabs + GPU-side planning** (`#399`, `nc_exl3_plan_small`/`nc_exl3_pair_slots`/`nc_exl3_expert_rot_f16`, `2,048`-row non-TP prefill chunk) instead of the host RAM-LRU path (`+72.2%` `--tp 2` `4K` prefill, `+52.5%` `--pp auto`, `XE_NC_X3_TIER=1` rollback).
 - **MXFP4 / FP8 signed-shift SWAR unpack (`#397`, `kernels/xe2_common.h`):** 3-op arithmetic right shift (`E2M1 = (t >> 3) & 0x8E00`, `E4M3 = (t >> 1) & 0xBF80`) speeds up 1-code-at-a-time unpackers (`1.13–1.17×` NemoChonk MXFP4 kernels, `+3.4%` E2E `--tp 2` serial `102.40 → 105.88 tok/s` & `+2.8%` `12.4K` prefill; `1.06–1.13×` Muse NVFP4; `1.01–1.11×` Inkling-2 MXFP8, byte-identical). Leave 2-codes/dword unpackers (`DeepSeek-V4.1` MXFP4, `Inkling-2` NVFP4) untouched (measured `0` to `-4%`).
 - **XeBit / W8A16 / LoRA (`#190`/`#160`/`#431`):** `<module>.i8_weight` + `.i8_scale` (`int8_g128` / `int8_had128` verified against `sign_sha256_by_k`); Gemma-4 GPTQ `manifest_schema: 2` fail-closed. Never merge FP32 adapters by requantizing weights: Qwen4 `--lora` supports `13` modules (incl. `mlp.moe_out` across all `17` MoE leaf exits via `~LoraMoeOutGuard() noexcept(false)`, plus `linear_attn.in_proj_{a,b}`) and Muse Glimmer `--lora` (`#431`) supports all `8` dense projections + `lm_head` (guard every fused `silu_down` path like `exl3_silu_down_b8_launch` with `!has_down_lora` so `d_mlp_act` is written before `MlpDownProj` LoRA), rank `1..128`, `tools/collapse_qwen4_moe_lora.py` for uniform 3D expert adapters, and bit-exact `--lora-scale 0` (`ndiff = 0`).
+
+### 2.1 `XeFITQ v4.1` (`wire_ver=4.1`, `XEV4` / `XEZ4`) Format Contract
+
+*Offline C99 / CPU-OpenCL / `ocloc` verified; live `bmg_g31`/`bmg_g21` E2E engine AB/BA pending integration. End-to-end quant/heal/export/HF workflow: `xe-serve-xefitq-quantizer`.*
+
+- **Fail-closed detection (`src/safetensors.*`, `src/xefitq_v4_format.hpp`):** require `quant_method: xefitq_v4p1` (`format_type: xefitq_wire_v4p1`, `wire_ver: "4.1"`) or `xefitq_v4` (`"4.0"`) plus matching `uint32[12]` `XEV4` (`0x58455634`) header tensors (`wire_ver_u32 ∈ {40, 41}`, `state_bits ∈ {16, 18}`, `n16 ∈ [24, 96]` = `1.500..6.000 bpw`). Reject missing headers, mixed `quant_method`, bad `hdr[9]` bits `[23:16]` bijection (`0xFF` sentinel for `n16 ∈ [88, 96]`), or `codebook_id = 3` (`XePAIR-v4`) above `2.25 bpw`.
+- **`1/8 bpw` Bresenham fractional grid:** default `0.125 bpw` step (`37` rungs, `1.500..6.000 bpw`, `G=4` aligned mixed-rung layers; period-8 `mask16(p)` matches `wire_ver=4.0` bit-for-bit at `p ∈ {0, 8}`).
+- **`0x3600` zero-SLM weight transcoding & `0x4B400000` `A8`:** folded-bias Horner FP16 FMA (`0x3600 = 0.375h`, `c0 = 0x1F6C`, `c1 = 0x08BF`, `sw = 0.031926673228f`) emits exact `int8 ∈ [-127, +127]` with **`0 B` SLM LUT**, **`0 B` `warped_lut_s8` tensor**, `send: 22 → 4`, and **`+2.325 dB`** SQNR (`40.716` vs `38.391 dB` `LUT256`). FP32 `A8` / `k8v4` uses **`0x4B400000`** (`1.5 × 2²³`, never `0x4B000000`).
+- **Zipf-MCKP tied `embed_tokens` / `lm_head` (`XEZ4`, `0x58455A34`):** `row_tier` (4-bit nibbles when `T <= 16`), `row_tier_block_prefix` (`ceil(V/256) × T` for `O(1)` lookup), `row_scale` (`fp16[V]`), optional `row_offset`, bit-1 `suh`, and `tier_<t>.payload`. Reinvesting saved bytes at iso-total-model-bytes raises `LFM3-1.7B` linear bpw (`3.0 → ~4.875–4.96 bpw`) and cuts `lm_head` KL `-42.6%` vs uniform `4.0 bpw` (measured offline).
+- **`4 KiB`-aligned MoE slabs (`src/xefitq_v4_moe_slab.hpp`):** separate `O_DIRECT` raw payload slabs from RAM-pinned metadata (`suh`/`svh`/`s_row`/`g_scale`/headers). On `GLM-5.3` (`25,165,824` params/expert = `98,304` tiles), `raw_payload(n) = 48 × 4096 × n` satisfies `payload % 4096 == 0` (**`0 B` pad waste**) across every `1/8` and `1/16 bpw` rung. Keep chunks `<= 2 GiB` `alloc_host(..., 4096)`.
+- **Rotated `XeFITQ-LoRA` double-fusion (`src/xefitq_v4_lora.hpp`):** precompute `A_rot = α · A · S_u · H_in` and `B_rot = H_out · S_v · B` at load (`< 2 ms`); share one `x_rot = H_in · S_u⁻¹ · x` per layer; `--lora-scale 0` stays `ndiff = 0`. Never merge LoRA by requantizing.
+- **Exact FP16 prefill exception:** `auto` uses `367 TOPS` `s8 × s8` on KL-passing families (`~0.5 mnat` delta) and stays **exact FP16** on `Gemma-4 12B`. Rollback: `XE_XEFITQ_PREFILL_FP16=1`, `XE_XEFITQ_NO_FUSE=1`, `XE_XEFITQ_NO_VERIFY_XMX=1`, `XE_XEFITQ_LORA_NO_DOUBLE=1`.
 
 ## 3. 3-tier MoE offload (`VRAM -> pinned RAM -> O_DIRECT / io_uring NVMe`)
 

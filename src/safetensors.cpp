@@ -3,6 +3,7 @@
 
 #include "safetensors.hpp"
 #include "json_mini.hpp"
+#include "xefitq_v4_format.hpp"
 #ifndef XE_SAFETENSORS_CPU_ONLY
 #include "l0_runtime.hpp"
 #endif
@@ -897,6 +898,148 @@ const TensorView& SafetensorsStore::get(const std::string& name) const {
     auto it = tensors_.find(name);
     if (it == tensors_.end()) throw std::runtime_error("Missing tensor in safetensors: " + name);
     return it->second;
+}
+
+XeFitqDetectResult detect_xefitq_format(const SafetensorsStore& st) {
+    XeFitqDetectResult res;
+    auto fail = [&](std::string msg) -> XeFitqDetectResult {
+        res.tag = QuantFormatTag::Unknown;
+        res.wire_ver_u32 = 0;
+        res.error = std::move(msg);
+        return res;
+    };
+    auto ends_with = [](const std::string& s, const char* suf) -> bool {
+        const size_t n = std::strlen(suf);
+        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+    };
+    auto meta_val = [&](const char* key) -> std::string {
+        auto it = st.metadata().find(key);
+        return it == st.metadata().end() ? std::string{} : it->second;
+    };
+
+    const std::string qm = meta_val("quant_method");
+    const std::string ft = meta_val("format_type");
+    const std::string wv = meta_val("wire_ver");
+
+    uint32_t meta_ver = 0;
+    bool meta_claims_xefitq = false;
+    bool meta_conflicts = false;
+    if (qm == "xefitq_v4p1" || ft == "xefitq_wire_v4p1") {
+        meta_claims_xefitq = true;
+        meta_ver = kXeFitqV4WireVer41;
+    } else if (qm == "xefitq_v4" || ft == "xefitq_wire_v4") {
+        meta_claims_xefitq = true;
+        meta_ver = kXeFitqV4WireVer40;
+    } else if (!qm.empty()) {
+        meta_conflicts = true;
+    }
+    if (!wv.empty() && meta_claims_xefitq) {
+        uint32_t parsed_wv = 0;
+        if (wv == "4.1" || wv == "41") parsed_wv = kXeFitqV4WireVer41;
+        else if (wv == "4.0" || wv == "4" || wv == "40") parsed_wv = kXeFitqV4WireVer40;
+        else return fail("XeFITQ fail-closed: unsupported metadata wire_ver='" + wv + "'");
+        if (meta_ver != 0 && parsed_wv != meta_ver) {
+            return fail("XeFITQ fail-closed: metadata quant_method/format_type conflicts with wire_ver='" + wv + "'");
+        }
+        meta_ver = parsed_wv;
+    }
+
+    size_t xev4_headers = 0, xez4_headers = 0;
+    bool has_exl3_trellis = false, has_legacy_packed_words = false, has_warped_lut = false;
+    bool any_zeroslm = false;
+    uint32_t hdr_ver = 0;
+
+    for (const auto& [name, tv] : st.tensors()) {
+        if (ends_with(name, ".trellis")) has_exl3_trellis = true;
+        if (ends_with(name, ".packed_words") || name == "packed_words") has_legacy_packed_words = true;
+        if (ends_with(name, ".xefitq_v4.warped_lut_s8") || name == "xefitq_v4.warped_lut_s8") {
+            has_warped_lut = true;
+            if (tv.nbytes != 256u) {
+                return fail("XeFITQ fail-closed: warped_lut_s8 '" + name + "' has " +
+                            std::to_string(tv.nbytes) + " bytes (expected 256)");
+            }
+            continue;
+        }
+        if (ends_with(name, ".xefitq_v4.header") || ends_with(name, ".xefitq_v4p1.header")) {
+            if (tv.nbytes != kXeFitqV4HeaderWords * sizeof(uint32_t)) {
+                return fail("XeFITQ fail-closed: header '" + name + "' has " +
+                            std::to_string(tv.nbytes) + " bytes (expected 48)");
+            }
+            std::array<uint32_t, kXeFitqV4HeaderWords> words{};
+            if (SafetensorsStore::is_virtual(tv)) st.read_tensor(tv, words.data());
+            else std::memcpy(words.data(), tv.data, words.size() * sizeof(uint32_t));
+            XeFitqV4Header parsed{};
+            std::string herr;
+            if (!parse_xefitq_v4_header(words, parsed, &herr)) {
+                return fail("XeFITQ fail-closed: invalid header '" + name + "': " + herr);
+            }
+            if (hdr_ver == 0) hdr_ver = parsed.wire_ver_u32;
+            else if (hdr_ver != parsed.wire_ver_u32) {
+                return fail("XeFITQ fail-closed: mixed wire_ver headers in store (" +
+                            std::to_string(hdr_ver) + " vs " + std::to_string(parsed.wire_ver_u32) + ")");
+            }
+            if (parsed.zeroslm_3600()) any_zeroslm = true;
+            ++xev4_headers;
+            continue;
+        }
+        if (ends_with(name, ".xefitq_v4p1_zipf.header")) {
+            if (tv.nbytes < 8u || (tv.nbytes % 4u) != 0u) {
+                return fail("XeFITQ fail-closed: XEZ4 header '" + name + "' invalid size " + std::to_string(tv.nbytes));
+            }
+            uint32_t zwords[2] = {0, 0};
+            if (SafetensorsStore::is_virtual(tv)) {
+                std::vector<uint8_t> tmp(tv.nbytes);
+                st.read_tensor(tv, tmp.data());
+                std::memcpy(zwords, tmp.data(), sizeof(zwords));
+            } else {
+                std::memcpy(zwords, tv.data, sizeof(zwords));
+            }
+            if (zwords[0] != kXeFitqV4MagicXez4) {
+                return fail("XeFITQ fail-closed: XEZ4 header '" + name + "' bad magic");
+            }
+            if (zwords[1] != kXeFitqV4WireVer40Raw && zwords[1] != kXeFitqV4WireVer40 && zwords[1] != kXeFitqV4WireVer41) {
+                return fail("XeFITQ fail-closed: XEZ4 header '" + name + "' unsupported wire_ver");
+            }
+            res.has_zipf_lmhead = true;
+            ++xez4_headers;
+        }
+    }
+
+    const bool has_any_xefitq = meta_claims_xefitq || xev4_headers > 0 || xez4_headers > 0 || has_warped_lut;
+    if (!has_any_xefitq) {
+        if (has_legacy_packed_words) {
+            return fail("XeFITQ fail-closed: legacy scalar packed_words checkpoint is unsupported");
+        }
+        if (has_exl3_trellis) res.tag = QuantFormatTag::Exl3Mul1;
+        else if (st.num_tensors() > 0) res.tag = QuantFormatTag::Native;
+        else res.tag = QuantFormatTag::Unknown;
+        return res;
+    }
+
+    if (meta_conflicts) {
+        return fail("XeFITQ fail-closed: conflicting metadata quant_method='" + qm + "' with XeFITQ tensors");
+    }
+    if (has_legacy_packed_words) {
+        return fail("XeFITQ fail-closed: legacy scalar packed_words tensor present in XeFITQ checkpoint");
+    }
+    if (xev4_headers == 0 && xez4_headers == 0) {
+        return fail("XeFITQ fail-closed: metadata/LUT claims XeFITQ but no *.xefitq_v4*.header tensor found");
+    }
+    const uint32_t final_ver = (hdr_ver != 0) ? hdr_ver : (meta_ver != 0 ? meta_ver : kXeFitqV4WireVer41);
+    if (meta_ver != 0 && hdr_ver != 0 && meta_ver != hdr_ver) {
+        return fail("XeFITQ fail-closed: metadata wire_ver (" + std::to_string(meta_ver) +
+                    ") conflicts with tensor headers (" + std::to_string(hdr_ver) + ")");
+    }
+    res.wire_ver_u32 = final_ver;
+    res.tag = (final_ver == kXeFitqV4WireVer41) ? QuantFormatTag::XeFitqV4p1 : QuantFormatTag::XeFitqV4;
+    res.zeroslm_3600 = any_zeroslm || (final_ver == kXeFitqV4WireVer41 && !has_warped_lut);
+    return res;
+}
+
+XeFitqDetectResult detect_xefitq_format_or_throw(const SafetensorsStore& st) {
+    XeFitqDetectResult res = detect_xefitq_format(st);
+    if (!res.ok()) throw std::runtime_error(res.error);
+    return res;
 }
 
 } // namespace xe2

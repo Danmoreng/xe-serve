@@ -193,6 +193,7 @@ add_executable(xe-serve
     src/tokenizer.cpp
     src/structured_output.cpp
     src/safetensors.cpp
+    src/xefitq_v4_runtime.cpp
     src/l0_runtime.cpp
 )
 target_include_directories(xe-serve PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
@@ -449,3 +450,10 @@ foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
         target_link_libraries(${nh_gpu} PRIVATE ze_loader Threads::Threads)
     endif()
 endforeach()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_xefitq_v4_cpu.cpp")
+    add_executable(test_xefitq_v4_cpu EXCLUDE_FROM_ALL tests/test_xefitq_v4_cpu.cpp src/safetensors.cpp)
+    target_include_directories(test_xefitq_v4_cpu PRIVATE src)
+    target_compile_options(test_xefitq_v4_cpu PRIVATE -O2 -Wall -Wextra -Wuninitialized -Werror)
+    target_compile_definitions(test_xefitq_v4_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
+    target_link_libraries(test_xefitq_v4_cpu PRIVATE Threads::Threads)
+endif()

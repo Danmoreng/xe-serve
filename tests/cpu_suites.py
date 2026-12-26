@@ -201,6 +201,8 @@ SUITES = [
     cpp("test_xedraft_ar32_cpu"),
     cpp("test_xedraft_contract_cpu"),
     cpp("test_xedraft_loader_cpu"),
+    cpp("test_xefitq_v4_cpu", srcs=["src/safetensors.cpp"],
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=CPU_ONLY + PTHREAD),
     cpp("test_propose_finish_pool_cpu", opt=["-O1", "-g", "-fsanitize=thread"], flags=PTHREAD),
     # Needs the tokenizer and structured-output sources.
     cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
