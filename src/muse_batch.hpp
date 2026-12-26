@@ -389,33 +389,44 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.save_checkpoints = j.pc_active && slot_pc[(size_t)pre].max_bytes() > 0;
                         j.segment_start = j.pos;
                     }
-                    if (j.encoding()) {
-                        r.muse_vision->advance();
-                        r.muse_vision->attach_cached();
+                    // A vision turn consumes no prompt rows. Recompute the same plan on
+                    // the next turn, since other decoders may start or finish meanwhile.
+                    const int limit = model.chunk_limit();
+                    int segment_end = int(r.prompt_ids.size());
+                    int next_bp = 0;
+                    int upcoming_bp = 0;
+                    bool need_df_full = false;
+                    if (ram_cache_on) {
+                        n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
+                        next_bp = muse_next_breakpoint(j.bp, j.pos, (int)r.prompt_ids.size());
+                        if (next_bp > 0 && j.pos + n > next_bp) n = next_bp - j.pos;
+                        upcoming_bp = (j.bp.system_pos > j.pos) ? j.bp.system_pos
+                                    : (j.bp.history_think_pos > j.pos) ? j.bp.history_think_pos
+                                    : (j.bp.pre_think_pos > j.pos) ? j.bp.pre_think_pos : 0;
+                        need_df_full = (upcoming_bp > 0) && (j.pos + n > upcoming_bp - 4096);
                     } else {
-                        const int limit = model.chunk_limit();
-                        int segment_end = int(r.prompt_ids.size());
-                        int next_bp = 0;
-                        int upcoming_bp = 0;
-                        bool need_df_full = false;
-                        if (ram_cache_on) {
-                            n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
-                            next_bp = muse_next_breakpoint(j.bp, j.pos, (int)r.prompt_ids.size());
-                            if (next_bp > 0 && j.pos + n > next_bp) n = next_bp - j.pos;
-                            upcoming_bp = (j.bp.system_pos > j.pos) ? j.bp.system_pos
-                                        : (j.bp.history_think_pos > j.pos) ? j.bp.history_think_pos
-                                        : (j.bp.pre_think_pos > j.pos) ? j.bp.pre_think_pos : 0;
-                            need_df_full = (upcoming_bp > 0) && (j.pos + n > upcoming_bp - 4096);
-                        } else {
-                            const auto& ends = j.plan.ends;
-                            const auto next = upper_bound(ends.begin(), ends.end(), j.pos);
-                            segment_end = next == ends.end() ? int(r.prompt_ids.size()) : *next;
-                            next_bp = j.plan.next_checkpoint(j.pos);
-                            upcoming_bp = next_bp;
-                            n = prefill_rows(limit, j.pos - j.segment_start,
-                                             segment_end - j.pos, !decoding.empty());
-                            need_df_full = j.save_checkpoints && next_bp > 0 && j.pos + n > next_bp - 4096;
+                        const auto& ends = j.plan.ends;
+                        const auto next = upper_bound(ends.begin(), ends.end(), j.pos);
+                        segment_end = next == ends.end() ? int(r.prompt_ids.size()) : *next;
+                        next_bp = j.plan.next_checkpoint(j.pos);
+                        upcoming_bp = next_bp;
+                        n = prefill_rows(limit, j.pos - j.segment_start,
+                                         segment_end - j.pos, !decoding.empty());
+                        need_df_full = j.save_checkpoints && next_bp > 0 && j.pos + n > next_bp - 4096;
+                    }
+                    if (r.muse_vision && r.muse_vision->needs_image(j.pos + n)) {
+                        n = 0;
+                        if (!r.muse_vision->deferred.empty()) {
+                            try {
+                                r.muse_vision->prepare_next();
+                            } catch (const std::exception& e) {
+                                complete(pre, e.what());
+                                continue;
+                            }
                         }
+                        r.muse_vision->advance();
+                        if (r.muse_vision->deferred.empty()) r.muse_vision->attach_cached();
+                    } else {
                         bool did_multi_prefill = false;
                         if constexpr (HasMultiPrefill<Device>) {
                             if (!zc_pc && !lineage_pc && r.images.empty() && n < limit) {
@@ -544,6 +555,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                                 r.muse_vision ? &r.muse_vision->context : nullptr);
                         }
                         j.pos += n;
+                        if (r.muse_vision) r.muse_vision->retire_through(j.pos);
                         j.stats.prefill_tokens += n;
                         if (track_ram_tokens) {
                             j.committed_tokens.insert(j.committed_tokens.end(), ids.begin(), ids.end());
