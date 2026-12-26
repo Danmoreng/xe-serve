@@ -44,6 +44,7 @@ struct MuseGlimmerOptions {
     Dsv41EpPeer* tp_peer = nullptr;
     std::string dflash_dir; // optional path to Muse DFlash-2 assistant directory
     int dflash_k = 15;      // default K=15 (block_size=16)
+    bool dflash_int4 = false; // load-time RTN INT4 (fractional_q4 gs=256) for BF16 DFlash-2 drafters
     bool verbose = false;
     int batch_slots = 1; // opt-in single-GPU continuous batching (2..32 slots across INT4 & EXL3)
 };

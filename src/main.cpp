@@ -10555,7 +10555,7 @@ static void print_usage() {
         "                                       --max-concurrent 1 and no vision only.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
-        "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>] [--swarm-row-alloc uniform|dp]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
+        "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-int4] [--dflash-vocab-map <ids.i32|auto>] [--swarm-row-alloc uniform|dp]] (alias --dflash-model; Qwen4 MoE, Qwen3.5/3.8 hybrid, Muse Glimmer 1.5 up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
         "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; GLM-5.3 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-cpu-cold auto|on|off] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--prefix-cache-system-map 0..256] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--thinking-budget-message <text|default|none>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
@@ -11139,6 +11139,7 @@ static int run_main(int argc, char** original_argv) {
     std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head: raw int32 path, "auto", or "" (sidecar)
     int dflash_k = 7;
     bool set_dflash_k = false;
+    bool dflash_int4 = false; // --dflash-int4 / XE_MUSE_DFLASH_INT4=1 (RTN INT4 gs=256 for BF16 Muse drafters)
     std::string swarm_row_alloc_arg;  // --swarm-row-alloc uniform|dp; empty = environment/default
     std::string ngram_table_path;
     int mtp_k = 0;
@@ -11464,6 +11465,7 @@ static int run_main(int argc, char** original_argv) {
             verify_vision_ref = next_val(a, i);
         }
         else if (a == "--dflash-k") { dflash_k = parse_int(a, next_val(a, i)); set_dflash_k = true; }
+        else if (a == "--dflash-int4") dflash_int4 = true;
         else if (a == "--dflash-vocab-map") dflash_vocab_map = next_val(a, i);
         else if (a == "--swarm-row-alloc") swarm_row_alloc_arg = next_val(a, i);
         else if (a == "--draft-k") { draft_k = parse_int(a, next_val(a, i)); set_draft_k = true; }
@@ -11854,6 +11856,7 @@ static int run_main(int argc, char** original_argv) {
     if (mtp_k < 0 || mtp_k > 7) throw std::runtime_error("--mtp-k must be in 0..7");
     if (dflash_k < 1 || dflash_k > 15) throw std::runtime_error("--dflash-k must be in 1..15");
     if (set_dflash_k && !want_dflash) throw std::runtime_error("--dflash-k needs --dflash [drafter_dir]");
+    if (dflash_int4 && !want_dflash) throw std::runtime_error("--dflash-int4 needs --dflash [drafter_dir]");
     bool swarm_row_alloc_dp = false;
     if (swarm_row_alloc_arg.empty()) {
         swarm_row_alloc_dp = xe2::env_flag_on("XE_SWARM_ROW_ALLOC_DP");
@@ -12521,6 +12524,10 @@ static int run_main(int argc, char** original_argv) {
     if (want_dflash) {
         if (!qwen4_full_type && !gemma4_type && !muse_glimmer_type && model_type != "nemotron_h" && model_type != "lfm3") {
             std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE, Qwen3.5/3.8 hybrid, dense Gemma-4, Muse Glimmer 1.5, NemotronH and LFM3 (got model_type=%s)\n", model_type.c_str());
+            return 1;
+        }
+        if (dflash_int4 && !muse_glimmer_type) {
+            std::fprintf(stderr, "Error: --dflash-int4 is currently supported on Muse Glimmer 1.5 only (got model_type=%s)\n", model_type.c_str());
             return 1;
         }
         if (muse_glimmer_type) {
@@ -13804,6 +13811,7 @@ static int run_main(int argc, char** original_argv) {
         if (want_dflash && !dflash_dir.empty()) {
             po.model.dflash_dir = dflash_dir;
             po.model.dflash_k = dflash_k;
+            po.model.dflash_int4 = dflash_int4 || xe2::env_flag_on("XE_MUSE_DFLASH_INT4");
         }
         po.model.batch_slots = max_concurrent;
         xe2::MuseGlimmerPipeline pipe(model_dir, po);

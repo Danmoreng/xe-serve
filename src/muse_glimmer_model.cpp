@@ -7,6 +7,7 @@
 #include "muse_q4_strip.hpp"
 #include "muse_dflash_l2_head.hpp"
 #include "muse_dflash_w4_head.hpp"
+#include "muse_q4_pack.hpp"
 #include "muse_spec_policy.hpp"
 #include "qwen4_adaptive_k.hpp"
 #include "muse_swa_dma.hpp"
@@ -4076,6 +4077,66 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
+    MuseLinear load_muse_linear_bf16_rtn_q4(SafetensorsStore& st, SafetensorsStore::H2DStream& stream,
+                                            const std::string& base_name, int full_n, int full_k,
+                                            uint64_t& bf16_bytes_acc, uint64_t& q4_bytes_acc,
+                                            int& count_acc, double& quant_ms_acc) {
+        if ((full_k % 256) != 0 || (full_n % 16) != 0) {
+            throw std::runtime_error("MuseDFlash: --dflash-int4 requires K % 256 == 0 and N % 16 == 0 for '" +
+                                     base_name + "' (got N=" + std::to_string(full_n) +
+                                     ", K=" + std::to_string(full_k) + ")");
+        }
+        const TensorView* tv_w = find_any_tensor(st, {base_name + ".weight"});
+        if (!tv_w) {
+            throw std::runtime_error("MuseDFlash: missing BF16 weight tensor for '" + base_name + "'");
+        }
+        const size_t expected_bytes = (size_t)full_n * (size_t)full_k * sizeof(uint16_t);
+        std::vector<uint16_t> w_bf16_tmp;
+        const uint16_t* w_ptr = nullptr;
+        if (!SafetensorsStore::is_virtual(*tv_w) && tv_w->data != nullptr &&
+            (reinterpret_cast<uintptr_t>(tv_w->data) % alignof(uint16_t)) == 0 &&
+            tv_w->dtype == "BF16" && tv_w->nbytes == expected_bytes) {
+            w_ptr = reinterpret_cast<const uint16_t*>(tv_w->data);
+        } else {
+            tensor_to_bf16_host(st, stream, *tv_w, w_bf16_tmp, 0, (size_t)full_n, (size_t)full_k);
+            w_ptr = w_bf16_tmp.data();
+        }
+        bf16_bytes_acc += (uint64_t)expected_bytes;
+
+        const auto qt0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> packed;
+        std::vector<uint16_t> scale_t;
+        std::vector<uint16_t> offset_t;
+        quantize_bf16_to_fractional_q4_g256(w_ptr, full_n, full_k, packed, scale_t, offset_t);
+        quant_ms_acc += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - qt0).count();
+        w_bf16_tmp.clear();
+        w_bf16_tmp.shrink_to_fit();
+
+        MuseLinear lin;
+        lin.fmt = MuseQuantFormat::FRACTIONAL_Q4;
+        lin.K = full_k;
+        lin.N = full_n;
+        lin.w_bytes = packed.size();
+        lin.sc_bytes = scale_t.size() * sizeof(uint16_t);
+        lin.off_bytes = offset_t.size() * sizeof(uint16_t);
+        lin.weight_bytes = lin.w_bytes + lin.sc_bytes + lin.off_bytes;
+        lin.w_dev = rt->alloc_device(lin.w_bytes);
+        lin.sc_dev = rt->alloc_device(lin.sc_bytes);
+        lin.off_dev = rt->alloc_device(lin.off_bytes);
+        {
+            L0Runtime::DmaUnwindGuard guard(*rt);
+            rt->h2d(lin.w_dev, packed.data(), lin.w_bytes);      // h2d-batch-synced
+            rt->h2d(lin.sc_dev, scale_t.data(), lin.sc_bytes);   // h2d-batch-synced
+            rt->h2d(lin.off_dev, offset_t.data(), lin.off_bytes); // h2d-batch-synced
+            rt->sync();
+        }
+        weight_vram_bytes += lin.weight_bytes;
+        q4_bytes_acc += lin.weight_bytes;
+        ++count_acc;
+        return lin;
+    }
+
     void load_dflash_assistant(const std::string& draft_dir) {
         df.cfg = MuseDFlashConfig::from_dir(draft_dir, &cfg);
         if (slots > 1 && (df.cfg.block_size != 16 ||
@@ -4129,6 +4190,29 @@ struct MuseGlimmerModel::Impl {
         const int Hkv = df.cfg.num_key_value_heads;
         const int HD = df.cfg.head_dim;
         const int conv_out = 2 * df.cfg.conv_kernel_size * (D / df.cfg.conv_group_size);
+        const bool quantize_bf16 = opt.dflash_int4 && (opt.tp_size == 1) && (df.cfg.quant_format == MuseQuantFormat::BF16);
+        if (opt.dflash_int4 && opt.tp_size > 1 && df.cfg.quant_format == MuseQuantFormat::BF16) {
+            std::fprintf(stderr,
+                         "[MuseDFlash] --dflash-int4 is single-GPU only (tp_size=%d); keeping BF16 drafter weights\n",
+                         opt.tp_size);
+        }
+        uint64_t df_rtn_bf16_bytes = 0;
+        uint64_t df_rtn_q4_bytes = 0;
+        int df_rtn_count = 0;
+        double df_rtn_quant_ms = 0.0;
+        const auto df_rtn_t0 = std::chrono::steady_clock::now();
+        auto load_df_heavy = [&](const std::string& base, int full_n, int full_k,
+                                 int n_off = 0, int n_len = -1, int k_off = 0, int k_len = -1) -> MuseLinear {
+            if (n_len < 0) n_len = full_n;
+            if (k_len < 0) k_len = full_k;
+            if (quantize_bf16) {
+                return load_muse_linear_bf16_rtn_q4(st, stream, base, full_n, full_k,
+                                                    df_rtn_bf16_bytes, df_rtn_q4_bytes,
+                                                    df_rtn_count, df_rtn_quant_ms);
+            }
+            return load_muse_linear(*rt, st, stream, base, df.cfg.quant_format,
+                                    full_n, full_k, n_off, n_len, k_off, k_len, weight_vram_bytes, df_ec);
+        };
 
         const std::string lpfx = st.has("model.layers.0.input_layernorm.weight") ? "model.layers." : "layers.";
         bool all_sep_qkv = true;
@@ -4154,8 +4238,7 @@ struct MuseGlimmerModel::Impl {
         const int df_i_off  = can_df_tp ? (opt.tp_rank * df.inter_local)    : 0;
 
         const std::string fc_base = resolve_base({"fc", "model.fc", "encoder.fc"});
-        df.fc = load_muse_linear(*rt, st, stream, fc_base, df.cfg.quant_format,
-                                 D, n_taps * D, 0, D, 0, n_taps * D, weight_vram_bytes, df_ec);
+        df.fc = load_df_heavy(fc_base, D, n_taps * D);
         tile_q4_linears({&df.fc});
 
         const TensorView* tv_hn = find_any_tensor(st, {"hidden_norm.weight", "model.hidden_norm.weight", "encoder.output_norm_enc.weight"});
@@ -4204,26 +4287,18 @@ struct MuseGlimmerModel::Impl {
             if (st.has(lp + "self_attn.q_proj.weight") || st.has(lp + "self_attn.q_proj.weight_packed") ||
                 st.has(lp + "self_attn.q_proj.trellis") || st.has(lp + "self_attn.q_proj.qweight")) {
                 dl.fused_qkv = false;
-                dl.q_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.q_proj", df.cfg.quant_format,
-                                             Hq * HD, D, df_q_off, df.hq_local * HD, 0, D, weight_vram_bytes, df_ec);
-                dl.k_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.k_proj", df.cfg.quant_format,
-                                             Hkv * HD, D, df_kv_off, df.hkv_local * HD, 0, D, weight_vram_bytes, df_ec);
-                dl.v_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.v_proj", df.cfg.quant_format,
-                                             Hkv * HD, D, df_kv_off, df.hkv_local * HD, 0, D, weight_vram_bytes, df_ec);
+                dl.q_proj = load_df_heavy(lp + "self_attn.q_proj", Hq * HD, D, df_q_off, df.hq_local * HD, 0, D);
+                dl.k_proj = load_df_heavy(lp + "self_attn.k_proj", Hkv * HD, D, df_kv_off, df.hkv_local * HD, 0, D);
+                dl.v_proj = load_df_heavy(lp + "self_attn.v_proj", Hkv * HD, D, df_kv_off, df.hkv_local * HD, 0, D);
             } else {
                 dl.fused_qkv = true;
-                dl.qkv_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.qkv_proj", df.cfg.quant_format,
-                                               (Hq + 2 * Hkv) * HD, D, 0, (Hq + 2 * Hkv) * HD, 0, D, weight_vram_bytes, df_ec);
+                dl.qkv_proj = load_df_heavy(lp + "self_attn.qkv_proj", (Hq + 2 * Hkv) * HD, D);
             }
-            dl.o_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.o_proj", df.cfg.quant_format,
-                                         D, Hq * HD, 0, D, df_q_off, df.hq_local * HD, weight_vram_bytes, df_ec);
-            dl.mlp_gate = load_muse_linear(*rt, st, stream, lp + "mlp.gate_proj", df.cfg.quant_format,
-                                           I, D, df_i_off, df.inter_local, 0, D, weight_vram_bytes, df_ec);
-            dl.mlp_up   = load_muse_linear(*rt, st, stream, lp + "mlp.up_proj", df.cfg.quant_format,
-                                           I, D, df_i_off, df.inter_local, 0, D, weight_vram_bytes, df_ec);
+            dl.o_proj = load_df_heavy(lp + "self_attn.o_proj", D, Hq * HD, 0, D, df_q_off, df.hq_local * HD);
+            dl.mlp_gate = load_df_heavy(lp + "mlp.gate_proj", I, D, df_i_off, df.inter_local, 0, D);
+            dl.mlp_up   = load_df_heavy(lp + "mlp.up_proj", I, D, df_i_off, df.inter_local, 0, D);
             dl.fused_mlp_gu = try_fuse_mlp_gu_linear(*rt, dl.mlp_gate, dl.mlp_up, dl.mlp_gu);
-            dl.mlp_down = load_muse_linear(*rt, st, stream, lp + "mlp.down_proj", df.cfg.quant_format,
-                                           D, I, 0, D, df_i_off, df.inter_local, weight_vram_bytes, df_ec);
+            dl.mlp_down = load_df_heavy(lp + "mlp.down_proj", D, I, 0, D, df_i_off, df.inter_local);
             tile_q4_linears({&dl.q_proj, &dl.k_proj, &dl.v_proj, &dl.qkv_proj, &dl.o_proj,
                              &dl.mlp_gate, &dl.mlp_up, &dl.mlp_gu, &dl.mlp_down});
 
@@ -4242,6 +4317,20 @@ struct MuseGlimmerModel::Impl {
                                      : "candidate_selector.";
         df.sel_hidden_proj = load_muse_linear(*rt, st, stream, spfx + "hidden_projection", df.cfg.quant_format,
                                               df.cfg.selector_rank, D, 0, df.cfg.selector_rank, 0, D, weight_vram_bytes, df_ec);
+        if (quantize_bf16) {
+            df.cfg.quant_format = MuseQuantFormat::FRACTIONAL_Q4;
+            df.cfg.weight_group_size = 256;
+            const double rtn_ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - df_rtn_t0).count();
+            const double inv_gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr,
+                         "[MuseDFlash] --dflash-int4: quantized %d BF16 matrices to fractional_q4 gs=256 (%.2f GiB -> %.2f GiB, saved %.2f GiB, quant=%.0f ms, total=%.0f ms)\n",
+                         df_rtn_count,
+                         (double)df_rtn_bf16_bytes * inv_gib,
+                         (double)df_rtn_q4_bytes * inv_gib,
+                         (double)(df_rtn_bf16_bytes - df_rtn_q4_bytes) * inv_gib,
+                         df_rtn_quant_ms, rtn_ms);
+        }
 
         // Keep predecessor/successor codebooks in host RAM (saves ~207 MiB VRAM; rank 0 only on TP=2).
         if (opt.tp_rank == 0) {
