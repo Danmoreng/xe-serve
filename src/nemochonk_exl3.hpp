@@ -368,10 +368,17 @@ inline void nc_xefitq_validate_header(const XeFitqV4Header& hdr, const std::stri
 }
 
 inline std::string nc_xefitq_find_header_key(const SafetensorsStore& st, const std::string& base) {
-    const std::string k41 = base + ".xefitq_v4p1.header";
-    if (st.has(k41)) return k41;
-    const std::string k40 = base + ".xefitq_v4.header";
-    if (st.has(k40)) return k40;
+    static constexpr const char* kSuffixes[] = {
+        ".kroq_v1.header",
+        ".kroq.header",
+        ".xefitq_v4p1.header",
+        ".xefitq_v4.header",
+        ".xefitq.header",
+    };
+    for (const char* suf : kSuffixes) {
+        const std::string key = base + suf;
+        if (st.has(key)) return key;
+    }
     return {};
 }
 

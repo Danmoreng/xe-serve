@@ -2070,12 +2070,12 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
 
 void Qwen3HybridEngine::load_xefitq_weights(const std::string& model_dir) {
     if (!xefitq_) throw std::runtime_error("Fail-closed: load_xefitq_weights without XeFitqState");
-    xebit_tier_ = xefitq_->is_v4p1 ? "XeFITQ-v4.1" : "XeFITQ-v4.0";
+    xebit_tier_ = xefitq_->is_v4p1 ? "KroQ" : "KroQ (v4.0)";
 
     SafetensorsStore st;
     st.open_dir(model_dir);
     const std::string pfx = (st.has("model.language_model.embed_tokens.weight") ||
-                             st.has("model.language_model.embed_tokens.xez4.header"))
+                             !find_kroq_zipf_header_key(st, "model.language_model.embed_tokens").empty())
                             ? "model.language_model"
                             : "model";
     const int H = cfg_.hidden_size;

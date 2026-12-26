@@ -162,31 +162,28 @@ struct Lfm3XeFitqZipfRuntime {
     }
 
     static std::string find_zipf_header(const SafetensorsStore& st, const std::string& prefix) {
-        const std::string k = prefix + ".xefitq_v4p1_zipf.header";
-        return st.has(k) ? k : std::string{};
+        return find_kroq_zipf_header_key(st, prefix);
     }
 
-    // Loads XEZ4 Zipf tied embed_tokens onto GPU and optionally reconstructs BF16 rows for tied lm_head.
+    // Loads KRZ1/XEZ4 Zipf tied embed_tokens onto GPU and optionally reconstructs BF16 rows for tied lm_head.
     void load(L0Runtime& rt, const SafetensorsStore& st, const std::string& prefix,
               int expect_vocab, int expect_hidden, std::vector<uint16_t>* out_lmhead_bf16) {
         const std::string hdr_key = find_zipf_header(st, prefix);
         if (hdr_key.empty()) {
-            throw std::runtime_error("LFM3 XEZ4: missing header for '" + prefix + "'");
+            throw std::runtime_error("LFM3 KroQ Zipf: missing header for '" + prefix + "'");
         }
         const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
-        std::array<uint32_t, kXez4HeaderWords> raw_hdr{};
         const TensorView& tv_hdr = st.get(hdr_key);
-        if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t)) {
-            throw std::runtime_error("LFM3 XEZ4: truncated header '" + hdr_key + "'");
+        if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t) || (tv_hdr.nbytes % sizeof(uint32_t)) != 0u) {
+            throw std::runtime_error("LFM3 KroQ Zipf: truncated header '" + hdr_key + "'");
         }
         std::vector<uint32_t> tmp_hdr(tv_hdr.nbytes / sizeof(uint32_t));
         st.read_tensor(tv_hdr, tmp_hdr.data());
-        std::copy_n(tmp_hdr.begin(), kXez4HeaderWords, raw_hdr.begin());
 
         XeFitqZipfHeader zh{};
         std::string err;
-        if (!parse_xefitq_zipf_header(raw_hdr, zh, &err)) {
-            throw std::runtime_error("LFM3 XEZ4 invalid header: " + err);
+        if (!parse_xefitq_zipf_header(tmp_hdr.data(), tmp_hdr.size(), zh, &err)) {
+            throw std::runtime_error("LFM3 KroQ Zipf invalid header: " + err);
         }
         if ((int)zh.vocab_size != expect_vocab || (int)zh.hidden_size != expect_hidden) {
             throw std::runtime_error("LFM3 XEZ4 vocab/hidden dimension mismatch");
@@ -525,12 +522,15 @@ Lfm3Engine::Lfm3Engine(L0Runtime& l0, const std::string& kernel_dir,
     alloc_scratch_and_kv();
     if (!draft_dir.empty()) drafter_ = std::make_unique<Lfm3DFlash2Drafter>(*this, kernel_dir, draft_dir);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    const char* fmt_tag = xefitq_
-        ? ((xefitq_->core.info.detect.tag == QuantFormatTag::XeFitqV4p1) ? "XeFITQ-v4.1" : "XeFITQ-v4.0")
-        : "BF16";
+    const std::string fmt_tag = xefitq_
+        ? quant_format_display_name(xefitq_->core.info.detect)
+        : std::string("BF16");
+    const std::string zipf_tag = (xefitq_ && xefitq_->zipf.loaded)
+        ? (std::string("+") + xefitq_->zipf.gpu.index.hdr.magic_name())
+        : std::string();
     std::printf("[lfm3] Loaded %d layers (%s%s, H=%d, I=%d, Hq=%d, Hkv=%d, V=%d, max_seq=%d, graph=%d) in %.1f ms | GPU alloc: %.2f GiB\n",
-                cfg_.num_layers, fmt_tag,
-                (xefitq_ && xefitq_->zipf.loaded) ? "+XEZ4" : "",
+                cfg_.num_layers, fmt_tag.c_str(),
+                zipf_tag.c_str(),
                 cfg_.hidden_size, cfg_.intermediate_size, cfg_.num_heads, cfg_.num_kv_heads,
                 cfg_.vocab_size, max_seq_, use_graph_replay_ ? 1 : 0, ms,
                 l0_.alloc_device_bytes_ / 1073741824.0);

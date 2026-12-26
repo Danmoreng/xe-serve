@@ -146,10 +146,12 @@ Glm5NextConfig Glm5NextConfig::from_json_text(const std::string& json_text) {
         const JsonVal& q = root.at("quantization_config");
         c.quant_method = q.has("quant_method") ? q.at("quant_method").as_str() : "";
         const std::string qfmt = q.has("format") ? q.at("format").as_str() : "";
-        if (c.quant_method == "xefitq" || c.quant_method == "xefitq_v4" || c.quant_method == "xefitq_v4p1" ||
+        if (c.quant_method == "kroq" || c.quant_method == "kroq_v1" || c.quant_method == "kroq_v1.0" ||
+            c.quant_method == "xefitq" || c.quant_method == "xefitq_v4" || c.quant_method == "xefitq_v4p1" ||
+            qfmt == "kroq" || qfmt == "kroq_v1" || qfmt == "kroq_wire_v1" ||
             qfmt == "xefitq_v4" || qfmt == "xefitq_v4p1") {
             c.quant = Glm5QuantKind::XeFitqV4;
-            c.xefitq_wire_ver = q.has("wire_ver") ? q.at("wire_ver").as_str() : "4.1";
+            c.xefitq_wire_ver = q.has("wire_ver") ? q.at("wire_ver").as_str() : "1";
             if (q.has("bpw_n16")) {
                 c.xefitq_bpw_n16 = static_cast<uint32_t>(q.at("bpw_n16").req_int("quantization_config.bpw_n16"));
             } else if (q.has("avg_bits")) {
@@ -355,7 +357,9 @@ void expect_exl3_linear(const SchemaLookup& lookup, Glm5SchemaReport& report, co
 void expect_xefitq_linear(const SchemaLookup& lookup, Glm5SchemaReport& report, const std::string& base,
                           int64_t N, int64_t K) {
     std::string stem;
-    if (lookup.find(base + ".xefitq_v4p1.header")) stem = base + ".xefitq_v4p1";
+    if (lookup.find(base + ".kroq_v1.header")) stem = base + ".kroq_v1";
+    else if (lookup.find(base + ".kroq.header")) stem = base + ".kroq";
+    else if (lookup.find(base + ".xefitq_v4p1.header")) stem = base + ".xefitq_v4p1";
     else if (lookup.find(base + ".xefitq_v4.header")) stem = base + ".xefitq_v4";
     if (stem.empty()) {
         expect_tensor(lookup, report, base + ".weight", "BF16", {N, K});
@@ -363,9 +367,11 @@ void expect_xefitq_linear(const SchemaLookup& lookup, Glm5SchemaReport& report, 
         return;
     }
     expect_tensor(lookup, report, stem + ".header", "U32", {static_cast<int64_t>(kXeFitqV4HeaderWords)});
-    const Glm5TensorInfo* payload = lookup.find(stem + ".payload");
+    const Glm5TensorInfo* payload = lookup.find(stem + ".stream");
+    if (!payload) payload = lookup.find(stem + ".packed");
+    if (!payload) payload = lookup.find(stem + ".payload");
     if (!payload) payload = lookup.find(stem + ".trellis");
-    if (!payload) fail("missing tensor '" + stem + ".payload'");
+    if (!payload) fail("missing tensor '" + stem + ".stream/.payload'");
     if (payload->nbytes == 0) fail("tensor '" + payload->name + "' must be non-empty");
     ++report.required_tensors;
     report.required_bytes += payload->nbytes;
@@ -556,7 +562,9 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
             expect_tensor(lookup, report, lp + "hc_" + hc + "_scale", "F32", {3});
             expect_tensor(lookup, report, lp + "hc_" + hc + "_fn", exl3 ? "F32" : "BF16", {hc_rows, cfg.hc_mult * H});
         }
-        const bool fused_kda = exl3 || (xefitq && (lookup.find(lp + "self_attn.qkv_proj.xefitq_v4p1.header") != nullptr ||
+        const bool fused_kda = exl3 || (xefitq && (lookup.find(lp + "self_attn.qkv_proj.kroq_v1.header") != nullptr ||
+                                                   lookup.find(lp + "self_attn.qkv_proj.kroq.header") != nullptr ||
+                                                   lookup.find(lp + "self_attn.qkv_proj.xefitq_v4p1.header") != nullptr ||
                                                    lookup.find(lp + "self_attn.qkv_proj.xefitq_v4.header") != nullptr));
         validate_attention(layer, lp, fused_kda);
         validate_mlp(cfg.is_sparse_mlp(layer), lp);

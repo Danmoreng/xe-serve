@@ -657,24 +657,25 @@ struct Gemma4XeFitqSlot {
 
 std::vector<uint16_t> decode_gemma4_zipf_bf16(const SafetensorsStore& st, const std::string& prefix,
                                               int expect_vocab, int expect_hidden) {
-    const std::string hdr_key = prefix + ".xefitq_v4p1_zipf.header";
+    const std::string hdr_key = find_kroq_zipf_header_key(st, prefix);
+    if (hdr_key.empty()) {
+        throw std::runtime_error("Gemma-4 KroQ Zipf: missing header for '" + prefix + "'");
+    }
     const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
-    std::array<uint32_t, kXez4HeaderWords> raw_hdr{};
     const TensorView& tv_hdr = st.get(hdr_key);
-    if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t)) {
-        throw std::runtime_error("Gemma-4 XEZ4: truncated header '" + hdr_key + "'");
+    if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t) || (tv_hdr.nbytes % sizeof(uint32_t)) != 0u) {
+        throw std::runtime_error("Gemma-4 KroQ Zipf: truncated header '" + hdr_key + "'");
     }
     std::vector<uint32_t> tmp_hdr(tv_hdr.nbytes / sizeof(uint32_t));
     st.read_tensor(tv_hdr, tmp_hdr.data());
-    std::copy_n(tmp_hdr.begin(), kXez4HeaderWords, raw_hdr.begin());
 
     XeFitqZipfHeader zh{};
     std::string err;
-    if (!parse_xefitq_zipf_header(raw_hdr, zh, &err)) {
-        throw std::runtime_error("Gemma-4 XEZ4 invalid header: " + err);
+    if (!parse_xefitq_zipf_header(tmp_hdr.data(), tmp_hdr.size(), zh, &err)) {
+        throw std::runtime_error("Gemma-4 KroQ Zipf invalid header: " + err);
     }
     if ((int)zh.vocab_size != expect_vocab || (int)zh.hidden_size != expect_hidden) {
-        throw std::runtime_error("Gemma-4 XEZ4 vocab/hidden dimension mismatch");
+        throw std::runtime_error("Gemma-4 KroQ Zipf vocab/hidden dimension mismatch");
     }
 
     auto read_u16 = [&](const std::string& k) {
@@ -983,7 +984,7 @@ Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const char* quant_tag = xefitq_
-        ? (xefitq_->is_v4p1 ? " [XeFITQ v4.1]" : " [XeFITQ v4.0]")
+        ? (xefitq_->is_v4p1 ? " [KroQ]" : " [KroQ v4.0]")
         : (is_exl3_ ? " [EXL3 mul1]" : "");
     std::printf("[xe2-serve] %s%s loaded in %.2f s | VRAM allocated: %.2f GiB / %.2f GiB (max_seq=%d, slots=%d, chunk=%d)\n",
                 gemma4_model_label(cfg_).c_str(), quant_tag, ms / 1000.0,
@@ -1562,11 +1563,11 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         st.open_dir(model_dir);
 
         const std::string pfx = (st.has("model.language_model.embed_tokens.weight") ||
-                                 st.has("model.language_model.embed_tokens.xefitq_v4p1_zipf.header"))
+                                 !find_kroq_zipf_header_key(st, "model.language_model.embed_tokens").empty())
                                     ? "model.language_model"
                                     : "model";
         const size_t emb_elems = (size_t)cfg_.vocab_size * (size_t)cfg_.hidden_size;
-        if (st.has(pfx + ".embed_tokens.xefitq_v4p1_zipf.header")) {
+        if (!find_kroq_zipf_header_key(st, pfx + ".embed_tokens").empty()) {
             const auto emb_bf16 = decode_gemma4_zipf_bf16(st, pfx + ".embed_tokens",
                                                           cfg_.vocab_size, cfg_.hidden_size);
             embed_tokens_ = l0_.alloc_device(emb_elems * sizeof(uint16_t), 64);

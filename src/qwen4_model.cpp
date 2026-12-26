@@ -3390,9 +3390,9 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
     }
     xefitq_ = std::move(xf);
     if (tp_rank_ == 0 && layer_begin_ == 0) {
-        std::fprintf(stderr, "[Qwen4-XeFITQ] XeFITQ v4.%u active (zipf=%d, zeroslm=%d, prefill-dtype=%s)\n",
-                     det.wire_ver_u32 % 10u, det.has_zipf_lmhead ? 1 : 0, det.zeroslm_3600 ? 1 : 0,
-                     exl3_prefill_dtype_name(xefitq_->prefill_dtype));
+        std::fprintf(stderr, "[Qwen4-KroQ] %s active (zipf=%d, zeroslm=%d, prefill-dtype=%s)\n",
+                     quant_format_display_name(det), det.has_zipf_lmhead ? 1 : 0,
+                     det.zeroslm_3600 ? 1 : 0, exl3_prefill_dtype_name(xefitq_->prefill_dtype));
     }
 }
 

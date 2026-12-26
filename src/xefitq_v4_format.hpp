@@ -15,17 +15,38 @@
 
 namespace xe2 {
 
-// Normative XeFITQ v4.0 / v4.1 wire constants (SPEC_v4 Rev 2.3).
-inline constexpr uint32_t kXeFitqV4MagicXev4 = 0x58455634u; // "XEV4"
-inline constexpr uint32_t kXeFitqV4MagicXez4 = 0x58455A34u; // "XEZ4"
-inline constexpr uint32_t kXeFitqV4MagicXftq = 0x58465451u; // "XFTQ"
-inline constexpr uint32_t kXeFitqV4HeaderWords = 12u;
-inline constexpr uint32_t kXeFitqV4WireVer40Raw = 4u;
-inline constexpr uint32_t kXeFitqV4WireVer40 = 40u;
-inline constexpr uint32_t kXeFitqV4WireVer41 = 41u;
-inline constexpr int      kXeFitqV4TileLen = 256;
-inline constexpr int      kXeFitqV4Had16 = 16;
-inline constexpr int      kXeFitqV4Had128 = 128;
+// Canonical KroQ v1.0 wire constants (KRQ1 / KRZ1, little-endian FourCC)
+// plus legacy XeFITQ v4.0 / v4.1 compatibility magics (XEV4 / XEZ4).
+inline constexpr uint32_t kKroqMagicKrq1          = 0x3151524Bu; // "KRQ1" LE (canonical linear)
+inline constexpr uint32_t kKroqMagicKrz1          = 0x315A524Bu; // "KRZ1" LE (canonical Zipf vocab/lm_head)
+inline constexpr uint32_t kKroqWireVer1           = 1u;
+inline constexpr uint32_t kKroqForbiddenMagic4Vex = 0x34564558u; // "4VEX" (explicitly rejected fail-closed)
+inline constexpr uint32_t kXeFitqV4MagicXev4      = 0x58455634u; // "XEV4" (legacy linear compat)
+inline constexpr uint32_t kXeFitqV4MagicXez4      = 0x58455A34u; // "XEZ4" (legacy Zipf compat)
+inline constexpr uint32_t kXeFitqV4MagicXftq      = 0x58465451u; // "XFTQ"
+inline constexpr uint32_t kXeFitqV4HeaderWords    = 12u;
+inline constexpr uint32_t kXeFitqV4WireVer40Raw   = 4u;
+inline constexpr uint32_t kXeFitqV4WireVer40      = 40u;
+inline constexpr uint32_t kXeFitqV4WireVer41      = 41u;
+inline constexpr int      kXeFitqV4TileLen        = 256;
+inline constexpr int      kXeFitqV4Had16          = 16;
+inline constexpr int      kXeFitqV4Had128         = 128;
+
+inline constexpr bool is_kroq_linear_magic(uint32_t magic) noexcept {
+    return magic == kKroqMagicKrq1 || magic == kXeFitqV4MagicXev4;
+}
+
+inline constexpr bool is_kroq_zipf_magic(uint32_t magic) noexcept {
+    return magic == kKroqMagicKrz1 || magic == kXeFitqV4MagicXez4;
+}
+
+inline constexpr const char* kroq_magic_name(uint32_t magic) noexcept {
+    if (magic == kKroqMagicKrq1) return "KRQ1";
+    if (magic == kKroqMagicKrz1) return "KRZ1";
+    if (magic == kXeFitqV4MagicXev4) return "XEV4";
+    if (magic == kXeFitqV4MagicXez4) return "XEZ4";
+    return "unknown";
+}
 
 inline constexpr uint32_t kXeFitqV4MinN16 = 24u;        // 1.500 bpw
 inline constexpr uint32_t kXeFitqV4MaxN16 = 96u;        // 6.000 bpw
@@ -49,13 +70,15 @@ inline constexpr float    kXeFitqV4Fp32MagicBias = 12582912.0f; // 0x4B400000 = 
 inline constexpr float    kXeFitqV4InvSqrt16 = 0.25f;
 inline constexpr float    kXeFitqV4InvSqrt128 = 0.08838834764831845f;
 
-// XEV4 header flag bits.
-inline constexpr uint32_t kXeFitqV4FlagUsedFp16Sq = (1u << 0);
-inline constexpr uint32_t kXeFitqV4FlagHasSRow    = (1u << 1);
-inline constexpr uint32_t kXeFitqV4FlagHasDeadRow = (1u << 2);
-inline constexpr uint32_t kXeFitqV4FlagUseH128Out = (1u << 3);
-inline constexpr uint32_t kXeFitqV4FlagHasGScale  = (1u << 4);
-inline constexpr uint32_t kXeFitqV4FlagZeroSlm3600 = (1u << 5);
+// KRQ1 / XEV4 header flag bits.
+inline constexpr uint32_t kXeFitqV4FlagUsedFp16Sq    = (1u << 0);
+inline constexpr uint32_t kXeFitqV4FlagHasSRow       = (1u << 1);
+inline constexpr uint32_t kXeFitqV4FlagHasDeadRow    = (1u << 2);
+inline constexpr uint32_t kXeFitqV4FlagUseH128Out    = (1u << 3);
+inline constexpr uint32_t kXeFitqV4FlagHasGScale     = (1u << 4);
+inline constexpr uint32_t kXeFitqV4FlagZeroSlm3600   = (1u << 5);
+inline constexpr uint32_t kXeFitqV4FlagZeroSlm3600V1 = (1u << 6);  // KroQ v1.0 exporter zero-SLM bit
+inline constexpr uint32_t kXeFitqV4FlagSuhIsFp16     = (1u << 10); // Exact FP16 su_eff input scales
 
 enum class XeFitqV4Codebook : uint8_t {
     Exl3_3InstLegacy = 0,
@@ -71,24 +94,24 @@ enum class XeFitqV4HMode : int {
 };
 
 struct XeFitqV4EnvFlags {
-    bool no_fuse = false;        // XE_XEFITQ_NO_FUSE=1
-    bool no_verify_xmx = false;  // XE_XEFITQ_NO_VERIFY_XMX=1
-    bool prefill_fp16 = false;   // XE_XEFITQ_PREFILL_FP16=1
-    bool lora_no_double = false; // XE_XEFITQ_LORA_NO_DOUBLE=1
+    bool no_fuse = false;        // XE_KROQ_NO_FUSE=1 / XE_XEFITQ_NO_FUSE=1
+    bool no_verify_xmx = false;  // XE_KROQ_NO_VERIFY_XMX=1 / XE_XEFITQ_NO_VERIFY_XMX=1
+    bool prefill_fp16 = false;   // XE_KROQ_PREFILL_FP16=1 / XE_XEFITQ_PREFILL_FP16=1
+    bool lora_no_double = false; // XE_KROQ_LORA_NO_DOUBLE=1 / XE_XEFITQ_LORA_NO_DOUBLE=1
 };
 
 inline XeFitqV4EnvFlags read_xefitq_v4_env_flags() {
     XeFitqV4EnvFlags f;
-    f.no_fuse        = env_flag_on("XE_XEFITQ_NO_FUSE");
-    f.no_verify_xmx  = env_flag_on("XE_XEFITQ_NO_VERIFY_XMX");
-    f.prefill_fp16   = env_flag_on("XE_XEFITQ_PREFILL_FP16");
-    f.lora_no_double = env_flag_on("XE_XEFITQ_LORA_NO_DOUBLE");
+    f.no_fuse        = env_flag_on("XE_KROQ_NO_FUSE")        || env_flag_on("XE_XEFITQ_NO_FUSE");
+    f.no_verify_xmx  = env_flag_on("XE_KROQ_NO_VERIFY_XMX")  || env_flag_on("XE_XEFITQ_NO_VERIFY_XMX");
+    f.prefill_fp16   = env_flag_on("XE_KROQ_PREFILL_FP16")   || env_flag_on("XE_XEFITQ_PREFILL_FP16");
+    f.lora_no_double = env_flag_on("XE_KROQ_LORA_NO_DOUBLE") || env_flag_on("XE_XEFITQ_LORA_NO_DOUBLE");
     return f;
 }
 
 struct XeFitqV4Header {
     uint32_t magic = 0;
-    uint32_t wire_ver_raw = 0;   // 4, 40, or 41 on disk
+    uint32_t wire_ver_raw = 0;   // 1 (KRQ1), or 4 / 40 / 41 on disk
     uint32_t wire_ver_u32 = 0;   // normalized: 40 or 41
     uint32_t n_out = 0;
     uint32_t k_in = 0;
@@ -96,7 +119,7 @@ struct XeFitqV4Header {
     uint32_t k_pad = 0;
     uint32_t state_bits = 16;    // 16 or 18
     uint32_t ka = 0;             // floor(n16 / 16)
-    uint32_t frac = 0;           // 0..1 (v4.0) or p_extra in 0..15 (v4.1)
+    uint32_t frac = 0;           // 0..1 (v4.0) or p_extra in 0..15 (KRQ1 / v4.1)
     uint32_t flags = 0;
     uint32_t words_per_tile = 0; // n16 in [24, 96]
     uint32_t n_tiles = 0;
@@ -105,12 +128,17 @@ struct XeFitqV4Header {
     uint16_t mask16 = 0;         // Bresenham 16-step bitmask
     XeFitqV4Codebook codebook = XeFitqV4Codebook::XeTrellisV4B16;
 
+    bool is_canonical_kroq() const noexcept { return magic == kKroqMagicKrq1; }
+    const char* magic_name() const noexcept { return kroq_magic_name(magic); }
     bool used_fp16_sq() const noexcept { return (flags & kXeFitqV4FlagUsedFp16Sq) != 0u; }
+    bool suh_is_fp16() const noexcept  { return (flags & (kXeFitqV4FlagUsedFp16Sq | kXeFitqV4FlagSuhIsFp16)) != 0u; }
     bool has_s_row() const noexcept    { return (flags & kXeFitqV4FlagHasSRow) != 0u; }
     bool has_dead_row() const noexcept { return (flags & kXeFitqV4FlagHasDeadRow) != 0u; }
     bool use_h128_out() const noexcept { return (flags & kXeFitqV4FlagUseH128Out) != 0u; }
     bool has_g_scale() const noexcept  { return (flags & kXeFitqV4FlagHasGScale) != 0u; }
-    bool zeroslm_3600() const noexcept { return (flags & kXeFitqV4FlagZeroSlm3600) != 0u; }
+    bool zeroslm_3600() const noexcept {
+        return (flags & (kXeFitqV4FlagZeroSlm3600 | kXeFitqV4FlagZeroSlm3600V1)) != 0u;
+    }
     double bpw() const noexcept        { return static_cast<double>(n16) / 16.0; }
     size_t payload_bytes() const noexcept { return static_cast<size_t>(n_tiles) * words_per_tile * 2u; }
 };
@@ -151,7 +179,7 @@ inline constexpr int xefitq_v4_end_bit_at_n16(uint32_t n16, int t) noexcept {
     return static_cast<int>(static_cast<uint32_t>(t + 1) * ka + extra);
 }
 
-// XFTQ 1-byte header bijection (SPEC_v4 §2.2): 4 x 64 = 256 lossless pairs for n16 in [24, 87].
+// 1-byte wire descriptor bijection: 4 x 64 = 256 lossless pairs for n16 in [24, 87].
 inline bool xefitq_v4_encode_xftq_byte(XeFitqV4Codebook cb, uint32_t n16, uint8_t& out) noexcept {
     const uint32_t cid = static_cast<uint32_t>(cb);
     if (cid > 3u || n16 < kXeFitqV4MinN16 || n16 > kXeFitqV4InlineMaxN16) return false;
@@ -169,7 +197,18 @@ inline bool xefitq_v4_decode_xftq_byte(uint8_t byte, XeFitqV4Codebook& out_cb, u
     return !(out_cb == XeFitqV4Codebook::XePairV4 && n16 > kXeFitqV4PairMaxN16);
 }
 
-// Pack/unpack hdr[9] upper bits [25:24]=codebook_id and [23:16]=n16-24 (or 0xFF sentinel for 88..96).
+// Canonical KRQ1 flags packing: hdr[9] bits [23:16] = 1-byte descriptor (or 0xFF sentinel for 88..96).
+inline uint32_t kroq_pack_v1_flags(uint32_t low_flags, XeFitqV4Codebook cb, uint32_t n16) noexcept {
+    uint8_t desc = static_cast<uint8_t>(kXeFitqV4SentinelN16);
+    if (n16 <= kXeFitqV4InlineMaxN16) {
+        if (!xefitq_v4_encode_xftq_byte(cb, n16, desc)) {
+            desc = static_cast<uint8_t>((static_cast<uint32_t>(cb) & 0x3u) | ((n16 - kXeFitqV4MinN16) << 2));
+        }
+    }
+    return (low_flags & 0xFFFFu) | (static_cast<uint32_t>(desc) << 16);
+}
+
+// Legacy XEV4 v4.1 flags packing: bits [25:24]=codebook_id and [23:16]=n16-24 (or 0xFF sentinel for 88..96).
 inline uint32_t xefitq_v4_pack_v41_flags(uint32_t low_flags, XeFitqV4Codebook cb, uint32_t n16) noexcept {
     const uint32_t enc = (n16 <= kXeFitqV4InlineMaxN16) ? (n16 - kXeFitqV4MinN16) : kXeFitqV4SentinelN16;
     return (low_flags & 0xFFFFu) | ((enc & 0xFFu) << 16) | ((static_cast<uint32_t>(cb) & 0x3u) << 24);
@@ -181,54 +220,90 @@ inline bool parse_xefitq_v4_header(std::span<const uint32_t> raw, XeFitqV4Header
         if (err) *err = msg;
         return false;
     };
-    if (raw.size() < kXeFitqV4HeaderWords) return fail("XEV4 header truncated (<12 uint32 words)");
-    if (raw[0] != kXeFitqV4MagicXev4) return fail("XEV4 header bad magic");
+    if (raw.size() < kXeFitqV4HeaderWords) return fail("KroQ header truncated (<12 uint32 words)");
+    if (raw[0] == kKroqForbiddenMagic4Vex) {
+        return fail("KroQ header forbidden magic 0x34564558 ('4VEX'); expected KRQ1 or legacy XEV4");
+    }
+    if (!is_kroq_linear_magic(raw[0])) {
+        return fail("KroQ header bad magic (expected KRQ1 or legacy XEV4)");
+    }
+    const bool is_krq1 = (raw[0] == kKroqMagicKrq1);
     uint32_t wver = 0u;
-    if (raw[1] == kXeFitqV4WireVer40Raw || raw[1] == kXeFitqV4WireVer40) wver = kXeFitqV4WireVer40;
-    else if (raw[1] == kXeFitqV4WireVer41) wver = kXeFitqV4WireVer41;
-    else return fail("XEV4 header unsupported wire_ver (expected 4, 40, or 41)");
+    if (is_krq1) {
+        if (raw[1] == kKroqWireVer1 || raw[1] == kXeFitqV4WireVer41) wver = kXeFitqV4WireVer41;
+        else return fail("KroQ KRQ1 header unsupported wire_ver (expected 1 or 41)");
+    } else {
+        if (raw[1] == kXeFitqV4WireVer40Raw || raw[1] == kXeFitqV4WireVer40) wver = kXeFitqV4WireVer40;
+        else if (raw[1] == kXeFitqV4WireVer41) wver = kXeFitqV4WireVer41;
+        else return fail("KroQ/XEV4 header unsupported wire_ver (expected 4, 40, or 41)");
+    }
 
     const uint32_t n_out = raw[2], k_in = raw[3], n_pad = raw[4], k_pad = raw[5];
     const uint32_t state_bits = raw[6], ka = raw[7], frac = raw[8], flags = raw[9];
     const uint32_t words_per_tile = raw[10], n_tiles = raw[11];
 
-    if (n_out == 0u || k_in == 0u || n_pad < n_out || k_pad < k_in) return fail("XEV4 invalid matrix dims");
-    if ((n_pad % 16u) != 0u || (k_pad % 256u) != 0u) return fail("XEV4 unaligned n_pad (%16) or k_pad (%256)");
-    if (state_bits != 16u && state_bits != 18u) return fail("XEV4 state_bits must be 16 or 18");
+    if (n_out == 0u || k_in == 0u || n_pad < n_out || k_pad < k_in) return fail("KroQ invalid matrix dims");
+    if ((n_pad % 16u) != 0u || (k_pad % 256u) != 0u) return fail("KroQ unaligned n_pad (%16) or k_pad (%256)");
+    if (state_bits != 16u && state_bits != 18u) return fail("KroQ state_bits must be 16 or 18");
     const uint64_t expect_tiles = (static_cast<uint64_t>(n_pad) * k_pad) / static_cast<uint64_t>(kXeFitqV4TileLen);
-    if (expect_tiles != static_cast<uint64_t>(n_tiles)) return fail("XEV4 n_tiles mismatch");
+    if (expect_tiles != static_cast<uint64_t>(n_tiles)) return fail("KroQ n_tiles mismatch");
 
     uint32_t n16 = 0u, p_extra = 0u;
     XeFitqV4Codebook cb = (state_bits == 18u) ? XeFitqV4Codebook::XeTrellisV4B18 : XeFitqV4Codebook::XeTrellisV4B16;
     if (wver == kXeFitqV4WireVer40) {
         if ((frac != 0u && frac != 1u) || ka < 2u || ka > 5u || (ka == 5u && frac != 0u)) {
-            return fail("XEV4 v4.0 bitrate out of range (2.0..5.0 in 0.5 steps)");
+            return fail("KroQ/XEV4 v4.0 bitrate out of range (2.0..5.0 in 0.5 steps)");
         }
         p_extra = frac ? 8u : 0u;
         n16 = ka * 16u + p_extra;
-        if (words_per_tile != n16) return fail("XEV4 v4.0 words_per_tile mismatch");
-        if ((flags >> 16) != 0u) return fail("XEV4 v4.0 non-zero reserved upper flag bits");
+        if (words_per_tile != n16) return fail("KroQ/XEV4 v4.0 words_per_tile mismatch");
+        if ((flags >> 16) != 0u) return fail("KroQ/XEV4 v4.0 non-zero reserved upper flag bits");
     } else {
-        if (frac > 15u) return fail("XEV4 v4.1 p_extra out of range (0..15)");
+        if (frac > 15u) return fail("KroQ p_extra out of range (0..15)");
         n16 = ka * 16u + frac;
-        if (!xefitq_v4_valid_n16_v41(n16)) return fail("XEV4 v4.1 n16 out of range [24, 96]");
-        if (words_per_tile != n16) return fail("XEV4 v4.1 words_per_tile != n16");
-        const uint32_t enc = (flags >> 16) & 0xFFu;
+        if (!xefitq_v4_valid_n16_v41(n16)) return fail("KroQ n16 out of range [24, 96]");
+        if (words_per_tile != n16) return fail("KroQ words_per_tile != n16");
+        if ((flags >> 26) != 0u) return fail("KroQ reserved flag bits [31:26] non-zero");
+
+        const uint32_t byte16 = (flags >> 16) & 0xFFu;
+        const uint32_t hi2 = (flags >> 24) & 0x3u;
         const uint32_t expect_enc = (n16 <= kXeFitqV4InlineMaxN16) ? (n16 - kXeFitqV4MinN16) : kXeFitqV4SentinelN16;
-        if (enc != expect_enc) return fail("XEV4 v4.1 hdr[9] bits [23:16] n16/sentinel mismatch");
-        if ((flags >> 26) != 0u) return fail("XEV4 v4.1 reserved flag bits [31:26] non-zero");
-        const uint32_t cid = (flags >> 24) & 0x3u;
-        cb = static_cast<XeFitqV4Codebook>(cid);
+
+        if (hi2 == 0u) {
+            if (n16 <= kXeFitqV4InlineMaxN16) {
+                XeFitqV4Codebook desc_cb{};
+                uint32_t desc_n16 = 0u;
+                if (xefitq_v4_decode_xftq_byte(static_cast<uint8_t>(byte16), desc_cb, desc_n16) && desc_n16 == n16) {
+                    cb = desc_cb;
+                } else if (!is_krq1 && byte16 == expect_enc) {
+                    cb = XeFitqV4Codebook::Exl3_3InstLegacy;
+                } else {
+                    return fail("KroQ hdr[9] bits [23:16] wire descriptor/n16 mismatch");
+                }
+            } else {
+                if (byte16 != kXeFitqV4SentinelN16) {
+                    return fail("KroQ hdr[9] bits [23:16] expected 0xFF sentinel for extended n16");
+                }
+                cb = (state_bits == 18u) ? XeFitqV4Codebook::XeTrellisV4B18 : XeFitqV4Codebook::XeTrellisV4B16;
+            }
+        } else {
+            if (is_krq1 && raw[1] == kKroqWireVer1) {
+                return fail("KroQ KRQ1 wire_ver=1 reserved flag bits [31:24] non-zero");
+            }
+            if (byte16 != expect_enc) return fail("KroQ hdr[9] bits [23:16] n16/sentinel mismatch");
+            cb = static_cast<XeFitqV4Codebook>(hi2);
+        }
+
         if (cb == XeFitqV4Codebook::XePairV4 && n16 > kXeFitqV4PairMaxN16) {
-            return fail("XEV4 v4.1 codebook_id=3 (XePAIR-v4) forbidden for bpw > 2.25");
+            return fail("KroQ codebook_id=3 (Pair) forbidden for bpw > 2.25");
         }
         if (cb == XeFitqV4Codebook::XeTrellisV4B18 && state_bits != 18u) {
-            return fail("XEV4 v4.1 codebook_id=2 requires state_bits=18");
+            return fail("KroQ codebook_id=2 requires state_bits=18");
         }
         p_extra = frac;
     }
     if (state_bits == 18u && n16 < kXeFitqV4B18MinN16) {
-        return fail("XEV4 state_bits=18 requires bpw >= 3.0");
+        return fail("KroQ state_bits=18 requires bpw >= 3.0");
     }
 
     out.magic = raw[0];
@@ -251,7 +326,17 @@ inline bool parse_xefitq_v4_header(std::span<const uint32_t> raw, XeFitqV4Header
     return true;
 }
 
+inline std::array<uint32_t, kXeFitqV4HeaderWords> make_kroq_v1_header_words(const XeFitqV4Header& h) noexcept {
+    const uint32_t raw_ver = (h.wire_ver_raw == kKroqWireVer1 || h.wire_ver_raw == kXeFitqV4WireVer41)
+                           ? h.wire_ver_raw : kKroqWireVer1;
+    const uint32_t flags = kroq_pack_v1_flags(h.flags, h.codebook, h.n16);
+    return {kKroqMagicKrq1, raw_ver, h.n_out, h.k_in, h.n_pad, h.k_pad,
+            h.state_bits, h.n16 >> 4, h.n16 & 15u, flags, h.n16,
+            static_cast<uint32_t>((static_cast<uint64_t>(h.n_pad) * h.k_pad) / kXeFitqV4TileLen)};
+}
+
 inline std::array<uint32_t, kXeFitqV4HeaderWords> make_xefitq_v4_header_words(const XeFitqV4Header& h) noexcept {
+    if (h.magic == kKroqMagicKrq1) return make_kroq_v1_header_words(h);
     const uint32_t raw_ver = (h.wire_ver_raw != 0u) ? h.wire_ver_raw
                            : (h.wire_ver_u32 == kXeFitqV4WireVer41 ? kXeFitqV4WireVer41 : kXeFitqV4WireVer40Raw);
     const uint32_t flags = (raw_ver == kXeFitqV4WireVer41)

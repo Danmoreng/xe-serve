@@ -727,6 +727,170 @@ void test_tp_slicing_and_routing() {
           "XE_XEFITQ_NO_VERIFY_XMX=1 bypasses VerifyXmxM2_16");
 }
 
+void test_kroq_canonical_krq1_krz1_and_env_aliases() {
+    // 1. Canonical KRQ1 endianness & forbidden reversed-magic rejection ("4VEX" == 0x34564558).
+    check(kKroqMagicKrq1 == 0x3151524Bu, "KRQ1 magic == 0x3151524B LE");
+    check(kKroqMagicKrz1 == 0x315A524Bu, "KRZ1 magic == 0x315A524B LE");
+    check(kXeFitqV4MagicXev4 == 0x58455634u, "XEV4 legacy magic constant");
+    check(is_kroq_linear_magic(kKroqMagicKrq1) && is_kroq_linear_magic(kXeFitqV4MagicXev4),
+          "Dual linear magic accepts KRQ1 + legacy XEV4");
+    check(!is_kroq_linear_magic(kKroqForbiddenMagic4Vex),
+          "Fail-closed rejects forbidden 0x34564558 (4VEX) magic");
+    check(is_kroq_zipf_magic(kKroqMagicKrz1) && is_kroq_zipf_magic(kXeFitqV4MagicXez4),
+          "Dual Zipf magic accepts KRZ1 + legacy XEZ4");
+
+    // 2. Canonical KRQ1 header roundtrip across ALL 37 1/8-bpw rungs (wire_ver=1 and Turbo wire_ver=41),
+    //    including 0xFF extended sentinel for n16 in [88, 96] and Audit #23 FLAG_SUH_IS_FP16.
+    for (uint32_t ver : {kKroqWireVer1, kXeFitqV4WireVer41}) {
+        for (uint32_t n16 = kXeFitqV4MinN16; n16 <= kXeFitqV4MaxN16; n16 += 2u) {
+            XeFitqV4Header h{};
+            h.magic = kKroqMagicKrq1;
+            h.wire_ver_raw = ver;
+            h.wire_ver_u32 = ver;
+            h.n_out = 128; h.k_in = 256; h.n_pad = 128; h.k_pad = 256;
+            h.state_bits = 16; h.n16 = n16;
+            h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+            h.flags = kXeFitqV4FlagZeroSlm3600V1 | kXeFitqV4FlagSuhIsFp16;
+            const auto words = make_kroq_v1_header_words(h);
+            check(words[0] == kKroqMagicKrq1 && words[1] == ver, "KRQ1 header magic & wire_ver");
+            XeFitqV4Header parsed{};
+            std::string err;
+            check(parse_xefitq_v4_header(words, parsed, &err), "KRQ1 header parse roundtrip");
+            check(parsed.is_canonical_kroq() && std::strcmp(parsed.magic_name(), "KRQ1") == 0,
+                  "KRQ1 parsed is_canonical_kroq & magic_name");
+            check(parsed.n16 == n16 && parsed.p_extra == (n16 & 15u), "KRQ1 parsed 1/8-bpw n16 exact");
+            check(parsed.zeroslm_3600(), "KRQ1 bit-6 zero-SLM 0x3600 flag decoded");
+            check(parsed.suh_is_fp16(), "KRQ1 Audit #23 FLAG_SUH_IS_FP16 decoded");
+        }
+    }
+
+    // Forbidden 0x34564558 header must fail closed.
+    {
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1; h.wire_ver_raw = 1u; h.wire_ver_u32 = 1u;
+        h.n_out = 16; h.k_in = 256; h.n_pad = 16; h.k_pad = 256;
+        h.state_bits = 16; h.n16 = 64; h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        auto bad = make_kroq_v1_header_words(h);
+        bad[0] = kKroqForbiddenMagic4Vex;
+        XeFitqV4Header out{};
+        std::string err;
+        check(!parse_xefitq_v4_header(bad, out, &err), "parse_xefitq_v4_header rejects 0x34564558");
+    }
+
+    // 3. Canonical KRZ1 12-word (48 B) headers (wire_ver=1 SPEC §2.2 & wire_ver=41 Turbo) + 8-word compact KRZ1.
+    for (uint32_t ver : {kKroqWireVer1, kXeFitqV4WireVer41}) {
+        XeFitqZipfHeader zh{};
+        zh.magic = kKroqMagicKrz1;
+        zh.wire_ver_u32 = ver;
+        zh.vocab_size = 512u;
+        zh.hidden_size = 240u;
+        zh.k_pad = 256u;
+        zh.num_tiers = 8u;
+        zh.block_size = 64u;
+        zh.state_bits = 16u;
+        zh.flags = kXez4FlagNibbleRowTier | kXez4FlagHasRowOffset | kXez4FlagZeroSlm3600;
+        const auto w12 = make_kroq_zipf_header_words(zh);
+        check(w12[0] == kKroqMagicKrz1 && w12[1] == ver, "KRZ1 12-word magic & wire_ver");
+
+        XeFitqZipfHeader parsed{};
+        std::string err;
+        check(parse_xefitq_zipf_header(w12.data(), w12.size(), parsed, &err), "KRZ1 12-word parse");
+        check(parsed.is_canonical_kroq() && std::strcmp(parsed.magic_name(), "KRZ1") == 0, "KRZ1 canonical flags");
+        check(parsed.nibble_row_tier() && parsed.has_row_offset() && parsed.zeroslm_3600(), "KRZ1 normalized flags");
+
+        // O(1) Zipf index & bijection using the parsed KRZ1 header.
+        std::vector<uint8_t> tiers(zh.vocab_size);
+        for (uint32_t v = 0; v < zh.vocab_size; ++v) tiers[v] = static_cast<uint8_t>((v * 5u + (v >> 3)) % zh.num_tiers);
+        std::vector<uint16_t> bpw = {48, 44, 40, 36, 32, 30, 28, 24};
+        const auto idx = XeFitqZipfIndex::build_from_assignments(
+            parsed.vocab_size, parsed.hidden_size, parsed.k_pad, bpw, tiers, parsed.flags, parsed.block_size);
+        for (uint32_t tok = 0; tok < zh.vocab_size; ++tok) {
+            const auto loc = idx.lookup_row(tok);
+            check(loc.tier == tiers[tok] && idx.inv_perm[loc.sorted_row] == tok, "KRZ1 O(1) lookup bijection");
+        }
+    }
+    // 8-word compact KRZ1 also parses cleanly.
+    {
+        XeFitqZipfHeader zh{};
+        zh.magic = kKroqMagicKrz1; zh.wire_ver_u32 = kKroqWireVer1;
+        zh.vocab_size = 256u; zh.hidden_size = 256u; zh.k_pad = 256u;
+        zh.num_tiers = 4u; zh.block_size = 64u; zh.flags = kXez4FlagNibbleRowTier;
+        const auto w8 = make_xefitq_zipf_header_words(zh);
+        XeFitqZipfHeader parsed{};
+        std::string err;
+        check(parse_xefitq_zipf_header(w8, parsed, &err) && parsed.is_canonical_kroq(), "KRZ1 8-word compact parse");
+    }
+
+    // 4. Safetensors detector on canonical .kroq_v1.* + KRQ1 + 12-word KRZ1 + kroq_version metadata.
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "xe_test_kroq_krq1_detect";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1; h.wire_ver_raw = kKroqWireVer1; h.wire_ver_u32 = kKroqWireVer1;
+        h.n_out = 16; h.k_in = 256; h.n_pad = 16; h.k_pad = 256;
+        h.state_bits = 16; h.n16 = 50; // 3.125 bpw (1/8 grid)
+        h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        h.flags = kXeFitqV4FlagZeroSlm3600V1;
+        const auto hw = make_kroq_v1_header_words(h);
+        std::vector<uint16_t> stream(16u * 50u, 0u);
+
+        XeFitqZipfHeader zh{};
+        zh.magic = kKroqMagicKrz1; zh.wire_ver_u32 = kKroqWireVer1;
+        zh.vocab_size = 64u; zh.hidden_size = 256u; zh.k_pad = 256u;
+        zh.num_tiers = 4u; zh.block_size = 64u; zh.flags = kXez4FlagNibbleRowTier | kXez4FlagZeroSlm3600;
+        const auto zw = make_kroq_zipf_header_words(zh);
+
+        write_safetensors_file(tmp_dir / "model.safetensors", {
+            {"layers.0.q_proj.kroq_v1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+            {"layers.0.q_proj.kroq_v1.stream", "U16", {16, 50}, to_bytes(stream.data(), stream.size())},
+            {"embed_tokens.kroq_v1_zipf.header", "U32", {12}, to_bytes(zw.data(), zw.size())},
+        }, R"({"kroq_version":"1.0","quant_method":"kroq","format":"kroq_v1"})");
+
+        SafetensorsStore st;
+        st.open_dir(tmp_dir.string());
+        const auto det = detect_xefitq_format(st);
+        check(det.ok() && det.tag == QuantFormatTag::XeFitqV4p1 && det.is_canonical_kroq,
+              "Detect canonical KroQ KRQ1+KRZ1 checkpoint");
+        check(det.has_zipf_lmhead && det.zeroslm_3600 && det.wire_magic == "KRQ1",
+              "Canonical KroQ detection sets has_zipf_lmhead, zeroslm_3600, wire_magic=KRQ1");
+        check(std::string(quant_format_display_name(det)) == "KroQ (KRQ1+KRZ1)",
+              "quant_format_display_name returns KroQ (KRQ1+KRZ1)");
+        check(find_kroq_linear_header_key(st, "layers.0.q_proj") == "layers.0.q_proj.kroq_v1.header",
+              "find_kroq_linear_header_key finds .kroq_v1.header");
+        check(find_kroq_zipf_header_key(st, "embed_tokens") == "embed_tokens.kroq_v1_zipf.header",
+              "find_kroq_zipf_header_key finds .kroq_v1_zipf.header");
+        std::filesystem::remove_all(tmp_dir);
+    }
+
+    // 5. Clean XE_KROQ_* env aliases alongside legacy XE_XEFITQ_* env vars.
+    {
+        auto clear_all = []() {
+            for (const char* k : {"XE_KROQ_NO_FUSE", "XE_XEFITQ_NO_FUSE",
+                                  "XE_KROQ_NO_VERIFY_XMX", "XE_XEFITQ_NO_VERIFY_XMX",
+                                  "XE_KROQ_PREFILL_FP16", "XE_XEFITQ_PREFILL_FP16",
+                                  "XE_KROQ_LORA_NO_DOUBLE", "XE_XEFITQ_LORA_NO_DOUBLE"}) {
+                ::unsetenv(k);
+            }
+        };
+        clear_all();
+        ::setenv("XE_KROQ_NO_FUSE", "1", 1);
+        ::setenv("XE_KROQ_PREFILL_FP16", "1", 1);
+        const auto f1 = read_xefitq_v4_env_flags();
+        check(f1.no_fuse && f1.prefill_fp16 && !f1.no_verify_xmx && !f1.lora_no_double,
+              "XE_KROQ_* aliases activate rollback flags");
+
+        clear_all();
+        ::setenv("XE_XEFITQ_NO_VERIFY_XMX", "1", 1);
+        ::setenv("XE_XEFITQ_LORA_NO_DOUBLE", "1", 1);
+        const auto f2 = read_xefitq_v4_env_flags();
+        check(!f2.no_fuse && !f2.prefill_fp16 && f2.no_verify_xmx && f2.lora_no_double,
+              "Legacy XE_XEFITQ_* env vars still work");
+        clear_all();
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -743,6 +907,7 @@ int main(int argc, char** argv) {
     test_lora_involution_and_guards();
     test_fail_closed_safetensors_detector();
     test_tp_slicing_and_routing();
+    test_kroq_canonical_krq1_krz1_and_env_aliases();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

@@ -1,26 +1,26 @@
 ---
 name: xe-serve-quantization-and-moe-offload
-description: Work on EXL3 (mul1), XeFITQ v4.1 (XEV4/XEZ4), INT4 QAT W4A8, XeBit, FP8 1x32, or MXFP4 weight loaders, 3-tier VRAM->RAM->io_uring NVMe MoE slabs, HostPinBudget, --moe-cpu-cold, LoRA/loop adapters, or PLE n-gram tables.
+description: Work on KroQ (KRQ1/KRZ1 + legacy XEV4/XEZ4 compat), EXL3 (mul1), INT4 QAT W4A8, XeBit, FP8 1x32, or MXFP4 weight loaders, 3-tier VRAM->RAM->io_uring NVMe MoE slabs, HostPinBudget, --moe-cpu-cold, LoRA/loop adapters, or PLE n-gram tables.
 ---
 
 # xe-serve quantization and MoE offload
 
-> **Jump:** §1 10-family format matrix · §2 EXL3 (`mul1`), QAT `W4A8` & XeBit/LoRA contracts · §2.1 `XeFITQ v4.1` (`XEV4`/`XEZ4`) · §3 3-tier MoE offload & `HostPinBudget` · §4 PLE ladder & dead ends
+> **Jump:** §1 12-family format matrix · §2 EXL3 (`mul1`), QAT `W4A8` & XeBit/LoRA contracts · §2.1 `KroQ` (`KRQ1`/`KRZ1`, legacy `XEV4`/`XEZ4`) · §3 3-tier MoE offload & `HostPinBudget` · §4 PLE ladder & dead ends
 
-Unified metric (`tools/xe_census.py`): `effective_bpw = 8 * decoder_weight_bytes / decoder_params` (PLE/Engram and MTP/shadow heads reported separately). Never infer format from filename or tensor shape.
+Unified metric (`tools/xe_census.py`): `effective_bpw = 8 * decoder_weight_bytes / decoder_params` (PLE/Engram and MTP/shadow heads reported separately). Never infer format from filename or tensor shape. Flagship guide & tier picker: `docs/KROQ-GUIDE.md`.
 
-## 1. Format matrix across all 10 families
+## 1. Format matrix across all 12 families
 
 | Family | Shipped weight formats | Key prefill / runtime contract |
 |---|---|---|
-| **Meta Muse Glimmer 1.5** (`30B`) | **Native `INT4` QAT `W4A8` (`gs=256`)** + **EXL3 (`mul1`)** + **BF16** + 50L Vision | `0-ULP` 3-regime `W4A8` (`dp4a`/`m16` XMX/`L2-Strip`); `--exl3-prefill-dtype auto` = exact FP16; never `W4A4`. |
-| **Qwen4** (`35B-A3B`, `qwen4_exp` `180B`) | **EXL3 (`mul1`)** default (`3.17 / 3.65 / 4.17+`) + XeBit (`4.3 / 4.9 / 6.1 / 8.6`) | `4.17` (`24–32 GB`/`2×`), `3.65`/`3.17` (`10–16 GB`); `180B` `--tp 2` or `1× B70` + `64 GB` RAM. |
-| **Mistral 5 / NemoChonk** (`95B`, `422B`) | **Shortcut Latent MXFP4** (`E2M1+E8M0`, `0.53125 B/wt`) + **EXL3 (`mul1`)** + **FP8 `1×32 UE8M0`** dense/GDP/DSA | Strict `params.json` (`src/nemochonk_config.hpp`); signed-shift MXFP4 SWAR unpack (`#397`); GPU-resident EXL3 planning (`#399`) when local experts fit VRAM (`XE_NC_X3_TIER=1` rollback). |
-| **DeepSeek-V4.1-Flash** (`748B 1017`, `763B 1214`) | **EXL3 (`mul1` `2.25–2.9 bpw`)** + native **FP8 / MXFP4** + external FP8 Engram | Match `1214`↔`1214` and `1017`↔`1017` Engram shards fail-closed; MXFP4 pair-unpack (`#200`). |
-| **GLM-5.3-Flash** (`318B`) | **EXL3 (`mul1` `2.5 bpw`)** + `3.0 bpw` Layer-45 MTP + native FP8 | Exclusive 3-tier slab + Compact Arena; `2× 32 GB` + `>= 64 GB` RAM. |
-| **Qwen3.5/3.8 Hybrid** (`27B`) & **Llama** (`8B`+) | **EXL3 (`mul1`)** + XeBit (`XeBit3.6m`, `XeBit4`) | `--exl3-prefill-dtype auto` = INT8 L2-Strip (`<= 5 bpw`); lossy `int4`/W4A4 permanently removed. |
-| **Gemma-4** (`E2B/E4B/12B/26B/31B`) | **EXL3 (`mul1`)** + `XeBit4` (`quantize_gemma4_12b_xebit4.py --gptq`) | `--exl3-prefill-dtype auto` = **exact FP16** on `12B` (48L residual + softcap amplifies INT8). |
-| **NemotronH** (`30B-A3B`) & **Inkling-2** | NemotronH: **EXL3 (`mul1`)** + `xebit4_mixed` · Inkling-2: **NVFP4/MXFP8** + **EXL3 (`mul1`)** | Fixed FP32 `add_rmsnorm_bf16` sum order on NemotronH; native XMX (`#126`, `max_m=2048`) on Inkling-2. |
+| **Meta Muse Glimmer 1.5** (`30B`) | **`KroQ`** + **Native `INT4` QAT `W4A8` (`gs=256`)** + **EXL3 (`mul1`)** + **BF16** + 50L Vision | `0-ULP` 3-regime `W4A8` (`dp4a`/`m16` XMX/`L2-Strip`); `--exl3-prefill-dtype auto` = exact FP16; never `W4A4`. |
+| **Qwen4** (`35B-A3B`, `qwen4_exp` `180B`) | **`KroQ`** + **EXL3 (`mul1`)** (`3.17 / 3.65 / 4.17+`) + XeBit (`4.3 / 4.9 / 6.1 / 8.6`) | `4.17` (`24–32 GB`/`2×`), `3.65`/`3.17` (`10–16 GB`); `180B` `--tp 2` or `1× B70` + `64 GB` RAM. |
+| **Mistral 5 / NemoChonk** (`95B`, `422B`) | **`KroQ`** + **Shortcut Latent MXFP4** (`E2M1+E8M0`, `0.53125 B/wt`) + **EXL3 (`mul1`)** + **FP8 `1×32 UE8M0`** dense/GDP/DSA | Strict `params.json` (`src/nemochonk_config.hpp`); signed-shift MXFP4 SWAR unpack (`#397`); GPU-resident EXL3 planning (`#399`) when local experts fit VRAM (`XE_NC_X3_TIER=1` rollback). |
+| **DeepSeek-V4.1-Flash** (`748B 1017`, `763B 1214`) | **`KroQ`** + **EXL3 (`mul1` `2.25–2.9 bpw`)** + native **FP8 / MXFP4** + external FP8 Engram | Match `1214`↔`1214` and `1017`↔`1017` Engram shards fail-closed; MXFP4 pair-unpack (`#200`). |
+| **GLM-5.3-Flash** (`318B`) | **`KroQ`** (`0 B` `4 KiB` slab pad) + **EXL3 (`mul1` `2.5 bpw`)** + `3.0 bpw` Layer-45 MTP + native FP8 | Exclusive 3-tier slab + Compact Arena; `2× 32 GB` + `>= 64 GB` RAM. |
+| **Qwen3.5/3.8 Hybrid** (`27B`) & **Llama** (`8B`+) | **`KroQ`** + **EXL3 (`mul1`)** + XeBit (`XeBit3.6m`, `XeBit4`) | `--exl3-prefill-dtype auto` = INT8 L2-Strip (`<= 5 bpw`); lossy `int4`/W4A4 permanently removed. |
+| **Gemma-4** (`E2B/E4B/12B/26B/31B`) | **`KroQ`** + **EXL3 (`mul1`)** + `XeBit4` (`quantize_gemma4_12b_xebit4.py --gptq`) | `--exl3-prefill-dtype auto` & `KroQ` prefill = **exact FP16** on `12B` (48L residual + softcap amplifies INT8). |
+| **NemotronH** (`30B-A3B`), **LFM3** (`1.7B`), **Hy4.1** & **Inkling-2** | **`KroQ`** across all four + EXL3 (`mul1`) + `xebit4_mixed` (NemotronH) / BF16 (LFM3) / NVFP4+MXFP8 (Inkling-2) | Fixed FP32 `add_rmsnorm_bf16` sum order on NemotronH; native XMX (`#126`, `max_m=2048`) on Inkling-2. |
 
 ## 2. EXL3 (`mul1`), XeBit, W8A16 & runtime adapters
 
@@ -28,17 +28,17 @@ Unified metric (`tools/xe_census.py`): `effective_bpw = 8 * decoder_weight_bytes
 - **MXFP4 / FP8 signed-shift SWAR unpack (`#397`, `kernels/xe2_common.h`):** 3-op arithmetic right shift (`E2M1 = (t >> 3) & 0x8E00`, `E4M3 = (t >> 1) & 0xBF80`) speeds up 1-code-at-a-time unpackers (`1.13–1.17×` NemoChonk MXFP4 kernels, `+3.4%` E2E `--tp 2` serial `102.40 → 105.88 tok/s` & `+2.8%` `12.4K` prefill; `1.06–1.13×` Muse NVFP4; `1.01–1.11×` Inkling-2 MXFP8, byte-identical). Leave 2-codes/dword unpackers (`DeepSeek-V4.1` MXFP4, `Inkling-2` NVFP4) untouched (measured `0` to `-4%`).
 - **XeBit / W8A16 / LoRA (`#190`/`#160`/`#431`):** `<module>.i8_weight` + `.i8_scale` (`int8_g128` / `int8_had128` verified against `sign_sha256_by_k`); Gemma-4 GPTQ `manifest_schema: 2` fail-closed. Never merge FP32 adapters by requantizing weights: Qwen4 `--lora` supports `13` modules (incl. `mlp.moe_out` across all `17` MoE leaf exits via `~LoraMoeOutGuard() noexcept(false)`, plus `linear_attn.in_proj_{a,b}`) and Muse Glimmer `--lora` (`#431`) supports all `8` dense projections + `lm_head` (guard every fused `silu_down` path like `exl3_silu_down_b8_launch` with `!has_down_lora` so `d_mlp_act` is written before `MlpDownProj` LoRA), rank `1..128`, `tools/collapse_qwen4_moe_lora.py` for uniform 3D expert adapters, and bit-exact `--lora-scale 0` (`ndiff = 0`).
 
-### 2.1 `XeFITQ v4.1` (`wire_ver=4.1`, `XEV4` / `XEZ4`) Format Contract
+### 2.1 `KroQ` (`KRQ1` / `KRZ1` canonical; legacy `XEV4` / `XEZ4` compat) Format Contract
 
-*Offline C99 / CPU-OpenCL / `ocloc` verified; live `bmg_g31`/`bmg_g21` E2E engine AB/BA pending integration. End-to-end quant/heal/export/HF workflow: `xe-serve-xefitq-quantizer`.*
+*All 12 `xe-serve` engines wired, CPU ASan+UBSan & `ocloc` dual-SKU `0 B` spill verified, NVIDIA L4 SM89 silicon verified (`225.9 GB/s` M=1 = `75.3%` pin BW, `61.92 TOPS` prefill); live Intel Xe2 `bmg_g31`/`bmg_g21` E2E AB/BA pending final silicon run. End-to-end quant/heal/export/HF workflow: `xe-serve-xefitq-quantizer` & `docs/KROQ-GUIDE.md`.*
 
-- **Fail-closed detection (`src/safetensors.*`, `src/xefitq_v4_format.hpp`):** require `quant_method: xefitq_v4p1` (`format_type: xefitq_wire_v4p1`, `wire_ver: "4.1"`) or `xefitq_v4` (`"4.0"`) plus matching `uint32[12]` `XEV4` (`0x58455634`) header tensors (`wire_ver_u32 ∈ {40, 41}`, `state_bits ∈ {16, 18}`, `n16 ∈ [24, 96]` = `1.500..6.000 bpw`). Reject missing headers, mixed `quant_method`, bad `hdr[9]` bits `[23:16]` bijection (`0xFF` sentinel for `n16 ∈ [88, 96]`), or `codebook_id = 3` (`XePAIR-v4`) above `2.25 bpw`.
+- **Fail-closed dual-magic detection (`src/safetensors.*`, `src/xefitq_v4_format.hpp`):** accept canonical **`KRQ1`** (`0x3151524B` LE, `wire_ver=1` canonical or `41` compat; `quant_method: kroq|kroq_v1` or `kroq_version`, `.kroq_v1.*`/`.kroq.*`, `.stream`/`.packed`) AND legacy **`XEV4`** (`0x58455634`, `wire_ver=40|41`, `quant_method: xefitq_v4p1|xefitq_v4`, `.xefitq_v4p1.*`/`.xefitq_v4.*`, `.payload`/`.trellis`) with `uint32[12]` headers (`state_bits ∈ {16, 18}`, `n16 ∈ [24, 96]` = `1.500..6.000 bpw`). Reject forbidden broken magic `0x34564558` (`"4VEX"`), missing headers, mixed `quant_method`, bad `hdr[9]` bits `[23:16]` bijection (`0xFF` sentinel for `n16 ∈ [88, 96]`), or `codebook_id = 3` (`XePAIR-v4`) above `2.25 bpw`. Support Audit #23 `FLAG_SUH_IS_FP16` (`1 << 10`) for exact FP16 `(su_full / g_scale).fp16()` when non-unit `in_scales` are present.
 - **`1/8 bpw` Bresenham fractional grid:** default `0.125 bpw` step (`37` rungs, `1.500..6.000 bpw`, `G=4` aligned mixed-rung layers; period-8 `mask16(p)` matches `wire_ver=4.0` bit-for-bit at `p ∈ {0, 8}`).
 - **`0x3600` zero-SLM weight transcoding & `0x4B400000` `A8`:** folded-bias Horner FP16 FMA (`0x3600 = 0.375h`, `c0 = 0x1F6C`, `c1 = 0x08BF`, `sw = 0.031926673228f`) emits exact `int8 ∈ [-127, +127]` with **`0 B` SLM LUT**, **`0 B` `warped_lut_s8` tensor**, `send: 22 → 4`, and **`+2.325 dB`** SQNR (`40.716` vs `38.391 dB` `LUT256`). FP32 `A8` / `k8v4` uses **`0x4B400000`** (`1.5 × 2²³`, never `0x4B000000`).
-- **Zipf-MCKP tied `embed_tokens` / `lm_head` (`XEZ4`, `0x58455A34`):** `row_tier` (4-bit nibbles when `T <= 16`), `row_tier_block_prefix` (`ceil(V/256) × T` for `O(1)` lookup), `row_scale` (`fp16[V]`), optional `row_offset`, bit-1 `suh`, and `tier_<t>.payload`. Reinvesting saved bytes at iso-total-model-bytes raises `LFM3-1.7B` linear bpw (`3.0 → ~4.875–4.96 bpw`) and cuts `lm_head` KL `-42.6%` vs uniform `4.0 bpw` (measured offline).
+- **Zipf-MCKP tied `embed_tokens` / `lm_head` (`KRZ1` `0x315A524B` canonical; legacy `XEZ4` `0x58455A34` compat):** 12-word canonical or 8-word compact header + `row_tier` (4-bit nibbles when `T <= 16`), `row_tier_block_prefix` (`ceil(V/256) × T` for `O(1)` lookup), `row_scale` (`fp16[V]`), optional `row_offset`, bit-1 `suh`, and `tier_<t>.stream`/`.payload`. Reinvesting saved bytes at iso-total-model-bytes raises `LFM3-1.7B` linear bpw (`3.0 → ~4.875–4.96 bpw`) and cuts `lm_head` KL `-42.6%` vs uniform `4.0 bpw` (measured offline).
 - **`4 KiB`-aligned MoE slabs (`src/xefitq_v4_moe_slab.hpp`):** separate `O_DIRECT` raw payload slabs from RAM-pinned metadata (`suh`/`svh`/`s_row`/`g_scale`/headers). On `GLM-5.3` (`25,165,824` params/expert = `98,304` tiles), `raw_payload(n) = 48 × 4096 × n` satisfies `payload % 4096 == 0` (**`0 B` pad waste**) across every `1/8` and `1/16 bpw` rung. Keep chunks `<= 2 GiB` `alloc_host(..., 4096)`.
-- **Rotated `XeFITQ-LoRA` double-fusion (`src/xefitq_v4_lora.hpp`):** precompute `A_rot = α · A · S_u · H_in` and `B_rot = H_out · S_v · B` at load (`< 2 ms`); share one `x_rot = H_in · S_u⁻¹ · x` per layer; `--lora-scale 0` stays `ndiff = 0`. Never merge LoRA by requantizing.
-- **Exact FP16 prefill exception:** `auto` uses `367 TOPS` `s8 × s8` on KL-passing families (`~0.5 mnat` delta) and stays **exact FP16** on `Gemma-4 12B`. Rollback: `XE_XEFITQ_PREFILL_FP16=1`, `XE_XEFITQ_NO_FUSE=1`, `XE_XEFITQ_NO_VERIFY_XMX=1`, `XE_XEFITQ_LORA_NO_DOUBLE=1`.
+- **Rotated `KroQ-LoRA` double-fusion (`src/xefitq_v4_lora.hpp`):** precompute `A_rot = α · A · S_u · H_in` and `B_rot = H_out · S_v · B` at load (`< 2 ms`); share one `x_rot = H_in · S_u⁻¹ · x` per layer; `--lora-scale 0` stays `ndiff = 0`. Never merge LoRA by requantizing.
+- **Exact FP16 prefill exception & rollback env vars:** `auto` uses `367 TOPS` `s8 × s8` on KL-passing families (`~0.5 mnat` delta) and stays **exact FP16** on `Gemma-4 12B`. Rollback (canonical `XE_KROQ_*` aliases + legacy `XE_XEFITQ_*`): `XE_KROQ_PREFILL_FP16=1` (`XE_XEFITQ_PREFILL_FP16=1`), `XE_KROQ_NO_FUSE=1` (`XE_XEFITQ_NO_FUSE=1`), `XE_KROQ_NO_VERIFY_XMX=1` (`XE_XEFITQ_NO_VERIFY_XMX=1`), `XE_KROQ_LORA_NO_DOUBLE=1` (`XE_XEFITQ_LORA_NO_DOUBLE=1`).
 
 ## 3. 3-tier MoE offload (`VRAM -> pinned RAM -> O_DIRECT / io_uring NVMe`)
 

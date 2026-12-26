@@ -339,7 +339,7 @@ Inkling2Engine::Inkling2Engine(L0Runtime& l0,
         l0_.check_vram_budget(est_weights + est_kv + est_scratch, "Inkling-2-Mini (weights + KV + scratch)");
     }
 
-    const char* fmt_label = cfg_.is_xefitq_v4 ? "XeFITQ-v4.1" : (cfg_.is_exl3 ? "EXL3-mul1" : "NVFP4/MXFP8");
+    const char* fmt_label = cfg_.is_xefitq_v4 ? "KroQ" : (cfg_.is_exl3 ? "EXL3-mul1" : "NVFP4/MXFP8");
     std::printf("[inkling2] Opened safetensors (%zu tensors, format=%s, slots=%d)\n",
                 st.num_tensors(), fmt_label, num_slots_);
     upload_weights(st, ecfg.get());

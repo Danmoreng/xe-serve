@@ -22,14 +22,31 @@
 namespace xe2 {
 
 inline constexpr uint32_t kXez4HeaderWords = 8u;
+inline constexpr uint32_t kKrz1HeaderWords = 12u;
 inline constexpr uint32_t kXez4DefaultBlockSize = 256u;
+inline constexpr uint32_t kKrz1DefaultBlockSize = 64u;
 inline constexpr uint32_t kXez4FlagHasRowOffset  = (1u << 0);
 inline constexpr uint32_t kXez4FlagNibbleRowTier = (1u << 1);
 inline constexpr uint32_t kXez4FlagUseH128       = (1u << 2);
 inline constexpr uint32_t kXez4FlagSuhFp16       = (1u << 3);
+inline constexpr uint32_t kXez4FlagZeroSlm3600   = (1u << 4);
+
+// Canonical 12-word KRZ1 z_flags (wire_ver=1: KroQ v1.0 SPEC §2.2).
+inline constexpr uint32_t kKrz1V1FlagBit1Suh       = (1u << 0);
+inline constexpr uint32_t kKrz1V1FlagTiedEmbedLmh  = (1u << 1);
+inline constexpr uint32_t kKrz1V1FlagZeroSlm3600   = (1u << 2);
+inline constexpr uint32_t kKrz1V1FlagNibbleRowTier = (1u << 3);
+inline constexpr uint32_t kKrz1V1FlagHasRowOffset  = (1u << 4);
+
+// Transitional 12-word KRZ1/XEZ4 z_flags (wire_ver=41 exporter).
+inline constexpr uint32_t kKrz1V41FlagTiedEmbedLmh  = (1u << 0);
+inline constexpr uint32_t kKrz1V41FlagZeroSlm3600   = (1u << 1);
+inline constexpr uint32_t kKrz1V41FlagNibbleRowTier = (1u << 2);
+inline constexpr uint32_t kKrz1V41FlagHasRowOffset  = (1u << 3);
+inline constexpr uint32_t kKrz1V41FlagBit1Suh       = (1u << 4);
 
 struct XeFitqZipfHeader {
-    uint32_t magic = kXeFitqV4MagicXez4;
+    uint32_t magic = kKroqMagicKrz1;
     uint32_t wire_ver_u32 = kXeFitqV4WireVer41;
     uint32_t vocab_size = 0;
     uint32_t hidden_size = 0;
@@ -37,11 +54,16 @@ struct XeFitqZipfHeader {
     uint32_t num_tiers = 0;
     uint32_t block_size = kXez4DefaultBlockSize;
     uint32_t flags = 0;
+    uint32_t state_bits = 16;
+    uint64_t total_payload_bytes = 0;
 
+    bool is_canonical_kroq() const noexcept { return magic == kKroqMagicKrz1; }
+    const char* magic_name() const noexcept { return kroq_magic_name(magic); }
     bool has_row_offset() const noexcept  { return (flags & kXez4FlagHasRowOffset) != 0u; }
     bool nibble_row_tier() const noexcept { return (flags & kXez4FlagNibbleRowTier) != 0u; }
     bool use_h128() const noexcept        { return (flags & kXez4FlagUseH128) != 0u; }
     bool suh_fp16() const noexcept        { return (flags & kXez4FlagSuhFp16) != 0u; }
+    bool zeroslm_3600() const noexcept    { return (flags & kXez4FlagZeroSlm3600) != 0u; }
     uint32_t num_blocks() const noexcept  { return block_size ? ((vocab_size + block_size - 1u) / block_size) : 0u; }
     size_t row_tier_bytes() const noexcept {
         return nibble_row_tier() ? ((static_cast<size_t>(vocab_size) + 1u) / 2u) : static_cast<size_t>(vocab_size);
@@ -51,19 +73,61 @@ struct XeFitqZipfHeader {
 inline bool parse_xefitq_zipf_header(std::span<const uint32_t> raw, XeFitqZipfHeader& out,
                                      std::string* err = nullptr) {
     auto fail = [&](const char* msg) -> bool { if (err) *err = msg; return false; };
-    if (raw.size() < kXez4HeaderWords) return fail("XEZ4 header truncated (<8 uint32 words)");
-    if (raw[0] != kXeFitqV4MagicXez4) return fail("XEZ4 header bad magic");
+    if (raw.size() < kXez4HeaderWords) return fail("KroQ Zipf header truncated (<8 uint32 words)");
+    if (!is_kroq_zipf_magic(raw[0])) return fail("KroQ Zipf header bad magic (expected KRZ1 or legacy XEZ4)");
     uint32_t wver = 0;
-    if (raw[1] == kXeFitqV4WireVer40Raw || raw[1] == kXeFitqV4WireVer40) wver = kXeFitqV4WireVer40;
-    else if (raw[1] == kXeFitqV4WireVer41) wver = kXeFitqV4WireVer41;
-    else return fail("XEZ4 header unsupported wire_ver");
-    if (raw[2] == 0u || raw[3] == 0u || raw[4] < raw[3] || (raw[4] % 256u) != 0u) {
-        return fail("XEZ4 invalid vocab_size/hidden_size/k_pad");
+    if (raw[1] == kKroqWireVer1 || raw[1] == kXeFitqV4WireVer41) wver = kXeFitqV4WireVer41;
+    else if (raw[0] == kXeFitqV4MagicXez4 && (raw[1] == kXeFitqV4WireVer40Raw || raw[1] == kXeFitqV4WireVer40)) {
+        wver = kXeFitqV4WireVer40;
+    } else {
+        return fail("KroQ Zipf header unsupported wire_ver");
     }
-    if (raw[5] == 0u || raw[5] > 64u) return fail("XEZ4 num_tiers out of range [1, 64]");
-    if (raw[6] < 16u || (raw[6] & (raw[6] - 1u)) != 0u) return fail("XEZ4 block_size must be power of two >= 16");
+    if (raw[2] == 0u || raw[3] == 0u || raw[4] < raw[3] || (raw[4] % 256u) != 0u) {
+        return fail("KroQ Zipf invalid vocab_size/hidden_size/k_pad");
+    }
+    if (raw[5] == 0u || raw[5] > 64u) return fail("KroQ Zipf num_tiers out of range [1, 64]");
+
+    if (raw.size() >= kKrz1HeaderWords) {
+        // Canonical 12-word KRZ1 (wire_ver=1 or 41) / 12-word XEZ4 (wire_ver=41) header.
+        const uint32_t sb = raw[6];
+        const uint32_t zf = raw[7];
+        const uint32_t tile_len = raw[8];
+        if (sb != 16u && sb != 18u) return fail("KroQ KRZ1 state_bits must be 16 or 18");
+        if (tile_len != static_cast<uint32_t>(kXeFitqV4TileLen)) return fail("KroQ KRZ1 tile_len must be 256");
+        const uint64_t expect_tiles = (static_cast<uint64_t>(raw[2]) * raw[4]) / static_cast<uint64_t>(kXeFitqV4TileLen);
+        if (static_cast<uint64_t>(raw[10]) != expect_tiles) return fail("KroQ KRZ1 total_tiles mismatch");
+        uint32_t norm_flags = 0u;
+        if (raw[1] == kKroqWireVer1) {
+            if ((zf & kKrz1V1FlagHasRowOffset) != 0u) norm_flags |= kXez4FlagHasRowOffset;
+            if ((zf & kKrz1V1FlagNibbleRowTier) != 0u) norm_flags |= kXez4FlagNibbleRowTier;
+            if ((zf & kKrz1V1FlagBit1Suh) == 0u) norm_flags |= kXez4FlagSuhFp16;
+            if ((zf & kKrz1V1FlagZeroSlm3600) != 0u) norm_flags |= kXez4FlagZeroSlm3600;
+        } else {
+            if ((zf & kKrz1V41FlagHasRowOffset) != 0u) norm_flags |= kXez4FlagHasRowOffset;
+            if ((zf & kKrz1V41FlagNibbleRowTier) != 0u) norm_flags |= kXez4FlagNibbleRowTier;
+            if ((zf & kKrz1V41FlagBit1Suh) == 0u) norm_flags |= kXez4FlagSuhFp16;
+            if ((zf & kKrz1V41FlagZeroSlm3600) != 0u) norm_flags |= kXez4FlagZeroSlm3600;
+        }
+        if ((norm_flags & kXez4FlagNibbleRowTier) != 0u && raw[5] > 16u) {
+            return fail("KroQ KRZ1 nibble_row_tier requires num_tiers <= 16");
+        }
+        out.magic = raw[0];
+        out.wire_ver_u32 = wver;
+        out.vocab_size = raw[2];
+        out.hidden_size = raw[3];
+        out.k_pad = raw[4];
+        out.num_tiers = raw[5];
+        out.block_size = kKrz1DefaultBlockSize;
+        out.flags = norm_flags;
+        out.state_bits = sb;
+        out.total_payload_bytes = static_cast<uint64_t>(raw[9]) | (static_cast<uint64_t>(raw[11]) << 32);
+        return true;
+    }
+
+    // Compact 8-word XEZ4 / KRZ1 header.
+    if (raw[6] < 16u || (raw[6] & (raw[6] - 1u)) != 0u) return fail("KroQ Zipf block_size must be power of two >= 16");
     if ((raw[7] & kXez4FlagNibbleRowTier) != 0u && raw[5] > 16u) {
-        return fail("XEZ4 nibble_row_tier requires num_tiers <= 16");
+        return fail("KroQ Zipf nibble_row_tier requires num_tiers <= 16");
     }
     out.magic = raw[0];
     out.wire_ver_u32 = wver;
@@ -73,11 +137,66 @@ inline bool parse_xefitq_zipf_header(std::span<const uint32_t> raw, XeFitqZipfHe
     out.num_tiers = raw[5];
     out.block_size = raw[6];
     out.flags = raw[7];
+    out.state_bits = 16u;
+    out.total_payload_bytes = 0u;
     return true;
 }
 
+inline bool parse_xefitq_zipf_header(const uint32_t* raw, size_t nwords, XeFitqZipfHeader& out,
+                                     std::string* err = nullptr) {
+    return parse_xefitq_zipf_header(std::span<const uint32_t>{raw, nwords}, out, err);
+}
+
+inline std::array<uint32_t, kKrz1HeaderWords> make_kroq_zipf_header_words(const XeFitqZipfHeader& h) noexcept {
+    const uint32_t ver = (h.wire_ver_u32 == kXeFitqV4WireVer41) ? kXeFitqV4WireVer41 : kKroqWireVer1;
+    uint32_t zf = 0u;
+    if (ver == kKroqWireVer1) {
+        if (h.zeroslm_3600() || h.flags == 0u) zf |= kKrz1V1FlagZeroSlm3600;
+        if (!h.suh_fp16()) zf |= kKrz1V1FlagBit1Suh;
+        if (h.nibble_row_tier()) zf |= kKrz1V1FlagNibbleRowTier;
+        if (h.has_row_offset()) zf |= kKrz1V1FlagHasRowOffset;
+    } else {
+        if (h.zeroslm_3600() || h.flags == 0u) zf |= kKrz1V41FlagZeroSlm3600;
+        if (!h.suh_fp16()) zf |= kKrz1V41FlagBit1Suh;
+        if (h.nibble_row_tier()) zf |= kKrz1V41FlagNibbleRowTier;
+        if (h.has_row_offset()) zf |= kKrz1V41FlagHasRowOffset;
+    }
+    const uint32_t total_tiles =
+        static_cast<uint32_t>((static_cast<uint64_t>(h.vocab_size) * h.k_pad) / static_cast<uint64_t>(kXeFitqV4TileLen));
+    return {kKroqMagicKrz1,
+            ver,
+            h.vocab_size,
+            h.hidden_size,
+            h.k_pad,
+            h.num_tiers,
+            h.state_bits ? h.state_bits : 16u,
+            zf,
+            static_cast<uint32_t>(kXeFitqV4TileLen),
+            static_cast<uint32_t>(h.total_payload_bytes & 0xFFFFFFFFULL),
+            total_tiles,
+            static_cast<uint32_t>(h.total_payload_bytes >> 32)};
+}
+
 inline std::array<uint32_t, kXez4HeaderWords> make_xefitq_zipf_header_words(const XeFitqZipfHeader& h) noexcept {
-    return {kXeFitqV4MagicXez4, h.wire_ver_u32, h.vocab_size, h.hidden_size, h.k_pad, h.num_tiers, h.block_size, h.flags};
+    const uint32_t magic = is_kroq_zipf_magic(h.magic) ? h.magic : kXeFitqV4MagicXez4;
+    return {magic, h.wire_ver_u32, h.vocab_size, h.hidden_size, h.k_pad, h.num_tiers, h.block_size, h.flags};
+}
+
+inline std::string find_kroq_zipf_header_key(const SafetensorsStore& st, const std::string& prefix) {
+    static constexpr const char* kSuffixes[] = {
+        ".kroq_v1_zipf.header",
+        ".kroq_zipf.header",
+        ".kroq.zipf.header",
+        ".krz1.header",
+        ".xefitq_v4p1_zipf.header",
+        ".xefitq_zipf.header",
+        ".xez4.header",
+    };
+    for (const char* suf : kSuffixes) {
+        const std::string key = prefix + suf;
+        if (st.has(key)) return key;
+    }
+    return {};
 }
 
 struct XeFitqZipfRowLoc {

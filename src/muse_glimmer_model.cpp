@@ -948,11 +948,7 @@ MuseGlimmerConfig load_muse_config_with_xefitq(const std::string& model_dir,
 }
 
 std::string find_muse_zipf_header_key(const SafetensorsStore& st, const std::string& base) {
-    const std::string k1 = base + ".xefitq_v4p1_zipf.header";
-    if (st.has(k1)) return k1;
-    const std::string k2 = base + ".xez4.header";
-    if (st.has(k2)) return k2;
-    return {};
+    return find_kroq_zipf_header_key(st, base);
 }
 
 std::vector<uint16_t> decode_muse_zipf_bf16(const SafetensorsStore& st, const std::string& base,
@@ -960,22 +956,22 @@ std::vector<uint16_t> decode_muse_zipf_bf16(const SafetensorsStore& st, const st
                                             int row_off, int row_cnt) {
     const std::string hdr_key = find_muse_zipf_header_key(st, base);
     if (hdr_key.empty()) {
-        throw std::runtime_error("MuseGlimmer XEZ4 missing header for '" + base + "'");
+        throw std::runtime_error("MuseGlimmer KroQ Zipf missing header for '" + base + "'");
     }
     const TensorView& tv_hdr = st.get(hdr_key);
-    if (tv_hdr.nbytes != kXez4HeaderWords * sizeof(uint32_t)) {
-        throw std::runtime_error("MuseGlimmer XEZ4 bad header size for '" + hdr_key + "'");
+    if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t) || (tv_hdr.nbytes % sizeof(uint32_t)) != 0u) {
+        throw std::runtime_error("MuseGlimmer KroQ Zipf bad header size for '" + hdr_key + "'");
     }
-    std::array<uint32_t, kXez4HeaderWords> raw_hdr{};
+    std::vector<uint32_t> raw_hdr(tv_hdr.nbytes / sizeof(uint32_t));
     st.read_tensor(tv_hdr, raw_hdr.data());
     XeFitqZipfHeader zh{};
     std::string err;
-    if (!parse_xefitq_zipf_header(raw_hdr, zh, &err)) {
-        throw std::runtime_error("MuseGlimmer XEZ4 invalid header '" + hdr_key + "': " + err);
+    if (!parse_xefitq_zipf_header(raw_hdr.data(), raw_hdr.size(), zh, &err)) {
+        throw std::runtime_error("MuseGlimmer KroQ Zipf invalid header '" + hdr_key + "': " + err);
     }
     if (static_cast<int>(zh.vocab_size) != expect_vocab || static_cast<int>(zh.hidden_size) != expect_h ||
         row_off < 0 || row_cnt <= 0 || row_off + row_cnt > expect_vocab) {
-        throw std::runtime_error("MuseGlimmer XEZ4 shape/slice mismatch on '" + base + "'");
+        throw std::runtime_error("MuseGlimmer KroQ Zipf shape/slice mismatch on '" + base + "'");
     }
     const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
     std::vector<uint16_t> bpw_n16(zh.num_tiers);
@@ -8288,7 +8284,7 @@ std::string MuseGlimmerModel::describe() const {
     char buf[256];
     const double kv_gib = (impl_->kv_vram_bytes + (impl_->zc && impl_->zc->table ? impl_->zc->table->stats().pool_vram_bytes : 0ULL)) / 1073741824.0;
     const char* fmt_name = impl_->xefitq
-                               ? (impl_->xefitq->is_v4p1 ? "XeFITQ-v4.1" : "XeFITQ-v4.0")
+                               ? (impl_->xefitq->is_v4p1 ? "KroQ" : "KroQ-v4.0")
                                : muse_quant_format_name(cfg_.quant_format);
     std::snprintf(buf, sizeof(buf),
                   "gpu%d[%s] layers=%d..%d fmt=%s kv=%s tp=%d/%d weights=%.2fGiB kv=%.2fGiB %s",

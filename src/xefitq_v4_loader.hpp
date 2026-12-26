@@ -129,6 +129,21 @@ inline bool slice_xefitq_v4_payload_host(std::span<const uint16_t> full_payload,
     return true;
 }
 
+inline std::string find_kroq_linear_header_key(const SafetensorsStore& st, const std::string& prefix) {
+    static constexpr const char* kSuffixes[] = {
+        ".kroq_v1.header",
+        ".kroq.header",
+        ".xefitq_v4p1.header",
+        ".xefitq_v4.header",
+        ".xefitq.header",
+    };
+    for (const char* suf : kSuffixes) {
+        const std::string key = prefix + suf;
+        if (st.has(key)) return key;
+    }
+    return {};
+}
+
 #ifndef XE_SAFETENSORS_CPU_ONLY
 
 // Move-only RAII GPU weight container for one XeFITQ v4.0/v4.1 linear projection.
@@ -191,10 +206,17 @@ struct XeFitqV4Linear {
     }
 
     static std::string find_header_key(const SafetensorsStore& st, const std::string& prefix) {
-        const std::string k41 = prefix + ".xefitq_v4p1.header";
-        if (st.has(k41)) return k41;
-        const std::string k40 = prefix + ".xefitq_v4.header";
-        if (st.has(k40)) return k40;
+        static constexpr const char* kSuffixes[] = {
+            ".kroq_v1.header",
+            ".kroq.header",
+            ".xefitq_v4p1.header",
+            ".xefitq_v4.header",
+            ".xefitq.header",
+        };
+        for (const char* suf : kSuffixes) {
+            const std::string key = prefix + suf;
+            if (st.has(key)) return key;
+        }
         return {};
     }
 
@@ -207,12 +229,12 @@ struct XeFitqV4Linear {
               XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
         const std::string hdr_key = find_header_key(st, prefix);
         if (hdr_key.empty()) {
-            throw std::runtime_error("XeFitqV4Linear::load: missing header tensor for '" + prefix + "'");
+            throw std::runtime_error("KroQLinear::load: missing header tensor for '" + prefix + "'");
         }
         const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
         const TensorView& tv_hdr = st.get(hdr_key);
         if (tv_hdr.nbytes != kXeFitqV4HeaderWords * sizeof(uint32_t)) {
-            throw std::runtime_error("XeFitqV4Linear::load: header byte count != 48 for '" + hdr_key + "'");
+            throw std::runtime_error("KroQLinear::load: header byte count != 48 for '" + hdr_key + "'");
         }
         std::array<uint32_t, kXeFitqV4HeaderWords> raw_hdr{};
         st.read_tensor(tv_hdr, raw_hdr.data());
@@ -220,43 +242,50 @@ struct XeFitqV4Linear {
         XeFitqV4Header parsed{};
         std::string err;
         if (!parse_xefitq_v4_header(raw_hdr, parsed, &err)) {
-            throw std::runtime_error("XeFitqV4Linear::load: invalid header '" + hdr_key + "': " + err);
+            throw std::runtime_error("KroQLinear::load: invalid header '" + hdr_key + "': " + err);
         }
         XeFitqV4SlicePlan plan{};
         if (!plan_xefitq_v4_shard_slice(parsed, shard, plan, &err)) {
-            throw std::runtime_error("XeFitqV4Linear::load: shard slice error for '" + prefix + "': " + err);
+            throw std::runtime_error("KroQLinear::load: shard slice error for '" + prefix + "': " + err);
         }
 
-        const std::string payload_key = st.has(stem + ".payload") ? (stem + ".payload") : (stem + ".trellis");
-        if (!st.has(payload_key)) {
-            throw std::runtime_error("XeFitqV4Linear::load: missing payload tensor for '" + prefix + "'");
+        std::string payload_key;
+        for (const char* psuf : {".stream", ".packed", ".payload", ".trellis"}) {
+            if (st.has(stem + psuf)) {
+                payload_key = stem + psuf;
+                break;
+            }
+        }
+        if (payload_key.empty()) {
+            throw std::runtime_error("KroQLinear::load: missing payload tensor for '" + prefix + "'");
         }
         const TensorView& tv_payload = st.get(payload_key);
         if (tv_payload.nbytes != parsed.payload_bytes()) {
-            throw std::runtime_error("XeFitqV4Linear::load: payload size mismatch for '" + payload_key + "'");
+            throw std::runtime_error("KroQLinear::load: payload size mismatch for '" + payload_key + "'");
         }
 
         const std::string svh_key = stem + ".svh";
         if (!st.has(svh_key)) {
-            throw std::runtime_error("XeFitqV4Linear::load: missing svh tensor '" + svh_key + "'");
+            throw std::runtime_error("KroQLinear::load: missing svh tensor '" + svh_key + "'");
         }
         const TensorView& tv_svh = st.get(svh_key);
         if (tv_svh.nbytes != static_cast<size_t>(parsed.n_pad) * sizeof(uint16_t)) {
-            throw std::runtime_error("XeFitqV4Linear::load: svh byte size mismatch for '" + svh_key + "'");
+            throw std::runtime_error("KroQLinear::load: svh byte size mismatch for '" + svh_key + "'");
         }
 
-        const std::string suh_key = parsed.used_fp16_sq()
+        const bool fp16_suh = parsed.suh_is_fp16();
+        const std::string suh_key = fp16_suh
             ? (st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh"))
             : (st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1") : (stem + ".suh"));
         if (!st.has(suh_key)) {
-            throw std::runtime_error("XeFitqV4Linear::load: missing suh tensor '" + suh_key + "'");
+            throw std::runtime_error("KroQLinear::load: missing suh tensor '" + suh_key + "'");
         }
         const TensorView& tv_suh = st.get(suh_key);
-        const size_t expect_suh_bytes = parsed.used_fp16_sq()
+        const size_t expect_suh_bytes = fp16_suh
             ? (static_cast<size_t>(parsed.k_pad) * sizeof(uint16_t))
             : (static_cast<size_t>(parsed.k_pad) / 8u);
         if (tv_suh.nbytes != expect_suh_bytes) {
-            throw std::runtime_error("XeFitqV4Linear::load: suh byte size mismatch for '" + suh_key + "'");
+            throw std::runtime_error("KroQLinear::load: suh byte size mismatch for '" + suh_key + "'");
         }
 
         XeFitqV4Linear tmp;
@@ -283,7 +312,7 @@ struct XeFitqV4Linear {
                 st.read_tensor(tv_payload, full_w.data());
                 std::vector<uint16_t> local_w(tmp.payload_bytes / 2u);
                 if (!slice_xefitq_v4_payload_host(full_w, plan, local_w)) {
-                    throw std::runtime_error("XeFitqV4Linear::load: payload tile slice failed");
+                    throw std::runtime_error("KroQLinear::load: payload tile slice failed");
                 }
                 rt.h2d(tmp.d_payload, local_w.data(), tmp.payload_bytes);
                 rt.sync();
@@ -302,7 +331,7 @@ struct XeFitqV4Linear {
             }
 
             // 3. Upload suh (sliced identically on ColK).
-            if (parsed.used_fp16_sq()) {
+            if (fp16_suh) {
                 std::vector<uint16_t> full_suh(parsed.k_pad);
                 st.read_tensor(tv_suh, full_suh.data());
                 std::vector<uint16_t> local_suh(full_suh.begin() + plan.col_begin,

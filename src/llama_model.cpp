@@ -451,8 +451,7 @@ struct LlamaXeFitqZipfRuntime {
     }
 
     static std::string find_zipf_header(const SafetensorsStore& st, const std::string& prefix) {
-        const std::string k = prefix + ".xefitq_v4p1_zipf.header";
-        return st.has(k) ? k : std::string{};
+        return find_kroq_zipf_header_key(st, prefix);
     }
 
     void load(L0Runtime& rt, const SafetensorsStore& st, const std::string& prefix,
@@ -460,22 +459,20 @@ struct LlamaXeFitqZipfRuntime {
               bool upload_gpu = true) {
         const std::string hdr_key = find_zipf_header(st, prefix);
         if (hdr_key.empty()) {
-            throw std::runtime_error("Llama XEZ4: missing header for '" + prefix + "'");
+            throw std::runtime_error("Llama KroQ Zipf: missing header for '" + prefix + "'");
         }
         const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
-        std::array<uint32_t, kXez4HeaderWords> raw_hdr{};
         const TensorView& tv_hdr = st.get(hdr_key);
-        if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t)) {
-            throw std::runtime_error("Llama XEZ4: truncated header '" + hdr_key + "'");
+        if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t) || (tv_hdr.nbytes % sizeof(uint32_t)) != 0u) {
+            throw std::runtime_error("Llama KroQ Zipf: truncated header '" + hdr_key + "'");
         }
         std::vector<uint32_t> tmp_hdr(tv_hdr.nbytes / sizeof(uint32_t));
         st.read_tensor(tv_hdr, tmp_hdr.data());
-        std::copy_n(tmp_hdr.begin(), kXez4HeaderWords, raw_hdr.begin());
 
         XeFitqZipfHeader zh{};
         std::string err;
-        if (!parse_xefitq_zipf_header(raw_hdr, zh, &err)) {
-            throw std::runtime_error("Llama XEZ4 invalid header: " + err);
+        if (!parse_xefitq_zipf_header(tmp_hdr.data(), tmp_hdr.size(), zh, &err)) {
+            throw std::runtime_error("Llama KroQ Zipf invalid header: " + err);
         }
         if ((int)zh.vocab_size != expect_vocab || (int)zh.hidden_size != expect_hidden) {
             throw std::runtime_error("Llama XEZ4 vocab/hidden dimension mismatch");
@@ -823,11 +820,11 @@ LlamaDenseEngine::LlamaDenseEngine(L0Runtime& l0, const std::string& kernel_dir,
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const char* fmt_tag = xefitq_
-        ? (xefitq_->is_v4p1 ? "XeFITQ-v4.1" : "XeFITQ-v4.0")
+        ? (xefitq_->is_v4p1 ? "KroQ" : "KroQ-v4.0")
         : (cfg_.is_exl3 ? "EXL3-mul1" : "XeBit4");
     const std::string detail_tag = xefitq_
         ? (std::string(", prefill=") + exl3_prefill_dtype_name(xefitq_->policy) +
-           (xefitq_->zipf_embed.loaded ? ", zipf=XEZ4" : ""))
+           (xefitq_->zipf_embed.loaded ? (std::string(", zipf=") + xefitq_->zipf_embed.gpu.index.hdr.magic_name()) : ""))
         : (cfg_.is_exl3
             ? (std::string(", prefill=") + exl3_prefill_dtype_name(cfg_.exl3_prefill_dtype) +
                ", l2strip=" + (exl3_dp_enabled_ ? (exl3_dp_int8_ ? "int8" : "fp16") : "off"))

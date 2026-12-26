@@ -35,7 +35,7 @@ bool xefitq_v4_probe_kernels(L0Runtime& l0, const std::string& kernel_dir, XeFit
 void xefitq_v4_log_env_rollbacks(const XeFitqV4EnvFlags& env) {
     if (env.no_fuse || env.no_verify_xmx || env.prefill_fp16 || env.lora_no_double) {
         std::fprintf(stderr,
-                     "[XeFITQ-v4] active diagnostic rollbacks: no_fuse=%d no_verify_xmx=%d "
+                     "[KroQ] active diagnostic rollbacks: no_fuse=%d no_verify_xmx=%d "
                      "prefill_fp16=%d lora_no_double=%d\n",
                      env.no_fuse ? 1 : 0, env.no_verify_xmx ? 1 : 0,
                      env.prefill_fp16 ? 1 : 0, env.lora_no_double ? 1 : 0);
