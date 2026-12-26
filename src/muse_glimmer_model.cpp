@@ -3677,11 +3677,12 @@ struct MuseGlimmerModel::Impl {
             const auto& part = lm_head.exl3_parts[0];
             void* raw_dst = (part.N != lm_head.N && d_logits_exl3_pad != nullptr) ? d_logits_exl3_pad : d_logits;
             launch_lm_head_f32(x, d_logits, M, out_mult, softcap, allow_xmx, /*skip_exl3_scale_softcap=*/true);
-            rt->launch(k_top64_s1_strided, (uint32_t)kTop64Parts, (uint32_t)M, 1, 256, 1, 1,
-                       raw_dst, d_top64_part_ids, d_top64_part_vals, M, v_local, part.N, kTop64Parts);
+            const int n_parts = (M > 4) ? 16 : kTop64Parts;
+            rt->launch(k_top64_s1_strided, (uint32_t)n_parts, (uint32_t)M, 1, 64, 1, 1,
+                       raw_dst, d_top64_part_ids, d_top64_part_vals, M, v_local, part.N, n_parts);
             rt->launch(k_top64_s2_scaled, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_top64_part_ids, d_top64_part_vals, d_top64_ids, d_top64_vals,
-                       M, kTop64Parts, out_mult, softcap);
+                       M, n_parts, out_mult, softcap);
             last_logits_raw_exl3 = true;
         } else {
             launch_lm_head_f32(x, d_logits, M, out_mult, softcap, allow_xmx, false);
@@ -3824,10 +3825,11 @@ struct MuseGlimmerModel::Impl {
     // 2-stage parallel GPU Top-64 across all Xe-cores (32 partitions -> ~22 us vs 691 us single-WG!).
     void launch_top64_f32(void* logits_dev, int M, int V) {
         if (V >= kTop64Parts * 64) {
-            rt->launch(k_top64_s1, (uint32_t)kTop64Parts, (uint32_t)M, 1, 256, 1, 1,
-                       logits_dev, d_top64_part_ids, d_top64_part_vals, M, V, kTop64Parts);
+            const int n_parts = (M > 4) ? 16 : kTop64Parts;
+            rt->launch(k_top64_s1, (uint32_t)n_parts, (uint32_t)M, 1, 64, 1, 1,
+                       logits_dev, d_top64_part_ids, d_top64_part_vals, M, V, n_parts);
             rt->launch(k_top64_s2, (uint32_t)M, 1, 1, 256, 1, 1,
-                       d_top64_part_ids, d_top64_part_vals, d_top64_ids, d_top64_vals, M, kTop64Parts);
+                       d_top64_part_ids, d_top64_part_vals, d_top64_ids, d_top64_vals, M, n_parts);
         } else {
             rt->launch(k_argmax_top64, (uint32_t)M, 1, 1, 256, 1, 1,
                        logits_dev, d_top64_ids, d_top64_vals, M, V);

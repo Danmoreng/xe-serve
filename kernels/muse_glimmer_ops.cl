@@ -3424,10 +3424,29 @@ kernel void mg_argmax_top64_f32(
     }
 }
 
-// 21c. 2-Stage Parallel Top-64 Stage 1: splits vocab V across n_parts WGs per row (e.g. n_parts=32 -> all Xe-cores!).
-//      Writes sorted 64 (id, val) per (m, p) preserving INT_MAX sentinels for exact tie-breaking parity with mg_argmax_top64_f32.
-// Grid: (n_parts, M, 1), Local: (256, 1, 1)
-__attribute__((reqd_work_group_size(256, 1, 1)))
+// O(1) ordered insertion of (nv, ni) into a descending 64-element subgroup list (lv[0..3], li[0..3]).
+// Caller guarantees mg_tk_better(nv, ni, lv[3]@lane15, li[3]@lane15).
+inline void mg_tk_insert64(float lv[4], int li[4], const float nv, const int ni, const int lane) {
+    const uint cnt = (mg_tk_better(lv[0], li[0], nv, ni) ? 1u : 0u)
+                   + (mg_tk_better(lv[1], li[1], nv, ni) ? 1u : 0u)
+                   + (mg_tk_better(lv[2], li[2], nv, ni) ? 1u : 0u)
+                   + (mg_tk_better(lv[3], li[3], nv, ni) ? 1u : 0u);
+    const uint pos = sub_group_reduce_add(cnt);
+    const float pv3 = intel_sub_group_shuffle_up(lv[3], lv[3], 1u);
+    const int   pi3 = intel_sub_group_shuffle_up(li[3], li[3], 1u);
+    const uint p0 = (uint)(4 * lane);
+    if (p0 + 3u > pos) { lv[3] = lv[2]; li[3] = li[2]; } else if (p0 + 3u == pos) { lv[3] = nv; li[3] = ni; }
+    if (p0 + 2u > pos) { lv[2] = lv[1]; li[2] = li[1]; } else if (p0 + 2u == pos) { lv[2] = nv; li[2] = ni; }
+    if (p0 + 1u > pos) { lv[1] = lv[0]; li[1] = li[0]; } else if (p0 + 1u == pos) { lv[1] = nv; li[1] = ni; }
+    if (p0 + 0u > pos) { lv[0] = pv3;   li[0] = pi3;   } else if (p0 + 0u == pos) { lv[0] = nv; li[0] = ni; }
+}
+
+// 21c. Fast 2-Stage Parallel Top-64 Stage 1:
+//      4 SGs/WG (local=64 -> 4x longer slices/SG vs 16 SGs/WG!), sorts chunk 0 directly,
+//      then uses sub_group_ballot-gated O(1) mg_tk_insert64 when <= 8 hits (bitonic sort64+merge64 fallback).
+//      Exact 0-ULP tie-breaking parity with mg_argmax_top64_f32 (higher finite float, lower token id).
+// Grid: (n_parts, M, 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(MG_SG)))
 kernel void mg_top64_s1_f32(
     const global float* restrict logits,
@@ -3438,7 +3457,7 @@ kernel void mg_top64_s1_f32(
     const int p = (int)get_group_id(0);
     const int m = (int)get_group_id(1);
     if (p >= n_parts || m >= M) return;
-    const int sg   = (int)get_sub_group_id();       // 0..15
+    const int sg   = (int)get_sub_group_id();       // 0..3
     const int lane = (int)get_sub_group_local_id(); // 0..15
     const global float* row = logits + (size_t)m * (size_t)V;
 
@@ -3449,21 +3468,49 @@ kernel void mg_top64_s1_f32(
 
     float lv[4];
     int   li[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+    float tv = -INFINITY;
+    int   ti = INT_MAX;
 
-    for (int b0 = p_start + sg * 64; b0 < p_end; b0 += 16 * 64) {
+    const int b_first = p_start + sg * 64;
+    if (b_first < p_end) {
+        const int i0 = b_first + 4 * lane;
+        if (i0 + 3 < p_end) {
+            const float4 x = vload4(0, row + i0);
+            lv[0] = isfinite(x.s0) ? x.s0 : -INFINITY; li[0] = i0 + 0;
+            lv[1] = isfinite(x.s1) ? x.s1 : -INFINITY; li[1] = i0 + 1;
+            lv[2] = isfinite(x.s2) ? x.s2 : -INFINITY; li[2] = i0 + 2;
+            lv[3] = isfinite(x.s3) ? x.s3 : -INFINITY; li[3] = i0 + 3;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (i0 + j < p_end) {
+                    const float v = row[i0 + j];
+                    lv[j] = isfinite(v) ? v : -INFINITY;
+                    li[j] = i0 + j;
+                } else {
+                    lv[j] = -INFINITY;
+                    li[j] = INT_MAX;
+                }
+            }
+        }
+        mg_tk_sort64(lv, li, lane);
+        tv = sub_group_broadcast(lv[3], 15);
+        ti = sub_group_broadcast(li[3], 15);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+    }
+
+    for (int b0 = b_first + 4 * 64; b0 < p_end; b0 += 4 * 64) {
         const int i0 = b0 + 4 * lane;
         float bv[4];
         int   bi[4];
         if (i0 + 3 < p_end) {
             const float4 x = vload4(0, row + i0);
-            bv[0] = x.s0; bv[1] = x.s1; bv[2] = x.s2; bv[3] = x.s3;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                bi[j] = i0 + j;
-                if (!isfinite(bv[j])) bv[j] = -INFINITY;
-            }
+            bv[0] = isfinite(x.s0) ? x.s0 : -INFINITY; bi[0] = i0 + 0;
+            bv[1] = isfinite(x.s1) ? x.s1 : -INFINITY; bi[1] = i0 + 1;
+            bv[2] = isfinite(x.s2) ? x.s2 : -INFINITY; bi[2] = i0 + 2;
+            bv[3] = isfinite(x.s3) ? x.s3 : -INFINITY; bi[3] = i0 + 3;
         } else {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -3477,19 +3524,74 @@ kernel void mg_top64_s1_f32(
                 }
             }
         }
-        const float tv = sub_group_broadcast(lv[3], 15);
-        const int   ti = sub_group_broadcast(li[3], 15);
-        const bool enters = mg_tk_better(bv[0], bi[0], tv, ti) || mg_tk_better(bv[1], bi[1], tv, ti) ||
-                            mg_tk_better(bv[2], bi[2], tv, ti) || mg_tk_better(bv[3], bi[3], tv, ti);
-        if (sub_group_any(enters)) {
-            mg_tk_sort64(bv, bi, lane);
-            mg_tk_merge64(lv, li, bv, bi, lane);
+        const bool e0 = mg_tk_better(bv[0], bi[0], tv, ti);
+        const bool e1 = mg_tk_better(bv[1], bi[1], tv, ti);
+        const bool e2 = mg_tk_better(bv[2], bi[2], tv, ti);
+        const bool e3 = mg_tk_better(bv[3], bi[3], tv, ti);
+        if (sub_group_any(e0 || e1 || e2 || e3)) {
+            const uint m0 = sub_group_ballot(e0).x & 0xFFFFu;
+            const uint m1 = sub_group_ballot(e1).x & 0xFFFFu;
+            const uint m2 = sub_group_ballot(e2).x & 0xFFFFu;
+            const uint m3 = sub_group_ballot(e3).x & 0xFFFFu;
+            const uint hits = popcount(m0) + popcount(m1) + popcount(m2) + popcount(m3);
+            if (hits <= 8u) {
+                uint mm;
+                mm = m0;
+                while (mm != 0u) {
+                    const uint src = ctz(mm); mm &= mm - 1u;
+                    const float nv = sub_group_broadcast(bv[0], src);
+                    const int   ni = sub_group_broadcast(bi[0], src);
+                    if (mg_tk_better(nv, ni, tv, ti)) {
+                        mg_tk_insert64(lv, li, nv, ni, lane);
+                        tv = sub_group_broadcast(lv[3], 15);
+                        ti = sub_group_broadcast(li[3], 15);
+                    }
+                }
+                mm = m1;
+                while (mm != 0u) {
+                    const uint src = ctz(mm); mm &= mm - 1u;
+                    const float nv = sub_group_broadcast(bv[1], src);
+                    const int   ni = sub_group_broadcast(bi[1], src);
+                    if (mg_tk_better(nv, ni, tv, ti)) {
+                        mg_tk_insert64(lv, li, nv, ni, lane);
+                        tv = sub_group_broadcast(lv[3], 15);
+                        ti = sub_group_broadcast(li[3], 15);
+                    }
+                }
+                mm = m2;
+                while (mm != 0u) {
+                    const uint src = ctz(mm); mm &= mm - 1u;
+                    const float nv = sub_group_broadcast(bv[2], src);
+                    const int   ni = sub_group_broadcast(bi[2], src);
+                    if (mg_tk_better(nv, ni, tv, ti)) {
+                        mg_tk_insert64(lv, li, nv, ni, lane);
+                        tv = sub_group_broadcast(lv[3], 15);
+                        ti = sub_group_broadcast(li[3], 15);
+                    }
+                }
+                mm = m3;
+                while (mm != 0u) {
+                    const uint src = ctz(mm); mm &= mm - 1u;
+                    const float nv = sub_group_broadcast(bv[3], src);
+                    const int   ni = sub_group_broadcast(bi[3], src);
+                    if (mg_tk_better(nv, ni, tv, ti)) {
+                        mg_tk_insert64(lv, li, nv, ni, lane);
+                        tv = sub_group_broadcast(lv[3], 15);
+                        ti = sub_group_broadcast(li[3], 15);
+                    }
+                }
+            } else {
+                mg_tk_sort64(bv, bi, lane);
+                mg_tk_merge64(lv, li, bv, bi, lane);
+                tv = sub_group_broadcast(lv[3], 15);
+                ti = sub_group_broadcast(li[3], 15);
+            }
         }
     }
 
-    local float s_v[8][64];
-    local int   s_i[8][64];
-    for (int step = 1; step < 16; step <<= 1) {
+    local float s_v[2][64];
+    local int   s_i[2][64];
+    for (int step = 1; step < 4; step <<= 1) {
         if ((sg & (2 * step - 1)) == step) {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -3598,8 +3700,9 @@ kernel void mg_top64_s2_f32(
 
 // 21e. Strided 2-Stage Parallel Top-64 Stage 1: reads padded rows (stride_in >= V) directly so EXL3 lm_head
 //      skips the full-vocab mg_logit_scale_softcap_f32 copy pass on top64-only verify/decode steps.
-// Grid: (n_parts, M, 1), Local: (256, 1, 1)
-__attribute__((reqd_work_group_size(256, 1, 1)))
+//      4 SGs/WG (local=64), ballot-gated O(1) mg_tk_insert64 (bitonic sort64+merge64 fallback).
+// Grid: (n_parts, M, 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(MG_SG)))
 kernel void mg_top64_s1_strided_f32(
     const global float* restrict logits,
@@ -3610,7 +3713,7 @@ kernel void mg_top64_s1_strided_f32(
     const int p = (int)get_group_id(0);
     const int m = (int)get_group_id(1);
     if (p >= n_parts || m >= M) return;
-    const int sg   = (int)get_sub_group_id();       // 0..15
+    const int sg   = (int)get_sub_group_id();       // 0..3
     const int lane = (int)get_sub_group_local_id(); // 0..15
     const global float* row = logits + (size_t)m * (size_t)stride_in;
 
@@ -3621,21 +3724,49 @@ kernel void mg_top64_s1_strided_f32(
 
     float lv[4];
     int   li[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+    float tv = -INFINITY;
+    int   ti = INT_MAX;
 
-    for (int b0 = p_start + sg * 64; b0 < p_end; b0 += 16 * 64) {
+    const int b_first = p_start + sg * 64;
+    if (b_first < p_end) {
+        const int i0 = b_first + 4 * lane;
+        if (i0 + 3 < p_end) {
+            const float4 x = vload4(0, row + i0);
+            lv[0] = isfinite(x.s0) ? x.s0 : -INFINITY; li[0] = i0 + 0;
+            lv[1] = isfinite(x.s1) ? x.s1 : -INFINITY; li[1] = i0 + 1;
+            lv[2] = isfinite(x.s2) ? x.s2 : -INFINITY; li[2] = i0 + 2;
+            lv[3] = isfinite(x.s3) ? x.s3 : -INFINITY; li[3] = i0 + 3;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (i0 + j < p_end) {
+                    const float v = row[i0 + j];
+                    lv[j] = isfinite(v) ? v : -INFINITY;
+                    li[j] = i0 + j;
+                } else {
+                    lv[j] = -INFINITY;
+                    li[j] = INT_MAX;
+                }
+            }
+        }
+        mg_tk_sort64(lv, li, lane);
+        tv = sub_group_broadcast(lv[3], 15);
+        ti = sub_group_broadcast(li[3], 15);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+    }
+
+    for (int b0 = b_first + 4 * 64; b0 < p_end; b0 += 4 * 64) {
         const int i0 = b0 + 4 * lane;
         float bv[4];
         int   bi[4];
         if (i0 + 3 < p_end) {
             const float4 x = vload4(0, row + i0);
-            bv[0] = x.s0; bv[1] = x.s1; bv[2] = x.s2; bv[3] = x.s3;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                bi[j] = i0 + j;
-                if (!isfinite(bv[j])) bv[j] = -INFINITY;
-            }
+            bv[0] = isfinite(x.s0) ? x.s0 : -INFINITY; bi[0] = i0 + 0;
+            bv[1] = isfinite(x.s1) ? x.s1 : -INFINITY; bi[1] = i0 + 1;
+            bv[2] = isfinite(x.s2) ? x.s2 : -INFINITY; bi[2] = i0 + 2;
+            bv[3] = isfinite(x.s3) ? x.s3 : -INFINITY; bi[3] = i0 + 3;
         } else {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -3649,19 +3780,74 @@ kernel void mg_top64_s1_strided_f32(
                 }
             }
         }
-        const float tv = sub_group_broadcast(lv[3], 15);
-        const int   ti = sub_group_broadcast(li[3], 15);
-        const bool enters = mg_tk_better(bv[0], bi[0], tv, ti) || mg_tk_better(bv[1], bi[1], tv, ti) ||
-                            mg_tk_better(bv[2], bi[2], tv, ti) || mg_tk_better(bv[3], bi[3], tv, ti);
-        if (sub_group_any(enters)) {
-            mg_tk_sort64(bv, bi, lane);
-            mg_tk_merge64(lv, li, bv, bi, lane);
+        const bool e0 = mg_tk_better(bv[0], bi[0], tv, ti);
+        const bool e1 = mg_tk_better(bv[1], bi[1], tv, ti);
+        const bool e2 = mg_tk_better(bv[2], bi[2], tv, ti);
+        const bool e3 = mg_tk_better(bv[3], bi[3], tv, ti);
+        if (sub_group_any(e0 || e1 || e2 || e3)) {
+            const uint m0 = sub_group_ballot(e0).x & 0xFFFFu;
+            const uint m1 = sub_group_ballot(e1).x & 0xFFFFu;
+            const uint m2 = sub_group_ballot(e2).x & 0xFFFFu;
+            const uint m3 = sub_group_ballot(e3).x & 0xFFFFu;
+            const uint hits = popcount(m0) + popcount(m1) + popcount(m2) + popcount(m3);
+            if (hits <= 8u) {
+                uint mm;
+                mm = m0;
+                while (mm != 0u) {
+                    const uint src = ctz(mm); mm &= mm - 1u;
+                    const float nv = sub_group_broadcast(bv[0], src);
+                    const int   ni = sub_group_broadcast(bi[0], src);
+                    if (mg_tk_better(nv, ni, tv, ti)) {
+                        mg_tk_insert64(lv, li, nv, ni, lane);
+                        tv = sub_group_broadcast(lv[3], 15);
+                        ti = sub_group_broadcast(li[3], 15);
+                    }
+                }
+                mm = m1;
+                while (mm != 0u) {
+                    const uint src = ctz(mm); mm &= mm - 1u;
+                    const float nv = sub_group_broadcast(bv[1], src);
+                    const int   ni = sub_group_broadcast(bi[1], src);
+                    if (mg_tk_better(nv, ni, tv, ti)) {
+                        mg_tk_insert64(lv, li, nv, ni, lane);
+                        tv = sub_group_broadcast(lv[3], 15);
+                        ti = sub_group_broadcast(li[3], 15);
+                    }
+                }
+                mm = m2;
+                while (mm != 0u) {
+                    const uint src = ctz(mm); mm &= mm - 1u;
+                    const float nv = sub_group_broadcast(bv[2], src);
+                    const int   ni = sub_group_broadcast(bi[2], src);
+                    if (mg_tk_better(nv, ni, tv, ti)) {
+                        mg_tk_insert64(lv, li, nv, ni, lane);
+                        tv = sub_group_broadcast(lv[3], 15);
+                        ti = sub_group_broadcast(li[3], 15);
+                    }
+                }
+                mm = m3;
+                while (mm != 0u) {
+                    const uint src = ctz(mm); mm &= mm - 1u;
+                    const float nv = sub_group_broadcast(bv[3], src);
+                    const int   ni = sub_group_broadcast(bi[3], src);
+                    if (mg_tk_better(nv, ni, tv, ti)) {
+                        mg_tk_insert64(lv, li, nv, ni, lane);
+                        tv = sub_group_broadcast(lv[3], 15);
+                        ti = sub_group_broadcast(li[3], 15);
+                    }
+                }
+            } else {
+                mg_tk_sort64(bv, bi, lane);
+                mg_tk_merge64(lv, li, bv, bi, lane);
+                tv = sub_group_broadcast(lv[3], 15);
+                ti = sub_group_broadcast(li[3], 15);
+            }
         }
     }
 
-    local float s_v[8][64];
-    local int   s_i[8][64];
-    for (int step = 1; step < 16; step <<= 1) {
+    local float s_v[2][64];
+    local int   s_i[2][64];
+    for (int step = 1; step < 4; step <<= 1) {
         if ((sg & (2 * step - 1)) == step) {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
