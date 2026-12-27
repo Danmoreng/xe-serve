@@ -11016,6 +11016,65 @@ static int run_main(int argc, char** original_argv) {
                 return battlemage_visible;
             }, nullptr, nullptr, [] {
                 return topology_doctor_devices(discover_topology_devices());
+            }, [](int ga, int gb) -> xe2::doctor::TpLinkMetrics {
+                xe2::doctor::TpLinkMetrics m;
+                m.gpu_a = ga;
+                m.gpu_b = gb;
+                try {
+                    xe2::L0Runtime ra(ga);
+                    xe2::L0Runtime rb(gb);
+                    uint32_t qcnt = 0;
+                    if (zeDeviceGetCommandQueueGroupProperties(ra.device_, &qcnt, nullptr) == ZE_RESULT_SUCCESS && qcnt > 0) {
+                        std::vector<ze_command_queue_group_properties_t> qgp(qcnt);
+                        for (auto& p : qgp) p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+                        if (zeDeviceGetCommandQueueGroupProperties(ra.device_, &qcnt, qgp.data()) == ZE_RESULT_SUCCESS) {
+                            for (const auto& p : qgp) {
+                                if (p.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) {
+                                    m.compute_queues = std::max(m.compute_queues, p.numQueues);
+                                } else if (p.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) {
+                                    m.copy_queues += p.numQueues;
+                                }
+                            }
+                        }
+                    }
+                    m.probed = true;
+                    if (!xe2::L0Runtime::can_access_peer(ra, rb) || !ra.warmup_peer_copy(rb)) {
+                        m.p2p_ok = false;
+                        m.error = "Peer access or 64 B P2P warmup rejected between GPUs " +
+                                  std::to_string(ga) + " and " + std::to_string(gb);
+                        return m;
+                    }
+                    constexpr size_t kSmall = 64ULL << 10;
+                    constexpr size_t kLarge = 4ULL << 20;
+                    void* src_a = ra.alloc_device_peer(kLarge);
+                    void* dst_b = rb.alloc_device_peer(kLarge);
+                    try {
+                        for (int w = 0; w < 3; ++w) { ra.d2d(dst_b, src_a, kSmall); ra.sync(); }
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int it = 0; it < 20; ++it) { ra.d2d(dst_b, src_a, kSmall); ra.sync(); }
+                        const double us_small = std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - t0).count() / 20.0;
+
+                        for (int w = 0; w < 2; ++w) { ra.d2d(dst_b, src_a, kLarge); ra.sync(); }
+                        const auto t1 = std::chrono::steady_clock::now();
+                        for (int it = 0; it < 10; ++it) { ra.d2d(dst_b, src_a, kLarge); ra.sync(); }
+                        const double sec_large = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t1).count() / 10.0;
+
+                        m.p2p_ok = true;
+                        m.p2p_64k_us = us_small;
+                        m.p2p_4m_gbps = (sec_large > 0.0) ? ((double)kLarge / (sec_large * 1e9)) : 0.0;
+                    } catch (const std::exception& e) {
+                        m.p2p_ok = false;
+                        m.error = e.what();
+                    }
+                    ra.free_device(src_a, kLarge);
+                    rb.free_device(dst_b, kLarge);
+                } catch (const std::exception& e) {
+                    m.probed = false;
+                    m.error = e.what();
+                }
+                return m;
             });
         }
         if (cmd == "quickstart") {
