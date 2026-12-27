@@ -23,6 +23,20 @@ enum class XeFitqV4Route : uint8_t {
     ExactFp16       = 4, // Gemma-4 12B auto or --prefill-precision bf16 / XE_XEFITQ_PREFILL_FP16=1
 };
 
+// 1/8-bpw M=1 specialized decode rungs plus integer k2/k3/k4/k5.
+inline bool xefitq_v4_has_m1_specialized_n16(uint32_t n16) noexcept {
+    switch (n16) {
+        case 24u: case 26u: case 28u: case 30u: case 32u:
+        case 34u: case 36u: case 38u: case 40u: case 42u:
+        case 44u: case 46u: case 48u: case 50u: case 52u:
+        case 54u: case 56u: case 58u: case 60u: case 62u:
+        case 64u: case 80u:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Pure-CPU route selector (100% testable without GPU).
 inline XeFitqV4Route select_xefitq_v4_route(int m_rows, const XeFitqV4Header& hdr,
                                             Exl3PrefillDtype policy, bool is_gemma4_12b,
@@ -66,10 +80,24 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_dec_m1_k3 = nullptr;
     ze_kernel_handle_t k_dec_m1_k4 = nullptr;
     ze_kernel_handle_t k_dec_m1_k5 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k1p5 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k1p625 = nullptr;
     ze_kernel_handle_t k_dec_m1_k1p75 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k1p875 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k2p125 = nullptr;
     ze_kernel_handle_t k_dec_m1_k2p25 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k2p375 = nullptr;
     ze_kernel_handle_t k_dec_m1_k2p5 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k2p625 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k2p75 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k2p875 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k3p125 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k3p25 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k3p375 = nullptr;
     ze_kernel_handle_t k_dec_m1_k3p5 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k3p625 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k3p75 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k3p875 = nullptr;
     ze_kernel_handle_t k_pair_gateup_silu = nullptr;
     ze_kernel_handle_t k_triple_qkv = nullptr;
     ze_kernel_handle_t k_h128_epilogue = nullptr;
@@ -122,10 +150,24 @@ struct XeFitqV4Kernels {
         k_dec_m1_k3        = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3");
         k_dec_m1_k4        = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k4");
         k_dec_m1_k5        = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5");
+        k_dec_m1_k1p5      = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k1p5");
+        k_dec_m1_k1p625    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k1p625");
         k_dec_m1_k1p75     = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k1p75");
+        k_dec_m1_k1p875    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k1p875");
+        k_dec_m1_k2p125    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p125");
         k_dec_m1_k2p25     = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p25");
+        k_dec_m1_k2p375    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p375");
         k_dec_m1_k2p5      = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p5");
+        k_dec_m1_k2p625    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p625");
+        k_dec_m1_k2p75     = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p75");
+        k_dec_m1_k2p875    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p875");
+        k_dec_m1_k3p125    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3p125");
+        k_dec_m1_k3p25     = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3p25");
+        k_dec_m1_k3p375    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3p375");
         k_dec_m1_k3p5      = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3p5");
+        k_dec_m1_k3p625    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3p625");
+        k_dec_m1_k3p75     = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3p75");
+        k_dec_m1_k3p875    = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3p875");
         k_pair_gateup_silu = l0.try_get_kernel(mod_decode, "xefitq_v4_pair_dec_gateup_silu");
         k_triple_qkv       = l0.try_get_kernel(mod_decode, "xefitq_v4_triple_dec_qkv");
         k_h128_epilogue    = l0.try_get_kernel(mod_decode, "xefitq_v4_h128_svh_epilogue");
@@ -254,16 +296,33 @@ inline void xefitq_v4_launch_decode_m1(
     const uint32_t gx = static_cast<uint32_t>((n + 15) / 16);
     void* d_dots = (h_mode == 2) ? l0.ensure_xefitq_h128_dots(n) : nullptr;
 
-    if (w.hdr.state_bits == 16u && w.hdr.p_extra == 0u) {
+    if (w.hdr.state_bits == 16u) {
         ze_kernel_handle_t fast_k = nullptr;
-        if (w.hdr.n16 == 32u) fast_k = k.k_dec_m1_k2;
-        else if (w.hdr.n16 == 48u) fast_k = k.k_dec_m1_k3;
-        else if (w.hdr.n16 == 64u) fast_k = k.k_dec_m1_k4;
-        else if (w.hdr.n16 == 80u) fast_k = k.k_dec_m1_k5;
-        else if (w.hdr.n16 == 28u) fast_k = k.k_dec_m1_k1p75;
-        else if (w.hdr.n16 == 36u) fast_k = k.k_dec_m1_k2p25;
-        else if (w.hdr.n16 == 40u) fast_k = k.k_dec_m1_k2p5;
-        else if (w.hdr.n16 == 56u) fast_k = k.k_dec_m1_k3p5;
+        switch (w.hdr.n16) {
+            case 24u: fast_k = k.k_dec_m1_k1p5; break;
+            case 26u: fast_k = k.k_dec_m1_k1p625; break;
+            case 28u: fast_k = k.k_dec_m1_k1p75; break;
+            case 30u: fast_k = k.k_dec_m1_k1p875; break;
+            case 32u: fast_k = k.k_dec_m1_k2; break;
+            case 34u: fast_k = k.k_dec_m1_k2p125; break;
+            case 36u: fast_k = k.k_dec_m1_k2p25; break;
+            case 38u: fast_k = k.k_dec_m1_k2p375; break;
+            case 40u: fast_k = k.k_dec_m1_k2p5; break;
+            case 42u: fast_k = k.k_dec_m1_k2p625; break;
+            case 44u: fast_k = k.k_dec_m1_k2p75; break;
+            case 46u: fast_k = k.k_dec_m1_k2p875; break;
+            case 48u: fast_k = k.k_dec_m1_k3; break;
+            case 50u: fast_k = k.k_dec_m1_k3p125; break;
+            case 52u: fast_k = k.k_dec_m1_k3p25; break;
+            case 54u: fast_k = k.k_dec_m1_k3p375; break;
+            case 56u: fast_k = k.k_dec_m1_k3p5; break;
+            case 58u: fast_k = k.k_dec_m1_k3p625; break;
+            case 60u: fast_k = k.k_dec_m1_k3p75; break;
+            case 62u: fast_k = k.k_dec_m1_k3p875; break;
+            case 64u: fast_k = k.k_dec_m1_k4; break;
+            case 80u: fast_k = k.k_dec_m1_k5; break;
+            default: break;
+        }
         if (fast_k != nullptr) {
             l0.launch(fast_k, gx, 1u, 1u, 256u, 1u, 1u,
                       w.d_payload, d_x_h16, w.d_svh_f16, d_out_bf16, d_dots, n, k_dim, h_mode);

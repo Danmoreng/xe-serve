@@ -1432,24 +1432,18 @@ uint16_t cpu_extract_u16_endbit(const uint16_t* tw16, uint32_t end_bit, uint32_t
     return static_cast<uint16_t>(pair >> (16u - bit_in));
 }
 
-uint32_t cpu_reg_word_at(const uint32_t wreg[16][6], uint32_t idx) {
-    return wreg[idx & 15u][idx >> 4];
-}
+void test_slm_and_specialized_n16_horner_parity() {
+    const uint32_t specialized[] = {
+        24u, 26u, 28u, 30u, 32u, 34u, 36u, 38u, 40u, 42u, 44u,
+        46u, 48u, 50u, 52u, 54u, 56u, 58u, 60u, 62u, 64u, 80u
+    };
+    for (uint32_t n16 : specialized) {
+        check(xefitq_v4_has_m1_specialized_n16(n16), "dispatch lists every specialized M=1 n16 rung");
+    }
+    check(!xefitq_v4_has_m1_specialized_n16(25u), "odd 1/16-grid n16 stays on generic Horner");
+    check(!xefitq_v4_has_m1_specialized_n16(66u), "n16 above 4.0 except k5 stays on generic Horner");
 
-uint16_t cpu_extract_u16_endbit_regs(const uint32_t wreg[16][6], uint32_t end_bit,
-                                     uint32_t total_bits, uint32_t total_u16) {
-    const int sb = static_cast<int>(end_bit) - 16;
-    const uint32_t start_bit = static_cast<uint32_t>(sb < 0 ? sb + static_cast<int>(total_bits) : sb);
-    const uint32_t u16_idx = start_bit >> 4;
-    const uint32_t bit_in = start_bit & 15u;
-    const uint32_t u16_nxt = (u16_idx + 1u == total_u16) ? 0u : (u16_idx + 1u);
-    const uint32_t pair = (cpu_reg_word_at(wreg, u16_idx) << 16) | cpu_reg_word_at(wreg, u16_nxt);
-    return static_cast<uint16_t>(pair >> (16u - bit_in));
-}
-
-void test_register_cached_generic_horner_parity() {
-    const uint32_t rungs[] = {24u, 28u, 32u, 36u, 40u, 44u, 48u, 52u, 56u, 60u, 64u, 80u};
-    for (uint32_t n16 : rungs) {
+    for (uint32_t n16 = kXeFitqV4MinN16; n16 <= kXeFitqV4MaxN16; ++n16) {
         uint64_t rng = 0xC0FFEEULL ^ (uint64_t(n16) << 17);
         std::vector<uint32_t> states(256u);
         for (int t = 0; t < 256; ++t) {
@@ -1457,20 +1451,16 @@ void test_register_cached_generic_horner_parity() {
             states[static_cast<size_t>(t)] = static_cast<uint32_t>(xorshift64(rng) & ((1u << kt) - 1u));
         }
         std::vector<uint16_t> packed(n16, 0u);
-        check(xefitq_v4_pack_tile_n16(states, n16, packed), "pack tile for register-cached Horner");
-
-        uint32_t wreg[16][6]{};
-        for (int lane = 0; lane < 16; ++lane) {
-            for (int s = 0; s < 6; ++s) {
-                const uint32_t idx = static_cast<uint32_t>(lane) + static_cast<uint32_t>(s) * 16u;
-                wreg[lane][s] = (idx < n16) ? static_cast<uint32_t>(packed[idx]) : 0u;
-            }
-        }
+        check(xefitq_v4_pack_tile_n16(states, n16, packed), "pack tile for SLM Horner");
 
         const uint32_t ka = n16 >> 4;
         const uint32_t frac_mask16 = cpu_bresenham_mask16(n16 & 15u);
         const uint32_t total_bits = n16 << 4;
         const uint32_t cycle_bits = ka * 16u + static_cast<uint32_t>(__builtin_popcount(frac_mask16));
+        uint32_t lane0_ends[16]{};
+        for (int t = 0; t < 16; ++t) {
+            lane0_ends[t] = static_cast<uint32_t>(xefitq_v4_end_bit_at_n16(n16, t));
+        }
         for (int lane = 0; lane < 16; ++lane) {
             const uint32_t base_cyc = static_cast<uint32_t>(lane) * cycle_bits;
             uint32_t bit_off = 0u;
@@ -1485,19 +1475,78 @@ void test_register_cached_generic_horner_parity() {
                 const int t1 = t0 + 1;
                 const uint16_t slm0 = cpu_extract_u16_endbit(packed.data(), end0, total_bits, n16);
                 const uint16_t slm1 = cpu_extract_u16_endbit(packed.data(), end1, total_bits, n16);
-                const uint16_t reg0 = cpu_extract_u16_endbit_regs(wreg, end0, total_bits, n16);
-                const uint16_t reg1 = cpu_extract_u16_endbit_regs(wreg, end1, total_bits, n16);
                 const uint32_t ref0 = xefitq_v4_extract_state_at_n16(packed, n16, 16, t0);
                 const uint32_t ref1 = xefitq_v4_extract_state_at_n16(packed, n16, 16, t1);
-                check(reg0 == slm0 && slm0 == static_cast<uint16_t>(ref0),
-                      "register-cached Horner bit-parity vs SLM/global extract");
-                check(reg1 == slm1 && slm1 == static_cast<uint16_t>(ref1),
-                      "register-cached Horner bit-parity vs SLM/global extract (odd)");
+                check(slm0 == static_cast<uint16_t>(ref0), "SLM Horner bit-parity vs format extract");
+                check(slm1 == static_cast<uint16_t>(ref1), "SLM Horner bit-parity vs format extract (odd)");
                 check(static_cast<uint32_t>(xefitq_v4_end_bit_at_n16(n16, t0)) == end0,
                       "Horner end_bit schedule matches format end_bit");
                 check(static_cast<uint32_t>(xefitq_v4_end_bit_at_n16(n16, t1)) == end1,
                       "Horner end_bit schedule matches format end_bit (odd)");
+                if (xefitq_v4_has_m1_specialized_n16(n16) && n16 != 32u && n16 != 48u &&
+                    n16 != 64u && n16 != 80u) {
+                    const uint32_t spec0 = static_cast<uint32_t>(lane) * n16 + lane0_ends[rem0];
+                    const uint32_t spec1 = static_cast<uint32_t>(lane) * n16 + lane0_ends[rem1];
+                    check(spec0 == end0 && spec1 == end1,
+                          "specialized compile-time end offsets match Horner schedule");
+                    const uint16_t c0 = cpu_extract_u16_endbit(packed.data(), spec0, total_bits, n16);
+                    const uint16_t c1 = cpu_extract_u16_endbit(packed.data(), spec1, total_bits, n16);
+                    check(c0 == slm0 && c1 == slm1, "specialized compile-time extract matches SLM extract");
+                }
             }
+        }
+    }
+
+    const XeFitqV4HMode h_modes[] = {
+        XeFitqV4HMode::Identity, XeFitqV4HMode::H16, XeFitqV4HMode::H128
+    };
+    for (uint32_t n16 : specialized) {
+        constexpr uint32_t N = 128u;
+        constexpr uint32_t K = 256u;
+        uint64_t rng = 0x51A1E000ULL ^ (uint64_t(n16) << 9);
+        std::vector<uint16_t> payload(size_t(N) * n16);
+        for (auto& w16 : payload) w16 = static_cast<uint16_t>(xorshift64(rng) & 0xFFFFu);
+        std::vector<float> x(K);
+        for (uint32_t k = 0; k < K; ++k) {
+            x[k] = static_cast<float>(static_cast<int>(xorshift64(rng) % 201u) - 100) * 0.02f;
+        }
+        std::vector<uint8_t> suh_bit1(K / 8u);
+        for (auto& b : suh_bit1) b = static_cast<uint8_t>(xorshift64(rng) & 0xFFu);
+        std::vector<uint16_t> suh_f16(K);
+        for (uint32_t k = 0; k < K; ++k) {
+            const float v = ((k & 1u) ? -1.0f : 1.0f) * (0.5f + 0.0625f * static_cast<float>(k % 17u));
+            suh_f16[k] = xefitq_v4_f32_to_fp16_rne(v);
+        }
+        std::vector<uint16_t> svh(N);
+        for (uint32_t r = 0; r < N; ++r) {
+            const float sign = ((r & 1u) != 0u) ? -1.0f : 1.0f;
+            svh[r] = xefitq_v4_f32_to_fp16_rne(sign * (0.75f + 0.01f * static_cast<float>(r % 13u)));
+        }
+        std::vector<float> work(K, 0.0f);
+        std::vector<float> y_bit1(N, 0.0f);
+        std::vector<float> y_fp16(N, 0.0f);
+        std::vector<float> y_i8(N, 0.0f);
+        for (XeFitqV4HMode h : h_modes) {
+            check(xefitq_v4_decode_linear_matvec_f32(
+                      payload, N, K, 16, n16, x, work, suh_bit1, {},
+                      XeFitqV4HMode::H16, h, svh, {}, N, 1.0f, /*use_3600_i8=*/false, y_bit1),
+                  "specialized n16 CPU matvec bit1 suh + cubic02");
+            check(xefitq_v4_decode_linear_matvec_f32(
+                      payload, N, K, 16, n16, x, work, {}, suh_f16,
+                      XeFitqV4HMode::H16, h, svh, {}, N, 1.0f, /*use_3600_i8=*/false, y_fp16),
+                  "specialized n16 CPU matvec fp16_inscale suh + cubic02");
+            check(xefitq_v4_decode_linear_matvec_f32(
+                      payload, N, K, 16, n16, x, work, suh_bit1, {},
+                      XeFitqV4HMode::H16, h, svh, {}, N, 1.0f, /*use_3600_i8=*/true, y_i8),
+                  "specialized n16 CPU matvec zeroslm_3600 bias");
+            float n_bit1 = 0.0f, n_fp16 = 0.0f, n_i8 = 0.0f;
+            for (uint32_t r = 0; r < N; ++r) {
+                n_bit1 += std::fabs(y_bit1[r]);
+                n_fp16 += std::fabs(y_fp16[r]);
+                n_i8 += std::fabs(y_i8[r]);
+            }
+            check(n_bit1 > 1e-3f && n_fp16 > 1e-3f && n_i8 > 1e-3f,
+                  "specialized n16 h_mode matvec produces a non-trivial output");
         }
     }
 }
@@ -1728,7 +1777,7 @@ int main(int argc, char** argv) {
     test_kroq_canonical_krq1_krz1_and_env_aliases();
     test_kroq_wire_contract_and_scale_folding();
     test_glm5_slab_kroq_promotion_and_view_binding();
-    test_register_cached_generic_horner_parity();
+    test_slm_and_specialized_n16_horner_parity();
     test_kroq_v4p1_acceptance_and_moe_slabs();
     test_qwen4_nemochonk_kroq_slab_dequant_parity();
 
