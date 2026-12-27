@@ -865,41 +865,54 @@ inline ushort v4_ext_64_to_16(const uint hi, const uint lo, const uint sh) {
 
 #define V4_INIT_CUBIC_LUT(SLM_LUT) do { (void)(SLM_LUT); } while (0)
 
-#define V4_LUT_ACCUM_16_STATES(S00,S01,S02,S03,S04,S05,S06,S07,S10,S11,S12,S13,S14,S15,S16,S17, XH, ODD, LUT, ACC0, ACC1) \
+#define V4_FILL_SLM_XF16(SLM_XF, MY_K0, KS_STEP, J0, J_END, N_KBLK, X_IN, SUH, K, USE_SUH, H_IN_MODE, SG, LANE) \
     do { \
-        (void)(LUT); \
-        const float _xf = (float)as_half((ushort)(XH)); \
-        const int _om = -(ODD); \
-        const float _x0 = select(sub_group_broadcast(_xf,  0u), sub_group_broadcast(_xf,  4u), _om); \
-        const float _x1 = select(sub_group_broadcast(_xf,  1u), sub_group_broadcast(_xf,  5u), _om); \
-        const float _x2 = select(sub_group_broadcast(_xf,  2u), sub_group_broadcast(_xf,  6u), _om); \
-        const float _x3 = select(sub_group_broadcast(_xf,  3u), sub_group_broadcast(_xf,  7u), _om); \
-        const float _x4 = select(sub_group_broadcast(_xf,  8u), sub_group_broadcast(_xf, 12u), _om); \
-        const float _x5 = select(sub_group_broadcast(_xf,  9u), sub_group_broadcast(_xf, 13u), _om); \
-        const float _x6 = select(sub_group_broadcast(_xf, 10u), sub_group_broadcast(_xf, 14u), _om); \
-        const float _x7 = select(sub_group_broadcast(_xf, 11u), sub_group_broadcast(_xf, 15u), _om); \
-        (ACC0) = fma(v4_cubic02_f32_from_s16((S00)), _x0, (ACC0)); \
-        (ACC0) = fma(v4_cubic02_f32_from_s16((S01)), _x1, (ACC0)); \
-        (ACC0) = fma(v4_cubic02_f32_from_s16((S02)), _x4, (ACC0)); \
-        (ACC0) = fma(v4_cubic02_f32_from_s16((S03)), _x5, (ACC0)); \
-        (ACC1) = fma(v4_cubic02_f32_from_s16((S04)), _x0, (ACC1)); \
-        (ACC1) = fma(v4_cubic02_f32_from_s16((S05)), _x1, (ACC1)); \
-        (ACC1) = fma(v4_cubic02_f32_from_s16((S06)), _x4, (ACC1)); \
-        (ACC1) = fma(v4_cubic02_f32_from_s16((S07)), _x5, (ACC1)); \
-        (ACC0) = fma(v4_cubic02_f32_from_s16((S10)), _x2, (ACC0)); \
-        (ACC0) = fma(v4_cubic02_f32_from_s16((S11)), _x3, (ACC0)); \
-        (ACC0) = fma(v4_cubic02_f32_from_s16((S12)), _x6, (ACC0)); \
-        (ACC0) = fma(v4_cubic02_f32_from_s16((S13)), _x7, (ACC0)); \
-        (ACC1) = fma(v4_cubic02_f32_from_s16((S14)), _x2, (ACC1)); \
-        (ACC1) = fma(v4_cubic02_f32_from_s16((S15)), _x3, (ACC1)); \
-        (ACC1) = fma(v4_cubic02_f32_from_s16((S16)), _x6, (ACC1)); \
-        (ACC1) = fma(v4_cubic02_f32_from_s16((S17)), _x7, (ACC1)); \
+        const int _n_fill = ((J_END) - (J0)) << 2; \
+        if ((SG) < _n_fill) { \
+            const int _jj = (J0) + ((SG) >> 2); \
+            const int _rk = (SG) & 3; \
+            const int _kb = (MY_K0) + _jj * (KS_STEP) + _rk; \
+            if (_kb < (N_KBLK)) { \
+                const ushort8 _xh = v4_rot_block128_to_u16x8((X_IN), (SUH), _kb << 7, (K), (USE_SUH), (H_IN_MODE), (LANE)); \
+                __local float *_dst = (SLM_XF)[(SG)]; \
+                _dst[  0 + (LANE)] = (float)as_half(_xh.s0); \
+                _dst[ 16 + (LANE)] = (float)as_half(_xh.s1); \
+                _dst[ 32 + (LANE)] = (float)as_half(_xh.s2); \
+                _dst[ 48 + (LANE)] = (float)as_half(_xh.s3); \
+                _dst[ 64 + (LANE)] = (float)as_half(_xh.s4); \
+                _dst[ 80 + (LANE)] = (float)as_half(_xh.s5); \
+                _dst[ 96 + (LANE)] = (float)as_half(_xh.s6); \
+                _dst[112 + (LANE)] = (float)as_half(_xh.s7); \
+            } \
+        } \
     } while (0)
 
-#define V4_K2_STEP_LUT(W0, XH, LANE, ODD, LUT, ACC0, ACC1) \
+#define V4_SLM_ACCUM_16(S00,S01,S02,S03,S04,S05,S06,S07,S10,S11,S12,S13,S14,S15,S16,S17, XP, ACC0, ACC1) \
+    do { \
+        const float4 _xl = vload4(0, (XP)); \
+        const float4 _xh = vload4(2, (XP)); \
+        (ACC0) = fma(v4_cubic02_f32_from_s16((S00)), _xl.x, (ACC0)); \
+        (ACC0) = fma(v4_cubic02_f32_from_s16((S01)), _xl.y, (ACC0)); \
+        (ACC0) = fma(v4_cubic02_f32_from_s16((S02)), _xh.x, (ACC0)); \
+        (ACC0) = fma(v4_cubic02_f32_from_s16((S03)), _xh.y, (ACC0)); \
+        (ACC1) = fma(v4_cubic02_f32_from_s16((S04)), _xl.x, (ACC1)); \
+        (ACC1) = fma(v4_cubic02_f32_from_s16((S05)), _xl.y, (ACC1)); \
+        (ACC1) = fma(v4_cubic02_f32_from_s16((S06)), _xh.x, (ACC1)); \
+        (ACC1) = fma(v4_cubic02_f32_from_s16((S07)), _xh.y, (ACC1)); \
+        (ACC0) = fma(v4_cubic02_f32_from_s16((S10)), _xl.z, (ACC0)); \
+        (ACC0) = fma(v4_cubic02_f32_from_s16((S11)), _xl.w, (ACC0)); \
+        (ACC0) = fma(v4_cubic02_f32_from_s16((S12)), _xh.z, (ACC0)); \
+        (ACC0) = fma(v4_cubic02_f32_from_s16((S13)), _xh.w, (ACC0)); \
+        (ACC1) = fma(v4_cubic02_f32_from_s16((S14)), _xl.z, (ACC1)); \
+        (ACC1) = fma(v4_cubic02_f32_from_s16((S15)), _xl.w, (ACC1)); \
+        (ACC1) = fma(v4_cubic02_f32_from_s16((S16)), _xh.z, (ACC1)); \
+        (ACC1) = fma(v4_cubic02_f32_from_s16((S17)), _xh.w, (ACC1)); \
+    } while (0)
+
+#define V4_K2_STEP_SLM(W0, XP, LANE, ACC0, ACC1) \
     do { \
         const uint _k2_prev = v4_shfl_prev_u32((W0), sub_group_broadcast((W0), 15u), (LANE)); \
-        V4_LUT_ACCUM_16_STATES( \
+        V4_SLM_ACCUM_16( \
             v4_extract_k2_b16((W0), _k2_prev, 30u), v4_extract_k2_b16((W0), _k2_prev, 28u), \
             v4_extract_k2_b16((W0), _k2_prev, 26u), v4_extract_k2_b16((W0), _k2_prev, 24u), \
             v4_extract_k2_b16((W0), _k2_prev, 22u), v4_extract_k2_b16((W0), _k2_prev, 20u), \
@@ -908,13 +921,13 @@ inline ushort v4_ext_64_to_16(const uint hi, const uint lo, const uint sh) {
             v4_extract_k2_b16((W0), _k2_prev, 10u), v4_extract_k2_b16((W0), _k2_prev,  8u), \
             v4_extract_k2_b16((W0), _k2_prev,  6u), v4_extract_k2_b16((W0), _k2_prev,  4u), \
             v4_extract_k2_b16((W0), _k2_prev,  2u), v4_extract_k2_b16((W0), _k2_prev,  0u), \
-            (XH), (ODD), (LUT), (ACC0), (ACC1)); \
+            (XP), (ACC0), (ACC1)); \
     } while (0)
 
-#define V4_K4_STEP_LUT(W0, W1, XH, LANE, ODD, LUT, ACC0, ACC1) \
+#define V4_K4_STEP_SLM(W0, W1, XP, LANE, ACC0, ACC1) \
     do { \
         const uint _k4_prev = v4_shfl_prev_u32((W1), sub_group_broadcast((W1), 15u), (LANE)); \
-        V4_LUT_ACCUM_16_STATES( \
+        V4_SLM_ACCUM_16( \
             v4_extract_k4_b16((W0), _k4_prev, 28u), v4_extract_k4_b16((W0), _k4_prev, 24u), \
             v4_extract_k4_b16((W0), _k4_prev, 20u), v4_extract_k4_b16((W0), _k4_prev, 16u), \
             v4_extract_k4_b16((W0), _k4_prev, 12u), v4_extract_k4_b16((W0), _k4_prev,  8u), \
@@ -923,7 +936,7 @@ inline ushort v4_ext_64_to_16(const uint hi, const uint lo, const uint sh) {
             v4_extract_k4_b16((W1), (W0), 20u), v4_extract_k4_b16((W1), (W0), 16u), \
             v4_extract_k4_b16((W1), (W0), 12u), v4_extract_k4_b16((W1), (W0),  8u), \
             v4_extract_k4_b16((W1), (W0),  4u), v4_extract_k4_b16((W1), (W0),  0u), \
-            (XH), (ODD), (LUT), (ACC0), (ACC1)); \
+            (XP), (ACC0), (ACC1)); \
     } while (0)
 
 #define V4_M1_LUT_EPILOGUE_128(ACC0, ACC1, ODD, WG_N0, N_PAD, N_OUT, SG_N, SG_K, LANE, KS_WG, K_SPLITS, SVH, OUT_BF16, PARTIAL, H_MODE, SLM_RED) \
@@ -1002,6 +1015,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k4(
     const int h_mode
 ) {
     __local float slm_red[4][128];
+    __local float slm_xf[16][128];
     const int wg_n0    = (int)get_group_id(0) * 128;
     if (wg_n0 >= N) return;
     const int sg       = (int)get_sub_group_id();
@@ -1015,39 +1029,48 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k4(
     const int tiles_k  = K >> 4;
     const int tn       = (wg_n0 >> 4) + sg_n;
     const int n_kblk   = (K + 127) >> 7;
-    const int ks_glob  = ks_wg * 4 + sg_k;
     const int ks_step  = k_splits * 4;
+    const int my_k0    = ks_wg * 4;
+    const int n_j      = (n_kblk > my_k0) ? (((n_kblk - my_k0) + ks_step - 1) / ks_step) : 0;
     const size_t tk_stride = (size_t)tiles_n * 32u;
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    if (tn < tiles_n) {
-        __attribute__((opencl_unroll_hint(1)))
-        for (int k_blk = ks_glob; k_blk < n_kblk; k_blk += ks_step) {
-            const ushort8 xh = v4_rot_block128_to_u16x8(X_in, Suh, k_blk << 7, K, use_suh, h_in_mode, lane);
-            const int tk0 = k_blk << 3;
-            __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 32u;
-            if (tk0 + 8 <= tiles_k) {
-                __attribute__((opencl_unroll_hint(1)))
-                for (int ph = 0; ph < 4; ++ph) {
-                    V4_SEL_XH_PAIR(xh, ph, x0, x1);
-                    V4_READ_TILE_K4_PAIR(tw, lane, w0a, w1a);
-                    V4_READ_TILE_K4_PAIR(tw + tk_stride, lane, w0b, w1b);
-                    tw += 2u * tk_stride;
-                    V4_K4_STEP_LUT(w0a, w1a, x0, lane, odd, 0, acc0, acc1);
-                    V4_K4_STEP_LUT(w0b, w1b, x1, lane, odd, 0, acc0, acc1);
-                }
-            } else {
-                __attribute__((opencl_unroll_hint(1)))
-                for (int p = 0; p < 8; ++p) {
-                    if (tk0 + p < tiles_k) {
-                        const short x0 = v4_sel_xh1(xh, p);
-                        V4_READ_TILE_K4_PAIR(tw, lane, w0, w1);
-                        V4_K4_STEP_LUT(w0, w1, x0, lane, odd, 0, acc0, acc1);
-                        tw += tk_stride;
+    for (int j0 = 0; j0 < n_j; j0 += 4) {
+        const int j_end = min(j0 + 4, n_j);
+        V4_FILL_SLM_XF16(slm_xf, my_k0, ks_step, j0, j_end, n_kblk, X_in, Suh, K, use_suh, h_in_mode, sg, lane);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tn < tiles_n) {
+            __attribute__((opencl_unroll_hint(1)))
+            for (int j = j0; j < j_end; ++j) {
+                const int k_blk = my_k0 + j * ks_step + sg_k;
+                if (k_blk < n_kblk) {
+                    __local const float *xp_blk = slm_xf[((j - j0) << 2) + sg_k] + (odd << 2);
+                    const int tk0 = k_blk << 3;
+                    __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 32u;
+                    if (tk0 + 8 <= tiles_k) {
+                        __attribute__((opencl_unroll_hint(1)))
+                        for (int ph = 0; ph < 4; ++ph) {
+                            __local const float *xp = xp_blk + (ph << 5);
+                            V4_READ_TILE_K4_PAIR(tw, lane, w0a, w1a);
+                            V4_READ_TILE_K4_PAIR(tw + tk_stride, lane, w0b, w1b);
+                            tw += 2u * tk_stride;
+                            V4_K4_STEP_SLM(w0a, w1a, xp, lane, acc0, acc1);
+                            V4_K4_STEP_SLM(w0b, w1b, xp + 16, lane, acc0, acc1);
+                        }
+                    } else {
+                        __attribute__((opencl_unroll_hint(1)))
+                        for (int p = 0; p < 8; ++p) {
+                            if (tk0 + p < tiles_k) {
+                                V4_READ_TILE_K4_PAIR(tw, lane, w0, w1);
+                                V4_K4_STEP_SLM(w0, w1, xp_blk + (p << 4), lane, acc0, acc1);
+                                tw += tk_stride;
+                            }
+                        }
                     }
                 }
             }
         }
+        if (j_end < n_j) barrier(CLK_LOCAL_MEM_FENCE);
     }
     V4_M1_LUT_EPILOGUE_128(acc0, acc1, odd, wg_n0, N, n_out, sg_n, sg_k, lane, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red);
 }
@@ -1239,6 +1262,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k2(
     const int use_suh, const int h_in_mode, const int h_mode
 ) {
     __local float slm_red[4][128];
+    __local float slm_xf[16][128];
     const int wg_n0    = (int)get_group_id(0) * 128;
     if (wg_n0 >= N) return;
     const int sg       = (int)get_sub_group_id();
@@ -1252,46 +1276,52 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k2(
     const int tiles_k  = K >> 4;
     const int tn       = (wg_n0 >> 4) + sg_n;
     const int n_kblk   = (K + 127) >> 7;
-    const int ks_glob  = ks_wg * 4 + sg_k;
     const int ks_step  = k_splits * 4;
+    const int my_k0    = ks_wg * 4;
+    const int n_j      = (n_kblk > my_k0) ? (((n_kblk - my_k0) + ks_step - 1) / ks_step) : 0;
     const size_t tk_stride = (size_t)tiles_n * 16u;
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    if (tn < tiles_n) {
-        __attribute__((opencl_unroll_hint(1)))
-        for (int k_blk = ks_glob; k_blk < n_kblk; k_blk += ks_step) {
-            const ushort8 xh = v4_rot_block128_to_u16x8(X_in, Suh, k_blk << 7, K, use_suh, h_in_mode, lane);
-            const int tk0 = k_blk << 3;
-            __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 16u;
-            if (tk0 + 8 <= tiles_k) {
-                __attribute__((opencl_unroll_hint(1)))
-                for (int ph = 0; ph < 2; ++ph) {
-                    const short x0 = (ph == 0) ? (short)xh.s0 : (short)xh.s4;
-                    const short x1 = (ph == 0) ? (short)xh.s1 : (short)xh.s5;
-                    const short x2 = (ph == 0) ? (short)xh.s2 : (short)xh.s6;
-                    const short x3 = (ph == 0) ? (short)xh.s3 : (short)xh.s7;
-                    V4_READ_TILE_K2(tw,                    lane, w0);
-                    V4_READ_TILE_K2(tw + 1u * tk_stride,   lane, w1);
-                    V4_READ_TILE_K2(tw + 2u * tk_stride,   lane, w2);
-                    V4_READ_TILE_K2(tw + 3u * tk_stride,   lane, w3);
-                    tw += 4u * tk_stride;
-                    V4_K2_STEP_LUT(w0, x0, lane, odd, 0, acc0, acc1);
-                    V4_K2_STEP_LUT(w1, x1, lane, odd, 0, acc0, acc1);
-                    V4_K2_STEP_LUT(w2, x2, lane, odd, 0, acc0, acc1);
-                    V4_K2_STEP_LUT(w3, x3, lane, odd, 0, acc0, acc1);
-                }
-            } else {
-                __attribute__((opencl_unroll_hint(1)))
-                for (int p = 0; p < 8; ++p) {
-                    if (tk0 + p < tiles_k) {
-                        const short x0 = v4_sel_xh1(xh, p);
-                        V4_READ_TILE_K2(tw, lane, w0);
-                        V4_K2_STEP_LUT(w0, x0, lane, odd, 0, acc0, acc1);
-                        tw += tk_stride;
+    for (int j0 = 0; j0 < n_j; j0 += 4) {
+        const int j_end = min(j0 + 4, n_j);
+        V4_FILL_SLM_XF16(slm_xf, my_k0, ks_step, j0, j_end, n_kblk, X_in, Suh, K, use_suh, h_in_mode, sg, lane);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tn < tiles_n) {
+            __attribute__((opencl_unroll_hint(1)))
+            for (int j = j0; j < j_end; ++j) {
+                const int k_blk = my_k0 + j * ks_step + sg_k;
+                if (k_blk < n_kblk) {
+                    __local const float *xp_blk = slm_xf[((j - j0) << 2) + sg_k] + (odd << 2);
+                    const int tk0 = k_blk << 3;
+                    __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 16u;
+                    if (tk0 + 8 <= tiles_k) {
+                        __attribute__((opencl_unroll_hint(1)))
+                        for (int ph = 0; ph < 2; ++ph) {
+                            __local const float *xp = xp_blk + (ph << 6);
+                            V4_READ_TILE_K2(tw,                    lane, w0);
+                            V4_READ_TILE_K2(tw + 1u * tk_stride,   lane, w1);
+                            V4_READ_TILE_K2(tw + 2u * tk_stride,   lane, w2);
+                            V4_READ_TILE_K2(tw + 3u * tk_stride,   lane, w3);
+                            tw += 4u * tk_stride;
+                            V4_K2_STEP_SLM(w0, xp,      lane, acc0, acc1);
+                            V4_K2_STEP_SLM(w1, xp + 16, lane, acc0, acc1);
+                            V4_K2_STEP_SLM(w2, xp + 32, lane, acc0, acc1);
+                            V4_K2_STEP_SLM(w3, xp + 48, lane, acc0, acc1);
+                        }
+                    } else {
+                        __attribute__((opencl_unroll_hint(1)))
+                        for (int p = 0; p < 8; ++p) {
+                            if (tk0 + p < tiles_k) {
+                                V4_READ_TILE_K2(tw, lane, w0);
+                                V4_K2_STEP_SLM(w0, xp_blk + (p << 4), lane, acc0, acc1);
+                                tw += tk_stride;
+                            }
+                        }
                     }
                 }
             }
         }
+        if (j_end < n_j) barrier(CLK_LOCAL_MEM_FENCE);
     }
     V4_M1_LUT_EPILOGUE_128(acc0, acc1, odd, wg_n0, N, n_out, sg_n, sg_k, lane, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red);
 }
@@ -1309,6 +1339,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k5(
     const int use_suh, const int h_in_mode, const int h_mode
 ) {
     __local float slm_red[4][128];
+    __local float slm_xf[16][128];
     const int wg_n0    = (int)get_group_id(0) * 128;
     if (wg_n0 >= N) return;
     const int sg       = (int)get_sub_group_id();
@@ -1322,39 +1353,48 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k5(
     const int tiles_k  = K >> 4;
     const int tn       = (wg_n0 >> 4) + sg_n;
     const int n_kblk   = (K + 127) >> 7;
-    const int ks_glob  = ks_wg * 4 + sg_k;
     const int ks_step  = k_splits * 4;
+    const int my_k0    = ks_wg * 4;
+    const int n_j      = (n_kblk > my_k0) ? (((n_kblk - my_k0) + ks_step - 1) / ks_step) : 0;
     const size_t tk_stride = (size_t)tiles_n * 80u;
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    if (tn < tiles_n) {
-        __attribute__((opencl_unroll_hint(1)))
-        for (int k_blk = ks_glob; k_blk < n_kblk; k_blk += ks_step) {
-            const ushort8 xh = v4_rot_block128_to_u16x8(X_in, Suh, k_blk << 7, K, use_suh, h_in_mode, lane);
-            const int tk0 = k_blk << 3;
-            __global const ushort *tw16 = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 80u;
+    for (int j0 = 0; j0 < n_j; j0 += 4) {
+        const int j_end = min(j0 + 4, n_j);
+        V4_FILL_SLM_XF16(slm_xf, my_k0, ks_step, j0, j_end, n_kblk, X_in, Suh, K, use_suh, h_in_mode, sg, lane);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tn < tiles_n) {
             __attribute__((opencl_unroll_hint(1)))
-            for (int p = 0; p < 8; ++p) {
-                if (tk0 + p < tiles_k) {
-                    const short x0 = v4_sel_xh1(xh, p);
-                    const uint u0 = (uint)tw16[lane * 5 + 0];
-                    const uint u1 = (uint)tw16[lane * 5 + 1];
-                    const uint u2 = (uint)tw16[lane * 5 + 2];
-                    const uint u3 = (uint)tw16[lane * 5 + 3];
-                    const uint u4 = (uint)tw16[lane * 5 + 4];
-                    const uint prev_u = v4_shfl_prev_u16(u4, sub_group_broadcast(u4, 15u), lane);
-                    const ulong win0 = ((ulong)prev_u << 48) | ((ulong)u0 << 32) | ((ulong)u1 << 16) | (ulong)u2;
-                    const ulong win1 = ((ulong)u1     << 48) | ((ulong)u2 << 32) | ((ulong)u3 << 16) | (ulong)u4;
-                    V4_LUT_ACCUM_16_STATES(
-                        (ushort)(win0 >> 43), (ushort)(win0 >> 38), (ushort)(win0 >> 33), (ushort)(win0 >> 28),
-                        (ushort)(win0 >> 23), (ushort)(win0 >> 18), (ushort)(win0 >> 13), (ushort)(win0 >>  8),
-                        (ushort)(win1 >> 35), (ushort)(win1 >> 30), (ushort)(win1 >> 25), (ushort)(win1 >> 20),
-                        (ushort)(win1 >> 15), (ushort)(win1 >> 10), (ushort)(win1 >>  5), (ushort)(win1 >>  0),
-                        x0, odd, 0, acc0, acc1);
-                    tw16 += tk_stride;
+            for (int j = j0; j < j_end; ++j) {
+                const int k_blk = my_k0 + j * ks_step + sg_k;
+                if (k_blk < n_kblk) {
+                    __local const float *xp_blk = slm_xf[((j - j0) << 2) + sg_k] + (odd << 2);
+                    const int tk0 = k_blk << 3;
+                    __global const ushort *tw16 = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 80u;
+                    __attribute__((opencl_unroll_hint(1)))
+                    for (int p = 0; p < 8; ++p) {
+                        if (tk0 + p < tiles_k) {
+                            const uint u0 = (uint)tw16[lane * 5 + 0];
+                            const uint u1 = (uint)tw16[lane * 5 + 1];
+                            const uint u2 = (uint)tw16[lane * 5 + 2];
+                            const uint u3 = (uint)tw16[lane * 5 + 3];
+                            const uint u4 = (uint)tw16[lane * 5 + 4];
+                            const uint prev_u = v4_shfl_prev_u16(u4, sub_group_broadcast(u4, 15u), lane);
+                            const ulong win0 = ((ulong)prev_u << 48) | ((ulong)u0 << 32) | ((ulong)u1 << 16) | (ulong)u2;
+                            const ulong win1 = ((ulong)u1     << 48) | ((ulong)u2 << 32) | ((ulong)u3 << 16) | (ulong)u4;
+                            V4_SLM_ACCUM_16(
+                                (ushort)(win0 >> 43), (ushort)(win0 >> 38), (ushort)(win0 >> 33), (ushort)(win0 >> 28),
+                                (ushort)(win0 >> 23), (ushort)(win0 >> 18), (ushort)(win0 >> 13), (ushort)(win0 >>  8),
+                                (ushort)(win1 >> 35), (ushort)(win1 >> 30), (ushort)(win1 >> 25), (ushort)(win1 >> 20),
+                                (ushort)(win1 >> 15), (ushort)(win1 >> 10), (ushort)(win1 >>  5), (ushort)(win1 >>  0),
+                                xp_blk + (p << 4), acc0, acc1);
+                            tw16 += tk_stride;
+                        }
+                    }
                 }
             }
         }
+        if (j_end < n_j) barrier(CLK_LOCAL_MEM_FENCE);
     }
     V4_M1_LUT_EPILOGUE_128(acc0, acc1, odd, wg_n0, N, n_out, sg_n, sg_k, lane, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red);
 }
@@ -1362,11 +1402,11 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k5(
 // (5) Direct-L1 Zero-a0.0, Zero-K-Barrier, 2-Tile-Pipelined, Zero-SLM Horner-FMA 1/8-bpw Kernels:
 //     - N16 in [24..48] (N32 in [12..24]): direct L1 tw[u0_i..u2_i] (incl. K=3.0!)
 //     - N16 in [50..62] (N32 in [25..31]): direct L1 tw[u0_i..u3_i]
-#define V4_LE48_STEP_LUT(W0, W1, W2, BOFF, RSH, NZ_MASK, XH, ODD, LUT, ACC0, ACC1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
+#define V4_LE48_STEP_SLM(W0, W1, W2, BOFF, RSH, NZ_MASK, XP, ACC0, ACC1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
     do { \
         const uint _hi = ((W0) << (BOFF)) | (((W1) >> (RSH)) & (NZ_MASK)); \
         const uint _lo = ((W1) << (BOFF)) | (((W2) >> (RSH)) & (NZ_MASK)); \
-        V4_LUT_ACCUM_16_STATES( \
+        V4_SLM_ACCUM_16( \
             v4_ext_64_to_16(_hi, _lo, 48u - (E0)),  v4_ext_64_to_16(_hi, _lo, 48u - (E1)), \
             v4_ext_64_to_16(_hi, _lo, 48u - (E2)),  v4_ext_64_to_16(_hi, _lo, 48u - (E3)), \
             v4_ext_64_to_16(_hi, _lo, 48u - (E4)),  v4_ext_64_to_16(_hi, _lo, 48u - (E5)), \
@@ -1375,7 +1415,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k5(
             v4_ext_64_to_16(_hi, _lo, 48u - (E10)), v4_ext_64_to_16(_hi, _lo, 48u - (E11)), \
             v4_ext_64_to_16(_hi, _lo, 48u - (E12)), v4_ext_64_to_16(_hi, _lo, 48u - (E13)), \
             v4_ext_64_to_16(_hi, _lo, 48u - (E14)), v4_ext_64_to_16(_hi, _lo, 48u - (E15)), \
-            (XH), (ODD), (LUT), (ACC0), (ACC1)); \
+            (XP), (ACC0), (ACC1)); \
     } while (0)
 
 #define V4_DEFINE_M1_N16_LE48(KNAME, N16, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
@@ -1391,6 +1431,7 @@ __kernel void KNAME( \
     const int use_suh, const int h_in_mode, const int h_mode \
 ) { \
     __local float slm_red[4][128]; \
+    __local float slm_xf[16][128]; \
     const int wg_n0    = (int)get_group_id(0) * 128; \
     if (wg_n0 >= N) return; \
     const int sg       = (int)get_sub_group_id(); \
@@ -1404,8 +1445,9 @@ __kernel void KNAME( \
     const int tiles_k  = K >> 4; \
     const int tn       = (wg_n0 >> 4) + sg_n; \
     const int n_kblk   = (K + 127) >> 7; \
-    const int ks_glob  = ks_wg * 4 + sg_k; \
     const int ks_step  = k_splits * 4; \
+    const int my_k0    = ks_wg * 4; \
+    const int n_j      = (n_kblk > my_k0) ? (((n_kblk - my_k0) + ks_step - 1) / ks_step) : 0; \
     const uint n32     = (uint)(N16) >> 1; \
     const uint sb      = (lane == 0) ? ((uint)(N16) * 16u - 16u) : ((uint)lane * (uint)(N16) - 16u); \
     const uint u0_i    = sb >> 5; \
@@ -1416,45 +1458,53 @@ __kernel void KNAME( \
     const uint nz_mask = (uint)(-(int)(boff != 0u)); \
     const size_t tk_stride = (size_t)tiles_n * (size_t)n32; \
     float acc0 = 0.0f, acc1 = 0.0f; \
-    if (tn < tiles_n) { \
-        __attribute__((opencl_unroll_hint(1))) \
-        for (int k_blk = ks_glob; k_blk < n_kblk; k_blk += ks_step) { \
-            const ushort8 xh = v4_rot_block128_to_u16x8(X_in, Suh, k_blk << 7, K, use_suh, h_in_mode, lane); \
-            const int tk0 = k_blk << 3; \
-            __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32; \
-            if (tk0 + 8 <= tiles_k) { \
-                __attribute__((opencl_unroll_hint(1))) \
-                for (int ph = 0; ph < 4; ++ph) { \
-                    V4_SEL_XH_PAIR(xh, ph, x0, x1); \
-                    __global const uint *twB = tw + tk_stride; \
-                    const uint a0 = rotate(tw[u0_i],  16u), a1 = rotate(tw[u1_i],  16u), a2 = rotate(tw[u2_i],  16u); \
-                    const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u), b2 = rotate(twB[u2_i], 16u); \
-                    tw += 2u * tk_stride; \
-                    V4_LE48_STEP_LUT(a0, a1, a2, boff, rsh, nz_mask, x0, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                    V4_LE48_STEP_LUT(b0, b1, b2, boff, rsh, nz_mask, x1, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                } \
-            } else { \
-                __attribute__((opencl_unroll_hint(1))) \
-                for (int p = 0; p < 8; ++p) { \
-                    if (tk0 + p < tiles_k) { \
-                        const short x0 = v4_sel_xh1(xh, p); \
-                        const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u); \
-                        V4_LE48_STEP_LUT(a0, a1, a2, boff, rsh, nz_mask, x0, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                        tw += tk_stride; \
+    for (int j0 = 0; j0 < n_j; j0 += 4) { \
+        const int j_end = min(j0 + 4, n_j); \
+        V4_FILL_SLM_XF16(slm_xf, my_k0, ks_step, j0, j_end, n_kblk, X_in, Suh, K, use_suh, h_in_mode, sg, lane); \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (tn < tiles_n) { \
+            __attribute__((opencl_unroll_hint(1))) \
+            for (int j = j0; j < j_end; ++j) { \
+                const int k_blk = my_k0 + j * ks_step + sg_k; \
+                if (k_blk < n_kblk) { \
+                    __local const float *xp_blk = slm_xf[((j - j0) << 2) + sg_k] + (odd << 2); \
+                    const int tk0 = k_blk << 3; \
+                    __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32; \
+                    if (tk0 + 8 <= tiles_k) { \
+                        __attribute__((opencl_unroll_hint(1))) \
+                        for (int ph = 0; ph < 4; ++ph) { \
+                            __local const float *xp = xp_blk + (ph << 5); \
+                            __global const uint *twB = tw + tk_stride; \
+                            const uint a0 = rotate(tw[u0_i],  16u), a1 = rotate(tw[u1_i],  16u), a2 = rotate(tw[u2_i],  16u); \
+                            const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u), b2 = rotate(twB[u2_i], 16u); \
+                            tw += 2u * tk_stride; \
+                            V4_LE48_STEP_SLM(a0, a1, a2, boff, rsh, nz_mask, xp,      acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                            V4_LE48_STEP_SLM(b0, b1, b2, boff, rsh, nz_mask, xp + 16, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                        } \
+                    } else { \
+                        __attribute__((opencl_unroll_hint(1))) \
+                        for (int p = 0; p < 8; ++p) { \
+                            if (tk0 + p < tiles_k) { \
+                                const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u); \
+                                V4_LE48_STEP_SLM(a0, a1, a2, boff, rsh, nz_mask, xp_blk + (p << 4), acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                                tw += tk_stride; \
+                            } \
+                        } \
                     } \
                 } \
             } \
         } \
+        if (j_end < n_j) barrier(CLK_LOCAL_MEM_FENCE); \
     } \
     V4_M1_LUT_EPILOGUE_128(acc0, acc1, odd, wg_n0, N, n_out, sg_n, sg_k, lane, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red); \
 }
 
-#define V4_50_62_STEP_LUT(W0, W1, W2, W3, BOFF, RSH, NZ_MASK, XH, ODD, LUT, ACC0, ACC1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
+#define V4_50_62_STEP_SLM(W0, W1, W2, W3, BOFF, RSH, NZ_MASK, XP, ACC0, ACC1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
     do { \
         const uint _hi0 = ((W0) << (BOFF)) | (((W1) >> (RSH)) & (NZ_MASK)); \
         const uint _mid = ((W1) << (BOFF)) | (((W2) >> (RSH)) & (NZ_MASK)); \
         const uint _lo1 = ((W2) << (BOFF)) | (((W3) >> (RSH)) & (NZ_MASK)); \
-        V4_LUT_ACCUM_16_STATES( \
+        V4_SLM_ACCUM_16( \
             v4_ext_64_to_16(_hi0, _mid, 48u - (E0)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E1)), \
             v4_ext_64_to_16(_hi0, _mid, 48u - (E2)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E3)), \
             v4_ext_64_to_16(_hi0, _mid, 48u - (E4)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E5)), \
@@ -1463,7 +1513,7 @@ __kernel void KNAME( \
             v4_ext_64_to_16(_hi0, _mid, 48u - (E10)), v4_ext_64_to_16(_hi0, _mid, 48u - (E11)), \
             v4_ext_64_to_16(_mid, _lo1, 80u - (E12)), v4_ext_64_to_16(_mid, _lo1, 80u - (E13)), \
             v4_ext_64_to_16(_mid, _lo1, 80u - (E14)), v4_ext_64_to_16(_mid, _lo1, 80u - (E15)), \
-            (XH), (ODD), (LUT), (ACC0), (ACC1)); \
+            (XP), (ACC0), (ACC1)); \
     } while (0)
 
 #define V4_DEFINE_M1_N16_50_62(KNAME, N16, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
@@ -1479,6 +1529,7 @@ __kernel void KNAME( \
     const int use_suh, const int h_in_mode, const int h_mode \
 ) { \
     __local float slm_red[4][128]; \
+    __local float slm_xf[16][128]; \
     const int wg_n0    = (int)get_group_id(0) * 128; \
     if (wg_n0 >= N) return; \
     const int sg       = (int)get_sub_group_id(); \
@@ -1492,8 +1543,9 @@ __kernel void KNAME( \
     const int tiles_k  = K >> 4; \
     const int tn       = (wg_n0 >> 4) + sg_n; \
     const int n_kblk   = (K + 127) >> 7; \
-    const int ks_glob  = ks_wg * 4 + sg_k; \
     const int ks_step  = k_splits * 4; \
+    const int my_k0    = ks_wg * 4; \
+    const int n_j      = (n_kblk > my_k0) ? (((n_kblk - my_k0) + ks_step - 1) / ks_step) : 0; \
     const uint n32     = (uint)(N16) >> 1; \
     const uint sb      = (lane == 0) ? ((uint)(N16) * 16u - 16u) : ((uint)lane * (uint)(N16) - 16u); \
     const uint u0_i    = sb >> 5; \
@@ -1505,35 +1557,43 @@ __kernel void KNAME( \
     const uint nz_mask = (uint)(-(int)(boff != 0u)); \
     const size_t tk_stride = (size_t)tiles_n * (size_t)n32; \
     float acc0 = 0.0f, acc1 = 0.0f; \
-    if (tn < tiles_n) { \
-        __attribute__((opencl_unroll_hint(1))) \
-        for (int k_blk = ks_glob; k_blk < n_kblk; k_blk += ks_step) { \
-            const ushort8 xh = v4_rot_block128_to_u16x8(X_in, Suh, k_blk << 7, K, use_suh, h_in_mode, lane); \
-            const int tk0 = k_blk << 3; \
-            __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32; \
-            if (tk0 + 8 <= tiles_k) { \
-                __attribute__((opencl_unroll_hint(1))) \
-                for (int ph = 0; ph < 4; ++ph) { \
-                    V4_SEL_XH_PAIR(xh, ph, x0, x1); \
-                    __global const uint *twB = tw + tk_stride; \
-                    const uint a0 = rotate(tw[u0_i],  16u), a1 = rotate(tw[u1_i],  16u), a2 = rotate(tw[u2_i],  16u), a3 = rotate(tw[u3_i],  16u); \
-                    const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u), b2 = rotate(twB[u2_i], 16u), b3 = rotate(twB[u3_i], 16u); \
-                    tw += 2u * tk_stride; \
-                    V4_50_62_STEP_LUT(a0, a1, a2, a3, boff, rsh, nz_mask, x0, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                    V4_50_62_STEP_LUT(b0, b1, b2, b3, boff, rsh, nz_mask, x1, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                } \
-            } else { \
-                __attribute__((opencl_unroll_hint(1))) \
-                for (int p = 0; p < 8; ++p) { \
-                    if (tk0 + p < tiles_k) { \
-                        const short x0 = v4_sel_xh1(xh, p); \
-                        const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u), a3 = rotate(tw[u3_i], 16u); \
-                        V4_50_62_STEP_LUT(a0, a1, a2, a3, boff, rsh, nz_mask, x0, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                        tw += tk_stride; \
+    for (int j0 = 0; j0 < n_j; j0 += 4) { \
+        const int j_end = min(j0 + 4, n_j); \
+        V4_FILL_SLM_XF16(slm_xf, my_k0, ks_step, j0, j_end, n_kblk, X_in, Suh, K, use_suh, h_in_mode, sg, lane); \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (tn < tiles_n) { \
+            __attribute__((opencl_unroll_hint(1))) \
+            for (int j = j0; j < j_end; ++j) { \
+                const int k_blk = my_k0 + j * ks_step + sg_k; \
+                if (k_blk < n_kblk) { \
+                    __local const float *xp_blk = slm_xf[((j - j0) << 2) + sg_k] + (odd << 2); \
+                    const int tk0 = k_blk << 3; \
+                    __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32; \
+                    if (tk0 + 8 <= tiles_k) { \
+                        __attribute__((opencl_unroll_hint(1))) \
+                        for (int ph = 0; ph < 4; ++ph) { \
+                            __local const float *xp = xp_blk + (ph << 5); \
+                            __global const uint *twB = tw + tk_stride; \
+                            const uint a0 = rotate(tw[u0_i],  16u), a1 = rotate(tw[u1_i],  16u), a2 = rotate(tw[u2_i],  16u), a3 = rotate(tw[u3_i],  16u); \
+                            const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u), b2 = rotate(twB[u2_i], 16u), b3 = rotate(twB[u3_i], 16u); \
+                            tw += 2u * tk_stride; \
+                            V4_50_62_STEP_SLM(a0, a1, a2, a3, boff, rsh, nz_mask, xp,      acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                            V4_50_62_STEP_SLM(b0, b1, b2, b3, boff, rsh, nz_mask, xp + 16, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                        } \
+                    } else { \
+                        __attribute__((opencl_unroll_hint(1))) \
+                        for (int p = 0; p < 8; ++p) { \
+                            if (tk0 + p < tiles_k) { \
+                                const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u), a3 = rotate(tw[u3_i], 16u); \
+                                V4_50_62_STEP_SLM(a0, a1, a2, a3, boff, rsh, nz_mask, xp_blk + (p << 4), acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                                tw += tk_stride; \
+                            } \
+                        } \
                     } \
                 } \
             } \
         } \
+        if (j_end < n_j) barrier(CLK_LOCAL_MEM_FENCE); \
     } \
     V4_M1_LUT_EPILOGUE_128(acc0, acc1, odd, wg_n0, N, n_out, sg_n, sg_k, lane, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red); \
 }
@@ -1558,12 +1618,12 @@ V4_DEFINE_M1_N16_50_62(xefitq_v4_dec_m1_dual_kslice_k3p625, 58,  3,  7, 10, 14, 
 V4_DEFINE_M1_N16_50_62(xefitq_v4_dec_m1_dual_kslice_k3p75,  60,  3,  7, 11, 15, 18, 22, 26, 30, 33, 37, 41, 45, 48, 52, 56, 60)
 V4_DEFINE_M1_N16_50_62(xefitq_v4_dec_m1_dual_kslice_k3p875, 62,  3,  7, 11, 15, 19, 23, 27, 31, 34, 38, 42, 46, 50, 54, 58, 62)
 
-#define V4_66_78_STEP_LUT(W0, W1, W2, W3, BOFF, RSH, NZ_MASK, XH, ODD, LUT, ACC0, ACC1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
+#define V4_66_78_STEP_SLM(W0, W1, W2, W3, BOFF, RSH, NZ_MASK, XP, ACC0, ACC1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
     do { \
         const uint _hi0 = ((W0) << (BOFF)) | (((W1) >> (RSH)) & (NZ_MASK)); \
         const uint _mid = ((W1) << (BOFF)) | (((W2) >> (RSH)) & (NZ_MASK)); \
         const uint _lo1 = ((W2) << (BOFF)) | (((W3) >> (RSH)) & (NZ_MASK)); \
-        V4_LUT_ACCUM_16_STATES( \
+        V4_SLM_ACCUM_16( \
             v4_ext_64_to_16(_hi0, _mid, 48u - (E0)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E1)), \
             v4_ext_64_to_16(_hi0, _mid, 48u - (E2)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E3)), \
             v4_ext_64_to_16(_hi0, _mid, 48u - (E4)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E5)), \
@@ -1572,7 +1632,7 @@ V4_DEFINE_M1_N16_50_62(xefitq_v4_dec_m1_dual_kslice_k3p875, 62,  3,  7, 11, 15, 
             v4_ext_64_to_16(_mid, _lo1, 80u - (E10)), v4_ext_64_to_16(_mid, _lo1, 80u - (E11)), \
             v4_ext_64_to_16(_mid, _lo1, 80u - (E12)), v4_ext_64_to_16(_mid, _lo1, 80u - (E13)), \
             v4_ext_64_to_16(_mid, _lo1, 80u - (E14)), v4_ext_64_to_16(_mid, _lo1, 80u - (E15)), \
-            (XH), (ODD), (LUT), (ACC0), (ACC1)); \
+            (XP), (ACC0), (ACC1)); \
     } while (0)
 
 #define V4_DEFINE_M1_N16_66_78(KNAME, N16, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
@@ -1588,6 +1648,7 @@ __kernel void KNAME( \
     const int use_suh, const int h_in_mode, const int h_mode \
 ) { \
     __local float slm_red[4][128]; \
+    __local float slm_xf[16][128]; \
     const int wg_n0    = (int)get_group_id(0) * 128; \
     if (wg_n0 >= N) return; \
     const int sg       = (int)get_sub_group_id(); \
@@ -1601,8 +1662,9 @@ __kernel void KNAME( \
     const int tiles_k  = K >> 4; \
     const int tn       = (wg_n0 >> 4) + sg_n; \
     const int n_kblk   = (K + 127) >> 7; \
-    const int ks_glob  = ks_wg * 4 + sg_k; \
     const int ks_step  = k_splits * 4; \
+    const int my_k0    = ks_wg * 4; \
+    const int n_j      = (n_kblk > my_k0) ? (((n_kblk - my_k0) + ks_step - 1) / ks_step) : 0; \
     const uint n32     = (uint)(N16) >> 1; \
     const uint sb      = (lane == 0) ? ((uint)(N16) * 16u - 16u) : ((uint)lane * (uint)(N16) - 16u); \
     const uint u0_i    = sb >> 5; \
@@ -1614,35 +1676,43 @@ __kernel void KNAME( \
     const uint nz_mask = (uint)(-(int)(boff != 0u)); \
     const size_t tk_stride = (size_t)tiles_n * (size_t)n32; \
     float acc0 = 0.0f, acc1 = 0.0f; \
-    if (tn < tiles_n) { \
-        __attribute__((opencl_unroll_hint(1))) \
-        for (int k_blk = ks_glob; k_blk < n_kblk; k_blk += ks_step) { \
-            const ushort8 xh = v4_rot_block128_to_u16x8(X_in, Suh, k_blk << 7, K, use_suh, h_in_mode, lane); \
-            const int tk0 = k_blk << 3; \
-            __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32; \
-            if (tk0 + 8 <= tiles_k) { \
-                __attribute__((opencl_unroll_hint(1))) \
-                for (int ph = 0; ph < 4; ++ph) { \
-                    V4_SEL_XH_PAIR(xh, ph, x0, x1); \
-                    __global const uint *twB = tw + tk_stride; \
-                    const uint a0 = rotate(tw[u0_i],  16u), a1 = rotate(tw[u1_i],  16u), a2 = rotate(tw[u2_i],  16u), a3 = rotate(tw[u3_i],  16u); \
-                    const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u), b2 = rotate(twB[u2_i], 16u), b3 = rotate(twB[u3_i], 16u); \
-                    tw += 2u * tk_stride; \
-                    V4_66_78_STEP_LUT(a0, a1, a2, a3, boff, rsh, nz_mask, x0, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                    V4_66_78_STEP_LUT(b0, b1, b2, b3, boff, rsh, nz_mask, x1, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                } \
-            } else { \
-                __attribute__((opencl_unroll_hint(1))) \
-                for (int p = 0; p < 8; ++p) { \
-                    if (tk0 + p < tiles_k) { \
-                        const short x0 = v4_sel_xh1(xh, p); \
-                        const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u), a3 = rotate(tw[u3_i], 16u); \
-                        V4_66_78_STEP_LUT(a0, a1, a2, a3, boff, rsh, nz_mask, x0, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
-                        tw += tk_stride; \
+    for (int j0 = 0; j0 < n_j; j0 += 4) { \
+        const int j_end = min(j0 + 4, n_j); \
+        V4_FILL_SLM_XF16(slm_xf, my_k0, ks_step, j0, j_end, n_kblk, X_in, Suh, K, use_suh, h_in_mode, sg, lane); \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (tn < tiles_n) { \
+            __attribute__((opencl_unroll_hint(1))) \
+            for (int j = j0; j < j_end; ++j) { \
+                const int k_blk = my_k0 + j * ks_step + sg_k; \
+                if (k_blk < n_kblk) { \
+                    __local const float *xp_blk = slm_xf[((j - j0) << 2) + sg_k] + (odd << 2); \
+                    const int tk0 = k_blk << 3; \
+                    __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32; \
+                    if (tk0 + 8 <= tiles_k) { \
+                        __attribute__((opencl_unroll_hint(1))) \
+                        for (int ph = 0; ph < 4; ++ph) { \
+                            __local const float *xp = xp_blk + (ph << 5); \
+                            __global const uint *twB = tw + tk_stride; \
+                            const uint a0 = rotate(tw[u0_i],  16u), a1 = rotate(tw[u1_i],  16u), a2 = rotate(tw[u2_i],  16u), a3 = rotate(tw[u3_i],  16u); \
+                            const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u), b2 = rotate(twB[u2_i], 16u), b3 = rotate(twB[u3_i], 16u); \
+                            tw += 2u * tk_stride; \
+                            V4_66_78_STEP_SLM(a0, a1, a2, a3, boff, rsh, nz_mask, xp,      acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                            V4_66_78_STEP_SLM(b0, b1, b2, b3, boff, rsh, nz_mask, xp + 16, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                        } \
+                    } else { \
+                        __attribute__((opencl_unroll_hint(1))) \
+                        for (int p = 0; p < 8; ++p) { \
+                            if (tk0 + p < tiles_k) { \
+                                const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u), a3 = rotate(tw[u3_i], 16u); \
+                                V4_66_78_STEP_SLM(a0, a1, a2, a3, boff, rsh, nz_mask, xp_blk + (p << 4), acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                                tw += tk_stride; \
+                            } \
+                        } \
                     } \
                 } \
             } \
         } \
+        if (j_end < n_j) barrier(CLK_LOCAL_MEM_FENCE); \
     } \
     V4_M1_LUT_EPILOGUE_128(acc0, acc1, odd, wg_n0, N, n_out, sg_n, sg_k, lane, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red); \
 }
