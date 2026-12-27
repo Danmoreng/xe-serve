@@ -7044,10 +7044,14 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     //   1) Chunked prefill of up to prefill_chunk_cap rows never overwrites keys needed by early rows of the chunk.
     //   2) Speculative verify (M <= 32) never overwrites live SWA keys -> O(1) zero-copy bit-exact rollback!
     const bool full_1slot = (d.slots == 1 && lb_ == 0 && le_ == cfg_.num_hidden_layers);
-    d.prefill_chunk_cap = (rt_->total_vram_bytes_ >= (24ULL << 30) && full_1slot) ? 8192
+    const bool roomy_tp_batch = (opt_.tp_size >= 2 && lb_ == 0 && le_ == cfg_.num_hidden_layers &&
+                                 rt_->total_vram_bytes_ >= (28ULL << 30) && d.slots <= 8);
+    d.prefill_chunk_cap = (rt_->total_vram_bytes_ >= (24ULL << 30) && (full_1slot || roomy_tp_batch)) ? 8192
                         : ((rt_->total_vram_bytes_ >= (20ULL << 30)) ? 4096 : 2048);
     if (d.slots > 16) d.prefill_chunk_cap = std::min(d.prefill_chunk_cap, 1024);
-    else if (d.slots > 4) d.prefill_chunk_cap = std::min(d.prefill_chunk_cap, 2048);
+    else if (d.slots > 4 && !roomy_tp_batch) {
+        d.prefill_chunk_cap = std::min(d.prefill_chunk_cap, (rt_->total_vram_bytes_ >= (28ULL << 30)) ? 4096 : 2048);
+    }
     if (const char* ec = std::getenv("XE_MG_PREFILL_CHUNK")) {
         const int v = std::atoi(ec);
         if (v >= 64 && v <= kMaxPrefill) d.prefill_chunk_cap = v;
@@ -7120,10 +7124,14 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
         d.v_local = (opt_.tp_rank == 0) ? half_v : (cfg_.vocab_size - half_v);
     }
     const bool full_1slot = (d.slots == 1 && lb_ == 0 && le_ == cfg_.num_hidden_layers);
-    d.prefill_chunk_cap = (rt_->total_vram_bytes_ >= (24ULL << 30) && full_1slot) ? 8192
+    const bool roomy_tp_batch = (opt_.tp_size >= 2 && lb_ == 0 && le_ == cfg_.num_hidden_layers &&
+                                 rt_->total_vram_bytes_ >= (28ULL << 30) && d.slots <= 8);
+    d.prefill_chunk_cap = (rt_->total_vram_bytes_ >= (24ULL << 30) && (full_1slot || roomy_tp_batch)) ? 8192
                         : ((rt_->total_vram_bytes_ >= (20ULL << 30)) ? 4096 : 2048);
     if (d.slots > 16) d.prefill_chunk_cap = std::min(d.prefill_chunk_cap, 1024);
-    else if (d.slots > 4) d.prefill_chunk_cap = std::min(d.prefill_chunk_cap, 2048);
+    else if (d.slots > 4 && !roomy_tp_batch) {
+        d.prefill_chunk_cap = std::min(d.prefill_chunk_cap, (rt_->total_vram_bytes_ >= (28ULL << 30)) ? 4096 : 2048);
+    }
     if (const char* ec = std::getenv("XE_MG_PREFILL_CHUNK")) {
         const int v = std::atoi(ec);
         if (v >= 64 && v <= kMaxPrefill) d.prefill_chunk_cap = v;

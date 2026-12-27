@@ -445,7 +445,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 reqs.push_back({{pre, j.pos, n}, (int)r.prompt_ids.size(), false, ram_cache_on ? upcoming_bp : -1});
                                 vector<int> all_ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
                                 int packed_rows = n;
-                                const int pack_cap = (!decoding.empty() && limit == 4096) ? 2048 : limit;
+                                const int pack_cap = (!decoding.empty() && limit >= 4096) ? 2048 : limit;
                                 for (int a = 1; a < n_slots && packed_rows < pack_cap; ++a) {
                                     const int cs = (pre + a) % n_slots;
                                     if (!slots[cs]) continue;

@@ -34,7 +34,7 @@ static inline double since(Clock::time_point t) { return chrono::duration<double
 // Both halves must stay above the FP16 strip dispatch threshold.
 inline int prefill_rows(int limit, int pos, int remaining, bool decoding) {
     const int rows = min(limit - pos % limit, remaining);
-    if (decoding && limit == 4096 && rows >= 2048 + kExl3DpMinRowsFp16)
+    if (decoding && limit >= 4096 && rows >= 2048 + kExl3DpMinRowsFp16)
         return 2048;
     return rows;
 }

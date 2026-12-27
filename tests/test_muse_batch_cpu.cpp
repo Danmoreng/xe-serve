@@ -1442,6 +1442,11 @@ int main() {
     assert(prefill_rows(4096, 6144, 1536, true) == 1536);
     assert(prefill_rows(4096, 4096, 3583, true) == 3583);
     assert(prefill_rows(2048, 0, 4096, true) == 2048);
+    assert(prefill_rows(8192, 0, 16384, false) == 8192);
+    assert(prefill_rows(8192, 0, 16384, true) == 2048);
+    assert(prefill_rows(8192, 2048, 14336, true) == 2048);
+    assert(prefill_rows(8192, 4096, 3584, true) == 2048);
+    assert(prefill_rows(8192, 6144, 2048, false) == 2048);
     test_vision();
     test_deferred_vision_history();
     test_high_concurrency_slots();
