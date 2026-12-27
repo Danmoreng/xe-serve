@@ -84,7 +84,8 @@ inline uint64_t gemma4_prefill_bytes_per_row(const Gemma4Config& cfg, bool is_ex
     return bpr;
 }
 
-// Clamps an auto-selected default chunk down along 1024 -> 512 -> 256 -> 128 when free VRAM headroom is tight.
+// Clamps an auto-selected default chunk down along 1024 -> 512 -> 256 -> 128 (or 1536 -> 768 -> 384 -> 192 -> 128
+// for EXL3 dense) when free VRAM headroom is tight.
 inline int gemma4_clamp_prefill_chunk_for_vram(const Gemma4Config& cfg, int chunk, uint64_t free_bytes,
                                                bool is_exl3 = false, int min_chunk = 128) {
     if (chunk <= min_chunk) return chunk;
@@ -96,6 +97,20 @@ inline int gemma4_clamp_prefill_chunk_for_vram(const Gemma4Config& cfg, int chun
         chunk /= 2;
     }
     return chunk < min_chunk ? min_chunk : chunk;
+}
+
+// Gemma-4 EXL3 dense prefill chunk selector: explicit overrides in [1, 2048] keep the >= 128 floor;
+// auto mode starts at 1536 (so FP16 L2-strip prefill fires on roomy cards) and clamps down for tight
+// 10-16 GiB / UMA VRAM headroom before KV/scratch allocation.
+inline int gemma4_exl3_dense_prefill_chunk(const Gemma4Config& cfg, int requested, uint64_t free_bytes) {
+    constexpr int kExl3DenseDefaultChunk = 1536;
+    if (requested == 0) {
+        return gemma4_clamp_prefill_chunk_for_vram(cfg, kExl3DenseDefaultChunk, free_bytes, /*is_exl3=*/true, 128);
+    }
+    if (requested >= 1 && requested <= 2048) {
+        return requested < 128 ? 128 : requested;
+    }
+    throw std::runtime_error("Fail-closed: Gemma-4 EXL3 --prefill-chunk must be in [1, 2048]");
 }
 
 inline int gemma4_prefill_max_batch(const Gemma4Config& cfg, int requested, int base_max_batch = 128) {
