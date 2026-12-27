@@ -762,11 +762,33 @@ bool parse_xml_tool_call(std::string_view body,
                 const std::string_view rem = rest.substr(end + param_close.size());
                 if (value.starts_with('\n') || value.starts_with("\r\n")) {
                     // Multi-line value: a literal closing tag may sit inside it, but the accepted one
-                    // must still close its own line. A literal <parameter= survives only inside a
-                    // quoted <function= call; anywhere else it is the malformed repeat it reads as.
+                    // must still close its own line. A literal parameter opener survives only inside a
+                    // quoted function call; anywhere else it is the malformed repeat it reads as --
+                    // unless the model simply omitted this parameter's closer and the embedded opener
+                    // names a known, not-yet-collected parameter whose continuation parses whole.
                     if (value.find(param_close) != std::string_view::npos && value.back() != '\n') continue;
                     if (value.find(param_open) != std::string_view::npos &&
-                        value.find(fn_open) == std::string_view::npos) continue;
+                        value.find(fn_open) == std::string_view::npos) {
+                        bool recovered = false;
+                        for (size_t occ = value.find(param_open); occ != std::string_view::npos;
+                             occ = value.find(param_open, occ + 1)) {
+                            const size_t eg = value.find('>', occ + param_open.size());
+                            if (eg == std::string_view::npos) continue;
+                            const std::string ekey = ascii_trim(
+                                value.substr(occ + param_open.size(), eg - occ - param_open.size()));
+                            if (ekey.empty() || ekey.find('<') != std::string::npos ||
+                                !schema->second.param_types.contains(ekey) ||
+                                std::any_of(raw.begin(), raw.end(),
+                                            [&](const RawParam& p) { return p.key == ekey; })) continue;
+                            raw.push_back({key, value.substr(0, occ)});
+                            // value is a prefix of rest, so the continuation from the embedded opener
+                            // carries the embedded parameter plus everything after the candidate closer.
+                            if (self(self, rest.substr(occ))) { recovered = true; break; }
+                            raw.pop_back();
+                        }
+                        if (!recovered) continue;
+                        return true;
+                    }
                 } else if (value.find(param_close) != std::string_view::npos ||
                            value.find(param_open) != std::string_view::npos) {
                     continue;
@@ -1168,9 +1190,25 @@ public:
                 if (stream_) step_stream(out);
                 break;
             } else {
-                size_t pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
-                           : (format_ == ToolFormat::Glm || format_ == ToolFormat::Hy41) ? hold_.find(close_)
-                           : open_id_ >= 0 && !literal_call_ ? find_control(close_) : find_text_close();
+                // A literal-framed Qwen call (or a direct-parser user without control IDs) may carry an
+                // argument that quotes nested close spellings, so the first textual candidate is not
+                // necessarily the end. A quoted block ending in its own function close can make a
+                // truncated prefix parse, so take the LAST candidate whose body parses as a whole call
+                // (bodies spanning a second opener never parse, so sequential calls are unaffected);
+                // cap the probes and fall back to the textual heuristic when none does.
+                size_t pos = std::string::npos;
+                if (format_ == ToolFormat::Qwen && (open_id_ < 0 || literal_call_)) {
+                    for (size_t cand = hold_.find(close_), probes = 0;
+                         cand != std::string::npos && probes < 64;
+                         cand = hold_.find(close_, cand + close_.size()), ++probes) {
+                        ParsedToolCall probe;
+                        if (parse_tool_call_body(hold_.substr(0, cand), schemas_, probe)) pos = cand;
+                    }
+                }
+                if (pos == std::string::npos)
+                    pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
+                          : (format_ == ToolFormat::Glm || format_ == ToolFormat::Hy41) ? hold_.find(close_)
+                          : open_id_ >= 0 && !literal_call_ ? find_control(close_) : find_text_close();
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
