@@ -7,6 +7,7 @@
 // (2x/4x/8x GPUs), lineage prefix caching (ndiff = 0), GPU top-64 sampling, and [TS-MBU] profiling.
 
 #include "dsv41_ep.hpp"
+#include "exl3_dense_prefill_plan.hpp"
 #include "l0_runtime.hpp"
 #include "muse_glimmer_config.hpp"
 #include "muse_glimmer_vision.hpp"
@@ -26,6 +27,26 @@
 #include <vector>
 
 namespace xe2 {
+
+// An EXL3 prefill may share the projection GEMMs only when all spans
+// would choose the same precision on their own. Keep both Xe2 INT8
+// thresholds so TP stages with different core counts agree as well.
+constexpr bool muse_exl3_prefill_compatible(int first, int next, int joined, bool tp2 = false) noexcept {
+    // Decode uses the same tiled path through 16 rows. Do not mix it with
+    // prefill or cross the split-KV (32) and quad projection (64) cutoffs.
+    if (first <= 64 || next <= 64) return joined <= 16;
+    // With TP2, the sliced P2P path can quantize once per row while
+    // the fallback uses groups of 128. Preserve eligibility for each
+    // constituent, including when two unsliced spans would form a slice.
+    if (tp2) {
+        const bool sliced = exl3_dp_choose_tp_slices(first) > 1;
+        if ((exl3_dp_choose_tp_slices(next) > 1) != sliced ||
+            (exl3_dp_choose_tp_slices(joined) > 1) != sliced) return false;
+    }
+    return (first < kExl3DpMinRowsInt8Small) == (next < kExl3DpMinRowsInt8Small) &&
+           (first < kExl3DpMinRowsInt8) == (next < kExl3DpMinRowsInt8) &&
+           (first < kExl3DpMinRowsFp16) == (next < kExl3DpMinRowsFp16);
+}
 
 enum class MuseKvQuant {
     BF16 = 0,
