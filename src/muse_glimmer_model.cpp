@@ -3369,8 +3369,15 @@ struct MuseGlimmerModel::Impl {
             rt->launch(k_exl3_in_f16, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                        x, part.suh, d_exl3_a_f16, M, part.K);
             if (use_dec) {
-                exl3_dense_dec_launch(*rt, exl3_sk, k_exl3_dense_dec[(size_t)slot], part.bits2,
-                                      d_exl3_a_f16, part.w_pack, part.svh, y, M, part.N, part.K, 1, false);
+                for (int r0 = 0; r0 < M; r0 += 16) {
+                    const int nm = std::min(16, M - r0);
+                    const uint8_t* a_ptr = static_cast<const uint8_t*>(d_exl3_a_f16) +
+                                           (size_t)r0 * (size_t)part.K * sizeof(uint16_t);
+                    uint8_t* y_ptr = static_cast<uint8_t*>(y) +
+                                     (size_t)r0 * (size_t)part.N * sizeof(uint16_t);
+                    exl3_dense_dec_launch(*rt, exl3_sk, k_exl3_dense_dec[(size_t)slot], part.bits2,
+                                          a_ptr, part.w_pack, part.svh, y_ptr, nm, part.N, part.K, 1, false);
+                }
             } else {
                 // exl3_mul1_dense_pre_f16_b* tiles 128 output rows per WG with 128 work-items (8 SGs),
                 // matching gemma4/llama/qwen3_hybrid/deepseek_v41/inkling2.

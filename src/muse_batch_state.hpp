@@ -253,14 +253,14 @@ struct Job {
             static const int c1_k  = env_k("XE_MUSE_C1_K", 7);
             static const int c2_k  = env_k("XE_MUSE_C2_K", 7);
             static const int c4_k  = env_k("XE_MUSE_C4_K", 3);
-            static const int c8_k  = env_k("XE_MUSE_C8_K", 0);
+            static const int c8_k  = env_k("XE_MUSE_C8_K", 1);
             static const int c16_k = env_k("XE_MUSE_C16_K", 0);
             int want = K;
             if (active == 1) want = min(K, c1_k);
             else if (active == 2) want = min(K, c2_k);
             else if (active == 3) want = min(K, 4);
             else if (active == 4) want = min(K, c4_k);
-            else if (active <= 6) want = (c8_k > 0) ? min(K, c8_k) : min(K, (16 / active) - 1);
+            else if (active <= 6) want = max(min(K, (16 / active) - 1), min(K, c8_k));
             else if (active <= 8) want = min(K, c8_k);
             else want = min(K, c16_k);
             cap = (reduced && active > 1) ? min(want, 3) : want;
