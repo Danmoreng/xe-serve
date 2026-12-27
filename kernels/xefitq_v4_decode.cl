@@ -1558,6 +1558,103 @@ V4_DEFINE_M1_N16_50_62(xefitq_v4_dec_m1_dual_kslice_k3p625, 58,  3,  7, 10, 14, 
 V4_DEFINE_M1_N16_50_62(xefitq_v4_dec_m1_dual_kslice_k3p75,  60,  3,  7, 11, 15, 18, 22, 26, 30, 33, 37, 41, 45, 48, 52, 56, 60)
 V4_DEFINE_M1_N16_50_62(xefitq_v4_dec_m1_dual_kslice_k3p875, 62,  3,  7, 11, 15, 19, 23, 27, 31, 34, 38, 42, 46, 50, 54, 58, 62)
 
+#define V4_66_78_STEP_LUT(W0, W1, W2, W3, BOFF, RSH, NZ_MASK, XH, ODD, LUT, ACC0, ACC1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
+    do { \
+        const uint _hi0 = ((W0) << (BOFF)) | (((W1) >> (RSH)) & (NZ_MASK)); \
+        const uint _mid = ((W1) << (BOFF)) | (((W2) >> (RSH)) & (NZ_MASK)); \
+        const uint _lo1 = ((W2) << (BOFF)) | (((W3) >> (RSH)) & (NZ_MASK)); \
+        V4_LUT_ACCUM_16_STATES( \
+            v4_ext_64_to_16(_hi0, _mid, 48u - (E0)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E1)), \
+            v4_ext_64_to_16(_hi0, _mid, 48u - (E2)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E3)), \
+            v4_ext_64_to_16(_hi0, _mid, 48u - (E4)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E5)), \
+            v4_ext_64_to_16(_hi0, _mid, 48u - (E6)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E7)), \
+            v4_ext_64_to_16(_hi0, _mid, 48u - (E8)),  v4_ext_64_to_16(_hi0, _mid, 48u - (E9)), \
+            v4_ext_64_to_16(_mid, _lo1, 80u - (E10)), v4_ext_64_to_16(_mid, _lo1, 80u - (E11)), \
+            v4_ext_64_to_16(_mid, _lo1, 80u - (E12)), v4_ext_64_to_16(_mid, _lo1, 80u - (E13)), \
+            v4_ext_64_to_16(_mid, _lo1, 80u - (E14)), v4_ext_64_to_16(_mid, _lo1, 80u - (E15)), \
+            (XH), (ODD), (LUT), (ACC0), (ACC1)); \
+    } while (0)
+
+#define V4_DEFINE_M1_N16_66_78(KNAME, N16, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15) \
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(512, 1, 1))) \
+__kernel void KNAME( \
+    __global const uint   *__restrict W_trel, \
+    __global const ushort *__restrict X_in, \
+    __global const ushort *__restrict Suh, \
+    __global const half   *__restrict Svh, \
+    __global ushort       *__restrict Out_bf16, \
+    __global float        *__restrict Partial, \
+    const int N, const int n_out, const int K, \
+    const int use_suh, const int h_in_mode, const int h_mode \
+) { \
+    __local float slm_red[4][128]; \
+    const int wg_n0    = (int)get_group_id(0) * 128; \
+    if (wg_n0 >= N) return; \
+    const int sg       = (int)get_sub_group_id(); \
+    const int lane     = (int)get_sub_group_local_id(); \
+    const int ks_wg    = (int)get_group_id(1); \
+    const int k_splits = (int)get_num_groups(1); \
+    const int sg_n     = sg & 7; \
+    const int sg_k     = sg >> 3; \
+    const int odd      = lane & 1; \
+    const int tiles_n  = N >> 4; \
+    const int tiles_k  = K >> 4; \
+    const int tn       = (wg_n0 >> 4) + sg_n; \
+    const int n_kblk   = (K + 127) >> 7; \
+    const int ks_glob  = ks_wg * 4 + sg_k; \
+    const int ks_step  = k_splits * 4; \
+    const uint n32     = (uint)(N16) >> 1; \
+    const uint sb      = (lane == 0) ? ((uint)(N16) * 16u - 16u) : ((uint)lane * (uint)(N16) - 16u); \
+    const uint u0_i    = sb >> 5; \
+    const uint u1_i    = V4_WRAP_U32_IDX(u0_i, 1u, n32); \
+    const uint u2_i    = V4_WRAP_U32_IDX(u0_i, 2u, n32); \
+    const uint u3_i    = V4_WRAP_U32_IDX(u0_i, 3u, n32); \
+    const uint boff    = sb & 31u; \
+    const uint rsh     = (32u - boff) & 31u; \
+    const uint nz_mask = (uint)(-(int)(boff != 0u)); \
+    const size_t tk_stride = (size_t)tiles_n * (size_t)n32; \
+    float acc0 = 0.0f, acc1 = 0.0f; \
+    if (tn < tiles_n) { \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (int k_blk = ks_glob; k_blk < n_kblk; k_blk += ks_step) { \
+            const ushort8 xh = v4_rot_block128_to_u16x8(X_in, Suh, k_blk << 7, K, use_suh, h_in_mode, lane); \
+            const int tk0 = k_blk << 3; \
+            __global const uint *tw = W_trel + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32; \
+            if (tk0 + 8 <= tiles_k) { \
+                __attribute__((opencl_unroll_hint(1))) \
+                for (int ph = 0; ph < 4; ++ph) { \
+                    V4_SEL_XH_PAIR(xh, ph, x0, x1); \
+                    __global const uint *twB = tw + tk_stride; \
+                    const uint a0 = rotate(tw[u0_i],  16u), a1 = rotate(tw[u1_i],  16u), a2 = rotate(tw[u2_i],  16u), a3 = rotate(tw[u3_i],  16u); \
+                    const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u), b2 = rotate(twB[u2_i], 16u), b3 = rotate(twB[u3_i], 16u); \
+                    tw += 2u * tk_stride; \
+                    V4_66_78_STEP_LUT(a0, a1, a2, a3, boff, rsh, nz_mask, x0, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                    V4_66_78_STEP_LUT(b0, b1, b2, b3, boff, rsh, nz_mask, x1, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                } \
+            } else { \
+                __attribute__((opencl_unroll_hint(1))) \
+                for (int p = 0; p < 8; ++p) { \
+                    if (tk0 + p < tiles_k) { \
+                        const short x0 = v4_sel_xh1(xh, p); \
+                        const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u), a3 = rotate(tw[u3_i], 16u); \
+                        V4_66_78_STEP_LUT(a0, a1, a2, a3, boff, rsh, nz_mask, x0, odd, 0, acc0, acc1, E0,E1,E2,E3,E4,E5,E6,E7,E8,E9,E10,E11,E12,E13,E14,E15); \
+                        tw += tk_stride; \
+                    } \
+                } \
+            } \
+        } \
+    } \
+    V4_M1_LUT_EPILOGUE_128(acc0, acc1, odd, wg_n0, N, n_out, sg_n, sg_k, lane, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red); \
+}
+
+V4_DEFINE_M1_N16_66_78(xefitq_v4_dec_m1_dual_kslice_k4p125, 66,  4,  8, 12, 16, 20, 24, 28, 33, 37, 41, 45, 49, 53, 57, 61, 66)
+V4_DEFINE_M1_N16_66_78(xefitq_v4_dec_m1_dual_kslice_k4p25,  68,  4,  8, 12, 17, 21, 25, 29, 34, 38, 42, 46, 51, 55, 59, 63, 68)
+V4_DEFINE_M1_N16_66_78(xefitq_v4_dec_m1_dual_kslice_k4p375, 70,  4,  8, 13, 17, 21, 26, 30, 35, 39, 43, 48, 52, 56, 61, 65, 70)
+V4_DEFINE_M1_N16_66_78(xefitq_v4_dec_m1_dual_kslice_k4p5,   72,  4,  9, 13, 18, 22, 27, 31, 36, 40, 45, 49, 54, 58, 63, 67, 72)
+V4_DEFINE_M1_N16_66_78(xefitq_v4_dec_m1_dual_kslice_k4p625, 74,  4,  9, 13, 18, 23, 27, 32, 37, 41, 46, 50, 55, 60, 64, 69, 74)
+V4_DEFINE_M1_N16_66_78(xefitq_v4_dec_m1_dual_kslice_k4p75,  76,  4,  9, 14, 19, 23, 28, 33, 38, 42, 47, 52, 57, 61, 66, 71, 76)
+V4_DEFINE_M1_N16_66_78(xefitq_v4_dec_m1_dual_kslice_k4p875, 78,  4,  9, 14, 19, 24, 29, 34, 39, 43, 48, 53, 58, 63, 68, 73, 78)
+
 // ===========================================================================
 // (6) M=1 Fused W_gate + W_up + SiLU(gate)*up (canonical [K/16, N/16, 32] uint32)
 //     Grid: (N / 16 * 256, 1, 1), Local: (256, 1, 1) (16 SGs = 16 K-slices for 1 N-tile)

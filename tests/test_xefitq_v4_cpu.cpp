@@ -1447,13 +1447,14 @@ uint16_t cpu_extract_u16_endbit(const uint16_t* tw16, uint32_t end_bit, uint32_t
 void test_slm_and_specialized_n16_horner_parity() {
     const uint32_t specialized[] = {
         24u, 26u, 28u, 30u, 32u, 34u, 36u, 38u, 40u, 42u, 44u,
-        46u, 48u, 50u, 52u, 54u, 56u, 58u, 60u, 62u, 64u, 80u
+        46u, 48u, 50u, 52u, 54u, 56u, 58u, 60u, 62u, 64u,
+        66u, 68u, 70u, 72u, 74u, 76u, 78u, 80u
     };
     for (uint32_t n16 : specialized) {
         check(xefitq_v4_has_m1_specialized_n16(n16), "dispatch lists every specialized M=1 n16 rung");
     }
     check(!xefitq_v4_has_m1_specialized_n16(25u), "odd 1/16-grid n16 stays on generic Horner");
-    check(!xefitq_v4_has_m1_specialized_n16(66u), "n16 above 4.0 except k5 stays on generic Horner");
+    check(!xefitq_v4_has_m1_specialized_n16(82u), "n16 above 5.0 stays on generic Horner");
 
     for (uint32_t n16 = kXeFitqV4MinN16; n16 <= kXeFitqV4MaxN16; ++n16) {
         uint64_t rng = 0xC0FFEEULL ^ (uint64_t(n16) << 17);
