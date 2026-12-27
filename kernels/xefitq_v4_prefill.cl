@@ -329,10 +329,17 @@ inline void xf_sg_store_us8(__global ushort *p, const ushort8 v, const int lane)
 }
 #endif
 
+inline float xf_suh_decode(const ushort u, const int use_suh) {
+    if (use_suh == 2) return (float)as_half(u);
+    if (use_suh != 0) return xf_bf16_to_f32(u);
+    return 1.0f;
+}
+
 // Shared core for H_16 / H_128 + quantizer mode:
 //   QMODE 0: FP32 magic-bias 0x4B400000 zero-clamp FMA (100% bit-exact vs sat_rte, full range)
 //   QMODE 1: convert_char_sat_rte(clamp(v * inv_s, -127, 127)) reference
 //   QMODE 2: FP16 magic-bias 0x3600 (folded) / 0x6600 (small rmax) with FP32 out-of-range guard
+//   use_suh: 0 = none, 1 = BF16 Suh, 2 = exact IEEE-754 FP16 Suh
 inline void xf_actq_row_core(
     __global const ushort *__restrict X_bf16,
     __global const ushort *__restrict Suh_bf16,
@@ -364,7 +371,7 @@ inline void xf_actq_row_core(
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const float xv = xf_bf16_to_f32(xr[j]);
-            const float sv = (use_suh != 0) ? xf_bf16_to_f32(sr[j]) : 1.0f;
+            const float sv = xf_suh_decode(sr[j], use_suh);
             v[j] = xv * sv;
         }
         if (use_h128 != 0) {
@@ -424,7 +431,7 @@ inline void xf_actq_row_core(
                 float v[8];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    v[j] = xf_bf16_to_f32(xr[j]) * ((use_suh != 0) ? xf_bf16_to_f32(sr[j]) : 1.0f);
+                    v[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
                 }
                 if (use_h128 != 0) {
                     xf_fwht128_sg16(v, lane);
@@ -470,7 +477,7 @@ inline void xf_actq_row_core(
             float v[8];
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                v[j] = xf_bf16_to_f32(xr[j]) * ((use_suh != 0) ? xf_bf16_to_f32(sr[j]) : 1.0f);
+                v[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
             }
             if (use_h128 != 0) {
                 xf_fwht128_sg16(v, lane);
@@ -585,7 +592,7 @@ __kernel void xefitq_v4_prefill_rot_f16(
         float v[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            v[j] = xf_bf16_to_f32(xr[j]) * ((use_suh != 0) ? xf_bf16_to_f32(sr[j]) : 1.0f);
+            v[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
         }
         if (h_mode == 2) {
             xf_fwht128_sg16(v, lane);
@@ -1142,6 +1149,7 @@ __kernel void xefitq_v4_gemm_s8s8_32x32_h128_epilogue(
     const int n_begin,
     const int ldc,
     const int col_off,
+    const int n_out,
     const float w_scale,                          // sw_3600 * g_scale (uniform across H_128)
     const int apply_out_h128,                     // 1 = fused Kronecker H_128_out, 0 = direct
     const int has_residual                        // 1 = Y += Res_bf16
@@ -1261,8 +1269,9 @@ __kernel void xefitq_v4_gemm_s8s8_32x32_h128_epilogue(
     // Fused Epilogue: Sx[m] * w_scale -> optional H_128_out -> svh[n] -> optional residual -> BF16
     const float sv0 = (n0 + lane < n_cnt)      ? (float)Svh[n_begin + n0 + lane]      : 0.0f;
     const float sv1 = (n0 + 16 + lane < n_cnt) ? (float)Svh[n_begin + n0 + 16 + lane] : 0.0f;
-    const int colx0 = col_off + n0;
+    const int colx0 = col_off + n_begin + n0;
     const int colx1 = colx0 + 16;
+    const int n_span = live1 ? 32 : 16;
     const float k_h128 = w_scale * INV_SQRT128_F32;
 
     const float8 f0 = convert_float8(c0), f1 = convert_float8(c1), f2 = convert_float8(c2), f3 = convert_float8(c3);
@@ -1279,7 +1288,9 @@ __kernel void xefitq_v4_gemm_s8s8_32x32_h128_epilogue(
 
     if (apply_out_h128 != 0) {
         const int g0_sg = sg_m * 4;
-        const bool fast_h128_st = (has_residual == 0) && ((ldc & 3) == 0) && ((n_cnt & 31) == 0) && (m0 + 32 <= M);
+        const bool fast_h128_st = (has_residual == 0) && ((ldc & 3) == 0) && ((colx0 & 3) == 0) &&
+                                  ((n_cnt & 31) == 0) && (m0 + 32 <= M) &&
+                                  (n_begin + n0 + n_span <= n_out) && (colx0 + n_span <= ldc);
         #define XF_EPI_H128(FA, FB, ROFF) { \
             const float8 _t0 = (FA) + (FB); \
             const float8 _t1 = (FA) - (FB); \
@@ -1305,8 +1316,8 @@ __kernel void xefitq_v4_gemm_s8s8_32x32_h128_epilogue(
                     XF_EPI_BLOCK_WRITE8(colx0, m0 + (ROFF), _y0); \
                     if (live1) XF_EPI_BLOCK_WRITE8(colx1, m0 + (ROFF), _y1); \
                 } else { \
-                    const bool _ok0 = (n0 + lane < n_cnt); \
-                    const bool _ok1 = (n0 + 16 + lane < n_cnt); \
+                    const bool _ok0 = (n0 + lane < n_cnt) && (n_begin + n0 + lane < n_out) && (colx0 + lane < ldc); \
+                    const bool _ok1 = (n0 + 16 + lane < n_cnt) && (n_begin + n0 + 16 + lane < n_out) && (colx1 + lane < ldc); \
                     _Pragma("unroll") \
                     for (int _e = 0; _e < 8; ++_e) { \
                         const int _gm = m0 + (ROFF) + _e; \
@@ -1337,10 +1348,12 @@ __kernel void xefitq_v4_gemm_s8s8_32x32_h128_epilogue(
         XF_EPI_H128(f3, g3, 24);
         #undef XF_EPI_H128
     } else if (live_m && live0) {
-        const bool ok0 = (n0 + lane < n_cnt);
-        const bool ok1 = (n0 + 16 + lane < n_cnt);
+        const bool ok0 = (n0 + lane < n_cnt) && (n_begin + n0 + lane < n_out) && (colx0 + lane < ldc);
+        const bool ok1 = (n0 + 16 + lane < n_cnt) && (n_begin + n0 + 16 + lane < n_out) && (colx1 + lane < ldc);
 #ifndef XEFITQ_PORTABLE_CPU
-        if ((has_residual == 0) && ((ldc & 3) == 0) && ((n_cnt & 31) == 0) && (m0 + 32 <= M)) {
+        if ((has_residual == 0) && ((ldc & 3) == 0) && ((colx0 & 3) == 0) &&
+            ((n_cnt & 31) == 0) && (m0 + 32 <= M) &&
+            (n_begin + n0 + n_span <= n_out) && (colx0 + n_span <= ldc)) {
             const float8 s0 = vload8(0, Sx + m0)      * w_scale;
             const float8 s1 = vload8(0, Sx + m0 + 8)  * w_scale;
             const float8 s2 = vload8(0, Sx + m0 + 16) * w_scale;
@@ -1406,6 +1419,7 @@ __kernel void xefitq_v4_gemm_f16_32x32_h128_epilogue(
     const int n_begin,
     const int ldc,
     const int col_off,
+    const int n_out,
     const float w_scale,                          // g_scale (uniform across H_128)
     const int apply_out_h128,                     // 1 = fused Kronecker H_128_out, 0 = direct
     const int has_residual                        // 1 = Y += Res_bf16
@@ -1523,8 +1537,9 @@ __kernel void xefitq_v4_gemm_f16_32x32_h128_epilogue(
 
     const float sv0 = (n0 + lane < n_cnt)      ? (float)Svh[n_begin + n0 + lane]      : 0.0f;
     const float sv1 = (n0 + 16 + lane < n_cnt) ? (float)Svh[n_begin + n0 + 16 + lane] : 0.0f;
-    const int colx0 = col_off + n0;
+    const int colx0 = col_off + n_begin + n0;
     const int colx1 = colx0 + 16;
+    const int n_span = live1 ? 32 : 16;
     const float k_h128 = w_scale * INV_SQRT128_F32;
 
 #ifdef XEFITQ_PORTABLE_CPU
@@ -1538,7 +1553,9 @@ __kernel void xefitq_v4_gemm_f16_32x32_h128_epilogue(
 
     if (apply_out_h128 != 0) {
         const int g0_sg = sg_m * 4;
-        const bool fast_h128_st = (has_residual == 0) && ((ldc & 3) == 0) && ((n_cnt & 31) == 0) && (m0 + 32 <= M);
+        const bool fast_h128_st = (has_residual == 0) && ((ldc & 3) == 0) && ((colx0 & 3) == 0) &&
+                                  ((n_cnt & 31) == 0) && (m0 + 32 <= M) &&
+                                  (n_begin + n0 + n_span <= n_out) && (colx0 + n_span <= ldc);
         const float sc0 = k_h128 * sv0;
         const float sc1 = k_h128 * sv1;
         #define XF_F16_EPI_H128(FA, FB, ROFF) { \
@@ -1565,8 +1582,8 @@ __kernel void xefitq_v4_gemm_f16_32x32_h128_epilogue(
                     XF_F16_BLOCK_WRITE8(colx0, m0 + (ROFF), _y0); \
                     if (live1) XF_F16_BLOCK_WRITE8(colx1, m0 + (ROFF), _y1); \
                 } else { \
-                    const bool _ok0 = (n0 + lane < n_cnt); \
-                    const bool _ok1 = (n0 + 16 + lane < n_cnt); \
+                    const bool _ok0 = (n0 + lane < n_cnt) && (n_begin + n0 + lane < n_out) && (colx0 + lane < ldc); \
+                    const bool _ok1 = (n0 + 16 + lane < n_cnt) && (n_begin + n0 + 16 + lane < n_out) && (colx1 + lane < ldc); \
                     _Pragma("unroll") \
                     for (int _e = 0; _e < 8; ++_e) { \
                         const int _gm = m0 + (ROFF) + _e; \
@@ -1596,12 +1613,14 @@ __kernel void xefitq_v4_gemm_f16_32x32_h128_epilogue(
         XF_F16_EPI_H128(f3, g3, 24);
         #undef XF_F16_EPI_H128
     } else if (live_m && live0) {
-        const bool ok0 = (n0 + lane < n_cnt);
-        const bool ok1 = (n0 + 16 + lane < n_cnt);
+        const bool ok0 = (n0 + lane < n_cnt) && (n_begin + n0 + lane < n_out) && (colx0 + lane < ldc);
+        const bool ok1 = (n0 + 16 + lane < n_cnt) && (n_begin + n0 + 16 + lane < n_out) && (colx1 + lane < ldc);
         const float sc0 = w_scale * sv0;
         const float sc1 = w_scale * sv1;
 #ifndef XEFITQ_PORTABLE_CPU
-        if ((has_residual == 0) && ((ldc & 3) == 0) && ((n_cnt & 31) == 0) && (m0 + 32 <= M)) {
+        if ((has_residual == 0) && ((ldc & 3) == 0) && ((colx0 & 3) == 0) &&
+            ((n_cnt & 31) == 0) && (m0 + 32 <= M) &&
+            (n_begin + n0 + n_span <= n_out) && (colx0 + n_span <= ldc)) {
             #define XF_F16_ST2(FA, FB, ROFF) { \
                 const float8 _a = (FA) * sc0; \
                 const float8 _b = (FB) * sc1; \

@@ -639,6 +639,31 @@ inline void xefitq_v4_quantize_a8_row_f32(std::span<const float> x, std::span<in
     out_scale = sc;
 }
 
+// Canonical EXL3/KroQ 16x16 tensor-core tile permutation:
+// Maps trellis step idx = t*8 + j (t in 0..31, j in 0..7) to flat row-major offset r*16 + c
+// inside the [16, 16] (k_local, n_local) tile, matching kroq_export_safetensors.py:_tensor_core_perm().
+inline constexpr std::array<uint16_t, kXeFitqV4TileLen> xefitq_v4_tensor_core_perm_a() noexcept {
+    std::array<uint16_t, kXeFitqV4TileLen> perm{};
+    for (uint16_t t = 0u; t < 32u; ++t) {
+        const uint16_t r0 = static_cast<uint16_t>((t & 3u) * 2u);
+        const uint16_t r1 = static_cast<uint16_t>(r0 + 1u);
+        const uint16_t r2 = static_cast<uint16_t>(r0 + 8u);
+        const uint16_t r3 = static_cast<uint16_t>(r0 + 9u);
+        const uint16_t c0 = static_cast<uint16_t>(t >> 2);
+        const uint16_t c1 = static_cast<uint16_t>(c0 + 8u);
+        const size_t base = static_cast<size_t>(t) * 8u;
+        perm[base + 0u] = static_cast<uint16_t>(r0 * 16u + c0);
+        perm[base + 1u] = static_cast<uint16_t>(r1 * 16u + c0);
+        perm[base + 2u] = static_cast<uint16_t>(r2 * 16u + c0);
+        perm[base + 3u] = static_cast<uint16_t>(r3 * 16u + c0);
+        perm[base + 4u] = static_cast<uint16_t>(r0 * 16u + c1);
+        perm[base + 5u] = static_cast<uint16_t>(r1 * 16u + c1);
+        perm[base + 6u] = static_cast<uint16_t>(r2 * 16u + c1);
+        perm[base + 7u] = static_cast<uint16_t>(r3 * 16u + c1);
+    }
+    return perm;
+}
+
 inline bool xefitq_v4_decode_linear_matvec_f32(
     std::span<const uint16_t> packed_w, size_t n_pad, size_t k_pad, int state_bits, uint32_t n16,
     std::span<const float> x_in, std::span<float> work_x,
@@ -646,34 +671,44 @@ inline bool xefitq_v4_decode_linear_matvec_f32(
     XeFitqV4HMode h_in, XeFitqV4HMode h_out,
     std::span<const uint16_t> svh_f16, std::span<const float> s_row_f32,
     size_t n_out, float g_scale, bool use_3600_i8, std::span<float> y_out) noexcept {
-    if (!xefitq_v4_valid_n16_v41(n16) || (k_pad % static_cast<size_t>(kXeFitqV4TileLen)) != 0u ||
+    if (!xefitq_v4_valid_n16_v41(n16) || (n_pad % 16u) != 0u || (k_pad % 16u) != 0u ||
         x_in.size() < k_pad || work_x.size() < k_pad || y_out.size() < n_pad) return false;
-    const size_t tiles_per_row = k_pad / static_cast<size_t>(kXeFitqV4TileLen);
-    if (packed_w.size() < n_pad * tiles_per_row * n16) return false;
+    const size_t tiles_k = k_pad / 16u;
+    const size_t tiles_n = n_pad / 16u;
+    if (packed_w.size() < tiles_k * tiles_n * n16) return false;
     std::copy_n(x_in.begin(), k_pad, work_x.begin());
     if (!suh_bits.empty()) xefitq_v4_apply_suh_bit1_f32(work_x.subspan(0, k_pad), suh_bits);
     else if (!suh_f16.empty()) {
         for (size_t k = 0; k < k_pad && k < suh_f16.size(); ++k) work_x[k] *= xefitq_v4_fp16_to_f32(suh_f16[k]);
     }
     if (h_in != XeFitqV4HMode::Identity) xefitq_v4_fwht_inplace_f32(work_x.subspan(0, k_pad), h_in == XeFitqV4HMode::H128 ? 128 : 16);
+    std::fill_n(y_out.begin(), n_pad, 0.0f);
+    static constexpr auto kPermA = xefitq_v4_tensor_core_perm_a();
     std::array<float, kXeFitqV4TileLen> tf32{};
     std::array<int8_t, kXeFitqV4TileLen> ti8{};
-    for (size_t n = 0; n < n_pad; ++n) {
-        float acc = 0.0f;
-        for (size_t ti = 0; ti < tiles_per_row; ++ti) {
-            const auto tile = packed_w.subspan((n * tiles_per_row + ti) * n16, n16);
-            const auto xp = work_x.subspan(ti * static_cast<size_t>(kXeFitqV4TileLen), static_cast<size_t>(kXeFitqV4TileLen));
+    for (size_t tk = 0; tk < tiles_k; ++tk) {
+        const size_t k0 = tk * 16u;
+        for (size_t tn = 0; tn < tiles_n; ++tn) {
+            const size_t n0 = tn * 16u;
+            const auto tile = packed_w.subspan((tk * tiles_n + tn) * n16, n16);
             if (use_3600_i8) {
                 if (!xefitq_v4_unpack_tile_n16(tile, state_bits, n16, false, {}, {}, {}, ti8)) return false;
-                float t_acc = 0.0f;
-                for (int t = 0; t < kXeFitqV4TileLen; ++t) t_acc += static_cast<float>(ti8[static_cast<size_t>(t)]) * xp[static_cast<size_t>(t)];
-                acc += t_acc * kXeFitqV4Scale3600;
+                for (int idx = 0; idx < kXeFitqV4TileLen; ++idx) {
+                    const uint16_t p = kPermA[static_cast<size_t>(idx)];
+                    const size_t rk = static_cast<size_t>(p >> 4);
+                    const size_t cn = static_cast<size_t>(p & 15u);
+                    y_out[n0 + cn] += static_cast<float>(ti8[static_cast<size_t>(idx)]) * kXeFitqV4Scale3600 * work_x[k0 + rk];
+                }
             } else {
                 if (!xefitq_v4_unpack_tile_n16(tile, state_bits, n16, false, {}, {}, tf32, {})) return false;
-                for (int t = 0; t < kXeFitqV4TileLen; ++t) acc += tf32[static_cast<size_t>(t)] * xp[static_cast<size_t>(t)];
+                for (int idx = 0; idx < kXeFitqV4TileLen; ++idx) {
+                    const uint16_t p = kPermA[static_cast<size_t>(idx)];
+                    const size_t rk = static_cast<size_t>(p >> 4);
+                    const size_t cn = static_cast<size_t>(p & 15u);
+                    y_out[n0 + cn] += tf32[static_cast<size_t>(idx)] * work_x[k0 + rk];
+                }
             }
         }
-        y_out[n] = acc;
     }
     if (h_out != XeFitqV4HMode::Identity) xefitq_v4_fwht_inplace_f32(y_out.subspan(0, n_pad), h_out == XeFitqV4HMode::H128 ? 128 : 16);
     for (size_t n = 0; n < n_pad; ++n) {

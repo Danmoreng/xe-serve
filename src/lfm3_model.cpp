@@ -93,7 +93,7 @@ struct Lfm3XeFitqSlot {
 
     void load(L0Runtime& rt, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
               const std::string& prefix, const XeFitqV4ShardSpec& shard = {},
-              XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
+              XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128) {
         Lfm3XeFitqSlot tmp;
         tmp.l0 = &rt;
         tmp.w.load(rt, st, stream, prefix, shard, h_in_mode);
@@ -106,6 +106,7 @@ struct Lfm3XeFitqSlot {
             const std::string sk = st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh");
             std::vector<uint16_t> full_suh(tmp.w.slice.full_k_pad);
             st.read_tensor(st.get(sk), full_suh.data());
+            tmp.suh_hash = lfm3_fnv1a64(full_suh.data() + tmp.w.slice.col_begin, k_pad * sizeof(uint16_t));
             for (uint32_t i = 0; i < k_pad; ++i) {
                 suh_bf16[i] = lfm3_f32_to_bf16_rne(xefitq_v4_fp16_to_f32(full_suh[tmp.w.slice.col_begin + i]));
             }
@@ -118,8 +119,8 @@ struct Lfm3XeFitqSlot {
                 const bool neg = (((full_suh[g >> 3] >> (g & 7u)) & 1u) != 0u);
                 suh_bf16[i] = neg ? 0xBF80u : 0x3F80u;
             }
+            tmp.suh_hash = lfm3_fnv1a64(suh_bf16.data(), suh_bf16.size() * sizeof(uint16_t));
         }
-        tmp.suh_hash = lfm3_fnv1a64(suh_bf16.data(), suh_bf16.size() * sizeof(uint16_t));
         tmp.suh_bf16_bytes = suh_bf16.size() * sizeof(uint16_t);
         try {
             tmp.d_suh_bf16 = rt.alloc_device(tmp.suh_bf16_bytes, 64);
@@ -285,6 +286,14 @@ struct Lfm3XeFitqScratch {
     }
 };
 
+const void* lfm3_slot_suh_ptr(const Lfm3XeFitqSlot& slot, int& use_suh) noexcept {
+    const void* p = xefitq_v4_suh_ptr(slot.w, use_suh);
+    if (p != nullptr) return p;
+    if (slot.d_suh_bf16 != nullptr) { use_suh = 1; return slot.d_suh_bf16; }
+    use_suh = 0;
+    return nullptr;
+}
+
 void launch_lfm3_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, const Lfm3XeFitqScratch& sc,
                                const Lfm3XeFitqSlot& slot, const void* d_x_bf16, void* d_out_bf16,
                                int M, int ldc, int col_off, Exl3PrefillDtype policy,
@@ -292,30 +301,29 @@ void launch_lfm3_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, co
     const XeFitqV4Linear& w = slot.w;
     const int k_dim = static_cast<int>(w.hdr.k_pad);
     const int n_dim = static_cast<int>(w.hdr.n_pad);
-    const int use_suh = (slot.d_suh_bf16 != nullptr) ? 1 : 0;
+    int use_suh = 0;
+    const void* d_suh = lfm3_slot_suh_ptr(slot, use_suh);
     const bool use_h128_in = (w.h_in == XeFitqV4HMode::H128);
-    const int h_in_mode = use_h128_in ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
 
     if (M == 1) {
-        xefitq_v4_rotate_m1_cached(l0, kernels, sc.rot_cache, d_x_bf16, slot.d_suh_bf16, sc.d_a_f16,
-                                   k_dim, use_suh, h_in_mode);
         void* dst = (col_off > 0)
             ? static_cast<void*>(static_cast<uint16_t*>(d_out_bf16) + col_off)
             : d_out_bf16;
-        xefitq_v4_launch_decode_m1(l0, kernels, w, sc.d_a_f16, dst);
+        xefitq_v4_launch_decode_m1_fused(l0, kernels, w, d_x_bf16, d_suh, use_suh,
+                                         dst, sc.d_strip, sc.strip_bytes);
         return;
     }
     sc.rot_cache.clear();
 
     const XeFitqV4Route route = select_xefitq_v4_route(M, w.hdr, policy, /*is_gemma4_12b=*/false, env);
     if (route == XeFitqV4Route::ExactFp16) {
-        xefitq_v4_launch_prefill_fp16_exact(l0, kernels, w, d_x_bf16, slot.d_suh_bf16,
+        xefitq_v4_launch_prefill_fp16_exact(l0, kernels, w, d_x_bf16, d_suh,
                                             sc.d_a_f16, sc.d_strip, sc.strip_bytes,
                                             nullptr, d_out_bf16, M, ldc, col_off, use_suh);
         return;
     }
 
-    xefitq_v4_launch_prefill_actq(l0, kernels, d_x_bf16, slot.d_suh_bf16,
+    xefitq_v4_launch_prefill_actq(l0, kernels, d_x_bf16, d_suh,
                                   sc.d_a_i8, sc.d_sx, M, k_dim, use_h128_in, use_suh);
 
     if (route == XeFitqV4Route::VerifyXmxM2_16 && ldc == n_dim && col_off == 0 && !w.hdr.use_h128_out()) {
@@ -327,7 +335,7 @@ void launch_lfm3_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, co
                                     nullptr, d_out_bf16, M, ldc, col_off, policy, /*is_gemma4_12b=*/false, env,
                                     [&]() {
                                         xefitq_v4_launch_prefill_fp16_exact(
-                                            l0, kernels, w, d_x_bf16, slot.d_suh_bf16,
+                                            l0, kernels, w, d_x_bf16, d_suh,
                                             sc.d_a_f16, sc.d_strip, sc.strip_bytes,
                                             nullptr, d_out_bf16, M, ldc, col_off, use_suh);
                                     });
@@ -621,7 +629,7 @@ void Lfm3Engine::load_config_and_weights(const std::string& model_dir, const std
                                                false, {q_n, kv_n, kv_n});
             }
             if (xl && try_load_xf(xl->attn_gate, lp + ".self_attn.gate_proj")) {
-                lw.attn_gate = {nullptr, H, static_cast<int>(xl->attn_gate.w.hdr.n_pad)};
+                lw.attn_gate = {nullptr, H, 32};
             } else {
                 lw.attn_gate = load_linear_bf16(l0_, st, {lp + ".self_attn.gate_proj"}, H, cfg_.num_heads, true);
             }
@@ -857,20 +865,28 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[(size_t)l];
         const auto* xl = xefitq_ ? &xefitq_->layers[(size_t)l] : nullptr;
-        auto project = [&](const char* name, const Lfm3Linear& lin, auto launch) {
-            l0_.ts_project(M, l, name, [&] { return (size_t)lin.N * (size_t)lin.K * 2; }, launch);
+        auto project_bytes = [&](const char* name, size_t bytes, auto launch) {
+            l0_.ts_project(M, l, name, [&] { return bytes; }, launch);
+        };
+        auto slot_or_bf16_bytes = [&](const Lfm3XeFitqSlot* slot, const Lfm3Linear& lin) -> size_t {
+            if (xefitq_ && slot && slot->valid()) return slot->w.total_vram_bytes();
+            return (size_t)lin.N * (size_t)lin.K * 2;
         };
         auto launch_slot_or_bf16 = [&](const Lfm3XeFitqSlot* slot, const Lfm3Linear& lin, void* x, void* out) {
             if (xefitq_ && slot && slot->valid()) {
                 launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, *slot, x, out,
-                                          M, static_cast<int>(slot->w.hdr.n_pad), 0,
+                                          M, lin.N, 0,
                                           xefitq_->prefill_policy, xefitq_->core.env);
             } else {
                 launch_dense_linear(lin, x, out, M);
             }
         };
         if (lw.is_attention) {
-            project("qkv_proj", lw.qkv_proj, [&] {
+            size_t qkv_bytes = (size_t)lw.qkv_proj.N * (size_t)lw.qkv_proj.K * 2;
+            if (xl && xl->qkv_proj.valid()) qkv_bytes = xl->qkv_proj.w.total_vram_bytes();
+            else if (xl && xl->q_proj.valid() && xl->k_proj.valid() && xl->v_proj.valid())
+                qkv_bytes = xl->q_proj.w.total_vram_bytes() + xl->k_proj.w.total_vram_bytes() + xl->v_proj.w.total_vram_bytes();
+            project_bytes("qkv_proj", qkv_bytes, [&] {
                 if (xl && xl->qkv_proj.valid()) {
                     launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->qkv_proj,
                                               d_norm_, d_qkv_, M, qkv_n, 0,
@@ -880,21 +896,36 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                                           (xl->q_proj.suh_hash == xl->v_proj.suh_hash);
                     const bool same_hin = xl->q_proj.w.h_in == xl->k_proj.w.h_in &&
                                           xl->q_proj.w.h_in == xl->v_proj.w.h_in;
-                    if (M == 1 && same_suh && same_hin) {
+                    const bool can_triple = (M == 1) && same_suh && same_hin &&
+                                            !xefitq_->core.env.no_fuse &&
+                                            xefitq_->kernels.k_triple_qkv != nullptr &&
+                                            xl->q_proj.w.hdr.state_bits == 16u && xl->k_proj.w.hdr.state_bits == 16u && xl->v_proj.w.hdr.state_bits == 16u &&
+                                            xl->q_proj.w.hdr.n16 == 64u && xl->k_proj.w.hdr.n16 == 64u && xl->v_proj.w.hdr.n16 == 64u &&
+                                            xl->q_proj.w.hdr.n_out == xl->q_proj.w.hdr.n_pad &&
+                                            xl->k_proj.w.hdr.n_out == xl->k_proj.w.hdr.n_pad &&
+                                            xl->v_proj.w.hdr.n_out == xl->v_proj.w.hdr.n_pad &&
+                                            xl->k_proj.w.hdr.n_pad == xl->v_proj.w.hdr.n_pad &&
+                                            xl->q_proj.w.hdr.n_pad >= xl->k_proj.w.hdr.n_pad &&
+                                            !xl->q_proj.w.hdr.use_h128_out() && !xl->k_proj.w.hdr.use_h128_out() && !xl->v_proj.w.hdr.use_h128_out();
+                    if (can_triple) {
                         const int h_in_mode = (xl->q_proj.w.h_in == XeFitqV4HMode::H128) ? 2
                                             : (xl->q_proj.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+                        int use_suh = 0;
+                        const void* d_suh = lfm3_slot_suh_ptr(xl->q_proj, use_suh);
                         xefitq_v4_rotate_m1_cached(
                             l0_, xefitq_->kernels, xefitq_->scratch.rot_cache,
-                            d_norm_, xl->q_proj.d_suh_bf16, xefitq_->scratch.d_a_f16,
+                            d_norm_, d_suh, xefitq_->scratch.d_a_f16,
                             static_cast<int>(xl->q_proj.w.hdr.k_pad),
-                            xl->q_proj.d_suh_bf16 ? 1 : 0, h_in_mode);
+                            use_suh, h_in_mode);
                         auto* q_out = static_cast<uint16_t*>(d_qkv_);
                         auto* k_out = q_out + qn;
                         auto* v_out = k_out + kvn;
                         xefitq_v4_launch_triple_qkv(
                             l0_, xefitq_->kernels, xl->q_proj.w, xl->k_proj.w, xl->v_proj.w,
                             xefitq_->scratch.d_a_f16, nullptr, q_out, k_out, v_out,
-                            /*apply_in_h16=*/0, /*apply_out_h16=*/1, xefitq_->core.env);
+                            /*apply_in_h16=*/0,
+                            (xl->q_proj.w.h_out == XeFitqV4HMode::H16 ? 1 : 0),
+                            xefitq_->core.env);
                     } else {
                         launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->q_proj,
                                                   d_norm_, d_qkv_, M, qkv_n, 0,
@@ -910,7 +941,7 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                     launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M);
                 }
             });
-            project("attn_gate", lw.attn_gate, [&] {
+            project_bytes("attn_gate", slot_or_bf16_bytes(xl ? &xl->attn_gate : nullptr, lw.attn_gate), [&] {
                 launch_slot_or_bf16(xl ? &xl->attn_gate : nullptr, lw.attn_gate, d_norm_, d_attn_gate_);
             });
             void* invf = lw.is_sliding ? d_inv_freq_sliding_ : d_inv_freq_full_;
@@ -941,11 +972,11 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
             }
             l0_.launch(k_attn_gate_mul_, (uint32_t)((qn + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                        d_attn_out_, d_attn_gate_, d_attn_out_, Hq, D);
-            project("o_proj", lw.o_proj, [&] {
+            project_bytes("o_proj", slot_or_bf16_bytes(xl ? &xl->o_proj : nullptr, lw.o_proj), [&] {
                 launch_slot_or_bf16(xl ? &xl->o_proj : nullptr, lw.o_proj, d_attn_out_, d_o_out_);
             });
         } else {
-            project("conv_in", lw.conv_in, [&] {
+            project_bytes("conv_in", slot_or_bf16_bytes(xl ? &xl->conv_in : nullptr, lw.conv_in), [&] {
                 launch_slot_or_bf16(xl ? &xl->conv_in : nullptr, lw.conv_in, d_norm_, d_conv_bcx_);
             });
             l0_.launch(k_conv_prefill_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
@@ -953,7 +984,7 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                        M, H, cfg_.conv_kernel_size, cfg_.conv_kernel_size - 1);
             l0_.launch(k_conv_state_update_, (uint32_t)((H + 255) / 256), 1, 1, 256, 1, 1,
                        d_conv_bcx_, lw.conv_state, d_positions_, M, H, cfg_.conv_kernel_size, cfg_.conv_kernel_size - 1);
-            project("conv_out", lw.conv_out, [&] {
+            project_bytes("conv_out", slot_or_bf16_bytes(xl ? &xl->conv_out : nullptr, lw.conv_out), [&] {
                 launch_slot_or_bf16(xl ? &xl->conv_out : nullptr, lw.conv_out, d_conv_y_, d_o_out_);
             });
         }
@@ -961,7 +992,11 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
         l0_.launch(k_sandwich_fused_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_o_out_, lw.post_operator_norm, d_hidden_, lw.ffn_norm, d_norm_, H, cfg_.rms_norm_eps);
         bool mlp_fused_silu = false;
-        project("mlp_gate_up", lw.mlp_gate_up, [&] {
+        size_t mlp_gu_bytes = (size_t)lw.mlp_gate_up.N * (size_t)lw.mlp_gate_up.K * 2;
+        if (xl && xl->mlp_gate_up.valid()) mlp_gu_bytes = xl->mlp_gate_up.w.total_vram_bytes();
+        else if (xl && xl->w1.valid() && xl->w3.valid())
+            mlp_gu_bytes = xl->w1.w.total_vram_bytes() + xl->w3.w.total_vram_bytes();
+        project_bytes("mlp_gate_up", mlp_gu_bytes, [&] {
             if (xl && xl->mlp_gate_up.valid()) {
                 launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->mlp_gate_up,
                                           d_norm_, d_mlp_gu_, M, 2 * I, 0,
@@ -975,29 +1010,19 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                 if (can_pair) {
                     const int h_in_mode = (xl->w1.w.h_in == XeFitqV4HMode::H128) ? 2
                                         : (xl->w1.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+                    int use_suh = 0;
+                    const void* d_suh = lfm3_slot_suh_ptr(xl->w1, use_suh);
                     xefitq_v4_rotate_m1_cached(
                         l0_, xefitq_->kernels, xefitq_->scratch.rot_cache,
-                        d_norm_, xl->w1.d_suh_bf16, xefitq_->scratch.d_a_f16,
+                        d_norm_, d_suh, xefitq_->scratch.d_a_f16,
                         static_cast<int>(xl->w1.w.hdr.k_pad),
-                        xl->w1.d_suh_bf16 ? 1 : 0, h_in_mode);
+                        use_suh, h_in_mode);
                     xefitq_v4_launch_pair_gateup_silu(
                         l0_, xefitq_->kernels, xl->w1.w, xl->w3.w,
                         xefitq_->scratch.d_a_f16, nullptr, d_mlp_act_,
-                        /*apply_in_h16=*/0, /*apply_out_h16=*/1);
+                        /*apply_in_h16=*/0,
+                        (xl->w1.w.h_out == XeFitqV4HMode::H16 ? 1 : 0));
                     mlp_fused_silu = true;
-                } else if (M == 1 && same_gu) {
-                    const int h_in_mode = (xl->w1.w.h_in == XeFitqV4HMode::H128) ? 2
-                                        : (xl->w1.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-                    xefitq_v4_rotate_m1_cached(
-                        l0_, xefitq_->kernels, xefitq_->scratch.rot_cache,
-                        d_norm_, xl->w1.d_suh_bf16, xefitq_->scratch.d_a_f16,
-                        static_cast<int>(xl->w1.w.hdr.k_pad),
-                        xl->w1.d_suh_bf16 ? 1 : 0, h_in_mode);
-                    auto* gu = static_cast<uint16_t*>(d_mlp_gu_);
-                    xefitq_v4_launch_decode_m1(l0_, xefitq_->kernels, xl->w1.w,
-                                               xefitq_->scratch.d_a_f16, gu);
-                    xefitq_v4_launch_decode_m1(l0_, xefitq_->kernels, xl->w3.w,
-                                               xefitq_->scratch.d_a_f16, gu + I);
                 } else {
                     launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->w1,
                                               d_norm_, d_mlp_gu_, M, 2 * I, 0,
@@ -1014,7 +1039,7 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
             l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, I);
         }
-        project("mlp_down", lw.mlp_down, [&] {
+        project_bytes("mlp_down", slot_or_bf16_bytes(xl ? &xl->mlp_down : nullptr, lw.mlp_down), [&] {
             launch_slot_or_bf16(xl ? &xl->mlp_down : nullptr, lw.mlp_down, d_mlp_act_, d_mlp_out_);
         });
         void* next_norm = (l + 1 < cfg_.num_layers) ? layers_[(size_t)l + 1].operator_norm : final_norm_;

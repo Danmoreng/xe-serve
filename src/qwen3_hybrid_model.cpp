@@ -671,7 +671,7 @@ struct Q3XeFitqSlot {
 
     void load_shard(L0Runtime& rt, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
                     const std::string& prefix, int col_offset, int expect_n,
-                    const XeFitqV4ShardSpec& shard, XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
+                    const XeFitqV4ShardSpec& shard, XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128) {
         Q3XeFitqSlot tmp;
         tmp.l0 = &rt;
         tmp.col_off = col_offset;
@@ -699,7 +699,7 @@ struct Q3XeFitqSlot {
     // Load an arbitrary aligned [row_begin, row_begin + row_count) output-row slice (e.g., GDN in_proj_qkv under --tp 2).
     void load_row_slice(L0Runtime& rt, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
                         const std::string& prefix, uint32_t row_begin, uint32_t row_count,
-                        int col_offset, XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
+                        int col_offset, XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128) {
         const std::string hdr_key = XeFitqV4Linear::find_header_key(st, prefix);
         if (hdr_key.empty()) {
             throw std::runtime_error("Q3XeFitqSlot::load_row_slice missing header for '" + prefix + "'");
@@ -794,7 +794,7 @@ struct Q3XeFitqSlot {
         tmp.w.slice = plan;
         tmp.w.raw_g_scale = raw_gs;
         tmp.w.h_in = h_in_mode;
-        tmp.w.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::H16;
+        tmp.w.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::Identity;
 
         try {
             const TensorView& tv_payload = st.get(payload_key);

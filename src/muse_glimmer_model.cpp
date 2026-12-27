@@ -3590,7 +3590,7 @@ struct MuseGlimmerModel::Impl {
             if (xefitq && XeFitqV4Linear::has_layer(st, base)) {
                 MuseXeFitqSlot slot;
                 const XeFitqV4ShardSpec spec{axis, opt.tp_rank, opt.tp_size};
-                slot.load_shard(*rt, st, &stream, base, spec, XeFitqV4HMode::H16, keep_lora_signs);
+                slot.load_shard(*rt, st, &stream, base, spec, XeFitqV4HMode::H128, keep_lora_signs);
                 if (static_cast<int>(slot.w.hdr.k_pad) != loc_k || static_cast<int>(slot.w.hdr.n_pad) < loc_n) {
                     throw std::runtime_error("MuseGlimmer XeFITQ shard shape mismatch for '" + base +
                                              "': got [" + std::to_string(slot.w.hdr.n_pad) + "," +

@@ -382,7 +382,7 @@ struct LlamaXeFitqSlot {
 
     void load(L0Runtime& rt, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
               const std::string& prefix, const XeFitqV4ShardSpec& shard = {},
-              XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
+              XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128) {
         LlamaXeFitqSlot tmp;
         tmp.l0 = &rt;
         tmp.w.load(rt, st, stream, prefix, shard, h_in_mode);

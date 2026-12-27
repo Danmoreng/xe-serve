@@ -613,7 +613,7 @@ struct Gemma4XeFitqSlot {
 
     void load(L0Runtime& rt, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
               const std::string& prefix, int col_offset, int expect_n,
-              const XeFitqV4ShardSpec& shard = {}, XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
+              const XeFitqV4ShardSpec& shard = {}, XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128) {
         Gemma4XeFitqSlot tmp;
         tmp.l0 = &rt;
         tmp.col_off = col_offset;

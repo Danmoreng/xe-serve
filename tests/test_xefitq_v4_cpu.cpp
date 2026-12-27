@@ -715,8 +715,20 @@ void test_tp_slicing_and_routing() {
     check(!xefitq_prefill_uses_int8(Exl3PrefillDtype::Auto, true), "Gemma-4 12B Auto -> exact FP16");
     check(xefitq_prefill_uses_int8(Exl3PrefillDtype::Auto, false), "Non-Gemma-4-12B Auto -> INT8");
     check(select_xefitq_v4_route(1, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DecodeM1, "M=1 -> DecodeM1");
-    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::VerifyXmxM2_16, "M=8 -> VerifyXmxM2_16");
-    check(select_xefitq_v4_route(24, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegM16_32, "M=24 -> DirectRegM16_32");
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
+          "M=8 with H128Out -> L2StripS8S8");
+    check(select_xefitq_v4_route(24, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
+          "M=24 with H128Out -> L2StripS8S8");
+    XeFitqV4Header h_no_h128 = h;
+    h_no_h128.flags = 0u;
+    check(select_xefitq_v4_route(8, h_no_h128, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::VerifyXmxM2_16,
+          "M=8 without H128Out -> VerifyXmxM2_16");
+    check(select_xefitq_v4_route(24, h_no_h128, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegM16_32,
+          "M=24 without H128Out -> DirectRegM16_32");
+    XeFitqV4Header h_padded = h_no_h128;
+    h_padded.n_out = 32u;
+    check(select_xefitq_v4_route(8, h_padded, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
+          "M=8 with n_out < n_pad -> L2StripS8S8");
     check(select_xefitq_v4_route(128, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8, "M=128 -> L2StripS8S8");
     check(select_xefitq_v4_route(128, h, Exl3PrefillDtype::Auto, true, env) == XeFitqV4Route::ExactFp16, "Gemma-4 12B M=128 -> ExactFp16");
 
@@ -724,7 +736,7 @@ void test_tp_slicing_and_routing() {
     check(select_xefitq_v4_route(128, h, Exl3PrefillDtype::Auto, false, env_fp16) == XeFitqV4Route::ExactFp16,
           "XE_XEFITQ_PREFILL_FP16=1 -> ExactFp16");
     XeFitqV4EnvFlags env_nov{}; env_nov.no_verify_xmx = true;
-    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env_nov) == XeFitqV4Route::DirectRegM16_32,
+    check(select_xefitq_v4_route(8, h_no_h128, Exl3PrefillDtype::Auto, false, env_nov) == XeFitqV4Route::DirectRegM16_32,
           "XE_XEFITQ_NO_VERIFY_XMX=1 bypasses VerifyXmxM2_16");
 }
 
@@ -1349,8 +1361,8 @@ void test_glm5_slab_kroq_promotion_and_view_binding() {
         bind_xefitq_v4_slab_view_fields(view, slot_buf.data(), off_w, off_aux, off_suh_bf16, off_svh, prep.meta);
         check(view.d_suh_f16 == slot_buf.data() + off_aux && view.suh_f16_bytes == K * 2u &&
               view.d_suh_bit1 == nullptr && view.suh_bit1_bytes == 0u &&
-              view.h_out == XeFitqV4HMode::H16,
-              "GLM-5 slab FP16 suh view binds d_suh_f16, nulls d_suh_bit1, sets h_out=H16");
+              view.h_out == XeFitqV4HMode::Identity,
+              "GLM-5 slab FP16 suh view binds d_suh_f16, nulls d_suh_bit1, sets h_out=Identity");
         const auto expect_bf16 = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
         const auto* got_bf16 = reinterpret_cast<const uint16_t*>(view.d_suh_bf16);
         bool fp16_suh_ok = true;
@@ -2086,6 +2098,124 @@ void test_kroq_multigpu_slab_sharding_and_allreduce_parity() {
     }
 }
 
+void test_canonical_16x16_perm_a_h128_matvec() {
+    // Independent verification of KroQ v1 canonical [tiles_k, tiles_n, n16] + EXL3 16x16 perm_a
+    // + suh-before-H_128_in + H_128_out + svh*s_row*g_scale across fractional & integer rungs.
+    auto fwht128_inplace = [](std::vector<double>& v, size_t off) {
+        for (size_t h = 1; h < 128; h <<= 1) {
+            for (size_t i = 0; i < 128; i += (h << 1)) {
+                for (size_t j = 0; j < h; ++j) {
+                    const double a = v[off + i + j];
+                    const double b = v[off + i + j + h];
+                    v[off + i + j]     = a + b;
+                    v[off + i + j + h] = a - b;
+                }
+            }
+        }
+        const double inv = 1.0 / std::sqrt(128.0);
+        for (size_t i = 0; i < 128; ++i) v[off + i] *= inv;
+    };
+
+    const uint32_t rungs[3] = {28u, 32u, 48u};
+    const uint32_t N = 128u;
+    const uint32_t K = 256u;
+    const uint32_t tiles_k = K / 16u;
+    const uint32_t tiles_n = N / 16u;
+    const float g_scale = 0.75f;
+
+    for (uint32_t ri = 0; ri < 3; ++ri) {
+        const uint32_t n16 = rungs[ri];
+        uint64_t rng = 0x5A17C0DE00000001ULL + ri * 997ULL;
+        std::vector<uint16_t> payload(static_cast<size_t>(tiles_k) * tiles_n * n16);
+        for (auto& w : payload) w = static_cast<uint16_t>(xorshift64(rng));
+
+        std::vector<float> x_in(K), work(K), s_row_f32(N);
+        std::vector<uint16_t> suh_f16(K), svh_f16(N);
+        for (uint32_t k = 0; k < K; ++k) {
+            x_in[k]    = static_cast<float>(static_cast<int32_t>(xorshift64(rng) % 2001ULL) - 1000) * 0.001f;
+            suh_f16[k] = xefitq_v4_f32_to_fp16_rne((xorshift64(rng) & 1ULL) ? 1.25f : -0.875f);
+        }
+        for (uint32_t n = 0; n < N; ++n) {
+            svh_f16[n]   = xefitq_v4_f32_to_fp16_rne((xorshift64(rng) & 1ULL) ? 1.125f : -0.75f);
+            s_row_f32[n] = 0.5f + 0.002f * static_cast<float>(n);
+        }
+
+        // Independent dense reconstruction of W_q[n, k] matching canonical perm_a:
+        // perm_a[t*8 + 0..7] for t in 0..31:
+        //   r0 = (t % 4) * 2; r1 = r0 + 1; r2 = r0 + 8; r3 = r0 + 9; c0 = t / 4; c1 = c0 + 8
+        //   [r0*16+c0, r1*16+c0, r2*16+c0, r3*16+c0, r0*16+c1, r1*16+c1, r2*16+c1, r3*16+c1]
+        std::vector<double> qt(static_cast<size_t>(K) * N, 0.0); // [K, N]
+        for (uint32_t tk = 0; tk < tiles_k; ++tk) {
+            for (uint32_t tn = 0; tn < tiles_n; ++tn) {
+                const auto tw = std::span<const uint16_t>(
+                    payload.data() + (static_cast<size_t>(tk) * tiles_n + tn) * n16, n16);
+                for (int t = 0; t < 32; ++t) {
+                    const uint32_t r0 = static_cast<uint32_t>((t & 3) * 2);
+                    const uint32_t r1 = r0 + 1u;
+                    const uint32_t r2 = r0 + 8u;
+                    const uint32_t r3 = r0 + 9u;
+                    const uint32_t c0 = static_cast<uint32_t>(t >> 2);
+                    const uint32_t c1 = c0 + 8u;
+                    const uint32_t coords[8][2] = {
+                        {r0, c0}, {r1, c0}, {r2, c0}, {r3, c0},
+                        {r0, c1}, {r1, c1}, {r2, c1}, {r3, c1},
+                    };
+                    for (int j = 0; j < 8; ++j) {
+                        const int step = t * 8 + j;
+                        const uint32_t st = xefitq_v4_extract_state_at_n16(tw, n16, 16, step);
+                        const double w = static_cast<double>(xefitq_v4_fp16_to_f32(
+                            xefitq_v4_eval_cubic02_f16bits(st, 16)));
+                        const uint32_t kr = tk * 16u + coords[j][0];
+                        const uint32_t nc = tn * 16u + coords[j][1];
+                        qt[static_cast<size_t>(kr) * N + nc] = w;
+                    }
+                }
+            }
+        }
+        // Apply y_ref = (svh * s_row * g_scale) * H_128( qt^T @ H_128(suh * x_in) )
+        std::vector<double> x_rot(K, 0.0);
+        for (uint32_t k = 0; k < K; ++k) {
+            x_rot[k] = static_cast<double>(xefitq_v4_fp16_to_f32(suh_f16[k])) * static_cast<double>(x_in[k]);
+        }
+        for (uint32_t kb = 0; kb < K; kb += 128u) fwht128_inplace(x_rot, kb);
+
+        std::vector<double> y_ref(N, 0.0);
+        for (uint32_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; ++k) acc += qt[static_cast<size_t>(k) * N + n] * x_rot[k];
+            y_ref[n] = acc;
+        }
+        fwht128_inplace(y_ref, 0u);
+        for (uint32_t n = 0; n < N; ++n) {
+            y_ref[n] *= static_cast<double>(xefitq_v4_fp16_to_f32(svh_f16[n]))
+                      * static_cast<double>(s_row_f32[n])
+                      * static_cast<double>(g_scale);
+        }
+
+        std::vector<float> y_got(N, 0.0f);
+        const bool ok = xefitq_v4_decode_linear_matvec_f32(
+            std::span<const uint16_t>(payload),
+            N, K, 16, n16,
+            x_in, work,
+            std::span<const uint8_t>{},
+            suh_f16,
+            XeFitqV4HMode::H128,
+            XeFitqV4HMode::H128,
+            svh_f16,
+            s_row_f32,
+            N, g_scale,
+            /*use_3600_i8=*/false,
+            y_got);
+        check(ok, "canonical 16x16 perm_a H128 matvec succeeds");
+
+        double max_abs = 0.0;
+        for (uint32_t n = 0; n < N; ++n) {
+            max_abs = std::max(max_abs, std::fabs(static_cast<double>(y_got[n]) - y_ref[n]));
+        }
+        check(max_abs < 1e-4, "canonical 16x16 perm_a H128 matvec parity < 1e-4");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2109,6 +2239,7 @@ int main(int argc, char** argv) {
     test_kroq_v4p1_acceptance_and_moe_slabs();
     test_qwen4_nemochonk_kroq_slab_dequant_parity();
     test_kroq_multigpu_slab_sharding_and_allreduce_parity();
+    test_canonical_16x16_perm_a_h128_matvec();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

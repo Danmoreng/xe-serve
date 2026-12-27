@@ -125,17 +125,23 @@ inline bool plan_xefitq_v4_shard_slice(const XeFitqV4Header& hdr, const XeFitqV4
 
 inline bool slice_xefitq_v4_payload_host(std::span<const uint16_t> full_payload, const XeFitqV4SlicePlan& plan,
                                          std::span<uint16_t> out_payload) noexcept {
-    const size_t full_words = static_cast<size_t>(plan.full_n_pad) * plan.full_k_tiles * plan.words_per_tile;
-    const size_t local_words = static_cast<size_t>(plan.row_count) * plan.local_k_tiles * plan.words_per_tile;
+    if ((plan.full_n_pad % 16u) != 0u || (plan.full_k_pad % 16u) != 0u ||
+        (plan.row_begin % 16u) != 0u || (plan.row_count % 16u) != 0u ||
+        (plan.col_begin % 16u) != 0u || (plan.col_count % 16u) != 0u) return false;
+    const size_t full_tiles_k = plan.full_k_pad / 16u;
+    const size_t full_tiles_n = plan.full_n_pad / 16u;
+    const size_t local_tiles_k = plan.col_count / 16u;
+    const size_t local_tiles_n = plan.row_count / 16u;
+    const size_t full_words = full_tiles_k * full_tiles_n * plan.words_per_tile;
+    const size_t local_words = local_tiles_k * local_tiles_n * plan.words_per_tile;
     if (full_payload.size() < full_words || out_payload.size() < local_words) return false;
-    const size_t k_tile_begin = plan.col_begin / static_cast<uint32_t>(kXeFitqV4TileLen);
-    const size_t full_row_stride = static_cast<size_t>(plan.full_k_tiles) * plan.words_per_tile;
-    const size_t local_row_words = static_cast<size_t>(plan.local_k_tiles) * plan.words_per_tile;
-    for (size_t r = 0; r < plan.row_count; ++r) {
-        const size_t src_off = (static_cast<size_t>(plan.row_begin) + r) * full_row_stride +
-                               k_tile_begin * plan.words_per_tile;
-        std::copy_n(full_payload.begin() + static_cast<ptrdiff_t>(src_off), local_row_words,
-                    out_payload.begin() + static_cast<ptrdiff_t>(r * local_row_words));
+    const size_t tk_begin = plan.col_begin / 16u;
+    const size_t tn_begin = plan.row_begin / 16u;
+    const size_t local_tk_words = local_tiles_n * plan.words_per_tile;
+    for (size_t tk = 0; tk < local_tiles_k; ++tk) {
+        const size_t src_off = ((tk_begin + tk) * full_tiles_n + tn_begin) * plan.words_per_tile;
+        std::copy_n(full_payload.begin() + static_cast<ptrdiff_t>(src_off), local_tk_words,
+                    out_payload.begin() + static_cast<ptrdiff_t>(tk * local_tk_words));
     }
     return true;
 }
@@ -242,8 +248,8 @@ struct XeFitqV4SlabProjMeta {
     float g_scale = 1.0f;
     float raw_g_scale = 1.0f;
     bool scales_folded_into_svh = false;
-    XeFitqV4HMode h_in = XeFitqV4HMode::H16;
-    XeFitqV4HMode h_out = XeFitqV4HMode::H16;
+    XeFitqV4HMode h_in = XeFitqV4HMode::H128;
+    XeFitqV4HMode h_out = XeFitqV4HMode::Identity;
 };
 
 struct XeFitqV4SlabExpertMeta {
@@ -264,7 +270,7 @@ struct XeFitqV4SlabProjHostPrep {
 inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
     const SafetensorsStore& st, const std::string& prefix,
     uint32_t expect_n, uint32_t expect_k, uint64_t max_w_bytes, uint64_t max_aux_bytes,
-    XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16,
+    XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128,
     const XeFitqV4ShardSpec& shard = {}) {
     const std::string hdr_key = find_kroq_linear_header_key(st, prefix);
     if (hdr_key.empty()) {
@@ -389,7 +395,7 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
     prep.meta.g_scale = raw_g_scale;
     prep.meta.scales_folded_into_svh = false;
     prep.meta.h_in = h_in_mode;
-    prep.meta.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::H16;
+    prep.meta.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::Identity;
     return prep;
 }
 
@@ -497,8 +503,8 @@ struct XeFitqV4Linear {
     float g_scale = 1.0f;            // Effective runtime g_scale (1.0f once folded into d_svh_f16)
     float raw_g_scale = 1.0f;        // Original checkpoint g_scale (preserved for diagnostics/LoRA)
     bool scales_folded_into_svh = false;
-    XeFitqV4HMode h_in = XeFitqV4HMode::H16;
-    XeFitqV4HMode h_out = XeFitqV4HMode::H16;
+    XeFitqV4HMode h_in = XeFitqV4HMode::H128;
+    XeFitqV4HMode h_out = XeFitqV4HMode::Identity;
 
     XeFitqV4Linear() = default;
     ~XeFitqV4Linear() noexcept { release(); }
@@ -560,7 +566,7 @@ struct XeFitqV4Linear {
 
     void load(L0Runtime& rt, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
               const std::string& prefix, const XeFitqV4ShardSpec& shard = {},
-              XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
+              XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128) {
         const std::string hdr_key = find_header_key(st, prefix);
         if (hdr_key.empty()) {
             throw std::runtime_error("KroQLinear::load: missing header tensor for '" + prefix + "'");
@@ -669,7 +675,7 @@ struct XeFitqV4Linear {
         tmp.slice = plan;
         tmp.raw_g_scale = raw_g_scale;
         tmp.h_in = h_in_mode;
-        tmp.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::H16;
+        tmp.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::Identity;
 
         try {
             // 1. Upload payload (streaming H2D when unsharded, exact tile-sliced host staging when sharded).
