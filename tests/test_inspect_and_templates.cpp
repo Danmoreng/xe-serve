@@ -63,8 +63,19 @@ static void test_qwen_tool_calls() {
                  "\n</parameter>\n<parameter=count>2</parameter>\n</function>\n" + suffix,
                  "{\"text\":\"" + literal + "\",\"count\":2}");
         }
+        // A value may quote the model's whole call format: embedded tags stay inside the value when each
+        // accepted </parameter> is followed by whitespace or a <parameter= whose remaining list parses.
+        const std::string block = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call";
+        std::string esc;
+        for (const char c : block) { if (c == '\n') esc += "\\n"; else if (c == '"') esc += "\\\""; else esc += c; }
+        test("<tool_call>\n<function=write>\n<parameter=text>\n" + block + "\n</parameter>\n</function>\n" + suffix,
+             "{\"text\":\"" + esc + "\"}");
+        test("<tool_call>\n<function=write>\n<parameter=text>\n" + block +
+             "\n</parameter>\n<parameter=count>\n2</parameter>\n</function>\n" + suffix,
+             "{\"text\":\"" + esc + "\",\"count\":2}");
         test("<tool_call><function=write><parameter=text>x</parameter>junk</parameter></function>" + suffix, "");
         test("<tool_call><function=write><parameter=text>x</parameter><parameter=text>y</parameter></function>" + suffix, "");
+        test("<tool_call>\n<function=write>\n<parameter=text>\n001\n</parameter>\n<parameter=text>\n002\n</parameter>\n</function>\n" + suffix, "");
         test("<tool_call><function=write><parameter=text>x</parameter></parameter></function>" + suffix, "");
         test("<tool_call><function=unknown></function>" + suffix, "");
         test("<tool_call><function=write><parameter=text>x</function>" + suffix, "");
@@ -90,6 +101,231 @@ static void test_qwen_tool_calls() {
                 for (const auto& call : right.calls) assert(call.index == index++);
             }
         }
+    }
+}
+
+static void test_qwen_nested_control_markup() {
+    std::unordered_map<std::string, ToolParamSchema> tools;
+    tools["write"].param_types["path"] = "string";
+    tools["write"].param_types["content"] = "string";
+    // The model quotes its own call format and the inner </tool_call> arrives as a real control token:
+    // it must not end the call; parsing keeps collecting until a closing token whose body parses.
+    const std::vector<std::pair<int32_t, std::string>> tokens = {
+        {248058, "<tool_call>"},
+        {-1, "\n<function=write>\n<parameter=path>\ndocs/c.md\n</parameter>\n<parameter=content>\n"
+             "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"},
+        {248059, "</tool_call>"},
+        {-1, "\n</parameter>\n</function>\n"},
+        {248059, "</tool_call>"},
+    };
+    const auto feed = [&](size_t upto) {
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        std::string content;
+        std::vector<ParsedToolCall> calls;
+        for (size_t i = 0; i < upto; ++i) {
+            parser.note_visible_token(tokens[i].first, tokens[i].second);
+            auto out = parser.push(tokens[i].second);
+            content += out.content;
+            for (auto& call : out.calls) calls.push_back(std::move(call));
+        }
+        auto tail = parser.finish();
+        content += tail.content;
+        for (auto& call : tail.calls) calls.push_back(std::move(call));
+        return std::make_pair(content, calls);
+    };
+    const auto [content, calls] = feed(tokens.size());
+    assert(content.empty() && calls.size() == 1 && calls.front().name == "write");
+    assert(calls.front().arguments_json ==
+           R"({"path":"docs/c.md","content":"<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"})");
+    // A stream cut before the real closing tag still recovers the whole call.
+    const auto [cut_content, cut_calls] = feed(tokens.size() - 1);
+    assert(cut_content.empty() && cut_calls.size() == 1 && cut_calls.front().name == "write");
+    assert(cut_calls.front().arguments_json == calls.front().arguments_json);
+}
+
+// Regression for the long-agent-session leaks (observed on live serve at 60K-230K token contexts):
+// the model imitates its call format as plain text, so the control-token scanner never sees an
+// opener and the whole call used to stream out as chat text. A literal opener outside a call must
+// frame a call in control mode too; well-formed bodies also parse in plain text mode.
+static void test_qwen_literal_markup_fallback() {
+    std::unordered_map<std::string, ToolParamSchema> tools;
+    tools["bash"].param_types["command"] = "string";
+    tools["bash"].param_types["timeout"] = "integer";
+    // The two exact payloads that leaked as text in production sessions.
+    const std::vector<std::pair<std::string, std::string>> payloads = {
+        {"<tool_call>\n<function=bash>\n<parameter=command>\ncd \"D:/Projects/wos-infer\" && ctest --test-dir build/arm64-release 2>&1 | tail -12\n</parameter>\n<parameter=timeout>\n2400\n</parameter>\n</function>\n</tool_call>",
+         "{\"command\":\"cd \\\"D:/Projects/wos-infer\\\" && ctest --test-dir build/arm64-release 2>&1 | tail -12\",\"timeout\":2400}"},
+        {"<tool_call>\n<function=bash>\n<parameter=command>\ncd \"D:/Projects/wos-infer\" && cmake --build build/arm64-release --target wos-run-qwen4exp wos-test-qwen4exp-spec 2>&1 | tail -8\n</parameter>\n<parameter=timeout>\n300\n</parameter>\n</function>\n</tool_call>",
+         "{\"command\":\"cd \\\"D:/Projects/wos-infer\\\" && cmake --build build/arm64-release --target wos-run-qwen4exp wos-test-qwen4exp-spec 2>&1 | tail -8\",\"timeout\":300}"},
+    };
+    // Plain text mode: the well-formed bodies parse (they always did; the leak was upstream of parsing).
+    for (const auto& [input, expected] : payloads) {
+        for (size_t split = 0; split <= input.size(); ++split) {
+            ToolCallStreamParser parser(tools);
+            std::string content;
+            std::vector<ParsedToolCall> calls;
+            const auto collect = [&](ToolParseOut parts) {
+                content += parts.content;
+                for (auto& call : parts.calls) calls.push_back(std::move(call));
+            };
+            collect(parser.push(input.substr(0, split)));
+            collect(parser.push(input.substr(split)));
+            collect(parser.finish());
+            assert(content.empty() && calls.size() == 1 && calls.front().name == "bash");
+            assert(calls.front().arguments_json == expected);
+        }
+    }
+    // Control mode, whole call as literal text (no control tokens registered): now a call, not text.
+    for (const auto& [input, expected] : payloads) {
+        for (size_t split = 0; split <= input.size(); ++split) {
+            ToolCallStreamParser parser(tools);
+            parser.use_control_token_ids(248058, 248059);
+            std::string content;
+            std::vector<ParsedToolCall> calls;
+            const auto collect = [&](ToolParseOut parts) {
+                content += parts.content;
+                for (auto& call : parts.calls) calls.push_back(std::move(call));
+            };
+            collect(parser.push(input.substr(0, split)));
+            collect(parser.push(input.substr(split)));
+            collect(parser.finish());
+            assert(content.empty() && calls.size() == 1 && calls.front().name == "bash");
+            assert(calls.front().arguments_json == expected);
+        }
+    }
+    // Mixed framing: literal opener, real control-token close.
+    {
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        const std::string body = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n";
+        parser.note_visible_token(-1, body);
+        parser.push(body);
+        parser.note_visible_token(248059, "</tool_call>");
+        auto out = parser.push("</tool_call>");
+        auto tail = parser.finish();
+        assert(out.content.empty() && tail.content.empty());
+        assert(out.calls.size() == 1 && out.calls.front().name == "bash");
+        assert(out.calls.front().arguments_json == R"({"command":"ls"})");
+    }
+    // Prose that merely mentions the opener without a well-formed body stays text, no call.
+    {
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        const std::string prose = "Remember the format: <tool_call> opens a call.";
+        auto out = parser.push(prose);
+        auto tail = parser.finish();
+        assert(out.calls.empty() && tail.calls.empty());
+        assert(out.content + tail.content == prose);
+    }
+    // A literal opener inside an open control call's value must not re-trigger framing.
+    {
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        const std::string body = "\n<function=bash>\n<parameter=command>\necho '<tool_call>'\n</parameter>\n</function>\n";
+        parser.note_visible_token(248058, "<tool_call>");
+        parser.push("<tool_call>");
+        parser.note_visible_token(-1, body);
+        parser.push(body);
+        parser.note_visible_token(248059, "</tool_call>");
+        auto out = parser.push("</tool_call>");
+        auto tail = parser.finish();
+        assert(out.content.empty() && tail.content.empty());
+        // A control-token close only becomes pending at push; the call commits at end of stream.
+        assert(out.calls.empty() && tail.calls.size() == 1 && tail.calls.front().name == "bash");
+        assert(tail.calls.front().arguments_json == R"({"command":"echo '<tool_call>'"})");
+    }
+}
+
+// Regression for the two live leak classes observed after the quoted-markup hardening:
+// (1) a literal-framed call whose argument quotes nested close spellings used to end at the
+// first textual candidate, truncating the body mid-argument and leaking the whole call;
+// (2) a multi-line parameter whose own closing tag the model omitted used to swallow the next
+// parameter opener and fail the whole-body parse. Markup fragments are assembled by
+// concatenation so this fixture never spells a full tag inline.
+static void test_qwen_nested_quote_and_missing_closer() {
+    std::unordered_map<std::string, ToolParamSchema> tools;
+    tools["write"].param_types["text"] = "string";
+    tools["write"].param_types["count"] = "integer";
+    tools["edit"].param_types["edits"] = "array";
+    tools["edit"].param_types["path"] = "string";
+    const std::string TO = std::string("<") + "tool_call" + ">";
+    const std::string TC = std::string("<") + "/tool_call" + ">";
+    const std::string FO = std::string("<") + "function=";
+    const std::string FC = std::string("<") + "/function" + ">";
+    const std::string PO = std::string("<") + "parameter=";
+    const std::string PC = std::string("<") + "/parameter" + ">";
+
+    const auto run = [&](const std::string& input) {
+        ToolCallStreamParser parser(tools);
+        std::string content;
+        std::vector<ParsedToolCall> calls;
+        auto o1 = parser.push(input);
+        auto o2 = parser.finish();
+        content += o1.content + o2.content;
+        for (auto* o : {&o1, &o2})
+            for (auto& c : o->calls) calls.push_back(std::move(c));
+        return std::make_tuple(content, calls);
+    };
+
+    // (1) The model omitted the closer of the first parameter: the second opener sat inside the
+    // first value and the whole call used to leak. Recovery splits at the known, not-yet-collected
+    // parameter and parses the continuation whole.
+    {
+        const std::string edits_json = "[{\"newText\":\"a<<b\",\"oldText\":\"c>>d\"}]";
+        const std::string input = TO + "\n" + FO + "edit>\n" + PO + "edits>\n" + edits_json +
+                                  "\n" + PO + "path>\nD:/x/moe.hpp\n" + PC + "\n" + FC + "\n" + TC;
+        const auto [content, calls] = run(input);
+        assert(content.empty() && calls.size() == 1 && calls.front().name == "edit");
+        assert(calls.front().arguments_json ==
+               "{\"edits\":[{\"newText\":\"a<<b\",\"oldText\":\"c>>d\"}],\"path\":\"D:/x/moe.hpp\"}");
+        // Control-token framing recovers the same call at end of stream.
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        const std::string body = "\n" + FO + "edit>\n" + PO + "edits>\n" + edits_json +
+                                 "\n" + PO + "path>\nD:/x/moe.hpp\n" + PC + "\n" + FC + "\n";
+        parser.note_visible_token(248058, TO);
+        parser.push(TO);
+        parser.note_visible_token(-1, body);
+        parser.push(body);
+        parser.note_visible_token(248059, TC);
+        parser.push(TC);
+        auto tail = parser.finish();
+        assert(tail.content.empty() && tail.calls.size() == 1 && tail.calls.front().name == "edit");
+        assert(tail.calls.front().arguments_json ==
+               "{\"edits\":[{\"newText\":\"a<<b\",\"oldText\":\"c>>d\"}],\"path\":\"D:/x/moe.hpp\"}");
+    }
+    // Recovery stays fail-closed: an unknown or already-collected embedded key is not a closer,
+    // and inline values never recover.
+    {
+        const std::string unknown = TO + "\n" + FO + "write>\n" + PO + "text>\n001\n" + PO + "junk>\nx\n" +
+                                    PC + "\n" + FC + "\n" + TC;
+        const auto [uc, ucalls] = run(unknown);
+        assert(ucalls.empty() && uc == unknown);
+        const std::string dup = TO + "\n" + FO + "write>\n" + PO + "text>\n001\n" + PO + "text>\n002\n" +
+                                PC + "\n" + FC + "\n" + TC;
+        const auto [dc, dcalls] = run(dup);
+        assert(dcalls.empty() && dc == dup);
+        const std::string inline_known = TO + FO + "write>" + PO + "text>x" + PO + "count>2" + PC + FC + TC;
+        const auto [ic, icalls] = run(inline_known);
+        assert(icalls.empty() && ic == inline_known);
+    }
+    // (2) A literal-framed call whose argument quotes a whole nested block (including the nested
+    // close spelling) must end at the real close, not the quoted one.
+    {
+        const std::string nested = TO + "\n" + FO + "bash>\n" + PO + "command>\nls\n" + PC + "\n" + FC + "\n" + TC;
+        // The quoted value must end on its own line (a value carrying a literal closing tag is
+        // only accepted when it closes its line); the parser normalizes that outer newline away.
+        const std::string quoted = "quoted block:\n" + nested + "\nand more";
+        const std::string input = TO + "\n" + FO + "write>\n" + PO + "text>\n" + quoted + "\n" + PC + "\n" + FC + "\n" + TC;
+        const auto [content, calls] = run(input);
+        assert(content.empty() && calls.size() == 1 && calls.front().name == "write");
+        std::string esc;
+        for (const char c : quoted) {
+            if (c == '\n') esc += "\\n";
+            else esc += c;
+        }
+        assert(calls.front().arguments_json == "{\"text\":\"" + esc + "\"}");
     }
 }
 
@@ -128,6 +364,9 @@ static void test_mistral_tool_calls() {
 
 int main(int argc, char** argv) {
     test_qwen_tool_calls();
+    test_qwen_nested_control_markup();
+    test_qwen_literal_markup_fallback();
+    test_qwen_nested_quote_and_missing_closer();
     test_mistral_tool_calls();
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("xe-inspect-" + std::to_string(getpid()));

@@ -298,6 +298,9 @@ public:
         // Tool requests: this token (the <tool_call> special token) also ends an open reasoning block,
         // and is passed on as content so the tool-call parser sees it. -1 (default) = only end_tag().
         void set_tool_call_token(int32_t id) { tool_call_id_ = id; }
+        // The id of the real close token. It always ends the reasoning block; a text-spelling of
+        // the end tag directly after a backtick is a quote inside the reasoning and does not.
+        void set_end_tag_token(int32_t id) { end_tag_id_ = id; }
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
         ReasoningDelta finish();
         size_t buffered_bytes() const { return hold_.size(); }
@@ -312,6 +315,10 @@ public:
         bool hold_block_ = false; // prompt closed reasoning: emit a model-opened block only once it closes
         MuseState muse_state_ = MuseState::Header;
         int32_t tool_call_id_ = -1;
+        int32_t end_tag_id_ = -1;
+        // Last character flushed into the reasoning: a quote right before a held partial tag has
+        // already left hold_, so the quote guard must still see it when the tag completes at 0.
+        char last_out_ = 0;
         bool ended_by_tool_call_ = false;
         std::string hold_;
         std::string end_tag_;

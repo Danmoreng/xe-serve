@@ -13838,8 +13838,10 @@ static int run_main(int argc, char** original_argv) {
                     vcfg.image_end_token_id != tok.token_to_id("[IMG_END]")) {
                     throw std::runtime_error("NemoChonk vision projector or image token IDs do not match the text checkpoint");
                 }
-                if (vcfg.exl3) xe2::NemoChonkVisionEncoder::validate_exl3(nc_vision_dir, vcfg);
-                po.primary_vram_reserve_bytes = xe2::NemoChonkVisionEncoder::planned_vram_bytes(vcfg, nc_vision_resident);
+                const bool packed = vcfg.exl3 && xe2::NemoChonkVisionEncoder::validate_exl3(
+                    nc_vision_dir, vcfg, nc_vision_resident);
+                po.primary_vram_reserve_bytes = xe2::NemoChonkVisionEncoder::planned_vram_bytes(
+                    vcfg, nc_vision_resident, packed);
             } catch (const std::exception& ex) {
                 if (vision_explicit || vision_residency_flag || !nc_cfg.exl3_mul1) throw;
                 std::fprintf(stderr, "[NcVision] Unsupported embedded tower (%s). Serving text only.\n", ex.what());
@@ -13858,9 +13860,10 @@ static int run_main(int argc, char** original_argv) {
             nc_vision = std::make_unique<xe2::NemoChonkVisionEncoder>(pipe.primary_runtime(), kernel_dir, nc_vision_dir,
                                                                       nc_vision_resident, vision_image_cache_bytes);
             const auto& vc = nc_vision->config();
-            std::printf("[NcVision] Enabled: %dL Pixtral ViT + patch merger + adapter | residency=%s | "
+            std::printf("[NcVision] Enabled: %dL Pixtral ViT + patch merger + adapter | residency=%s | layers=%s | prefetch=%s | "
                         "VRAM %.2f GiB, pinned host %.2f GiB | max %dpx | loaded in %.1f s\n",
                         vc.num_hidden_layers, nc_vision_resident ? "vram" : "ram",
+                        nc_vision->packed_weights() ? "exl3-6" : "bf16", nc_vision->async_prefetch() ? "bcs" : "off",
                         nc_vision->device_weight_bytes() / 1073741824.0, nc_vision->host_weight_bytes() / 1073741824.0,
                         vc.max_image_size,
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count());

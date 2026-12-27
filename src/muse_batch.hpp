@@ -537,7 +537,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         auto& pj = *slots[s_idx];
                                         const auto& row = fin_rows.at(fi);
                                         shared_ptr<Job> done_job;
-                                        send(s_idx, pj.sampler.sample_from_topk(row.val, row.idx, row.count, pj.req.sampling), &done_job);
+                                        const int first_tok = pj.sampler.sample_from_topk(row.val, row.idx, row.count, pj.req.sampling);
+                                        if (pj.spec_policy_on) pj.spec_policy.observe(first_tok);
+                                        send(s_idx, first_tok, &done_job);
                                         if (ram_cache_on && done_job) {
                                             meta[(size_t)s_idx].tokens = done_job->committed_tokens;
                                             meta[(size_t)s_idx].image_tags = muse_slice_image_tags(done_job->image_tags, done_job->pos);
@@ -625,7 +627,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         if (r.muse_vision) r.muse_vision->release();
                         const auto &row = rows.at(0);
                         shared_ptr<Job> done_job;
-                        send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling), &done_job);
+                        const int first_tok = j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling);
+                        if (j.spec_policy_on) j.spec_policy.observe(first_tok);
+                        send(pre, first_tok, &done_job);
                         if (ram_cache_on && done_job) {
                             meta[(size_t)pre].tokens = done_job->committed_tokens;
                             meta[(size_t)pre].image_tags = muse_slice_image_tags(done_job->image_tags, done_job->pos);
@@ -744,6 +748,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             j.spec_copy_active = false;
                         } else {
                             j.observe(k, accepted);
+                            if (j.spec_policy_on && k > 0) j.spec_policy.on_tree_draft_round(k, accepted);
                         }
                         int count = clamp_spec_accepted_tokens(j.drafts.data(), accepted, bonus,
                                                                j.stats.completion_tokens, r.max_tokens,
@@ -752,8 +757,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             throw runtime_error("invalid commit");
                         counts.push_back(count);
                         if (j.spec_policy_on) {
-                            j.spec_policy.observe(anchor_tok);
-                            for (int t = 1; t < count; ++t) j.spec_policy.observe(j.drafts[(size_t)(t - 1)]);
+                            for (int t = 0; t < count; ++t) {
+                                j.spec_policy.observe(t < accepted ? j.drafts[(size_t)t] : bonus);
+                            }
                         }
                         if constexpr (requires { model.dflash_observe_tokens((const int32_t*)nullptr, 0); }) {
                             const int32_t a32 = (int32_t)anchor_tok;

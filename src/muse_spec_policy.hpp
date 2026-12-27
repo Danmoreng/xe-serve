@@ -153,6 +153,9 @@ public:
             conf_ok_[b] = conf_ok_[b] * kConfDecay + (d < accepted ? 1.0 : 0.0);
             conf_n_[b] = conf_n_[b] * kConfDecay + 1.0;
         }
+        on_tree_draft_round(verified, accepted);
+    }
+    void on_tree_draft_round(int verified, int accepted) {
         draft_len_ += kDraftAlpha * ((double)accepted - draft_len_);
         draft_k_ += kDraftAlpha * ((double)verified - draft_k_);
         // Classes a request stopped using drift back to their prior and are tried again.

@@ -17,6 +17,7 @@
 #include <barrier>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -110,7 +111,7 @@ std::filesystem::path write_fixture() {
 }
 
 // A one-layer HF tower. Distinct widths catch transposed projector and FFN shapes.
-enum class Fault { None, Missing, Transposed, Codebook, Bitrate, Float32 };
+enum class Fault { None, Missing, Transposed, Codebook, Bitrate, Float32, MixedTower, MixedAdapter };
 
 void write_tower(const std::filesystem::path& path, const xe2::NcVisionConfig& c, Fault fault) {
     std::ostringstream header;
@@ -133,7 +134,9 @@ void write_tower(const std::filesystem::path& path, const xe2::NcVisionConfig& c
         header << R"(],"data_offsets":[)" << start << ',' << data.size() * 2 << "]}";
     };
     auto linear = [&](const std::string& name, int in, int out) {
-        tensor(name + ".trellis", "I16", {in / 16, out / 16, fault == Fault::Bitrate ? 72 : 96});
+        const bool four_bit = (fault == Fault::MixedTower && name.ends_with("feed_forward.w2")) ||
+                              (fault == Fault::MixedAdapter && name.ends_with("w_in"));
+        tensor(name + ".trellis", "I16", {in / 16, out / 16, fault == Fault::Bitrate ? 72 : four_bit ? 64 : 96});
         tensor(name + ".suh", "F16", {in});
         tensor(name + ".svh", "F16", {out});
         tensor(name + ".mul1", "I32", {1});
@@ -174,12 +177,13 @@ void check_exl3_tower(const std::filesystem::path& hf, xe2::NcVisionConfig c) {
     check(!Encoder::has_vision_weights(hf.string()), "HF index requires the HF patch key");
     std::filesystem::remove(index);
 
+    const auto nano = c;
     c.num_hidden_layers = 1;
     c.hidden_size = 128;
     c.intermediate_size = 256;
     c.text_dim = 384;
     const auto file = hf / "model.safetensors";
-    auto validate = [&] { Encoder::validate_exl3(hf.string(), c); };
+    auto validate = [&](bool resident = false) { return Encoder::validate_exl3(hf.string(), c, resident); };
     write_tower(file, c, Fault::None);
     check(Encoder::has_vision_weights(hf.string()), "detect single-file HF tower");
     validate();
@@ -211,6 +215,36 @@ void check_exl3_tower(const std::filesystem::path& hf, xe2::NcVisionConfig c) {
     reject(Fault::Codebook, "mul1");
     reject(Fault::Bitrate, "bits2=9");
     reject(Fault::Float32, "ln_pre.weight");
+
+    // Check every projection, including the last W2. Keep valid mixed
+    // towers working and allow independent adapter bitrates.
+    write_tower(file, c, Fault::MixedTower);
+    check(!validate(), "mixed-bit tower stays expanded");
+    write_tower(file, c, Fault::MixedAdapter);
+    check(validate(), "adapter does not affect the transformer layout");
+    write_tower(file, c, Fault::None);
+    check(validate() && !validate(true), "default packed RAM and expanded VRAM");
+    const auto bf16 = Encoder::planned_vram_bytes(nano, true, false);
+    auto native = nano;
+    native.exl3 = false;
+    check(Encoder::planned_vram_bytes(native, false, false) == Encoder::planned_vram_bytes(native, false, true),
+          "native tower unaffected by EXL3 flag");
+    setenv("XE_NC_VISION_EXL3", "1", 1);
+    check(validate(true), "explicit resident packing");
+    const auto resident = Encoder::planned_vram_bytes(nano, true, true);
+    const auto two = Encoder::planned_vram_bytes(nano, false, true);
+    setenv("XE_NC_VISION_SYNC", "1", 1);
+    const auto one = Encoder::planned_vram_bytes(nano, false, true);
+    const auto D = size_t(nano.hidden_size), I = size_t(nano.intermediate_size);
+    const size_t layer = 4 * D + 4 * exl3_weight_bytes(D, D, 12) + 3 * exl3_weight_bytes(D, I, 12);
+    check(two == one + layer, "prefetch reserves exactly one extra packed layer");
+    check(resident == one + (nano.num_hidden_layers - 1) * layer && resident < bf16,
+          "resident packed weights reserve the entire tower");
+    check(Encoder::planned_vram_bytes(nano, true, true) == resident, "sync only affects RAM staging");
+    unsetenv("XE_NC_VISION_SYNC");
+    setenv("XE_NC_VISION_EXL3", "0", 1);
+    check(!validate() && !validate(true), "explicit rollback restores BF16");
+    unsetenv("XE_NC_VISION_EXL3");
     write_tower(file, c, Fault::None);
 }
 
@@ -443,6 +477,8 @@ void check_vision_turns() {
 
 int main() {
     using namespace xe2;
+    unsetenv("XE_NC_VISION_EXL3");
+    unsetenv("XE_NC_VISION_SYNC");
     check_vision_policy();
     check_vision_turns();
     const auto dir = write_fixture();
