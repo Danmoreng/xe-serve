@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string>
 
 namespace xe2 {
 
@@ -603,6 +604,8 @@ L0Runtime::~L0Runtime() {
         if (record(zeMemFree(context_, hp.first)) == ZE_RESULT_SUCCESS) HostPinBudget::process().release(hp.second);
     }
     host_allocs_.clear();
+    xefitq_h128_dots_ = nullptr;
+    xefitq_h128_dots_bytes_ = 0;
     for (const auto& dp : device_allocs_) record(zeMemFree(context_, dp.first));
     device_allocs_.clear();
     if (owns_context_ && context_) record(zeContextDestroy(context_));
@@ -898,6 +901,20 @@ ze_kernel_handle_t L0Runtime::clone_kernel(ze_module_handle_t mod, const std::st
 
 void* L0Runtime::alloc_device(size_t bytes, size_t align) {
     return alloc_device_impl(bytes, align, uncompressed_policy_ == UncompressedPolicy::All);
+}
+
+void* L0Runtime::ensure_xefitq_h128_dots(int n_rows) {
+    if (n_rows <= 0) return xefitq_h128_dots_;
+    const size_t need = static_cast<size_t>(n_rows) * sizeof(float);
+    if (xefitq_h128_dots_ != nullptr && xefitq_h128_dots_bytes_ >= need) return xefitq_h128_dots_;
+    if (xefitq_h128_dots_ != nullptr) {
+        throw std::runtime_error("KroQ H_128 decode scratch is too small for n_rows=" + std::to_string(n_rows));
+    }
+    // 1 Mi floats covers every dense KroQ linear (and 128K-vocab heads) without relocating.
+    const size_t cap = std::max(need, static_cast<size_t>(1u << 20) * sizeof(float));
+    xefitq_h128_dots_ = alloc_device(cap, 64);
+    xefitq_h128_dots_bytes_ = cap;
+    return xefitq_h128_dots_;
 }
 
 void* L0Runtime::alloc_device_peer(size_t bytes, size_t align) {

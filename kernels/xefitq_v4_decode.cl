@@ -222,6 +222,41 @@ inline ushort v4_extract_u16_endbit(
     return (ushort)(pair >> (16u - bit_in));
 }
 
+// Same extractor against a subgroup-local SLM tile (filled by coalesced loads).
+inline ushort v4_extract_u16_endbit_local(
+    __local const ushort *__restrict tw16,
+    const uint end_bit,
+    const uint total_bits,
+    const uint total_u16
+) {
+    const int sb = (int)end_bit - 16;
+    const uint start_bit = (uint)select(sb, sb + (int)total_bits, sb < 0);
+    const uint u16_idx = start_bit >> 4;
+    const uint bit_in  = start_bit & 15u;
+    const uint u16_nxt = select(u16_idx + 1u, 0u, u16_idx + 1u == total_u16);
+    const uint pair = ((uint)tw16[u16_idx] << 16) | (uint)tw16[u16_nxt];
+    return (ushort)(pair >> (16u - bit_in));
+}
+
+// Coalesced subgroup fill of one n16-word tile into SLM (n16 in [24, 96]).
+// Lane L loads words L, L+16, ... — consecutive addresses, zero scalar gather.
+inline void v4_fill_tile_u16_slm(
+    __global const ushort *__restrict tw16,
+    __local ushort *__restrict slm_tw,
+    const uint total_u16,
+    const int lane
+) {
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ulane = (uint)lane;
+    if (ulane < total_u16) slm_tw[ulane] = tw16[ulane];
+    if (ulane + 16u < total_u16) slm_tw[ulane + 16u] = tw16[ulane + 16u];
+    if (ulane + 32u < total_u16) slm_tw[ulane + 32u] = tw16[ulane + 32u];
+    if (ulane + 48u < total_u16) slm_tw[ulane + 48u] = tw16[ulane + 48u];
+    if (ulane + 64u < total_u16) slm_tw[ulane + 64u] = tw16[ulane + 64u];
+    if (ulane + 80u < total_u16) slm_tw[ulane + 80u] = tw16[ulane + 80u];
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+}
+
 // Exact B=16 circular state extraction from 3 contiguous u16 words + prev_u16 (K=3.0)
 inline ushort v4_extract_4u16_end(const uint w_hi, const uint w_lo, const uint end_bit_64) {
     const uint start_64 = end_bit_64 - 16u;
@@ -429,7 +464,7 @@ inline float v4_dot_tile_k2_horner(
     return acc;
 }
 
-// Dot one 256-weight K=3.0 tile (48 u16 = 96 B, 3 u16/lane + shuffle_up, 0 dup global loads)
+// Dot one 256-weight K=3.0 tile (48 u16 = 96 B, coalesced 3-word register load + shuffle)
 inline float v4_dot_tile_k3_horner(
     __global const ushort *__restrict tw16,
     __global const half *__restrict xp,
@@ -487,14 +522,17 @@ inline float v4_dot_tile_k5_horner(
 }
 
 // Generic all-rung dot (K in [1.5, 6.0] incl. 1/2, 1/8, 1/16 Bresenham fractional grids)
+// Coalesced subgroup loads -> SLM tile cache, then SLM bit extract (0 scalar global gathers).
 inline float v4_dot_tile_generic_horner(
     __global const ushort *__restrict tw16,
     __global const half *__restrict xp,
     const int ka,
     const uint frac_mask16,
     const uint total_u16,
-    const int lane
+    const int lane,
+    __local ushort *__restrict slm_tw
 ) {
+    v4_fill_tile_u16_slm(tw16, slm_tw, total_u16, lane);
     const uint total_bits = total_u16 << 4;
     const uint cycle_bits = (uint)ka * 16u + (uint)popcount(frac_mask16);
     const uint base_cyc = (uint)lane * cycle_bits;
@@ -509,8 +547,8 @@ inline float v4_dot_tile_generic_horner(
         bit_off += (uint)ka + ((frac_mask16 >> rem1) & 1u);
         const uint end1 = base_cyc + bit_off;
         const half2 wp = v4_pair_cubic02_f16(
-            v4_extract_u16_endbit(tw16, end0, total_bits, total_u16),
-            v4_extract_u16_endbit(tw16, end1, total_bits, total_u16));
+            v4_extract_u16_endbit_local(slm_tw, end0, total_bits, total_u16),
+            v4_extract_u16_endbit_local(slm_tw, end1, total_bits, total_u16));
         const float2 xv = vload_half2(lane * 8 + i, xp);
         acc = fma((float)wp.x, xv.x, acc);
         acc = fma((float)wp.y, xv.y, acc);
@@ -648,6 +686,13 @@ __kernel void xefitq_v4_audit_0x3600_i8_b18_k4(
         } \
     }
 
+#define V4_M1_STORE_DOT_OR_H16(DOT_W, N0, SG, LANE, SVH, OUT_BF16, H_MODE, SLM16, DOTS) \
+    if ((H_MODE) == 2) { \
+        if ((LANE) == 0) (DOTS)[(N0) + (SG)] = (DOT_W); \
+    } else { \
+        V4_DUAL_KSLICE_EPILOGUE_16((DOT_W), (N0), (SG), (LANE), (SVH), (OUT_BF16), (H_MODE), (SLM16)); \
+    }
+
 // (1) Specialized K=4.0 (32 u32/tile, coalesced block_read2 + shuffle_up, 0 SLM LUT)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))
 __kernel void xefitq_v4_dec_m1_dual_kslice_k4(
@@ -655,9 +700,10 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k4(
     __global const half *__restrict x_h16,  // [K]
     __global const half *__restrict Svh,    // [N]
     __global ushort *__restrict Out_bf16,   // [N]
+    __global float *__restrict DotScratch,  // [N] FP32 dots when h_mode==2
     const int N,
     const int K,
-    const int h_mode                        // 0 = none, 1 = H_16 (uniform)
+    const int h_mode                        // 0 = none, 1 = H_16, 2 = H_128 (uniform)
 ) {
     __local float slm_row[16];
     const int sg   = (int)get_sub_group_id();
@@ -680,16 +726,18 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k4(
         acc0 += v4_dot_tile_k4_horner(wrow + (size_t)t * 32u, x_h16 + (size_t)t * 256u, lane);
     }
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row);
+    V4_M1_STORE_DOT_OR_H16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, DotScratch);
 }
 
 // (2) Generic all-rung (1/8 & 1/16 bpw Bresenham mask16, n16 in [24, 96]) w/ H_16 & H_128
+//     16-row work-groups for every h_mode. H_128 writes FP32 dots; host launches the epilogue.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))
 __kernel void xefitq_v4_dec_m1_dual_kslice(
     __global const ushort *__restrict W_trel, // [N, K/256, total_u16] uint16
     __global const half *__restrict x_h16,    // [K]
     __global const half *__restrict Svh,      // [N]
     __global ushort *__restrict Out_bf16,     // [N]
+    __global float *__restrict DotScratch,    // [N] FP32 dots when h_mode==2
     const int N,
     const int K,
     const int ka,                             // floor(b_rung) in {1..6}
@@ -697,61 +745,57 @@ __kernel void xefitq_v4_dec_m1_dual_kslice(
     const uint total_u16,                     // n16 = 16*ka + popcount(frac_mask16)
     const int h_mode                          // 0 = none, 1 = H_16, 2 = H_128 (uniform)
 ) {
-    __local float slm_blk[8][16];
-    __local float slm_h16[8][16];             // separate stage buffer (zero WAR hazard)
+    __local float slm_row[16];
+    __local ushort slm_tile[16][96];          // per-SG coalesced tile cache (n16 <= 96)
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
     const int n_tiles = K >> 8;
+    const int n0 = (int)get_group_id(0) * 16;
+    if (n0 >= N) return;
+    const int row = n0 + sg;
+    __global const ushort *wrow = W_trel + (size_t)row * (size_t)n_tiles * (size_t)total_u16;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    int t = 0;
+    for (; t + 1 < n_tiles; t += 2) {
+        acc0 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 0) * total_u16, x_h16 + (size_t)(t + 0) * 256u, ka, frac_mask16, total_u16, lane, slm_tile[sg]);
+        acc1 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 1) * total_u16, x_h16 + (size_t)(t + 1) * 256u, ka, frac_mask16, total_u16, lane, slm_tile[sg]);
+    }
+    if (t < n_tiles) {
+        acc0 += v4_dot_tile_generic_horner(wrow + (size_t)t * total_u16, x_h16 + (size_t)t * 256u, ka, frac_mask16, total_u16, lane, slm_tile[sg]);
+    }
+    const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
+    V4_M1_STORE_DOT_OR_H16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, DotScratch);
+}
 
-    if (h_mode == 2) {
-        const int n0 = (int)get_group_id(0) * 128;
-        if (n0 >= N) return;
-        #pragma unroll 1
-        for (int g = 0; g < 8; ++g) {
-            const int row = n0 + g * 16 + sg;
-            __global const ushort *wrow = W_trel + (size_t)row * (size_t)n_tiles * (size_t)total_u16;
-            float acc0 = 0.0f;
-            float acc1 = 0.0f;
-            int t = 0;
-            for (; t + 1 < n_tiles; t += 2) {
-                acc0 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 0) * total_u16, x_h16 + (size_t)(t + 0) * 256u, ka, frac_mask16, total_u16, lane);
-                acc1 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 1) * total_u16, x_h16 + (size_t)(t + 1) * 256u, ka, frac_mask16, total_u16, lane);
-            }
-            if (t < n_tiles) {
-                acc0 += v4_dot_tile_generic_horner(wrow + (size_t)t * total_u16, x_h16 + (size_t)t * 256u, ka, frac_mask16, total_u16, lane);
-            }
-            const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-            if (lane == 0) slm_blk[g][sg] = dot_w;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg < 8) {
-            slm_h16[sg][lane] = v4_fwht16_lane(slm_blk[sg][lane], lane);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg < 8) {
-            const float v = v4_h8_row(
-                slm_h16[0][lane], slm_h16[1][lane], slm_h16[2][lane], slm_h16[3][lane],
-                slm_h16[4][lane], slm_h16[5][lane], slm_h16[6][lane], slm_h16[7][lane], sg);
-            const int row = n0 + sg * 16 + lane;
-            Out_bf16[row] = v4_f32_to_bf16_rne(v * (float)Svh[row]);
-        }
-    } else {
-        const int n0 = (int)get_group_id(0) * 16;
-        if (n0 >= N) return;
-        const int row = n0 + sg;
-        __global const ushort *wrow = W_trel + (size_t)row * (size_t)n_tiles * (size_t)total_u16;
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        int t = 0;
-        for (; t + 1 < n_tiles; t += 2) {
-            acc0 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 0) * total_u16, x_h16 + (size_t)(t + 0) * 256u, ka, frac_mask16, total_u16, lane);
-            acc1 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 1) * total_u16, x_h16 + (size_t)(t + 1) * 256u, ka, frac_mask16, total_u16, lane);
-        }
-        if (t < n_tiles) {
-            acc0 += v4_dot_tile_generic_horner(wrow + (size_t)t * total_u16, x_h16 + (size_t)t * 256u, ka, frac_mask16, total_u16, lane);
-        }
-        const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-        V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_blk[0]);
+// (2b) H_128 epilogue: H_16 within each 16-row block, then H_8 across 8 blocks, then Svh.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))
+__kernel void xefitq_v4_h128_svh_epilogue(
+    __global const float *__restrict DotScratch, // [N]
+    __global const half *__restrict Svh,         // [N]
+    __global ushort *__restrict Out_bf16,        // [N]
+    const int N
+) {
+    __local float slm_blk[8][16];
+    __local float slm_h16[8][16];
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n0   = (int)get_group_id(0) * 128;
+    if (n0 >= N) return;
+    if (sg < 8) {
+        slm_blk[sg][lane] = DotScratch[n0 + sg * 16 + lane];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg < 8) {
+        slm_h16[sg][lane] = v4_fwht16_lane(slm_blk[sg][lane], lane);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg < 8) {
+        const float v = v4_h8_row(
+            slm_h16[0][lane], slm_h16[1][lane], slm_h16[2][lane], slm_h16[3][lane],
+            slm_h16[4][lane], slm_h16[5][lane], slm_h16[6][lane], slm_h16[7][lane], sg);
+        const int row = n0 + sg * 16 + lane;
+        Out_bf16[row] = v4_f32_to_bf16_rne(v * (float)Svh[row]);
     }
 }
 
@@ -762,6 +806,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k2(
     __global const half *__restrict x_h16,
     __global const half *__restrict Svh,
     __global ushort *__restrict Out_bf16,
+    __global float *__restrict DotScratch,
     const int N, const int K, const int h_mode
 ) {
     __local float slm_row[16];
@@ -779,7 +824,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k2(
     }
     if (t < n_tiles) acc0 += v4_dot_tile_k2_horner(wrow + (size_t)t * 16u, x_h16 + (size_t)t * 256u, lane);
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row);
+    V4_M1_STORE_DOT_OR_H16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, DotScratch);
 }
 
 // (4) Specialized K=3.0 (48 u16/tile = 96 B, 3 u16/lane + shuffle_up), Dual-K-Slice
@@ -789,6 +834,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k3(
     __global const half *__restrict x_h16,
     __global const half *__restrict Svh,
     __global ushort *__restrict Out_bf16,
+    __global float *__restrict DotScratch,
     const int N, const int K, const int h_mode
 ) {
     __local float slm_row[16];
@@ -806,7 +852,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k3(
     }
     if (t < n_tiles) acc0 += v4_dot_tile_k3_horner(wrow + (size_t)t * 48u, x_h16 + (size_t)t * 256u, lane);
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row);
+    V4_M1_STORE_DOT_OR_H16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, DotScratch);
 }
 
 // (5) Specialized K=5.0 (80 u16/tile = 160 B, 5 u16/lane + shuffle_up), Dual-K-Slice
@@ -816,6 +862,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k5(
     __global const half *__restrict x_h16,
     __global const half *__restrict Svh,
     __global ushort *__restrict Out_bf16,
+    __global float *__restrict DotScratch,
     const int N, const int K, const int h_mode
 ) {
     __local float slm_row[16];
@@ -833,7 +880,7 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k5(
     }
     if (t < n_tiles) acc0 += v4_dot_tile_k5_horner(wrow + (size_t)t * 80u, x_h16 + (size_t)t * 256u, lane);
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row);
+    V4_M1_STORE_DOT_OR_H16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, DotScratch);
 }
 
 // ===========================================================================

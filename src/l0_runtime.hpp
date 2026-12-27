@@ -382,6 +382,10 @@ public:
     ze_kernel_handle_t clone_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
+    // Stable M=1 KroQ H_128 FP32 dot scratch (never relocated after first alloc so graphs stay valid).
+    void* xefitq_h128_dots_ = nullptr;
+    size_t xefitq_h128_dots_bytes_ = 0;
+    void* ensure_xefitq_h128_dots(int n_rows);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
     void* alloc_host_cached(size_t bytes, size_t align = 64);

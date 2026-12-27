@@ -686,6 +686,7 @@ struct Gemma4XeFitqScratch {
     size_t sx_bytes = 0;
     void* d_strip = nullptr;
     size_t strip_bytes = 0;
+    mutable XeFitqV4RotM1Cache rot_cache;
 
     ~Gemma4XeFitqScratch() noexcept { release(); }
 
@@ -698,6 +699,7 @@ struct Gemma4XeFitqScratch {
         free_b(d_a_i8, a_i8_bytes);
         free_b(d_sx, sx_bytes);
         free_b(d_strip, strip_bytes);
+        rot_cache.clear();
         l0 = nullptr;
     }
 
@@ -741,12 +743,16 @@ void launch_gemma4_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, 
     const bool use_h128_in = (w.h_in == XeFitqV4HMode::H128);
     const int h_in_mode = use_h128_in ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
 
-    if (M == 1 && ldc == n_dim && col_off == 0) {
-        l0.launch(kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                  d_x_bf16, slot.d_suh_bf16, sc.d_a_f16, 1, k_dim, use_suh, h_in_mode);
-        xefitq_v4_launch_decode_m1(l0, kernels, w, sc.d_a_f16, d_out_bf16);
+    if (M == 1) {
+        xefitq_v4_rotate_m1_cached(l0, kernels, sc.rot_cache, d_x_bf16, slot.d_suh_bf16, sc.d_a_f16,
+                                   k_dim, use_suh, h_in_mode);
+        void* dst = (col_off > 0)
+            ? static_cast<void*>(static_cast<uint16_t*>(d_out_bf16) + col_off)
+            : d_out_bf16;
+        xefitq_v4_launch_decode_m1(l0, kernels, w, sc.d_a_f16, dst);
         return;
     }
+    sc.rot_cache.clear();
 
     // Gemma-4 12B under auto enforces ExactFp16 via xefitq_prefill_uses_int8(policy, is_gemma4_12b).
     const XeFitqV4Route route = select_xefitq_v4_route(M, w.hdr, policy, is_gemma4_12b, env);
@@ -792,9 +798,6 @@ struct Gemma4Engine::XeFitqState {
         if (M == 1 && xl.qkv_parts.size() == 3 && !env.no_fuse &&
             xl.qkv_parts[0].suh_hash == xl.qkv_parts[1].suh_hash &&
             xl.qkv_parts[0].suh_hash == xl.qkv_parts[2].suh_hash &&
-            !xl.qkv_parts[0].w.hdr.use_h128_out() &&
-            !xl.qkv_parts[1].w.hdr.use_h128_out() &&
-            !xl.qkv_parts[2].w.hdr.use_h128_out() &&
             xl.qkv_parts[0].w.h_in == xl.qkv_parts[1].w.h_in &&
             xl.qkv_parts[0].w.h_in == xl.qkv_parts[2].w.h_in) {
             const auto& pq = xl.qkv_parts[0];
@@ -803,9 +806,8 @@ struct Gemma4Engine::XeFitqState {
             const int k_dim = static_cast<int>(pq.w.hdr.k_pad);
             const int h_in_mode = (pq.w.h_in == XeFitqV4HMode::H128) ? 2
                                 : (pq.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-            l0.launch(kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                      d_x, pq.d_suh_bf16, scratch.d_a_f16, 1, k_dim,
-                      pq.d_suh_bf16 ? 1 : 0, h_in_mode);
+            xefitq_v4_rotate_m1_cached(l0, kernels, scratch.rot_cache, d_x, pq.d_suh_bf16,
+                                       scratch.d_a_f16, k_dim, pq.d_suh_bf16 ? 1 : 0, h_in_mode);
             auto* dst = static_cast<uint16_t*>(d_qkv);
             xefitq_v4_launch_triple_qkv(l0, kernels, pq.w, pk.w, pv.w,
                                         scratch.d_a_f16, nullptr,
