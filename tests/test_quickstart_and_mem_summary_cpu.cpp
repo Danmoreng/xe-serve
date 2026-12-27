@@ -343,6 +343,8 @@ static void test_quickstart_igpu_laptop_profiles() {
         check(j.at("recommendation").at("model_repo").as_str() == "turboderp/gemma-4-12B-it-exl3", "lnl_m 16G recommends Gemma-4 12B EXL3");
         check(j.at("recommendation").at("ple_file").as_str().empty(), "lnl_m 16G Gemma-4 omits PLE");
         check(j.at("steps").at("download").arr.size() == 1, "lnl_m 16G emits 1 download cmd (no PLE)");
+        check(j.at("steps").at("serve").as_str().find("--kv-dtype int8-shared") != std::string::npos, "lnl_m 16G Gemma-4 uses --kv-dtype int8-shared");
+        check(j.at("steps").at("serve").as_str().find("--kv-quant") == std::string::npos, "lnl_m 16G Gemma-4 omits unsupported --kv-quant");
         check(j.at("steps").at("serve").as_str().find("--prefill-chunk 512") != std::string::npos, "lnl_m 16G uses --prefill-chunk 512");
         check(j.at("notes").arr.size() >= 2, "lnl_m 16G includes alternative/UMA notes");
 
@@ -387,7 +389,7 @@ static void test_quickstart_igpu_laptop_profiles() {
         check(j.at("recommendation").at("model_tier").as_str() == "EXL3 3.65", "ptl 32G recommends EXL3 3.65");
         check(j.at("recommendation").at("ple_file").as_str() == "ngram_lm4_row128.bin", "ptl 32G uses LM4 PLE");
         const std::string serve = j.at("steps").at("serve").as_str();
-        check(serve.find("--prefill-chunk 8") != std::string::npos, "ptl 32G passes --prefill-chunk 8");
+        check(serve.find("--prefill-chunk 8") == std::string::npos, "ptl 32G omits obsolete --prefill-chunk 8");
         check(serve.find("--ngram-residency nvme") != std::string::npos, "ptl 32G keeps LM4 PLE on NVMe");
         check(serve.find("--mtp-k 2") != std::string::npos, "ptl 32G enables 1207 MTP-K2");
     }
@@ -405,7 +407,7 @@ static void test_quickstart_igpu_laptop_profiles() {
         check(j.at("recommendation").at("model_tier").as_str() == "EXL3 4.17", "ptl 64G recommends EXL3 4.17");
         check(j.at("recommendation").at("max_seq").as_int() == 262144, "ptl 64G max_seq 256K");
         const std::string serve = j.at("steps").at("serve").as_str();
-        check(serve.find("--prefill-chunk 8") != std::string::npos, "ptl 64G passes --prefill-chunk 8");
+        check(serve.find("--prefill-chunk 8") == std::string::npos, "ptl 64G omits obsolete --prefill-chunk 8");
         check(serve.find("--mtp-k 2") != std::string::npos, "ptl 64G enables 1207 MTP-K2");
     }
 

@@ -544,6 +544,8 @@ static void test_panther_lake_igpu_fixture() {
     check(r.fail_count == 0, "Panther Lake iGPU fixture has zero FAIL checks");
     expect_status(r, "gpu.xe_igpu", Status::Pass);
     expect_status(r, "gpu.card0.driver", Status::Pass);
+    check(find_check(r, "gpu.card0.display") == nullptr,
+          "Panther Lake iGPU skips discrete attached-display warning");
     check(find_check(r, "gpu.card0.rebar") == nullptr && find_check(r, "gpu.card0.pcie") == nullptr,
           "Panther Lake iGPU skips discrete PCIe/ReBAR checks");
 }
@@ -615,12 +617,45 @@ static void test_tp_probe_checks() {
     expect_status(r2, "gpu.tp_probe.link", Status::Warn);
 }
 
+static void test_lunar_lake_igpu_fixture() {
+    Fixture f("lnl_igpu");
+    GpuSpec lnl;
+    lnl.card = "card1";
+    lnl.bdf = "0000:00:02.0";
+    lnl.device_id = 0x64A0u;
+    lnl.driver = "xe";
+    lnl.connected = true;
+    lnl.vram_bytes = 0;
+    lnl.bar2_bytes = 256ULL << 20;
+    make_gpu(f, lnl);
+    make_host_proc(f, 30, 14, 8, 1048576);
+    make_groups(f);
+    make_render_nodes(f, 1);
+    make_kernel_pack(f);
+    make_mounts(f, "/dev/nvme0n1p7");
+    write_file(f.sys / "block" / "nvme0n1" / "queue" / "rotational", "0\n");
+
+    Options o = opts_for(f, 1);
+    const Report r = collect_report(o);
+    check(r.exit_code == 0 && r.fail_count == 0, "Lunar Lake iGPU fixture exits 0 with zero FAIL checks");
+    expect_status(r, "gpu.xe_igpu", Status::Pass);
+    expect_status(r, "gpu.card1.driver", Status::Pass);
+    check(find_check(r, "gpu.card1.display") == nullptr,
+          "Lunar Lake iGPU with connected laptop panel skips discrete monitor-cable warning");
+    const Check* rec = find_check(r, "recommend.command");
+    check(rec != nullptr && rec->summary.find("1x lnl_m UMA, 30 GiB RAM") != std::string::npos,
+          "Lunar Lake recommendation formats UMA instead of 0 GiB");
+    check(rec != nullptr && rec->summary.find(" 0 GiB") == std::string::npos,
+          "Lunar Lake recommendation never prints 0 GiB");
+}
+
 int main() {
     test_zfs_recordsize();
     test_sha256_vector();
     test_battlemage_pci_ids();
     test_panther_lake_igpu_fixture();
     test_tp_probe_checks();
+    test_lunar_lake_igpu_fixture();
     test_healthy_dual_b70_nvme();
     test_trap_b580_fixture();
     test_kernel_sha_mismatch();
