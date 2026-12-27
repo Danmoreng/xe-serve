@@ -149,6 +149,7 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
                     });
                 }
                 j.backoff.on_round(k_eff, vr.n_acc);
+                if (j.spec_policy_on) j.spec_policy.on_tree_draft_round(n_nodes - 1, vr.n_acc);
                 n_commit = clamp_spec_accepted_tokens(vr.accepted_tokens.data(), vr.n_acc, vr.bonus,
                                                       j.stats.completion_tokens, r.max_tokens,
                                                       r.stop_on_eos, eos);
@@ -176,8 +177,7 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
         if (n_commit < 1 || n_commit > MuseGlimmerModel::kMaxVerify)
             throw runtime_error("invalid single-slot tree commit");
         if (j.spec_policy_on) {
-            j.spec_policy.observe(anchor_tok);
-            for (int t = 0; t + 1 < n_commit; ++t) j.spec_policy.observe(emitted[(size_t)t]);
+            j.spec_policy.observe(emitted.data(), emitted.size());
         }
         if constexpr (requires { model.dflash_observe_tokens((const int32_t*)nullptr, 0); }) {
             const int32_t a32 = (int32_t)anchor_tok;

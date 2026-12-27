@@ -1709,4 +1709,129 @@ int main() {
     check_packing(exl3, {1792, 1792, 5}, 2);        // TP1 can pack the two large chunks
     check_packing(exl3, {1792, 1792, 5}, 0, true);  // only the joined shape is sliced on TP2
     check_packing(exl3, {1536, 1536, 5}, 2, true);  // sliced before and after packing
+
+    // Regression: MuseSpecPolicy observes first_tok and emitted tokens (including bonus) so
+    // context-copy matches on the current anchor token (not 1 token behind) in both multi-slot
+    // batching and single-active-slot tree turbo.
+    {
+        struct CopyObserveFake : Fake {
+            std::vector<std::vector<int>> seen_verify_tokens;
+            int propose_calls = 0;
+            void prefill_batch(Model::Span part, const std::vector<int>&, int total, std::vector<Row>& out,
+                               const xe2::MuseGlimmerVisionContext*, bool = false) {
+                slot_positions.at((size_t)part.slot) = part.position + part.rows;
+                if (part.position + part.rows == total) {
+                    Row r{};
+                    r.count = 1;
+                    r.idx[0] = 104; // completes 5-gram [100,101,102,103,104] -> expected continuation [105,106,107,108,109]
+                    out.assign(1, r);
+                }
+            }
+            void propose_batch(const std::vector<Model::Proposal>& proposals) {
+                propose_calls += (int)proposals.size();
+                for (auto& p : proposals) p.drafts->assign(p.span.rows - 1, 999);
+            }
+            void forward_topk(const std::vector<int>& tokens, int, void*, bool, std::vector<Row>& out) {
+                seen_verify_tokens.push_back(tokens);
+                out.clear();
+                for (int tok : tokens) {
+                    Row r{};
+                    r.count = 1;
+                    r.idx[0] = tok + 1;
+                    out.push_back(r);
+                }
+            }
+        } cf;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 2;
+        cfg.max_seq = 512;
+        xe2::muse_batch::run(cf, cfg, {}, 4, false, [&](auto submit) {
+            GenerateRequest req;
+            // Prompt contains [100..112], filler, then [100,101,102,103]; prefill emits first_tok=104.
+            // With observe(first_tok), context-copy immediately proposes [105,106,107,108] on round 1!
+            req.prompt_ids = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
+                              500, 501, 502, 100, 101, 102, 103};
+            req.max_tokens = 6;
+            std::vector<int> out_toks;
+            auto st = submit(req, [&](int tok, const xe2::TokenLogprobInfo*) {
+                out_toks.push_back(tok);
+                return true;
+            });
+            assert(st.completion_tokens == 6);
+            assert((out_toks == std::vector<int>{104, 105, 106, 107, 108, 109}));
+            assert(st.spec_accepted == 4); // all 4 copied drafts [105..108] accepted on round 1!
+            return 0;
+        });
+        assert(!cf.seen_verify_tokens.empty());
+        assert((cf.seen_verify_tokens[0] == std::vector<int>{104, 105, 106, 107, 108}));
+        assert(cf.propose_calls == 0);
+    }
+
+    // Same anchor-alignment regression on the single-active-slot Tree-DFlash turbo path.
+    {
+        struct TurboCopyFake : Fake {
+            std::vector<std::vector<int32_t>> seen_slot_tokens;
+            int tree_propose_calls = 0;
+            bool can_spec_tree() const { return true; }
+            int dflash_max_k() const { return 15; }
+            struct Cfg { xe2::MuseQuantFormat quant_format = xe2::MuseQuantFormat::EXL3_MUL1; };
+            Cfg config() const { return {}; }
+            void prefill_batch(Model::Span part, const std::vector<int>&, int total, std::vector<Row>& out,
+                               const xe2::MuseGlimmerVisionContext*, bool = false) {
+                slot_positions.at((size_t)part.slot) = part.position + part.rows;
+                if (part.position + part.rows == total) {
+                    Row r{};
+                    r.count = 1;
+                    r.idx[0] = 204;
+                    out.assign(1, r);
+                }
+            }
+            int dflash_propose_tree_slot(int, int, int, int, int, const xe2::SamplingParams&,
+                                         float, bool, uint64_t, xe2::MuseTreePlan& plan, float) {
+                ++tree_propose_calls;
+                plan.init_root(204);
+                return 1;
+            }
+            void forward_argmax_tree_slot(int, const xe2::MuseTreePlan&, int, std::vector<int>& argmax) {
+                argmax.assign(1, 205);
+            }
+            void forward_topk_tree_slot(int, const xe2::MuseTreePlan&, int, std::vector<Row>& tk) {
+                tk.assign(1, row());
+            }
+            void forward_topk_slot(int, const std::vector<int32_t>& toks, int, bool, std::vector<Row>& tk) {
+                seen_slot_tokens.push_back(toks);
+                tk.clear();
+                for (int32_t t : toks) {
+                    Row r{};
+                    r.count = 1;
+                    r.idx[0] = t + 1;
+                    tk.push_back(r);
+                }
+            }
+            void post_verify_commit_slot(int slot, int pos0, const int32_t*, int n_commit, bool) {
+                slot_positions.at((size_t)slot) = pos0 + n_commit;
+            }
+        } tcf;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 2;
+        cfg.max_seq = 512;
+        xe2::muse_batch::run(tcf, cfg, {}, 15, true, [&](auto submit) {
+            GenerateRequest req;
+            req.prompt_ids = {200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212,
+                              600, 601, 602, 200, 201, 202, 203};
+            req.max_tokens = 8;
+            std::vector<int> out_toks;
+            auto st = submit(req, [&](int tok, const xe2::TokenLogprobInfo*) {
+                out_toks.push_back(tok);
+                return true;
+            });
+            assert(st.completion_tokens == 8);
+            assert((out_toks == std::vector<int>{204, 205, 206, 207, 208, 209, 210, 211}));
+            assert(st.spec_accepted == 6); // [205..210] copied & accepted in 1 round, bonus=211!
+            return 0;
+        });
+        assert(!tcf.seen_slot_tokens.empty());
+        assert((tcf.seen_slot_tokens[0] == std::vector<int32_t>{204, 205, 206, 207, 208, 209, 210}));
+        assert(tcf.tree_propose_calls == 0);
+    }
 }
