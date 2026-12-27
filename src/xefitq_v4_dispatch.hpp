@@ -34,6 +34,8 @@ inline bool xefitq_v4_has_m1_specialized_n16(uint32_t n16) noexcept {
         case 54u: case 56u: case 58u: case 60u: case 62u:
         case 64u: case 66u: case 68u: case 70u: case 72u:
         case 74u: case 76u: case 78u: case 80u:
+        case 82u: case 84u: case 86u: case 88u: case 90u:
+        case 92u: case 94u: case 96u:
             return true;
         default:
             return false;
@@ -112,9 +114,12 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_dec_m1_k3p625 = nullptr, k_dec_m1_k3p75 = nullptr, k_dec_m1_k3p875 = nullptr;
     ze_kernel_handle_t k_dec_m1_k4p125 = nullptr, k_dec_m1_k4p25 = nullptr, k_dec_m1_k4p375 = nullptr, k_dec_m1_k4p5 = nullptr;
     ze_kernel_handle_t k_dec_m1_k4p625 = nullptr, k_dec_m1_k4p75 = nullptr, k_dec_m1_k4p875 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k5p125 = nullptr, k_dec_m1_k5p25 = nullptr, k_dec_m1_k5p375 = nullptr, k_dec_m1_k5p5 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k5p625 = nullptr, k_dec_m1_k5p75 = nullptr, k_dec_m1_k5p875 = nullptr, k_dec_m1_k6 = nullptr;
     ze_kernel_handle_t k_pair_gateup_silu = nullptr, k_triple_qkv = nullptr, k_h128_epilogue = nullptr, k_splitk_epilogue = nullptr;
     ze_kernel_handle_t k_rmsnorm_had16 = nullptr, k_verify_m16_k4 = nullptr, k_verify_m16_k2 = nullptr;
     ze_kernel_handle_t k_zipf_embed = nullptr, k_lora_merge = nullptr;
+    ze_kernel_handle_t k_zipf_lmh_k3p5 = nullptr, k_zipf_lmh_k4 = nullptr, k_zipf_lmh_k6 = nullptr, k_zipf_lmh_generic = nullptr;
 
     // Prefill (256-GRF, 0 B spill on bmg_g21 & bmg_g31).
     ze_kernel_handle_t k_actq_had16 = nullptr, k_actq_had128 = nullptr;
@@ -175,11 +180,17 @@ struct XeFitqV4Kernels {
         k_dec_m1_k4p375    = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k4p375"); k_dec_m1_k4p5   = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k4p5");
         k_dec_m1_k4p625    = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k4p625"); k_dec_m1_k4p75  = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k4p75");
         k_dec_m1_k4p875    = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k4p875");
+        k_dec_m1_k5p125    = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5p125"); k_dec_m1_k5p25  = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5p25");
+        k_dec_m1_k5p375    = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5p375"); k_dec_m1_k5p5   = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5p5");
+        k_dec_m1_k5p625    = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5p625"); k_dec_m1_k5p75  = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5p75");
+        k_dec_m1_k5p875    = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5p875"); k_dec_m1_k6     = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k6");
         k_pair_gateup_silu = gk(mod_decode, "xefitq_v4_pair_dec_gateup_silu");      k_triple_qkv    = gk(mod_decode, "xefitq_v4_triple_dec_qkv");
         k_h128_epilogue    = gk(mod_decode, "xefitq_v4_h128_svh_epilogue");         k_splitk_epilogue = gk(mod_decode, "xefitq_v4_splitk_h128_epilogue");
         k_rmsnorm_had16    = gk(mod_decode, "xefitq_v4_rmsnorm_had16_fuse");        k_verify_m16_k4 = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify");
         k_verify_m16_k2    = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify_k2");      k_zipf_embed    = gk(mod_decode, "xefitq_v4_zipf_embed_gather_bf16");
         k_lora_merge       = gk(mod_decode, "xefitq_v4_lora_merge_rot_bf16");
+        k_zipf_lmh_k3p5    = gk(mod_decode, "xefitq_v4_zipf_lmhead_k3p5_m1");       k_zipf_lmh_k4   = gk(mod_decode, "xefitq_v4_zipf_lmhead_k4_m1");
+        k_zipf_lmh_k6      = gk(mod_decode, "xefitq_v4_zipf_lmhead_k6_m1");         k_zipf_lmh_generic = gk(mod_decode, "xefitq_v4_zipf_lmhead_generic_m1");
 
         k_actq_had16        = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_s8");      k_actq_had128   = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_s8");
         k_strip_k2          = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2");        k_strip_k3      = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k3");
@@ -376,7 +387,11 @@ inline void xefitq_v4_launch_decode_m1_core(
             case 68u: fast_k = k.k_dec_m1_k4p25; break;  case 70u: fast_k = k.k_dec_m1_k4p375; break;
             case 72u: fast_k = k.k_dec_m1_k4p5; break;   case 74u: fast_k = k.k_dec_m1_k4p625; break;
             case 76u: fast_k = k.k_dec_m1_k4p75; break;  case 78u: fast_k = k.k_dec_m1_k4p875; break;
-            case 80u: fast_k = k.k_dec_m1_k5; break;     default: break;
+            case 80u: fast_k = k.k_dec_m1_k5; break;     case 82u: fast_k = k.k_dec_m1_k5p125; break;
+            case 84u: fast_k = k.k_dec_m1_k5p25; break;  case 86u: fast_k = k.k_dec_m1_k5p375; break;
+            case 88u: fast_k = k.k_dec_m1_k5p5; break;   case 90u: fast_k = k.k_dec_m1_k5p625; break;
+            case 92u: fast_k = k.k_dec_m1_k5p75; break;  case 94u: fast_k = k.k_dec_m1_k5p875; break;
+            case 96u: fast_k = k.k_dec_m1_k6; break;     default: break;
         }
         if (fast_k != nullptr) {
             l0.launch(fast_k, gx, gy, 1u, 512u, 1u, 1u,
@@ -675,6 +690,36 @@ inline void xefitq_v4_launch_zipf_embed(
               d_token_ids, d_row_tier, d_block_prefix, d_tier_bpw_n16, d_tier_payload_off,
               d_payload_all, d_row_scale, d_row_offset, d_suh_bit1, d_out_bf16,
               m_rows, vocab, k_in, k_pad, num_tiers, z_flags);
+}
+
+inline void xefitq_v4_launch_zipf_lmhead(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_x_bf16, const void* d_payload_all,
+    const std::vector<uint16_t>& tier_bpw_n16, const std::vector<uint32_t>& tier_offsets,
+    const std::vector<uint64_t>& tier_payload_off, const void* d_row_scale, const void* d_row_offset,
+    const void* d_suh_bit1, const void* d_inv_perm, void* d_logits_f32,
+    int k_in, int k_pad, uint32_t z_flags) {
+    if (!k.k_zipf_lmh_generic) throw std::runtime_error("missing xefitq_v4_zipf_lmhead_generic_m1");
+    const bool fast_ok = ((z_flags & (1u << 5)) != 0u) && ((z_flags & (1u << 3)) == 0u);
+    const auto* base = static_cast<const uint16_t*>(d_payload_all);
+    for (size_t t = 0; t < tier_bpw_n16.size(); ++t) {
+        const uint32_t row0 = tier_offsets[t];
+        const int rows = static_cast<int>(tier_offsets[t + 1u] - row0);
+        if (rows <= 0) continue;
+        const uint32_t n16 = tier_bpw_n16[t];
+        const void* tp = base + tier_payload_off[t];
+        const uint32_t gx = static_cast<uint32_t>((rows + 63) / 64);
+        ze_kernel_handle_t fk = !fast_ok ? nullptr
+            : (n16 == 64u ? k.k_zipf_lmh_k4 : (n16 == 56u ? k.k_zipf_lmh_k3p5 : (n16 == 96u ? k.k_zipf_lmh_k6 : nullptr)));
+        if (fk != nullptr) {
+            l0.launch(fk, gx, 1u, 1u, 256u, 1u, 1u,
+                      d_x_bf16, tp, d_row_scale, d_suh_bit1, d_inv_perm, d_logits_f32,
+                      row0, rows, k_in, k_pad, z_flags);
+        } else {
+            l0.launch(k.k_zipf_lmh_generic, gx, 1u, 1u, 256u, 1u, 1u,
+                      d_x_bf16, tp, d_row_scale, d_row_offset, d_suh_bit1, d_inv_perm, d_logits_f32,
+                      row0, rows, k_in, k_pad, n16, z_flags);
+        }
+    }
 }
 
 struct XeFitqV4RowScratch {

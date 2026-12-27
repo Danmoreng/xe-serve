@@ -1483,13 +1483,15 @@ void test_slm_and_specialized_n16_horner_parity() {
     const uint32_t specialized[] = {
         24u, 26u, 28u, 30u, 32u, 34u, 36u, 38u, 40u, 42u, 44u,
         46u, 48u, 50u, 52u, 54u, 56u, 58u, 60u, 62u, 64u,
-        66u, 68u, 70u, 72u, 74u, 76u, 78u, 80u
+        66u, 68u, 70u, 72u, 74u, 76u, 78u, 80u,
+        82u, 84u, 86u, 88u, 90u, 92u, 94u, 96u
     };
     for (uint32_t n16 : specialized) {
         check(xefitq_v4_has_m1_specialized_n16(n16), "dispatch lists every specialized M=1 n16 rung");
     }
     check(!xefitq_v4_has_m1_specialized_n16(25u), "odd 1/16-grid n16 stays on generic Horner");
-    check(!xefitq_v4_has_m1_specialized_n16(82u), "n16 above 5.0 stays on generic Horner");
+    check(!xefitq_v4_has_m1_specialized_n16(83u), "odd 1/16-grid n16 above 5.0 stays on generic Horner");
+    check(!xefitq_v4_has_m1_specialized_n16(98u), "n16 above 6.0 stays on generic Horner");
 
     for (uint32_t n16 = kXeFitqV4MinN16; n16 <= kXeFitqV4MaxN16; ++n16) {
         uint64_t rng = 0xC0FFEEULL ^ (uint64_t(n16) << 17);
@@ -2427,6 +2429,37 @@ static void test_kroq_k4a_moe_dev_meta() {
     }
 }
 
+void test_wave3b_5to6bpw_and_zipf_adjoint() {
+    for (uint32_t n16 = 82u; n16 <= 96u; ++n16) {
+        const bool expected = ((n16 & 1u) == 0u);
+        check(xefitq_v4_has_m1_specialized_n16(n16) == expected,
+              "n16=82..96 M=1 specialized predicate");
+    }
+    uint64_t rng = 0x51A7F00DCAFE1234ULL;
+    const size_t k_in = 224u, k_pad = 256u;
+    std::vector<float> x(k_pad, 0.0f), q(k_pad, 0.0f);
+    std::vector<uint8_t> suh(k_pad / 8u, 0u);
+    for (size_t i = 0; i < k_in; ++i) x[i] = static_cast<float>(int64_t(xorshift64(rng) % 2001u) - 1000) * 0.003f;
+    for (size_t i = 0; i < k_pad; ++i) q[i] = static_cast<float>(int64_t(xorshift64(rng) % 2001u) - 1000) * 0.002f;
+    for (size_t i = 0; i < suh.size(); ++i) suh[i] = static_cast<uint8_t>(xorshift64(rng) & 0xFFu);
+
+    for (int block_dim : {16, 128}) {
+        std::vector<float> w_row = q;
+        xefitq_v4_fwht_inplace_f32(w_row, block_dim);
+        xefitq_v4_apply_suh_bit1_f32(w_row, suh);
+        float lhs = 0.0f;
+        for (size_t i = 0; i < k_in; ++i) lhs += x[i] * w_row[i];
+
+        std::vector<float> x_rot = x;
+        xefitq_v4_apply_suh_bit1_f32(x_rot, suh);
+        xefitq_v4_fwht_inplace_f32(x_rot, block_dim);
+        float rhs = 0.0f;
+        for (size_t i = 0; i < k_pad; ++i) rhs += x_rot[i] * q[i];
+
+        check(std::fabs(lhs - rhs) < 1e-4f, "Zipf lm_head FWHT+suh adjoint identity");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2453,6 +2486,7 @@ int main(int argc, char** argv) {
     test_kroq_multigpu_slab_sharding_and_allreduce_parity();
     test_canonical_16x16_perm_a_h128_matvec();
     test_kroq_k4a_moe_dev_meta();
+    test_wave3b_5to6bpw_and_zipf_adjoint();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

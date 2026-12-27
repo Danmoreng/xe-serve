@@ -143,6 +143,7 @@ struct Lfm3XeFitqZipfRuntime {
     size_t tier_bpw_bytes = 0;
     void* d_tier_payload_off = nullptr;
     size_t tier_off_bytes = 0;
+    std::vector<uint64_t> tier_payload_off;
     uint32_t z_flags = 0;
     bool loaded = false;
 
@@ -157,6 +158,7 @@ struct Lfm3XeFitqZipfRuntime {
             free_b(d_tier_bpw_n16, tier_bpw_bytes);
             free_b(d_tier_payload_off, tier_off_bytes);
         }
+        tier_payload_off.clear();
         gpu.release();
         l0 = nullptr;
         loaded = false;
@@ -168,7 +170,8 @@ struct Lfm3XeFitqZipfRuntime {
 
     // Loads KRZ1/XEZ4 Zipf tied embed_tokens onto GPU and optionally reconstructs BF16 rows for tied lm_head.
     void load(L0Runtime& rt, const SafetensorsStore& st, const std::string& prefix,
-              int expect_vocab, int expect_hidden, std::vector<uint16_t>* out_lmhead_bf16) {
+              int expect_vocab, int expect_hidden, std::vector<uint16_t>* out_lmhead_bf16,
+              bool need_inv_perm = false) {
         XeFitqZipfHostData zdata = load_xefitq_zipf_from_store_or_throw(st, prefix, expect_vocab, expect_hidden);
         const XeFitqZipfHeader& zh = zdata.index.hdr;
         const auto& idx = zdata.index;
@@ -191,6 +194,7 @@ struct Lfm3XeFitqZipfRuntime {
                 for (uint32_t k = 0; k < zh.hidden_size; ++k) dst[k] = lfm3_f32_to_bf16_rne(row_f32[k]);
             }
         }
+        if (need_inv_perm) zdata.index.build_ram_inv_perm();
 
         const bool has_row_off = zh.has_row_offset() && !zdata.row_offset.empty();
         const bool has_suh_b1 = !zdata.suh_bit1.empty();
@@ -220,6 +224,7 @@ struct Lfm3XeFitqZipfRuntime {
             throw;
         }
 
+        tier_payload_off = std::move(zdata.tier_payload_off);
         z_flags = k_zflags;
         loaded = true;
     }
@@ -448,6 +453,7 @@ struct Lfm3Engine::XeFitqState {
     Lfm3XeFitqScratch scratch;
     Exl3PrefillDtype prefill_policy = Exl3PrefillDtype::Auto;
     std::vector<Lfm3XeFitqLayer> layers;
+    bool use_zipf_lmh = false;
 };
 
 Lfm3Engine::Lfm3Engine(L0Runtime& l0, const std::string& kernel_dir,
@@ -467,7 +473,8 @@ Lfm3Engine::Lfm3Engine(L0Runtime& l0, const std::string& kernel_dir,
         ? quant_format_display_name(xefitq_->core.info.detect)
         : std::string("BF16");
     const std::string zipf_tag = (xefitq_ && xefitq_->zipf.loaded)
-        ? (std::string("+") + xefitq_->zipf.gpu.index.hdr.magic_name())
+        ? (std::string("+") + xefitq_->zipf.gpu.index.hdr.magic_name() +
+           (xefitq_->use_zipf_lmh ? "-lmh" : ""))
         : std::string();
     std::printf("[lfm3] Loaded %d layers (%s%s, H=%d, I=%d, Hq=%d, Hkv=%d, V=%d, max_seq=%d, graph=%d) in %.1f ms | GPU alloc: %.2f GiB\n",
                 cfg_.num_layers, fmt_tag.c_str(),
@@ -563,9 +570,18 @@ void Lfm3Engine::load_config_and_weights(const std::string& model_dir, const std
         xefitq_->layers.resize((size_t)cfg_.num_layers);
     }
 
+    static const bool force_zipf_bf16 = [] {
+        const char* v = std::getenv("XE_XEFITQ_ZIPF_LMHEAD_BF16");
+        return v != nullptr && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y');
+    }();
     std::vector<uint16_t> zipf_lmh_bf16;
     if (xefitq_ && !Lfm3XeFitqZipfRuntime::find_zipf_header(st, "model.embed_tokens").empty()) {
-        xefitq_->zipf.load(l0_, st, "model.embed_tokens", V, H, &zipf_lmh_bf16);
+        const bool want_zipf_lmh = !int8_lm_head && !force_zipf_bf16 &&
+                                   xefitq_->kernels.k_zipf_lmh_generic != nullptr;
+        xefitq_->zipf.load(l0_, st, "model.embed_tokens", V, H,
+                           want_zipf_lmh ? nullptr : &zipf_lmh_bf16,
+                           want_zipf_lmh);
+        xefitq_->use_zipf_lmh = want_zipf_lmh;
     } else {
         embed_tokens_ = upload_bf16_exact(l0_, st, "model.embed_tokens.weight", {V, H});
     }
@@ -845,6 +861,20 @@ void Lfm3Engine::launch_lm_head(void* norm_in, void* logits_out, int lm_M) {
         }
         return;
     }
+    if (xefitq_ && xefitq_->use_zipf_lmh && xefitq_->zipf.loaded) {
+        const auto& z = xefitq_->zipf;
+        const auto& zh = z.gpu.index.hdr;
+        for (int r0 = 0; r0 < lm_M; ++r0) {
+            void* x_r = static_cast<uint16_t*>(norm_in) + (size_t)r0 * H;
+            void* lg_r = static_cast<float*>(logits_out) + (size_t)r0 * V;
+            xefitq_v4_launch_zipf_lmhead(
+                l0_, xefitq_->kernels, x_r, z.d_payload_all,
+                z.gpu.index.tier_bpw_n16, z.gpu.index.tier_offsets, z.tier_payload_off,
+                z.gpu.d_row_scale, z.gpu.d_row_offset, z.gpu.d_suh_bit1, z.gpu.d_inv_perm,
+                lg_r, (int)zh.hidden_size, (int)zh.k_pad, z.z_flags);
+        }
+        return;
+    }
     l0_.launch(k_lm_head_xmx_, (uint32_t)((V + 127) / 128), (uint32_t)((lm_M + 15) / 16), 1,
                64u, 1, 1, norm_in, lm_head_, logits_out, lm_M, V, H, 0.0f);
 }
@@ -1069,7 +1099,10 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
     if (M == 1 && l0_.ts_mbu_active()) {
         const size_t bytes = use_int8_lmh_
             ? size_t(cfg_.vocab_size) * (size_t(H) + sizeof(float))
-            : size_t(cfg_.vocab_size) * (size_t)H * 2;
+            : (xefitq_ && xefitq_->use_zipf_lmh
+                ? (xefitq_->zipf.payload_all_bytes + xefitq_->zipf.gpu.row_scale_bytes +
+                   xefitq_->zipf.gpu.inv_perm_bytes)
+                : size_t(cfg_.vocab_size) * (size_t)H * 2);
         l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, "lm_head", bytes});
     }
     if (!use_int8_lmh_) {
