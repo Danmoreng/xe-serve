@@ -2323,10 +2323,8 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
             const XeFitqV4Route route = select_xefitq_v4_route(rows, xfl.hdr, xefitq_prefill_policy_,
                                                                /*is_gemma4_12b=*/false, env);
             if (route == XeFitqV4Route::DecodeM1) {
-                const int h_in_mode = use_h128 ? 2 : (xfl.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-                l0_.launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                           xr, xfl.d_suh_bf16, xf_h16_, 1, k_pad, use_suh, h_in_mode);
-                xefitq_v4_launch_decode_m1(l0_, xefitq_kernels_, xfl, xf_h16_, yr);
+                xefitq_v4_launch_decode_m1_fused(l0_, xefitq_kernels_, xfl, xr, xfl.d_suh_bf16, use_suh,
+                                                 yr, xf_strip_, xf_strip_bytes_);
             } else if (route == XeFitqV4Route::ExactFp16) {
                 xefitq_v4_launch_prefill_fp16_exact(
                     l0_, xefitq_kernels_, xfl, xr, xfl.d_suh_bf16, xf_h16_, xf_strip_,

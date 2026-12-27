@@ -899,6 +899,7 @@ struct Q3XeFitqScratch {
     size_t sx_bytes = 0;
     void* d_strip = nullptr;
     size_t strip_bytes = 0;
+    int max_rows = 0;
     mutable XeFitqV4RotM1Cache rot_cache;
 
     ~Q3XeFitqScratch() noexcept { release(); }
@@ -912,6 +913,7 @@ struct Q3XeFitqScratch {
         free_b(d_a_i8, a_i8_bytes);
         free_b(d_sx, sx_bytes);
         free_b(d_strip, strip_bytes);
+        max_rows = 0;
         rot_cache.clear();
         l0 = nullptr;
     }
@@ -928,6 +930,7 @@ struct Q3XeFitqScratch {
             d_a_i8  = rt.alloc_device(a_i8_bytes, 64);
             d_sx    = rt.alloc_device(sx_bytes, 64);
             d_strip = rt.alloc_device(strip_bytes, 64);
+            max_rows = static_cast<int>(max_m);
         } catch (...) {
             release();
             throw;
@@ -953,48 +956,12 @@ void launch_q3_xefitq_slot(L0Runtime& l0, const XeFitqV4Kernels& kernels, const 
                            const Q3XeFitqSlot& slot, const void* d_x_bf16, void* d_out_bf16,
                            int M, int ldc, int col_off, Exl3PrefillDtype policy,
                            const XeFitqV4EnvFlags& env) {
-    const XeFitqV4Linear& w = slot.w;
-    const int k_dim = static_cast<int>(w.hdr.k_pad);
-    const int n_dim = static_cast<int>(w.hdr.n_pad);
+    if (M != 1) sc.rot_cache.clear();
     const int use_suh = (slot.d_suh_bf16 != nullptr) ? 1 : 0;
-    const bool use_h128_in = (w.h_in == XeFitqV4HMode::H128);
-    const int h_in_mode = use_h128_in ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-
-    if (M == 1) {
-        xefitq_v4_rotate_m1_cached(l0, kernels, sc.rot_cache, d_x_bf16, slot.d_suh_bf16, sc.d_a_f16,
-                                   k_dim, use_suh, h_in_mode);
-        void* dst = (col_off > 0)
-            ? static_cast<void*>(static_cast<uint16_t*>(d_out_bf16) + col_off)
-            : d_out_bf16;
-        xefitq_v4_launch_decode_m1(l0, kernels, w, sc.d_a_f16, dst);
-        return;
-    }
-    sc.rot_cache.clear();
-
-    const XeFitqV4Route route = select_xefitq_v4_route(M, w.hdr, policy, /*is_gemma4_12b=*/false, env);
-    if (route == XeFitqV4Route::ExactFp16) {
-        xefitq_v4_launch_prefill_fp16_exact(l0, kernels, w, d_x_bf16, slot.d_suh_bf16,
-                                            sc.d_a_f16, sc.d_strip, sc.strip_bytes,
-                                            nullptr, d_out_bf16, M, ldc, col_off, use_suh);
-        return;
-    }
-
-    xefitq_v4_launch_prefill_actq(l0, kernels, d_x_bf16, slot.d_suh_bf16,
-                                  sc.d_a_i8, sc.d_sx, M, k_dim, use_h128_in, use_suh);
-
-    if (route == XeFitqV4Route::VerifyXmxM2_16 && ldc == n_dim && col_off == 0 && !w.hdr.use_h128_out()) {
-        xefitq_v4_launch_verify_m2_16(l0, kernels, w, sc.d_a_i8, sc.d_sx, d_out_bf16, M);
-        return;
-    }
-
-    xefitq_v4_launch_prefill_linear(l0, kernels, w, sc.d_a_i8, sc.d_sx, sc.d_strip, sc.strip_bytes,
-                                    nullptr, d_out_bf16, M, ldc, col_off, policy, /*is_gemma4_12b=*/false, env,
-                                    [&]() {
-                                        xefitq_v4_launch_prefill_fp16_exact(
-                                            l0, kernels, w, d_x_bf16, slot.d_suh_bf16,
-                                            sc.d_a_f16, sc.d_strip, sc.strip_bytes,
-                                            nullptr, d_out_bf16, M, ldc, col_off, use_suh);
-                                    });
+    const XeFitqV4RowScratch row_sc{sc.d_a_f16, sc.d_a_i8, sc.d_sx, sc.d_strip, sc.strip_bytes, sc.max_rows};
+    xefitq_v4_launch_linear_rows_ext(l0, kernels, slot.w, d_x_bf16, slot.d_suh_bf16, use_suh,
+                                     d_out_bf16, M, ldc, col_off, row_sc, policy,
+                                     /*is_gemma4_12b=*/false, env);
 }
 
 } // namespace

@@ -1409,10 +1409,8 @@ void DeepseekV41Model::xefitq_linear_raw(const void* x, const XeFitqV4Linear& w,
         const XeFitqV4Route route = select_xefitq_v4_route(rows, w.hdr, xefitq_->prefill_policy,
                                                            /*is_gemma4_12b=*/false, env);
         if (route == XeFitqV4Route::DecodeM1) {
-            const int h_in_mode = use_h128 ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-            rt_->launch(xefitq_->kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                        xr, w.d_suh_bf16, xefitq_->d_h16, 1, k_pad, use_suh, h_in_mode);
-            xefitq_v4_launch_decode_m1(*rt_, xefitq_->kernels, w, xefitq_->d_h16, yr);
+            xefitq_v4_launch_decode_m1_fused(*rt_, xefitq_->kernels, w, xr, w.d_suh_bf16, use_suh,
+                                             yr, xefitq_->d_strip, xefitq_->strip_bytes);
         } else if (route == XeFitqV4Route::ExactFp16) {
             xefitq_v4_launch_prefill_fp16_exact(
                 *rt_, xefitq_->kernels, w, xr, w.d_suh_bf16, xefitq_->d_h16, xefitq_->d_strip,

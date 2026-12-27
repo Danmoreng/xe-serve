@@ -1606,10 +1606,8 @@ struct Glm5NextModel::Impl {
                 const XeFitqV4Route route = select_xefitq_v4_route(rows, lin.hdr, xefitq_prefill_policy_,
                                                                    /*is_gemma4_12b=*/false, env);
                 if (route == XeFitqV4Route::DecodeM1) {
-                    const int h_in_mode = (lin.h_in == XeFitqV4HMode::H128) ? 2 : (lin.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-                    rt.launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                              xr, lin.d_suh_bf16, xf_h16_, 1, k_pad, use_suh, h_in_mode);
-                    xefitq_v4_launch_decode_m1(rt, xefitq_kernels_, lin, xf_h16_, yr_bf16);
+                    xefitq_v4_launch_decode_m1_fused(rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, use_suh,
+                                                     yr_bf16, xf_strip_, xf_strip_bytes_);
                 } else if (route == XeFitqV4Route::ExactFp16) {
                     xefitq_v4_launch_prefill_fp16_exact(
                         rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,

@@ -1147,12 +1147,16 @@ struct MuseXeFitqScratch {
     }
 
     void ensure(L0Runtime& r, int max_rows, int max_k, int max_n, int xe_cores) {
-        if (rt == &r && max_rows <= cap_rows && max_k <= cap_k && d_a_f16 != nullptr) return;
+        const int vram_row_cap = (r.total_vram_bytes_ > 0 && r.total_vram_bytes_ <= (16ULL << 30)) ? 1024
+                               : (r.total_vram_bytes_ > 0 && r.total_vram_bytes_ < (24ULL << 30))  ? 2048
+                               : 4096;
+        const int eff_rows = std::max(1, std::min(max_rows, vram_row_cap));
+        if (rt == &r && eff_rows <= cap_rows && max_k <= cap_k && d_a_f16 != nullptr) return;
         release();
         rt = &r;
-        const size_t need_f16 = (size_t)max_rows * (size_t)max_k * sizeof(uint16_t);
-        const size_t need_i8  = (size_t)max_rows * (size_t)max_k;
-        const size_t need_sx  = (size_t)max_rows * (size_t)(max_k / 16 + 1) * sizeof(float);
+        const size_t need_f16 = (size_t)eff_rows * (size_t)max_k * sizeof(uint16_t);
+        const size_t need_i8  = (size_t)eff_rows * (size_t)max_k;
+        const size_t need_sx  = (size_t)eff_rows * (size_t)(max_k / 16 + 1) * sizeof(float);
         const int strip_n = xefitq_v4_strip_n_for_sku(std::max(128, max_n), std::max(256, max_k),
                                                       xe_cores, size_t(20) << 20);
         const size_t need_strip = std::min<size_t>(
@@ -1164,7 +1168,7 @@ struct MuseXeFitqScratch {
             d_a_i8  = r.alloc_device(need_i8, 64);  a_i8_bytes  = need_i8;
             d_sx    = r.alloc_device(need_sx, 64);  sx_bytes    = need_sx;
             d_strip = r.alloc_device(need_strip, 64); strip_bytes = need_strip;
-            cap_rows = max_rows;
+            cap_rows = eff_rows;
             cap_k = max_k;
         } catch (...) {
             release();
@@ -1258,40 +1262,12 @@ struct MuseXeFitqState {
     void launch_linear(L0Runtime& rt, int id, const void* x_bf16, void* y_bf16, int M, int out_n) const {
         if (M <= 0) return;
         const auto& s = slots[(size_t)id];
-        const XeFitqV4Linear& w = s.w;
-        const int k_dim = static_cast<int>(w.hdr.k_pad);
         const int use_suh = (s.d_suh_bf16 != nullptr) ? 1 : 0;
-        const XeFitqV4Route route = select_xefitq_v4_route(M, w.hdr, policy, /*is_gemma4_12b=*/false, env);
-        if (route == XeFitqV4Route::DecodeM1) {
-            const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-            rt.launch(kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                      x_bf16, s.d_suh_bf16, scratch.d_a_f16, 1, k_dim, use_suh, h_in_mode);
-            xefitq_v4_launch_decode_m1(rt, kernels, w, scratch.d_a_f16, y_bf16);
-            return;
-        }
-        const bool use_h128_in = (w.h_in == XeFitqV4HMode::H128);
-        if (route == XeFitqV4Route::VerifyXmxM2_16 &&
-            out_n == static_cast<int>(w.hdr.n_pad) && !w.hdr.use_h128_out()) {
-            xefitq_v4_launch_prefill_actq(rt, kernels, x_bf16, s.d_suh_bf16,
-                                          scratch.d_a_i8, scratch.d_sx, M, k_dim, use_h128_in, use_suh);
-            xefitq_v4_launch_verify_m2_16(rt, kernels, w, scratch.d_a_i8, scratch.d_sx, y_bf16, M);
-            return;
-        }
-        auto fp16_fallback = [&]() {
-            xefitq_v4_launch_prefill_fp16_exact(rt, kernels, w, x_bf16, s.d_suh_bf16,
-                                                scratch.d_a_f16, scratch.d_strip, scratch.strip_bytes,
-                                                nullptr, y_bf16, M, out_n, 0, use_suh);
-        };
-        if (route == XeFitqV4Route::ExactFp16) {
-            fp16_fallback();
-            return;
-        }
-        xefitq_v4_launch_prefill_actq(rt, kernels, x_bf16, s.d_suh_bf16,
-                                      scratch.d_a_i8, scratch.d_sx, M, k_dim, use_h128_in, use_suh);
-        xefitq_v4_launch_prefill_linear(rt, kernels, w, scratch.d_a_i8, scratch.d_sx,
-                                        scratch.d_strip, scratch.strip_bytes,
-                                        nullptr, y_bf16, M, out_n, 0,
-                                        policy, /*is_gemma4_12b=*/false, env, fp16_fallback);
+        const XeFitqV4RowScratch row_sc{scratch.d_a_f16, scratch.d_a_i8, scratch.d_sx,
+                                        scratch.d_strip, scratch.strip_bytes, scratch.cap_rows};
+        xefitq_v4_launch_linear_rows_ext(rt, kernels, s.w, x_bf16, s.d_suh_bf16, use_suh,
+                                         y_bf16, M, out_n, /*col_off=*/0, row_sc, policy,
+                                         /*is_gemma4_12b=*/false, env);
     }
 };
 

@@ -408,16 +408,21 @@ inline void xefitq_v4_launch_decode_m1_core(
     if (w.hdr.state_bits == 16u) {
         ze_kernel_handle_t fast_k = nullptr;
         switch (w.hdr.n16) {
-            case 24u: fast_k = k.k_dec_m1_k1p5; break;   case 26u: fast_k = k.k_dec_m1_k1p625; break; case 28u: fast_k = k.k_dec_m1_k1p75; break;
-            case 30u: fast_k = k.k_dec_m1_k1p875; break; case 32u: fast_k = k.k_dec_m1_k2; break;     case 34u: fast_k = k.k_dec_m1_k2p125; break;
-            case 36u: fast_k = k.k_dec_m1_k2p25; break;  case 38u: fast_k = k.k_dec_m1_k2p375; break; case 40u: fast_k = k.k_dec_m1_k2p5; break;
-            case 42u: fast_k = k.k_dec_m1_k2p625; break; case 44u: fast_k = k.k_dec_m1_k2p75; break;  case 46u: fast_k = k.k_dec_m1_k2p875; break;
-            case 48u: fast_k = k.k_dec_m1_k3; break;     case 50u: fast_k = k.k_dec_m1_k3p125; break; case 52u: fast_k = k.k_dec_m1_k3p25; break;
-            case 54u: fast_k = k.k_dec_m1_k3p375; break; case 56u: fast_k = k.k_dec_m1_k3p5; break;   case 58u: fast_k = k.k_dec_m1_k3p625; break;
-            case 60u: fast_k = k.k_dec_m1_k3p75; break;  case 62u: fast_k = k.k_dec_m1_k3p875; break; case 64u: fast_k = k.k_dec_m1_k4; break;
-            case 66u: fast_k = k.k_dec_m1_k4p125; break; case 68u: fast_k = k.k_dec_m1_k4p25; break;  case 70u: fast_k = k.k_dec_m1_k4p375; break;
-            case 72u: fast_k = k.k_dec_m1_k4p5; break;   case 74u: fast_k = k.k_dec_m1_k4p625; break; case 76u: fast_k = k.k_dec_m1_k4p75; break;
-            case 78u: fast_k = k.k_dec_m1_k4p875; break; case 80u: fast_k = k.k_dec_m1_k5; break;     default: break;
+            case 24u: fast_k = k.k_dec_m1_k1p5; break;   case 26u: fast_k = k.k_dec_m1_k1p625; break;
+            case 28u: fast_k = k.k_dec_m1_k1p75; break;  case 30u: fast_k = k.k_dec_m1_k1p875; break;
+            case 32u: fast_k = k.k_dec_m1_k2; break;     case 34u: fast_k = k.k_dec_m1_k2p125; break;
+            case 36u: fast_k = k.k_dec_m1_k2p25; break;  case 38u: fast_k = k.k_dec_m1_k2p375; break;
+            case 40u: fast_k = k.k_dec_m1_k2p5; break;   case 42u: fast_k = k.k_dec_m1_k2p625; break;
+            case 44u: fast_k = k.k_dec_m1_k2p75; break;  case 46u: fast_k = k.k_dec_m1_k2p875; break;
+            case 48u: fast_k = k.k_dec_m1_k3; break;     case 50u: fast_k = k.k_dec_m1_k3p125; break;
+            case 52u: fast_k = k.k_dec_m1_k3p25; break;  case 54u: fast_k = k.k_dec_m1_k3p375; break;
+            case 56u: fast_k = k.k_dec_m1_k3p5; break;   case 58u: fast_k = k.k_dec_m1_k3p625; break;
+            case 60u: fast_k = k.k_dec_m1_k3p75; break;  case 62u: fast_k = k.k_dec_m1_k3p875; break;
+            case 64u: fast_k = k.k_dec_m1_k4; break;     case 66u: fast_k = k.k_dec_m1_k4p125; break;
+            case 68u: fast_k = k.k_dec_m1_k4p25; break;  case 70u: fast_k = k.k_dec_m1_k4p375; break;
+            case 72u: fast_k = k.k_dec_m1_k4p5; break;   case 74u: fast_k = k.k_dec_m1_k4p625; break;
+            case 76u: fast_k = k.k_dec_m1_k4p75; break;  case 78u: fast_k = k.k_dec_m1_k4p875; break;
+            case 80u: fast_k = k.k_dec_m1_k5; break;     default: break;
         }
         if (fast_k != nullptr) {
             l0.launch(fast_k, gx, gy, 1u, 512u, 1u, 1u,
@@ -670,7 +675,8 @@ inline void xefitq_v4_launch_prefill_linear(
     const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
     const float w_scale = kXeFitqV4Scale3600 * eff_g;
 
-    if (route == XeFitqV4Route::DirectRegBatchXmx &&
+    if ((route == XeFitqV4Route::DirectRegBatchXmx ||
+         (route == XeFitqV4Route::VerifyXmxM2_16 && !env.no_batch_xmx)) &&
         xefitq_v4_launch_batch_xmx(l0, k, w, d_a_i8, d_sx_f32, d_res_bf16, d_y_bf16,
                                    m_rows, ldc, col_off, w_scale)) {
         return;
@@ -729,29 +735,34 @@ struct XeFitqV4RowScratch {
 // Dense-equivalent KRQ1 linear: M=1 specialized/Horner decode, M>1 verify/strip/FP16 fallback.
 // When m_rows > sc.max_rows on L2StripS8S8/ExactFp16, hoists strip_s8/strip_f16 outside the
 // row-chunk loop so each N-strip is unpacked exactly once regardless of m_rows.
-inline void xefitq_v4_launch_linear_rows(
+inline void xefitq_v4_launch_linear_rows_ext(
     L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
-    const void* d_x_bf16, void* d_out_bf16, int m_rows, const XeFitqV4RowScratch& sc,
-    Exl3PrefillDtype policy, const XeFitqV4EnvFlags& env) {
+    const void* d_x_bf16, const void* d_suh, int use_suh,
+    void* d_out_bf16, int m_rows, int ldc, int col_off,
+    const XeFitqV4RowScratch& sc, Exl3PrefillDtype policy,
+    bool is_gemma4_12b, const XeFitqV4EnvFlags& env) {
     if (m_rows <= 0) return;
     if (!w.valid() || !sc.d_h16 || !sc.d_a8 || !sc.d_sx || !sc.d_strip) {
         throw std::runtime_error("KroQ linear rows: missing weights or scratch");
     }
-    k.require_loaded("xefitq_v4_launch_linear_rows");
+    k.require_loaded("xefitq_v4_launch_linear_rows_ext");
     const int k_dim = static_cast<int>(w.hdr.k_pad);
     const int n_tot = static_cast<int>(w.hdr.n_pad);
-    const int n_dim = static_cast<int>(w.hdr.n_out);
-    int use_suh = 0;
-    const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
+    const int n_out = static_cast<int>(w.hdr.n_out);
+    const int eff_ldc = (ldc > 0) ? ldc : n_out;
     const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
     const int chunk_rows = xefitq_v4_row_chunk_cap(sc.max_rows);
-    const XeFitqV4Route route = select_xefitq_v4_route(m_rows, w.hdr, policy, /*is_gemma4_12b=*/false, env);
+    const XeFitqV4Route route = select_xefitq_v4_route(m_rows, w.hdr, policy, is_gemma4_12b, env);
 
     if (route == XeFitqV4Route::DecodeM1) {
-        xefitq_v4_launch_decode_m1_fused(l0, k, w, d_x_bf16, d_suh, use_suh, d_out_bf16, sc.d_strip, sc.strip_bytes);
+        void* dst = (col_off > 0)
+            ? static_cast<void*>(static_cast<uint16_t*>(d_out_bf16) + col_off)
+            : d_out_bf16;
+        xefitq_v4_launch_decode_m1_fused(l0, k, w, d_x_bf16, d_suh, use_suh, dst, sc.d_strip, sc.strip_bytes);
         return;
     }
-    if (route == XeFitqV4Route::VerifyXmxM2_16) {
+    if (route == XeFitqV4Route::VerifyXmxM2_16 &&
+        eff_ldc == n_tot && col_off == 0 && !w.hdr.use_h128_out()) {
         xefitq_v4_launch_prefill_actq(l0, k, d_x_bf16, d_suh, sc.d_a8, sc.d_sx, m_rows, k_dim, use_h128, use_suh);
         xefitq_v4_launch_verify_m2_16(l0, k, w, sc.d_a8, sc.d_sx, d_out_bf16, m_rows);
         return;
@@ -760,7 +771,7 @@ inline void xefitq_v4_launch_linear_rows(
         if (m_rows <= chunk_rows) {
             xefitq_v4_launch_prefill_fp16_exact(
                 l0, k, w, d_x_bf16, d_suh, sc.d_h16, sc.d_strip, sc.strip_bytes,
-                /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, n_dim, /*col_off=*/0, use_suh);
+                /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, eff_ldc, col_off, use_suh);
             return;
         }
         if (!k.k_rot_f16 || !k.k_strip_f16 || !k.k_gemm_f16_32x32) {
@@ -784,14 +795,14 @@ inline void xefitq_v4_launch_linear_rows(
             },
             [&](int n_begin, int n_cnt, int r0, int rows) {
                 const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
-                void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(n_dim) * 2u;
+                void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(eff_ldc) * 2u;
                 l0.launch(k.k_rot_f16, static_cast<uint32_t>(rows), 1u, 1u, 128u, 1u, 1u,
                           xr, d_suh, sc.d_h16, rows, k_dim, use_suh, h_in_mode);
                 const uint32_t ggx = static_cast<uint32_t>((n_cnt + 127) / 128);
                 const uint32_t ggy = static_cast<uint32_t>((rows + 255) / 256);
                 l0.launch(k.k_gemm_f16_32x32, ggx, ggy, 1u, 512u, 1u, 1u,
                           sc.d_h16, sc.d_strip, w.d_svh_f16, nullptr, yr,
-                          rows, n_cnt, k_dim, n_begin, n_dim, 0, n_dim, eff_g, apply_h128, 0);
+                          rows, n_cnt, k_dim, n_begin, eff_ldc, col_off, n_out, eff_g, apply_h128, 0);
             });
         return;
     }
@@ -800,12 +811,12 @@ inline void xefitq_v4_launch_linear_rows(
         xefitq_v4_launch_prefill_actq(l0, k, d_x_bf16, d_suh, sc.d_a8, sc.d_sx, m_rows, k_dim, use_h128, use_suh);
         xefitq_v4_launch_prefill_linear(
             l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
-            /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, n_dim, /*col_off=*/0, policy,
-            /*is_gemma4_12b=*/false, env,
+            /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, eff_ldc, col_off, policy,
+            is_gemma4_12b, env,
             [&]() {
                 xefitq_v4_launch_prefill_fp16_exact(
                     l0, k, w, d_x_bf16, d_suh, sc.d_h16, sc.d_strip, sc.strip_bytes,
-                    /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, n_dim, /*col_off=*/0, use_suh);
+                    /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, eff_ldc, col_off, use_suh);
             });
         return;
     }
@@ -823,14 +834,25 @@ inline void xefitq_v4_launch_linear_rows(
         },
         [&](int n_begin, int n_cnt, int r0, int rows) {
             const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
-            void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(n_dim) * 2u;
+            void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(eff_ldc) * 2u;
             xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
             const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
             const uint32_t gy = static_cast<uint32_t>((rows + 255) / 256);
             l0.launch(k.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
                       sc.d_a8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
-                      rows, n_cnt, k_dim, n_begin, n_dim, 0, n_dim, w_scale, apply_h128, 0);
+                      rows, n_cnt, k_dim, n_begin, eff_ldc, col_off, n_out, w_scale, apply_h128, 0);
         });
+}
+
+inline void xefitq_v4_launch_linear_rows(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    const void* d_x_bf16, void* d_out_bf16, int m_rows, const XeFitqV4RowScratch& sc,
+    Exl3PrefillDtype policy, const XeFitqV4EnvFlags& env) {
+    int use_suh = 0;
+    const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
+    xefitq_v4_launch_linear_rows_ext(l0, k, w, d_x_bf16, d_suh, use_suh, d_out_bf16,
+                                     m_rows, /*ldc=*/0, /*col_off=*/0, sc, policy,
+                                     /*is_gemma4_12b=*/false, env);
 }
 
 inline void xefitq_v4_launch_lora_merge(

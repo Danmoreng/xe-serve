@@ -526,12 +526,17 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     }
     if (xefitq_v4_) {
         const size_t max_k = (size_t)std::max({wide, QKV, zx_n_});
-        d_xf_h16_ = dev(R * max_k * sizeof(uint16_t));
-        d_xf_a8_ = dev(R * max_k);
-        d_xf_sx_ = dev(R * sizeof(float));
+        const int vram_row_cap = (l0_.total_vram_bytes_ > 0 && l0_.total_vram_bytes_ <= (16ULL << 30)) ? 1024
+                               : (l0_.total_vram_bytes_ > 0 && l0_.total_vram_bytes_ < (24ULL << 30))  ? 2048
+                               : kMaxChunk;
+        xf_max_rows_ = std::max(1, std::min(static_cast<int>(R), vram_row_cap));
+        const size_t xf_r = static_cast<size_t>(xf_max_rows_);
+        d_xf_h16_ = dev(xf_r * max_k * sizeof(uint16_t));
+        d_xf_a8_ = dev(xf_r * max_k);
+        d_xf_sx_ = dev(xf_r * sizeof(float));
         xf_strip_bytes_ = 1024ULL * max_k * sizeof(uint16_t);
         d_xf_strip_ = dev(xf_strip_bytes_);
-        d_xf_part_ = dev(R * max_k * sizeof(uint16_t));
+        d_xf_part_ = dev(std::min<size_t>(xf_r, 32u) * max_k * sizeof(uint16_t));
     }
     d_logits_ = dev((size_t)V * 4);
     num_lm_wg_ = (V + 1023) / 1024;
@@ -647,40 +652,24 @@ void NemotronHEngine::xefitq_linear_rows(const XeFitqV4Linear& lin, const void* 
     const XeFitqV4Route route = select_xefitq_v4_route(M, lin.hdr, xefitq_prefill_policy_,
                                                        /*is_gemma4_12b=*/false, env);
     if (route == XeFitqV4Route::DecodeM1) {
-        const int h_in_mode = (lin.h_in == XeFitqV4HMode::H128) ? 2 : (lin.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-        l0_.launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                   x_bf16, lin.d_suh_bf16, d_xf_h16_, 1, k_pad, use_suh, h_in_mode);
         void* dst = (col_off > 0) ? static_cast<void*>(static_cast<uint16_t*>(y_bf16) + col_off) : y_bf16;
-        xefitq_v4_launch_decode_m1(l0_, xefitq_kernels_, lin, d_xf_h16_, dst);
+        xefitq_v4_launch_decode_m1_fused(l0_, xefitq_kernels_, lin, x_bf16, lin.d_suh_bf16, use_suh,
+                                         dst, d_xf_strip_, xf_strip_bytes_);
         return;
     }
-    if (route == XeFitqV4Route::ExactFp16) {
-        xefitq_v4_launch_prefill_fp16_exact(
-            l0_, xefitq_kernels_, lin, x_bf16, lin.d_suh_bf16, d_xf_h16_, d_xf_strip_,
-            xf_strip_bytes_, nullptr, y_bf16, M, stride, col_off, use_suh);
+    if (route == XeFitqV4Route::VerifyXmxM2_16 && ((stride != n_pad) || (col_off != 0))) {
+        const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
+        xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, x_bf16, lin.d_suh_bf16, d_xf_a8_, d_xf_sx_,
+                                      M, k_pad, use_h128, use_suh);
+        xefitq_v4_launch_verify_m2_16(l0_, xefitq_kernels_, lin, d_xf_a8_, d_xf_sx_, d_xf_part_, M);
+        l0_.d2d_2d(y_bf16, (size_t)stride * 2, (size_t)col_off * 2,
+                   d_xf_part_, (size_t)n_pad * 2, (size_t)n_pad * 2, (size_t)M);
         return;
     }
-    const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
-    xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, x_bf16, lin.d_suh_bf16, d_xf_a8_, d_xf_sx_,
-                                  M, k_pad, use_h128, use_suh);
-    if (route == XeFitqV4Route::VerifyXmxM2_16) {
-        const bool need_d2d = (stride != n_pad) || (col_off != 0);
-        void* dst = need_d2d ? d_xf_part_ : y_bf16;
-        xefitq_v4_launch_verify_m2_16(l0_, xefitq_kernels_, lin, d_xf_a8_, d_xf_sx_, dst, M);
-        if (need_d2d) {
-            l0_.d2d_2d(y_bf16, (size_t)stride * 2, (size_t)col_off * 2,
-                       d_xf_part_, (size_t)n_pad * 2, (size_t)n_pad * 2, (size_t)M);
-        }
-        return;
-    }
-    xefitq_v4_launch_prefill_linear(
-        l0_, xefitq_kernels_, lin, d_xf_a8_, d_xf_sx_, d_xf_strip_, xf_strip_bytes_,
-        nullptr, y_bf16, M, stride, col_off, xefitq_prefill_policy_, /*is_gemma4_12b=*/false, env,
-        [&]() {
-            xefitq_v4_launch_prefill_fp16_exact(
-                l0_, xefitq_kernels_, lin, x_bf16, lin.d_suh_bf16, d_xf_h16_, d_xf_strip_,
-                xf_strip_bytes_, nullptr, y_bf16, M, stride, col_off, use_suh);
-        });
+    const XeFitqV4RowScratch row_sc{d_xf_h16_, d_xf_a8_, d_xf_sx_, d_xf_strip_, xf_strip_bytes_, xf_max_rows_};
+    xefitq_v4_launch_linear_rows_ext(l0_, xefitq_kernels_, lin, x_bf16, lin.d_suh_bf16, use_suh,
+                                     y_bf16, M, stride, col_off, row_sc, xefitq_prefill_policy_,
+                                     /*is_gemma4_12b=*/false, env);
 }
 
 // One token through every layer. Hidden stream BF16; each mixer writes d_delta_, which the next norm adds.

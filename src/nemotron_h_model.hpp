@@ -206,6 +206,7 @@ private:
     void* d_xf_sx_ = nullptr;
     void* d_xf_strip_ = nullptr;
     size_t xf_strip_bytes_ = 0;
+    int xf_max_rows_ = 0;
     void* d_xf_part_ = nullptr;
     bool prefill_w8a8_ = true;      // prompt int8_had128 rows use native INT8 DPAS unless XE_NO_NH_W8A8_PREFILL is set
     bool prefill_moe_w4a8_ = true;  // routed XeBit4 prompt tiles use W4A8 INT8 DPAS unless XE_NO_NH_MOE_W4A8 is set
