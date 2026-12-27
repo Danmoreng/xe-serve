@@ -3868,12 +3868,30 @@ struct NemoChonkModel::Impl {
 
     void load_xefitq_moe_slabs(SafetensorsStore& st) {
         if (!xefitq || xf_moe_slabs_.empty()) return;
-        if (tp_size() > 1 || eff_ep_size() > 1) {
-            throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slab dispatch is wired for 1 GPU");
+        const int tp_sz = tp_size();
+        const int ep_sz = eff_ep_size();
+        const int ep_rk = eff_ep_rank();
+        if (tp_sz != 1 && tp_sz != 2) {
+            throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slab dispatch supports tp_size 1 or 2");
+        }
+        if (ep_sz != 1 && ep_sz != 2) {
+            throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slab dispatch supports ep_size 1 or 2");
+        }
+        if (ep_rk < 0 || ep_rk >= ep_sz) {
+            throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slab ep_rank out of range");
+        }
+        if (ep_sz > 1 && !opt.ep_peer) {
+            throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slab multi-GPU requires ep_peer coordinator");
         }
         const int E = cfg.num_experts;
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
+        if (L <= 0 || I <= 0 || (L % 256) != 0 || (I % 256) != 0) {
+            throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slabs require L and I multiples of 256");
+        }
+        if (tp_sz > 1 && (L % tp_sz) != 0) {
+            throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slabs require L divisible by tp_size");
+        }
         xf_moe_host_.assign(xf_moe_slabs_.size(), {});
         xf_moe_final_.assign(xf_moe_slabs_.size(), {});
         xf_moe_h_suh_.assign(xf_moe_slabs_.size(), {});
@@ -3885,22 +3903,31 @@ struct NemoChonkModel::Impl {
         xf_moe_d_svh_.assign(xf_moe_slabs_.size(), nullptr);
         xf_moe_d_svh_bytes_.assign(xf_moe_slabs_.size(), 0);
         for (size_t li = 0; li < xf_moe_slabs_.size(); ++li) {
+            const XeFitqMoeExpertShape& shape = xf_moe_slabs_[li].shape;
+            const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
+            const XeFitqMoeEpPlan ep_plan = plan_xefitq_moe_ep(
+                shape, static_cast<uint32_t>(E), ep_rk, ep_sz, /*file_base_offset=*/0ULL,
+                /*expert_stride_bytes=*/0ULL, /*require_zero_pad=*/zero_pad);
+            xf_moe_slabs_[li].layout = ep_plan.layout;
             const XeFitqMoeSlabLayout& lay = xf_moe_slabs_[li].layout;
             if (lay.expert_stride_bytes == 0 || (lay.expert_stride_bytes % 4096ULL) != 0 ||
                 lay.up_off != lay.down_off) {
                 throw std::runtime_error("Fail-closed: NemoChonk KroQ 2-proj slab layout invalid");
             }
+            const int E_loc = static_cast<int>(ep_plan.local_experts);
+            xf_moe_meta_[li].init(shape, static_cast<uint32_t>(E_loc));
             auto& host = xf_moe_host_[li];
             host.assign((size_t)lay.total_slab_bytes(), 0);
             const uint32_t suh_stride = (uint32_t)(L + I);
             const uint32_t svh_stride = (uint32_t)(I + L);
-            xf_moe_final_[li].assign((size_t)E, XeFitqV4SlabExpertMeta{});
-            xf_moe_h_suh_[li].assign((size_t)E * suh_stride, 0);
-            xf_moe_h_svh_[li].assign((size_t)E * svh_stride, 0);
+            xf_moe_final_[li].assign((size_t)E_loc, XeFitqV4SlabExpertMeta{});
+            xf_moe_h_suh_[li].assign((size_t)E_loc * suh_stride, 0);
+            xf_moe_h_svh_[li].assign((size_t)E_loc * svh_stride, 0);
             const uint64_t max_w = std::max(lay.up_off - lay.gate_off, lay.expert_raw_bytes - lay.down_off);
             const uint64_t max_aux = (uint64_t)std::max(L, I) * 2ULL;
-            for (int e = 0; e < E; ++e) {
-                const std::string ep = nc_exl3_expert_base(xf_moe_prefixes_[li], e);
+            for (int le = 0; le < E_loc; ++le) {
+                const int ge = ep_plan.global_expert_id(static_cast<uint32_t>(le));
+                const std::string ep = nc_exl3_expert_base(xf_moe_prefixes_[li], ge);
                 XeFitqV4SlabProjHostPrep w1 = prepare_xefitq_v4_slab_proj_meta(
                     st, ep + "w1", (uint32_t)I, (uint32_t)L, max_w, max_aux);
                 XeFitqV4SlabProjHostPrep w2 = prepare_xefitq_v4_slab_proj_meta(
@@ -3910,7 +3937,7 @@ struct NemoChonkModel::Impl {
                 st.read_tensor(*w2.tv_payload, p2.data());
                 pack_xefitq_moe_expert_payload(
                     lay, p1, {}, p2,
-                    std::span<uint8_t>(host.data() + (size_t)e * (size_t)lay.expert_stride_bytes,
+                    std::span<uint8_t>(host.data() + (size_t)le * (size_t)lay.expert_stride_bytes,
                                        (size_t)lay.expert_stride_bytes));
                 std::vector<uint8_t> suh1(w1.tv_suh->nbytes), suh2(w2.tv_suh->nbytes);
                 st.read_tensor(*w1.tv_suh, suh1.data());
@@ -3919,13 +3946,13 @@ struct NemoChonkModel::Impl {
                 st.read_tensor(*w1.tv_svh, svh1.data());
                 st.read_tensor(*w2.tv_svh, svh2.data());
                 xf_moe_meta_[li].set_expert_meta(
-                    (uint32_t)e, w1.meta.hdr, XeFitqV4Header{}, w2.meta.hdr,
+                    (uint32_t)le, w1.meta.hdr, XeFitqV4Header{}, w2.meta.hdr,
                     suh1, suh2, svh1, {}, svh2);
-                auto& fin = xf_moe_final_[li][(size_t)e];
+                auto& fin = xf_moe_final_[li][(size_t)le];
                 fin.proj[0] = w1.meta;
                 fin.proj[2] = w2.meta;
-                uint16_t* suh_base = xf_moe_h_suh_[li].data() + (size_t)e * suh_stride;
-                uint16_t* svh_base = xf_moe_h_svh_[li].data() + (size_t)e * svh_stride;
+                uint16_t* suh_base = xf_moe_h_suh_[li].data() + (size_t)le * suh_stride;
+                uint16_t* svh_base = xf_moe_h_svh_[li].data() + (size_t)le * svh_stride;
                 finalize_xefitq_v4_slab_proj_host(fin.proj[0], w1.s_row, suh1.data(), suh_base, svh1.data());
                 finalize_xefitq_v4_slab_proj_host(fin.proj[2], w2.s_row, suh2.data(), suh_base + L, svh2.data());
                 std::memcpy(svh_base, svh1.data(), svh1.size() * sizeof(uint16_t));
@@ -3956,7 +3983,12 @@ struct NemoChonkModel::Impl {
                 if (resident) {
                     try { rt->free_device(resident, host.size()); } catch (...) {}
                 }
-                if (!xf_moe_stage_) {
+                if (!xf_moe_stage_ || xf_moe_stage_bytes_ < (size_t)lay.expert_stride_bytes) {
+                    if (xf_moe_stage_) {
+                        rt->free_device(xf_moe_stage_, xf_moe_stage_bytes_);
+                        xf_moe_stage_ = nullptr;
+                        xf_moe_stage_bytes_ = 0;
+                    }
                     xf_moe_stage_bytes_ = (size_t)lay.expert_stride_bytes;
                     xf_moe_stage_ = rt->alloc_device(xf_moe_stage_bytes_, 4096);
                 }
@@ -3966,6 +3998,9 @@ struct NemoChonkModel::Impl {
     }
 
     void run_xefitq_moe(int layer_tag, int M) {
+        if (rt->active_cl_ != rt->cmdlist_) {
+            throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE routing is host-dependent and cannot record a graph");
+        }
         const int li = xf_moe_index(layer_tag);
         if (li < 0 || xf_moe_host_[(size_t)li].empty()) {
             throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slabs missing for this layer");
@@ -3974,6 +4009,8 @@ struct NemoChonkModel::Impl {
         const int I = cfg.expert_hidden_dim;
         const int TK = cfg.num_experts_per_tok;
         const int E = cfg.num_experts;
+        const int ep_sz = eff_ep_size();
+        const int ep_rk = eff_ep_rank();
         const int P = M * TK;
         xf_moe_ensure_scratch(P);
         {
@@ -3982,30 +4019,42 @@ struct NemoChonkModel::Impl {
             rt->sync();
         }
         const XeFitqMoeSlabLayout& lay = xf_moe_slabs_[(size_t)li].layout;
+        const int E_loc = static_cast<int>(lay.num_experts);
         const XeFitqV4RowScratch sc{xf_h16_, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_};
         const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
         const uint32_t suh_stride = (uint32_t)(L + I);
         const uint32_t svh_stride = (uint32_t)(I + L);
-        auto expert_payload = [&](int e) -> uint8_t* {
+        auto local_slot = [&](int e) -> int {
             if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: NemoChonk KroQ expert id outside [0, E)");
+            if (ep_sz > 1 && !dsv41_ep_owns(e, ep_rk, ep_sz)) return -1;
+            const int le = (ep_sz > 1) ? (e / ep_sz) : e;
+            if (le < 0 || le >= E_loc) {
+                throw std::runtime_error("Fail-closed: NemoChonk KroQ local expert slot outside [0, E_loc)");
+            }
+            return le;
+        };
+        auto expert_payload = [&](int le) -> uint8_t* {
+            if (le < 0 || le >= E_loc) {
+                throw std::runtime_error("Fail-closed: NemoChonk KroQ local expert slot outside [0, E_loc)");
+            }
             if (xf_moe_d_payloads_[(size_t)li]) {
                 return static_cast<uint8_t*>(xf_moe_d_payloads_[(size_t)li]) +
-                       (size_t)e * (size_t)lay.expert_stride_bytes;
+                       (size_t)le * (size_t)lay.expert_stride_bytes;
             }
             if (!xf_moe_stage_) throw std::runtime_error("Fail-closed: NemoChonk KroQ host-staged slot missing");
             const uint8_t* src = xefitq_moe_expert_slot_ptr(
                 std::span<const uint8_t>(xf_moe_host_[(size_t)li].data(), xf_moe_host_[(size_t)li].size()),
-                lay, (uint32_t)e);
+                lay, (uint32_t)le);
             L0Runtime::DmaUnwindGuard guard(*rt);
             rt->h2d(xf_moe_stage_, src, (size_t)lay.expert_stride_bytes);
             rt->sync();
             return static_cast<uint8_t*>(xf_moe_stage_);
         };
-        auto bind_proj = [&](XeFitqV4Linear& w, uint8_t* slot, int e, int pj, uint64_t off) {
-            const auto& meta = xf_moe_final_[(size_t)li][(size_t)e];
+        auto bind_proj = [&](XeFitqV4Linear& w, uint8_t* slot, int le, int pj, uint64_t off) {
+            const auto& meta = xf_moe_final_[(size_t)li][(size_t)le];
             if (!meta.populated) throw std::runtime_error("Fail-closed: NemoChonk KroQ expert metadata missing");
-            uint16_t* suh = static_cast<uint16_t*>(xf_moe_d_suh_[(size_t)li]) + (size_t)e * suh_stride;
-            uint16_t* svh = static_cast<uint16_t*>(xf_moe_d_svh_[(size_t)li]) + (size_t)e * svh_stride;
+            uint16_t* suh = static_cast<uint16_t*>(xf_moe_d_suh_[(size_t)li]) + (size_t)le * suh_stride;
+            uint16_t* svh = static_cast<uint16_t*>(xf_moe_d_svh_[(size_t)li]) + (size_t)le * svh_stride;
             void* d_suh = (pj == 0) ? suh : (suh + L);
             void* d_svh = (pj == 0) ? svh : (svh + I);
             bind_xefitq_v4_moe_proj_ptrs(w, slot + off, d_suh, d_svh, meta.proj[pj == 0 ? 0 : 2]);
@@ -4013,11 +4062,12 @@ struct NemoChonkModel::Impl {
 
         if (M == 1) {
             for (int p = 0; p < P; ++p) {
-                const int e = xf_moe_h_ids_[p];
-                uint8_t* slot = expert_payload(e);
+                const int le = local_slot(xf_moe_h_ids_[p]);
+                if (le < 0) continue;
+                uint8_t* slot = expert_payload(le);
                 XeFitqV4Linear w1, w2;
-                bind_proj(w1, slot, e, 0, lay.gate_off);
-                bind_proj(w2, slot, e, 1, lay.down_off);
+                bind_proj(w1, slot, le, 0, lay.gate_off);
+                bind_proj(w2, slot, le, 1, lay.down_off);
                 void* u = s_moe_u; // M=1: every pair reads the same latent row
                 void* h = static_cast<uint16_t*>(s_moe_h) + (size_t)p * (size_t)I;
                 void* y = static_cast<uint16_t*>(s_moe_y) + (size_t)p * (size_t)L;
@@ -4031,18 +4081,19 @@ struct NemoChonkModel::Impl {
             return;
         }
 
-        std::vector<int> counts((size_t)E, 0);
+        std::vector<int> counts((size_t)E_loc, 0);
         for (int p = 0; p < P; ++p) {
-            const int e = xf_moe_h_ids_[p];
-            if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: NemoChonk KroQ expert id outside [0, E)");
-            ++counts[(size_t)e];
+            const int le = local_slot(xf_moe_h_ids_[p]);
+            if (le < 0) continue;
+            ++counts[(size_t)le];
         }
-        for (int e = 0; e < E; ++e) {
-            const int n = counts[(size_t)e];
+        for (int le = 0; le < E_loc; ++le) {
+            const int n = counts[(size_t)le];
             if (n <= 0) continue;
+            const int ge = (ep_sz > 1) ? (le * ep_sz + ep_rk) : le;
             int filled = 0;
             for (int p = 0; p < P; ++p) {
-                if (xf_moe_h_ids_[p] != e) continue;
+                if (xf_moe_h_ids_[p] != ge) continue;
                 xf_moe_h_ptok_[filled++] = p / TK;
             }
             {
@@ -4052,10 +4103,10 @@ struct NemoChonkModel::Impl {
             }
             rt->launch(k_moe_gather_bf16, (uint32_t)n, 1, 1, 256, 1, 1,
                        s_moe_u, xf_moe_ptok_, xf_moe_x_, L);
-            uint8_t* slot = expert_payload(e);
+            uint8_t* slot = expert_payload(le);
             XeFitqV4Linear w1, w2;
-            bind_proj(w1, slot, e, 0, lay.gate_off);
-            bind_proj(w2, slot, e, 1, lay.down_off);
+            bind_proj(w1, slot, le, 0, lay.gate_off);
+            bind_proj(w2, slot, le, 1, lay.down_off);
             xefitq_v4_launch_linear_rows(*rt, xefitq_kernels_, w1, xf_moe_x_, xf_moe_h_, n, sc,
                                          xefitq_prefill_policy_, env);
             const int64_t tot = (int64_t)n * I;
@@ -4066,7 +4117,7 @@ struct NemoChonkModel::Impl {
                                          xefitq_prefill_policy_, env);
             filled = 0;
             for (int p = 0; p < P; ++p) {
-                if (xf_moe_h_ids_[p] != e) continue;
+                if (xf_moe_h_ids_[p] != ge) continue;
                 rt->d2d(static_cast<uint16_t*>(s_moe_y) + (size_t)p * (size_t)L,
                         static_cast<uint16_t*>(xf_moe_y_) + (size_t)filled * (size_t)L,
                         (size_t)L * 2u);
@@ -4175,15 +4226,51 @@ struct NemoChonkModel::Impl {
 
         if (xefitq && !xf_moe_slabs_.empty()) {
             run_xefitq_moe(layer_tag, M);
-            const int do_norm = (ep_sz == 1) ? 1 : 0;
-            rt->launch(k_moe_reduce_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
-                       s_moe_y, s_moe_w, s_moe_ids, moe.latent_norm_w,
-                       s_moe_lat_f32, s_moe_lat_bf16, TK, L, cfg.norm_eps,
-                       ep_rk, ep_sz, do_norm);
-            if (tp_size() > 1) {
-                throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE slab dispatch is wired for 1 GPU");
+            // 5. Weighted reduce over top-k (+ EP-2/TP-2 P2P or Host-USM AllReduce) + latent RMSNorm
+            if (ep_sz == 2 && opt.ep_peer != nullptr && (opt.ep_peer->p2p || tp2_relay_fused()) &&
+                M <= kDsv41EpSmallMaxRows && L <= 1536) {
+                const int slot_f32_stride = (int)(tp_slot_bytes / sizeof(float));
+                tp2_fused(ep_rk, (size_t)M * (size_t)L * sizeof(float), [&](int rk_mode) {
+                    rt->launch(k_tp2_moe_reduce_ar_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                               s_moe_y, s_moe_w, s_moe_ids, moe.latent_norm_w, s_moe_lat_bf16,
+                               tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                               rk_mode, TK, L, slot_f32_stride, cfg.norm_eps);
+                });
+            } else {
+                const int do_norm = (ep_sz == 1) ? 1 : 0;
+                rt->launch(k_moe_reduce_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                           s_moe_y, s_moe_w, s_moe_ids, moe.latent_norm_w,
+                           s_moe_lat_f32, s_moe_lat_bf16, TK, L, cfg.norm_eps,
+                           ep_rk, ep_sz, do_norm);
+                if (ep_sz > 1) {
+                    if (!opt.ep_peer) {
+                        throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE EP/TP allreduce without peer coordinator");
+                    }
+                    ep2_allreduce_latent(M, L, s_moe_lat_f32, moe.latent_norm_w, s_moe_lat_bf16);
+                }
             }
-            run_linear(moe.up_proj, s_moe_lat_bf16, out_routed, M, L, D, 0, false, layer_tag, "moe_up");
+            // 6. Latent up-projection -> [M, D] (+ in --tp 2: fused add + ONE AllReduce unless deferred)
+            if (tp_size() > 1) {
+                const int L_loc = local_lat_k();
+                void* lat_slice = static_cast<uint8_t*>(s_moe_lat_bf16) + (size_t)tp_rank() * (size_t)L_loc * 2;
+                run_linear(moe.up_proj, lat_slice, out_routed, M, L, D, 0, false, layer_tag, "moe_up");
+                if (!defer_ar) {
+                    if (opt.ep_peer != nullptr && opt.ep_peer->p2p && M <= kDsv41EpSmallMaxRows && (D % 8 == 0)) {
+                        ++tp_epoch;
+                        const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
+                        rt->launch(k_tp2_ar_add_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
+                                   out_routed, out_shared, tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
+                                   tp_rank(), M, D, slot_bf16_stride);
+                    } else {
+                        const int64_t tot = (int64_t)M * D;
+                        rt->launch(k_add_bf16, (uint32_t)((((tot + 7) / 8) + 255) / 256), 1, 1, 256, 1, 1,
+                                   out_routed, out_shared, out_routed, tot);
+                        tp2_allreduce_bf16(M, D, out_routed);
+                    }
+                }
+            } else {
+                run_linear(moe.up_proj, s_moe_lat_bf16, out_routed, M, L, D, 0, false, layer_tag, "moe_up");
+            }
             return;
         }
 
@@ -5855,7 +5942,7 @@ struct NemoChonkModel::Impl {
                                 ((!slot_rows && opt.slots <= 1) || can_replay_slots) &&
                                 bb == 0 && be == cfg.num_blocks() &&
                                 M >= 1 && M <= kMaxVerify && (can_replay_slots || start_pos > 0) &&
-                                !tier.active && logits == nullptr && !skip_logits && !is_prefill_chunk &&
+                                !tier.active && !(xefitq && !xf_moe_slabs_.empty()) && logits == nullptr && !skip_logits && !is_prefill_chunk &&
                                 (tp_size() == 1 || (opt.ep_peer != nullptr && opt.ep_peer->p2p)) &&
                                 (opt.tp_size > 1 || opt.ep_size == 1 || opt.ep_rank == 0) &&
                                 dev_pos_buf != nullptr && pos_pinned_host != nullptr && emb_pinned_host != nullptr &&
@@ -9437,7 +9524,8 @@ int NemoChonkModel::mtp_step(int32_t tok, bool from_target_h, int target_h_pos, 
         h_ptr = static_cast<uint8_t*>(d.mtp.recent_h_dev) + (size_t)idx * (size_t)cfg_.dim * 2;
         h_slot = idx;
     }
-    const bool can_replay = nc_env_default_on("XE_NC_GRAPH_REPLAY") && !d.tier.active && opt_.slots <= 1 &&
+    const bool can_replay = nc_env_default_on("XE_NC_GRAPH_REPLAY") && !d.tier.active &&
+                            !(d.xefitq && !d.xf_moe_slabs_.empty()) && opt_.slots <= 1 &&
                             logits == nullptr && kv_pos >= 0 &&
                             (opt_.tp_size > 1 || opt_.ep_size == 1 || opt_.ep_rank == 0) &&
                             (opt_.tp_size == 1 || (opt_.ep_peer != nullptr && opt_.ep_peer->p2p)) &&
@@ -9511,7 +9599,8 @@ bool NemoChonkModel::mtp_step_topk(int32_t tok, bool from_target_h, int target_h
         h_ptr = static_cast<uint8_t*>(d.mtp.recent_h_dev) + (size_t)idx * (size_t)cfg_.dim * 2;
         h_slot = idx;
     }
-    const bool can_replay = nc_env_default_on("XE_NC_GRAPH_REPLAY") && !d.tier.active && opt_.slots <= 1 &&
+    const bool can_replay = nc_env_default_on("XE_NC_GRAPH_REPLAY") && !d.tier.active &&
+                            !(d.xefitq && !d.xf_moe_slabs_.empty()) && opt_.slots <= 1 &&
                             kv_pos >= 0 &&
                             (opt_.tp_size > 1 || opt_.ep_size == 1 || opt_.ep_rank == 0) &&
                             (opt_.tp_size == 1 || (opt_.ep_peer != nullptr && opt_.ep_peer->p2p)) &&

@@ -33,6 +33,7 @@ struct XeFitqV4ShardSpec {
     XeFitqV4ShardAxis axis = XeFitqV4ShardAxis::None;
     int rank = 0;
     int world = 1;
+    uint32_t align_override = 0; // Optional stricter alignment (must be a multiple of base axis align).
 };
 
 struct XeFitqV4SlicePlan {
@@ -79,7 +80,11 @@ inline bool plan_xefitq_v4_shard_slice(const XeFitqV4Header& hdr, const XeFitqV4
     }
 
     if (shard.axis == XeFitqV4ShardAxis::RowN) {
-        const uint32_t align = hdr.use_h128_out() ? 128u : 16u;
+        const uint32_t base_align = hdr.use_h128_out() ? 128u : 16u;
+        const uint32_t align = (shard.align_override != 0u) ? shard.align_override : base_align;
+        if (align < base_align || (align % base_align) != 0u) {
+            return fail("XeFITQ RowN shard: align_override invalid for header tile alignment");
+        }
         if ((hdr.n_pad % align) != 0u) return fail("XeFITQ RowN shard: n_pad not divisible by row tile alignment");
         const uint32_t total_blocks = hdr.n_pad / align;
         if (total_blocks < static_cast<uint32_t>(shard.world)) {
@@ -94,7 +99,12 @@ inline bool plan_xefitq_v4_shard_slice(const XeFitqV4Header& hdr, const XeFitqV4
         out.row_count = blk_cnt * align;
         out.local_k_tiles = out.full_k_tiles;
     } else {
-        const uint32_t align = 256u;
+        const uint32_t base_align = 256u;
+        const uint32_t align = (shard.align_override != 0u) ? shard.align_override : base_align;
+        if (align < base_align || (align % base_align) != 0u) {
+            return fail("XeFITQ ColK shard: align_override invalid for 256-col tile alignment");
+        }
+        if ((hdr.k_pad % align) != 0u) return fail("XeFITQ ColK shard: k_pad not divisible by col tile alignment");
         const uint32_t total_tiles = hdr.k_pad / align;
         if (total_tiles < static_cast<uint32_t>(shard.world)) {
             return fail("XeFITQ ColK shard: fewer 256-col tiles than TP ranks");
@@ -254,7 +264,8 @@ struct XeFitqV4SlabProjHostPrep {
 inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
     const SafetensorsStore& st, const std::string& prefix,
     uint32_t expect_n, uint32_t expect_k, uint64_t max_w_bytes, uint64_t max_aux_bytes,
-    XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
+    XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16,
+    const XeFitqV4ShardSpec& shard = {}) {
     const std::string hdr_key = find_kroq_linear_header_key(st, prefix);
     if (hdr_key.empty()) {
         throw std::runtime_error("KroQ slab: missing header tensor for '" + prefix + "'");
@@ -272,13 +283,13 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
     if (!parse_xefitq_v4_header(raw_hdr, parsed, &err)) {
         throw std::runtime_error("KroQ slab: invalid header '" + hdr_key + "': " + err);
     }
-    if (parsed.n_pad != expect_n || parsed.k_pad != expect_k ||
+    XeFitqV4SlicePlan plan{};
+    if (!plan_xefitq_v4_shard_slice(parsed, shard, plan, &err)) {
+        throw std::runtime_error("KroQ slab: slice plan error for '" + prefix + "': " + err);
+    }
+    if (plan.row_count != expect_n || plan.col_count != expect_k ||
         parsed.n_out > parsed.n_pad || parsed.k_in > parsed.k_pad) {
         throw std::runtime_error("KroQ slab: header shape mismatch for '" + prefix + "'");
-    }
-    XeFitqV4SlicePlan plan{};
-    if (!plan_xefitq_v4_shard_slice(parsed, {}, plan, &err)) {
-        throw std::runtime_error("KroQ slab: slice plan error for '" + prefix + "': " + err);
     }
 
     std::string payload_key;
@@ -292,7 +303,7 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
         throw std::runtime_error("KroQ slab: missing payload tensor for '" + prefix + "'");
     }
     const TensorView& tv_payload = st.get(payload_key);
-    if (tv_payload.nbytes != parsed.payload_bytes() || tv_payload.nbytes > max_w_bytes) {
+    if (tv_payload.nbytes != parsed.payload_bytes() || plan.local_payload_bytes > max_w_bytes) {
         throw std::runtime_error("KroQ slab: payload byte size mismatch/overflow for '" + payload_key + "'");
     }
 
@@ -316,7 +327,10 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
     const size_t expect_suh_bytes = fp16_suh
         ? (static_cast<size_t>(parsed.k_pad) * sizeof(uint16_t))
         : (static_cast<size_t>(parsed.k_pad) / 8u);
-    if (tv_suh.nbytes != expect_suh_bytes || tv_suh.nbytes > max_aux_bytes) {
+    const size_t local_suh_bytes = fp16_suh
+        ? (static_cast<size_t>(plan.col_count) * sizeof(uint16_t))
+        : (static_cast<size_t>(plan.col_count) / 8u);
+    if (tv_suh.nbytes != expect_suh_bytes || local_suh_bytes > max_aux_bytes) {
         throw std::runtime_error("KroQ slab: suh byte size mismatch/overflow for '" + suh_key + "'");
     }
 
@@ -337,9 +351,13 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
             throw std::runtime_error("KroQ slab: s_row dtype/size mismatch for '" + sr_key + "'");
         }
         const size_t sr_elems = tv_sr.nbytes / sizeof(float);
-        prep.s_row.assign(parsed.n_pad, 1.0f);
-        st.read_tensor(tv_sr, prep.s_row.data());
-        for (size_t r = sr_elems; r < parsed.n_pad; ++r) prep.s_row[r] = 1.0f;
+        std::vector<float> full_sr(sr_elems);
+        st.read_tensor(tv_sr, full_sr.data());
+        prep.s_row.assign(plan.row_count, 1.0f);
+        for (uint32_t r = 0; r < plan.row_count; ++r) {
+            const uint32_t gr = plan.row_begin + r;
+            if (gr < sr_elems) prep.s_row[r] = full_sr[gr];
+        }
     }
 
     float raw_g_scale = 1.0f;
@@ -356,11 +374,17 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
     }
 
     prep.meta.hdr = parsed;
+    prep.meta.hdr.n_pad = plan.row_count;
+    prep.meta.hdr.k_pad = plan.col_count;
+    prep.meta.hdr.n_out = std::min(parsed.n_out, plan.row_count);
+    prep.meta.hdr.k_in = std::min(parsed.k_in, plan.col_count);
+    prep.meta.hdr.n_tiles = static_cast<uint32_t>(
+        (static_cast<uint64_t>(plan.row_count) * plan.col_count) / kXeFitqV4TileLen);
     prep.meta.slice = plan;
-    prep.meta.payload_bytes = tv_payload.nbytes;
-    prep.meta.suh_bytes = tv_suh.nbytes;
-    prep.meta.suh_bf16_bytes = static_cast<size_t>(parsed.k_pad) * sizeof(uint16_t);
-    prep.meta.svh_bytes = tv_svh.nbytes;
+    prep.meta.payload_bytes = plan.local_payload_bytes;
+    prep.meta.suh_bytes = local_suh_bytes;
+    prep.meta.suh_bf16_bytes = static_cast<size_t>(plan.col_count) * sizeof(uint16_t);
+    prep.meta.svh_bytes = static_cast<size_t>(plan.row_count) * sizeof(uint16_t);
     prep.meta.raw_g_scale = raw_g_scale;
     prep.meta.g_scale = raw_g_scale;
     prep.meta.scales_folded_into_svh = false;

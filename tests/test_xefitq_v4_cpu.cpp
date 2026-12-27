@@ -1758,6 +1758,334 @@ void test_qwen4_nemochonk_kroq_slab_dequant_parity() {
     }
 }
 
+void test_kroq_multigpu_slab_sharding_and_allreduce_parity() {
+    auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
+    auto relu2 = [](float v) {
+        const float r = std::max(0.0f, v);
+        return r * r;
+    };
+
+    // 1. NemoChonk 2-proj EP=2 (and TP=2 EP-sharded): odd E=5 -> r0:{0,2,4}, r1:{1,3}, 4 KiB stride.
+    {
+        const uint32_t E = 5u, H = 256u, I = 256u, n16 = 48u;
+        const XeFitqMoeExpertShape shape{H, I, n16, true, false, 2u};
+        const auto lay1 = validate_odirect_slab(shape, E, 0u, 0u, /*require_zero_pad=*/false);
+        const auto ep0 = plan_xefitq_moe_ep(shape, E, 0, 2, 0u, 0u, /*require_zero_pad=*/false);
+        const auto ep1 = plan_xefitq_moe_ep(shape, E, 1, 2, 0u, 0u, /*require_zero_pad=*/false);
+        check(ep0.local_experts == 3u && ep1.local_experts == 2u, "NemoChonk EP=2 odd E=5 counts");
+        check((ep0.layout.expert_stride_bytes % 4096ULL) == 0ULL &&
+              (ep1.layout.expert_stride_bytes % 4096ULL) == 0ULL, "NemoChonk EP=2 4 KiB stride");
+        for (int ge = 0; ge < (int)E; ++ge) {
+            const bool o0 = ep0.owns(ge), o1 = ep1.owns(ge);
+            check(o0 != o1, "NemoChonk EP=2 disjoint ownership");
+            const auto& ep = o0 ? ep0 : ep1;
+            const int le = ep.local_expert_id(ge);
+            check(le == ge / 2 && ep.global_expert_id((uint32_t)le) == ge, "NemoChonk EP=2 dense local map");
+        }
+        const auto hdr_w1 = make_parsed_kroq_header(I, H, n16, false);
+        const auto hdr_w2 = make_parsed_kroq_header(H, I, n16, false);
+        std::vector<uint8_t> suh_h(H / 8u, 0xA5u), suh_i(I / 8u, 0x5Au);
+        std::vector<uint16_t> svh_i(I, xefitq_v4_f32_to_fp16_rne(1.0f));
+        std::vector<uint16_t> svh_h(H, xefitq_v4_f32_to_fp16_rne(1.0f));
+        std::vector<uint8_t> slab1((size_t)lay1.total_slab_bytes(), 0);
+        std::vector<uint8_t> slab_r0((size_t)ep0.layout.total_slab_bytes(), 0);
+        std::vector<uint8_t> slab_r1((size_t)ep1.layout.total_slab_bytes(), 0);
+        for (uint32_t ge = 0; ge < E; ++ge) {
+            std::vector<uint8_t> w1, w2;
+            fill_kroq_payload(w1, I, H, n16, (uint16_t)(0x1000u + ge * 0x111u));
+            fill_kroq_payload(w2, H, I, n16, (uint16_t)(0x2000u + ge * 0x111u));
+            pack_xefitq_moe_expert_payload(
+                lay1, w1, {}, w2,
+                std::span<uint8_t>(slab1.data() + (size_t)ge * (size_t)lay1.expert_stride_bytes,
+                                   (size_t)lay1.expert_stride_bytes));
+            const auto& ep = ep0.owns((int)ge) ? ep0 : ep1;
+            auto& dst = ep0.owns((int)ge) ? slab_r0 : slab_r1;
+            const uint32_t le = (uint32_t)ep.local_expert_id((int)ge);
+            pack_xefitq_moe_expert_payload(
+                ep.layout, w1, {}, w2,
+                std::span<uint8_t>(dst.data() + (size_t)le * (size_t)ep.layout.expert_stride_bytes,
+                                   (size_t)ep.layout.expert_stride_bytes));
+        }
+        auto eval_2proj = [&](std::span<const uint8_t> slab, const XeFitqMoeSlabLayout& lay,
+                              uint32_t slot_e, const std::vector<float>& x, std::vector<float>& out) {
+            std::vector<float> work_h(H), work_i(I), h(I);
+            const auto p1 = xefitq_moe_proj_payload(slab, lay, slot_e, XeFitqMoeProj::GateOrW1);
+            const auto p2 = xefitq_moe_proj_payload(slab, lay, slot_e, XeFitqMoeProj::DownOrW2);
+            check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                      p1, hdr_w1, x, work_h, suh_h, {}, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                      svh_i, {}, I, 1.0f, true, h),
+                  "NemoChonk EP=2 w1 dequant");
+            for (float& v : h) v = relu2(v);
+            check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                      p2, hdr_w2, h, work_i, suh_i, {}, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                      svh_h, {}, H, 1.0f, true, out),
+                  "NemoChonk EP=2 w2 dequant");
+        };
+        // Two tokens: tok0 hits mixed {0, 3}, tok1 hits even-only {2, 4} (rank 1 owns 0 experts for tok1).
+        const int tok_e[2][2] = {{0, 3}, {2, 4}};
+        const float tok_w[2][2] = {{0.65f, 0.35f}, {0.4f, 0.6f}};
+        for (int t = 0; t < 2; ++t) {
+            std::vector<float> x(H), ref(H, 0.0f), p0(H, 0.0f), p1(H, 0.0f), tmp(H);
+            for (size_t k = 0; k < H; ++k) x[k] = 0.01f * float(((k + t * 7) % 19) - 9);
+            for (int j = 0; j < 2; ++j) {
+                const int ge = tok_e[t][j];
+                eval_2proj(slab1, lay1, (uint32_t)ge, x, tmp);
+                for (size_t d = 0; d < H; ++d) ref[d] += tok_w[t][j] * tmp[d];
+                if (ep0.owns(ge)) {
+                    eval_2proj(slab_r0, ep0.layout, (uint32_t)ep0.local_expert_id(ge), x, tmp);
+                    for (size_t d = 0; d < H; ++d) p0[d] += tok_w[t][j] * tmp[d];
+                } else {
+                    eval_2proj(slab_r1, ep1.layout, (uint32_t)ep1.local_expert_id(ge), x, tmp);
+                    for (size_t d = 0; d < H; ++d) p1[d] += tok_w[t][j] * tmp[d];
+                }
+            }
+            float max_abs = 0.0f;
+            for (size_t d = 0; d < H; ++d) max_abs = std::max(max_abs, std::fabs((p0[d] + p1[d]) - ref[d]));
+            check(max_abs == 0.0f, "NemoChonk EP=2 allreduce exact parity vs 1-rank");
+        }
+    }
+
+    // 2. Qwen4 3-proj EP=2: odd E=5, 4 KiB stride, dequant + weighted reduce + allreduce parity.
+    {
+        const uint32_t E = 5u, H = 256u, I = 256u, n16 = 64u;
+        const XeFitqMoeExpertShape shape{H, I, n16, false, true, 3u};
+        const auto lay1 = validate_odirect_slab(shape, E, 0u, 0u, /*require_zero_pad=*/false);
+        const auto ep0 = plan_xefitq_moe_ep(shape, E, 0, 2, 0u, 0u, /*require_zero_pad=*/false);
+        const auto ep1 = plan_xefitq_moe_ep(shape, E, 1, 2, 0u, 0u, /*require_zero_pad=*/false);
+        const auto hdr_g = make_parsed_kroq_header(I, H, n16, true);
+        const auto hdr_u = make_parsed_kroq_header(I, H, n16, true);
+        const auto hdr_d = make_parsed_kroq_header(H, I, n16, true);
+        std::vector<uint16_t> suh_h(H, xefitq_v4_f32_to_fp16_rne(1.0f));
+        std::vector<uint16_t> suh_i(I, xefitq_v4_f32_to_fp16_rne(1.0f));
+        std::vector<uint16_t> svh_i(I, xefitq_v4_f32_to_fp16_rne(1.0f));
+        std::vector<uint16_t> svh_h(H, xefitq_v4_f32_to_fp16_rne(1.0f));
+        std::vector<uint8_t> slab1((size_t)lay1.total_slab_bytes(), 0);
+        std::vector<uint8_t> slab_r0((size_t)ep0.layout.total_slab_bytes(), 0);
+        std::vector<uint8_t> slab_r1((size_t)ep1.layout.total_slab_bytes(), 0);
+        for (uint32_t ge = 0; ge < E; ++ge) {
+            std::vector<uint8_t> g, u, d;
+            fill_kroq_payload(g, I, H, n16, (uint16_t)(0x3000u + ge * 0x55u));
+            fill_kroq_payload(u, I, H, n16, (uint16_t)(0x4000u + ge * 0x55u));
+            fill_kroq_payload(d, H, I, n16, (uint16_t)(0x5000u + ge * 0x55u));
+            pack_xefitq_moe_expert_payload(
+                lay1, g, u, d,
+                std::span<uint8_t>(slab1.data() + (size_t)ge * (size_t)lay1.expert_stride_bytes,
+                                   (size_t)lay1.expert_stride_bytes));
+            const auto& ep = ep0.owns((int)ge) ? ep0 : ep1;
+            auto& dst = ep0.owns((int)ge) ? slab_r0 : slab_r1;
+            const uint32_t le = (uint32_t)ep.local_expert_id((int)ge);
+            pack_xefitq_moe_expert_payload(
+                ep.layout, g, u, d,
+                std::span<uint8_t>(dst.data() + (size_t)le * (size_t)ep.layout.expert_stride_bytes,
+                                   (size_t)ep.layout.expert_stride_bytes));
+        }
+        auto eval_3proj = [&](std::span<const uint8_t> slab, const XeFitqMoeSlabLayout& lay,
+                              uint32_t slot_e, const std::vector<float>& x, std::vector<float>& out) {
+            std::vector<float> wh(H), wi(I), g(I), u(I), act(I);
+            check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                      xefitq_moe_proj_payload(slab, lay, slot_e, XeFitqMoeProj::GateOrW1),
+                      hdr_g, x, wh, {}, suh_h, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                      svh_i, {}, I, 1.0f, true, g), "Qwen4 EP=2 gate dequant");
+            check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                      xefitq_moe_proj_payload(slab, lay, slot_e, XeFitqMoeProj::Up),
+                      hdr_u, x, wh, {}, suh_h, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                      svh_i, {}, I, 1.0f, true, u), "Qwen4 EP=2 up dequant");
+            for (size_t i = 0; i < I; ++i) act[i] = silu(g[i]) * u[i];
+            check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                      xefitq_moe_proj_payload(slab, lay, slot_e, XeFitqMoeProj::DownOrW2),
+                      hdr_d, act, wi, {}, suh_i, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                      svh_h, {}, H, 1.0f, true, out), "Qwen4 EP=2 down dequant");
+        };
+        std::vector<float> x(H), ref(H, 0.0f), p0(H, 0.0f), p1(H, 0.0f), tmp(H);
+        for (size_t k = 0; k < H; ++k) x[k] = 0.01f * float((k % 15) - 7);
+        const int picked[2] = {1, 4};
+        const float wts[2] = {0.3f, 0.7f};
+        for (int j = 0; j < 2; ++j) {
+            const int ge = picked[j];
+            eval_3proj(slab1, lay1, (uint32_t)ge, x, tmp);
+            for (size_t d = 0; d < H; ++d) ref[d] += wts[j] * tmp[d];
+            if (ep0.owns(ge)) {
+                eval_3proj(slab_r0, ep0.layout, (uint32_t)ep0.local_expert_id(ge), x, tmp);
+                for (size_t d = 0; d < H; ++d) p0[d] += wts[j] * tmp[d];
+            } else {
+                eval_3proj(slab_r1, ep1.layout, (uint32_t)ep1.local_expert_id(ge), x, tmp);
+                for (size_t d = 0; d < H; ++d) p1[d] += wts[j] * tmp[d];
+            }
+        }
+        float max_abs = 0.0f;
+        for (size_t d = 0; d < H; ++d) max_abs = std::max(max_abs, std::fabs((p0[d] + p1[d]) - ref[d]));
+        check(max_abs == 0.0f, "Qwen4 EP=2 allreduce exact parity vs 1-rank");
+    }
+
+    // 3. Qwen4 3-proj TP=2 (RowN gate/up + ColK down with align_override=256):
+    //    test both even I=512 (256+256) and uneven 256-aligned I=768 (512+256).
+    for (uint32_t I_full : {512u, 768u}) {
+        const uint32_t H = 256u, n16 = 64u;
+        const bool fp16_suh = (I_full == 512u);
+        const XeFitqMoeExpertShape full_shape{H, I_full, n16, !fp16_suh, true, 3u};
+        const auto lay_full = validate_odirect_slab(full_shape, 1u, 0u, 0u, /*require_zero_pad=*/false);
+        const auto hdr_g_full = make_parsed_kroq_header(I_full, H, n16, fp16_suh);
+        const auto hdr_u_full = make_parsed_kroq_header(I_full, H, n16, fp16_suh);
+        const auto hdr_d_full = make_parsed_kroq_header(H, I_full, n16, fp16_suh);
+
+        std::vector<uint8_t> g_full, u_full, d_full;
+        fill_kroq_payload(g_full, I_full, H, n16, 0x1234u);
+        fill_kroq_payload(u_full, I_full, H, n16, 0x2345u);
+        fill_kroq_payload(d_full, H, I_full, n16, 0x3456u);
+        std::vector<uint8_t> slab_full((size_t)lay_full.total_slab_bytes(), 0);
+        pack_xefitq_moe_expert_payload(lay_full, g_full, u_full, d_full, slab_full);
+
+        std::vector<uint8_t> suh_h_bits, suh_i_bits;
+        std::vector<uint16_t> suh_h_f16, suh_i_f16;
+        if (fp16_suh) {
+            suh_h_f16.resize(H);
+            suh_i_f16.resize(I_full);
+            for (uint32_t k = 0; k < H; ++k) suh_h_f16[k] = xefitq_v4_f32_to_fp16_rne((k & 1u) ? -1.0f : 1.0f);
+            for (uint32_t k = 0; k < I_full; ++k) suh_i_f16[k] = xefitq_v4_f32_to_fp16_rne((k % 3u) ? 1.0f : -1.0f);
+        } else {
+            suh_h_bits.assign(H / 8u, 0xA5u);
+            suh_i_bits.assign(I_full / 8u, 0x5Au);
+        }
+        std::vector<uint16_t> svh_g_full(I_full), svh_u_full(I_full), svh_d_full(H);
+        std::vector<float> srow_g_full(I_full), srow_u_full(I_full), srow_d_full(H);
+        for (uint32_t r = 0; r < I_full; ++r) {
+            svh_g_full[r] = xefitq_v4_f32_to_fp16_rne(0.75f + 0.001f * float(r % 13u));
+            svh_u_full[r] = xefitq_v4_f32_to_fp16_rne(0.85f + 0.001f * float(r % 11u));
+            srow_g_full[r] = 1.0f + 0.01f * float(r % 5u);
+            srow_u_full[r] = 1.0f + 0.01f * float(r % 7u);
+        }
+        for (uint32_t r = 0; r < H; ++r) {
+            svh_d_full[r] = xefitq_v4_f32_to_fp16_rne(0.9f + 0.001f * float(r % 9u));
+            srow_d_full[r] = 1.0f + 0.01f * float(r % 3u);
+        }
+
+        std::vector<float> x(H), ref_g(I_full), ref_u(I_full), ref_act(I_full), ref_out(H), wh(H), wi(I_full);
+        for (uint32_t k = 0; k < H; ++k) x[k] = 0.01f * float((k % 17u) - 8);
+        check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                  xefitq_moe_proj_payload(slab_full, lay_full, 0u, XeFitqMoeProj::GateOrW1),
+                  hdr_g_full, x, wh, suh_h_bits, suh_h_f16, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                  svh_g_full, srow_g_full, I_full, 1.0f, true, ref_g), "Qwen4 TP=2 full gate");
+        check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                  xefitq_moe_proj_payload(slab_full, lay_full, 0u, XeFitqMoeProj::Up),
+                  hdr_u_full, x, wh, suh_h_bits, suh_h_f16, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                  svh_u_full, srow_u_full, I_full, 1.0f, true, ref_u), "Qwen4 TP=2 full up");
+        for (uint32_t i = 0; i < I_full; ++i) ref_act[i] = silu(ref_g[i]) * ref_u[i];
+        check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                  xefitq_moe_proj_payload(slab_full, lay_full, 0u, XeFitqMoeProj::DownOrW2),
+                  hdr_d_full, ref_act, wi, suh_i_bits, suh_i_f16, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                  svh_d_full, srow_d_full, H, 1.0f, true, ref_out), "Qwen4 TP=2 full down");
+
+        std::vector<float> ar_sum(H, 0.0f);
+        uint32_t covered = 0;
+        for (int rk = 0; rk < 2; ++rk) {
+            const auto tp = plan_xefitq_moe_tp_3proj(full_shape, 1u, rk, 2, 0u, 0u, /*require_zero_pad=*/false);
+            check((tp.layout.expert_stride_bytes % 4096ULL) == 0ULL, "Qwen4 TP=2 4 KiB stride");
+            check(tp.inter_begin == covered, "Qwen4 TP=2 contiguous inter slice");
+            covered += tp.local_inter;
+            if (I_full == 768u) {
+                check(tp.local_inter == (rk == 0 ? 512u : 256u), "Qwen4 TP=2 I=768 splits 512+256");
+            }
+            XeFitqV4SlicePlan pg_plan{}, pu_plan{}, pd_plan{};
+            std::string serr;
+            check(plan_xefitq_v4_shard_slice(hdr_g_full, {XeFitqV4ShardAxis::RowN, rk, 2, 256u}, pg_plan, &serr),
+                  "Qwen4 TP=2 gate RowN 256-aligned slice");
+            check(plan_xefitq_v4_shard_slice(hdr_u_full, {XeFitqV4ShardAxis::RowN, rk, 2, 256u}, pu_plan, &serr),
+                  "Qwen4 TP=2 up RowN 256-aligned slice");
+            check(plan_xefitq_v4_shard_slice(hdr_d_full, {XeFitqV4ShardAxis::ColK, rk, 2, 256u}, pd_plan, &serr),
+                  "Qwen4 TP=2 down ColK 256-aligned slice");
+            check(pg_plan.row_begin == tp.inter_begin && pg_plan.row_count == tp.local_inter &&
+                  pu_plan.row_begin == tp.inter_begin && pu_plan.row_count == tp.local_inter &&
+                  pd_plan.col_begin == tp.inter_begin && pd_plan.col_count == tp.local_inter,
+                  "Qwen4 TP=2 RowN gate/up and ColK down slice lockstep");
+
+            std::vector<uint8_t> g_loc(pg_plan.local_payload_bytes), u_loc(pu_plan.local_payload_bytes),
+                d_loc(pd_plan.local_payload_bytes);
+            auto slice_bytes = [](const std::vector<uint8_t>& full, const XeFitqV4SlicePlan& pl,
+                                  std::vector<uint8_t>& loc) {
+                return slice_xefitq_v4_payload_host(
+                    std::span<const uint16_t>(reinterpret_cast<const uint16_t*>(full.data()), full.size() / 2u),
+                    pl, std::span<uint16_t>(reinterpret_cast<uint16_t*>(loc.data()), loc.size() / 2u));
+            };
+            check(slice_bytes(g_full, pg_plan, g_loc) && slice_bytes(u_full, pu_plan, u_loc) &&
+                  slice_bytes(d_full, pd_plan, d_loc), "Qwen4 TP=2 payload slices succeed");
+
+            std::vector<uint8_t> slab_rk((size_t)tp.layout.total_slab_bytes(), 0);
+            pack_xefitq_moe_expert_payload(tp.layout, g_loc, u_loc, d_loc, slab_rk);
+
+            const auto hdr_g_loc = make_parsed_kroq_header(tp.local_inter, H, n16, fp16_suh);
+            const auto hdr_u_loc = make_parsed_kroq_header(tp.local_inter, H, n16, fp16_suh);
+            const auto hdr_d_loc = make_parsed_kroq_header(H, tp.local_inter, n16, fp16_suh);
+            std::vector<uint16_t> svh_g_loc(svh_g_full.begin() + tp.inter_begin,
+                                              svh_g_full.begin() + tp.inter_begin + tp.local_inter);
+            std::vector<uint16_t> svh_u_loc(svh_u_full.begin() + tp.inter_begin,
+                                              svh_u_full.begin() + tp.inter_begin + tp.local_inter);
+            std::vector<float> srow_g_loc(srow_g_full.begin() + tp.inter_begin,
+                                          srow_g_full.begin() + tp.inter_begin + tp.local_inter);
+            std::vector<float> srow_u_loc(srow_u_full.begin() + tp.inter_begin,
+                                          srow_u_full.begin() + tp.inter_begin + tp.local_inter);
+            std::vector<uint8_t> suh_i_loc_bits;
+            std::vector<uint16_t> suh_i_loc_f16;
+            if (fp16_suh) {
+                suh_i_loc_f16.assign(suh_i_f16.begin() + tp.inter_begin,
+                                     suh_i_f16.begin() + tp.inter_begin + tp.local_inter);
+            } else {
+                suh_i_loc_bits.assign(suh_i_bits.begin() + tp.inter_begin / 8u,
+                                      suh_i_bits.begin() + (tp.inter_begin + tp.local_inter) / 8u);
+            }
+            std::vector<float> lg(tp.local_inter), lu(tp.local_inter), lact(tp.local_inter),
+                lout(H), wi_loc(tp.local_inter);
+            check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                      xefitq_moe_proj_payload(slab_rk, tp.layout, 0u, XeFitqMoeProj::GateOrW1),
+                      hdr_g_loc, x, wh, suh_h_bits, suh_h_f16, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                      svh_g_loc, srow_g_loc, tp.local_inter, 1.0f, true, lg), "Qwen4 TP=2 local gate");
+            check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                      xefitq_moe_proj_payload(slab_rk, tp.layout, 0u, XeFitqMoeProj::Up),
+                      hdr_u_loc, x, wh, suh_h_bits, suh_h_f16, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                      svh_u_loc, srow_u_loc, tp.local_inter, 1.0f, true, lu), "Qwen4 TP=2 local up");
+            for (uint32_t i = 0; i < tp.local_inter; ++i) lact[i] = silu(lg[i]) * lu[i];
+            check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                      xefitq_moe_proj_payload(slab_rk, tp.layout, 0u, XeFitqMoeProj::DownOrW2),
+                      hdr_d_loc, lact, wi_loc, suh_i_loc_bits, suh_i_loc_f16, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+                      svh_d_full, srow_d_full, H, 1.0f, true, lout), "Qwen4 TP=2 local down");
+            for (uint32_t d = 0; d < H; ++d) ar_sum[d] += lout[d];
+        }
+        check(covered == I_full, "Qwen4 TP=2 covers full intermediate dim");
+        float max_abs = 0.0f, max_ref = 0.0f;
+        for (uint32_t d = 0; d < H; ++d) {
+            max_abs = std::max(max_abs, std::fabs(ar_sum[d] - ref_out[d]));
+            max_ref = std::max(max_ref, std::fabs(ref_out[d]));
+        }
+        if (!(max_abs <= 1e-4f * std::max(1.0f, max_ref))) {
+            std::fprintf(stderr, "  TP=2 I=%u: max_abs=%g max_ref=%g\n", I_full, max_abs, max_ref);
+        }
+        check(max_abs <= 1e-4f * std::max(1.0f, max_ref), "Qwen4 TP=2 allreduce parity vs 1-rank");
+    }
+
+    // 4. Fail-closed guards for unsupported/unaligned multi-GPU geometries.
+    {
+        const XeFitqMoeExpertShape s3{256u, 512u, 64u, false, true, 3u};
+        const XeFitqMoeExpertShape s2{256u, 256u, 48u, true, false, 2u};
+        check(throws_any([&] { (void)plan_xefitq_moe_ep(s3, 4u, 0, 3); }), "EP rejects ep_size=3");
+        check(throws_any([&] { (void)plan_xefitq_moe_ep(s3, 4u, 2, 2); }), "EP rejects ep_rank=2");
+        check(throws_any([&] { (void)plan_xefitq_moe_ep(s3, 1u, 1, 2); }), "EP rejects 0-expert rank");
+        check(throws_any([&] { (void)plan_xefitq_moe_tp_3proj({256u, 640u, 64u, false, true, 3u}, 2u, 0, 2); }),
+              "TP 3-proj rejects I=640");
+        check(throws_any([&] { (void)plan_xefitq_moe_tp_3proj({256u, 256u, 64u, false, true, 3u}, 2u, 0, 2); }),
+              "TP 3-proj rejects I=256 tp=2");
+        check(throws_any([&] { (void)plan_xefitq_moe_tp_3proj({256u, 384u, 64u, false, true, 3u}, 2u, 0, 2); }),
+              "TP 3-proj rejects I=384");
+        check(throws_any([&] { (void)plan_xefitq_moe_tp_3proj({384u, 512u, 64u, false, true, 3u}, 2u, 0, 2); }),
+              "TP 3-proj rejects H=384");
+        check(throws_any([&] { (void)plan_xefitq_moe_tp_3proj(s2, 2u, 0, 2); }),
+              "TP 3-proj rejects 2-proj NemoChonk shape");
+        const auto h512 = make_parsed_kroq_header(512u, 256u, 64u, true);
+        XeFitqV4SlicePlan bad_pl{};
+        std::string bad_err;
+        check(!plan_xefitq_v4_shard_slice(h512, {XeFitqV4ShardAxis::RowN, 0, 2, 192u}, bad_pl, &bad_err),
+              "shard slice rejects non-multiple align_override=192");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1780,6 +2108,7 @@ int main(int argc, char** argv) {
     test_slm_and_specialized_n16_horner_parity();
     test_kroq_v4p1_acceptance_and_moe_slabs();
     test_qwen4_nemochonk_kroq_slab_dequant_parity();
+    test_kroq_multigpu_slab_sharding_and_allreduce_parity();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

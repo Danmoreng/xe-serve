@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "dsv41_ep.hpp"
 #include "host_pin_budget.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "xefitq_v4_format.hpp"
@@ -148,6 +149,116 @@ inline XeFitqMoeSlabLayout validate_odirect_slab(
     out.down_off = gate_b + up_b;
     out.host_region_bytes = zero_pad ? stride : static_cast<uint64_t>(moe_row_region_bytes(raw_b));
     out.zero_pad_odirect = zero_pad && (stride == raw_b);
+    return out;
+}
+
+// Fail-closed EP shard plan for KroQ 2-proj (NemoChonk) and 3-proj (Qwen4/GLM/DS) MoE 4 KiB slabs.
+// Reuses interleaved ownership (global_e % ep_size == ep_rank) and dense local indexing (global_e / ep_size).
+struct XeFitqMoeEpPlan {
+    int ep_rank = 0;
+    int ep_size = 1;
+    uint32_t total_experts = 0;
+    uint32_t local_experts = 0;
+    XeFitqMoeSlabLayout layout{};
+
+    bool owns(int global_e) const noexcept {
+        return (ep_size == 1) ? (global_e >= 0 && uint32_t(global_e) < total_experts)
+                              : dsv41_ep_owns(global_e, ep_rank, ep_size);
+    }
+    int local_expert_id(int global_e) const noexcept {
+        if (global_e < 0 || uint32_t(global_e) >= total_experts) return -1;
+        if (ep_size == 1) return global_e;
+        return dsv41_ep_owns(global_e, ep_rank, ep_size) ? (global_e / ep_size) : -1;
+    }
+    int global_expert_id(uint32_t local_e) const {
+        if (local_e >= local_experts) throw std::out_of_range("XeFitqMoeEpPlan: local_e out of range");
+        return (ep_size == 1) ? static_cast<int>(local_e) : (static_cast<int>(local_e) * ep_size + ep_rank);
+    }
+};
+
+inline XeFitqMoeEpPlan plan_xefitq_moe_ep(
+    const XeFitqMoeExpertShape& shape, uint32_t total_experts, int ep_rank, int ep_size,
+    uint64_t file_base_offset = 0, uint64_t expert_stride_bytes = 0, bool require_zero_pad = true) {
+    if (ep_size != 1 && ep_size != 2) {
+        throw std::invalid_argument("XeFITQ MoE EP slab: ep_size must be 1 or 2");
+    }
+    if (ep_rank < 0 || ep_rank >= ep_size) {
+        throw std::invalid_argument("XeFITQ MoE EP slab: ep_rank out of range");
+    }
+    if (total_experts == 0) {
+        throw std::invalid_argument("XeFITQ MoE EP slab: total_experts must be > 0");
+    }
+    const int e_loc = (ep_size == 1) ? static_cast<int>(total_experts)
+                                     : dsv41_ep_local_count(static_cast<int>(total_experts), ep_rank, ep_size);
+    if (e_loc <= 0) {
+        throw std::runtime_error("XeFITQ MoE EP slab: rank owns 0 experts");
+    }
+    XeFitqMoeEpPlan out;
+    out.ep_rank = ep_rank;
+    out.ep_size = ep_size;
+    out.total_experts = total_experts;
+    out.local_experts = static_cast<uint32_t>(e_loc);
+    out.layout = validate_odirect_slab(shape, out.local_experts, file_base_offset, expert_stride_bytes,
+                                       require_zero_pad);
+    return out;
+}
+
+// Fail-closed TP shard plan for KroQ 3-proj (gate/up RowN + down ColK) MoE 4 KiB slabs.
+// Enforces 256-col/row trellis-tile alignment on the split intermediate dim so RowN (16/128) and ColK (256)
+// agree identically across gate, up, and down projections.
+struct XeFitqMoeTpProjPlan {
+    int tp_rank = 0;
+    int tp_size = 1;
+    uint32_t full_hidden = 0;
+    uint32_t full_inter = 0;
+    uint32_t inter_begin = 0;
+    uint32_t local_inter = 0;
+    XeFitqMoeExpertShape local_shape{};
+    XeFitqMoeSlabLayout layout{};
+    bool sharded = false;
+};
+
+inline XeFitqMoeTpProjPlan plan_xefitq_moe_tp_3proj(
+    const XeFitqMoeExpertShape& full_shape, uint32_t num_experts, int tp_rank, int tp_size,
+    uint64_t file_base_offset = 0, uint64_t expert_stride_bytes = 0, bool require_zero_pad = false) {
+    if (full_shape.n_proj != 3u) {
+        throw std::invalid_argument("XeFITQ MoE TP 3-proj slab: requires n_proj == 3 (use EP for 2-proj)");
+    }
+    if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size) {
+        throw std::invalid_argument("XeFITQ MoE TP 3-proj slab: tp_rank/tp_size out of range");
+    }
+    if (full_shape.hidden_size == 0 || full_shape.moe_inter == 0 ||
+        (full_shape.hidden_size % 256u) != 0 || (full_shape.moe_inter % 256u) != 0) {
+        throw std::invalid_argument("XeFITQ MoE TP 3-proj slab: hidden_size and moe_inter must be multiples of 256");
+    }
+    XeFitqMoeTpProjPlan out;
+    out.tp_rank = tp_rank;
+    out.tp_size = tp_size;
+    out.full_hidden = full_shape.hidden_size;
+    out.full_inter = full_shape.moe_inter;
+    if (tp_size == 1) {
+        out.inter_begin = 0;
+        out.local_inter = full_shape.moe_inter;
+        out.local_shape = full_shape;
+        out.sharded = false;
+    } else {
+        const uint32_t total_blocks = full_shape.moe_inter / 256u;
+        if (total_blocks < static_cast<uint32_t>(tp_size)) {
+            throw std::runtime_error("XeFITQ MoE TP 3-proj slab: fewer 256-aligned intermediate blocks than TP ranks");
+        }
+        const uint32_t base = total_blocks / static_cast<uint32_t>(tp_size);
+        const uint32_t rem = total_blocks % static_cast<uint32_t>(tp_size);
+        const uint32_t r = static_cast<uint32_t>(tp_rank);
+        const uint32_t blk_begin = r * base + std::min(r, rem);
+        const uint32_t blk_cnt = base + (r < rem ? 1u : 0u);
+        out.inter_begin = blk_begin * 256u;
+        out.local_inter = blk_cnt * 256u;
+        out.local_shape = full_shape;
+        out.local_shape.moe_inter = out.local_inter;
+        out.sharded = true;
+    }
+    out.layout = validate_odirect_slab(out.local_shape, num_experts, file_base_offset, expert_stride_bytes,
+                                       require_zero_pad);
     return out;
 }
 
