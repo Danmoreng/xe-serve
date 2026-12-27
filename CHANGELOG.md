@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **NemoChonk Nano packed Pixtral.** RAM residency keeps 6-bit EXL3 tower projections packed and can prefetch the next layer. The GPU reconstructs the original BF16 weights before the existing GEMM. Set `XE_NC_VISION_EXL3=0` to expand at load time or `1` to also keep weights packed in VRAM. Rebuild `nemochonk_vision` for packed execution.
 - **Low-latency computer-use (CUA) vision & RIL pipeline for Qwen4 (`kernels/qwen4_vision.cl`, `kernels/build_all.sh`, `src/qwen4_vision.{hpp,cpp}`, `src/qwen4_spatial_patch_cache.hpp`, `src/frame_ingest.hpp`, `src/structured_output.{hpp,cpp}`, `src/http_server.{hpp,cpp}`, `src/main.cpp`, `tests/test_qwen4_cua_vision_cpu.cpp`):**
   - **2D-block XMX ViT GEMM (`vis_gemm_bf16_bias_2d`, bit-identical `ndiff = 0` vs `vis_gemm_bf16_bias`, `2.42x` faster: `563 -> 214 ms` on `1x` Arc Pro B70), 128-query zero-SLM `vis_sdpa_xmx_q128_bf16` (`928 -> 540 ms`), and GPU `vis_rgb_to_patches_bf16` patchify (`ndiff = 0` vs CPU, `15.83 -> 0.10 ms`):** full `1920x1088` Qwen4 ViT drops ~2x (`~1,000 -> ~490 ms` on real `qwen4_vision.safetensors`). Rollbacks: `XE_VISION_NO_GEMM2D=1`, `XE_VISION_CPU_PATCHIFY=1`, `XE_VISION_LEGACY_ATTN=1`.
   - **Per-stage vision timing instrumentation (`Qwen4VisionTiming`, `X-Xe-Vision-Ms`, `timings.vision_*`, `XE_VISION_PROFILE=1`):** exposes `decode_ms`, `resize_ms`, `diff_ms`, `patchify_ms`, `vit_ms`, `vision_tokens`, and `vision_dirty_tokens` across Qwen4 serve paths.
