@@ -215,6 +215,7 @@ struct NcStepOutput {
     std::array<std::vector<float>, 2> full;
     float min_p = 0.0f, temperature = 1.0f, top_p = 1.0f;
     int top_k = 0;
+    bool keep_full = false;  // a tool grammar masks these rows: certification of the unmasked row is not enough
     int shared = 0, draft_rows = 0, fallbacks = 0;
 
     template<class Read>
@@ -226,7 +227,8 @@ struct NcStepOutput {
         for (auto& v : full) v.clear();
         for (int i = 0; i <= drafts; ++i) {
             rows[i] = batch[first + i];
-            if ((min_p > 0.0f || top_k > 0) && !nc_row_certified(rows[i], min_p, temperature, top_k)) {
+            if (keep_full ||
+                ((min_p > 0.0f || top_k > 0) && !nc_row_certified(rows[i], min_p, temperature, top_k))) {
                 read((int)first + i, full[i]);
                 ++fallbacks;
             }

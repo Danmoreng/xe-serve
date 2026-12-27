@@ -8947,7 +8947,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         return topk_row_is_exact(row);
     };
     const bool share_min_p = gpu_topk_eligible && sp.top_k == 0 && sp.min_p > 0.0f &&
-                             pipe.num_stages() == 1 && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
+                             (pipe.num_stages() == 1 || pipe.tp2()) && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
     // Unmasked nucleus masses do not certify a masked distribution.
     const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget && !(tools && want_mtp) &&
                              xe2::Sampler::nucleus_from_topk_ok(sp) && sp.min_p == 0.0f;
@@ -8955,17 +8955,18 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                                                : (gpu_nucleus || (!do_sample && !io.thinking_budget)));
     if (shares_steps) turn->start_writing();
     bool shared_round = false;  // this round computes its token together with other requests
+    NemoChonkSlotPool::StepOutput step_output;
     auto start_round = [&] {
-        // A shared step can discard the full logits once its unmasked top-k is
-        // certified. Hold our own slot during verification, retaining MTP.
-        if (tool_tail && shares_steps) {
+        // Inside a tool call the grammar masks the target rows, so a shared step keeps their full logits.
+        // Without compact sampling the call needs its own steps.
+        if (tool_tail && shares_steps && !gpu_topk_eligible) {
             turn->stop_writing();
             shares_steps = shared_round = false;
         }
         if (shares_steps) shared_round = !turn->alone();
         else if (turn) turn->yield();
+        step_output.keep_full = tools && tools->active();
     };
-    NemoChonkSlotPool::StepOutput step_output;
     if (gpu_topk_eligible) {
         step_output.top_k = sp.top_k;
         step_output.min_p = sp.min_p;
@@ -8990,6 +8991,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (gpu_nucleus && shared_has_picked) {
             shared_has_picked = false;
             return shared_picked;
+        }
+        if (tools && tools->active()) {
+            if (certify_target(shared_rows[0])) return pick_shared(shared_rows[0]);
+            auto& full = step_output.full[0];
+            if (full.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
+            tools->mask(full.data(), vocab, eos_ids);
+            ++tool_full;
+            return sampler.sample_one(full.data(), vocab, sp);
         }
         if (!step_output.full[0].empty()) return sampler.sample_one(step_output.full[0].data(), vocab, sp);
         return pick_shared(shared_rows[0]);
@@ -9419,7 +9428,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             start_round();
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
-            if (tool_tail) {
+            if (tool_tail && !shared_round) {
                 // Reacquire the slot through yield() above before reading full target logits.
                 pipe.forward({(int32_t)tok}, pos, &logits);
                 kv_tokens.push_back(prev);

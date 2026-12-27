@@ -384,6 +384,13 @@ static void test_draft_policy() {
     right.capture(batch, 2, 1, read);
     CHECK(right.full[0].empty() && right.full[1] == std::vector<float>{3.f});
     CHECK((reads == std::vector<int>{2, 3, 3}));
+    // Inside a tool call the grammar masks the rows later: certified rows keep their full logits too.
+    right.keep_full = true;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0] == std::vector<float>{2.f} && right.full[1] == std::vector<float>{3.f});
+    right.keep_full = false;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0].empty());
 
     // T=2 admits -8.5 below the GPU gather margin of 8, even with Min-P .005.
     batch[0].count = 1;

@@ -4952,6 +4952,18 @@ std::vector<int32_t> Tokenizer::encode_chat_with_prefix(
         }
     }
 
+    // NemoChonk renders the tools and model settings after the system prompt, right before the first user turn. They
+    // are the same for every conversation of a client, so they belong to the shareable prefix.
+    if (prefix_matches_spans &&
+        (model_family == "nemochonk" || model_family == "nemochonk_text" ||
+         model_family == "mistral5" || model_family == "mistral_large5") &&
+        messages[prefix_msg_count].role == "user" &&
+        std::none_of(messages.begin(), messages.begin() + (ptrdiff_t)prefix_msg_count,
+                     [](const ChatMessage& m) { return m.role == "user"; })) {
+        for (size_t i = head_spans.size(); i < spans.size() && !(spans[i].scaffold && spans[i].text == "[INST]"); ++i)
+            head_spans.push_back(spans[i]);
+    }
+
     size_t approx_bytes = 0;
     for (const auto& s : spans) approx_bytes += s.text.size() + (size_t)std::max(0, s.direct_count) * 4;
     std::vector<int32_t> out;
