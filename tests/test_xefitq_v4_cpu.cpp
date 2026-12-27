@@ -5,7 +5,7 @@
 #include "prefill_precision.hpp"
 #include "safetensors.hpp"
 #include "sha256.hpp"
-#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_moe_dispatch.hpp"
 #include "xefitq_v4_format.hpp"
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_lora.hpp"

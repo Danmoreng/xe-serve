@@ -95,52 +95,6 @@ inline void xefitq_v4_for_each_strip_rows(
     }
 }
 
-// Sprint K4-A: GPU-Driven Zero-Sync Grouped MoE KroQ (XeFITQ v4.1) ABI
-inline constexpr uint32_t kXeFitqMoeFlagIsB18 = (1u << 0), kXeFitqMoeFlagShareGuSuh = (1u << 7);
-inline constexpr uint32_t kXeFitqMoeFlagHInShift = 1u, kXeFitqMoeFlagHOutShift = 3u, kXeFitqMoeFlagUseSuhShift = 5u;
-
-// Exact 64-byte ABI matching kernels/xefitq_v4_moe.cl::XeFitqV4MoeExpertDevMeta.
-struct XeFitqV4MoeExpertDevMeta {
-    uint32_t gate_off = 0, up_off = 0, down_off = 0;
-    uint32_t gate_n16 = 0, gate_mask16 = 0, up_n16 = 0, up_mask16 = 0, down_n16 = 0, down_mask16 = 0;
-    uint32_t gate_flags = 0, up_flags = 0, down_flags = 0;
-    float gate_g = 1.0f, up_g = 1.0f, down_g = 1.0f;
-    uint32_t pad = 0;
-};
-static_assert(sizeof(XeFitqV4MoeExpertDevMeta) == 64, "XeFitqV4MoeExpertDevMeta must match 64-byte OpenCL ABI");
-
-inline uint32_t pack_xefitq_v4_moe_proj_flags(
-    const XeFitqV4Header& hdr, XeFitqV4HMode h_in, XeFitqV4HMode h_out,
-    uint32_t use_suh, bool share_gu_suh = false) noexcept {
-    const uint32_t hi = (h_in == XeFitqV4HMode::H128) ? 2u : (h_in == XeFitqV4HMode::H16 ? 1u : 0u);
-    const uint32_t ho = (h_out == XeFitqV4HMode::H128) ? 2u : (h_out == XeFitqV4HMode::H16 ? 1u : 0u);
-    return (hdr.state_bits == 18u ? kXeFitqMoeFlagIsB18 : 0u) | ((hi & 3u) << kXeFitqMoeFlagHInShift) |
-           ((ho & 3u) << kXeFitqMoeFlagHOutShift) | ((use_suh & 3u) << kXeFitqMoeFlagUseSuhShift) |
-           (share_gu_suh ? kXeFitqMoeFlagShareGuSuh : 0u);
-}
-
-inline XeFitqV4MoeExpertDevMeta make_xefitq_v4_moe_dev_meta(
-    uint64_t gate_off, uint64_t up_off, uint64_t down_off,
-    const XeFitqV4Header& gate_hdr, const XeFitqV4Header& up_hdr, const XeFitqV4Header& down_hdr,
-    XeFitqV4HMode gate_hin, XeFitqV4HMode gate_hout, uint32_t gate_use_suh, float gate_g,
-    XeFitqV4HMode up_hin, XeFitqV4HMode up_hout, uint32_t up_use_suh, float up_g,
-    XeFitqV4HMode down_hin, XeFitqV4HMode down_hout, uint32_t down_use_suh, float down_g,
-    bool share_gu_suh) {
-    if (gate_off > UINT32_MAX || up_off > UINT32_MAX || down_off > UINT32_MAX) {
-        throw std::overflow_error("XeFitqV4MoeExpertDevMeta: per-expert projection offset exceeds uint32_t");
-    }
-    const bool eff_share = share_gu_suh && (gate_hin == up_hin) && (gate_use_suh == up_use_suh);
-    XeFitqV4MoeExpertDevMeta m{};
-    m.gate_off = static_cast<uint32_t>(gate_off); m.up_off = static_cast<uint32_t>(up_off); m.down_off = static_cast<uint32_t>(down_off);
-    m.gate_n16 = gate_hdr.n16; m.gate_mask16 = gate_hdr.mask16; m.up_n16 = up_hdr.n16; m.up_mask16 = up_hdr.mask16;
-    m.down_n16 = down_hdr.n16; m.down_mask16 = down_hdr.mask16;
-    m.gate_flags = pack_xefitq_v4_moe_proj_flags(gate_hdr, gate_hin, gate_hout, gate_use_suh, eff_share);
-    m.up_flags   = pack_xefitq_v4_moe_proj_flags(up_hdr, up_hin, up_hout, up_use_suh, false);
-    m.down_flags = pack_xefitq_v4_moe_proj_flags(down_hdr, down_hin, down_hout, down_use_suh, false);
-    m.gate_g = gate_g; m.up_g = up_g; m.down_g = down_g; m.pad = 0u;
-    return m;
-}
-
 #ifndef XE_SAFETENSORS_CPU_ONLY
 
 struct XeFitqV4Kernels {
@@ -866,45 +820,6 @@ inline void xefitq_v4_launch_lora_merge(
     l0.launch(k.k_lora_merge, gx, static_cast<uint32_t>(m_rows), 1u, 128u, 1u, 1u,
               d_base_bf16, d_b_mat, d_h_lora, d_svh_f16, d_out_bf16,
               m_rows, n_dim, rank, lora_scale, h_mode);
-}
-
-inline void xefitq_v4_launch_moe_grouped_m1_gateup_silu(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_slab, const void* d_exp_meta,
-    const void* d_suh_all, const void* d_svh_all, const void* d_topk_ids, const void* d_x_bf16,
-    void* d_exp_act, uint64_t expert_stride_bytes, uint32_t suh_stride, uint32_t svh_stride,
-    int H, int I_local, int P, int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
-    if (P <= 0 || I_local <= 0 || H <= 0) return;
-    if (!k.k_moe_grouped_m1_gateup_silu) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_gateup_silu");
-    l0.launch(k.k_moe_grouped_m1_gateup_silu, static_cast<uint32_t>((I_local + 127) / 128), static_cast<uint32_t>(P), 1u, 512u, 1u, 1u,
-              d_slab, d_exp_meta, d_suh_all, d_svh_all, d_topk_ids, d_x_bf16, d_exp_act,
-              static_cast<unsigned long>(expert_stride_bytes), suh_stride, svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size);
-}
-
-inline void xefitq_v4_launch_moe_grouped_m1_down(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_slab, const void* d_exp_meta,
-    const void* d_suh_all, const void* d_svh_all, const void* d_topk_ids, const void* d_exp_act,
-    void* d_exp_out, uint64_t expert_stride_bytes, uint32_t suh_stride, uint32_t svh_stride,
-    int H, int I_local, int P, int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
-    if (P <= 0 || I_local <= 0 || H <= 0) return;
-    if (!k.k_moe_grouped_m1_down) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_down");
-    l0.launch(k.k_moe_grouped_m1_down, static_cast<uint32_t>((H + 127) / 128), static_cast<uint32_t>(P), 1u, 512u, 1u, 1u,
-              d_slab, d_exp_meta, d_suh_all, d_svh_all, d_topk_ids, d_exp_act, d_exp_out,
-              static_cast<unsigned long>(expert_stride_bytes), suh_stride, svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size);
-}
-
-inline void xefitq_v4_launch_moe_repack_silu_mul(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_gate, const void* d_up, void* d_act, int n_rows, int I_local) {
-    if (n_rows <= 0 || I_local <= 0) return;
-    if (!k.k_moe_repack_silu_mul) throw std::runtime_error("missing xefitq_v4_moe_repack_silu_mul");
-    l0.launch(k.k_moe_repack_silu_mul, static_cast<uint32_t>((I_local + 2047) / 2048), static_cast<uint32_t>(n_rows), 1u, 256u, 1u, 1u,
-              d_gate, d_up, d_act, I_local);
-}
-
-inline void xefitq_v4_launch_moe_scatter_rows(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_src, void* d_dst, const void* d_dst_idx, int n_rows, int H) {
-    if (n_rows <= 0 || H <= 0) return;
-    if (!k.k_moe_scatter_rows) throw std::runtime_error("missing xefitq_v4_moe_scatter_rows");
-    l0.launch(k.k_moe_scatter_rows, static_cast<uint32_t>(n_rows), 1u, 1u, 256u, 1u, 1u, d_src, d_dst, d_dst_idx, H);
 }
 
 #endif // XE_SAFETENSORS_CPU_ONLY

@@ -13,7 +13,7 @@
 //   ZE_AFFINITY_MASK=1 flock -x /tmp/xe-gpu1.lock /tmp/test_xefitq_v4_moe_gpu kernels
 
 #include "../src/l0_runtime.hpp"
-#include "../src/xefitq_v4_dispatch.hpp"
+#include "../src/xefitq_v4_moe_dispatch.hpp"
 #include "../src/xefitq_v4_format.hpp"
 
 #include <algorithm>

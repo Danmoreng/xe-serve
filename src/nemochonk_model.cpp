@@ -13,7 +13,7 @@
 #include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
-#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_moe_dispatch.hpp"
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_moe_slab.hpp"
 

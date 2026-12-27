@@ -15,7 +15,7 @@
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_exl3_bcs_coalesce.hpp"
 #include "qwen4_exl3_mtp.hpp"
-#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_moe_dispatch.hpp"
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_moe_slab.hpp"
 #include <algorithm>
