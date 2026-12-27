@@ -798,7 +798,8 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         inspect_quant_obj(cfg.at("text_config").at("quantization_config"));
     }
     const hwpolicy::Engine eng = hwpolicy::engine_from_model_type(m.model_type);
-    if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
+    if (hwpolicy::is_kroq_quant_metadata(quant, quant_fmt)) m.format = hwpolicy::ModelFormat::Kroq;
+    else if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
     else if (quant == "fp8") m.format = hwpolicy::ModelFormat::Fp8;
     else if (quant == "mxfp4") m.format = hwpolicy::ModelFormat::Mxfp4;
     else if (quant == "nvfp4" || quant_fmt.find("nvfp4") != std::string::npos ||
@@ -808,6 +809,8 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
              (quant == "compressed-tensors" &&
               (quant_fmt.find("int") != std::string::npos || quant_fmt.find("pack-quantized") != std::string::npos))) {
         m.format = hwpolicy::ModelFormat::Int4;
+    } else if (hwpolicy::dir_has_kroq_safetensors_header(dir)) {
+        m.format = hwpolicy::ModelFormat::Kroq;
     } else if (eng == hwpolicy::Engine::Qwen4Moe) {
         m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
     } else if (eng == hwpolicy::Engine::MuseGlimmer && quant.empty() && quant_algo.empty()) {
@@ -823,6 +826,7 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
                              eng == hwpolicy::Engine::GlmFlash || eng == hwpolicy::Engine::NemoChonk);
     m.moe = moe_engine || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
 
+    ec.clear();
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
     }

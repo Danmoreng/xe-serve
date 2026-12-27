@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+// Pure-CPU test suite for Sprint K4-C: KroQ multi-GPU PP/TP/EP planning,
+// KRQ1/KRZ1 pp_census byte accounting, 4 KiB O_DIRECT EP=4 slabs,
+// hardware_doctor KroQ format detection, and 1F PP micro-batch concurrency schedules.
+
+#include "format_isa_policy.hpp"
+#include "hardware_doctor.hpp"
+#include "xefitq_v4_multigpu_plan.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace xe2;
+
+static int g_checks = 0;
+static int g_failed = 0;
+
+#define CHECK(cond, ...) do { \
+    ++g_checks; \
+    if (!(cond)) { \
+        ++g_failed; \
+        std::printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+        std::printf(__VA_ARGS__); \
+        std::printf("\n"); \
+    } \
+} while (0)
+
+template <class Fn>
+static bool throws_any(Fn&& fn) {
+    try { fn(); return false; } catch (...) { return true; }
+}
+
+static bool approx(double a, double b, double tol = 1e-9) {
+    return std::fabs(a - b) <= tol;
+}
+
+static void test_kroq_byte_estimator_and_census() {
+    // 1. Exact linear projection byte accounting (payload + FP16 svh + BF16 suh; s_row/g_scale fold on host).
+    const auto lin = kroq_linear_vram_bytes(2048u, 2048u, 64u, false);
+    const uint64_t tiles = (2048ULL * 2048ULL) / 256ULL;
+    CHECK(lin.payload_bytes == tiles * 128ULL, "KRQ1 4bpw 2048x2048 payload exact");
+    CHECK(lin.svh_bytes == 4096ULL, "FP16 svh bytes = 2*N");
+    CHECK(lin.suh_bf16_bytes == 4096ULL, "BF16 suh bytes = 2*K");
+    CHECK(lin.total_bytes() == tiles * 128ULL + 8192ULL, "total linear bytes exact");
+
+    // H_128_out pads N=2000 up to 2048 (vs 2000 for Identity).
+    const auto lin_h128 = kroq_linear_vram_bytes(2000u, 2048u, 64u, true);
+    CHECK(lin_h128.payload_bytes == lin.payload_bytes, "H_128_out pads N=2000 -> 2048");
+    CHECK(throws_any([&] { (void)kroq_linear_vram_bytes(0u, 256u, 64u); }), "rejects n_out=0");
+    CHECK(throws_any([&] { (void)kroq_linear_vram_bytes(256u, 256u, 20u); }), "rejects bpw_n16<24");
+
+    // 2. Zipf tied lm_head bytes include payload + row_scale + bit1 suh + nibble tier + prefix + inv_perm.
+    const uint64_t zipf = kroq_zipf_lmhead_vram_bytes(128256u, 4096u, 8u, 48u, true, false, false, 64u);
+    CHECK(zipf > (128256ULL * 4096ULL * 48ULL) / 128ULL, "Zipf includes tables + inv_perm");
+    const uint64_t zipf_off = kroq_zipf_lmhead_vram_bytes(128256u, 4096u, 8u, 48u, true, true, false, 64u);
+    CHECK(zipf_off == zipf + pp_census_align64(128256ULL * 2ULL), "row_offset adds 2*V aligned bytes");
+
+    // 3. pp_census_from_tensor_infos KroQ detection & byte rules (model.language_model.layers.).
+    std::vector<PPCensusTensor> info;
+    for (int l = 0; l < 4; ++l) {
+        const std::string p = "model.language_model.layers." + std::to_string(l);
+        info.push_back({p + ".self_attn.q_proj.kroq_v1.header", 48ULL, {12}});
+        info.push_back({p + ".self_attn.q_proj.kroq_v1.stream", 1048576ULL, {524288}});
+        info.push_back({p + ".self_attn.q_proj.kroq_v1.suh_bit1", 256ULL, {256}});   // -> 4096 B BF16
+        info.push_back({p + ".self_attn.q_proj.kroq_v1.svh", 4096ULL, {2048}});
+        info.push_back({p + ".self_attn.q_proj.kroq_v1.s_row", 8192ULL, {2048}});   // folded -> 0 B
+        info.push_back({p + ".self_attn.q_proj.kroq_v1.g_scale", 4ULL, {1}});       // folded -> 0 B
+        info.push_back({p + ".mlp.experts.0.gate_proj.kroq_v1.header", 48ULL, {12}});
+        info.push_back({p + ".mlp.experts.0.gate_proj.kroq_v1.stream", 524288ULL, {262144}});
+    }
+    // Tied Zipf embed_tokens (KRZ1) routed to back_extra with host-built inv_perm.
+    info.push_back({"model.language_model.embed_tokens.kroq_v1_zipf.header", 48ULL, {12}});
+    info.push_back({"model.language_model.embed_tokens.kroq_v1_zipf.payload_all", 16777216ULL, {8388608}});
+    info.push_back({"model.language_model.embed_tokens.kroq_v1_zipf.row_scale", 2048ULL, {1024}});
+    info.push_back({"model.language_model.embed_tokens.kroq_v1_zipf.suh_bit1", 256ULL, {256}});
+    info.push_back({"model.language_model.embed_tokens.kroq_v1_zipf.tier_bpw_n16", 16ULL, {8}});
+    info.push_back({"model.language_model.embed_tokens.kroq_v1_zipf.tier_offsets", 36ULL, {9}});
+
+    const PPCensus c = pp_census_from_tensor_infos(info, false, false, false);
+    CHECK(c.layer_bytes.size() == 4u, "KroQ census finds 4 layers");
+    const uint64_t exp_dense = 1048576ULL + 4096ULL + 4096ULL;
+    const uint64_t exp_moe = 524288ULL;
+    CHECK(c.layer_bytes[0] == exp_dense + exp_moe, "KroQ census drops header/s_row/g_scale & expands suh_bit1 16x");
+    CHECK(c.expert_bytes[0] == exp_moe, "KroQ census isolates expert bytes");
+    const uint64_t exp_back = 16777216ULL + 2048ULL + 256ULL + 4096ULL; // + inv_perm (2048 * 2)
+    CHECK(c.back_extra == exp_back, "KroQ Zipf tied embed_tokens + inv_perm accounted on back_extra");
+
+    // 4. Alternate layer prefix (NemoChonk `layers.`, legacy XEV4/XEZ4 suffixes).
+    std::vector<PPCensusTensor> nc;
+    for (int l = 0; l < 2; ++l) {
+        const std::string p = "layers." + std::to_string(l);
+        nc.push_back({p + ".attention.wq.xefitq_v4.header", 48ULL, {12}});
+        nc.push_back({p + ".attention.wq.xefitq_v4.stream", 65536ULL, {32768}});
+        nc.push_back({p + ".experts.0.w1.xefitq_v4.stream", 131072ULL, {65536}});
+    }
+    const PPCensus nc_c = pp_census_from_tensor_infos(nc, false, false, false);
+    CHECK(nc_c.layer_bytes.size() == 2u, "KroQ census supports NemoChonk layers. prefix");
+    CHECK(nc_c.expert_bytes[0] == 131072ULL, "KroQ census supports .experts. path");
+}
+
+static void test_pp_auto_heterogeneous_and_homogeneous() {
+    auto gib = [](double g) { return static_cast<uint64_t>(g * 1073741824.0); };
+    const PPDevice b70_0{0, gib(32.0), 608}, b70_1{1, gib(32.0), 608};
+    const PPDevice b70_2{2, gib(32.0), 608}, b70_3{3, gib(32.0), 608};
+    const PPDevice b60{1, gib(24.0), 456};
+    const PPDevice b580{1, gib(12.0), 456};
+
+    // LFM3-1.7B: fits single B580 (pp=1).
+    const auto lfm = kroq_geom_lfm3_1p7b(64u);
+    const auto r_lfm = plan_kroq_pp_auto(lfm, {b580}, PPCacheMode::Auto, 4096u, 1u);
+    CHECK(r_lfm.plan.pp() == 1 && r_lfm.plan.resident, "LFM3-1.7B fits resident on 1x B580");
+
+    // Qwen4-35B (KroQ 4.0/3.5 bpw): resident on 1x B70, heterogeneous pp=2 on B70+B580 at 4.0 bpw / 32K.
+    const auto q4_35 = kroq_geom_qwen4_35b(64u, 56u);
+    const auto r_q4_2b70 = plan_kroq_pp_auto(q4_35, {b70_0, b70_1}, PPCacheMode::Auto, 8192u, 1u);
+    CHECK(r_q4_2b70.plan.resident && r_q4_2b70.max_fill_ratio <= 1.0, "Qwen4-35B fits on 2x B70");
+    CHECK(r_q4_2b70.stage_linear_bytes[0] > 0 && r_q4_2b70.stage_moe_bytes[0] > 0, "Qwen4-35B breakdown populated");
+
+    // At 64K x 4 concurrent (~34.7 GiB > 1x B70 usable), B70+B580 genuinely splits pp=2 with fewer layers on B580.
+    const auto r_q4_het = plan_kroq_pp_auto(q4_35, {b70_0, b580}, PPCacheMode::Auto, 65536u, 4u);
+    CHECK(r_q4_het.plan.pp() == 2, "64Kx4 Qwen4-35B spans B70+B580 (pp=2)");
+    CHECK(r_q4_het.plan.bounds[1] < static_cast<int>(q4_35.num_layers) / 2,
+          "B580 stage gets fewer layers than B70 (cut=%d)", r_q4_het.plan.bounds[1]);
+
+    // Muse-30B (dense, 64 layers): fits resident on 2x B70 and B70+B60.
+    const auto muse = kroq_geom_muse_30b(64u);
+    const auto r_muse_2 = plan_kroq_pp_auto(muse, {b70_0, b70_1}, PPCacheMode::Auto, 8192u, 1u);
+    CHECK(r_muse_2.plan.pp() == 1 || (r_muse_2.plan.pp() == 2 && r_muse_2.plan.resident), "Muse-30B resident on 2x B70");
+    const auto r_muse_b60 = plan_kroq_pp_auto(muse, {b70_0, b60}, PPCacheMode::Auto, 8192u, 1u);
+    CHECK(r_muse_b60.plan.resident && r_muse_b60.max_fill_ratio <= 1.0, "Muse-30B resident on B70+B60");
+    if (r_muse_b60.plan.pp() == 2) {
+        CHECK(r_muse_b60.plan.stage_bytes[1] > r_muse_b60.plan.stage_bytes[0], "Muse B70 holds more than B60");
+    }
+
+    // NemoChonk-95B (2-proj MoE, 48 layers): resident on 4x B70, capacity-weighted or cached on B70+B60/B70+B580.
+    const auto nc = kroq_geom_nemochonk_95b(64u, 48u);
+    const auto r_nc_4 = plan_kroq_pp_auto(nc, {b70_0, b70_1, b70_2, b70_3}, PPCacheMode::Auto, 8192u, 1u);
+    CHECK(r_nc_4.plan.resident && r_nc_4.plan.pp() <= 4 && r_nc_4.max_fill_ratio <= 1.0,
+          "NemoChonk-95B resident on 4x B70 (pp=%d)", r_nc_4.plan.pp());
+    const auto r_nc_4_forced = plan_kroq_pp_auto(nc, {b70_0, b70_1, b70_2, b70_3}, PPCacheMode::On, 8192u, 1u);
+    CHECK(r_nc_4_forced.plan.pp() == 4 && r_nc_4_forced.plan.moe_cache, "NemoChonk-95B cache mode spans 4x B70");
+    const auto r_nc_het = plan_kroq_pp_auto(nc, {b70_0, b60}, PPCacheMode::Auto, 8192u, 1u);
+    CHECK(r_nc_het.plan.pp() == 2, "NemoChonk-95B uses pp=2 on B70+B60");
+    if (!r_nc_het.plan.moe_cache) {
+        CHECK(r_nc_het.plan.stage_bytes[1] > r_nc_het.plan.stage_bytes[0], "NemoChonk B70 holds more than B60");
+    }
+    const auto r_nc_b580 = plan_kroq_pp_auto(nc, {b70_0, b580}, PPCacheMode::Auto, 8192u, 1u);
+    CHECK(r_nc_b580.plan.pp() == 2 && r_nc_b580.plan.moe_cache, "NemoChonk-95B streams MoE on B70+B580");
+}
+
+static void test_tp_ep_alignment_and_guards() {
+    // Verify all 12 model families are represented.
+    constexpr KroqFamily kAll[12] = {
+        KroqFamily::Qwen4Moe, KroqFamily::Qwen3Hybrid, KroqFamily::MuseGlimmer, KroqFamily::NemoChonk,
+        KroqFamily::DeepSeekV41, KroqFamily::Glm5Next, KroqFamily::Gemma4, KroqFamily::Llama,
+        KroqFamily::Lfm3, KroqFamily::Inkling2, KroqFamily::NemotronH, KroqFamily::Hy41,
+    };
+    for (int i = 0; i < 12; ++i) {
+        const auto fi = kroq_family_info(kAll[i]);
+        CHECK(fi.name && fi.name[0] != '\0' && fi.layer_prefix && fi.layer_prefix[0] != '\0',
+              "family %d metadata populated", i);
+    }
+
+    // Qwen4-35B (moe_inter=512): TP=2, EP=2, EP=4 all valid & 4 KiB aligned;
+    // TP=4 fails closed on 3-proj MoE because 512 / 256 = 2 blocks < 4 TP ranks.
+    const auto q4 = kroq_geom_qwen4_35b(64u, 56u);
+    for (int tp : {1, 2}) {
+        const auto r = validate_kroq_multigpu_shard(q4, tp, 1, 1, true, 4);
+        CHECK((r.valid && r.odirect_zero_pad) || (tp == 1 && r.valid),
+              "Qwen4-35B TP=%d valid (errs=%zu)", tp, r.errors.size());
+        if (tp > 1) {
+            CHECK(r.local_q_heads == 16u / static_cast<uint32_t>(tp), "Qwen4 TP=%d local_q_heads", tp);
+            CHECK(r.local_kv_heads == 4u / static_cast<uint32_t>(tp), "Qwen4 TP=%d local_kv_heads", tp);
+            CHECK(r.collective.valid(), "Qwen4 TP=%d collective layout valid", tp);
+        }
+    }
+    const auto q4_tp4 = validate_kroq_multigpu_shard(q4, 4, 1, 1, true, 4);
+    CHECK(!q4_tp4.valid, "Qwen4-35B TP=4 fails closed (moe_inter=512 -> 2 blocks < 4 ranks)");
+    auto q4_wide = q4;
+    q4_wide.moe_inter = 1024u;
+    const auto q4_wide_tp4 = validate_kroq_multigpu_shard(q4_wide, 4, 1, 1, true, 4);
+    CHECK(q4_wide_tp4.valid && q4_wide_tp4.odirect_zero_pad, "Wide MoE (moe_inter=1024) TP=4 valid & 4 KiB aligned");
+    for (int ep : {2, 4}) {
+        const auto r = validate_kroq_multigpu_shard(q4, 1, ep, 1, true, 1);
+        CHECK(r.valid && r.odirect_zero_pad && r.local_experts == 256u / static_cast<uint32_t>(ep),
+              "Qwen4-35B EP=%d valid & 4 KiB zero-pad", ep);
+    }
+    // Direct plan_xefitq_moe_ep check for EP=4 vs fail-closed EP=3.
+    const XeFitqMoeExpertShape q4_sh = xefitq_qwen4_35b_expert_shape(56u, true);
+    const auto ep4_r3 = plan_xefitq_moe_ep(q4_sh, 256u, 3, 4, 0u, 0u, true);
+    CHECK(ep4_r3.local_experts == 64u && ep4_r3.global_expert_id(0) == 3 && ep4_r3.owns(7), "EP=4 rank 3 mapping");
+    CHECK(throws_any([&] { (void)plan_xefitq_moe_ep(q4_sh, 256u, 0, 3, 0u, 0u, true); }), "EP=3 still rejected");
+
+    // Muse-30B (dense, H_128_out): TP=2/4 pass; EP=2 fails closed.
+    const auto muse = kroq_geom_muse_30b(64u);
+    CHECK(validate_kroq_multigpu_shard(muse, 2, 1).valid, "Muse-30B TP=2 valid");
+    CHECK(validate_kroq_multigpu_shard(muse, 4, 1).valid, "Muse-30B TP=4 valid");
+    CHECK(!validate_kroq_multigpu_shard(muse, 1, 2).valid, "Muse-30B rejects EP=2 (dense)");
+
+    // NemoChonk-95B (2-proj MoE): EP=2/4 pass; TP=2/4 fail closed on 2-proj MoE.
+    const auto nc = kroq_geom_nemochonk_95b(64u, 48u);
+    CHECK(validate_kroq_multigpu_shard(nc, 1, 2, 1, true).valid, "NemoChonk-95B EP=2 valid & 4 KiB aligned");
+    CHECK(validate_kroq_multigpu_shard(nc, 1, 4, 1, true).valid, "NemoChonk-95B EP=4 valid & 4 KiB aligned");
+    CHECK(!validate_kroq_multigpu_shard(nc, 2, 1).valid, "NemoChonk-95B rejects TP=2 on 2-proj MoE");
+    CHECK(!validate_kroq_multigpu_shard(nc, 4, 1).valid, "NemoChonk-95B rejects TP=4 on 2-proj MoE");
+
+    // LFM3-1.7B: TP=2/4 valid; EP=2 rejected.
+    const auto lfm = kroq_geom_lfm3_1p7b(64u);
+    CHECK(validate_kroq_multigpu_shard(lfm, 2, 1).valid, "LFM3-1.7B TP=2 valid");
+    CHECK(validate_kroq_multigpu_shard(lfm, 4, 1).valid, "LFM3-1.7B TP=4 valid");
+    CHECK(!validate_kroq_multigpu_shard(lfm, 1, 2).valid, "LFM3-1.7B rejects EP=2");
+
+    // Invalid combinations and unaligned dims fail closed.
+    CHECK(!validate_kroq_multigpu_shard(q4, 3, 1).valid, "rejects TP=3");
+    CHECK(!validate_kroq_multigpu_shard(q4, 1, 3).valid, "rejects EP=3");
+    CHECK(!validate_kroq_multigpu_shard(q4, 2, 2).valid, "rejects TP=2 + EP=2");
+    CHECK(!validate_kroq_multigpu_shard(q4, 2, 1, 2).valid, "rejects PP=2 + TP=2");
+    CHECK(!validate_kroq_multigpu_shard(q4, 1, 2, 2).valid, "rejects PP=2 + EP=2");
+    auto bad_h = lfm;
+    bad_h.hidden_size = 384u;
+    CHECK(!validate_kroq_multigpu_shard(bad_h, 2, 1).valid, "rejects hidden_size=384 (not %%256)");
+}
+
+static void test_pp_microbatch_schedules() {
+    for (int s : {2, 4}) {
+        for (int c : {1, 2, 4, 8, 16, 32}) {
+            // 1. max_microbatch=1: exact 1F util == C / (C + S - 1).
+            const auto sch1 = plan_pp_microbatches(s, c, 1, 1.5, 0.05);
+            CHECK(verify_pp_microbatch_schedule(sch1), "verify S=%d C=%d mb=1", s, c);
+            const double exp_util = static_cast<double>(c) / static_cast<double>(c + s - 1);
+            CHECK(approx(sch1.util_with_microbatch, exp_util), "exact util S=%d C=%d: %.4f vs %.4f",
+                  s, c, sch1.util_with_microbatch, exp_util);
+            CHECK(approx(sch1.util_with_microbatch + sch1.bubble_fraction, 1.0), "util + bubble == 1");
+            if (c >= 2) {
+                CHECK(sch1.util_with_microbatch > sch1.util_no_microbatch, "bubble reduction S=%d C=%d", s, c);
+                CHECK(sch1.speedup_vs_no_microbatch > 1.0, "speedup > 1x S=%d C=%d", s, c);
+            }
+            CHECK(sch1.estimated_makespan_ms > 0.0 && sch1.estimated_throughput_slots_per_s > 0.0,
+                  "latency/throughput finite S=%d C=%d", s, c);
+
+            // 2. max_microbatch=4: respects cap, keeps K >= min(C, S), 0 dropped/dup slots.
+            const auto sch4 = plan_pp_microbatches(s, c, 4, 2.0, 0.05);
+            CHECK(verify_pp_microbatch_schedule(sch4), "verify S=%d C=%d mb=4", s, c);
+            CHECK(sch4.num_microbatches >= std::min(c, s), "K >= min(C, S) for S=%d C=%d mb=4", s, c);
+            if (c >= s) {
+                CHECK(sch4.util_with_microbatch > sch4.util_no_microbatch, "mb=4 beats serial S=%d C=%d", s, c);
+            }
+        }
+    }
+    const auto empty = plan_pp_microbatches(4, 0, 4);
+    CHECK(verify_pp_microbatch_schedule(empty) && empty.num_microbatches == 0, "empty schedule valid");
+    const auto single = plan_pp_microbatches(1, 8, 4);
+    CHECK(verify_pp_microbatch_schedule(single) && approx(single.util_with_microbatch, 1.0), "S=1 util==1");
+    CHECK(throws_any([&] { (void)plan_pp_microbatches(0, 4, 1); }), "rejects n_stages=0");
+    CHECK(throws_any([&] { (void)plan_pp_microbatches(2, -1, 1); }), "rejects active_slots=-1");
+    CHECK(throws_any([&] { (void)plan_pp_microbatches(2, 4, 0); }), "rejects max_microbatch=0");
+}
+
+static void test_doctor_kroq_detection() {
+    CHECK(std::string(hwpolicy::model_format_name(hwpolicy::ModelFormat::Kroq)) == "kroq",
+          "ModelFormat::Kroq name");
+    hwpolicy::ModelProfile mp{};
+    mp.model_type = "qwen4_moe";
+    mp.moe = true;
+    mp.format = hwpolicy::ModelFormat::Kroq;
+    const auto sup = hwpolicy::cpu_cold_format_support(mp);
+    CHECK(sup.support == hwpolicy::Support::No, "KroQ CPU-cold fails closed until benchmarked");
+
+    // Synthetic checkpoint dir with KroQ quantization_config.json.
+    const auto tmp = std::filesystem::temp_directory_path() / "xe_test_kroq_doctor_cpu";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    {
+        std::ofstream cfg(tmp / "config.json");
+        cfg << R"({"model_type":"qwen4_moe","num_experts":256,"quantization_config":{"quant_method":"kroq_v1"}})";
+    }
+    bool known = false;
+    hwpolicy::GpuTopology g{};
+    g.count = 2; g.vram_bytes = 32ULL << 30;
+    const auto prof = doctor::load_model_profile(tmp.string(), g, known);
+    CHECK(known && prof.format == hwpolicy::ModelFormat::Kroq, "doctor detects kroq_v1 metadata");
+    std::filesystem::remove_all(tmp);
+
+    // Synthetic checkpoint dir with NO quantization_config, only a .safetensors header with .kroq_v1.header.
+    const auto tmp2 = std::filesystem::temp_directory_path() / "xe_test_kroq_doctor_hdr_cpu";
+    std::filesystem::remove_all(tmp2);
+    std::filesystem::create_directories(tmp2);
+    {
+        std::ofstream cfg(tmp2 / "config.json");
+        cfg << R"({"model_type":"qwen4_moe","num_experts":256})";
+    }
+    {
+        const std::string hdr = R"({"model.layers.0.self_attn.q_proj.kroq_v1.header":{"dtype":"U32","shape":[12],"data_offsets":[0,48]}})";
+        const uint64_t hn = hdr.size();
+        unsigned char le[8]{};
+        for (int i = 0; i < 8; ++i) le[i] = static_cast<unsigned char>((hn >> (i * 8)) & 0xFFu);
+        std::ofstream sf(tmp2 / "model-00001-of-00001.safetensors", std::ios::binary);
+        sf.write(reinterpret_cast<const char*>(le), 8);
+        sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    }
+    known = false;
+    const auto prof2 = doctor::load_model_profile(tmp2.string(), g, known);
+    CHECK(known && prof2.format == hwpolicy::ModelFormat::Kroq, "doctor detects .kroq_v1.header in safetensors");
+    std::filesystem::remove_all(tmp2);
+}
+
+int main() {
+    test_kroq_byte_estimator_and_census();
+    test_pp_auto_heterogeneous_and_homogeneous();
+    test_tp_ep_alignment_and_guards();
+    test_pp_microbatch_schedules();
+    test_doctor_kroq_detection();
+    if (g_failed != 0) {
+        std::printf("FAILED: %d / %d checks\n", g_failed, g_checks);
+        return 1;
+    }
+    std::printf("PASS: %d checks (test_xefitq_v4_multigpu_cpu)\n", g_checks);
+    return 0;
+}

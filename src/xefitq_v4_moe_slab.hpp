@@ -179,8 +179,8 @@ struct XeFitqMoeEpPlan {
 inline XeFitqMoeEpPlan plan_xefitq_moe_ep(
     const XeFitqMoeExpertShape& shape, uint32_t total_experts, int ep_rank, int ep_size,
     uint64_t file_base_offset = 0, uint64_t expert_stride_bytes = 0, bool require_zero_pad = true) {
-    if (ep_size != 1 && ep_size != 2) {
-        throw std::invalid_argument("XeFITQ MoE EP slab: ep_size must be 1 or 2");
+    if (ep_size != 1 && ep_size != 2 && ep_size != 4) {
+        throw std::invalid_argument("XeFITQ MoE EP slab: ep_size must be 1, 2, or 4");
     }
     if (ep_rank < 0 || ep_rank >= ep_size) {
         throw std::invalid_argument("XeFITQ MoE EP slab: ep_rank out of range");
