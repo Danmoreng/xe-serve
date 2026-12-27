@@ -10658,10 +10658,11 @@ static void print_usage() {
         "  --ngram-residency auto|ram|nvme|mmap  Qwen4 MoE only: PLE table residency policy (default auto: RAM when table + 4 GiB margin +\n"
         "                                MoE reserve fit in MemAvailable, else NVMe; invalid values fail closed). Env: XE_NGRAM_RESIDENCY.\n"
         "  --ngram-cache-mb N            Qwen4 MoE only: NVMe PLE row-cache budget in MiB (16..16384, default 256). Env: XE_NGRAM_CACHE_MB.\n"
-        "  --prefix-cache-nvme-dir DIR   Opt-in Tier-3 NVMe prefix directory. Qwen4 uses XEP3 v1; Gemma-4, Llama/Qwen3, and Inkling-2 use\n"
-        "                                XEB1 host-snapshot files (O_DIRECT with buffered fallback, CRC32C fail-closed reload). Completed RAM\n"
-        "                                snapshots are checkpointed after a short idle window and stay hot in RAM. Lineage/SSM families keep\n"
-        "                                KV in VRAM, so this flag fails closed there. Default OFF. Env: XE_PREFIX_CACHE_NVME_DIR.\n"
+        "  --prefix-cache-nvme-dir DIR   Opt-in Tier-3 NVMe prefix directory. Qwen4 uses XEP3 v1; Gemma-4, Llama/Qwen3, Inkling-2, and Muse\n"
+        "                                Glimmer TP=2 multi-slot use XEB1 host-snapshot files (O_DIRECT with buffered fallback, CRC32C\n"
+        "                                fail-closed reload). Completed RAM snapshots are checkpointed after a short idle window and stay hot\n"
+        "                                in RAM. Lineage/SSM families keep KV in VRAM, so this flag fails closed there. Default OFF.\n"
+        "                                Env: XE_PREFIX_CACHE_NVME_DIR.\n"
         "  --prefix-cache-nvme-gb N      Max disk quota in GiB for Tier-3 NVMe prefix cache (1..4096, default 32). Env: XE_PREFIX_CACHE_NVME_GB.\n"
         "  --kv-cache-idle-persist-ms N  Idle delay before RAM prefix snapshots are checkpointed to Tier-3 NVMe (0..600000, default 3000).\n"
         "                                0 disables idle persist. Snapshots stay hot in RAM. Env: XE_KV_NVME_IDLE_PERSIST_MS.\n"
@@ -12452,12 +12453,16 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
     const bool llama_dense_type = (model_type == "llama" || model_type == "qwen3");
     if (nvme_prefix_cli.enabled) {
+        const bool muse_ram_nvme_ok = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") &&
+                                      serve_mode && max_concurrent > 1 && tp_size == 2 &&
+                                      !xe2::env_flag_on("XE_MUSE_KV_ZEROCOPY");
         const bool host_nvme_ok = qwen4_moe_type || model_type == "gemma4" || model_type == "gemma4_text" ||
-                                  llama_dense_type || model_type == "inkling2_loop";
+                                  llama_dense_type || model_type == "inkling2_loop" || muse_ram_nvme_ok;
         if (!host_nvme_ok) {
             throw std::runtime_error(
                 "Fail-closed: --prefix-cache-nvme-dir restores host KV/slot snapshots after restart; "
-                "lineage/SSM families keep KV in VRAM, so a host-only snapshot cannot recover a conversation");
+                "lineage/SSM families keep KV in VRAM (Muse requires multi-slot --tp 2 serve without ZC), "
+                "so a host-only snapshot cannot recover a conversation");
         }
     }
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
@@ -13976,6 +13981,8 @@ static int run_main(int argc, char** original_argv) {
                     }
                 }
                 xe2::MuseRamPrefixCache ram_cache(ram_budget_bytes);
+                std::shared_ptr<xe2::NvmeHostBlobStore> muse_nvme;
+                std::unique_ptr<xe2::HostNvmeIdlePersister> muse_idle;
                 const bool park_en = pipe.tp2() && !zc_on &&
                     !(std::getenv("XE_MG_NO_RAM_PARK") && std::strcmp(std::getenv("XE_MG_NO_RAM_PARK"), "1") == 0);
                 xe2::muse_batch::RamBatchConfig ram_cfg;
@@ -13985,6 +13992,36 @@ static int run_main(int argc, char** original_argv) {
                     ram_cfg.think_open_id = mg_think_open;
                     hc.prefix_cache = ram_cache.enabled();
                     hc.prefix_cache_bytes = [&ram_cache] { return ram_cache.resident_bytes(); };
+                    if (nvme_prefix_cli.enabled && ram_cache.enabled()) {
+                        xe2::NvmeHostBlobConfig bcfg;
+                        bcfg.dir = nvme_prefix_cli.dir;
+                        bcfg.max_bytes = nvme_prefix_cli.max_bytes();
+                        bcfg.family = xe2::kXeb1FamilyMuse;
+                        bcfg.identity_hash = xe2::muse_nvme_identity_hash(
+                            model_dir, static_cast<uint32_t>(pipe.config().quant_format),
+                            static_cast<uint32_t>(kv_quant_str == "int4" ? 1u : 0u),
+                            tp_size, max_seq, pipe.has_dflash());
+                        muse_nvme = std::make_shared<xe2::NvmeHostBlobStore>(std::move(bcfg));
+                        auto* cache_ptr = &ram_cache;
+                        auto store_ptr = muse_nvme;
+                        cache_ptr->set_nvme_promote([cache_ptr, store_ptr](const std::vector<int32_t>& p) {
+                            (void)xe2::muse_promote_from_nvme(*cache_ptr, *store_ptr, p);
+                        });
+                        if (nvme_idle_persist_cli.enabled) {
+                            muse_idle = std::make_unique<xe2::HostNvmeIdlePersister>(
+                                *muse_nvme, nvme_idle_persist_cli, xe2::muse_collect_fn(ram_cache));
+                            auto act = muse_idle->activity();
+                            hc.prefix_idle_request_begin = [act] { act->begin(); };
+                            hc.prefix_idle_request_end = [act] { act->end(); };
+                            auto* idle_ptr = muse_idle.get();
+                            hc.prefix_cache_idle_persist = [idle_ptr] {
+                                const auto s = idle_ptr->stats();
+                                return HttpServerConfig::PrefixIdlePersistStats{
+                                    s.idle_persisted, s.idle_skipped_dedup, s.idle_write_bytes};
+                            };
+                            muse_idle->start();
+                        }
+                    }
                 } else if (zc_on) {
                     hc.prefix_cache_bytes = [&pipe] { return pipe.zc_cache_bytes(); };
                 }
@@ -13992,7 +14029,8 @@ static int run_main(int argc, char** original_argv) {
                     ? (prefix_cache_enabled ? "zero-copy paged" : "off")
                     : (pipe.tp2()
                            ? (ram_cache.enabled()
-                                  ? ("COW RAM (" + std::to_string(ram_budget_bytes >> 20) + " MiB)")
+                                  ? ("COW RAM (" + std::to_string(ram_budget_bytes >> 20) + " MiB)" +
+                                     (muse_nvme ? (" + NVMe Tier-3 (" + std::to_string(nvme_prefix_cli.max_gb) + " GiB)") : ""))
                                   : "off")
                            : (prefix_cache_enabled
                                   ? ("on" + (mg_pc_budget > 0 ? " (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)" : ""))
