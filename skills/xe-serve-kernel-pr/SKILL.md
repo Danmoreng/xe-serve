@@ -52,8 +52,8 @@ xe-serve ... --kernels "$SCRATCH"
 ## 4. Prove equality
 
 - **Lossless change & `M=1` vs `M>1` raw-bit invariance:** compare **output bytes** (raw FP32 partials and BF16 stores) between old and new kernels with dual-sentinel OOB guards (`0xdead`/`0xbabe`) so missing or OOB stores show. Whenever a `.cl` kernel has `M==1` vs `M>1` or split-KV/tree-mask branches, test `M=1,2,4,8,16`, cancellation impulses (`#462`), partial tiles, `pos0 % 16` boundaries, at least 3 seeds, and for decoders every code in every lane.
-- **Lossy change:** KL or `rel_l2` against BF16, plus `ndiff = 0` against a CPU reference of the same format.
-- **Model level (20-case gate):** **never claim `ndiff = 0` from 1–4 short 64-token greedy prompts alone.** Run `python3 tests/xe_exact_parity_harness.py --family <fam> --model <dir> --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both` (`9` greedy + `11` real `T>0` sampled, `96–256` tokens, checking `reasoning_content`, `content`, `completion_tokens`, `finish_reason`, and cold `cached_tokens == 0`), plus `base_vs_candidate` against `main`.
+- **Lossy change / new quant decoder:** KL or `rel_l2` against BF16, plus full-sequence (`128–256` tokens, multi-domain) cross-engine logits & fail-closed anti-gibberish/anti-loop coherence against a CPU/Python reconstructed-`W_q` reference on a **real exported checkpoint** (never self-determinism `run1 == run2`, synthetic-only fixtures, or first-token checks alone).
+- **Model level (20-case + across-context gate):** **never claim `ndiff = 0` from 1–4 short 64-token greedy prompts alone.** Run `python3 tests/xe_exact_parity_harness.py --family <fam> --model <dir> --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both` (`9` greedy + `11` real `T>0` sampled, `96–256` tokens, checking `reasoning_content`, `content`, `completion_tokens`, `finish_reason`, and cold `cached_tokens == 0`), plus `base_vs_candidate` against `main`, `4K/16K/32K` `[TS-MBU]` X-Ray, and `8K/32K` NIAH passkey recall.
 
 ## 5. Benchmark
 
