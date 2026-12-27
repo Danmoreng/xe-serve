@@ -9543,13 +9543,14 @@ kernel void mg_bf16_gemm_xmx_bf16(
 //      read from L2 once per 256 rows instead of once per 32. Every operand arrives by 2D block messages in DPAS layout.
 //      A, B, C must be 64-byte aligned, K % 32 == 0, N % 32 == 0. Bytes of a row do not depend on M.
 // Grid: (ceil(N / 128), ceil(M / 256), 1), Local: (512, 1, 1)
-__attribute__((reqd_work_group_size(512, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(MG_SG)))
-kernel void mg_bf16_gemm_xmx_wide_bf16(
+// Both entry points use the same DPAS order. The compiler specializes the epilogue at each call site.
+__attribute__((always_inline))
+void mg_bf16_gemm_xmx_wide_impl(
     const global ushort* restrict A,
     const global ushort* restrict B,
     global ushort*       restrict C,
-    const int M, const int K, const int N
+    const int M, const int K, const int N,
+    const global ushort* restrict bias, const int fc1
 ) {
     const int sg = (int)get_sub_group_id();
     const int m0 = (int)get_group_id(1) * 256 + (sg >> 2) * 32;
@@ -9575,12 +9576,43 @@ kernel void mg_bf16_gemm_xmx_wide_bf16(
         MGW_STEP(d, 1, 16)
         #undef MGW_STEP
     }
-    // Rows and columns outside C are dropped by the 2D write.
-    #define MGW_STORE(V, DM, DN) { ushort _o[8]; vstore8(intel_convert_bfloat168_as_ushort8(V), 0, _o); \
+    // The FC1 tile has no partial columns. Each lane adds one bias to its eight rows.
+    // Preserve both BF16 boundaries of GEMM -> mg_vis_add_bias_act_res_bf16 (act_mode=1).
+    const int lane = (int)get_sub_group_local_id();
+    #define MGW_STORE(V, DM, DN) { ushort _o[8]; \
+        const ushort8 _gemm = intel_convert_bfloat168_as_ushort8(V); \
+        vstore8(_gemm, 0, _o); \
+        if (fc1) { \
+            const float _bias = mg_bf2f(bias[n0 + (DN) + lane]); \
+            _Pragma("unroll") \
+            for (int _j = 0; _j < 8; ++_j) { \
+                const float _v = mg_bfr(mg_bf2f(_gemm[_j]) + _bias); \
+                _o[_j] = mg_f2bf(0.5f * _v * (1.0f + erf(_v * 0.7071067811865475244f))); \
+            } \
+        } \
         intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, N * 2, M, N * 2, (int2)(n0 + (DN), m0 + (DM)), _o); }
     MGW_STORE(c0, 0, 0)  MGW_STORE(c1, 8, 0)  MGW_STORE(c2, 16, 0)  MGW_STORE(c3, 24, 0)
     MGW_STORE(d0, 0, 16) MGW_STORE(d1, 8, 16) MGW_STORE(d2, 16, 16) MGW_STORE(d3, 24, 16)
     #undef MGW_STORE
+}
+
+__attribute__((reqd_work_group_size(512, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_bf16_gemm_xmx_wide_bf16(
+    const global ushort* restrict A, const global ushort* restrict B,
+    global ushort* restrict C, const int M, const int K, const int N
+) {
+    mg_bf16_gemm_xmx_wide_impl(A, B, C, M, K, N, 0, 0);
+}
+
+// ViT FC1 only. Grid: (70, ceil(M / 256), 1). The 2D write drops rows past M.
+__attribute__((reqd_work_group_size(512, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_vis_fc1_gelu_bf16(
+    const global ushort* restrict A, const global ushort* restrict B,
+    const global ushort* restrict bias, global ushort* restrict C, const int M
+) {
+    mg_bf16_gemm_xmx_wide_impl(A, B, C, M, 1536, 8960, bias, 1);
 }
 
 // V8x. XMX form of mg_vis_attn_bf16 (256-GRF module): one sub-group owns 16 query rows of one head and walks the 16-token
