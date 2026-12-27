@@ -1327,9 +1327,6 @@ void test_single_active_tree_turbo() {
             std::vector<int> out1;
             auto st1 = submit(r1, [&](int t, auto*) { out1.push_back(t); return true; });
             assert(st1.completion_tokens == 10 && out1.size() == 10);
-            assert(m.tree_propose_calls > 0 && m.tree_argmax_calls > 0);
-            assert(m.post_commit_calls > 0 && m.compact_commits > 0);
-            assert(m.commit_history.empty()); // Never fell back to multi-slot commit_batch!
 
             // Turn 2 extends Turn 1 prompt + emitted prefix -> must hit live VRAM prefix cache!
             auto r2 = request(4);
@@ -1340,6 +1337,10 @@ void test_single_active_tree_turbo() {
             assert(st2.cached_tokens >= 12 && st2.completion_tokens == 4);
             return 0;
         }, xe2::muse_batch::NoEvents{}, pc);
+        // Assert mock state after run() returns so gpu.join() synchronizes worker writes.
+        assert(m.tree_propose_calls > 0 && m.tree_argmax_calls > 0);
+        assert(m.post_commit_calls > 0 && m.compact_commits > 0);
+        assert(m.commit_history.empty()); // Never fell back to multi-slot commit_batch!
         unsetenv("XE_MUSE_SPEC_POLICY");
     }
 
@@ -1362,10 +1363,10 @@ void test_single_active_tree_turbo() {
                 r.sampling.seed = 42;
                 auto st = submit(r, [&](int t, auto*) { toks.push_back(t); return true; });
                 assert(st.completion_tokens == 16);
-                if (serial) assert(m.tree_topk_calls == 0 && m.single_topk_calls >= 15);
-                else assert(m.tree_topk_calls > 0 && m.post_commit_calls > 0);
                 return 0;
             });
+            if (serial) assert(m.tree_topk_calls == 0 && m.single_topk_calls >= 15);
+            else assert(m.tree_topk_calls > 0 && m.post_commit_calls > 0);
             return toks;
         };
         auto tree_toks = run_one(false);
@@ -1392,10 +1393,10 @@ void test_single_active_tree_turbo() {
             r.sampling.seed = 7;
             auto st = submit(r, emit);
             assert(st.completion_tokens == 6);
-            assert(m.tree_propose_calls == 0 && m.tree_argmax_calls == 0 && m.tree_topk_calls == 0);
-            assert(!m.commit_history.empty());
             return 0;
         });
+        assert(m.tree_propose_calls == 0 && m.tree_argmax_calls == 0 && m.tree_topk_calls == 0);
+        assert(!m.commit_history.empty());
         unsetenv("XE_MUSE_COUPLED_GUMBEL");
         unsetenv("XE_MUSE_SPEC_POLICY");
     }

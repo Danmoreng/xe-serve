@@ -14092,7 +14092,7 @@ void Qwen4Engine::check_not_poisoned() const {
 int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
                                              int* out_next_token, bool compute_lm_head, float* dump_last_logits,
                                              bool compute_topk, const std::function<bool()>& should_abort,
-                                             bool feed_mtp) {
+                                             bool feed_mtp, const std::function<bool(int)>& on_progress) {
     check_not_poisoned();
     if (!can_layer_major_prefill() || tok_ids == nullptr || n_tokens <= 0) return 0;
     if (pos0 < 0 || pos0 + n_tokens > max_seq_) throw std::runtime_error("Position exceeds max_seq");
@@ -15202,6 +15202,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
         done += P_sc;
         chunk_pos += sc;
+        if (on_progress && !on_progress(pos0 + done)) break;
     }
     // Re-warm tail MoE VRAM slots freed by Prefill Slab Loan from pinned host mirror using moe_hot_
     // so decode starts with a full hot cache (~100 ms once after prefill vs cold-refill miss storm).
@@ -21892,7 +21893,7 @@ int Qwen4PPGroup::forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_to
                                           int* out_next_token, bool compute_lm_head,
                                           float* dump_last_logits, bool compute_topk,
                                           const std::function<bool()>& abort_probe,
-                                          bool feed_mtp) {
+                                          bool feed_mtp, const std::function<bool(int)>& on_progress) {
     if (!tok_ids || n_tokens <= 0 || chunk_size < 1 || ranks_.size() < 2) return 0;
     const auto chunks = q4_pp_build_prefill_chunks(n_tokens, chunk_size);
     const int n_chunks = (int)chunks.size();
@@ -21995,6 +21996,12 @@ int Qwen4PPGroup::forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_to
         completed = q4_pp_run_wave_schedule(
             pp_size_, n_chunks,
             [&](int wave) -> bool {
+                if (on_progress && wave >= pp_size_) {
+                    const int done_c = wave - pp_size_;
+                    if (done_c >= 0 && done_c < n_chunks &&
+                        !on_progress(pos0 + chunks[(size_t)done_c].offset + chunks[(size_t)done_c].len))
+                        return false;
+                }
                 if (abort_probe && abort_probe()) return false;
                 const auto tg0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const auto wtasks = q4_pp_wave_tasks(pp_size_, n_chunks, wave);
@@ -22098,6 +22105,7 @@ int Qwen4PPGroup::forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_to
 
     for (auto& rk : ranks_) rk->imm_dirty_ = false;
     if (!completed) return -1;
+    if (on_progress && !on_progress(pos0 + n_tokens)) return -1;
     back.topk_ready_ = compute_lm_head && compute_topk;
     if (compute_lm_head && out_next_token) *out_next_token = back.h_out_tok_[0];
     if (stats) {

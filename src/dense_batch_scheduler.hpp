@@ -89,9 +89,20 @@ class DenseBatchScheduler {
         std::mutex mu;
         std::condition_variable cv;
         std::deque<Token> tokens;
+        PromptProgressSlot progress;
         std::atomic<bool> cancelled{false};
         bool done = false;
         std::exception_ptr error;
+
+        void publish_progress(int processed, int64_t elapsed_ms) {
+            if (!req.on_prompt_progress) return;
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                notify = progress.publish_locked({stats.prompt_tokens, stats.cached_tokens, processed, elapsed_ms});
+            }
+            if (notify) cv.notify_one();
+        }
 
         explicit Job(const GenerateRequest& r) : req(r), sampler(r.sampling, r.prompt_ids) {
             stats.prompt_tokens = (int)r.prompt_ids.size();
@@ -315,6 +326,7 @@ class DenseBatchScheduler {
             queue_stats_->start_end(ms_since(setup_begin, Clock::now()) / 1000.0);
             j->prefill_pos = j->stats.cached_tokens = (int)effective_match;
             report_cache_read_tokens(j->req, (int)effective_match);
+            j->publish_progress(j->prefill_pos, 0);
             if (prefix_cache_enabled_) {
                 j->stats.prefix_result = effective_match
                     ? (t2_restored ? PrefixCacheResult::Snapshot : PrefixCacheResult::Live)
@@ -420,6 +432,7 @@ class DenseBatchScheduler {
             }
             j->prefill_pos = begin + m;
             j->stats.prefill_tokens += m;
+            j->publish_progress(j->prefill_pos, (int64_t)std::llround(ms_since(j->start, Clock::now())));
             if (j->cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) {
                 finish_job(j);
                 return true;
@@ -800,29 +813,37 @@ public:
 
         for (;;) {
             Token t;
-            bool have_token = false, done = false, empty = false, probe = false;
+            PromptProgress prog;
+            bool have_prog = false, have_token = false, done = false, empty = false, probe = false;
             {
                 std::unique_lock<std::mutex> lk(j->mu);
                 auto ready = [&] {
-                    return !j->tokens.empty() || j->done || j->probe_due.load(std::memory_order_acquire);
+                    return j->progress.pending || !j->tokens.empty() || j->done ||
+                           j->probe_due.load(std::memory_order_acquire);
                 };
                 if (req.abort_probe) {
                     (void)j->cv.wait_for(lk, std::chrono::milliseconds(50), ready);
                 } else {
                     j->cv.wait(lk, ready);
                 }
-                if (!j->tokens.empty()) {
+                have_prog = j->progress.take_locked(prog);
+                if (!have_prog && !j->tokens.empty()) {
                     t = std::move(j->tokens.front());
                     j->tokens.pop_front();
                     have_token = true;
                 }
                 probe = j->probe_due.load(std::memory_order_acquire);
                 done = j->done;
-                empty = j->tokens.empty();
+                empty = j->tokens.empty() && !j->progress.pending;
             }
 
             probe_abort();
 
+            if (have_prog && !callback_stopped && req.on_prompt_progress) {
+                try {
+                    if (!req.on_prompt_progress(prog)) { callback_refused = true; cancel_local(); }
+                } catch (...) { cancel_local(std::current_exception()); }
+            }
             if (have_token) {
                 if (!callback_stopped) {
                     try {

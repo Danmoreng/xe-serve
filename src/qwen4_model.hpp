@@ -1747,7 +1747,8 @@ public:
                                     int* out_next_token, bool compute_lm_head, float* dump_last_logits,
                                     bool compute_topk = false,
                                     const std::function<bool()>& should_abort = nullptr,
-                                    bool feed_mtp = false);
+                                    bool feed_mtp = false,
+                                    const std::function<bool(int)>& on_progress = {});
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
@@ -2355,7 +2356,8 @@ public:
         ranks_[0]->set_next_prefill_hint(full_prompt, full_prompt_len, next_pos0, next_M);
     }
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
+                                    const std::function<bool()>& = nullptr, bool = false,
+                                    const std::function<bool(int)>& = {}) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync. On the other ranks the next forward may be submitted while it still runs; the
     // barrier that opens enqueue_step_body orders the two, and the commit's host positions have their own stage.

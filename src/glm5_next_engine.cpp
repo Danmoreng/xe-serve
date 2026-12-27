@@ -7867,7 +7867,8 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
 
 int Glm5NextPipeline::prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk,
                                    std::vector<float>* logits, bool capture_mtp,
-                                   const std::function<bool()>& abort_fn, bool skip_output) {
+                                   const std::function<bool()>& abort_fn, bool skip_output,
+                                   const std::function<bool(int)>& on_progress) {
     if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
     const int n_prompt = (int)prompt.size();
     if (start_pos < 0 || start_pos >= n_prompt) {
@@ -7922,6 +7923,7 @@ int Glm5NextPipeline::prefill_from(const std::vector<int32_t>& prompt, int start
                 (void)stages_[1]->forward_stage(part, pos, nullptr, nullptr, false, true);
             });
             pos += n;
+            if (on_progress && !on_progress(pos)) return -1;
         }
         return tok;
     }
@@ -7941,6 +7943,10 @@ int Glm5NextPipeline::prefill_from(const std::vector<int32_t>& prompt, int start
                 return -1;
             }
             pos += n;
+            if (on_progress && !on_progress(pos)) {
+                stages_.front()->link_reset();
+                return -1;
+            }
         }
         return tok;
     }
@@ -7991,6 +7997,14 @@ int Glm5NextPipeline::prefill_from(const std::vector<int32_t>& prompt, int start
         if (aborted || (abort_fn && abort_fn())) {
             stages_.front()->link_reset();
             return -1;
+        }
+        if (on_progress && last == depth - 1) {
+            const int done_chunk = tick - last;
+            const int end = (done_chunk == chunks - 1) ? n_prompt : (start_pos + (done_chunk + 1) * step);
+            if (!on_progress(end)) {
+                stages_.front()->link_reset();
+                return -1;
+            }
         }
     }
     return tok;

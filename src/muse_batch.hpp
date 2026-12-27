@@ -322,6 +322,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                     j.stats.prefix_result = PrefixCacheResult::Miss;
                                 }
                                 report_cache_read_tokens(r, j.pos);
+                                j.publish_progress(j.pos, 0);
                             }
                         }
                     }
@@ -386,6 +387,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             j.stats.cached_tokens = j.pos;
                             report_cache_read_tokens(r, j.pos);
                         }
+                        j.publish_progress(j.pos, 0);
                         j.save_checkpoints = j.pc_active && slot_pc[(size_t)pre].max_bytes() > 0;
                         j.segment_start = j.pos;
                     }
@@ -488,6 +490,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         if (cr.on_start) cr.on_start();
                                         cj.start = Clock::now();
                                         cj.stats.prompt_tokens = cr.prompt_ids.size();
+                                        cj.publish_progress(cj.pos, 0);
                                     }
                                     const int c_up_bp = (cj.bp.system_pos > cj.pos) ? cj.bp.system_pos
                                                       : (cj.bp.history_think_pos > cj.pos) ? cj.bp.history_think_pos
@@ -516,6 +519,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         }
                                         pj.pos += pk.n;
                                         pj.stats.prefill_tokens += pk.n;
+                                        pj.publish_progress(pj.pos, (int64_t)std::llround(since(pj.start)));
                                         total_packed_n += pk.n;
                                         if (!ram_cache_on && pj.pos == pk.segment_end) pj.segment_start = pj.pos;
                                         if (pk.next_bp > 0 && ram_cache_on && pj.pos == pk.next_bp) capture_to_cache(pk.slot, pj, pj.pos);
@@ -568,6 +572,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.pos += n;
                         if (r.muse_vision) r.muse_vision->retire_through(j.pos);
                         j.stats.prefill_tokens += n;
+                        j.publish_progress(j.pos, (int64_t)std::llround(since(j.start)));
                         if (track_ram_tokens) {
                             j.committed_tokens.insert(j.committed_tokens.end(), ids.begin(), ids.end());
                         }

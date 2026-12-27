@@ -59,11 +59,14 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
 .controls select{width:auto}
 .inputrow{display:flex;gap:10px;align-items:flex-end}
 #prompt{flex:1;resize:none;min-height:48px;max-height:220px;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--radius);padding:11px 12px;line-height:1.45}
-#status{font-size:12px;color:var(--muted);min-height:18px;margin-top:6px;display:flex;gap:14px;flex-wrap:wrap}
+#status{font-size:12px;color:var(--muted);min-height:18px;margin-top:6px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
 #status .err{color:var(--danger)}
+.prog{display:inline-flex;align-items:center;gap:8px;flex:1;min-width:180px}
+.prog-track{flex:0 1 160px;height:6px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line);overflow:hidden}
+.prog-fill{height:100%;width:0;background:var(--accent);transition:width .12s linear}
 .banner{background:#3b1111;border:1px solid var(--danger);border-radius:8px;padding:8px 12px;margin:10px 16px;display:none}
 .banner.show{display:block}
-@media (max-width:640px){.pill{display:none} header{padding:8px 10px} #log{padding:12px 10px}}
+@media (max-width:640px){.pill{display:none} header{padding:8px 10px} #log{padding:12px 10px} .prog{flex-direction:column;align-items:stretch;gap:4px} .prog-track{flex:none;width:100%}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -138,6 +141,31 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
     statusEl.appendChild(span);
   }
 
+  function setPromptProgress(pp) {
+    const total = Math.max(0, Number(pp.total) || 0);
+    const cache = Math.max(0, Number(pp.cache) || 0);
+    const processed = Math.max(0, Number(pp.processed) || 0);
+    const timeMs = Math.max(0, Number(pp.time_ms) || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
+    const uncached = Math.max(0, processed - cache);
+    const rate = timeMs > 0 && uncached > 0 ? " · " + Math.round((uncached * 1000) / timeMs).toLocaleString() + " tok/s" : "";
+    const cachedTxt = cache > 0 ? " (" + cache.toLocaleString() + " cached)" : "";
+    statusEl.innerHTML = "";
+    const wrap = document.createElement("div"); wrap.className = "prog";
+    const track = document.createElement("div"); track.className = "prog-track";
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", "100");
+    track.setAttribute("aria-valuenow", String(pct));
+    const fill = document.createElement("div"); fill.className = "prog-fill";
+    fill.style.width = pct + "%";
+    track.appendChild(fill);
+    const label = document.createElement("span");
+    label.textContent = "Processing prompt " + pct + "% · " + processed.toLocaleString() + " / " + total.toLocaleString() + " tok" + cachedTxt + rate;
+    wrap.appendChild(track); wrap.appendChild(label);
+    statusEl.appendChild(wrap);
+  }
+
   async function loadModel() {
     try {
       const res = await fetch("/v1/models");
@@ -196,6 +224,7 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
       messages: messages.slice(),
       max_tokens: Math.max(1, Number($("maxTokens").value) || 1024),
       stream: true,
+      return_progress: true,
       stream_options: { include_usage: true }
     };
     const temp = Number($("temperature").value);
@@ -235,6 +264,7 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
           if (data === "[DONE]") continue;
           let obj; try { obj = JSON.parse(data); } catch (_) { continue; }
           if (obj.error) throw new Error(obj.error.message || JSON.stringify(obj.error));
+          if (obj.prompt_progress && firstTokenMs === null) setPromptProgress(obj.prompt_progress);
           if (obj.usage && obj.usage.completion_tokens) tokens = obj.usage.completion_tokens;
           const choice = obj.choices && obj.choices[0];
           if (!choice) continue;

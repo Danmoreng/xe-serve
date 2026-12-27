@@ -317,7 +317,7 @@ public:
                 bool capture_mtp = false, const std::function<bool()>& abort_fn = {});
     int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk, std::vector<float>* logits = nullptr,
                      bool capture_mtp = false, const std::function<bool()>& abort_fn = {},
-                     bool skip_output = false);
+                     bool skip_output = false, const std::function<bool(int)>& on_progress = {});
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,

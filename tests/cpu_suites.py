@@ -122,6 +122,7 @@ SUITES = [
     cpp("test_prefill_abort_gate_cpu"),
     cpp("test_prefill_glue_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=["-ffp-contract=off"]),
+    cpp("test_prompt_progress_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),
     cpp("test_protocols_and_agent"),
     cpp("test_anthropic_cache_control_cpu"),
     cpp("test_q4_asymmetric_kv_cpu"),

@@ -208,7 +208,8 @@ public:
 
     // Prefill `n` tokens starting at current pos_ (returns next token id if sample_last is true).
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                bool sample_last = true, std::vector<float>* out_logits = nullptr);
+                bool sample_last = true, std::vector<float>* out_logits = nullptr,
+                const std::function<bool(int)>& on_progress = {});
 
     // Single-token decode step at pos_ (advances pos_ by 1, returns sampled next token id).
     int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
@@ -624,7 +625,8 @@ public:
     void save_hot_profile();
 
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                bool sample_last = true, std::vector<float>* out_logits = nullptr);
+                bool sample_last = true, std::vector<float>* out_logits = nullptr,
+                const std::function<bool(int)>& on_progress = {});
     int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                     std::vector<float>* out_logits = nullptr);
 
@@ -702,7 +704,8 @@ public:
     void save_hot_profile();
 
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                bool sample_last = true, std::vector<float>* out_logits = nullptr);
+                bool sample_last = true, std::vector<float>* out_logits = nullptr,
+                const std::function<bool(int)>& on_progress = {});
     int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                     std::vector<float>* out_logits = nullptr);
 

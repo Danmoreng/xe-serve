@@ -1082,14 +1082,15 @@ public:
                 bool seed_dspark = false, std::function<bool()> should_abort = nullptr);
     int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk_size, std::vector<float>* logits,
                      bool seed_dspark = false, std::function<bool()> should_abort = nullptr,
-                     bool skip_output = false);
+                     bool skip_output = false, const std::function<bool(int)>& on_progress = {});
     int num_slots() const { return stages_.empty() ? 1 : stages_.front()->num_slots(); }
     int slot_pos(int slot) const { return stages_.front()->slot_pos(slot); }
     void bind_slot(int slot);
     void reset_slot(int slot);
     int prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
                           std::vector<float>* logits, bool seed_dspark = false,
-                          std::function<bool()> should_abort = nullptr, bool skip_output = false);
+                          std::function<bool()> should_abort = nullptr, bool skip_output = false,
+                          const std::function<bool(int)>& on_progress = {});
     std::vector<int32_t> forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits = nullptr);
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);

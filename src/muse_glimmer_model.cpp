@@ -9637,7 +9637,8 @@ int MuseGlimmerPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, 
 int MuseGlimmerPipeline::prefill_from(std::span<const int32_t> prompt, int start_pos, int chunk,
                                       std::vector<float>* logits, bool capture_dflash,
                                       const std::function<bool()>& abort_fn, bool skip_output,
-                                      const MuseGlimmerVisionContext* vision) {
+                                      const MuseGlimmerVisionContext* vision,
+                                      const std::function<bool(int)>& on_progress) {
     const int total = (int)prompt.size();
     if (start_pos >= total) return -1;
     if (capture_dflash && start_pos == 0) {
@@ -9732,6 +9733,10 @@ int MuseGlimmerPipeline::prefill_from(std::span<const int32_t> prompt, int start
                 }
                 pp_workers_->run(jobs);
                 if (got_last) tok = last_tok;
+                if (on_progress && c_end > c_begin) {
+                    const auto& last_ch = chunks[(size_t)(c_end - 1)];
+                    if (!on_progress(last_ch.first + last_ch.second)) return -1;
+                }
             }
             return tok;
         }
@@ -9784,6 +9789,11 @@ int MuseGlimmerPipeline::prefill_from(std::span<const int32_t> prompt, int start
             }
             pp_workers_->run(jobs);
             if (got_last) tok = last_tok;
+            if (on_progress && wave >= S - 1) {
+                const int done_c = wave - (S - 1);
+                if (done_c >= 0 && done_c < nc && !on_progress(chunks[(size_t)done_c].first + chunks[(size_t)done_c].second))
+                    return -1;
+            }
         }
         return tok;
     }
@@ -9831,6 +9841,10 @@ int MuseGlimmerPipeline::prefill_from(std::span<const int32_t> prompt, int start
                 const int n_ing = n - r0;
                 dflash_ingest_committed(p + r0, n_ing, r0);
             }
+        }
+        if (on_progress && !on_progress(p + n)) {
+            for (auto& rt : runtimes_) if (rt) rt->sync();
+            return -1;
         }
     }
     return tok;

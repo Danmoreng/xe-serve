@@ -2427,6 +2427,7 @@ struct PreparedChat {
     bool is_chat = true;
     bool stream = false;
     bool include_usage = false;
+    bool return_progress = false;
     ChatTemplateOptions chat_opt;
     std::unordered_map<std::string, ToolParamSchema> tool_schemas;
     bool tools_enabled = false;
@@ -2536,6 +2537,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
     bool have_flag = false;
     if (!read_optional_bool(jbody, "stream", p.stream, have_flag, e.message)) return false;
+    if (!read_optional_bool(jbody, "return_progress", p.return_progress, have_flag, e.message)) return false;
     if (jbody.has("stream_options") && jbody.at("stream_options").type != JsonVal::Null) {
         const auto& so = jbody.at("stream_options");
         if (so.type != JsonVal::Object) {
@@ -2853,6 +2855,7 @@ struct GenSink {
     std::function<bool(const std::string&)> on_tool_args;
     std::function<bool(const ParsedToolCall&)> on_tool_end;
     std::function<bool()> on_wait; // polled while the request is queued or prefilling (keep-alives)
+    std::function<bool(const xe2::PromptProgress&)> on_prompt_progress;
     xe2::HttpLogprobReports* logprobs = nullptr;
 };
 
@@ -3045,6 +3048,16 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         }
         return stop_requested() || peer_disconnected();
     };
+    if (sink.on_prompt_progress) {
+        p.greq.on_prompt_progress = [&](const xe2::PromptProgress& prog) -> bool {
+            if (stop_requested() || peer_disconnected()) return false;
+            if (!sink.on_prompt_progress(prog)) {
+                r.client_disconnected = true;
+                return false;
+            }
+            return true;
+        };
+    }
 
     p.greq.on_generated_token = [&metrics] { metrics.record_live_token(); };
     try {
@@ -3077,11 +3090,13 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         });
     } catch (const std::exception& ex) {
         p.greq.abort_probe = nullptr;
+        p.greq.on_prompt_progress = nullptr;
         r.failed = true;
         r.error = ex.what();
         return r;
     }
     p.greq.abort_probe = nullptr;
+    p.greq.on_prompt_progress = nullptr;
 
     if (stop_filter.stopped()) r.stats.finish_reason = "stop";
 
@@ -3268,6 +3283,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"reasoning_efforts\":" + efforts_json +
            ",\"default_reasoning_effort\":" + json_escape(eff_def_name) +
            ",\"prefix_cache\":" + (cfg.prefix_cache ? "true" : "false") +
+           ",\"prompt_progress\":true" +
            ",\"vision\":" + (cfg.vision ? "true" : "false") +
            ",\"vision_vram_mib\":" + std::to_string(cfg.vision ? cfg.vision_vram_mib : 0) +
            ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
@@ -3713,6 +3729,15 @@ int run_openai_http_server(
                 GenSink sink;
                 if (prep.greq.sampling.reports_logprobs()) sink.logprobs = &token_reports;
                 if (stream) {
+                    if (prep.return_progress) {
+                        const std::string req_id_json = json_escape(req_id);
+                        const std::string model_id_json = json_escape(cfg.model_id);
+                        sink.on_prompt_progress = [&, is_chat, req_id_json, created, model_id_json](
+                                                      const xe2::PromptProgress& prog) -> bool {
+                            return send_sse_frame(xe2::build_prompt_progress_sse(
+                                is_chat, req_id_json, created, model_id_json, prog));
+                        };
+                    }
                     sink.on_reasoning = [&](const std::string& st) -> bool {
                         return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
                     };

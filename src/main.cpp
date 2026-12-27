@@ -330,9 +330,12 @@ struct SessionIO {
     std::shared_ptr<xe2::core::XeSessionGuard> guard;
     std::function<void()> on_generated_token;
     std::shared_ptr<std::atomic<int>> cache_read_tokens;
+    std::shared_ptr<xe2::PromptProgressReporter> prompt_progress;
 
     bool should_abort() const {
-        return xe2::serve_stop_requested() || (abort_probe && abort_probe());
+        return xe2::serve_stop_requested() ||
+               (prompt_progress && prompt_progress->aborted()) ||
+               (abort_probe && abort_probe());
     }
     // Drafted tokens skip the budget, so serial-only sessions draft only once the budget is settled.
     bool budget_blocks_drafts() const { return thinking_budget && !thinking_budget->settled(); }
@@ -364,6 +367,7 @@ static SessionIO make_server_io(const GenerateRequest& req, TokenCallback cb, Ge
     io.structured = req.structured.get();
     io.on_generated_token = req.on_generated_token;
     io.cache_read_tokens = req.cache_read_tokens;
+    if (req.on_prompt_progress) io.prompt_progress = std::make_shared<xe2::PromptProgressReporter>(req.on_prompt_progress);
     if (req.thinking_budget.enabled()) io.thinking_budget = std::make_shared<xe2::ThinkingBudget>(req.thinking_budget);
     if (req.sampling.repetition_guard || req.sampling.max_generation_seconds > 0.0f) {
         io.guard = std::make_shared<xe2::core::XeSessionGuard>(
@@ -424,12 +428,31 @@ static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
     io.stats->spec_rounds = spec_rounds;
 }
 
+// Emits llama-server-style prompt processing progress when enabled on a streaming HTTP request.
+static bool report_prefill_progress(const SessionIO& io, int pos, int n_prompt,
+                                    std::chrono::steady_clock::time_point t_pre0, int cached_tokens = 0) {
+    if (!io.prompt_progress) return true;
+    const int64_t elapsed_ms = (int64_t)std::llround(xe2::core::xe_ms_since(t_pre0));
+    return io.prompt_progress->emit(n_prompt, cached_tokens, pos, elapsed_ms);
+}
+
+static std::function<bool(int)> make_prefill_progress_cb(const SessionIO& io, int n_prompt,
+                                                         std::chrono::steady_clock::time_point t_pre0,
+                                                         int cached_tokens = 0) {
+    if (!io.prompt_progress) return {};
+    return [pp = io.prompt_progress, n_prompt, t_pre0, cached_tokens](int processed) -> bool {
+        return pp->emit(n_prompt, cached_tokens, processed,
+                        (int64_t)std::llround(xe2::core::xe_ms_since(t_pre0)));
+    };
+}
+
 // Top of every prefill loop: a client that left (or a server that is stopping) must not keep the
 // engine for the rest of a dead prefill. Returns true when the session should end here.
 static bool prefill_aborted(const SessionIO& io, int pos, int n_prompt,
                             std::chrono::steady_clock::time_point t_pre0, int cached_tokens = 0) {
     if (io.cache_read_tokens && cached_tokens > 0)
         io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
+    (void)report_prefill_progress(io, pos, n_prompt, t_pre0, cached_tokens);
     if (!io.should_abort()) return false;
     double prefill_ms = xe2::core::xe_ms_since(t_pre0);
     fill_stats(io, n_prompt, 0, prefill_ms, 0.0, true, 0, 0, cached_tokens);
@@ -566,6 +589,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         }
         pos += chunk;
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     auto t_pre1 = std::chrono::steady_clock::now();
     xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -844,6 +868,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
         }
         pos += chunk;
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     xe2::host_profile_report("prefill");
     const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pre0).count();
     // Snapshot before decode overwrites ring slots (captures both target KV and attached DFlash K/V planes).
@@ -1130,6 +1155,7 @@ static int run_llama_session(SerialEngine& engine,
             live->note_kv_write(pos);
         }
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
@@ -1423,6 +1449,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
                                         xe2::NemotronHPrefixAccess::bytes(engine), std::move(snap));
         }
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     const double prefill_ms = ms_since(t_pre0);
     if (!io.quiet) {
         xe2::core::xe_print_sampling_banner({
@@ -1713,6 +1740,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
         }
         pos += chunk;
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
@@ -2252,6 +2280,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         }
         pos += chunk;
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     dflash2.observe_tokens(prompt.data(), n_prompt);
     dflash2.observe_tokens(&first_tok, 1);
     auto t_pre1 = std::chrono::steady_clock::now();
@@ -2516,7 +2545,17 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
     std::vector<float>* lp = dump_logits_path.empty() ? nullptr : &logits;
 
     auto t0 = std::chrono::steady_clock::now();
-    int32_t next_tok = engine.prefill(prompt.data(), (int)prompt.size(), sp, sampler, true, lp);
+    if (!report_prefill_progress(io, 0, (int)prompt.size(), t0, 0)) {
+        prefill_aborted(io, 0, (int)prompt.size(), t0, 0);
+        return 0;
+    }
+    const auto hy_prog = make_prefill_progress_cb(io, (int)prompt.size(), t0, 0);
+    int32_t next_tok = engine.prefill(prompt.data(), (int)prompt.size(), sp, sampler, true, lp, hy_prog);
+    if (next_tok < 0 && io.should_abort()) {
+        prefill_aborted(io, engine.pos(), (int)prompt.size(), t0, 0);
+        return 0;
+    }
+    report_prefill_progress(io, (int)prompt.size(), (int)prompt.size(), t0, 0);
     auto t1 = std::chrono::steady_clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -2748,6 +2787,7 @@ static int run_lfm3_session(xe2::Lfm3Engine& engine,
         }
         pos += chunk;
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     const double prefill_ms = ms_since(t_pre0);
 
     if (!dump_logits_path.empty()) {
@@ -2973,6 +3013,7 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
         }
         pos += chunk;
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, 0);
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
@@ -3126,6 +3167,7 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
         }
         pos += chunk;
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, 0);
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
@@ -3691,9 +3733,20 @@ public:
             std::optional<xe2::TokenLogprobInfo> logprobs;
         };
         std::deque<ReportedToken> tok_queue;
+        xe2::PromptProgressSlot progress;
         bool stream_closed = false;
         bool streamed_token = false;
         std::atomic<bool> cancelled{false};
+
+        void publish_progress(int processed, int64_t elapsed_ms) {
+            if (!req.on_prompt_progress || cancelled.load(std::memory_order_relaxed)) return;
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                notify = progress.publish_locked({(int)req.prompt_ids.size(), cached_tokens, processed, elapsed_ms});
+            }
+            if (notify) q_cv.notify_one();
+        }
         std::exception_ptr err;
         GenerateStats final_stats;
         bool has_stats = false;
@@ -3909,14 +3962,16 @@ public:
         // Drain token queue on the HTTP thread so slow network writes never stall the GPU thread (P1-9)!
         while (true) {
             typename Job::ReportedToken token;
+            xe2::PromptProgress prog{};
+            bool got_prog = false;
             bool got_tok = false;
             {
                 std::unique_lock<std::mutex> lk(job->q_mu);
                 // While the job is queued or prefilling no token ever arrives, so this periodic wake is
                 // the only place a client that dropped before its first token can be noticed.
                 bool ready = job->q_cv.wait_for(lk, kAbortProbeInterval,
-                                                [&]() { return !job->tok_queue.empty() || job->stream_closed; });
-                if (!ready && job->tok_queue.empty() && !job->stream_closed) {
+                                                [&]() { return job->progress.pending || !job->tok_queue.empty() || job->stream_closed; });
+                if (!ready && !job->progress.pending && job->tok_queue.empty() && !job->stream_closed) {
                     std::function<bool()> probe = req.abort_probe;
                     lk.unlock();
                     bool gone = false;
@@ -3928,14 +3983,26 @@ public:
                     if (gone) return cancel_and_wait();
                     continue;
                 }
-                if (!job->tok_queue.empty()) {
+                got_prog = job->progress.take_locked(prog);
+                if (!got_prog && !job->tok_queue.empty()) {
                     token = std::move(job->tok_queue.front());
                     job->tok_queue.pop_front();
                     got_tok = true;
-                } else if (job->stream_closed) {
+                } else if (!got_prog && job->stream_closed) {
                     if (job->err) std::rethrow_exception(job->err);
                     return job->final_stats;
                 }
+            }
+            if (got_prog && req.on_prompt_progress) {
+                bool keep = false;
+                try {
+                    keep = req.on_prompt_progress(prog);
+                } catch (...) {
+                    job->cancelled.store(true, std::memory_order_relaxed);
+                    throw;
+                }
+                if (!keep) return cancel_and_wait();
+                continue;
             }
             if (got_tok && job->on_token) {
                 bool keep = false;
@@ -5304,6 +5371,7 @@ private:
                             if (job->upload) {
                                 // Text only. Defer context setup until the worker releases the slot.
                                 report_cache_read_tokens(job->req, job->cached_tokens);
+                                job->publish_progress(job->cached_tokens, 0);
                                 job->lookup_done = true;
                                 if (engine_.kv_unified()) job->kv_reserved = kv_need_tokens;
                                 slot_live_[(size_t)job->slot_id].invalidate();
@@ -5334,6 +5402,7 @@ private:
                         }
                         job->lookup_done = true;
                         report_cache_read_tokens(job->req, job->cached_tokens);
+                        job->publish_progress(job->cached_tokens, 0);
                         if (auto* df = job->dflash) {
                             if (!use_live) {
                                 if (snap && snap_len > 0) df->restore_kv_snapshot(snap->df_k_cache, snap->df_v_cache);
@@ -5611,10 +5680,16 @@ private:
                             if (engine_.can_pp_prefill_pipe(n_ch)) {
                                 int pp_out_tok = 0;
                                 const auto abort_probe = [j]() { return j->cancelled.load(std::memory_order_relaxed); };
+                                const std::function<bool(int)> pp_prog = j->req.on_prompt_progress
+                                    ? std::function<bool(int)>([j](int processed) {
+                                          j->publish_progress(processed, (int64_t)std::llround(xe2::core::xe_ms_since(j->t_start)));
+                                          return !j->cancelled.load(std::memory_order_relaxed);
+                                      })
+                                    : std::function<bool(int)>{};
                                 const int pp_done = engine_.forward_prefill_pp_pipe(
                                     &j->req.prompt_ids[j->prefill_pos], j->prefill_pos, rem, prefill_chunk_,
                                     &pp_out_tok, /*compute_lm_head=*/true, nullptr, /*compute_topk=*/true,
-                                    abort_probe, /*feed_mtp=*/j->mtp_ready);
+                                    abort_probe, /*feed_mtp=*/j->mtp_ready, pp_prog);
                                 if (pp_done < 0) {
                                     j->finish_reason = "stop";
                                     finish_job(j, free_slots);
@@ -5685,6 +5760,7 @@ private:
                     j->cur_tok = first_tok;
                     j->cur_pos = n_prompt;
                     j->prefilling = false;
+                    j->publish_progress(j->prefill_pos, (int64_t)std::llround(j->prefill_ms));
                     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                         if (!engine_.test_prefill_paths_.empty()) {
                             const auto& c = engine_.test_prefill_paths_[j->slot_id];
@@ -5747,6 +5823,7 @@ private:
                         }
                     }
                     j->prefill_pos = end;
+                    j->publish_progress(end, (int64_t)std::llround(xe2::core::xe_ms_since(j->t_start)));
                     if (!j->dflash) checkpoint.save(end, engine_, j->mtp_ready);
                 }
                 break; // Interleave 1 prefill chunk per decode step so active users get smooth SSE latency!
@@ -6423,7 +6500,8 @@ static int run_qwen4_session(EngineT& engine,
                                                      /*compute_lm_head=*/lm_want_lm,
                                                      want_full_logits ? logits_host.data() : nullptr,
                                                      /*compute_topk=*/lm_want_lm && use_gpu_topk,
-                                                     io.abort_probe, /*feed_mtp=*/use_mtp)
+                                                     io.abort_probe, /*feed_mtp=*/use_mtp,
+                                                     make_prefill_progress_cb(io, n_prompt, t_pre0, cached_tokens))
                 : 0;
             if (lm_done > 0) pos += lm_done;
             if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
@@ -6483,7 +6561,8 @@ static int run_qwen4_session(EngineT& engine,
                         &pp_out_tok, /*compute_lm_head=*/true,
                         want_full_logits ? logits_host.data() : nullptr,
                         /*compute_topk=*/use_gpu_topk,
-                        io.abort_probe, /*feed_mtp=*/use_mtp);
+                        io.abort_probe, /*feed_mtp=*/use_mtp,
+                        make_prefill_progress_cb(io, n_prompt, t_pre0, cached_tokens));
                     if (pp_done < 0) {
                         prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens);
                         q4_abort_prefill_cleanup(engine, live_state);
@@ -6581,6 +6660,7 @@ static int run_qwen4_session(EngineT& engine,
         pos += chunk;
         checkpoint.save(pos, engine, use_mtp, first_tok);
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     auto t_pre1 = std::chrono::steady_clock::now();
     xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -7522,6 +7602,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         if (is_last ? !defer_ctx : df_ingest.ring_complete(pos, df.cfg().sliding_window))
             checkpoint.save_dflash(pos, engine, df);
     }
+    report_prefill_progress(io, n_prompt, n_prompt, t_pre0, cached_tokens);
     auto t_pre1 = std::chrono::steady_clock::now();
     xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -8822,11 +8903,16 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         ckey, cached_tokens, system_prefix_tokens, think_open_id,
         prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
     int cur_pos = cached_tokens;
+    const auto nc_prog = make_prefill_progress_cb(io, n_prompt, t0, cached_tokens);
+    if (!report_prefill_progress(io, cur_pos, n_prompt, t0, cached_tokens)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
     // Never leave overrides on the pipeline when yielding the engine to another slot.
     auto prefill_segment = [&](const std::vector<int32_t>& ids, bool skip_output) {
         return vision.prefill(pipe, cur_pos, (int)ids.size(), abort_cb, [&] {
             return pipe.prefill_from(ids, cur_pos, prefill_chunk, !skip_output && want_logits ? &logits : nullptr,
-                                     want_mtp, abort_cb, skip_output);
+                                     want_mtp, abort_cb, skip_output, nc_prog);
         });
     };
     // With other requests waiting, long prompts run in segments and the engine changes hands between them.
@@ -9655,10 +9741,15 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     // full prefill. Match the batch scheduler even when snapshots are disabled.
     const bool save_checkpoints = prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0;
     int cur_pos = cached_tokens;
+    const auto mg_prog = make_prefill_progress_cb(io, n_prompt, t0, cached_tokens);
+    if (!report_prefill_progress(io, cur_pos, n_prompt, t0, cached_tokens)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
     for (int end : plan.ends) {
         if (end <= cur_pos) continue;
         const int rc = pipe.prefill_from(p32.first(end), cur_pos, prefill_chunk, nullptr, spec_on,
-                                        abort_cb, /*skip_output=*/true, has_vision ? vision : nullptr);
+                                        abort_cb, /*skip_output=*/true, has_vision ? vision : nullptr, mg_prog);
         if (rc < 0 && io.should_abort()) {
             prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
             return 0;
@@ -9673,7 +9764,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     }
     int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr,
                                 spec_on, abort_cb, /*skip_output=*/false,
-                                has_vision ? vision : nullptr);
+                                has_vision ? vision : nullptr, mg_prog);
     if (tok < 0 && io.should_abort()) {
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
         return 0;
@@ -9901,10 +9992,15 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         prompt, cached_tokens, system_prefix_tokens, think_open_id,
         prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
     int cur_pos = cached_tokens;
+    const auto glm_prog = make_prefill_progress_cb(io, n_prompt, t0, cached_tokens);
+    if (!report_prefill_progress(io, cur_pos, n_prompt, t0, cached_tokens)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
     auto run_checkpoint_seg = [&](int target_pos) -> bool {
         if (target_pos <= cur_pos) return true;
         std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
-        const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, want_mtp, abort_cb, /*skip_output=*/true);
+        const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, want_mtp, abort_cb, /*skip_output=*/true, glm_prog);
         if (rc < 0 && io.should_abort()) return false;
         auto snap = pipe.capture_prefix_snapshot();
         const uint64_t sb = snap.bytes();
@@ -9922,7 +10018,7 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         return 0;
     }
     int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr,
-                                want_mtp, abort_cb, /*skip_output=*/false);
+                                want_mtp, abort_cb, /*skip_output=*/false, glm_prog);
     if (tok < 0 && io.should_abort()) {
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
         return 0;
@@ -10167,10 +10263,15 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             prompt, cached_tokens, system_prefix_tokens, think_open_id,
             pc_active && prefix_cache->max_bytes() > 0);
         int cur_pos = cached_tokens;
+        const auto ds_prog = make_prefill_progress_cb(io, n_prompt, t0, cached_tokens);
+        if (!report_prefill_progress(io, cur_pos, n_prompt, t0, cached_tokens)) {
+            prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+            return 0;
+        }
         auto run_checkpoint_seg = [&](int target_pos) -> bool {
             if (target_pos <= cur_pos) return true;
             std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
-            const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, use_dspark, abort_cb, /*skip_output=*/true);
+            const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, use_dspark, abort_cb, /*skip_output=*/true, ds_prog);
             if (rc < 0 && io.should_abort()) return false;
             auto snap = pipe.capture_prefix_snapshot();
             const uint64_t sb = snap.bytes();
@@ -10188,7 +10289,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             return 0;
         }
         tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr, use_dspark, abort_cb,
-                                /*skip_output=*/false);
+                                /*skip_output=*/false, ds_prog);
         if (tok < 0 && io.should_abort()) {
             prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
             return 0;

@@ -8919,7 +8919,7 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
 
 int DeepseekV41Pipeline::prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
                                       std::vector<float>* logits, bool seed_dspark, std::function<bool()> should_abort,
-                                      bool skip_output) {
+                                      bool skip_output, const std::function<bool(int)>& on_progress) {
     const int n_prompt = (int)prompt.size();
     if (n_prompt < 1) throw std::runtime_error("deepseek_v41: empty prompt");
     if (start_pos < 0 || start_pos >= n_prompt) {
@@ -9002,6 +9002,7 @@ int DeepseekV41Pipeline::prefill_from(const std::vector<int32_t>& prompt, int st
                 const int end = pos + n;
                 if (end > n_prompt - win) dspark_seed_prefill(end);
             }
+            if (on_progress && !on_progress(pos + n)) return -1;
         }
         for (auto& s : stages_) s->end_prefill_loan(/*rehydrate=*/true);
         return tok;
@@ -9040,10 +9041,11 @@ int DeepseekV41Pipeline::prefill_from(const std::vector<int32_t>& prompt, int st
             }
         }
         if (aborted || (should_abort && should_abort())) return -1;
-        if (last == depth - 1 && seed_dspark && has_dspark()) {
+        if (last == depth - 1) {
             const int chunk = tick - last;
             const int end = (chunk == chunks - 1) ? n_prompt : (start_pos + (chunk + 1) * cs);
-            if (end > n_prompt - win) dspark_seed_prefill(end);
+            if (seed_dspark && has_dspark() && end > n_prompt - win) dspark_seed_prefill(end);
+            if (on_progress && !on_progress(end)) return -1;
         }
     }
     for (auto& s : stages_) s->end_prefill_loan(/*rehydrate=*/true);
@@ -9062,9 +9064,10 @@ void DeepseekV41Pipeline::reset_slot(int slot) {
 
 int DeepseekV41Pipeline::prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
                                            std::vector<float>* logits, bool seed_dspark,
-                                           std::function<bool()> should_abort, bool skip_output) {
+                                           std::function<bool()> should_abort, bool skip_output,
+                                           const std::function<bool(int)>& on_progress) {
     bind_slot(slot);
-    return prefill_from(prompt, start_pos, chunk_size, logits, seed_dspark, std::move(should_abort), skip_output);
+    return prefill_from(prompt, start_pos, chunk_size, logits, seed_dspark, std::move(should_abort), skip_output, on_progress);
 }
 
 std::vector<int32_t> DeepseekV41Pipeline::forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits) {

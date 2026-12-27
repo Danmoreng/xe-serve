@@ -76,7 +76,8 @@ public:
                                 int* out_next_token, bool compute_lm_head,
                                 float* dump_last_logits = nullptr, bool compute_topk = true,
                                 const std::function<bool()>& abort_probe = nullptr,
-                                bool feed_mtp = false);
+                                bool feed_mtp = false,
+                                const std::function<bool(int)>& on_progress = {});
 
     void init_pp_replay_events() noexcept;
     void reset_pp_replay_events();
@@ -163,7 +164,8 @@ public:
     }
     void abort_prefill_layer_slice() noexcept {} bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int*, int, int, int) {} int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
+                                    const std::function<bool()>& = nullptr, bool = false,
+                                    const std::function<bool(int)>& = {}) { return 0; }
     // Final-stage MTP runs on ranks_.back(); verify/commit span all stages. DFlash/SoloSpec require 1 engine.
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) { throw std::runtime_error("Fail-closed: batched commit_verify_batch is not supported with --pp"); }
