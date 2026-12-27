@@ -7,6 +7,7 @@
 // (2x/4x/8x GPUs), lineage prefix caching (ndiff = 0), GPU top-64 sampling, and [TS-MBU] profiling.
 
 #include "dsv41_ep.hpp"
+#include "exl3_dense_prefill_plan.hpp"
 #include "l0_runtime.hpp"
 #include "muse_glimmer_config.hpp"
 #include "muse_glimmer_vision.hpp"
@@ -27,6 +28,26 @@
 
 namespace xe2 {
 
+// An EXL3 prefill may share the projection GEMMs only when all spans
+// would choose the same precision on their own. Keep both Xe2 INT8
+// thresholds so TP stages with different core counts agree as well.
+constexpr bool muse_exl3_prefill_compatible(int first, int next, int joined, bool tp2 = false) noexcept {
+    // Decode uses the same tiled path through 16 rows. Do not mix it with
+    // prefill or cross the split-KV (32) and quad projection (64) cutoffs.
+    if (first <= 64 || next <= 64) return joined <= 16;
+    // With TP2, the sliced P2P path can quantize once per row while
+    // the fallback uses groups of 128. Preserve eligibility for each
+    // constituent, including when two unsliced spans would form a slice.
+    if (tp2) {
+        const bool sliced = exl3_dp_choose_tp_slices(first) > 1;
+        if ((exl3_dp_choose_tp_slices(next) > 1) != sliced ||
+            (exl3_dp_choose_tp_slices(joined) > 1) != sliced) return false;
+    }
+    return (first < kExl3DpMinRowsInt8Small) == (next < kExl3DpMinRowsInt8Small) &&
+           (first < kExl3DpMinRowsInt8) == (next < kExl3DpMinRowsInt8) &&
+           (first < kExl3DpMinRowsFp16) == (next < kExl3DpMinRowsFp16);
+}
+
 enum class MuseKvQuant {
     BF16 = 0,
     Q4 = 1, // QAT fractional_q4 (group_size=32) on global attention layers; SWA layers stay BF16
@@ -44,6 +65,7 @@ struct MuseGlimmerOptions {
     Dsv41EpPeer* tp_peer = nullptr;
     std::string dflash_dir; // optional path to Muse DFlash-2 assistant directory
     int dflash_k = 15;      // default K=15 (block_size=16)
+    bool dflash_int4 = false; // load-time RTN INT4 (fractional_q4 gs=256) for BF16 DFlash-2 drafters
     bool verbose = false;
     int batch_slots = 1; // opt-in single-GPU continuous batching (2..32 slots across INT4 & EXL3)
 };

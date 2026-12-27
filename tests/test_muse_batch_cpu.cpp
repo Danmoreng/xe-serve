@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "muse_batch.hpp"
+#include <array>
 #include <cassert>
 #include <future>
 #include <latch>
@@ -695,14 +696,6 @@ void test_vision() {
         catch (const std::invalid_argument&) { rejected = true; }
         assert(rejected);
     }
-    auto oversized = request(1);
-    oversized.prompt_ids.assign(8193, 77);
-    oversized.images.resize(1);
-    oversized.images[0].num_tokens = 8193;
-    bool limited = false;
-    try { Vision{}.align(oversized, 77); }
-    catch (const std::invalid_argument&) { limited = true; }
-    assert(limited);
     auto cached = image_request(8);
     auto& hit = *cached.muse_vision;
     hit.encode = {};
@@ -760,6 +753,117 @@ void test_vision() {
     });
 }
 
+void test_deferred_vision_history() {
+    using namespace xe2::muse_batch;
+    Fake model;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 16384;
+    PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 1 << 20;
+    struct Encoder {
+        std::vector<int> prepared, encoded;
+        std::weak_ptr<const std::vector<uint16_t>> previous;
+        int image_token_id() const { return 77; }
+        int out_hidden_size() const { return 1; }
+        xe2::MusePreparedImage prepare_image(const uint8_t* bytes, size_t len) {
+            assert(previous.expired() && len == 1);
+            const auto tag = bytes[0];
+            prepared.push_back(tag);
+            if (tag == 5) throw std::runtime_error("invalid deferred image");
+            xe2::MusePreparedImage image;
+            image.digest = xe2::sha256_bytes({bytes, len});
+            image.num_tokens = tag <= 2 ? 4096 : 1;
+            image.grid_h = image.grid_w = tag <= 2 ? 128 : 2;
+            image.patches.push_back(tag);
+            return image;
+        }
+        xe2::Qwen4ImageCache::Embeddings encode_prepared(const xe2::MusePreparedImage& image) {
+            auto tag = image.patches.at(0);
+            encoded.push_back(tag);
+            auto data = std::make_shared<std::vector<uint16_t>>(image.num_tokens, tag);
+            previous = data;
+            return data;
+        }
+    } encoder;
+    auto& prepared = encoder.prepared;
+    auto& encoded = encoder.encoded;
+    auto& previous = encoder.previous;
+    auto budget = std::make_shared<VisionBudget>();
+    auto history = [&](int count, uint8_t last = 0) {
+        auto req = request(1);
+        // 4096 + 4096 + 1 image tokens, with a text-only chunk before the
+        // first patch and room to retire one image before the next arrives.
+        for (int i = 1; i <= count; ++i) {
+            auto& im = req.images.emplace_back();
+            im.grid_h = im.grid_w = i <= 2 ? 128 : 2;
+            im.num_tokens = i <= 2 ? 4096 : 1;
+            im.bytes.push_back((i == count && last) ? last : uint8_t(i));
+            req.prompt_ids.insert(req.prompt_ids.end(), 64, 42);
+            req.prompt_ids.insert(req.prompt_ids.end(), im.num_tokens, 77);
+            req.prompt_ids.push_back(42);
+        }
+        assert(prepare_vision(req, encoder, budget));
+        assert(req.muse_vision->image_tags.size() == size_t(count));
+        return req;
+    };
+    {
+        auto eager = history(2);
+        assert((prepared == std::vector<int>{1, 2}) && eager.muse_vision->deferred.empty());
+        prepared.clear();
+        auto a = history(3), b = history(3, 6);
+        assert(prepared.empty() && a.muse_vision->deferred.size() == 3);
+        // RAM prefix reuse must stop at a replacement image of identical size.
+        const int boundary = a.muse_vision->image_tags.back().prompt_pos;
+        assert(xe2::muse_prefix_lcp(a.prompt_ids, a.muse_vision->image_tags,
+                                  b.prompt_ids, b.muse_vision->image_tags, int(a.prompt_ids.size())) == boundary);
+        a.muse_vision->skip_before(boundary);
+        assert(a.muse_vision->deferred[0].empty() && a.muse_vision->deferred[1].empty());
+        assert(!a.muse_vision->needs_image(boundary) && a.muse_vision->needs_image(boundary + 1));
+    }
+    model.on_vision = [&](const auto* ctx) {
+        if (!ctx) return;
+        const int start = model.prefill_starts.back();
+        if (start == 0) assert(prepared.empty());
+        for (size_t i = 0; i < ctx->spans.size(); ++i) {
+            const auto& span = ctx->spans[i];
+            const bool overlaps = span.prompt_pos < start + model.chunk_limit() &&
+                                  span.prompt_pos + span.num_tokens > start;
+            assert((span.embeds_bf16 != nullptr) == overlaps);
+            if (overlaps) assert(span.embeds_bf16[span.num_tokens - 1] == i + 1);
+        }
+    };
+    run(model, cfg, {}, 0, false, [&](auto submit) {
+        auto cold = history(3);
+        auto first = submit(cold, emit);
+        assert(first.cached_tokens == 0 && first.prefill_tokens == (int)cold.prompt_ids.size());
+        assert((prepared == std::vector<int>{1, 2, 3}) && encoded == prepared);
+        assert(previous.expired() && cold.muse_vision->deferred.empty());
+
+        prepared.clear();
+        encoded.clear();
+        auto warm = history(4);
+        auto next = submit(warm, emit);
+        assert(next.cached_tokens == (int)cold.prompt_ids.size());
+        assert(prepared == std::vector<int>{4} && encoded == prepared);
+        assert(previous.expired() && warm.muse_vision->deferred.empty());
+
+        prepared.clear();
+        encoded.clear();
+        auto bad = history(5);
+        std::string error;
+        try { submit(bad, emit); }
+        catch (const std::exception& e) { error = e.what(); }
+        assert(error.find("invalid deferred image") != std::string::npos);
+        assert(prepared == std::vector<int>{5} && encoded.empty());
+        assert(bad.muse_vision->deferred.empty() && bad.muse_vision->owners.empty());
+        // A CPU decode failure must not stop the shared worker.
+        assert(submit(request(4), emit).completion_tokens == 4);
+        return 0;
+    }, NoEvents{}, pc);
+}
+
 void test_high_concurrency_slots() {
     // 1. Validate fail-closed bounds (>32 slots, K>15, explicit budget >64 rows, adaptive with K=0).
     for (auto [n_slots, k, adaptive] : std::vector<std::tuple<int, int, bool>>{
@@ -777,15 +881,16 @@ void test_high_concurrency_slots() {
         assert(rejected);
     }
 
-    // 2. Adaptive DFlash depth for active=5..32: single-wave M<=16 budget (5->2, 6->1, 7+->0 by default).
+    // 2. Adaptive DFlash depth for active=5..32: single-wave M<=16 budget (5->2, 6..8->1, 9+->0 by default).
     {
         using xe2::muse_batch::Job;
         GenerateRequest req = request(128);
         Job j(req, 7);
         assert(j.depth(5, 7, true) == 2);
         assert(j.depth(6, 7, true) == 1);
-        assert(j.depth(7, 7, true) == 0);
-        assert(j.depth(8, 7, true) == 0);
+        assert(j.depth(7, 7, true) == 1);
+        assert(j.depth(8, 7, true) == 1);
+        assert(j.depth(9, 7, true) == 0);
         assert(j.depth(16, 7, true) == 0);
         assert(j.depth(32, 7, true) == 0);
         assert(j.depth(16, 3, false) == 3);
@@ -1304,6 +1409,31 @@ int main() {
     test_cache_independent_prefill();
     test_cached_admission(1);
     test_cached_admission(32768);
+    using xe2::muse_exl3_prefill_compatible;
+    // Tiny pre-think tails can run together, but never inside a larger prefill.
+    assert(muse_exl3_prefill_compatible(2, 2, 8));
+    assert(muse_exl3_prefill_compatible(5, 5, 15));
+    assert(muse_exl3_prefill_compatible(8, 8, 16));
+    assert(!muse_exl3_prefill_compatible(5, 5, 20));
+    assert(!muse_exl3_prefill_compatible(5, 186, 191));
+    assert(!muse_exl3_prefill_compatible(186, 5, 191));
+    assert(!muse_exl3_prefill_compatible(17, 18, 35));
+    assert(!muse_exl3_prefill_compatible(64, 65, 129));
+    assert(muse_exl3_prefill_compatible(65, 65, 130));
+    assert(!muse_exl3_prefill_compatible(128, 129, 257));
+    assert(muse_exl3_prefill_compatible(181, 192, 559));
+    assert(!muse_exl3_prefill_compatible(255, 256, 511));
+    assert(muse_exl3_prefill_compatible(256, 1024, 2048));
+    assert(!muse_exl3_prefill_compatible(1535, 1536, 3071));
+    assert(muse_exl3_prefill_compatible(1536, 2048, 3584));
+    // TP2 changes the INT8 exchange format when overlap becomes available.
+    assert(!muse_exl3_prefill_compatible(1537, 2047, 3584, true));
+    assert(!muse_exl3_prefill_compatible(1536, 1537, 3073, true));
+    assert(!muse_exl3_prefill_compatible(1537, 1536, 3073, true));
+    assert(muse_exl3_prefill_compatible(1536, 2048, 3584, true));
+    assert(muse_exl3_prefill_compatible(1537, 1537, 3074, true));
+    assert(muse_exl3_prefill_compatible(1537, 2047, 3584, false));
+
     using xe2::muse_batch::prefill_rows;
     assert(prefill_rows(4096, 0, 8192, false) == 4096);
     assert(prefill_rows(4096, 0, 8192, true) == 2048);
@@ -1312,7 +1442,13 @@ int main() {
     assert(prefill_rows(4096, 6144, 1536, true) == 1536);
     assert(prefill_rows(4096, 4096, 3583, true) == 3583);
     assert(prefill_rows(2048, 0, 4096, true) == 2048);
+    assert(prefill_rows(8192, 0, 16384, false) == 8192);
+    assert(prefill_rows(8192, 0, 16384, true) == 2048);
+    assert(prefill_rows(8192, 2048, 14336, true) == 2048);
+    assert(prefill_rows(8192, 4096, 3584, true) == 2048);
+    assert(prefill_rows(8192, 6144, 2048, false) == 2048);
     test_vision();
+    test_deferred_vision_history();
     test_high_concurrency_slots();
     test_decode_window();
     test_priority(PriorityCase::LongTail);
@@ -1469,8 +1605,12 @@ int main() {
     }
 
     // Multi-slot concurrent prefill packing test (HasMultiPrefill)
-    {
+    auto check_packing = [](xe2::MuseQuantFormat quant, std::array<int, 3> sizes, int max_spans, bool use_tp = false) {
         struct MultiFake : Fake {
+            xe2::MuseGlimmerConfig cfg_val;
+            bool tensor_parallel = false;
+            bool tp2() const { return tensor_parallel; }
+            const xe2::MuseGlimmerConfig& config() const { return cfg_val; }
             int limit = 4096;
             int chunk_limit() const { return limit; }
             int multi_calls = 0;
@@ -1494,6 +1634,10 @@ int main() {
                 fin_indices.clear();
                 for (size_t i = 0; i < reqs.size(); ++i) {
                     const auto& sp = reqs[i].span;
+                    // The three test prompts fit individually, even when their sum does not.
+                    if (cfg_val.quant_format == xe2::MuseQuantFormat::EXL3_MUL1) {
+                        assert(sp.position == 0 && sp.rows == reqs[i].total);
+                    }
                     sum += sp.rows;
                     slot_positions.at((size_t)sp.slot) = sp.position + sp.rows;
                     if (sp.position + sp.rows == reqs[i].total) {
@@ -1507,6 +1651,12 @@ int main() {
                 assert(sum <= limit);
             }
         } mf;
+        mf.cfg_val.quant_format = quant;
+        mf.tensor_parallel = use_tp;
+        struct PackEvents : Events {
+            mutable std::latch submitted{4};
+            void pending_pushed() const noexcept { submitted.count_down(); }
+        } events;
         mf.limit = 4096;
         HttpServerConfig cfg;
         cfg.max_concurrent = 4;
@@ -1514,11 +1664,11 @@ int main() {
         xe2::muse_batch::run(mf, cfg, {}, 0, false, [&](auto submit) {
             std::vector<std::thread> ths;
             std::atomic<int> done_cnt{0};
-            std::atomic<bool> vis_entered{false}, release_vis{false};
+            std::latch vis_entered{1};
             mf.on_vision = [&](const xe2::MuseGlimmerVisionContext* v) {
                 if (v) {
-                    vis_entered = true;
-                    while (!release_vis.load()) std::this_thread::yield();
+                    vis_entered.count_down();
+                    events.submitted.wait();
                 }
             };
             std::thread tvis([&] {
@@ -1528,29 +1678,37 @@ int main() {
                 assert(st.completion_tokens == 1);
                 ++done_cnt;
             });
-            while (!vis_entered.load()) std::this_thread::yield();
+            vis_entered.wait();
             for (int i = 0; i < 3; ++i) {
                 ths.emplace_back([&, i] {
                     auto rq = request(1);
-                    rq.prompt_ids.assign(1024, 10 + i);
+                    rq.prompt_ids.assign(sizes[i], 10 + i);
                     auto st = submit(rq, [](int, const xe2::TokenLogprobInfo*) { return true; });
                     assert(st.completion_tokens == 1);
-                    assert(st.prefill_tokens == 1024);
+                    assert(st.prefill_tokens == sizes[i]);
                     ++done_cnt;
                 });
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
-            release_vis = true;
             tvis.join();
             for (auto& t : ths) t.join();
             assert(done_cnt == 4);
             return 0;
-        });
+        }, events);
         assert(mf.single_vision_calls == 1);
-        assert(mf.multi_calls >= 1);
-        assert(mf.max_packed_spans >= 2);
-        assert(mf.total_packed_rows == 3072 || mf.total_packed_rows >= 2048);
-    }
+        assert(mf.max_packed_spans == max_spans);
+        assert(mf.multi_calls == (max_spans ? 1 : 0));
+        if (max_spans) assert(mf.total_packed_rows == std::min(mf.limit, max_spans * sizes[0]));
+    };
+    constexpr auto exl3 = xe2::MuseQuantFormat::EXL3_MUL1;
+    check_packing(exl3, {1024, 1024, 1024}, 3);
+    check_packing(exl3, {5, 5, 5}, 3);           // short pre-think tails
+    check_packing(exl3, {192, 192, 192}, 3);     // packed sum crosses the INT8 threshold
+    check_packing(exl3, {255, 256, 5}, 0);       // three incompatible single-prompt paths
+    check_packing(exl3, {1535, 1535, 1535}, 2);  // never take a partial third prompt
+    check_packing(xe2::MuseQuantFormat::BF16, {1535, 1535, 1535}, 3);
+    check_packing(exl3, {1792, 1792, 5}, 2);        // TP1 can pack the two large chunks
+    check_packing(exl3, {1792, 1792, 5}, 0, true);  // only the joined shape is sliced on TP2
+    check_packing(exl3, {1536, 1536, 5}, 2, true);  // sliced before and after packing
 
     // Regression: MuseSpecPolicy observes first_tok and emitted tokens (including bonus) so
     // context-copy matches on the current anchor token (not 1 token behind) in both multi-slot

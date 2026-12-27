@@ -548,11 +548,79 @@ static void test_panther_lake_igpu_fixture() {
           "Panther Lake iGPU skips discrete PCIe/ReBAR checks");
 }
 
+static void test_tp_probe_checks() {
+    Fixture f("tp_probe_dual");
+    GpuSpec g0;
+    g0.card = "card0";
+    g0.bdf = "0000:03:00.0";
+    g0.device_id = 0xE223;
+    GpuSpec g1;
+    g1.card = "card1";
+    g1.bdf = "0000:41:00.0";
+    g1.device_id = 0xE223;
+    make_gpu(f, g0);
+    make_gpu(f, g1);
+    write_file(f.sys / "devices" / "pci0000:00" / g0.bdf / "numa_node", "0\n");
+    write_file(f.sys / "devices" / "pci0000:00" / g1.bdf / "numa_node", "0\n");
+    make_host_proc(f, 128, 100, 16, 1048576);
+    make_groups(f);
+    make_render_nodes(f, 2);
+    make_kernel_pack(f);
+    make_mounts(f, "/dev/nvme0n1p1");
+    write_file(f.sys / "block" / "nvme0n1" / "queue" / "rotational", "0\n");
+
+    Options o = opts_for(f, 2);
+    o.tp_probe = true;
+    o.topology_probe = [] {
+        return std::vector<xe2::TopologyGpu>{
+            {0, 32ULL << 30, 608, false, {1}},
+            {1, 32ULL << 30, 608, false, {0}},
+        };
+    };
+    o.tp_link_probe = [](int a, int b) {
+        TpLinkMetrics m;
+        m.gpu_a = a;
+        m.gpu_b = b;
+        m.probed = true;
+        m.p2p_ok = true;
+        m.compute_queues = 1;
+        m.copy_queues = 2;
+        m.p2p_64k_us = 18.5;
+        m.p2p_4m_gbps = 11.4;
+        return m;
+    };
+    const Report r = collect_report(o);
+    check(r.exit_code == 0, "TP probe healthy dual B70 exits 0");
+    expect_status(r, "gpu.tp_probe.clique", Status::Pass);
+    expect_status(r, "gpu.tp_probe.numa", Status::Pass);
+    expect_status(r, "gpu.tp_probe.queues", Status::Pass);
+    expect_status(r, "gpu.tp_probe.link", Status::Pass);
+
+    // Cross-NUMA + degraded P2P bandwidth must warn cleanly.
+    write_file(f.sys / "devices" / "pci0000:00" / g1.bdf / "numa_node", "1\n");
+    o.tp_link_probe = [](int a, int b) {
+        TpLinkMetrics m;
+        m.gpu_a = a;
+        m.gpu_b = b;
+        m.probed = true;
+        m.p2p_ok = true;
+        m.compute_queues = 1;
+        m.copy_queues = 1;
+        m.p2p_64k_us = 62.0;
+        m.p2p_4m_gbps = 3.8;
+        return m;
+    };
+    const Report r2 = collect_report(o);
+    expect_status(r2, "gpu.tp_probe.numa", Status::Warn);
+    expect_status(r2, "gpu.tp_probe.link", Status::Warn);
+}
+
 int main() {
     test_zfs_recordsize();
     test_sha256_vector();
     test_battlemage_pci_ids();
     test_panther_lake_igpu_fixture();
+    test_tp_probe_checks();
     test_healthy_dual_b70_nvme();
     test_trap_b580_fixture();
     test_kernel_sha_mismatch();

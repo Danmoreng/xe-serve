@@ -39,6 +39,7 @@ inline constexpr uint16_t kXeb1Version = 1;
 inline constexpr uint32_t kXeb1FamilyGemma4 = 1;
 inline constexpr uint32_t kXeb1FamilyLlama = 2;
 inline constexpr uint32_t kXeb1FamilyInkling2 = 3;
+inline constexpr uint32_t kXeb1FamilyMuse = 4;
 
 struct Xeb1FileHeader {
     uint32_t magic;
