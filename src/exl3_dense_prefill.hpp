@@ -28,11 +28,14 @@ struct Exl3DpKernels {
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> strip_f16{};  // b4 .. b16
     ze_kernel_handle_t gemm_i8       = nullptr;
     ze_kernel_handle_t gemm_i8_row   = nullptr;
+    ze_kernel_handle_t gemm_i8_row_sk_p0 = nullptr;  // 2-pass exact-int32 Split-K pass 0 (K >= 16384 L2 fit)
+    ze_kernel_handle_t gemm_i8_row_sk_p1 = nullptr;  // 2-pass exact-int32 Split-K pass 1 (L2-hot load + epilogue)
     ze_kernel_handle_t gemm_f16      = nullptr;
     // Input prep kernels (row-INT8 from exl3_dense_prefill_l2, optionally upgraded to 128-GRF twins from qwen4_exl3_decode128).
     ze_kernel_handle_t prep_i8_row           = nullptr;  // exl3_input_had128_actq_row (128-GRF) or exl3_dp_actq_i8_row
     ze_kernel_handle_t prep_silu_i8_row      = nullptr;  // exl3_dp_silu_mul_actq_i8_row (256-GRF fallback)
     ze_kernel_handle_t prep_silu_i8_row_128  = nullptr;  // exl3_input_had128_silu_mul_actq_row (128-GRF + Scratch_f16)
+    ze_kernel_handle_t prep_silu_i8_row_128_reg = nullptr; // exl3_input_had128_silu_mul_actq_row_reg (128-GRF, 0 Scratch_f16, K <= 20480)
     ze_kernel_handle_t prep_silu_gu_i8_row   = nullptr;  // exl3_dp_silu_mul_actq_i8_row_gu_reg (register-cached fused [M, 2K] layout)
     ze_kernel_handle_t prep_f16              = nullptr;  // exl3_input_had128_bf16
     ze_kernel_handle_t prep_i8               = nullptr;  // exl3_input_had128_actq_g128
@@ -63,6 +66,8 @@ struct Exl3DpPart {
     int apply_h128 = 1;            // 1 for every dense projection (output Hadamard)
     bool prep_done = false;        // the scratch already holds this x rotated with this suh (same M, K, path)
     bool row_prep_done = false;    // the scratch already holds per-row INT8 (e.g. from fused SwiGLU prep)
+    void* partial_i32 = nullptr;   // optional dead-scratch int32 partial buffer for exact 2-pass Split-K (K >= 16384)
+    size_t partial_i32_bytes = 0;  // capacity of partial_i32 in bytes (needs >= gx * gy * 131072)
 };
 
 inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kernel_dir, bool want_i8,
@@ -139,6 +144,16 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
                 if (ze_kernel_handle_t sg = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row_gu_reg")) {
                     k.prep_silu_gu_i8_row = zero_spill(sg, "exl3_dp_silu_mul_actq_i8_row_gu_reg");
                 }
+                const char* no_sk = std::getenv("XE_NO_EXL3_SPLITK");
+                const bool disable_sk = (no_sk != nullptr && no_sk[0] == '1' && no_sk[1] == '\0');
+                if (!disable_sk) {
+                    ze_kernel_handle_t sk0 = l0.try_get_kernel(k.module, "exl3_dp_gemm_i8_row_sk_p0");
+                    ze_kernel_handle_t sk1 = l0.try_get_kernel(k.module, "exl3_dp_gemm_i8_row_sk_p1");
+                    if (sk0 && sk1) {
+                        k.gemm_i8_row_sk_p0 = zero_spill(sk0, "exl3_dp_gemm_i8_row_sk_p0");
+                        k.gemm_i8_row_sk_p1 = zero_spill(sk1, "exl3_dp_gemm_i8_row_sk_p1");
+                    }
+                }
             }
         }
     }
@@ -163,6 +178,9 @@ inline void exl3_dp_attach_decode128_prep(L0Runtime& l0, Exl3DpKernels& k, ze_mo
         }
         if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row")) {
             k.prep_silu_i8_row_128 = check0(h, "exl3_input_had128_silu_mul_actq_row");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row_reg")) {
+            k.prep_silu_i8_row_128_reg = check0(h, "exl3_input_had128_silu_mul_actq_row_reg");
         }
     }
 }
@@ -204,8 +222,20 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
                   p.w_pack, s.strip, p.N, n_begin, n_cnt, p.K, kExl3DpBlocksPerItem);
         const uint32_t gx = (uint32_t)((n_cnt + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
         if (use_row_i8) {
-            l0.launch(k.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                      s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);
+            const size_t sk_need = (size_t)gx * (size_t)gy * 131072ULL;
+            if (p.K >= 16384 && (p.K % 256) == 0 && p.M >= 512 &&
+                k.gemm_i8_row_sk_p0 != nullptr && k.gemm_i8_row_sk_p1 != nullptr &&
+                p.partial_i32 != nullptr && p.partial_i32_bytes >= sk_need) {
+                const int g_split = (p.K >> 7) >> 1;
+                l0.launch(k.gemm_i8_row_sk_p0, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          s.a_i8, s.strip, p.partial_i32, p.M, n_cnt, p.K, g_split);
+                l0.launch(k.gemm_i8_row_sk_p1, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.partial_i32, p.out,
+                          p.M, n_cnt, p.K, g_split, n_begin, p.ldc, p.col_off, p.apply_h128);
+            } else {
+                l0.launch(k.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);
+            }
         } else if (i8) {
             l0.launch(k.gemm_i8, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                       s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);

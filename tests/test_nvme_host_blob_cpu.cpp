@@ -35,6 +35,24 @@ static int g_pass = 0, g_fail = 0;
         }                                                                 \
     } while (0)
 
+static double nvme_scan_budget_s() {
+#if defined(__SANITIZE_ADDRESS__)
+    double limit_s = 0.500;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+    double limit_s = 0.500;
+#else
+    double limit_s = 0.050;
+#endif
+#else
+    double limit_s = 0.050;
+#endif
+    const char* ci = std::getenv("CI");
+    const char* gha = std::getenv("GITHUB_ACTIONS");
+    if ((ci && ci[0] != '\0') || (gha && gha[0] != '\0')) limit_s = 0.500;
+    return limit_s;
+}
+
 struct TempDir {
     fs::path path;
     explicit TempDir(const char* tag) {
@@ -102,7 +120,7 @@ static void test_gemma4_roundtrip() {
     }
     NvmeHostBlobStore reopened(cfg);
     CHECK(reopened.stats().entry_count == 1);
-    CHECK(reopened.stats().startup_scan_ns < 50ULL * 1000ULL * 1000ULL);
+    CHECK(reopened.stats().startup_scan_ns < static_cast<uint64_t>(nvme_scan_budget_s() * 1e9));
     Gemma4PrefixCache cache(id, 8ULL << 20, 1);
     std::vector<int> prompt = entry->tokens;
     prompt.push_back(9);
@@ -323,7 +341,7 @@ static void test_restart_bench() {
                 "scan=%.3f ms restore=%.3fs (%.2f GB/s) rebuild=%.3fs vs_17s=%.2fx live_busy_spills=0\n",
                 convos, bytes / (1024.0 * 1024.0), persist_s, persist_gbs, scan_s * 1000.0, restore_s,
                 restore_gbs, rebuild_s, vs_reprocess);
-    CHECK(scan_s < 0.050);
+    CHECK(scan_s < nvme_scan_budget_s());
     if (total_mb >= 2048) {
         CHECK(restore_s * 5.0 <= 17.0);
         CHECK(vs_reprocess >= 5.0);

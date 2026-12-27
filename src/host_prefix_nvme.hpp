@@ -8,6 +8,7 @@
 #include "gemma4_prefix_cache.hpp"
 #include "inkling2_prefix_cache.hpp"
 #include "llama_prefix_cache.hpp"
+#include "muse_ram_cache.hpp"
 #include "nvme_host_blob_store.hpp"
 #include "qwen4_nvme_idle_persist.hpp"
 
@@ -313,6 +314,132 @@ inline bool llama_promote_from_nvme(LlamaPrefixCache& cache, NvmeHostBlobStore& 
     return entry && cache.insert_loaded(std::move(entry));
 }
 
+inline uint64_t muse_nvme_identity_hash(const std::string& model_dir, uint32_t quant_fmt,
+                                        uint32_t kv_quant, int tp_size, int max_seq, bool has_dflash) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix(1u); // Muse XEB1 payload format version
+    for (unsigned char c : model_dir) mix(c);
+    mix(quant_fmt);
+    mix(kv_quant);
+    mix(static_cast<uint64_t>(tp_size));
+    mix(static_cast<uint64_t>(max_seq));
+    mix(has_dflash ? 1u : 0u);
+    return h ? h : 1;
+}
+
+inline std::vector<uint8_t> serialize_muse_entry(const MuseSlotSnapshot& s) {
+    std::vector<uint8_t> out;
+    out.reserve(s.unshared_bytes() + 1024);
+    ByteWriter w(out);
+    w.u32(1u); // payload version
+    w.u8(s.has_dflash ? 1u : 0u);
+    w.i32(s.swa_window);
+    w.i32(s.df_window);
+    w.u32(static_cast<uint32_t>(s.image_tags.size()));
+    for (const auto& t : s.image_tags) {
+        w.i32(t.prompt_pos);
+        w.i32(t.num_tokens);
+        w.bytes(t.digest.data(), t.digest.size());
+    }
+    w.u32(static_cast<uint32_t>(s.ranks.size()));
+    for (const auto& rk : s.ranks) {
+        w.i32(rk.lb);
+        w.i32(rk.le);
+        w.i32(rk.tp_rank);
+        w.i32(rk.tp_size);
+        w.u8(rk.has_dflash ? 1u : 0u);
+        w.u32(static_cast<uint32_t>(rk.blocks.size()));
+        for (const auto& blk : rk.blocks) {
+            w.i32(blk ? blk->row0 : 0);
+            w.i32(blk ? blk->rows : 0);
+            w.u64(blk ? blk->checksum : 0);
+            if (blk) w.bytes(blk->data.data(), blk->data.size());
+            else w.bytes(nullptr, 0);
+        }
+        w.i32(rk.rings.cur_pos);
+        w.i32(rk.rings.swa_lo);
+        w.i32(rk.rings.swa_valid);
+        w.i32(rk.rings.df_lo);
+        w.i32(rk.rings.df_valid);
+        w.u64(rk.rings.checksum);
+        w.bytes(rk.rings.data.data(), rk.rings.data.size());
+    }
+    return out;
+}
+
+inline std::shared_ptr<MuseSlotSnapshot> deserialize_muse_entry(const std::vector<int32_t>& tokens,
+                                                                const std::vector<uint8_t>& payload) {
+    ByteReader r(payload.data(), payload.size());
+    if (r.u32() != 1u) return nullptr;
+    auto s = std::make_shared<MuseSlotSnapshot>();
+    s->tokens = tokens;
+    s->has_dflash = (r.u8() != 0u);
+    s->swa_window = r.i32();
+    s->df_window = r.i32();
+    const uint32_t n_img = r.u32();
+    if (n_img > 4096) return nullptr;
+    s->image_tags.resize(n_img);
+    for (uint32_t i = 0; i < n_img; ++i) {
+        s->image_tags[i].prompt_pos = r.i32();
+        s->image_tags[i].num_tokens = r.i32();
+        std::vector<uint8_t> dig;
+        if (!r.bytes(dig) || dig.size() != s->image_tags[i].digest.size()) return nullptr;
+        std::memcpy(s->image_tags[i].digest.data(), dig.data(), dig.size());
+    }
+    const uint32_t n_ranks = r.u32();
+    if (n_ranks == 0 || n_ranks > 16) return nullptr;
+    s->ranks.resize(n_ranks);
+    for (uint32_t ri = 0; ri < n_ranks; ++ri) {
+        auto& rk = s->ranks[ri];
+        rk.lb = r.i32();
+        rk.le = r.i32();
+        rk.tp_rank = r.i32();
+        rk.tp_size = r.i32();
+        rk.has_dflash = (r.u8() != 0u);
+        const uint32_t n_blk = r.u32();
+        if (n_blk > 100000) return nullptr;
+        rk.blocks.reserve(n_blk);
+        for (uint32_t bi = 0; bi < n_blk; ++bi) {
+            auto blk = std::make_shared<MuseGlobalBlock>();
+            blk->row0 = r.i32();
+            blk->rows = r.i32();
+            blk->checksum = r.u64();
+            std::vector<uint8_t> raw;
+            if (!r.bytes(raw)) return nullptr;
+            if (!raw.empty()) {
+                if (muse_ram_checksum(raw.data(), raw.size()) != blk->checksum) return nullptr;
+                blk->data = Q4PageBytes(raw.size());
+                std::memcpy(blk->data.data(), raw.data(), raw.size());
+            }
+            rk.blocks.push_back(std::move(blk));
+        }
+        rk.rings.cur_pos = r.i32();
+        rk.rings.swa_lo = r.i32();
+        rk.rings.swa_valid = r.i32();
+        rk.rings.df_lo = r.i32();
+        rk.rings.df_valid = r.i32();
+        rk.rings.checksum = r.u64();
+        std::vector<uint8_t> rraw;
+        if (!r.bytes(rraw)) return nullptr;
+        if (!rraw.empty()) {
+            if (muse_ram_checksum(rraw.data(), rraw.size()) != rk.rings.checksum) return nullptr;
+            rk.rings.data = Q4PageBytes(rraw.size());
+            std::memcpy(rk.rings.data.data(), rraw.data(), rraw.size());
+        }
+    }
+    if (!r.ok()) return nullptr;
+    return s;
+}
+
+inline bool muse_promote_from_nvme(MuseRamPrefixCache& cache, NvmeHostBlobStore& store,
+                                   const std::vector<int32_t>& prompt) {
+    auto blob = store.find_best(prompt);
+    if (!blob) return false;
+    auto snap = deserialize_muse_entry(blob->tokens, blob->payload);
+    return snap && cache.insert_loaded(std::move(snap));
+}
+
 inline bool inkling2_promote_from_nvme(Inkling2PrefixCache& cache, NvmeHostBlobStore& store,
                                        const std::vector<int32_t>& prompt) {
     auto blob = store.find_best(prompt);
@@ -467,6 +594,17 @@ inline HostNvmeIdlePersister::CollectFn inkling2_collect_fn(Inkling2PrefixCache&
         for (auto& e : cache.ram_entries()) {
             if (e.tokens.empty()) continue;
             out.emplace_back(std::move(e.tokens), serialize_inkling2_snap(e.snap));
+        }
+        return out;
+    };
+}
+
+inline HostNvmeIdlePersister::CollectFn muse_collect_fn(MuseRamPrefixCache& cache) {
+    return [&cache] {
+        std::vector<std::pair<std::vector<int32_t>, std::vector<uint8_t>>> out;
+        for (const auto& e : cache.ram_entries()) {
+            if (!e || e->tokens.empty()) continue;
+            out.emplace_back(e->tokens, serialize_muse_entry(*e));
         }
         return out;
     };

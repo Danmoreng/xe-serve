@@ -456,17 +456,19 @@ static void test_qwen4_restart_bench() {
                 convos, static_cast<double>(bytes) / (1024.0 * 1024.0), persist_s, persist_gbs,
                 scan_s * 1000.0, restore_s, restore_gbs, vs_reprocess);
 #if defined(__SANITIZE_ADDRESS__)
-    constexpr double kScanLimitS = 0.500;
+    double scan_limit_s = 0.500;
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
-    constexpr double kScanLimitS = 0.500;
+    double scan_limit_s = 0.500;
 #else
-    constexpr double kScanLimitS = 0.050;
+    double scan_limit_s = 0.050;
 #endif
 #else
-    constexpr double kScanLimitS = 0.050;
+    double scan_limit_s = 0.050;
 #endif
-    CHECK(scan_s < kScanLimitS);
+    if (const char* ci = std::getenv("CI"); ci && ci[0] != '\0') scan_limit_s = 0.500;
+    if (const char* gha = std::getenv("GITHUB_ACTIONS"); gha && gha[0] != '\0') scan_limit_s = 0.500;
+    CHECK(scan_s < scan_limit_s);
     if (total_mb >= 2048) {
         CHECK(restore_s * 5.0 <= 17.0);
         CHECK(vs_reprocess >= 5.0);

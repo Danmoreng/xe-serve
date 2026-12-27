@@ -27,7 +27,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -217,28 +219,36 @@ public:
     bool enabled() const { return budget_bytes_ > 0; }
     size_t budget_bytes() const { return budget_bytes_; }
     size_t safety_floor_bytes() const { return safety_floor_bytes_; }
-    size_t num_entries() const { return entries_.size(); }
+    size_t num_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return entries_.size();
+    }
     MuseRamCacheStats& stats() { return stats_; }
     const MuseRamCacheStats& stats() const { return stats_; }
 
+    void set_nvme_promote(std::function<void(const std::vector<int32_t>&)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        nvme_promote_ = std::move(fn);
+    }
+
+    std::vector<std::shared_ptr<const MuseSlotSnapshot>> ram_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<std::shared_ptr<const MuseSlotSnapshot>> out;
+        out.reserve(entries_.size());
+        for (const auto& e : entries_) out.push_back(e);
+        return out;
+    }
+
     // Deduplicated host bytes currently held across all entries (shared COW blocks counted once).
     size_t resident_bytes() const {
-        std::unordered_set<const MuseGlobalBlock*> seen;
-        size_t total = 0;
-        for (const auto& e : entries_) {
-            for (const auto& rk : e->ranks) {
-                total += rk.rings.data.size();
-                for (const auto& b : rk.blocks) {
-                    if (b && seen.insert(b.get()).second) total += b->data.size();
-                }
-            }
-        }
-        return total;
+        std::lock_guard<std::mutex> lk(mu_);
+        return resident_bytes_locked();
     }
 
     // Best donor for COW block sharing during capture (may match up to full len).
     std::pair<std::shared_ptr<const MuseSlotSnapshot>, int> find_donor(
         const std::vector<int32_t>& tokens, const std::vector<MuseImageTag>& image_tags) const {
+        std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<const MuseSlotSnapshot> best;
         int best_common = 0;
         const int lim = (int)tokens.size();
@@ -258,21 +268,39 @@ public:
         bool require_dflash) {
         const int lim = (int)prompt.size() - 1;
         if (!enabled() || lim <= 0) return {nullptr, 0};
-        std::shared_ptr<MuseSlotSnapshot> best;
-        int best_len = 0;
-        for (const auto& e : entries_) {
-            if (require_dflash && !e->has_dflash) continue;
-            const int c = muse_prefix_lcp(e->tokens, e->image_tags, prompt, image_tags, lim);
-            if (c > best_len && e->covers_restore(c)) {
-                best_len = c;
-                best = e;
+
+        auto scan_locked = [&]() -> std::pair<std::shared_ptr<MuseSlotSnapshot>, int> {
+            std::shared_ptr<MuseSlotSnapshot> best;
+            int best_len = 0;
+            for (const auto& e : entries_) {
+                if (require_dflash && !e->has_dflash) continue;
+                const int c = muse_prefix_lcp(e->tokens, e->image_tags, prompt, image_tags, lim);
+                if (c > best_len && e->covers_restore(c)) {
+                    best_len = c;
+                    best = e;
+                }
             }
+            if (best) best->lru_tick = ++tick_;
+            return {best, best_len};
+        };
+
+        std::function<void(const std::vector<int32_t>&)> promote_fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto hit = scan_locked();
+            if (hit.first) return hit;
+            promote_fn = nvme_promote_;
         }
-        if (best) best->lru_tick = ++tick_;
-        return {best, best_len};
+        if (promote_fn) {
+            promote_fn(prompt);
+            std::lock_guard<std::mutex> lk(mu_);
+            return scan_locked();
+        }
+        return {nullptr, 0};
     }
 
     bool contains_exact(const std::vector<int32_t>& tokens, const std::vector<MuseImageTag>& image_tags) const {
+        std::lock_guard<std::mutex> lk(mu_);
         for (const auto& e : entries_) {
             if (e->tokens == tokens && e->image_tags == image_tags) return true;
         }
@@ -280,8 +308,63 @@ public:
     }
 
     bool insert(std::shared_ptr<MuseSlotSnapshot> snap) {
+        return insert_impl(std::move(snap), true);
+    }
+
+    // Insert a snapshot promoted from Tier-3 NVMe into Tier-2 RAM (without counting as a new D2H capture).
+    bool insert_loaded(std::shared_ptr<MuseSlotSnapshot> snap) {
+        return insert_impl(std::move(snap), false);
+    }
+
+    void drop(const MuseSlotSnapshot* target) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::erase_if(entries_, [target](const auto& e) { return e.get() == target; });
+    }
+
+    // Evict LRU cache entries if needed so at least `need_bytes` (+ safety floor) is free for parking.
+    void evict_for_headroom(size_t need_bytes, uint64_t (*avail_fn)() = &mem_available_bytes) {
+        if (!avail_fn) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        while (!entries_.empty()) {
+            const uint64_t avail = avail_fn();
+            if (avail == 0) break; // unavailable /proc/meminfo
+            if (avail >= need_bytes + safety_floor_bytes_) break;
+            evict_one_lru_locked(nullptr);
+        }
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        entries_.clear();
+    }
+
+private:
+    size_t budget_bytes_ = 0;
+    size_t safety_floor_bytes_ = kMuseRamSafetyFloorBytes;
+    uint64_t tick_ = 0;
+    MuseRamCacheStats stats_;
+    mutable std::mutex mu_;
+    std::vector<std::shared_ptr<MuseSlotSnapshot>> entries_;
+    std::function<void(const std::vector<int32_t>&)> nvme_promote_;
+
+    size_t resident_bytes_locked() const {
+        std::unordered_set<const MuseGlobalBlock*> seen;
+        size_t total = 0;
+        for (const auto& e : entries_) {
+            for (const auto& rk : e->ranks) {
+                total += rk.rings.data.size();
+                for (const auto& b : rk.blocks) {
+                    if (b && seen.insert(b.get()).second) total += b->data.size();
+                }
+            }
+        }
+        return total;
+    }
+
+    bool insert_impl(std::shared_ptr<MuseSlotSnapshot> snap, bool count_capture) {
         if (!enabled() || !snap || snap->len() <= 0) return false;
         if (snap->unshared_bytes() > budget_bytes_) return false;
+        std::lock_guard<std::mutex> lk(mu_);
         for (auto& e : entries_) {
             if (e->tokens == snap->tokens && e->image_tags == snap->image_tags) {
                 e->lru_tick = ++tick_;
@@ -290,36 +373,12 @@ public:
         }
         snap->lru_tick = ++tick_;
         entries_.push_back(std::move(snap));
-        ++stats_.captures;
-        evict_to_budget(entries_.back().get());
+        if (count_capture) ++stats_.captures;
+        evict_to_budget_locked(entries_.back().get());
         return true;
     }
 
-    void drop(const MuseSlotSnapshot* target) {
-        std::erase_if(entries_, [target](const auto& e) { return e.get() == target; });
-    }
-
-    // Evict LRU cache entries if needed so at least `need_bytes` (+ safety floor) is free for parking.
-    void evict_for_headroom(size_t need_bytes, uint64_t (*avail_fn)() = &mem_available_bytes) {
-        if (!avail_fn) return;
-        while (!entries_.empty()) {
-            const uint64_t avail = avail_fn();
-            if (avail == 0) break; // unavailable /proc/meminfo
-            if (avail >= need_bytes + safety_floor_bytes_) break;
-            evict_one_lru(nullptr);
-        }
-    }
-
-    void clear() { entries_.clear(); }
-
-private:
-    size_t budget_bytes_ = 0;
-    size_t safety_floor_bytes_ = kMuseRamSafetyFloorBytes;
-    uint64_t tick_ = 0;
-    MuseRamCacheStats stats_;
-    std::vector<std::shared_ptr<MuseSlotSnapshot>> entries_;
-
-    void evict_one_lru(const MuseSlotSnapshot* keep) {
+    void evict_one_lru_locked(const MuseSlotSnapshot* keep) {
         size_t victim = entries_.size();
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].get() == keep) continue;
@@ -333,15 +392,15 @@ private:
         }
     }
 
-    void evict_to_budget(const MuseSlotSnapshot* keep) {
-        while (resident_bytes() > budget_bytes_ && entries_.size() > 1) {
-            evict_one_lru(keep);
+    void evict_to_budget_locked(const MuseSlotSnapshot* keep) {
+        while (resident_bytes_locked() > budget_bytes_ && entries_.size() > 1) {
+            evict_one_lru_locked(keep);
         }
         // Also respect live OS MemAvailable floor so host RAM never runs dry.
         while (entries_.size() > 1) {
             const uint64_t avail = mem_available_bytes();
             if (avail == 0 || avail >= safety_floor_bytes_) break;
-            evict_one_lru(keep);
+            evict_one_lru_locked(keep);
         }
     }
 };
