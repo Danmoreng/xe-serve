@@ -3409,17 +3409,17 @@ bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, 
     for (const auto& part : it->second) {
         const XeFitqV4Linear& w = *part.lin;
         const int k_dim = (int)w.hdr.k_pad;
-        const int use_suh = (w.d_suh_f16 != nullptr) ? 1 : 0;
+        const int use_suh = (w.d_suh_bf16 != nullptr) ? 1 : 0;
         const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
         const int h_in_mode = use_h128 ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
         if (M == 1) {
             if (!k.k_rot_f16) throw std::runtime_error("missing xefitq_v4_rot_f16 kernel");
             l0_.launch(k.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                       x, w.d_suh_f16, xefitq_->d_h16, 1, k_dim, use_suh, h_in_mode);
+                       x, w.d_suh_bf16, xefitq_->d_h16, 1, k_dim, use_suh, h_in_mode);
             void* dst_slice = static_cast<uint16_t*>(out) + (size_t)part.col_offset;
             xefitq_v4_launch_decode_m1(l0_, k, w, xefitq_->d_h16, dst_slice);
         } else {
-            xefitq_v4_launch_prefill_actq(l0_, k, x, w.d_suh_f16, xefitq_->d_a8, xefitq_->d_sx,
+            xefitq_v4_launch_prefill_actq(l0_, k, x, w.d_suh_bf16, xefitq_->d_a8, xefitq_->d_sx,
                                           M, k_dim, use_h128, use_suh);
             xefitq_v4_launch_prefill_linear(
                 l0_, k, w, xefitq_->d_a8, xefitq_->d_sx, xefitq_->d_strip, xefitq_->d_strip_bytes,
@@ -3427,7 +3427,7 @@ bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, 
                 xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env,
                 [&]() {
                     xefitq_v4_launch_prefill_fp16_exact(
-                        l0_, k, w, x, w.d_suh_f16, xefitq_->d_h16, xefitq_->d_strip,
+                        l0_, k, w, x, w.d_suh_bf16, xefitq_->d_h16, xefitq_->d_strip,
                         xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out, M,
                         lin.N, part.col_offset, use_suh);
                 });

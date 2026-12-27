@@ -954,96 +954,20 @@ std::string find_muse_zipf_header_key(const SafetensorsStore& st, const std::str
 std::vector<uint16_t> decode_muse_zipf_bf16(const SafetensorsStore& st, const std::string& base,
                                             int expect_vocab, int expect_h,
                                             int row_off, int row_cnt) {
-    const std::string hdr_key = find_muse_zipf_header_key(st, base);
-    if (hdr_key.empty()) {
-        throw std::runtime_error("MuseGlimmer KroQ Zipf missing header for '" + base + "'");
+    if (row_off < 0 || row_cnt <= 0 || row_off + row_cnt > expect_vocab) {
+        throw std::runtime_error("MuseGlimmer KroQ Zipf slice out of bounds on '" + base + "'");
     }
-    const TensorView& tv_hdr = st.get(hdr_key);
-    if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t) || (tv_hdr.nbytes % sizeof(uint32_t)) != 0u) {
-        throw std::runtime_error("MuseGlimmer KroQ Zipf bad header size for '" + hdr_key + "'");
-    }
-    std::vector<uint32_t> raw_hdr(tv_hdr.nbytes / sizeof(uint32_t));
-    st.read_tensor(tv_hdr, raw_hdr.data());
-    XeFitqZipfHeader zh{};
-    std::string err;
-    if (!parse_xefitq_zipf_header(raw_hdr.data(), raw_hdr.size(), zh, &err)) {
-        throw std::runtime_error("MuseGlimmer KroQ Zipf invalid header '" + hdr_key + "': " + err);
-    }
-    if (static_cast<int>(zh.vocab_size) != expect_vocab || static_cast<int>(zh.hidden_size) != expect_h ||
-        row_off < 0 || row_cnt <= 0 || row_off + row_cnt > expect_vocab) {
-        throw std::runtime_error("MuseGlimmer KroQ Zipf shape/slice mismatch on '" + base + "'");
-    }
-    const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
-    std::vector<uint16_t> bpw_n16(zh.num_tiers);
-    std::vector<uint32_t> offsets(zh.num_tiers + 1u);
-    std::vector<uint8_t> row_tier(zh.row_tier_bytes());
-    std::vector<uint32_t> blk_prefix(static_cast<size_t>(zh.num_blocks()) * zh.num_tiers);
-    st.read_tensor(st.get(stem + ".tier_bpw_n16"), bpw_n16.data());
-    st.read_tensor(st.get(stem + ".tier_offsets"), offsets.data());
-    st.read_tensor(st.get(stem + ".row_tier"), row_tier.data());
-    st.read_tensor(st.get(stem + ".row_tier_block_prefix"), blk_prefix.data());
-    XeFitqZipfIndex idx;
-    if (!idx.init_from_tables(zh, bpw_n16, offsets, row_tier, blk_prefix, &err)) {
-        throw std::runtime_error("MuseGlimmer XEZ4 index check failed: " + err);
-    }
-    auto read_f16_vec = [&](const std::string& key, size_t n) -> std::vector<uint16_t> {
-        const TensorView& tv = st.get(key);
-        std::vector<uint16_t> out(n, 0u);
-        if (tv.dtype == "F16" && tv.nbytes == n * 2u) {
-            st.read_tensor(tv, out.data());
-        } else if (tv.dtype == "F32" && tv.nbytes == n * 4u) {
-            std::vector<float> tmp(n, 0.0f);
-            st.read_tensor(tv, tmp.data());
-            for (size_t i = 0; i < n; ++i) out[i] = xefitq_v4_f32_to_fp16_rne(tmp[i]);
-        } else {
-            throw std::runtime_error("MuseGlimmer XEZ4 unexpected dtype/size for '" + key + "'");
-        }
-        return out;
-    };
-    std::vector<uint16_t> row_scale = read_f16_vec(stem + ".row_scale", zh.vocab_size);
-    std::vector<uint16_t> row_offset;
-    if (zh.has_row_offset() && st.has(stem + ".row_offset")) {
-        row_offset = read_f16_vec(stem + ".row_offset", zh.vocab_size);
-    }
-    std::vector<uint8_t> suh_bit1;
-    if (st.has(stem + ".suh_bit1")) {
-        suh_bit1.resize(zh.k_pad / 8u, 0u);
-        st.read_tensor(st.get(stem + ".suh_bit1"), suh_bit1.data());
-    }
-    std::vector<uint64_t> tier_u16_off(zh.num_tiers, 0u);
-    std::vector<uint16_t> payload_all;
-    if (st.has(stem + ".payload")) {
-        const TensorView& tv_p = st.get(stem + ".payload");
-        payload_all.resize(tv_p.nbytes / 2u);
-        st.read_tensor(tv_p, payload_all.data());
-        uint64_t cur = 0;
-        for (uint32_t t = 0; t < zh.num_tiers; ++t) {
-            tier_u16_off[t] = cur;
-            cur += idx.tier_payload_bytes(t) / sizeof(uint16_t);
-        }
-    } else {
-        uint64_t tot_u16 = 0;
-        for (uint32_t t = 0; t < zh.num_tiers; ++t) tot_u16 += idx.tier_payload_bytes(t) / sizeof(uint16_t);
-        payload_all.resize(tot_u16, 0u);
-        uint64_t cur = 0;
-        for (uint32_t t = 0; t < zh.num_tiers; ++t) {
-            tier_u16_off[t] = cur;
-            const TensorView& tv_t = st.get(stem + ".tier_" + std::to_string(t) + ".payload");
-            std::vector<uint16_t> tp(tv_t.nbytes / 2u);
-            st.read_tensor(tv_t, tp.data());
-            std::copy(tp.begin(), tp.end(), payload_all.begin() + static_cast<ptrdiff_t>(cur));
-            cur += tp.size();
-        }
-    }
+    const XeFitqZipfHostData z = load_xefitq_zipf_from_store_or_throw(st, base, expect_vocab, expect_h);
+    const XeFitqZipfHeader& zh = z.index.hdr;
     std::vector<uint16_t> out_bf16((size_t)row_cnt * (size_t)zh.hidden_size, 0u);
     std::vector<float> row_f32(zh.k_pad, 0.0f);
     for (int r = 0; r < row_cnt; ++r) {
         const uint32_t tok = static_cast<uint32_t>(row_off + r);
-        const uint8_t t = idx.get_row_tier(tok);
-        const size_t t_words = idx.tier_payload_bytes(t) / sizeof(uint16_t);
-        const auto t_span = std::span<const uint16_t>(payload_all.data() + tier_u16_off[t], t_words);
-        if (!idx.decode_embed_row_f32(tok, t_span, row_scale, row_offset, suh_bit1, row_f32)) {
-            throw std::runtime_error("MuseGlimmer XEZ4 decode_embed_row_f32 failed");
+        const uint8_t t = z.index.get_row_tier(tok);
+        const size_t t_words = z.index.tier_payload_bytes(t) / sizeof(uint16_t);
+        const auto t_span = std::span<const uint16_t>(z.payload_all.data() + z.tier_payload_off[t], t_words);
+        if (!z.index.decode_embed_row_f32(tok, t_span, z.row_scale, z.row_offset, z.suh_bit1, row_f32)) {
+            throw std::runtime_error("MuseGlimmer KroQ Zipf decode_embed_row_f32 failed");
         }
         uint16_t* dst = out_bf16.data() + (size_t)r * (size_t)zh.hidden_size;
         for (uint32_t k = 0; k < zh.hidden_size; ++k) dst[k] = mg_f2bf_cpu(row_f32[k]);
@@ -1096,8 +1020,7 @@ struct MuseXeFitqSlot {
     }
 
     size_t device_bytes() const noexcept {
-        return w.payload_bytes + w.suh_bit1_bytes + w.suh_f16_bytes +
-               w.svh_f16_bytes + w.s_row_bytes + w.warped_lut_bytes + suh_bf16_bytes;
+        return w.total_vram_bytes() + suh_bf16_bytes;
     }
 
     static std::vector<float> read_sign_vec_f32(const SafetensorsStore& st, const std::string& key,
@@ -1141,10 +1064,14 @@ struct MuseXeFitqSlot {
             const uint32_t k_cnt = tmp.w.hdr.k_pad;
             const uint32_t full_k = tmp.w.slice.full_k_pad;
             std::vector<float> suh_f32;
-            if (st.has(stem + ".suh_f16")) {
+            if (tmp.w.hdr.suh_is_fp16() && st.has(stem + ".suh_f16")) {
                 suh_f32 = read_sign_vec_f32(st, stem + ".suh_f16", full_k, k_begin, k_cnt);
+            } else if (tmp.w.hdr.suh_is_fp16() && st.has(stem + ".suh")) {
+                suh_f32 = read_sign_vec_f32(st, stem + ".suh", full_k, k_begin, k_cnt);
             } else if (st.has(stem + ".suh_bit1")) {
                 suh_f32 = read_sign_vec_f32(st, stem + ".suh_bit1", full_k, k_begin, k_cnt);
+            } else if (st.has(stem + ".suh_f16")) {
+                suh_f32 = read_sign_vec_f32(st, stem + ".suh_f16", full_k, k_begin, k_cnt);
             } else if (st.has(stem + ".suh")) {
                 suh_f32 = read_sign_vec_f32(st, stem + ".suh", full_k, k_begin, k_cnt);
             }
@@ -1166,6 +1093,17 @@ struct MuseXeFitqSlot {
                 const uint32_t full_n = tmp.w.slice.full_n_pad;
                 if (st.has(stem + ".svh")) {
                     tmp.h_svh_f32 = read_sign_vec_f32(st, stem + ".svh", full_n, n_begin, n_cnt);
+                } else {
+                    tmp.h_svh_f32.assign(n_cnt, 1.0f);
+                }
+                const float g = tmp.w.raw_g_scale;
+                std::vector<float> s_row_f32;
+                if (tmp.w.hdr.has_s_row() && st.has(stem + ".s_row")) {
+                    s_row_f32 = read_sign_vec_f32(st, stem + ".s_row", full_n, n_begin, n_cnt);
+                }
+                for (uint32_t i = 0; i < n_cnt; ++i) {
+                    const float sr = (i < s_row_f32.size()) ? s_row_f32[i] : 1.0f;
+                    tmp.h_svh_f32[i] *= sr * g;
                 }
             }
         } catch (...) {

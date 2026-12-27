@@ -643,25 +643,26 @@ void NemotronHEngine::xefitq_linear_rows(const XeFitqV4Linear& lin, const void* 
     const int n_pad = static_cast<int>(lin.hdr.n_pad);
     const int k_pad = static_cast<int>(lin.hdr.k_pad);
     const int stride = (out_stride > 0) ? out_stride : n_pad;
+    const int use_suh = (lin.d_suh_bf16 != nullptr) ? 1 : 0;
     const XeFitqV4Route route = select_xefitq_v4_route(M, lin.hdr, xefitq_prefill_policy_,
                                                        /*is_gemma4_12b=*/false, env);
     if (route == XeFitqV4Route::DecodeM1) {
         const int h_in_mode = (lin.h_in == XeFitqV4HMode::H128) ? 2 : (lin.h_in == XeFitqV4HMode::H16 ? 1 : 0);
         l0_.launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                   x_bf16, lin.d_suh_f16, d_xf_h16_, 1, k_pad, 0, h_in_mode);
+                   x_bf16, lin.d_suh_bf16, d_xf_h16_, 1, k_pad, use_suh, h_in_mode);
         void* dst = (col_off > 0) ? static_cast<void*>(static_cast<uint16_t*>(y_bf16) + col_off) : y_bf16;
         xefitq_v4_launch_decode_m1(l0_, xefitq_kernels_, lin, d_xf_h16_, dst);
         return;
     }
     if (route == XeFitqV4Route::ExactFp16) {
         xefitq_v4_launch_prefill_fp16_exact(
-            l0_, xefitq_kernels_, lin, x_bf16, nullptr, d_xf_h16_, d_xf_strip_,
-            xf_strip_bytes_, nullptr, y_bf16, M, stride, col_off, /*use_suh=*/0);
+            l0_, xefitq_kernels_, lin, x_bf16, lin.d_suh_bf16, d_xf_h16_, d_xf_strip_,
+            xf_strip_bytes_, nullptr, y_bf16, M, stride, col_off, use_suh);
         return;
     }
     const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
-    xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, x_bf16, nullptr, d_xf_a8_, d_xf_sx_,
-                                  M, k_pad, use_h128, /*use_suh=*/0);
+    xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, x_bf16, lin.d_suh_bf16, d_xf_a8_, d_xf_sx_,
+                                  M, k_pad, use_h128, use_suh);
     if (route == XeFitqV4Route::VerifyXmxM2_16) {
         const bool need_d2d = (stride != n_pad) || (col_off != 0);
         void* dst = need_d2d ? d_xf_part_ : y_bf16;
@@ -677,8 +678,8 @@ void NemotronHEngine::xefitq_linear_rows(const XeFitqV4Linear& lin, const void* 
         nullptr, y_bf16, M, stride, col_off, xefitq_prefill_policy_, /*is_gemma4_12b=*/false, env,
         [&]() {
             xefitq_v4_launch_prefill_fp16_exact(
-                l0_, xefitq_kernels_, lin, x_bf16, nullptr, d_xf_h16_, d_xf_strip_,
-                xf_strip_bytes_, nullptr, y_bf16, M, stride, col_off, /*use_suh=*/0);
+                l0_, xefitq_kernels_, lin, x_bf16, lin.d_suh_bf16, d_xf_h16_, d_xf_strip_,
+                xf_strip_bytes_, nullptr, y_bf16, M, stride, col_off, use_suh);
         });
 }
 

@@ -739,8 +739,8 @@ void test_kroq_canonical_krq1_krz1_and_env_aliases() {
     check(is_kroq_zipf_magic(kKroqMagicKrz1) && is_kroq_zipf_magic(kXeFitqV4MagicXez4),
           "Dual Zipf magic accepts KRZ1 + legacy XEZ4");
 
-    // 2. Canonical KRQ1 header roundtrip across ALL 37 1/8-bpw rungs (wire_ver=1 and Turbo wire_ver=41),
-    //    including 0xFF extended sentinel for n16 in [88, 96] and Audit #23 FLAG_SUH_IS_FP16.
+    // 2. Canonical KRQ1 header roundtrip across ALL 37 1/8-bpw rungs (wire_ver=1 and compat wire_ver=41),
+    //    including 0xFF extended sentinel for n16 in [88, 96] and FLAG_SUH_IS_FP16.
     for (uint32_t ver : {kKroqWireVer1, kXeFitqV4WireVer41}) {
         for (uint32_t n16 = kXeFitqV4MinN16; n16 <= kXeFitqV4MaxN16; n16 += 2u) {
             XeFitqV4Header h{};
@@ -760,7 +760,7 @@ void test_kroq_canonical_krq1_krz1_and_env_aliases() {
                   "KRQ1 parsed is_canonical_kroq & magic_name");
             check(parsed.n16 == n16 && parsed.p_extra == (n16 & 15u), "KRQ1 parsed 1/8-bpw n16 exact");
             check(parsed.zeroslm_3600(), "KRQ1 bit-6 zero-SLM 0x3600 flag decoded");
-            check(parsed.suh_is_fp16(), "KRQ1 Audit #23 FLAG_SUH_IS_FP16 decoded");
+            check(parsed.suh_is_fp16(), "KRQ1 FLAG_SUH_IS_FP16 decoded");
         }
     }
 
@@ -777,7 +777,7 @@ void test_kroq_canonical_krq1_krz1_and_env_aliases() {
         check(!parse_xefitq_v4_header(bad, out, &err), "parse_xefitq_v4_header rejects 0x34564558");
     }
 
-    // 3. Canonical KRZ1 12-word (48 B) headers (wire_ver=1 SPEC §2.2 & wire_ver=41 Turbo) + 8-word compact KRZ1.
+    // 3. Canonical KRZ1 12-word (48 B) headers (wire_ver=1 & wire_ver=41) + 8-word compact KRZ1.
     for (uint32_t ver : {kKroqWireVer1, kXeFitqV4WireVer41}) {
         XeFitqZipfHeader zh{};
         zh.magic = kKroqMagicKrz1;
@@ -788,7 +788,7 @@ void test_kroq_canonical_krq1_krz1_and_env_aliases() {
         zh.num_tiers = 8u;
         zh.block_size = 64u;
         zh.state_bits = 16u;
-        zh.flags = kXez4FlagNibbleRowTier | kXez4FlagHasRowOffset | kXez4FlagZeroSlm3600;
+        zh.flags = kXez4FlagNibbleRowTier | kXez4FlagHasRowOffset | kXez4FlagZeroSlm3600 | kXez4FlagRealTrellis;
         const auto w12 = make_kroq_zipf_header_words(zh);
         check(w12[0] == kKroqMagicKrz1 && w12[1] == ver, "KRZ1 12-word magic & wire_ver");
 
@@ -796,7 +796,8 @@ void test_kroq_canonical_krq1_krz1_and_env_aliases() {
         std::string err;
         check(parse_xefitq_zipf_header(w12.data(), w12.size(), parsed, &err), "KRZ1 12-word parse");
         check(parsed.is_canonical_kroq() && std::strcmp(parsed.magic_name(), "KRZ1") == 0, "KRZ1 canonical flags");
-        check(parsed.nibble_row_tier() && parsed.has_row_offset() && parsed.zeroslm_3600(), "KRZ1 normalized flags");
+        check(parsed.nibble_row_tier() && parsed.has_row_offset() && parsed.zeroslm_3600() && parsed.real_trellis(),
+              "KRZ1 normalized flags incl. REAL_TRELLIS");
 
         // O(1) Zipf index & bijection using the parsed KRZ1 header.
         std::vector<uint8_t> tiers(zh.vocab_size);
@@ -891,6 +892,244 @@ void test_kroq_canonical_krq1_krz1_and_env_aliases() {
     }
 }
 
+void test_kroq_wire_contract_and_scale_folding() {
+    // 1. Canonical KRQ1 flags bits 0..11 separation:
+    //    - bit 5 (MOE_4K_SLAB) must NOT trigger zeroslm_3600() on KRQ1 (only bit 6 does);
+    //    - legacy XEV4 retains bit-5 compat for zeroslm_3600();
+    //    - FLAG_SUH_IS_FP16=1 with FLAG_USED_FP16_SQ=0 sets suh_is_fp16() without used_fp16_sq().
+    {
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1; h.wire_ver_raw = kKroqWireVer1; h.wire_ver_u32 = kKroqWireVer1;
+        h.n_out = 16; h.k_in = 256; h.n_pad = 16; h.k_pad = 256;
+        h.state_bits = 16; h.n16 = 64; h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        h.flags = kXeFitqV4FlagMoe4kSlab | kXeFitqV4FlagSuhIsFp16 | kXeFitqV4FlagLeverFOpt |
+                  kXeFitqV4FlagA8BiasCal | kXeFitqV4FlagMoeRouterMckp | kXeFitqV4FlagFracBresenham;
+        const auto w = make_kroq_v1_header_words(h);
+        XeFitqV4Header p{};
+        std::string err;
+        check(parse_xefitq_v4_header(w, p, &err), "KRQ1 canonical flags parse");
+        check(p.moe_4k_slab() && !p.zeroslm_3600(), "KRQ1 bit-5 MOE_4K_SLAB does NOT alias zeroslm_3600");
+        check(p.suh_is_fp16() && !p.used_fp16_sq(), "FLAG_SUH_IS_FP16=1 && FLAG_USED_FP16_SQ=0 -> suh_is_fp16()");
+        check(p.lever_f_opt() && p.a8_bias_cal() && p.moe_router_mckp() && p.frac_bresenham(),
+              "KRQ1 canonical flag bits 7,8,9,11 decode cleanly");
+
+        // Legacy XEV4 bit-5 compat.
+        XeFitqV4Header leg = h;
+        leg.magic = kXeFitqV4MagicXev4;
+        leg.wire_ver_raw = kXeFitqV4WireVer41;
+        leg.wire_ver_u32 = kXeFitqV4WireVer41;
+        leg.flags = kXeFitqV4FlagZeroSlm3600;
+        const auto wl = make_xefitq_v4_header_words(leg);
+        XeFitqV4Header pl{};
+        check(parse_xefitq_v4_header(wl, pl, &err) && pl.zeroslm_3600(),
+              "Legacy XEV4 bit-5 still triggers zeroslm_3600() for backward compat");
+    }
+
+    // 2. g_scale (= 0.25f) & non-unit s_row folding into svh_f16 (single-application parity + FP16 overflow/underflow).
+    {
+        constexpr uint32_t N = 16u;
+        constexpr uint32_t K = 256u;
+        constexpr uint32_t n16 = 64u; // 4.0 bpw
+        constexpr float g_scale = 0.25f;
+        const uint32_t n_tiles = N * (K / 256u);
+
+        uint64_t rng = 0x51A1EF01D2026ULL;
+        std::vector<uint16_t> payload(size_t(n_tiles) * n16);
+        for (auto& w16 : payload) w16 = static_cast<uint16_t>(xorshift64(rng) & 0xFFFFu);
+        std::vector<uint8_t> suh_bit1(K / 8u);
+        for (auto& b : suh_bit1) b = static_cast<uint8_t>(xorshift64(rng) & 0xFFu);
+
+        std::vector<uint16_t> raw_svh(N);
+        std::vector<float> s_row_f32(N);
+        for (uint32_t r = 0; r < N; ++r) {
+            const float sign = ((r & 1u) != 0u) ? -1.0f : 1.0f;
+            raw_svh[r] = xefitq_v4_f32_to_fp16_rne(sign * (0.75f + 0.05f * static_cast<float>(r)));
+            s_row_f32[r] = 0.5f + 0.125f * static_cast<float>(r % 7u);
+        }
+
+        std::vector<uint16_t> folded_svh(N, 0u);
+        std::string ferr;
+        const auto fold_res = fold_xefitq_v4_scales_into_svh(raw_svh, s_row_f32, g_scale, folded_svh, &ferr);
+        check(fold_res.folded_all && fold_res.residual_g_scale == 1.0f,
+              "fold_xefitq_v4_scales_into_svh succeeds for g_scale=0.25 + non-unit s_row");
+
+        std::vector<float> x(K);
+        for (uint32_t k = 0; k < K; ++k) {
+            x[k] = static_cast<float>(static_cast<int>(xorshift64(rng) % 201u) - 100) * 0.02f;
+        }
+        std::vector<float> work_x(K, 0.0f);
+        std::vector<float> y_ref(N, 0.0f);
+        std::vector<float> y_folded(N, 0.0f);
+        check(xefitq_v4_decode_linear_matvec_f32(
+                  payload, N, K, 16, n16, x, work_x, suh_bit1, {},
+                  XeFitqV4HMode::H128, XeFitqV4HMode::Identity, raw_svh, s_row_f32,
+                  N, g_scale, /*use_3600_i8=*/true, y_ref),
+              "reference matvec with g_scale=0.25 + non-unit s_row");
+        check(xefitq_v4_decode_linear_matvec_f32(
+                  payload, N, K, 16, n16, x, work_x, suh_bit1, {},
+                  XeFitqV4HMode::H128, XeFitqV4HMode::Identity, folded_svh, {},
+                  N, /*g_scale=*/1.0f, /*use_3600_i8=*/true, y_folded),
+              "folded matvec with g_scale=1.0 + empty s_row");
+
+        float max_diff = 0.0f;
+        float max_ref = 0.0f;
+        for (uint32_t r = 0; r < N; ++r) {
+            max_diff = std::max(max_diff, std::fabs(y_ref[r] - y_folded[r]));
+            max_ref = std::max(max_ref, std::fabs(y_ref[r]));
+        }
+        check(max_ref > 1e-3f && max_diff <= std::max(1e-3f, 2e-3f * max_ref),
+              "Folded svh (g_scale=1, s_row={}) matches reference (g_scale=0.25, non-unit s_row) within FP16 tol");
+
+        // Fail-closed FP16 overflow & underflow guards.
+        std::vector<uint16_t> ov_svh(N, 0u);
+        const auto ov = fold_xefitq_v4_scales_into_svh(raw_svh, s_row_f32, 100000.0f, ov_svh, &ferr);
+        check(!ov.folded_all, "fold_xefitq_v4_scales_into_svh fails closed on FP16 overflow");
+        std::vector<uint16_t> uf_svh(N, 0u);
+        const auto uf = fold_xefitq_v4_scales_into_svh(raw_svh, s_row_f32, 1e-6f, uf_svh, &ferr);
+        check(!uf.folded_all, "fold_xefitq_v4_scales_into_svh fails closed on FP16 underflow");
+    }
+
+    // 3. Bit-1 suh polarity (bit==1 => -1.0f, bit==0 => +1.0f) & FP16 suh -> BF16 materialization.
+    {
+        const std::vector<uint8_t> bits = {0xAAu, 0x55u, 0x0Fu, 0xF0u}; // 32 bits
+        const auto bf16 = materialize_xefitq_suh_bf16_from_bit1(bits, 32u);
+        check(bf16.size() == 32u, "materialize_xefitq_suh_bf16_from_bit1 length");
+        for (uint32_t k = 0; k < 32u; ++k) {
+            const bool is_neg = (((bits[k >> 3] >> (k & 7u)) & 1u) != 0u);
+            const uint16_t expect = is_neg ? 0xBF80u : 0x3F80u;
+            check(bf16[k] == expect, "bit-1 suh BF16 polarity: bit==1 => -1.0f (0xBF80), bit==0 => +1.0f (0x3F80)");
+        }
+
+        const std::vector<uint16_t> suh_f16 = {
+            xefitq_v4_f32_to_fp16_rne(1.5f),
+            xefitq_v4_f32_to_fp16_rne(-0.75f),
+            xefitq_v4_f32_to_fp16_rne(2.25f),
+            xefitq_v4_f32_to_fp16_rne(-3.5f),
+        };
+        const auto bf16_f = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
+        check(bf16_f.size() == 4u &&
+              bf16_f[0] == xefitq_v4_f32_to_bf16_rne(1.5f) &&
+              bf16_f[1] == xefitq_v4_f32_to_bf16_rne(-0.75f) &&
+              bf16_f[2] == xefitq_v4_f32_to_bf16_rne(2.25f) &&
+              bf16_f[3] == xefitq_v4_f32_to_bf16_rne(-3.5f),
+              "materialize_xefitq_suh_bf16_from_fp16 exact BF16 RNE conversion");
+    }
+
+    // 4. KRZ1 Zipf loader: block_size=64, U32 & U64 tier_offsets, REAL_TRELLIS, strict tv.nbytes bounds checks.
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "xe_test_kroq_krz1_bounds";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+
+        constexpr uint32_t V = 128u;
+        constexpr uint32_t H = 256u;
+        constexpr uint32_t T = 4u;
+        const std::vector<uint16_t> bpw = {48u, 40u, 32u, 24u};
+        std::vector<uint8_t> tiers(V);
+        for (uint32_t v = 0; v < V; ++v) tiers[v] = static_cast<uint8_t>((v * 3u + (v >> 2)) % T);
+
+        const uint32_t zflags = kXez4FlagZeroSlm3600 | kXez4FlagNibbleRowTier | kXez4FlagRealTrellis;
+        const auto idx = XeFitqZipfIndex::build_from_assignments(V, H, H, bpw, tiers, zflags, /*block_size=*/64u);
+        XeFitqZipfHeader zh = idx.hdr;
+        zh.magic = kKroqMagicKrz1;
+        zh.wire_ver_u32 = kKroqWireVer1;
+        const auto zw = make_kroq_zipf_header_words(zh);
+
+        std::vector<uint16_t> row_scale(V, xefitq_v4_f32_to_fp16_rne(1.25f));
+        std::vector<uint8_t> suh_bit1(H / 8u, 0xA5u);
+        uint64_t rng = 0x9988776655443322ULL;
+        std::vector<std::vector<uint16_t>> tier_streams(T);
+        for (uint32_t t = 0; t < T; ++t) {
+            tier_streams[t].resize(idx.tier_payload_bytes(t) / sizeof(uint16_t));
+            for (auto& w16 : tier_streams[t]) w16 = static_cast<uint16_t>(xorshift64(rng) & 0xFFFFu);
+        }
+
+        auto make_entries = [&](bool use_u64_offsets,
+                                const std::vector<uint32_t>* override_prefix = nullptr,
+                                const std::vector<uint8_t>* override_row_tier = nullptr) {
+            std::vector<StEntry> es;
+            es.push_back({"embed_tokens.kroq_v1_zipf.header", "U32", {12}, to_bytes(zw.data(), zw.size())});
+            es.push_back({"embed_tokens.kroq_v1_zipf.tier_bpw_n16", "U16", {T}, to_bytes(bpw.data(), bpw.size())});
+            if (use_u64_offsets) {
+                std::vector<uint64_t> off64(idx.tier_offsets.begin(), idx.tier_offsets.end());
+                es.push_back({"embed_tokens.kroq_v1_zipf.tier_offsets", "U64", {T + 1u},
+                              to_bytes(off64.data(), off64.size())});
+            } else {
+                es.push_back({"embed_tokens.kroq_v1_zipf.tier_offsets", "U32", {T + 1u},
+                              to_bytes(idx.tier_offsets.data(), idx.tier_offsets.size())});
+            }
+            const auto& rt = override_row_tier ? *override_row_tier : idx.row_tier;
+            es.push_back({"embed_tokens.kroq_v1_zipf.row_tier", "U8", {rt.size()},
+                          to_bytes(rt.data(), rt.size())});
+            const auto& bp = override_prefix ? *override_prefix : idx.row_tier_block_prefix;
+            es.push_back({"embed_tokens.kroq_v1_zipf.row_tier_block_prefix", "U32", {bp.size()},
+                          to_bytes(bp.data(), bp.size())});
+            es.push_back({"embed_tokens.kroq_v1_zipf.row_scale", "F16", {V}, to_bytes(row_scale.data(), row_scale.size())});
+            es.push_back({"embed_tokens.kroq_v1_zipf.suh_bit1", "U8", {H / 8u}, to_bytes(suh_bit1.data(), suh_bit1.size())});
+            for (uint32_t t = 0; t < T; ++t) {
+                es.push_back({"embed_tokens.kroq_v1_zipf.tier_" + std::to_string(t) + ".stream", "U16",
+                              {tier_streams[t].size()},
+                              to_bytes(tier_streams[t].data(), tier_streams[t].size())});
+            }
+            return es;
+        };
+
+        auto load_case = [&](const std::string& name, const std::vector<StEntry>& es,
+                             XeFitqZipfHostData& out, std::string& err) -> bool {
+            const auto d = tmp_dir / name;
+            std::filesystem::create_directories(d);
+            write_safetensors_file(d / "model.safetensors", es, R"({"kroq_version":"1.0","quant_method":"kroq"})");
+            SafetensorsStore st;
+            st.open_dir(d.string());
+            return load_xefitq_zipf_from_store(
+                st, "embed_tokens", static_cast<int>(V), static_cast<int>(H), out, &err);
+        };
+
+        // 4a. Valid U32 tier_offsets + Valid U64 tier_offsets produce bit-identical decoded rows.
+        XeFitqZipfHostData z32{}, z64{};
+        std::string err32, err64;
+        check(load_case("ok_u32", make_entries(false), z32, err32), "KRZ1 load with U32 tier_offsets succeeds");
+        check(load_case("ok_u64", make_entries(true), z64, err64), "KRZ1 load with U64 tier_offsets succeeds");
+        check(z32.index.hdr.block_size == 64u && z32.index.hdr.real_trellis() &&
+                  z64.index.hdr.block_size == 64u && z64.index.hdr.real_trellis(),
+              "KRZ1 loaded block_size==64 and real_trellis==true");
+        std::vector<float> r32(H), r64(H);
+        for (uint32_t tok = 0; tok < V; ++tok) {
+            const uint8_t t = z32.index.get_row_tier(tok);
+            const size_t tw = z32.index.tier_payload_bytes(t) / sizeof(uint16_t);
+            check(z32.index.decode_embed_row_f32(tok, std::span<const uint16_t>(z32.payload_all.data() + z32.tier_payload_off[t], tw),
+                                                 z32.row_scale, z32.row_offset, z32.suh_bit1, r32),
+                  "KRZ1 U32 decode row");
+            check(z64.index.decode_embed_row_f32(tok, std::span<const uint16_t>(z64.payload_all.data() + z64.tier_payload_off[t], tw),
+                                                 z64.row_scale, z64.row_offset, z64.suh_bit1, r64),
+                  "KRZ1 U64 decode row");
+            check(r32 == r64, "KRZ1 U32 and U64 tier_offsets decode bit-identically");
+        }
+
+        // 4b. Fail-closed bounds checks (must reject BEFORE read_tensor — zero ASan heap OOB).
+        {
+            // Undersized block_prefix (e.g., block=256 table against block=64 header).
+            std::vector<uint32_t> small_bp(T, 0u);
+            XeFitqZipfHostData bad{};
+            std::string berr;
+            check(!load_case("bad_bp_small", make_entries(false, &small_bp), bad, berr),
+                  "Fail-closed rejects undersized row_tier_block_prefix (block=256 vs block=64)");
+
+            // Oversized block_prefix (previously caused heap buffer overflow!).
+            std::vector<uint32_t> big_bp(idx.row_tier_block_prefix.size() * 4u, 0u);
+            check(!load_case("bad_bp_big", make_entries(false, &big_bp), bad, berr),
+                  "Fail-closed rejects oversized row_tier_block_prefix without heap OOB");
+
+            // Oversized row_tier.
+            std::vector<uint8_t> big_rt(idx.row_tier.size() * 2u, 0u);
+            check(!load_case("bad_rt_big", make_entries(false, nullptr, &big_rt), bad, berr),
+                  "Fail-closed rejects oversized row_tier without heap OOB");
+        }
+
+        std::filesystem::remove_all(tmp_dir);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -908,6 +1147,7 @@ int main(int argc, char** argv) {
     test_fail_closed_safetensors_detector();
     test_tp_slicing_and_routing();
     test_kroq_canonical_krq1_krz1_and_env_aliases();
+    test_kroq_wire_contract_and_scale_folding();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

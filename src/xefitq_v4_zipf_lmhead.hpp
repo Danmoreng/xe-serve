@@ -23,13 +23,14 @@ namespace xe2 {
 
 inline constexpr uint32_t kXez4HeaderWords = 8u;
 inline constexpr uint32_t kKrz1HeaderWords = 12u;
-inline constexpr uint32_t kXez4DefaultBlockSize = 256u;
+inline constexpr uint32_t kXez4DefaultBlockSize = 64u;
 inline constexpr uint32_t kKrz1DefaultBlockSize = 64u;
 inline constexpr uint32_t kXez4FlagHasRowOffset  = (1u << 0);
 inline constexpr uint32_t kXez4FlagNibbleRowTier = (1u << 1);
 inline constexpr uint32_t kXez4FlagUseH128       = (1u << 2);
 inline constexpr uint32_t kXez4FlagSuhFp16       = (1u << 3);
 inline constexpr uint32_t kXez4FlagZeroSlm3600   = (1u << 4);
+inline constexpr uint32_t kXez4FlagRealTrellis   = (1u << 5);
 
 // Canonical 12-word KRZ1 z_flags (wire_ver=1: KroQ v1.0 SPEC §2.2).
 inline constexpr uint32_t kKrz1V1FlagBit1Suh       = (1u << 0);
@@ -37,6 +38,7 @@ inline constexpr uint32_t kKrz1V1FlagTiedEmbedLmh  = (1u << 1);
 inline constexpr uint32_t kKrz1V1FlagZeroSlm3600   = (1u << 2);
 inline constexpr uint32_t kKrz1V1FlagNibbleRowTier = (1u << 3);
 inline constexpr uint32_t kKrz1V1FlagHasRowOffset  = (1u << 4);
+inline constexpr uint32_t kKrz1V1FlagRealTrellis   = (1u << 5);
 
 // Transitional 12-word KRZ1/XEZ4 z_flags (wire_ver=41 exporter).
 inline constexpr uint32_t kKrz1V41FlagTiedEmbedLmh  = (1u << 0);
@@ -44,6 +46,7 @@ inline constexpr uint32_t kKrz1V41FlagZeroSlm3600   = (1u << 1);
 inline constexpr uint32_t kKrz1V41FlagNibbleRowTier = (1u << 2);
 inline constexpr uint32_t kKrz1V41FlagHasRowOffset  = (1u << 3);
 inline constexpr uint32_t kKrz1V41FlagBit1Suh       = (1u << 4);
+inline constexpr uint32_t kKrz1V41FlagRealTrellis   = (1u << 5);
 
 struct XeFitqZipfHeader {
     uint32_t magic = kKroqMagicKrz1;
@@ -64,6 +67,7 @@ struct XeFitqZipfHeader {
     bool use_h128() const noexcept        { return (flags & kXez4FlagUseH128) != 0u; }
     bool suh_fp16() const noexcept        { return (flags & kXez4FlagSuhFp16) != 0u; }
     bool zeroslm_3600() const noexcept    { return (flags & kXez4FlagZeroSlm3600) != 0u; }
+    bool real_trellis() const noexcept    { return (flags & kXez4FlagRealTrellis) != 0u; }
     uint32_t num_blocks() const noexcept  { return block_size ? ((vocab_size + block_size - 1u) / block_size) : 0u; }
     size_t row_tier_bytes() const noexcept {
         return nibble_row_tier() ? ((static_cast<size_t>(vocab_size) + 1u) / 2u) : static_cast<size_t>(vocab_size);
@@ -102,11 +106,13 @@ inline bool parse_xefitq_zipf_header(std::span<const uint32_t> raw, XeFitqZipfHe
             if ((zf & kKrz1V1FlagNibbleRowTier) != 0u) norm_flags |= kXez4FlagNibbleRowTier;
             if ((zf & kKrz1V1FlagBit1Suh) == 0u) norm_flags |= kXez4FlagSuhFp16;
             if ((zf & kKrz1V1FlagZeroSlm3600) != 0u) norm_flags |= kXez4FlagZeroSlm3600;
+            if ((zf & kKrz1V1FlagRealTrellis) != 0u) norm_flags |= kXez4FlagRealTrellis;
         } else {
             if ((zf & kKrz1V41FlagHasRowOffset) != 0u) norm_flags |= kXez4FlagHasRowOffset;
             if ((zf & kKrz1V41FlagNibbleRowTier) != 0u) norm_flags |= kXez4FlagNibbleRowTier;
             if ((zf & kKrz1V41FlagBit1Suh) == 0u) norm_flags |= kXez4FlagSuhFp16;
             if ((zf & kKrz1V41FlagZeroSlm3600) != 0u) norm_flags |= kXez4FlagZeroSlm3600;
+            if ((zf & kKrz1V41FlagRealTrellis) != 0u) norm_flags |= kXez4FlagRealTrellis;
         }
         if ((norm_flags & kXez4FlagNibbleRowTier) != 0u && raw[5] > 16u) {
             return fail("KroQ KRZ1 nibble_row_tier requires num_tiers <= 16");
@@ -155,11 +161,13 @@ inline std::array<uint32_t, kKrz1HeaderWords> make_kroq_zipf_header_words(const 
         if (!h.suh_fp16()) zf |= kKrz1V1FlagBit1Suh;
         if (h.nibble_row_tier()) zf |= kKrz1V1FlagNibbleRowTier;
         if (h.has_row_offset()) zf |= kKrz1V1FlagHasRowOffset;
+        if (h.real_trellis()) zf |= kKrz1V1FlagRealTrellis;
     } else {
         if (h.zeroslm_3600() || h.flags == 0u) zf |= kKrz1V41FlagZeroSlm3600;
         if (!h.suh_fp16()) zf |= kKrz1V41FlagBit1Suh;
         if (h.nibble_row_tier()) zf |= kKrz1V41FlagNibbleRowTier;
         if (h.has_row_offset()) zf |= kKrz1V41FlagHasRowOffset;
+        if (h.real_trellis()) zf |= kKrz1V41FlagRealTrellis;
     }
     const uint32_t total_tiles =
         static_cast<uint32_t>((static_cast<uint64_t>(h.vocab_size) * h.k_pad) / static_cast<uint64_t>(kXeFitqV4TileLen));
@@ -379,6 +387,219 @@ struct XeFitqZipfIndex {
         return true;
     }
 };
+
+struct XeFitqZipfHostData {
+    XeFitqZipfIndex index{};
+    std::vector<uint64_t> tier_payload_off; // [T] uint16 offset inside payload_all
+    std::vector<uint16_t> payload_all;      // concatenated tier payloads (uint16)
+    std::vector<uint16_t> row_scale;        // [V] FP16 per-row scale
+    std::vector<uint16_t> row_offset;       // [V] optional FP16 per-row offset
+    std::vector<uint8_t>  suh_bit1;         // [k_pad / 8] optional bit-1 suh signs
+    std::vector<uint16_t> suh_f16;          // [k_pad] optional FP16 suh signs
+};
+
+inline uint32_t build_xefitq_zipf_kernel_flags(const XeFitqZipfHeader& zh, bool has_row_offset,
+                                               bool has_suh_bit1) noexcept {
+    uint32_t zf = 0u;
+    if (zh.nibble_row_tier()) zf |= (1u << 2); // V4_ZIPF_FLAG_ROW_TIER_NIBBLE4
+    if (has_row_offset)       zf |= (1u << 3); // V4_ZIPF_FLAG_HAS_ROW_OFFSET
+    if (has_suh_bit1)         zf |= (1u << 4); // V4_ZIPF_FLAG_BIT1_SUH (bit==1 => -1.0f)
+    if (zh.real_trellis() || !zh.is_canonical_kroq()) zf |= (1u << 5); // V4_ZIPF_FLAG_REAL_TRELLIS
+    if (!zh.use_h128())       zf |= (1u << 6); // V4_ZIPF_FLAG_USE_H16
+    return zf;
+}
+
+// Strict, fail-closed Safetensors loader for KRZ1 / legacy XEZ4 Zipf tables & payloads.
+// Validates dtype and exact tv.nbytes BEFORE every st.read_tensor() call (zero heap overflow risk)
+// and accepts both canonical uint32[T+1] and uint64[T+1] cumulative row tier_offsets.
+inline bool load_xefitq_zipf_from_store(const SafetensorsStore& st, const std::string& prefix,
+                                        int expect_vocab, int expect_hidden,
+                                        XeFitqZipfHostData& out, std::string* err = nullptr) {
+    auto fail = [&](const std::string& msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    const std::string hdr_key = find_kroq_zipf_header_key(st, prefix);
+    if (hdr_key.empty()) return fail("KroQ Zipf: missing header for '" + prefix + "'");
+    const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
+
+    const TensorView& tv_hdr = st.get(hdr_key);
+    const size_t hdr_bytes_8 = static_cast<size_t>(kXez4HeaderWords) * sizeof(uint32_t);
+    const size_t hdr_bytes_12 = static_cast<size_t>(kKrz1HeaderWords) * sizeof(uint32_t);
+    if ((tv_hdr.dtype != "U32" && tv_hdr.dtype != "I32") ||
+        (tv_hdr.nbytes != hdr_bytes_8 && tv_hdr.nbytes != hdr_bytes_12)) {
+        return fail("KroQ Zipf: invalid header dtype/size for '" + hdr_key + "'");
+    }
+    std::vector<uint32_t> raw_hdr(tv_hdr.nbytes / sizeof(uint32_t));
+    st.read_tensor(tv_hdr, raw_hdr.data());
+
+    XeFitqZipfHeader zh{};
+    std::string parse_err;
+    if (!parse_xefitq_zipf_header(raw_hdr, zh, &parse_err)) {
+        return fail("KroQ Zipf: invalid header '" + hdr_key + "': " + parse_err);
+    }
+    if (expect_vocab > 0 && static_cast<int>(zh.vocab_size) != expect_vocab) {
+        return fail("KroQ Zipf: vocab_size mismatch for '" + prefix + "'");
+    }
+    if (expect_hidden > 0 && static_cast<int>(zh.hidden_size) != expect_hidden) {
+        return fail("KroQ Zipf: hidden_size mismatch for '" + prefix + "'");
+    }
+
+    auto require_tensor = [&](const std::string& k) -> const TensorView* {
+        if (!st.has(k)) {
+            fail("KroQ Zipf: missing required tensor '" + k + "'");
+            return nullptr;
+        }
+        return &st.get(k);
+    };
+
+    // 1. tier_bpw_n16: uint16[T]
+    const TensorView* tv_bpw = require_tensor(stem + ".tier_bpw_n16");
+    if (!tv_bpw) return false;
+    const size_t expect_bpw_bytes = static_cast<size_t>(zh.num_tiers) * sizeof(uint16_t);
+    if ((tv_bpw->dtype != "U16" && tv_bpw->dtype != "I16") || tv_bpw->nbytes != expect_bpw_bytes) {
+        return fail("KroQ Zipf: tier_bpw_n16 dtype/size mismatch for '" + stem + ".tier_bpw_n16'");
+    }
+    std::vector<uint16_t> bpw_n16(zh.num_tiers);
+    st.read_tensor(*tv_bpw, bpw_n16.data());
+
+    // 2. tier_offsets: canonical uint32[T+1] OR uint64[T+1] cumulative row offsets
+    const TensorView* tv_off = require_tensor(stem + ".tier_offsets");
+    if (!tv_off) return false;
+    const size_t off_count = static_cast<size_t>(zh.num_tiers) + 1u;
+    std::vector<uint32_t> offsets(off_count, 0u);
+    if ((tv_off->dtype == "U32" || tv_off->dtype == "I32") && tv_off->nbytes == off_count * sizeof(uint32_t)) {
+        st.read_tensor(*tv_off, offsets.data());
+    } else if ((tv_off->dtype == "U64" || tv_off->dtype == "I64") && tv_off->nbytes == off_count * sizeof(uint64_t)) {
+        std::vector<uint64_t> off64(off_count, 0u);
+        st.read_tensor(*tv_off, off64.data());
+        for (size_t i = 0; i < off_count; ++i) {
+            if (off64[i] > 0xFFFFFFFFULL) {
+                return fail("KroQ Zipf: uint64 tier_offsets entry exceeds uint32 range");
+            }
+            offsets[i] = static_cast<uint32_t>(off64[i]);
+        }
+    } else {
+        return fail("KroQ Zipf: tier_offsets must be U32[T+1] or U64[T+1] for '" + stem + ".tier_offsets'");
+    }
+
+    // 3. row_tier: uint8[row_tier_bytes()]
+    const TensorView* tv_rt = require_tensor(stem + ".row_tier");
+    if (!tv_rt) return false;
+    const size_t expect_rt_bytes = zh.row_tier_bytes();
+    if ((tv_rt->dtype != "U8" && tv_rt->dtype != "I8") || tv_rt->nbytes != expect_rt_bytes) {
+        return fail("KroQ Zipf: row_tier dtype/size mismatch for '" + stem + ".row_tier'");
+    }
+    std::vector<uint8_t> row_tier(expect_rt_bytes);
+    st.read_tensor(*tv_rt, row_tier.data());
+
+    // 4. row_tier_block_prefix: uint32[ceil(V / block_size) * T]
+    const TensorView* tv_pref = require_tensor(stem + ".row_tier_block_prefix");
+    if (!tv_pref) return false;
+    const uint64_t expect_pref_elems = static_cast<uint64_t>(zh.num_blocks()) * static_cast<uint64_t>(zh.num_tiers);
+    const uint64_t expect_pref_bytes = expect_pref_elems * sizeof(uint32_t);
+    if ((tv_pref->dtype != "U32" && tv_pref->dtype != "I32") || tv_pref->nbytes != expect_pref_bytes) {
+        return fail("KroQ Zipf: row_tier_block_prefix dtype/size mismatch (expected ceil(V/block_size)*T*4 bytes)");
+    }
+    std::vector<uint32_t> blk_prefix(static_cast<size_t>(expect_pref_elems));
+    st.read_tensor(*tv_pref, blk_prefix.data());
+
+    XeFitqZipfHostData tmp{};
+    if (!tmp.index.init_from_tables(zh, bpw_n16, offsets, row_tier, blk_prefix, &parse_err)) {
+        return fail("KroQ Zipf: index validation failed for '" + prefix + "': " + parse_err);
+    }
+
+    auto read_f16_vec = [&](const std::string& key, size_t n, std::vector<uint16_t>& dst) -> bool {
+        const TensorView* tv = require_tensor(key);
+        if (!tv) return false;
+        dst.assign(n, 0u);
+        if ((tv->dtype == "F16" || tv->dtype == "U16") && tv->nbytes == n * sizeof(uint16_t)) {
+            st.read_tensor(*tv, dst.data());
+            return true;
+        }
+        if (tv->dtype == "F32" && tv->nbytes == n * sizeof(float)) {
+            std::vector<float> f32(n, 0.0f);
+            st.read_tensor(*tv, f32.data());
+            for (size_t i = 0; i < n; ++i) dst[i] = xefitq_v4_f32_to_fp16_rne(f32[i]);
+            return true;
+        }
+        return fail("KroQ Zipf: unexpected dtype/size for '" + key + "'");
+    };
+
+    // 5. row_scale & optional row_offset
+    if (!read_f16_vec(stem + ".row_scale", zh.vocab_size, tmp.row_scale)) return false;
+    if (zh.has_row_offset() || st.has(stem + ".row_offset")) {
+        if (!read_f16_vec(stem + ".row_offset", zh.vocab_size, tmp.row_offset)) return false;
+    }
+
+    // 6. optional suh (bit-1 or FP16)
+    if (!zh.suh_fp16()) {
+        const std::string sk = st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1")
+                             : (st.has(stem + ".suh") ? (stem + ".suh") : std::string{});
+        if (!sk.empty()) {
+            const TensorView& tv_s = st.get(sk);
+            const size_t expect_sb = static_cast<size_t>(zh.k_pad) / 8u;
+            if ((tv_s.dtype != "U8" && tv_s.dtype != "I8") || tv_s.nbytes != expect_sb) {
+                return fail("KroQ Zipf: suh_bit1 dtype/size mismatch for '" + sk + "'");
+            }
+            tmp.suh_bit1.resize(expect_sb, 0u);
+            st.read_tensor(tv_s, tmp.suh_bit1.data());
+        }
+    } else {
+        const std::string sk = st.has(stem + ".suh_f16") ? (stem + ".suh_f16")
+                             : (st.has(stem + ".suh") ? (stem + ".suh") : std::string{});
+        if (!sk.empty()) {
+            if (!read_f16_vec(sk, zh.k_pad, tmp.suh_f16)) return false;
+        }
+    }
+
+    // 7. tier payloads: concatenated (.payload_all / .payload) or per-tier (.tier_<t>.{stream,payload})
+    tmp.tier_payload_off.assign(zh.num_tiers, 0u);
+    uint64_t total_u16 = 0u;
+    for (uint32_t t = 0; t < zh.num_tiers; ++t) {
+        tmp.tier_payload_off[t] = total_u16;
+        total_u16 += static_cast<uint64_t>(tmp.index.tier_payload_bytes(t)) / sizeof(uint16_t);
+    }
+    const uint64_t total_bytes = total_u16 * sizeof(uint16_t);
+    const std::string cat_key = st.has(stem + ".payload_all") ? (stem + ".payload_all")
+                              : (st.has(stem + ".payload") ? (stem + ".payload") : std::string{});
+    if (!cat_key.empty()) {
+        const TensorView& tv_p = st.get(cat_key);
+        if ((tv_p.dtype != "U16" && tv_p.dtype != "I16" && tv_p.dtype != "U8") || tv_p.nbytes != total_bytes) {
+            return fail("KroQ Zipf: concatenated payload dtype/size mismatch for '" + cat_key + "'");
+        }
+        tmp.payload_all.resize(static_cast<size_t>(total_u16), 0u);
+        if (total_bytes > 0u) st.read_tensor(tv_p, tmp.payload_all.data());
+    } else {
+        tmp.payload_all.resize(static_cast<size_t>(total_u16), 0u);
+        for (uint32_t t = 0; t < zh.num_tiers; ++t) {
+            const std::string base_t = stem + ".tier_" + std::to_string(t);
+            const std::string tk = st.has(base_t + ".stream") ? (base_t + ".stream") : (base_t + ".payload");
+            const TensorView* tv_t = require_tensor(tk);
+            if (!tv_t) return false;
+            const size_t expect_tb = tmp.index.tier_payload_bytes(t);
+            if ((tv_t->dtype != "U16" && tv_t->dtype != "I16" && tv_t->dtype != "U8") || tv_t->nbytes != expect_tb) {
+                return fail("KroQ Zipf: tier payload dtype/size mismatch for '" + tk + "'");
+            }
+            if (expect_tb > 0u) {
+                st.read_tensor(*tv_t, tmp.payload_all.data() + tmp.tier_payload_off[t]);
+            }
+        }
+    }
+
+    out = std::move(tmp);
+    return true;
+}
+
+inline XeFitqZipfHostData load_xefitq_zipf_from_store_or_throw(const SafetensorsStore& st, const std::string& prefix,
+                                                               int expect_vocab, int expect_hidden) {
+    XeFitqZipfHostData data;
+    std::string err;
+    if (!load_xefitq_zipf_from_store(st, prefix, expect_vocab, expect_hidden, data, &err)) {
+        throw std::runtime_error(err);
+    }
+    return data;
+}
 
 #ifndef XE_SAFETENSORS_CPU_ONLY
 

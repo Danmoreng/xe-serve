@@ -51,13 +51,12 @@
 #define V4_INV_SQRT16       0.25f
 #define V4_INV_SQRT128      0.08838834764831845f
 
-// Zipf-MCKP (XEZ4) header flag bits
+// Zipf-MCKP (KRZ1 / XEZ4) kernel flag bits (bit-1 suh is unconditionally bit==1 => -1.0f)
 #define V4_ZIPF_FLAG_ROW_TIER_NIBBLE4   (1u << 2)
 #define V4_ZIPF_FLAG_HAS_ROW_OFFSET     (1u << 3)
 #define V4_ZIPF_FLAG_BIT1_SUH           (1u << 4)
 #define V4_ZIPF_FLAG_REAL_TRELLIS       (1u << 5)
 #define V4_ZIPF_FLAG_USE_H16            (1u << 6)
-#define V4_ZIPF_FLAG_SUH_NEG_ON_ONE     (1u << 7)
 
 // ---------------------------------------------------------------------------
 // Low-level Bit, Packing, and BF16 Helpers (ZERO ushort2!)
@@ -1403,8 +1402,8 @@ __kernel void xefitq_v4_xmx_m16_i8_verify_ref(
 #endif // XEFITQ_PORTABLE_CPU
 
 // ===========================================================================
-// (11) O(1) Zipf-MCKP (XEZ4) Tied embed_tokens Row Gather -> BF16
-//      Uses row_tier + row_tier_block_prefix (block=256) for O(1) tier-local
+// (11) O(1) Zipf-MCKP (KRZ1 / XEZ4) Tied embed_tokens Row Gather -> BF16
+//      Uses row_tier + row_tier_block_prefix (block=64) for O(1) tier-local
 //      row indexing, exact 1/8 bpw Bresenham unpack (scalar mid-rise or real
 //      trellis cubic02), in-SG H_128/H_16, row_scale/row_offset, and bit-1 suh.
 //      Grid: (M * 128, 1, 1), Local: (128, 1, 1) (1 WG per token row, 32 B SLM).
@@ -1421,7 +1420,7 @@ __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_zipf_embed_gather_bf16(
     __global const int    *__restrict Token_ids,          // [M] token indices
     __global const uchar  *__restrict Row_tier,           // [(V+1)/2] if nibble4 else [V]
-    __global const uint   *__restrict Block_prefix,       // [ceil(V/256), num_tiers]
+    __global const uint   *__restrict Block_prefix,       // [ceil(V/64), num_tiers]
     __global const ushort *__restrict Tier_bpw_n16,       // [num_tiers] n16 in [24..96]
     __global const ulong  *__restrict Tier_payload_off,   // [num_tiers] uint16 offset in Payload_all
     __global const ushort *__restrict Payload_all,        // concatenated tier payloads (uint16)
@@ -1452,14 +1451,12 @@ __kernel void xefitq_v4_zipf_embed_gather_bf16(
 
     const int nibble4 = ((z_flags & V4_ZIPF_FLAG_ROW_TIER_NIBBLE4) != 0u) ? 1 : 0;
     const uint t_id   = v4_zipf_read_tier(Row_tier, tok, nibble4);
-    const int blk     = tok >> 8;
-    const int blk0    = blk << 8;
+    const int blk     = tok >> 6;
+    const int blk0    = blk << 6;
     const int rem     = tok - blk0;
 
-    // Parallel count of rows in [blk0 .. tok-1] sharing tier t_id (at most 2 reads/thread)
-    uint lc = 0u;
-    if (tid < rem && v4_zipf_read_tier(Row_tier, blk0 + tid, nibble4) == t_id) lc += 1u;
-    if (tid + 128 < rem && v4_zipf_read_tier(Row_tier, blk0 + tid + 128, nibble4) == t_id) lc += 1u;
+    // Parallel count of rows in [blk0 .. tok-1] sharing tier t_id (block=64, <=1 read/thread)
+    const uint lc = (tid < rem && v4_zipf_read_tier(Row_tier, blk0 + tid, nibble4) == t_id) ? 1u : 0u;
     const uint sg_c = sub_group_reduce_add(lc);
     if (lane == 0) slm_cnt[sg] = sg_c;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -1483,7 +1480,6 @@ __kernel void xefitq_v4_zipf_embed_gather_bf16(
     const bool is_trellis = ((z_flags & V4_ZIPF_FLAG_REAL_TRELLIS) != 0u);
     const bool use_h16    = ((z_flags & V4_ZIPF_FLAG_USE_H16) != 0u);
     const bool use_suh    = ((z_flags & V4_ZIPF_FLAG_BIT1_SUH) != 0u) && (Suh_bit1 != 0);
-    const bool neg_on_one = ((z_flags & V4_ZIPF_FLAG_SUH_NEG_ON_ONE) != 0u);
 
     const int n_tiles = K_pad >> 8;
     const int n_blk128 = K_pad >> 7;
@@ -1531,8 +1527,7 @@ __kernel void xefitq_v4_zipf_embed_gather_bf16(
                 float val = v[j];
                 if (use_suh) {
                     const uint bit = (uint)((Suh_bit1[k_idx >> 3] >> (k_idx & 7)) & 1u);
-                    const bool flip = neg_on_one ? (bit != 0u) : (bit == 0u);
-                    val = select(val, -val, flip);
+                    val = select(val, -val, bit != 0u);
                 }
                 dst[k_idx] = v4_f32_to_bf16_rne(val);
             }

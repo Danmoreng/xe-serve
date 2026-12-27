@@ -642,11 +642,11 @@ struct Q3XeFitqSlot {
 
     void upload_suh_bf16_slice(L0Runtime& rt, const SafetensorsStore& st, const std::string& stem,
                                const XeFitqV4Header& full_hdr, uint32_t col_begin, uint32_t col_count) {
-        const std::string suh_key = full_hdr.used_fp16_sq()
+        const std::string suh_key = full_hdr.suh_is_fp16()
             ? (st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh"))
             : (st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1") : (stem + ".suh"));
         std::vector<uint16_t> suh_bf16(col_count, exl3_f32_to_bf16_rtne(1.0f));
-        if (full_hdr.used_fp16_sq()) {
+        if (full_hdr.suh_is_fp16()) {
             std::vector<uint16_t> full_f16(full_hdr.k_pad);
             st.read_tensor(st.get(suh_key), full_f16.data());
             for (uint32_t i = 0; i < col_count; ++i) {
@@ -737,13 +737,49 @@ struct Q3XeFitqSlot {
         plan.local_payload_bytes = static_cast<size_t>(row_count) * plan.local_k_tiles * plan.words_per_tile * 2u;
         plan.sharded = true;
 
-        const std::string payload_key = st.has(stem + ".payload") ? (stem + ".payload") : (stem + ".trellis");
+        std::string payload_key;
+        for (const char* psuf : {".stream", ".packed", ".payload", ".trellis"}) {
+            if (st.has(stem + psuf)) { payload_key = stem + psuf; break; }
+        }
         const std::string svh_key = stem + ".svh";
-        const std::string suh_key = parsed.used_fp16_sq()
+        const std::string suh_key = parsed.suh_is_fp16()
             ? (st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh"))
             : (st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1") : (stem + ".suh"));
-        if (!st.has(payload_key) || !st.has(svh_key) || !st.has(suh_key)) {
+        if (payload_key.empty() || !st.has(svh_key) || !st.has(suh_key)) {
             throw std::runtime_error("Q3XeFitqSlot::load_row_slice missing payload/svh/suh for '" + prefix + "'");
+        }
+
+        std::vector<float> local_sr;
+        if (parsed.has_s_row() || st.has(stem + ".s_row")) {
+            const std::string sr_key = stem + ".s_row";
+            if (!st.has(sr_key)) {
+                throw std::runtime_error("Q3XeFitqSlot::load_row_slice missing s_row '" + sr_key + "'");
+            }
+            const TensorView& tv_sr = st.get(sr_key);
+            const size_t sr_n_out_bytes = static_cast<size_t>(parsed.n_out) * sizeof(float);
+            const size_t sr_n_pad_bytes = static_cast<size_t>(parsed.n_pad) * sizeof(float);
+            if (tv_sr.dtype != "F32" || (tv_sr.nbytes != sr_n_out_bytes && tv_sr.nbytes != sr_n_pad_bytes)) {
+                throw std::runtime_error("Q3XeFitqSlot::load_row_slice s_row dtype/size mismatch for '" + sr_key + "'");
+            }
+            const size_t sr_elems = tv_sr.nbytes / sizeof(float);
+            std::vector<float> full_sr(sr_elems);
+            st.read_tensor(tv_sr, full_sr.data());
+            local_sr.assign(row_count, 1.0f);
+            for (uint32_t r = 0; r < row_count; ++r) {
+                if (row_begin + r < sr_elems) local_sr[r] = full_sr[row_begin + r];
+            }
+        }
+        float raw_gs = 1.0f;
+        if (parsed.has_g_scale() || st.has(stem + ".g_scale")) {
+            const std::string gs_key = stem + ".g_scale";
+            if (!st.has(gs_key)) {
+                throw std::runtime_error("Q3XeFitqSlot::load_row_slice missing g_scale '" + gs_key + "'");
+            }
+            const TensorView& tv_gs = st.get(gs_key);
+            if (tv_gs.dtype != "F32" || tv_gs.nbytes != sizeof(float)) {
+                throw std::runtime_error("Q3XeFitqSlot::load_row_slice g_scale must be F32 (4 bytes)");
+            }
+            st.read_tensor(tv_gs, &raw_gs);
         }
 
         Q3XeFitqSlot tmp;
@@ -756,6 +792,7 @@ struct Q3XeFitqSlot {
         tmp.w.hdr.n_out = row_count;
         tmp.w.hdr.n_tiles = static_cast<uint32_t>((static_cast<uint64_t>(row_count) * parsed.k_pad) / kXeFitqV4TileLen);
         tmp.w.slice = plan;
+        tmp.w.raw_g_scale = raw_gs;
         tmp.w.h_in = h_in_mode;
         tmp.w.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::H16;
 
@@ -778,18 +815,29 @@ struct Q3XeFitqSlot {
             std::vector<uint16_t> full_svh(parsed.n_pad);
             st.read_tensor(st.get(svh_key), full_svh.data());
             std::vector<uint16_t> local_svh(full_svh.begin() + row_begin, full_svh.begin() + row_begin + row_count);
-            tmp.w.svh_f16_bytes = local_svh.size() * sizeof(uint16_t);
+            std::vector<uint16_t> folded_svh(local_svh.size());
+            std::string fold_err;
+            const XeFitqV4ScaleFoldResult fold = fold_xefitq_v4_scales_into_svh(
+                local_svh, local_sr, raw_gs, folded_svh, &fold_err);
+            if (!fold.folded_all) {
+                throw std::runtime_error("Q3XeFitqSlot::load_row_slice scale folding failed: " + fold_err);
+            }
+            tmp.w.g_scale = fold.residual_g_scale; // 1.0f
+            tmp.w.scales_folded_into_svh = true;
+            tmp.w.svh_f16_bytes = folded_svh.size() * sizeof(uint16_t);
             tmp.w.d_svh_f16 = rt.alloc_device(tmp.w.svh_f16_bytes, 64);
-            rt.h2d(tmp.w.d_svh_f16, local_svh.data(), tmp.w.svh_f16_bytes);
+            rt.h2d(tmp.w.d_svh_f16, folded_svh.data(), tmp.w.svh_f16_bytes);
             rt.sync();
 
-            if (parsed.used_fp16_sq()) {
+            std::vector<uint16_t> suh_bf16_mat;
+            if (parsed.suh_is_fp16()) {
                 std::vector<uint16_t> full_suh(parsed.k_pad);
                 st.read_tensor(st.get(suh_key), full_suh.data());
                 tmp.w.suh_f16_bytes = full_suh.size() * sizeof(uint16_t);
                 tmp.w.d_suh_f16 = rt.alloc_device(tmp.w.suh_f16_bytes, 64);
                 rt.h2d(tmp.w.d_suh_f16, full_suh.data(), tmp.w.suh_f16_bytes);
                 rt.sync();
+                suh_bf16_mat = materialize_xefitq_suh_bf16_from_fp16(full_suh);
             } else {
                 std::vector<uint8_t> full_suh(parsed.k_pad / 8u);
                 st.read_tensor(st.get(suh_key), full_suh.data());
@@ -797,26 +845,13 @@ struct Q3XeFitqSlot {
                 tmp.w.d_suh_bit1 = rt.alloc_device(tmp.w.suh_bit1_bytes, 64);
                 rt.h2d(tmp.w.d_suh_bit1, full_suh.data(), tmp.w.suh_bit1_bytes);
                 rt.sync();
+                suh_bf16_mat = materialize_xefitq_suh_bf16_from_bit1(full_suh, parsed.k_pad);
             }
+            tmp.w.suh_bf16_bytes = suh_bf16_mat.size() * sizeof(uint16_t);
+            tmp.w.d_suh_bf16 = rt.alloc_device(tmp.w.suh_bf16_bytes, 64);
+            rt.h2d(tmp.w.d_suh_bf16, suh_bf16_mat.data(), tmp.w.suh_bf16_bytes);
+            rt.sync();
 
-            if (parsed.has_s_row()) {
-                const std::string sr_key = stem + ".s_row";
-                std::vector<float> full_sr(parsed.n_out);
-                st.read_tensor(st.get(sr_key), full_sr.data());
-                std::vector<float> local_sr(row_count, 1.0f);
-                for (uint32_t r = 0; r < row_count; ++r) {
-                    if (row_begin + r < parsed.n_out) local_sr[r] = full_sr[row_begin + r];
-                }
-                tmp.w.s_row_bytes = local_sr.size() * sizeof(float);
-                tmp.w.d_s_row = rt.alloc_device(tmp.w.s_row_bytes, 64);
-                rt.h2d(tmp.w.d_s_row, local_sr.data(), tmp.w.s_row_bytes);
-                rt.sync();
-            }
-            if (st.has(stem + ".g_scale")) {
-                float gs = 1.0f;
-                st.read_tensor(st.get(stem + ".g_scale"), &gs);
-                tmp.w.g_scale = gs;
-            }
             if (!parsed.zeroslm_3600() && st.has(stem + ".warped_lut_s8")) {
                 const TensorView& tv_lut = st.get(stem + ".warped_lut_s8");
                 tmp.w.warped_lut_bytes = tv_lut.nbytes;
@@ -835,91 +870,18 @@ struct Q3XeFitqSlot {
 
 std::vector<uint16_t> decode_q3_zipf_bf16(const SafetensorsStore& st, const std::string& base,
                                           int expect_vocab, int expect_h) {
-    const std::string hdr_key = base + ".xez4.header";
-    const TensorView& tv_hdr = st.get(hdr_key);
-    if (tv_hdr.nbytes != kXez4HeaderWords * sizeof(uint32_t)) {
-        throw std::runtime_error("Qwen3Hybrid XEZ4 bad header size for '" + hdr_key + "'");
-    }
-    std::array<uint32_t, kXez4HeaderWords> raw_hdr{};
-    st.read_tensor(tv_hdr, raw_hdr.data());
-    XeFitqZipfHeader zh{};
-    std::string err;
-    if (!parse_xefitq_zipf_header(raw_hdr, zh, &err)) {
-        throw std::runtime_error("Qwen3Hybrid XEZ4 invalid header '" + hdr_key + "': " + err);
-    }
-    if (static_cast<int>(zh.vocab_size) != expect_vocab || static_cast<int>(zh.hidden_size) != expect_h) {
-        throw std::runtime_error("Qwen3Hybrid XEZ4 shape mismatch on '" + base + "'");
-    }
-    const std::string stem = base + ".xez4";
-    std::vector<uint16_t> bpw_n16(zh.num_tiers);
-    std::vector<uint32_t> offsets(zh.num_tiers + 1u);
-    std::vector<uint8_t> row_tier(zh.row_tier_bytes());
-    std::vector<uint32_t> blk_prefix(static_cast<size_t>(zh.num_blocks()) * zh.num_tiers);
-    st.read_tensor(st.get(stem + ".tier_bpw_n16"), bpw_n16.data());
-    st.read_tensor(st.get(stem + ".tier_offsets"), offsets.data());
-    st.read_tensor(st.get(stem + ".row_tier"), row_tier.data());
-    st.read_tensor(st.get(stem + ".row_tier_block_prefix"), blk_prefix.data());
-    XeFitqZipfIndex idx;
-    if (!idx.init_from_tables(zh, bpw_n16, offsets, row_tier, blk_prefix, &err)) {
-        throw std::runtime_error("Qwen3Hybrid XEZ4 index check failed: " + err);
-    }
-    auto read_f16_vec = [&](const std::string& key, size_t n) -> std::vector<uint16_t> {
-        const TensorView& tv = st.get(key);
-        std::vector<uint16_t> out(n, 0u);
-        if (tv.dtype == "F16" && tv.nbytes == n * 2u) {
-            st.read_tensor(tv, out.data());
-        } else if (tv.dtype == "F32" && tv.nbytes == n * 4u) {
-            std::vector<float> tmp(n, 0.0f);
-            st.read_tensor(tv, tmp.data());
-            for (size_t i = 0; i < n; ++i) out[i] = xefitq_v4_f32_to_fp16_rne(tmp[i]);
-        } else {
-            throw std::runtime_error("Qwen3Hybrid XEZ4 unexpected dtype/size for '" + key + "'");
-        }
-        return out;
-    };
-    std::vector<uint16_t> row_scale = read_f16_vec(stem + ".row_scale", zh.vocab_size);
-    std::vector<uint16_t> row_offset;
-    if (zh.has_row_offset() && st.has(stem + ".row_offset")) {
-        row_offset = read_f16_vec(stem + ".row_offset", zh.vocab_size);
-    }
-    std::vector<uint8_t> suh_bit1;
-    if (st.has(stem + ".suh_bit1")) {
-        suh_bit1.resize(zh.k_pad / 8u, 0u);
-        st.read_tensor(st.get(stem + ".suh_bit1"), suh_bit1.data());
-    }
-    std::vector<uint64_t> tier_u16_off(zh.num_tiers, 0u);
-    std::vector<uint16_t> payload_all;
-    if (st.has(stem + ".payload")) {
-        const TensorView& tv_p = st.get(stem + ".payload");
-        payload_all.resize(tv_p.nbytes / 2u);
-        st.read_tensor(tv_p, payload_all.data());
-        uint64_t cur = 0;
-        for (uint32_t t = 0; t < zh.num_tiers; ++t) {
-            tier_u16_off[t] = cur;
-            cur += idx.tier_payload_bytes(t) / sizeof(uint16_t);
-        }
-    } else {
-        uint64_t tot_u16 = 0;
-        for (uint32_t t = 0; t < zh.num_tiers; ++t) tot_u16 += idx.tier_payload_bytes(t) / sizeof(uint16_t);
-        payload_all.resize(tot_u16, 0u);
-        uint64_t cur = 0;
-        for (uint32_t t = 0; t < zh.num_tiers; ++t) {
-            tier_u16_off[t] = cur;
-            const TensorView& tv_t = st.get(stem + ".tier_" + std::to_string(t) + ".payload");
-            std::vector<uint16_t> tp(tv_t.nbytes / 2u);
-            st.read_tensor(tv_t, tp.data());
-            std::copy(tp.begin(), tp.end(), payload_all.begin() + static_cast<ptrdiff_t>(cur));
-            cur += tp.size();
-        }
-    }
+    const XeFitqZipfHostData zdata = load_xefitq_zipf_from_store_or_throw(st, base, expect_vocab, expect_h);
+    const XeFitqZipfHeader& zh = zdata.index.hdr;
+    const auto& idx = zdata.index;
+
     std::vector<uint16_t> out_bf16((size_t)zh.vocab_size * zh.hidden_size, 0u);
     std::vector<float> row_f32(zh.k_pad, 0.0f);
     for (uint32_t tok = 0; tok < zh.vocab_size; ++tok) {
         const uint8_t t = idx.get_row_tier(tok);
         const size_t t_words = idx.tier_payload_bytes(t) / sizeof(uint16_t);
-        const auto t_span = std::span<const uint16_t>(payload_all.data() + tier_u16_off[t], t_words);
-        if (!idx.decode_embed_row_f32(tok, t_span, row_scale, row_offset, suh_bit1, row_f32)) {
-            throw std::runtime_error("Qwen3Hybrid XEZ4 decode_embed_row_f32 failed");
+        const auto t_span = std::span<const uint16_t>(zdata.payload_all.data() + zdata.tier_payload_off[t], t_words);
+        if (!idx.decode_embed_row_f32(tok, t_span, zdata.row_scale, zdata.row_offset, zdata.suh_bit1, row_f32)) {
+            throw std::runtime_error("Qwen3Hybrid KroQ Zipf decode_embed_row_f32 failed");
         }
         uint16_t* dst = out_bf16.data() + (size_t)tok * zh.hidden_size;
         for (uint32_t k = 0; k < zh.hidden_size; ++k) dst[k] = exl3_f32_to_bf16_rtne(row_f32[k]);
@@ -2084,7 +2046,7 @@ void Qwen3HybridEngine::load_xefitq_weights(const std::string& model_dir) {
 
     SafetensorsStore::H2DStream weight_stream(l0_);
     const std::string emb_base = pfx + ".embed_tokens";
-    if (st.has(emb_base + ".xez4.header")) {
+    if (!find_kroq_zipf_header_key(st, emb_base).empty()) {
         std::vector<uint16_t> emb_bf16 = decode_q3_zipf_bf16(st, emb_base, cfg_.vocab_size, H);
         const size_t emb_bytes = emb_bf16.size() * sizeof(uint16_t);
         embed_tokens_ = l0_.alloc_device(emb_bytes, 64);
@@ -2099,7 +2061,7 @@ void Qwen3HybridEngine::load_xefitq_weights(const std::string& model_dir) {
 
     if (cfg_.tie_word_embeddings) {
         lm_head_ = static_cast<uint16_t*>(embed_tokens_) + static_cast<size_t>(vocab_.begin) * static_cast<size_t>(H);
-    } else if (st.has("lm_head.xez4.header")) {
+    } else if (!find_kroq_zipf_header_key(st, "lm_head").empty()) {
         std::vector<uint16_t> head_bf16 = decode_q3_zipf_bf16(st, "lm_head", cfg_.vocab_size, H);
         const size_t off = static_cast<size_t>(vocab_.begin) * static_cast<size_t>(H);
         const size_t cnt = static_cast<size_t>(vocab_.count) * static_cast<size_t>(H);

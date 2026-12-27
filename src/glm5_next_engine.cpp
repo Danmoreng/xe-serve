@@ -1586,6 +1586,7 @@ struct Glm5NextModel::Impl {
             const int n_pad = static_cast<int>(lin.hdr.n_pad);
             const int max_rows = std::max(1, static_cast<int>(xf_a8_bytes_ / std::max<size_t>(1u, static_cast<size_t>(k_pad))));
             const int row_step = out_f32 ? std::min(16, max_rows) : max_rows;
+            const int use_suh = (lin.d_suh_bf16 != nullptr) ? 1 : 0;
             for (int r0 = 0; r0 < M; r0 += row_step) {
                 const int rows = std::min(row_step, M - r0);
                 const void* xr = static_cast<const uint8_t*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(l.K) * 2u;
@@ -1601,16 +1602,16 @@ struct Glm5NextModel::Impl {
                 if (route == XeFitqV4Route::DecodeM1) {
                     const int h_in_mode = (lin.h_in == XeFitqV4HMode::H128) ? 2 : (lin.h_in == XeFitqV4HMode::H16 ? 1 : 0);
                     rt.launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                              xr, lin.d_suh_f16, xf_h16_, 1, k_pad, 0, h_in_mode);
+                              xr, lin.d_suh_bf16, xf_h16_, 1, k_pad, use_suh, h_in_mode);
                     xefitq_v4_launch_decode_m1(rt, xefitq_kernels_, lin, xf_h16_, yr_bf16);
                 } else if (route == XeFitqV4Route::ExactFp16) {
                     xefitq_v4_launch_prefill_fp16_exact(
-                        rt, xefitq_kernels_, lin, xr, nullptr, xf_h16_, xf_strip_,
-                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, /*use_suh=*/0);
+                        rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,
+                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh);
                 } else {
                     const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
-                    xefitq_v4_launch_prefill_actq(rt, xefitq_kernels_, xr, nullptr, xf_a8_, xf_sx_,
-                                                  rows, k_pad, use_h128, /*use_suh=*/0);
+                    xefitq_v4_launch_prefill_actq(rt, xefitq_kernels_, xr, lin.d_suh_bf16, xf_a8_, xf_sx_,
+                                                  rows, k_pad, use_h128, use_suh);
                     if (route == XeFitqV4Route::VerifyXmxM2_16) {
                         xefitq_v4_launch_verify_m2_16(rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, yr_bf16, rows);
                     } else {
@@ -1619,8 +1620,8 @@ struct Glm5NextModel::Impl {
                             nullptr, yr_bf16, rows, l.N, 0, xefitq_prefill_policy_,
                             /*is_gemma4_12b=*/false, env, [&]() {
                                 xefitq_v4_launch_prefill_fp16_exact(
-                                    rt, xefitq_kernels_, lin, xr, nullptr, xf_h16_, xf_strip_,
-                                    xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, /*use_suh=*/0);
+                                    rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,
+                                    xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh);
                             });
                     }
                 }
@@ -1832,7 +1833,7 @@ struct Glm5NextModel::Impl {
                 const XeFitqMoeExpertShape shape = (H == 4096 && I == 2048)
                     ? xefitq_glm53_expert_shape(hdr.n16)
                     : XeFitqMoeExpertShape{static_cast<uint32_t>(H), static_cast<uint32_t>(I),
-                                           hdr.n16, !hdr.used_fp16_sq(), true};
+                                           hdr.n16, !hdr.suh_is_fp16(), true};
                 const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
                 xf_moe_slab_layout_[(size_t)l] = validate_odirect_slab(
                     shape, static_cast<uint32_t>(cfg.routed_experts), 0, 0, zero_pad);
@@ -2128,7 +2129,9 @@ struct Glm5NextModel::Impl {
                 const std::string hk = XeFitqV4Linear::find_header_key(st, base);
                 need(!hk.empty(), "missing XeFITQ v4.1 cold expert header " + base);
                 const std::string stem = hk.substr(0, hk.size() - std::strlen(".header"));
-                const TensorView& tw = st.has(stem + ".payload") ? st.get(stem + ".payload") : st.get(stem + ".trellis");
+                const TensorView& tw = st.has(stem + ".stream") ? st.get(stem + ".stream")
+                    : (st.has(stem + ".packed") ? st.get(stem + ".packed")
+                    : (st.has(stem + ".payload") ? st.get(stem + ".payload") : st.get(stem + ".trellis")));
                 const TensorView& tsvh = st.get(stem + ".svh");
                 const std::string suh_key = st.has(stem + ".suh_bit1")
                     ? (stem + ".suh_bit1")
@@ -2229,7 +2232,9 @@ struct Glm5NextModel::Impl {
                 const std::string hk = XeFitqV4Linear::find_header_key(st, base);
                 need(!hk.empty(), "missing XeFITQ v4.1 cold expert header " + base);
                 const std::string stem = hk.substr(0, hk.size() - std::strlen(".header"));
-                const TensorView& tw = st.has(stem + ".payload") ? st.get(stem + ".payload") : st.get(stem + ".trellis");
+                const TensorView& tw = st.has(stem + ".stream") ? st.get(stem + ".stream")
+                    : (st.has(stem + ".packed") ? st.get(stem + ".packed")
+                    : (st.has(stem + ".payload") ? st.get(stem + ".payload") : st.get(stem + ".trellis")));
                 const TensorView& tsvh = st.get(stem + ".svh");
                 const std::string suh_key = st.has(stem + ".suh_bit1")
                     ? (stem + ".suh_bit1")

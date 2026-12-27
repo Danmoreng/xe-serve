@@ -1364,7 +1364,7 @@ void DeepseekV41Model::init_xefitq() {
         shape.hidden_size = static_cast<uint32_t>(cfg_.H);
         shape.moe_inter = static_cast<uint32_t>(cfg_.inter);
         shape.bpw_n16 = hdr.n16;
-        shape.bit1_suh = !hdr.used_fp16_sq();
+        shape.bit1_suh = !hdr.suh_is_fp16();
         shape.share_gu_suh = true;
         const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
         xefitq_->moe_slabs[(size_t)l] = validate_odirect_slab(
@@ -1400,7 +1400,7 @@ void DeepseekV41Model::xefitq_linear_raw(const void* x, const XeFitqV4Linear& w,
     const int k_in = static_cast<int>(w.hdr.k_in);
     const int k_pad = static_cast<int>(w.hdr.k_pad);
     const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
-    const int use_suh = (w.d_suh_f16 != nullptr) ? 1 : 0;
+    const int use_suh = (w.d_suh_bf16 != nullptr) ? 1 : 0;
     constexpr int kXfStripRows = 256;
     for (int r0 = 0; r0 < M; r0 += kXfStripRows) {
         const int rows = std::min(kXfStripRows, M - r0);
@@ -1411,18 +1411,18 @@ void DeepseekV41Model::xefitq_linear_raw(const void* x, const XeFitqV4Linear& w,
         if (route == XeFitqV4Route::DecodeM1) {
             const int h_in_mode = use_h128 ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
             rt_->launch(xefitq_->kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                        xr, w.d_suh_f16, xefitq_->d_h16, 1, k_pad, use_suh, h_in_mode);
+                        xr, w.d_suh_bf16, xefitq_->d_h16, 1, k_pad, use_suh, h_in_mode);
             xefitq_v4_launch_decode_m1(*rt_, xefitq_->kernels, w, xefitq_->d_h16, yr);
         } else if (route == XeFitqV4Route::ExactFp16) {
             xefitq_v4_launch_prefill_fp16_exact(
-                *rt_, xefitq_->kernels, w, xr, w.d_suh_f16, xefitq_->d_h16, xefitq_->d_strip,
+                *rt_, xefitq_->kernels, w, xr, w.d_suh_bf16, xefitq_->d_h16, xefitq_->d_strip,
                 xefitq_->strip_bytes, nullptr, yr, rows, n_out, 0, use_suh);
         } else if (route == XeFitqV4Route::VerifyXmxM2_16) {
-            xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, w.d_suh_f16,
+            xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, w.d_suh_bf16,
                                           xefitq_->d_a8, xefitq_->d_sx, rows, k_pad, use_h128, use_suh);
             xefitq_v4_launch_verify_m2_16(*rt_, xefitq_->kernels, w, xefitq_->d_a8, xefitq_->d_sx, yr, rows);
         } else {
-            xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, w.d_suh_f16,
+            xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, w.d_suh_bf16,
                                           xefitq_->d_a8, xefitq_->d_sx, rows, k_pad, use_h128, use_suh);
             xefitq_v4_launch_prefill_linear(
                 *rt_, xefitq_->kernels, w, xefitq_->d_a8, xefitq_->d_sx, xefitq_->d_strip, xefitq_->strip_bytes,
@@ -1430,7 +1430,7 @@ void DeepseekV41Model::xefitq_linear_raw(const void* x, const XeFitqV4Linear& w,
                 /*is_gemma4_12b=*/false, env,
                 [&]() {
                     xefitq_v4_launch_prefill_fp16_exact(
-                        *rt_, xefitq_->kernels, w, xr, w.d_suh_f16, xefitq_->d_h16, xefitq_->d_strip,
+                        *rt_, xefitq_->kernels, w, xr, w.d_suh_bf16, xefitq_->d_h16, xefitq_->d_strip,
                         xefitq_->strip_bytes, nullptr, yr, rows, n_out, 0, use_suh);
                 });
         }

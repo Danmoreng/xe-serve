@@ -70,15 +70,32 @@ inline constexpr float    kXeFitqV4Fp32MagicBias = 12582912.0f; // 0x4B400000 = 
 inline constexpr float    kXeFitqV4InvSqrt16 = 0.25f;
 inline constexpr float    kXeFitqV4InvSqrt128 = 0.08838834764831845f;
 
-// KRQ1 / XEV4 header flag bits.
+// Canonical KRQ1 (wire_ver=1/41) header flags (hdr[9] bits [15:0]):
+//   bit 0  (0x0001): USED_FP16_SQ
+//   bit 1  (0x0002): HAS_S_ROW
+//   bit 2  (0x0004): HAS_DEAD_ROWS
+//   bit 3  (0x0008): USE_H128_OUT
+//   bit 4  (0x0010): HAS_G_SCALE
+//   bit 5  (0x0020): MOE_4K_SLAB (legacy XEV4 compat: bit 5 was ZEROSLM_3600)
+//   bit 6  (0x0040): ZEROSLM_3600
+//   bit 7  (0x0080): LEVER_F_OPT
+//   bit 8  (0x0100): A8_BIAS_CAL
+//   bit 9  (0x0200): MOE_ROUTER_MCKP
+//   bit 10 (0x0400): SUH_IS_FP16
+//   bit 11 (0x0800): FRAC_BRESENHAM
 inline constexpr uint32_t kXeFitqV4FlagUsedFp16Sq    = (1u << 0);
 inline constexpr uint32_t kXeFitqV4FlagHasSRow       = (1u << 1);
 inline constexpr uint32_t kXeFitqV4FlagHasDeadRow    = (1u << 2);
 inline constexpr uint32_t kXeFitqV4FlagUseH128Out    = (1u << 3);
 inline constexpr uint32_t kXeFitqV4FlagHasGScale     = (1u << 4);
-inline constexpr uint32_t kXeFitqV4FlagZeroSlm3600   = (1u << 5);
-inline constexpr uint32_t kXeFitqV4FlagZeroSlm3600V1 = (1u << 6);  // KroQ v1.0 exporter zero-SLM bit
+inline constexpr uint32_t kXeFitqV4FlagMoe4kSlab     = (1u << 5);
+inline constexpr uint32_t kXeFitqV4FlagZeroSlm3600   = (1u << 5);  // Legacy XEV4 compat only
+inline constexpr uint32_t kXeFitqV4FlagZeroSlm3600V1 = (1u << 6);  // Canonical KRQ1 ZEROSLM_3600
+inline constexpr uint32_t kXeFitqV4FlagLeverFOpt     = (1u << 7);
+inline constexpr uint32_t kXeFitqV4FlagA8BiasCal     = (1u << 8);
+inline constexpr uint32_t kXeFitqV4FlagMoeRouterMckp = (1u << 9);
 inline constexpr uint32_t kXeFitqV4FlagSuhIsFp16     = (1u << 10); // Exact FP16 su_eff input scales
+inline constexpr uint32_t kXeFitqV4FlagFracBresenham = (1u << 11);
 
 enum class XeFitqV4Codebook : uint8_t {
     Exl3_3InstLegacy = 0,
@@ -130,16 +147,24 @@ struct XeFitqV4Header {
 
     bool is_canonical_kroq() const noexcept { return magic == kKroqMagicKrq1; }
     const char* magic_name() const noexcept { return kroq_magic_name(magic); }
-    bool used_fp16_sq() const noexcept { return (flags & kXeFitqV4FlagUsedFp16Sq) != 0u; }
-    bool suh_is_fp16() const noexcept  { return (flags & (kXeFitqV4FlagUsedFp16Sq | kXeFitqV4FlagSuhIsFp16)) != 0u; }
-    bool has_s_row() const noexcept    { return (flags & kXeFitqV4FlagHasSRow) != 0u; }
-    bool has_dead_row() const noexcept { return (flags & kXeFitqV4FlagHasDeadRow) != 0u; }
-    bool use_h128_out() const noexcept { return (flags & kXeFitqV4FlagUseH128Out) != 0u; }
-    bool has_g_scale() const noexcept  { return (flags & kXeFitqV4FlagHasGScale) != 0u; }
+    bool used_fp16_sq() const noexcept    { return (flags & kXeFitqV4FlagUsedFp16Sq) != 0u; }
+    bool suh_is_fp16() const noexcept     { return (flags & (kXeFitqV4FlagUsedFp16Sq | kXeFitqV4FlagSuhIsFp16)) != 0u; }
+    bool has_s_row() const noexcept       { return (flags & kXeFitqV4FlagHasSRow) != 0u; }
+    bool has_dead_row() const noexcept    { return (flags & kXeFitqV4FlagHasDeadRow) != 0u; }
+    bool use_h128_out() const noexcept    { return (flags & kXeFitqV4FlagUseH128Out) != 0u; }
+    bool has_g_scale() const noexcept     { return (flags & kXeFitqV4FlagHasGScale) != 0u; }
+    bool moe_4k_slab() const noexcept     { return is_canonical_kroq() && (flags & kXeFitqV4FlagMoe4kSlab) != 0u; }
     bool zeroslm_3600() const noexcept {
-        return (flags & (kXeFitqV4FlagZeroSlm3600 | kXeFitqV4FlagZeroSlm3600V1)) != 0u;
+        if (magic == kXeFitqV4MagicXev4) {
+            return (flags & (kXeFitqV4FlagZeroSlm3600 | kXeFitqV4FlagZeroSlm3600V1)) != 0u;
+        }
+        return (flags & kXeFitqV4FlagZeroSlm3600V1) != 0u;
     }
-    double bpw() const noexcept        { return static_cast<double>(n16) / 16.0; }
+    bool lever_f_opt() const noexcept     { return (flags & kXeFitqV4FlagLeverFOpt) != 0u; }
+    bool a8_bias_cal() const noexcept     { return (flags & kXeFitqV4FlagA8BiasCal) != 0u; }
+    bool moe_router_mckp() const noexcept { return (flags & kXeFitqV4FlagMoeRouterMckp) != 0u; }
+    bool frac_bresenham() const noexcept  { return (flags & kXeFitqV4FlagFracBresenham) != 0u; }
+    double bpw() const noexcept           { return static_cast<double>(n16) / 16.0; }
     size_t payload_bytes() const noexcept { return static_cast<size_t>(n_tiles) * words_per_tile * 2u; }
 };
 

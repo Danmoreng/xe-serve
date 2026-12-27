@@ -391,7 +391,7 @@ struct LlamaXeFitqSlot {
         const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
         const uint32_t k_pad = tmp.w.hdr.k_pad;
         std::vector<uint16_t> suh_bf16(k_pad, 0x3F80u);
-        if (tmp.w.hdr.used_fp16_sq()) {
+        if (tmp.w.hdr.suh_is_fp16()) {
             const std::string sk = st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh");
             std::vector<uint16_t> full_suh(tmp.w.slice.full_k_pad);
             st.read_tensor(st.get(sk), full_suh.data());
@@ -457,90 +457,9 @@ struct LlamaXeFitqZipfRuntime {
     void load(L0Runtime& rt, const SafetensorsStore& st, const std::string& prefix,
               int expect_vocab, int expect_hidden, std::vector<uint16_t>* out_lmhead_bf16,
               bool upload_gpu = true) {
-        const std::string hdr_key = find_zipf_header(st, prefix);
-        if (hdr_key.empty()) {
-            throw std::runtime_error("Llama KroQ Zipf: missing header for '" + prefix + "'");
-        }
-        const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
-        const TensorView& tv_hdr = st.get(hdr_key);
-        if (tv_hdr.nbytes < kXez4HeaderWords * sizeof(uint32_t) || (tv_hdr.nbytes % sizeof(uint32_t)) != 0u) {
-            throw std::runtime_error("Llama KroQ Zipf: truncated header '" + hdr_key + "'");
-        }
-        std::vector<uint32_t> tmp_hdr(tv_hdr.nbytes / sizeof(uint32_t));
-        st.read_tensor(tv_hdr, tmp_hdr.data());
-
-        XeFitqZipfHeader zh{};
-        std::string err;
-        if (!parse_xefitq_zipf_header(tmp_hdr.data(), tmp_hdr.size(), zh, &err)) {
-            throw std::runtime_error("Llama KroQ Zipf invalid header: " + err);
-        }
-        if ((int)zh.vocab_size != expect_vocab || (int)zh.hidden_size != expect_hidden) {
-            throw std::runtime_error("Llama XEZ4 vocab/hidden dimension mismatch");
-        }
-
-        auto read_u16 = [&](const std::string& k) {
-            const auto& tv = st.get(k);
-            std::vector<uint16_t> v(tv.nbytes / sizeof(uint16_t));
-            st.read_tensor(tv, v.data());
-            return v;
-        };
-        auto read_u32 = [&](const std::string& k) {
-            const auto& tv = st.get(k);
-            std::vector<uint32_t> v(tv.nbytes / sizeof(uint32_t));
-            st.read_tensor(tv, v.data());
-            return v;
-        };
-        auto read_u8 = [&](const std::string& k) {
-            const auto& tv = st.get(k);
-            std::vector<uint8_t> v(tv.nbytes);
-            st.read_tensor(tv, v.data());
-            return v;
-        };
-
-        const auto tier_bpw = read_u16(stem + ".tier_bpw_n16");
-        const auto tier_off = read_u32(stem + ".tier_offsets");
-        const auto row_tier = read_u8(stem + ".row_tier");
-        const auto blk_pref = read_u32(stem + ".row_tier_block_prefix");
-        const auto row_scale = read_u16(stem + ".row_scale");
-        std::vector<uint16_t> row_offset;
-        if (zh.has_row_offset() && st.has(stem + ".row_offset")) {
-            row_offset = read_u16(stem + ".row_offset");
-        }
-        std::vector<uint8_t> suh_bit1;
-        if (st.has(stem + ".suh_bit1")) {
-            suh_bit1 = read_u8(stem + ".suh_bit1");
-        }
-
-        XeFitqZipfIndex idx;
-        if (!idx.init_from_tables(zh, tier_bpw, tier_off, row_tier, blk_pref, &err)) {
-            throw std::runtime_error("Llama XEZ4 table validation failed: " + err);
-        }
-
-        std::vector<uint64_t> tier_u16_off(zh.num_tiers, 0);
-        std::vector<uint16_t> payload_all;
-        if (st.has(stem + ".payload_all")) {
-            payload_all = read_u16(stem + ".payload_all");
-            uint64_t cur = 0;
-            for (uint32_t t = 0; t < zh.num_tiers; ++t) {
-                tier_u16_off[t] = cur;
-                cur += idx.tier_payload_bytes(t) / sizeof(uint16_t);
-            }
-            if (payload_all.size() < cur) {
-                throw std::runtime_error("Llama XEZ4 payload_all truncated");
-            }
-        } else {
-            uint64_t cur = 0;
-            for (uint32_t t = 0; t < zh.num_tiers; ++t) {
-                tier_u16_off[t] = cur;
-                const std::string tk = stem + ".tier_" + std::to_string(t) + ".payload";
-                const auto tp = read_u16(tk);
-                if (tp.size() * sizeof(uint16_t) != idx.tier_payload_bytes(t)) {
-                    throw std::runtime_error("Llama XEZ4 tier payload size mismatch at " + tk);
-                }
-                payload_all.insert(payload_all.end(), tp.begin(), tp.end());
-                cur += tp.size();
-            }
-        }
+        XeFitqZipfHostData zdata = load_xefitq_zipf_from_store_or_throw(st, prefix, expect_vocab, expect_hidden);
+        const XeFitqZipfHeader& zh = zdata.index.hdr;
+        const auto& idx = zdata.index;
 
         if (out_lmhead_bf16 != nullptr) {
             out_lmhead_bf16->assign((size_t)zh.vocab_size * zh.hidden_size, 0u);
@@ -548,9 +467,9 @@ struct LlamaXeFitqZipfRuntime {
             for (uint32_t tok = 0; tok < zh.vocab_size; ++tok) {
                 const uint8_t t = idx.get_row_tier(tok);
                 const size_t t_words = idx.tier_payload_bytes(t) / sizeof(uint16_t);
-                const auto t_span = std::span<const uint16_t>(payload_all.data() + tier_u16_off[t], t_words);
-                if (!idx.decode_embed_row_f32(tok, t_span, row_scale, row_offset, suh_bit1, row_f32)) {
-                    throw std::runtime_error("Llama XEZ4 decode_embed_row_f32 failed");
+                const auto t_span = std::span<const uint16_t>(zdata.payload_all.data() + zdata.tier_payload_off[t], t_words);
+                if (!idx.decode_embed_row_f32(tok, t_span, zdata.row_scale, zdata.row_offset, zdata.suh_bit1, row_f32)) {
+                    throw std::runtime_error("Llama KroQ Zipf decode_embed_row_f32 failed");
                 }
                 uint16_t* dst = out_lmhead_bf16->data() + (size_t)tok * zh.hidden_size;
                 for (uint32_t k = 0; k < zh.hidden_size; ++k) dst[k] = exl3_f32_to_bf16_rtne(row_f32[k]);
@@ -558,34 +477,39 @@ struct LlamaXeFitqZipfRuntime {
         }
 
         if (!upload_gpu) return;
+        if (zh.block_size != kKrz1DefaultBlockSize) {
+            throw std::runtime_error("Llama KroQ Zipf GPU gather requires block_size == 64 (got " +
+                                     std::to_string(zh.block_size) + ")");
+        }
+
+        const bool has_row_off = zh.has_row_offset() && !zdata.row_offset.empty();
+        const bool has_suh_b1 = !zdata.suh_bit1.empty();
+        const uint32_t k_zflags = build_xefitq_zipf_kernel_flags(zh, has_row_off, has_suh_b1);
+        const auto tier_bpw = zdata.index.tier_bpw_n16;
 
         release();
         l0 = &rt;
         try {
-            gpu.upload_index_tables(rt, std::move(idx), row_scale, row_offset, suh_bit1);
-            payload_all_bytes = payload_all.size() * sizeof(uint16_t);
+            gpu.upload_index_tables(rt, std::move(zdata.index), zdata.row_scale, zdata.row_offset, zdata.suh_bit1);
+            payload_all_bytes = zdata.payload_all.size() * sizeof(uint16_t);
             d_payload_all = rt.alloc_device(payload_all_bytes, 64);
-            h2d_chunked(rt, d_payload_all, payload_all.data(), payload_all_bytes);
+            h2d_chunked(rt, d_payload_all, zdata.payload_all.data(), payload_all_bytes);
 
             tier_bpw_bytes = tier_bpw.size() * sizeof(uint16_t);
             d_tier_bpw_n16 = rt.alloc_device(tier_bpw_bytes, 64);
             rt.h2d(d_tier_bpw_n16, tier_bpw.data(), tier_bpw_bytes);
             rt.sync();
 
-            tier_off_bytes = tier_u16_off.size() * sizeof(uint64_t);
+            tier_off_bytes = zdata.tier_payload_off.size() * sizeof(uint64_t);
             d_tier_payload_off = rt.alloc_device(tier_off_bytes, 64);
-            rt.h2d(d_tier_payload_off, tier_u16_off.data(), tier_off_bytes);
+            rt.h2d(d_tier_payload_off, zdata.tier_payload_off.data(), tier_off_bytes);
             rt.sync();
         } catch (...) {
             release();
             throw;
         }
 
-        z_flags = (1u << 5); // V4_ZIPF_FLAG_REAL_TRELLIS
-        if (zh.nibble_row_tier()) z_flags |= (1u << 2);
-        if (zh.has_row_offset())  z_flags |= (1u << 3);
-        if (!suh_bit1.empty())    z_flags |= (1u << 4) | (1u << 7);
-        if (!zh.use_h128())       z_flags |= (1u << 6);
+        z_flags = k_zflags;
         loaded = true;
     }
 };

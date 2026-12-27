@@ -47,7 +47,7 @@
 #define V4_C1_3600_BITS     0x08BFu      //  1.4483928680419922e-4h
 #define V4_BIAS_3600        0x3600u      //  0.375h
 #define V4_BIAS_6600        0x6600u      //  1536.0h (ULP = 1.0, small-rmax activation path)
-#define V4_SW_3600_F32      0.0319268f   //  exact q_s8 -> normalized cubic02 scale
+#define V4_SW_3600_F32      0.031926673228f // exact q_s8 -> normalized cubic02 scale (4.0546875 / 127)
 #define FP32_MAGIC_BIAS     12582912.0f  //  0x4B400000 = 1.5 * 2^23 (exact IEEE RNE to low byte)
 #define INV_SQRT16_F32      0.25f
 #define INV_SQRT128_F32     0.08838834764831845f

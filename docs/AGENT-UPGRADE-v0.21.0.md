@@ -45,6 +45,8 @@ Every quality and compiler figure below is a direct measurement. Pending live `1
 | `3.0 bpw` — `EXL3-KFC` *(post-heal `+0 B`)* | `3.01641` | `A16` | `99.80 mnat` | `90.502%` | `86.91%` | `+5.58%` | 0 / 6 |
 | `3.0 bpw` — `FITQ 2.0` *(post-heal `+0 B`)* | `3.01298` | `A16` | `122.60 mnat` | `88.462%` | `85.42%` | `+7.31%` | 0 / 6 |
 
+> **Honest note on `2.0 bpw`:** The earlier coarse `0.5 bpw`-grid `v3.3b` baseline (`2.01299 bpw`, before `1/8 bpw` Bresenham MCKP, `Lever F`, and `Zipf-MCKP`) scored `396.33 mnat` vs `EXL3-KFC` `391.30 mnat` (`+5.03 mnat` / `+1.29%`, winning `code` `331.26` and `mult` `699.81` but trailing on `wiki`/`math`/`stru`/`chat`). KroQ v1.0 adds `1/8 bpw` Bresenham allocation + `Lever F` (`-20.96%` linear-only KL in ablation) + `Zipf-MCKP` (`-54.5%..-89.5%` iso-bytes) specifically for sub-`2.5 bpw` models; the full-model `2.0 bpw` `sealed6` measurement is queued and will be published once complete.
+
 ### 1.2 Verified `ocloc` Dual-SKU Xe2 Kernel Compilation (`bmg_g21` & `bmg_g31` + Portable SPIR-V)
 
 | Kernel Module | GRF / SIMD | Kernels | `bmg_g21` Spill / Priv / Scratch | `bmg_g31` Spill / Priv / Scratch | Warnings | SPIR-V `Float64` | Binary Size |

@@ -273,7 +273,8 @@ inline void xefitq_v4_launch_strip_s8(
     void* d_w_i8, void* d_w_sc, int n_begin, int n_cnt, int write_sc) {
     const int k_dim = static_cast<int>(w.hdr.k_pad);
     const int n_tiles_n_tot = static_cast<int>(w.hdr.n_pad >> 4);
-    const float w_scale = kXeFitqV4Scale3600 * w.g_scale;
+    const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+    const float w_scale = kXeFitqV4Scale3600 * eff_g;
     const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
     const uint32_t gy = static_cast<uint32_t>(k_dim >> 4);
 
@@ -322,6 +323,7 @@ inline void xefitq_v4_launch_prefill_fp16_exact(
     const int is_b18 = (w.hdr.state_bits == 18u) ? 1 : 0;
     const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
     const int has_res = (d_res_bf16 != nullptr) ? 1 : 0;
+    const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
     const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, k.xe_cores, strip_cap_bytes / 2u);
     for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
         const int n_cnt = std::min(strip_n, n_tot - n_begin);
@@ -333,7 +335,7 @@ inline void xefitq_v4_launch_prefill_fp16_exact(
         const uint32_t ggy = static_cast<uint32_t>((m_rows + 255) / 256);
         l0.launch(k.k_gemm_f16_32x32, ggx, ggy, 1u, 512u, 1u, 1u,
                   d_a_f16, d_strip_f16, w.d_svh_f16, d_res_bf16, d_y_bf16,
-                  m_rows, n_cnt, k_dim, n_begin, ldc, col_off, w.g_scale, apply_h128, has_res);
+                  m_rows, n_cnt, k_dim, n_begin, ldc, col_off, eff_g, apply_h128, has_res);
     }
 }
 
@@ -354,7 +356,8 @@ inline void xefitq_v4_launch_prefill_linear(
     }
     const int n_tot = static_cast<int>(w.hdr.n_pad);
     const int k_dim = static_cast<int>(w.hdr.k_pad);
-    const float w_scale = kXeFitqV4Scale3600 * w.g_scale;
+    const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+    const float w_scale = kXeFitqV4Scale3600 * eff_g;
 
     if (route == XeFitqV4Route::DirectRegM16_32 && k.k_direct_reg_m32_k4 != nullptr && d_res_bf16 == nullptr) {
         const uint32_t gx = static_cast<uint32_t>((n_tot + 127) / 128);

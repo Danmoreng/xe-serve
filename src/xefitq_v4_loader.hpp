@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -144,9 +145,85 @@ inline std::string find_kroq_linear_header_key(const SafetensorsStore& st, const
     return {};
 }
 
+inline uint16_t xefitq_v4_f32_to_bf16_rne(float f) noexcept {
+    const uint32_t u = xefitq_detail::f32_as_u32(f);
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | ((u & 0x007FFFFFu) ? 0x0040u : 0u));
+    }
+    const uint32_t rb = 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>((u + rb) >> 16);
+}
+
+inline std::vector<uint16_t> materialize_xefitq_suh_bf16_from_fp16(std::span<const uint16_t> suh_f16) {
+    std::vector<uint16_t> out(suh_f16.size(), 0x3F80u);
+    for (size_t i = 0; i < suh_f16.size(); ++i) {
+        out[i] = xefitq_v4_f32_to_bf16_rne(xefitq_v4_fp16_to_f32(suh_f16[i]));
+    }
+    return out;
+}
+
+// Canonical bit-1 suh polarity: bit == 1 => -1.0f (0xBF80), bit == 0 => +1.0f (0x3F80).
+inline std::vector<uint16_t> materialize_xefitq_suh_bf16_from_bit1(std::span<const uint8_t> suh_bit1,
+                                                                   uint32_t k_count) {
+    std::vector<uint16_t> out(k_count, 0x3F80u);
+    for (uint32_t i = 0; i < k_count && (i >> 3) < suh_bit1.size(); ++i) {
+        const uint8_t bit = static_cast<uint8_t>((suh_bit1[i >> 3] >> (i & 7u)) & 1u);
+        out[i] = bit ? static_cast<uint16_t>(0xBF80u) : static_cast<uint16_t>(0x3F80u);
+    }
+    return out;
+}
+
+struct XeFitqV4ScaleFoldResult {
+    bool folded_all = false;
+    float residual_g_scale = 1.0f;
+};
+
+// Fold per-row s_row[r] and scalar g_scale into FP16 svh[r] with strict finite & FP16 range checks.
+// Every KroQ GPU kernel multiplies by (float)Svh[r] after H_out, so folding here ensures M=1 decode,
+// pair_gateup_silu, triple_qkv, verify_m2_16, strip_s8, gemm_f16_32x32, and direct_reg_m32_k4
+// apply s_row and g_scale identically and exactly once.
+inline XeFitqV4ScaleFoldResult fold_xefitq_v4_scales_into_svh(
+    std::span<const uint16_t> svh_in, std::span<const float> s_row_local, float g_scale,
+    std::span<uint16_t> svh_out, std::string* err = nullptr) noexcept {
+    auto fail = [&](const char* msg) -> XeFitqV4ScaleFoldResult {
+        if (err) *err = msg;
+        const size_t n = std::min(svh_in.size(), svh_out.size());
+        for (size_t i = 0; i < n; ++i) svh_out[i] = svh_in[i];
+        return {false, g_scale};
+    };
+    if (svh_out.size() < svh_in.size()) return fail("KroQ svh fold: output buffer smaller than svh_in");
+    if (!s_row_local.empty() && s_row_local.size() < svh_in.size()) {
+        return fail("KroQ svh fold: s_row buffer smaller than svh_in");
+    }
+    if (!std::isfinite(g_scale)) return fail("KroQ svh fold: non-finite g_scale");
+    constexpr float kFp16MaxFinite = 65504.0f;
+    constexpr float kFp16MinNormal = 6.103515625e-5f; // 2^-14
+
+    float max_abs_prod = 0.0f;
+    bool had_nonzero_input = false;
+    for (size_t r = 0; r < svh_in.size(); ++r) {
+        const float sv = xefitq_v4_fp16_to_f32(svh_in[r]);
+        const float sr = s_row_local.empty() ? 1.0f : s_row_local[r];
+        if (!std::isfinite(sv) || !std::isfinite(sr)) {
+            return fail("KroQ svh fold: non-finite svh or s_row entry");
+        }
+        const float prod = sv * sr * g_scale;
+        if (!std::isfinite(prod) || std::fabs(prod) > kFp16MaxFinite) {
+            return fail("KroQ svh fold: svh * s_row * g_scale exceeds FP16 finite range (65504)");
+        }
+        if (sv != 0.0f && sr != 0.0f && g_scale != 0.0f) had_nonzero_input = true;
+        max_abs_prod = std::max(max_abs_prod, std::fabs(prod));
+        svh_out[r] = xefitq_v4_f32_to_fp16_rne(prod);
+    }
+    if (had_nonzero_input && max_abs_prod < kFp16MinNormal) {
+        return fail("KroQ svh fold: folded svh underflows FP16 normal range (< 2^-14)");
+    }
+    return {true, 1.0f};
+}
+
 #ifndef XE_SAFETENSORS_CPU_ONLY
 
-// Move-only RAII GPU weight container for one XeFITQ v4.0/v4.1 linear projection.
+// Move-only RAII GPU weight container for one XeFITQ v4.0/v4.1 / KroQ v1.0 linear projection.
 // Partial-allocation safety: any exception during load() releases all already-allocated device buffers.
 struct XeFitqV4Linear {
     L0Runtime* l0 = nullptr;
@@ -158,13 +235,17 @@ struct XeFitqV4Linear {
     size_t suh_bit1_bytes = 0;
     void* d_suh_f16 = nullptr;
     size_t suh_f16_bytes = 0;
-    void* d_svh_f16 = nullptr;
+    void* d_suh_bf16 = nullptr; // Materialized BF16 suh [k_pad] for prefill actq/rot_f16 (from fp16 or bit1)
+    size_t suh_bf16_bytes = 0;
+    void* d_svh_f16 = nullptr;  // Contains svh * s_row * g_scale folded at load time
     size_t svh_f16_bytes = 0;
     void* d_s_row = nullptr;
     size_t s_row_bytes = 0;
     void* d_warped_lut_s8 = nullptr; // nullptr (0 B) when FLAG_ZEROSLM_3600 is set
     size_t warped_lut_bytes = 0;
-    float g_scale = 1.0f;
+    float g_scale = 1.0f;            // Effective runtime g_scale (1.0f once folded into d_svh_f16)
+    float raw_g_scale = 1.0f;        // Original checkpoint g_scale (preserved for diagnostics/LoRA)
+    bool scales_folded_into_svh = false;
     XeFitqV4HMode h_in = XeFitqV4HMode::H16;
     XeFitqV4HMode h_out = XeFitqV4HMode::H16;
 
@@ -184,7 +265,8 @@ struct XeFitqV4Linear {
 
     bool valid() const noexcept { return d_payload != nullptr && d_svh_f16 != nullptr; }
     size_t total_vram_bytes() const noexcept {
-        return payload_bytes + suh_bit1_bytes + suh_f16_bytes + svh_f16_bytes + s_row_bytes + warped_lut_bytes;
+        return payload_bytes + suh_bit1_bytes + suh_f16_bytes + suh_bf16_bytes +
+               svh_f16_bytes + s_row_bytes + warped_lut_bytes;
     }
 
     void release() noexcept {
@@ -199,6 +281,7 @@ struct XeFitqV4Linear {
         free_buf(d_payload, payload_bytes);
         free_buf(d_suh_bit1, suh_bit1_bytes);
         free_buf(d_suh_f16, suh_f16_bytes);
+        free_buf(d_suh_bf16, suh_bf16_bytes);
         free_buf(d_svh_f16, svh_f16_bytes);
         free_buf(d_s_row, s_row_bytes);
         free_buf(d_warped_lut_s8, warped_lut_bytes);
@@ -288,6 +371,42 @@ struct XeFitqV4Linear {
             throw std::runtime_error("KroQLinear::load: suh byte size mismatch for '" + suh_key + "'");
         }
 
+        // Read optional per-row s_row and scalar g_scale up front so we can fold them into svh.
+        std::vector<float> local_sr;
+        if (parsed.has_s_row() || st.has(stem + ".s_row")) {
+            const std::string sr_key = stem + ".s_row";
+            if (!st.has(sr_key)) {
+                throw std::runtime_error("KroQLinear::load: FLAG_HAS_S_ROW set but missing '" + sr_key + "'");
+            }
+            const TensorView& tv_sr = st.get(sr_key);
+            const size_t sr_n_out_bytes = static_cast<size_t>(parsed.n_out) * sizeof(float);
+            const size_t sr_n_pad_bytes = static_cast<size_t>(parsed.n_pad) * sizeof(float);
+            if (tv_sr.dtype != "F32" || (tv_sr.nbytes != sr_n_out_bytes && tv_sr.nbytes != sr_n_pad_bytes)) {
+                throw std::runtime_error("KroQLinear::load: s_row dtype/size mismatch for '" + sr_key + "'");
+            }
+            const size_t sr_elems = tv_sr.nbytes / sizeof(float);
+            std::vector<float> full_sr(sr_elems);
+            st.read_tensor(tv_sr, full_sr.data());
+            local_sr.assign(plan.row_count, 1.0f);
+            for (uint32_t r = 0; r < plan.row_count; ++r) {
+                const uint32_t gr = plan.row_begin + r;
+                if (gr < sr_elems) local_sr[r] = full_sr[gr];
+            }
+        }
+
+        float raw_g_scale = 1.0f;
+        if (parsed.has_g_scale() || st.has(stem + ".g_scale")) {
+            const std::string gs_key = stem + ".g_scale";
+            if (!st.has(gs_key)) {
+                throw std::runtime_error("KroQLinear::load: FLAG_HAS_G_SCALE set but missing '" + gs_key + "'");
+            }
+            const TensorView& tv_gs = st.get(gs_key);
+            if (tv_gs.dtype != "F32" || tv_gs.nbytes != sizeof(float)) {
+                throw std::runtime_error("KroQLinear::load: g_scale must be F32 (4 bytes) for '" + gs_key + "'");
+            }
+            st.read_tensor(tv_gs, &raw_g_scale);
+        }
+
         XeFitqV4Linear tmp;
         tmp.l0 = &rt;
         tmp.hdr = parsed;
@@ -297,6 +416,7 @@ struct XeFitqV4Linear {
         tmp.hdr.k_in = std::min(parsed.k_in, plan.col_count);
         tmp.hdr.n_tiles = static_cast<uint32_t>((static_cast<uint64_t>(plan.row_count) * plan.col_count) / kXeFitqV4TileLen);
         tmp.slice = plan;
+        tmp.raw_g_scale = raw_g_scale;
         tmp.h_in = h_in_mode;
         tmp.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::H16;
 
@@ -318,19 +438,29 @@ struct XeFitqV4Linear {
                 rt.sync();
             }
 
-            // 2. Upload svh (sliced identically on RowN).
+            // 2. Fold s_row and g_scale into local_svh and upload (sliced identically on RowN).
             {
                 std::vector<uint16_t> full_svh(parsed.n_pad);
                 st.read_tensor(tv_svh, full_svh.data());
                 std::vector<uint16_t> local_svh(full_svh.begin() + plan.row_begin,
                                                 full_svh.begin() + plan.row_begin + plan.row_count);
-                tmp.svh_f16_bytes = local_svh.size() * sizeof(uint16_t);
+                std::vector<uint16_t> folded_svh(local_svh.size());
+                std::string fold_err;
+                const XeFitqV4ScaleFoldResult fold = fold_xefitq_v4_scales_into_svh(
+                    local_svh, local_sr, raw_g_scale, folded_svh, &fold_err);
+                if (!fold.folded_all) {
+                    throw std::runtime_error("KroQLinear::load: scale folding failed for '" + prefix + "': " + fold_err);
+                }
+                tmp.g_scale = fold.residual_g_scale; // 1.0f
+                tmp.scales_folded_into_svh = true;
+                tmp.svh_f16_bytes = folded_svh.size() * sizeof(uint16_t);
                 tmp.d_svh_f16 = rt.alloc_device(tmp.svh_f16_bytes, 64);
-                rt.h2d(tmp.d_svh_f16, local_svh.data(), tmp.svh_f16_bytes);
+                rt.h2d(tmp.d_svh_f16, folded_svh.data(), tmp.svh_f16_bytes);
                 rt.sync();
             }
 
-            // 3. Upload suh (sliced identically on ColK).
+            // 3. Upload suh (sliced identically on ColK) AND materialize d_suh_bf16 for prefill kernels.
+            std::vector<uint16_t> local_suh_bf16;
             if (fp16_suh) {
                 std::vector<uint16_t> full_suh(parsed.k_pad);
                 st.read_tensor(tv_suh, full_suh.data());
@@ -340,6 +470,7 @@ struct XeFitqV4Linear {
                 tmp.d_suh_f16 = rt.alloc_device(tmp.suh_f16_bytes, 64);
                 rt.h2d(tmp.d_suh_f16, local_suh.data(), tmp.suh_f16_bytes);
                 rt.sync();
+                local_suh_bf16 = materialize_xefitq_suh_bf16_from_fp16(local_suh);
             } else {
                 std::vector<uint8_t> full_suh(parsed.k_pad / 8u);
                 st.read_tensor(tv_suh, full_suh.data());
@@ -351,50 +482,19 @@ struct XeFitqV4Linear {
                 tmp.d_suh_bit1 = rt.alloc_device(tmp.suh_bit1_bytes, 64);
                 rt.h2d(tmp.d_suh_bit1, local_suh.data(), tmp.suh_bit1_bytes);
                 rt.sync();
+                local_suh_bf16 = materialize_xefitq_suh_bf16_from_bit1(local_suh, plan.col_count);
             }
+            tmp.suh_bf16_bytes = local_suh_bf16.size() * sizeof(uint16_t);
+            tmp.d_suh_bf16 = rt.alloc_device(tmp.suh_bf16_bytes, 64);
+            rt.h2d(tmp.d_suh_bf16, local_suh_bf16.data(), tmp.suh_bf16_bytes);
+            rt.sync();
 
-            // 4. Optional per-row FP32 s_row.
-            if (parsed.has_s_row()) {
-                const std::string sr_key = stem + ".s_row";
-                if (!st.has(sr_key)) {
-                    throw std::runtime_error("XeFitqV4Linear::load: FLAG_HAS_S_ROW set but missing '" + sr_key + "'");
-                }
-                const TensorView& tv_sr = st.get(sr_key);
-                if (tv_sr.nbytes != static_cast<size_t>(parsed.n_out) * sizeof(float)) {
-                    throw std::runtime_error("XeFitqV4Linear::load: s_row size mismatch for '" + sr_key + "'");
-                }
-                std::vector<float> full_sr(parsed.n_out);
-                st.read_tensor(tv_sr, full_sr.data());
-                std::vector<float> local_sr(plan.row_count, 1.0f);
-                for (uint32_t r = 0; r < plan.row_count; ++r) {
-                    const uint32_t gr = plan.row_begin + r;
-                    if (gr < parsed.n_out) local_sr[r] = full_sr[gr];
-                }
-                tmp.s_row_bytes = local_sr.size() * sizeof(float);
-                tmp.d_s_row = rt.alloc_device(tmp.s_row_bytes, 64);
-                rt.h2d(tmp.d_s_row, local_sr.data(), tmp.s_row_bytes);
-                rt.sync();
-            }
-
-            // 5. Optional scalar g_scale.
-            if (parsed.has_g_scale()) {
-                const std::string gs_key = stem + ".g_scale";
-                if (!st.has(gs_key)) {
-                    throw std::runtime_error("XeFitqV4Linear::load: FLAG_HAS_G_SCALE set but missing '" + gs_key + "'");
-                }
-                const TensorView& tv_gs = st.get(gs_key);
-                if (tv_gs.nbytes != sizeof(float)) {
-                    throw std::runtime_error("XeFitqV4Linear::load: g_scale must be 4 bytes for '" + gs_key + "'");
-                }
-                st.read_tensor(tv_gs, &tmp.g_scale);
-            }
-
-            // 6. Optional legacy 256 B warped_lut_s8 (0 B allocated when FLAG_ZEROSLM_3600 is set!).
+            // 4. Optional legacy 256 B warped_lut_s8 (0 B allocated when FLAG_ZEROSLM_3600 is set!).
             const std::string lut_key = stem + ".warped_lut_s8";
             if (!parsed.zeroslm_3600() && st.has(lut_key)) {
                 const TensorView& tv_lut = st.get(lut_key);
                 if (tv_lut.nbytes != 256u) {
-                    throw std::runtime_error("XeFitqV4Linear::load: warped_lut_s8 must be 256 B for '" + lut_key + "'");
+                    throw std::runtime_error("KroQLinear::load: warped_lut_s8 must be 256 B for '" + lut_key + "'");
                 }
                 std::vector<uint8_t> lut(256u);
                 st.read_tensor(tv_lut, lut.data());
@@ -422,6 +522,8 @@ private:
         suh_bit1_bytes = std::exchange(o.suh_bit1_bytes, 0);
         d_suh_f16 = std::exchange(o.d_suh_f16, nullptr);
         suh_f16_bytes = std::exchange(o.suh_f16_bytes, 0);
+        d_suh_bf16 = std::exchange(o.d_suh_bf16, nullptr);
+        suh_bf16_bytes = std::exchange(o.suh_bf16_bytes, 0);
         d_svh_f16 = std::exchange(o.d_svh_f16, nullptr);
         svh_f16_bytes = std::exchange(o.svh_f16_bytes, 0);
         d_s_row = std::exchange(o.d_s_row, nullptr);
@@ -429,6 +531,8 @@ private:
         d_warped_lut_s8 = std::exchange(o.d_warped_lut_s8, nullptr);
         warped_lut_bytes = std::exchange(o.warped_lut_bytes, 0);
         g_scale = o.g_scale;
+        raw_g_scale = o.raw_g_scale;
+        scales_folded_into_svh = o.scales_folded_into_svh;
         h_in = o.h_in;
         h_out = o.h_out;
     }

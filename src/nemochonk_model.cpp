@@ -3033,7 +3033,7 @@ struct NemoChonkModel::Impl {
                 const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
                 const int k_pad = static_cast<int>(lin.hdr.k_pad);
                 const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
-                const int use_suh = (lin.d_suh_f16 != nullptr) ? 1 : 0;
+                const int use_suh = (lin.d_suh_bf16 != nullptr) ? 1 : 0;
                 constexpr int kXfStripRows = 256;
                 for (int r0 = 0; r0 < M; r0 += kXfStripRows) {
                     const int rows = std::min(kXfStripRows, M - r0);
@@ -3044,18 +3044,18 @@ struct NemoChonkModel::Impl {
                     if (route == XeFitqV4Route::DecodeM1 && c_col_off == 0) {
                         const int h_in_mode = use_h128 ? 2 : (lin.h_in == XeFitqV4HMode::H16 ? 1 : 0);
                         rt->launch(xefitq_kernels_.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                                   xr, lin.d_suh_f16, xf_h16_, 1, k_pad, use_suh, h_in_mode);
+                                   xr, lin.d_suh_bf16, xf_h16_, 1, k_pad, use_suh, h_in_mode);
                         xefitq_v4_launch_decode_m1(*rt, xefitq_kernels_, lin, xf_h16_, yr);
                     } else if (route == XeFitqV4Route::ExactFp16) {
                         xefitq_v4_launch_prefill_fp16_exact(
-                            *rt, xefitq_kernels_, lin, xr, lin.d_suh_f16, xf_h16_, xf_strip_,
+                            *rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,
                             xf_strip_bytes_, nullptr, yr, rows, c_stride, c_col_off, use_suh);
                     } else if (route == XeFitqV4Route::VerifyXmxM2_16 && c_col_off == 0 && c_stride == W.N) {
-                        xefitq_v4_launch_prefill_actq(*rt, xefitq_kernels_, xr, lin.d_suh_f16,
+                        xefitq_v4_launch_prefill_actq(*rt, xefitq_kernels_, xr, lin.d_suh_bf16,
                                                       xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);
                         xefitq_v4_launch_verify_m2_16(*rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, yr, rows);
                     } else {
-                        xefitq_v4_launch_prefill_actq(*rt, xefitq_kernels_, xr, lin.d_suh_f16,
+                        xefitq_v4_launch_prefill_actq(*rt, xefitq_kernels_, xr, lin.d_suh_bf16,
                                                       xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);
                         xefitq_v4_launch_prefill_linear(
                             *rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_,
@@ -3063,7 +3063,7 @@ struct NemoChonkModel::Impl {
                             /*is_gemma4_12b=*/false, env,
                             [&]() {
                                 xefitq_v4_launch_prefill_fp16_exact(
-                                    *rt, xefitq_kernels_, lin, xr, lin.d_suh_f16, xf_h16_, xf_strip_,
+                                    *rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,
                                     xf_strip_bytes_, nullptr, yr, rows, c_stride, c_col_off, use_suh);
                             });
                     }
