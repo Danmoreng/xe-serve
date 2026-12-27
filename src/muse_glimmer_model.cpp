@@ -5033,7 +5033,7 @@ struct MuseGlimmerModel::Impl {
                                    lw.use_rope ? 1 : 0, cfg.qk_scale_factor, cfg.rms_norm_eps);
                     }
                     if (lw.kv_q4) {
-                        const bool r16 = (M > 8) && (hkv_local > 1) && (k_gqa_splitkv_q4_xmx_r16_meta != nullptr);
+                        const bool r16 = (M > 8) && (hkv_local > 1 || n_splits >= 32) && (k_gqa_splitkv_q4_xmx_r16_meta != nullptr);
                         rt->launch(r16 ? k_gqa_splitkv_q4_xmx_r16_meta : k_gqa_splitkv_q4_xmx_meta,
                                    ceil_div_u32(M, r16 ? 16 : 8), (uint32_t)hkv_local, (uint32_t)n_splits,
                                    r16 ? 512u : 256u, 1, 1,
@@ -5041,7 +5041,7 @@ struct MuseGlimmerModel::Impl {
                                    d_skv_m, d_skv_l, d_skv_o, d_step_meta,
                                    M, hq_local, hkv_local, attn_scale, n_splits);
                     } else {
-                        const bool r16 = (M > 8) && (hkv_local > 1) && (k_gqa_splitkv_xmx_r16_meta != nullptr);
+                        const bool r16 = (M > 8) && (hkv_local > 1 || n_splits >= 32) && (k_gqa_splitkv_xmx_r16_meta != nullptr);
                         rt->launch(r16 ? k_gqa_splitkv_xmx_r16_meta : k_gqa_splitkv_xmx_meta,
                                    ceil_div_u32(M, r16 ? 16 : 8), (uint32_t)hkv_local, (uint32_t)n_splits,
                                    r16 ? 512u : 256u, 1, 1,
@@ -5082,7 +5082,7 @@ struct MuseGlimmerModel::Impl {
                     if (lw.kv_q4) {
                         if (M <= kMaxVerify && use_xmx_verify_attn_q4) {
                             // Both work-group shapes give the same bytes per row, so M=1 matches any verify batch.
-                            const bool r16 = (M > 8) && (hkv_local > 1);
+                            const bool r16 = (M > 8) && (hkv_local > 1 || n_splits >= 32) && (k_gqa_splitkv_q4_xmx_r16 != nullptr);
                             rt->launch(r16 ? k_gqa_splitkv_q4_xmx_r16 : k_gqa_splitkv_q4_xmx, ceil_div_u32(M, r16 ? 16 : 8),
                                        (uint32_t)hkv_local, (uint32_t)n_splits, r16 ? 512u : 256u, 1, 1,
                                        d_q, kc, ks, ko, vc, vs, vo,
@@ -5901,7 +5901,8 @@ struct MuseGlimmerModel::Impl {
                              const MuseGlimmerVisionContext* vision) const {
         if (!use_graph || slots <= 1 || zc) return false;
         if (M < 2 || M > kMaxBatchRows || !all_logits) return false;
-        if (lb != 0 || le != cfg.num_hidden_layers || opt.tp_size > 1) return false;
+        if (lb != 0 || le != cfg.num_hidden_layers) return false;
+        if (opt.tp_size > 1 && (!opt.tp_peer || !opt.tp_peer->p2p || M > kMaxVerify)) return false;
         if (io != nullptr || (vision != nullptr && vision->active()) || rt->ts_enabled_) return false;
         return h_graph_tok_ids != nullptr;
     }
@@ -5972,6 +5973,7 @@ struct MuseGlimmerModel::Impl {
         if (it != fwd_graphs.end()) {
             cl = it->second;
         } else {
+            const uint64_t saved_ar_seq = tp_ar_seq;
             cl = rt->begin_record();
             try {
                 pending = spans;
@@ -5985,14 +5987,19 @@ struct MuseGlimmerModel::Impl {
                 pending.clear();
                 rt->abort_record();
                 rt->destroy_recorded(cl);
+                tp_ar_seq = saved_ar_seq;
                 throw;
             }
+            tp_ar_seq = saved_ar_seq;
             fwd_graphs.emplace(gkey, cl);
         }
 
         rt->execute_recorded(cl);
         post_meta_seq = 0;
         last_logits_raw_exl3 = can_use_exl3_strided_top64((float)cfg.output_multiplier, cfg.final_logit_softcapping);
+        if (opt.tp_size > 1 && opt.tp_peer && opt.tp_peer->p2p) {
+            tp_ar_seq += 2ULL * (uint64_t)layers.size();
+        }
         if (df.loaded) {
             df.last_tap_rows = M;
             df.last_tap_pos0 = 0;
