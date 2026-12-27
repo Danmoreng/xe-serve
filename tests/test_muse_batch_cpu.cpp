@@ -696,14 +696,6 @@ void test_vision() {
         catch (const std::invalid_argument&) { rejected = true; }
         assert(rejected);
     }
-    auto oversized = request(1);
-    oversized.prompt_ids.assign(8193, 77);
-    oversized.images.resize(1);
-    oversized.images[0].num_tokens = 8193;
-    bool limited = false;
-    try { Vision{}.align(oversized, 77); }
-    catch (const std::invalid_argument&) { limited = true; }
-    assert(limited);
     auto cached = image_request(8);
     auto& hit = *cached.muse_vision;
     hit.encode = {};
@@ -759,6 +751,117 @@ void test_vision() {
         assert(submit(request(4), emit).completion_tokens == 4 && chunks == 3);
         return 0;
     });
+}
+
+void test_deferred_vision_history() {
+    using namespace xe2::muse_batch;
+    Fake model;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 16384;
+    PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 1 << 20;
+    struct Encoder {
+        std::vector<int> prepared, encoded;
+        std::weak_ptr<const std::vector<uint16_t>> previous;
+        int image_token_id() const { return 77; }
+        int out_hidden_size() const { return 1; }
+        xe2::MusePreparedImage prepare_image(const uint8_t* bytes, size_t len) {
+            assert(previous.expired() && len == 1);
+            const auto tag = bytes[0];
+            prepared.push_back(tag);
+            if (tag == 5) throw std::runtime_error("invalid deferred image");
+            xe2::MusePreparedImage image;
+            image.digest = xe2::sha256_bytes({bytes, len});
+            image.num_tokens = tag <= 2 ? 4096 : 1;
+            image.grid_h = image.grid_w = tag <= 2 ? 128 : 2;
+            image.patches.push_back(tag);
+            return image;
+        }
+        xe2::Qwen4ImageCache::Embeddings encode_prepared(const xe2::MusePreparedImage& image) {
+            auto tag = image.patches.at(0);
+            encoded.push_back(tag);
+            auto data = std::make_shared<std::vector<uint16_t>>(image.num_tokens, tag);
+            previous = data;
+            return data;
+        }
+    } encoder;
+    auto& prepared = encoder.prepared;
+    auto& encoded = encoder.encoded;
+    auto& previous = encoder.previous;
+    auto budget = std::make_shared<VisionBudget>();
+    auto history = [&](int count, uint8_t last = 0) {
+        auto req = request(1);
+        // 4096 + 4096 + 1 image tokens, with a text-only chunk before the
+        // first patch and room to retire one image before the next arrives.
+        for (int i = 1; i <= count; ++i) {
+            auto& im = req.images.emplace_back();
+            im.grid_h = im.grid_w = i <= 2 ? 128 : 2;
+            im.num_tokens = i <= 2 ? 4096 : 1;
+            im.bytes.push_back((i == count && last) ? last : uint8_t(i));
+            req.prompt_ids.insert(req.prompt_ids.end(), 64, 42);
+            req.prompt_ids.insert(req.prompt_ids.end(), im.num_tokens, 77);
+            req.prompt_ids.push_back(42);
+        }
+        assert(prepare_vision(req, encoder, budget));
+        assert(req.muse_vision->image_tags.size() == size_t(count));
+        return req;
+    };
+    {
+        auto eager = history(2);
+        assert((prepared == std::vector<int>{1, 2}) && eager.muse_vision->deferred.empty());
+        prepared.clear();
+        auto a = history(3), b = history(3, 6);
+        assert(prepared.empty() && a.muse_vision->deferred.size() == 3);
+        // RAM prefix reuse must stop at a replacement image of identical size.
+        const int boundary = a.muse_vision->image_tags.back().prompt_pos;
+        assert(xe2::muse_prefix_lcp(a.prompt_ids, a.muse_vision->image_tags,
+                                  b.prompt_ids, b.muse_vision->image_tags, int(a.prompt_ids.size())) == boundary);
+        a.muse_vision->skip_before(boundary);
+        assert(a.muse_vision->deferred[0].empty() && a.muse_vision->deferred[1].empty());
+        assert(!a.muse_vision->needs_image(boundary) && a.muse_vision->needs_image(boundary + 1));
+    }
+    model.on_vision = [&](const auto* ctx) {
+        if (!ctx) return;
+        const int start = model.prefill_starts.back();
+        if (start == 0) assert(prepared.empty());
+        for (size_t i = 0; i < ctx->spans.size(); ++i) {
+            const auto& span = ctx->spans[i];
+            const bool overlaps = span.prompt_pos < start + model.chunk_limit() &&
+                                  span.prompt_pos + span.num_tokens > start;
+            assert((span.embeds_bf16 != nullptr) == overlaps);
+            if (overlaps) assert(span.embeds_bf16[span.num_tokens - 1] == i + 1);
+        }
+    };
+    run(model, cfg, {}, 0, false, [&](auto submit) {
+        auto cold = history(3);
+        auto first = submit(cold, emit);
+        assert(first.cached_tokens == 0 && first.prefill_tokens == (int)cold.prompt_ids.size());
+        assert((prepared == std::vector<int>{1, 2, 3}) && encoded == prepared);
+        assert(previous.expired() && cold.muse_vision->deferred.empty());
+
+        prepared.clear();
+        encoded.clear();
+        auto warm = history(4);
+        auto next = submit(warm, emit);
+        assert(next.cached_tokens == (int)cold.prompt_ids.size());
+        assert(prepared == std::vector<int>{4} && encoded == prepared);
+        assert(previous.expired() && warm.muse_vision->deferred.empty());
+
+        prepared.clear();
+        encoded.clear();
+        auto bad = history(5);
+        std::string error;
+        try { submit(bad, emit); }
+        catch (const std::exception& e) { error = e.what(); }
+        assert(error.find("invalid deferred image") != std::string::npos);
+        assert(prepared == std::vector<int>{5} && encoded.empty());
+        assert(bad.muse_vision->deferred.empty() && bad.muse_vision->owners.empty());
+        // A CPU decode failure must not stop the shared worker.
+        assert(submit(request(4), emit).completion_tokens == 4);
+        return 0;
+    }, NoEvents{}, pc);
 }
 
 void test_high_concurrency_slots() {
@@ -1339,6 +1442,7 @@ int main() {
     assert(prefill_rows(4096, 4096, 3583, true) == 3583);
     assert(prefill_rows(2048, 0, 4096, true) == 2048);
     test_vision();
+    test_deferred_vision_history();
     test_high_concurrency_slots();
     test_decode_window();
     test_priority(PriorityCase::LongTail);
