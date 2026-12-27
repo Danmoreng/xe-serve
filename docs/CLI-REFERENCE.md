@@ -90,12 +90,27 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 
 **NemoChonk Nano Pixtral.** Bare `--vision` uses the text checkpoint's encoder. Use
 `--vision <directory>` to select a compatible consolidated BF16 or HF EXL3 mul1
-tower separately. EXL3 weights expand to BF16 during loading, with the same RAM
-or VRAM residency options as the consolidated tower. No converted checkpoint is
-needed. The encoder requires `nemochonk_vision` in the kernel pack. Older packs
-can omit it. Rebuild with `ONLY_STEMS=nemochonk_vision bash kernels/build_all.sh`
-if needed. Explicit vision requests fail on missing or incompatible weights.
-Automatic discovery can fall back to text when an embedded EXL3 tower is unsupported.
+tower separately. Both formats support RAM and VRAM residency. Explicit vision
+requests fail on missing or incompatible weights. Automatic discovery can
+fall back to text when the embedded tower is unsupported.
+
+With `--vision-residency ram`, Nano keeps all seven projections per layer
+packed if the entire tower uses 6-bit EXL3 mul1. The GPU reconstructs one
+BF16 matrix at a time, then runs the same BF16 GEMM as the expanded path.
+The stem, norms, merger and output adapter stay BF16. The text model's
+bitrate is independent. A copy engine can stage the next layer during
+computation. Set `XE_NC_VISION_SYNC=1` to use one staging buffer instead.
+
+With `--vision-residency vram`, the default is to expand weights once at
+load time. Set `XE_NC_VISION_EXL3=1` to keep eligible layers packed in VRAM
+to save space at the cost of unpacking on each uncached image. Set
+`XE_NC_VISION_EXL3=0` to use expanded BF16 in either residency mode.
+Consolidated BF16 and mixed-bit towers always use the expanded path.
+
+Packed execution needs the updated `nemochonk_vision` module and
+`exl3_dense_prefill_l2`. Rebuild both with
+`ONLY_STEMS=nemochonk_vision,exl3_dense_prefill_l2 bash kernels/build_all.sh`
+or set `XE_NC_VISION_EXL3=0` with an earlier Pixtral pack.
 
 For two to four NemoChonk slots on **one GPU**, pass `--max-concurrent 2`,
 `3` or `4` with `--vision` or an explicit `--vision-residency ram|vram`.
