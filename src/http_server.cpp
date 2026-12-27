@@ -1083,7 +1083,21 @@ public:
 
         while (true) {
             if (!in_call_) {
-                size_t pos = open_id_ >= 0 ? find_control(open_) : hold_.find(open_);
+                size_t pos = std::string::npos;
+                bool literal = false;
+                if (open_id_ >= 0) {
+                    pos = find_control(open_);
+                    // The model can imitate its own call format as plain text: a long agent history shows it
+                    // literal markup, and sampling can prefer text pieces over the control token. Outside a
+                    // call a literal opener frames one just the same; that call closes by text scan.
+                    const size_t lit = hold_.find(open_);
+                    if (lit != std::string::npos && (pos == std::string::npos || lit < pos)) {
+                        pos = lit;
+                        literal = true;
+                    }
+                } else {
+                    pos = hold_.find(open_);
+                }
                 if (pos != std::string::npos) {
                     std::string pre = hold_.substr(0, pos);
                     if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) {
@@ -1091,6 +1105,7 @@ public:
                     }
                     hold_.erase(0, pos + open_.size());
                     in_call_ = true;
+                    literal_call_ = literal;
                     qwen_close_scan_ = 0;
                     pending_end_ = 0;
                     continue;
@@ -1107,7 +1122,7 @@ public:
                     hold_.erase(0, hold_.size() - keep);
                 }
                 break;
-            } else if (format_ == ToolFormat::Qwen && open_id_ >= 0) {
+            } else if (format_ == ToolFormat::Qwen && open_id_ >= 0 && !literal_call_) {
                 // Control-token mode: the model can quote its own call format, emitting <tool_call> and
                 // </tool_call> as real control tokens inside an argument value. A parseable closing token
                 // only becomes PENDING; it commits when an opening token follows it (the next call starts)
@@ -1135,6 +1150,7 @@ public:
                         if (!gap.empty() && !is_all_ascii_ws(gap)) add_text(out, gap);
                         hold_.erase(0, pos + open_.size());
                         in_call_ = true;
+                        literal_call_ = false;
                         pending_end_ = 0;
                         qwen_close_scan_ = 0;
                         if (started_) end_stream(body, out);
@@ -1154,11 +1170,12 @@ public:
             } else {
                 size_t pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
                            : (format_ == ToolFormat::Glm || format_ == ToolFormat::Hy41) ? hold_.find(close_)
-                           : open_id_ >= 0 ? find_control(close_) : find_text_close();
+                           : open_id_ >= 0 && !literal_call_ ? find_control(close_) : find_text_close();
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
                     in_call_ = false;
+                    literal_call_ = false;
                     if (started_) {
                         end_stream(body, out);
                         continue;
@@ -1237,6 +1254,7 @@ public:
             }
             hold_.clear();
             in_call_ = false;
+            literal_call_ = false;
         } else if (!hold_.empty()) {
             if (!(next_index_ > 0 && is_all_ascii_ws(hold_))) {
                 add_text(out, hold_);
@@ -1588,6 +1606,7 @@ private:
     ToolFormat format_;
     std::string open_, close_; // DSML: open_ is the calls tag as the model wrote it, with the whitespace before it
     bool in_call_ = false;
+    bool literal_call_ = false; // control mode: the open call was framed by literal <tool_call> text, not a control token
     bool invalid_call_ = false;
     std::string hold_;
     size_t qwen_close_scan_ = 0; // Qwen control mode: marks below this offset in hold_ were consumed
@@ -2822,6 +2841,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
     Tokenizer::ReasoningSplitter rsplit(cfg.model_family, p.prompt_reasoning);
     rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
+    rsplit.set_end_tag_token(p.greq.thinking_close_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
     std::optional<xe2::StopLogprobBuffer> stop_reports;
     if (sink.logprobs && stop_filter.active()) stop_reports.emplace(*sink.logprobs);

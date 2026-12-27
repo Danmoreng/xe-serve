@@ -144,6 +144,99 @@ static void test_qwen_nested_control_markup() {
     assert(cut_calls.front().arguments_json == calls.front().arguments_json);
 }
 
+// Regression for the long-agent-session leaks (observed on live serve at 60K-230K token contexts):
+// the model imitates its call format as plain text, so the control-token scanner never sees an
+// opener and the whole call used to stream out as chat text. A literal opener outside a call must
+// frame a call in control mode too; well-formed bodies also parse in plain text mode.
+static void test_qwen_literal_markup_fallback() {
+    std::unordered_map<std::string, ToolParamSchema> tools;
+    tools["bash"].param_types["command"] = "string";
+    tools["bash"].param_types["timeout"] = "integer";
+    // The two exact payloads that leaked as text in production sessions.
+    const std::vector<std::pair<std::string, std::string>> payloads = {
+        {"<tool_call>\n<function=bash>\n<parameter=command>\ncd \"D:/Projects/wos-infer\" && ctest --test-dir build/arm64-release 2>&1 | tail -12\n</parameter>\n<parameter=timeout>\n2400\n</parameter>\n</function>\n</tool_call>",
+         "{\"command\":\"cd \\\"D:/Projects/wos-infer\\\" && ctest --test-dir build/arm64-release 2>&1 | tail -12\",\"timeout\":2400}"},
+        {"<tool_call>\n<function=bash>\n<parameter=command>\ncd \"D:/Projects/wos-infer\" && cmake --build build/arm64-release --target wos-run-qwen4exp wos-test-qwen4exp-spec 2>&1 | tail -8\n</parameter>\n<parameter=timeout>\n300\n</parameter>\n</function>\n</tool_call>",
+         "{\"command\":\"cd \\\"D:/Projects/wos-infer\\\" && cmake --build build/arm64-release --target wos-run-qwen4exp wos-test-qwen4exp-spec 2>&1 | tail -8\",\"timeout\":300}"},
+    };
+    // Plain text mode: the well-formed bodies parse (they always did; the leak was upstream of parsing).
+    for (const auto& [input, expected] : payloads) {
+        for (size_t split = 0; split <= input.size(); ++split) {
+            ToolCallStreamParser parser(tools);
+            std::string content;
+            std::vector<ParsedToolCall> calls;
+            const auto collect = [&](ToolParseOut parts) {
+                content += parts.content;
+                for (auto& call : parts.calls) calls.push_back(std::move(call));
+            };
+            collect(parser.push(input.substr(0, split)));
+            collect(parser.push(input.substr(split)));
+            collect(parser.finish());
+            assert(content.empty() && calls.size() == 1 && calls.front().name == "bash");
+            assert(calls.front().arguments_json == expected);
+        }
+    }
+    // Control mode, whole call as literal text (no control tokens registered): now a call, not text.
+    for (const auto& [input, expected] : payloads) {
+        for (size_t split = 0; split <= input.size(); ++split) {
+            ToolCallStreamParser parser(tools);
+            parser.use_control_token_ids(248058, 248059);
+            std::string content;
+            std::vector<ParsedToolCall> calls;
+            const auto collect = [&](ToolParseOut parts) {
+                content += parts.content;
+                for (auto& call : parts.calls) calls.push_back(std::move(call));
+            };
+            collect(parser.push(input.substr(0, split)));
+            collect(parser.push(input.substr(split)));
+            collect(parser.finish());
+            assert(content.empty() && calls.size() == 1 && calls.front().name == "bash");
+            assert(calls.front().arguments_json == expected);
+        }
+    }
+    // Mixed framing: literal opener, real control-token close.
+    {
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        const std::string body = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n";
+        parser.note_visible_token(-1, body);
+        parser.push(body);
+        parser.note_visible_token(248059, "</tool_call>");
+        auto out = parser.push("</tool_call>");
+        auto tail = parser.finish();
+        assert(out.content.empty() && tail.content.empty());
+        assert(out.calls.size() == 1 && out.calls.front().name == "bash");
+        assert(out.calls.front().arguments_json == R"({"command":"ls"})");
+    }
+    // Prose that merely mentions the opener without a well-formed body stays text, no call.
+    {
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        const std::string prose = "Remember the format: <tool_call> opens a call.";
+        auto out = parser.push(prose);
+        auto tail = parser.finish();
+        assert(out.calls.empty() && tail.calls.empty());
+        assert(out.content + tail.content == prose);
+    }
+    // A literal opener inside an open control call's value must not re-trigger framing.
+    {
+        ToolCallStreamParser parser(tools);
+        parser.use_control_token_ids(248058, 248059);
+        const std::string body = "\n<function=bash>\n<parameter=command>\necho '<tool_call>'\n</parameter>\n</function>\n";
+        parser.note_visible_token(248058, "<tool_call>");
+        parser.push("<tool_call>");
+        parser.note_visible_token(-1, body);
+        parser.push(body);
+        parser.note_visible_token(248059, "</tool_call>");
+        auto out = parser.push("</tool_call>");
+        auto tail = parser.finish();
+        assert(out.content.empty() && tail.content.empty());
+        // A control-token close only becomes pending at push; the call commits at end of stream.
+        assert(out.calls.empty() && tail.calls.size() == 1 && tail.calls.front().name == "bash");
+        assert(tail.calls.front().arguments_json == R"({"command":"echo '<tool_call>'"})");
+    }
+}
+
 static void test_mistral_tool_calls() {
     const std::unordered_map<std::string, ToolParamSchema> tools{{"edit", {}}, {"read", {}}};
     const std::string args = R"({"edits":[{"oldText":"a","newText":"\"} [TOOL_CALLS] \\"}],"path":"demo"})";
@@ -180,6 +273,7 @@ static void test_mistral_tool_calls() {
 int main(int argc, char** argv) {
     test_qwen_tool_calls();
     test_qwen_nested_control_markup();
+    test_qwen_literal_markup_fallback();
     test_mistral_tool_calls();
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("xe-inspect-" + std::to_string(getpid()));
