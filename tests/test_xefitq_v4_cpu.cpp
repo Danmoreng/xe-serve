@@ -1130,6 +1130,288 @@ void test_kroq_wire_contract_and_scale_folding() {
     }
 }
 
+struct CpuMockXeFitqV4View {
+    XeFitqV4Header hdr{};
+    XeFitqV4SlicePlan slice{};
+    void* d_payload = nullptr;
+    size_t payload_bytes = 0;
+    void* d_suh_bit1 = nullptr;
+    size_t suh_bit1_bytes = 0;
+    void* d_suh_f16 = nullptr;
+    size_t suh_f16_bytes = 0;
+    void* d_suh_bf16 = nullptr;
+    size_t suh_bf16_bytes = 0;
+    void* d_svh_f16 = nullptr;
+    size_t svh_f16_bytes = 0;
+    void* d_s_row = nullptr;
+    size_t s_row_bytes = 0;
+    void* d_warped_lut_s8 = nullptr;
+    size_t warped_lut_bytes = 0;
+    float g_scale = 1.0f;
+    float raw_g_scale = 1.0f;
+    bool scales_folded_into_svh = false;
+    XeFitqV4HMode h_in = XeFitqV4HMode::H16;
+    XeFitqV4HMode h_out = XeFitqV4HMode::H16;
+};
+
+void test_glm5_slab_kroq_promotion_and_view_binding() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "xe_test_glm5_kroq_slab_view";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    constexpr uint32_t N = 128u;
+    constexpr uint32_t K = 256u;
+    constexpr uint32_t n16 = 50u; // 3.125 bpw (1/8-bpw grid)
+    constexpr uint32_t n_tiles = N * (K / 256u);
+    constexpr float g_scale = 0.25f;
+
+    uint64_t rng = 0x61A551AB2026ULL;
+    std::vector<uint16_t> payload(size_t(n_tiles) * n16);
+    for (auto& w16 : payload) w16 = static_cast<uint16_t>(xorshift64(rng) & 0xFFFFu);
+    std::vector<uint8_t> suh_bit1(K / 8u);
+    for (auto& b : suh_bit1) b = static_cast<uint8_t>(xorshift64(rng) & 0xFFu);
+    std::vector<uint16_t> suh_f16(K);
+    for (uint32_t k = 0; k < K; ++k) {
+        const float v = ((k & 1u) ? -1.0f : 1.0f) * (0.5f + 0.0625f * static_cast<float>(k % 17u));
+        suh_f16[k] = xefitq_v4_f32_to_fp16_rne(v);
+    }
+    std::vector<uint16_t> raw_svh(N);
+    std::vector<float> s_row(N);
+    for (uint32_t r = 0; r < N; ++r) {
+        const float sign = ((r & 1u) != 0u) ? -1.0f : 1.0f;
+        raw_svh[r] = xefitq_v4_f32_to_fp16_rne(sign * (0.75f + 0.01f * static_cast<float>(r % 13u)));
+        s_row[r] = 0.5f + 0.125f * static_cast<float>(r % 7u);
+    }
+
+    // 1. Canonical KRQ1 (wire_ver=1, bit-1 suh, H_128 out, s_row + g_scale=0.25) cold-slot promotion.
+    {
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1;
+        h.wire_ver_raw = kKroqWireVer1;
+        h.wire_ver_u32 = kKroqWireVer1;
+        h.n_out = N; h.k_in = K; h.n_pad = N; h.k_pad = K;
+        h.state_bits = 16u; h.n16 = n16;
+        h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        h.flags = kXeFitqV4FlagMoe4kSlab | kXeFitqV4FlagZeroSlm3600V1 |
+                  kXeFitqV4FlagUseH128Out | kXeFitqV4FlagHasSRow | kXeFitqV4FlagHasGScale;
+        const auto hw = make_kroq_v1_header_words(h);
+
+        const auto d = tmp_dir / "bit1_folded";
+        std::filesystem::create_directories(d);
+        write_safetensors_file(d / "model.safetensors", {
+            {"layers.3.mlp.experts.7.gate_proj.kroq_v1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+            {"layers.3.mlp.experts.7.gate_proj.kroq_v1.stream", "U16", {n_tiles, n16}, to_bytes(payload.data(), payload.size())},
+            {"layers.3.mlp.experts.7.gate_proj.kroq_v1.suh_bit1", "U8", {K / 8u}, to_bytes(suh_bit1.data(), suh_bit1.size())},
+            {"layers.3.mlp.experts.7.gate_proj.kroq_v1.svh", "F16", {N}, to_bytes(raw_svh.data(), raw_svh.size())},
+            {"layers.3.mlp.experts.7.gate_proj.kroq_v1.s_row", "F32", {N}, to_bytes(s_row.data(), s_row.size())},
+            {"layers.3.mlp.experts.7.gate_proj.kroq_v1.g_scale", "F32", {1}, to_bytes(&g_scale, 1u)},
+        }, R"({"kroq_version":"1.0","quant_method":"kroq","format":"kroq_v1"})");
+
+        SafetensorsStore st;
+        st.open_dir(d.string());
+        const uint64_t max_w = 65536u;
+        const uint64_t max_aux = 4096u;
+        auto prep = prepare_xefitq_v4_slab_proj_meta(
+            st, "layers.3.mlp.experts.7.gate_proj", N, K, max_w, max_aux, XeFitqV4HMode::H16);
+        check(prep.meta.hdr.magic == kKroqMagicKrq1 && prep.meta.hdr.wire_ver_raw == kKroqWireVer1,
+              "GLM-5 slab prep populates KRQ1 magic and wire_ver=1");
+        check(prep.meta.hdr.n_pad == N && prep.meta.hdr.k_pad == K && prep.meta.hdr.n16 == n16,
+              "GLM-5 slab prep populates n_pad, k_pad, n16");
+        check(prep.meta.hdr.use_h128_out() && prep.meta.hdr.zeroslm_3600() && !prep.meta.hdr.suh_is_fp16(),
+              "GLM-5 slab prep populates header flags");
+        check(prep.meta.h_in == XeFitqV4HMode::H16 && prep.meta.h_out == XeFitqV4HMode::H128,
+              "GLM-5 slab prep populates h_in=H16 and h_out=H128");
+        check(prep.meta.raw_g_scale == g_scale && prep.s_row.size() == N && !prep.meta.scales_folded_into_svh,
+              "GLM-5 slab prep reads raw_g_scale and s_row prior to finalize");
+
+        // Stage into a single contiguous slab slot buffer matching GLM-5 expert_slab layout.
+        const uint64_t off_w = 0u;
+        const uint64_t off_aux = off_w + max_w;
+        const uint64_t off_svh = off_aux + max_aux;
+        const uint64_t off_suh_bf16 = off_svh + 4096u;
+        const uint64_t slot_bytes = off_suh_bf16 + 4096u;
+        std::vector<uint8_t> slot_buf(slot_bytes, 0xCCu);
+        st.read_tensor(*prep.tv_payload, slot_buf.data() + off_w);
+        st.read_tensor(*prep.tv_suh, slot_buf.data() + off_aux);
+        st.read_tensor(*prep.tv_svh, slot_buf.data() + off_svh);
+
+        // Fail-closed: binding before finalize must throw.
+        bool threw_unfinalized = false;
+        try {
+            CpuMockXeFitqV4View bad_v{};
+            bind_xefitq_v4_slab_view_fields(bad_v, slot_buf.data(), off_w, off_aux, off_suh_bf16, off_svh, prep.meta);
+        } catch (const std::exception&) {
+            threw_unfinalized = true;
+        }
+        check(threw_unfinalized, "bind_xefitq_v4_slab_view_fields fails closed on unfinalized meta");
+
+        finalize_xefitq_v4_slab_proj_host(
+            prep.meta, prep.s_row,
+            slot_buf.data() + off_aux,
+            reinterpret_cast<uint16_t*>(slot_buf.data() + off_suh_bf16),
+            reinterpret_cast<uint16_t*>(slot_buf.data() + off_svh));
+        check(prep.meta.scales_folded_into_svh && prep.meta.g_scale == 1.0f && prep.meta.raw_g_scale == g_scale,
+              "GLM-5 slab finalize marks scales_folded_into_svh and sets residual g_scale=1.0");
+
+        CpuMockXeFitqV4View view{};
+        bind_xefitq_v4_slab_view_fields(view, slot_buf.data(), off_w, off_aux, off_suh_bf16, off_svh, prep.meta);
+        check(view.hdr.magic == kKroqMagicKrq1 && view.hdr.wire_ver_raw == kKroqWireVer1 &&
+              view.hdr.n_pad == N && view.hdr.k_pad == K && view.hdr.n16 == n16 &&
+              view.hdr.n_tiles == n_tiles && view.hdr.flags == hw[9] && (view.hdr.flags & 0xFFFFu) == h.flags,
+              "GLM-5 slab bound view carries full parsed KRQ1 header");
+        check(view.d_payload == slot_buf.data() + off_w && view.payload_bytes == payload.size() * 2u,
+              "GLM-5 slab bound view points to payload");
+        check(view.d_suh_bit1 == slot_buf.data() + off_aux && view.suh_bit1_bytes == K / 8u &&
+              view.d_suh_f16 == nullptr && view.suh_f16_bytes == 0u,
+              "GLM-5 slab bound view binds d_suh_bit1 and nulls d_suh_f16");
+        check(view.d_suh_bf16 == slot_buf.data() + off_suh_bf16 && view.suh_bf16_bytes == K * 2u,
+              "GLM-5 slab bound view materializes and binds d_suh_bf16");
+        check(view.d_svh_f16 == slot_buf.data() + off_svh && view.svh_f16_bytes == N * 2u &&
+              view.g_scale == 1.0f && view.raw_g_scale == g_scale && view.scales_folded_into_svh,
+              "GLM-5 slab bound view binds folded d_svh_f16 and scale metadata");
+
+        // Verify exact bit==1 => -1.0f (0xBF80), bit==0 => +1.0f (0x3F80) in materialized d_suh_bf16.
+        const auto* got_suh_bf16 = reinterpret_cast<const uint16_t*>(view.d_suh_bf16);
+        bool suh_ok = true;
+        for (uint32_t k = 0; k < K; ++k) {
+            const bool is_neg = (((suh_bit1[k >> 3] >> (k & 7u)) & 1u) != 0u);
+            const uint16_t expect = is_neg ? 0xBF80u : 0x3F80u;
+            if (got_suh_bf16[k] != expect) { suh_ok = false; break; }
+        }
+        check(suh_ok, "GLM-5 slab d_suh_bf16 matches canonical bit==1 => -1.0f polarity");
+
+        // Verify folded svh in the slab buffer matches reference matvec with raw_svh + s_row + g_scale.
+        std::vector<uint16_t> slab_svh(N);
+        std::memcpy(slab_svh.data(), view.d_svh_f16, N * sizeof(uint16_t));
+        std::vector<float> x(K);
+        for (uint32_t k = 0; k < K; ++k) {
+            x[k] = static_cast<float>(static_cast<int>(xorshift64(rng) % 201u) - 100) * 0.02f;
+        }
+        std::vector<float> work_x(K, 0.0f), y_ref(N, 0.0f), y_slab(N, 0.0f);
+        check(xefitq_v4_decode_linear_matvec_f32(
+                  payload, N, K, 16u, n16, x, work_x, suh_bit1, {},
+                  XeFitqV4HMode::H16, XeFitqV4HMode::H128, raw_svh, s_row,
+                  N, g_scale, /*use_3600_i8=*/true, y_ref),
+              "GLM-5 slab reference matvec");
+        check(xefitq_v4_decode_linear_matvec_f32(
+                  payload, N, K, 16u, n16, x, work_x, suh_bit1, {},
+                  view.h_in, view.h_out, slab_svh, {},
+                  N, view.g_scale, view.hdr.zeroslm_3600(), y_slab),
+              "GLM-5 slab folded matvec");
+        float max_diff = 0.0f, max_ref = 0.0f;
+        for (uint32_t r = 0; r < N; ++r) {
+            max_diff = std::max(max_diff, std::fabs(y_ref[r] - y_slab[r]));
+            max_ref = std::max(max_ref, std::fabs(y_ref[r]));
+        }
+        check(max_ref > 1e-3f && max_diff <= std::max(1e-3f, 2e-3f * max_ref),
+              "GLM-5 slab folded svh matvec matches reference (g_scale=0.25 + s_row)");
+    }
+
+    // 2. FLAG_SUH_IS_FP16 slab promotion: d_suh_f16 bound, d_suh_bit1 nullptr, d_suh_bf16 RNE-converted.
+    {
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1;
+        h.wire_ver_raw = kKroqWireVer1;
+        h.wire_ver_u32 = kKroqWireVer1;
+        h.n_out = N; h.k_in = K; h.n_pad = N; h.k_pad = K;
+        h.state_bits = 16u; h.n16 = n16;
+        h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        h.flags = kXeFitqV4FlagMoe4kSlab | kXeFitqV4FlagZeroSlm3600V1 | kXeFitqV4FlagSuhIsFp16;
+        const auto hw = make_kroq_v1_header_words(h);
+
+        const auto d = tmp_dir / "fp16_suh";
+        std::filesystem::create_directories(d);
+        write_safetensors_file(d / "model.safetensors", {
+            {"layers.3.mlp.experts.8.down_proj.kroq_v1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+            {"layers.3.mlp.experts.8.down_proj.kroq_v1.stream", "U16", {n_tiles, n16}, to_bytes(payload.data(), payload.size())},
+            {"layers.3.mlp.experts.8.down_proj.kroq_v1.suh_f16", "F16", {K}, to_bytes(suh_f16.data(), suh_f16.size())},
+            {"layers.3.mlp.experts.8.down_proj.kroq_v1.svh", "F16", {N}, to_bytes(raw_svh.data(), raw_svh.size())},
+        }, R"({"kroq_version":"1.0","quant_method":"kroq","format":"kroq_v1"})");
+
+        SafetensorsStore st;
+        st.open_dir(d.string());
+        auto prep = prepare_xefitq_v4_slab_proj_meta(
+            st, "layers.3.mlp.experts.8.down_proj", N, K, 65536u, 4096u, XeFitqV4HMode::H16);
+        std::vector<uint8_t> slot_buf(65536u + 16384u, 0u);
+        const uint64_t off_w = 0u, off_aux = 65536u, off_svh = 65536u + 4096u, off_suh_bf16 = 65536u + 8192u;
+        st.read_tensor(*prep.tv_payload, slot_buf.data() + off_w);
+        st.read_tensor(*prep.tv_suh, slot_buf.data() + off_aux);
+        st.read_tensor(*prep.tv_svh, slot_buf.data() + off_svh);
+
+        finalize_xefitq_v4_slab_proj_host(
+            prep.meta, prep.s_row,
+            slot_buf.data() + off_aux,
+            reinterpret_cast<uint16_t*>(slot_buf.data() + off_suh_bf16),
+            reinterpret_cast<uint16_t*>(slot_buf.data() + off_svh));
+
+        CpuMockXeFitqV4View view{};
+        bind_xefitq_v4_slab_view_fields(view, slot_buf.data(), off_w, off_aux, off_suh_bf16, off_svh, prep.meta);
+        check(view.d_suh_f16 == slot_buf.data() + off_aux && view.suh_f16_bytes == K * 2u &&
+              view.d_suh_bit1 == nullptr && view.suh_bit1_bytes == 0u &&
+              view.h_out == XeFitqV4HMode::H16,
+              "GLM-5 slab FP16 suh view binds d_suh_f16, nulls d_suh_bit1, sets h_out=H16");
+        const auto expect_bf16 = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
+        const auto* got_bf16 = reinterpret_cast<const uint16_t*>(view.d_suh_bf16);
+        bool fp16_suh_ok = true;
+        for (uint32_t k = 0; k < K; ++k) {
+            if (got_bf16[k] != expect_bf16[k]) { fp16_suh_ok = false; break; }
+        }
+        check(fp16_suh_ok, "GLM-5 slab d_suh_bf16 matches exact FP16->BF16 RNE conversion");
+
+        // Fail-closed: payload & suh slot-capacity overflow must throw.
+        bool threw_w = false, threw_aux = false;
+        try {
+            (void)prepare_xefitq_v4_slab_proj_meta(st, "layers.3.mlp.experts.8.down_proj", N, K, 16u, 4096u);
+        } catch (const std::exception&) { threw_w = true; }
+        try {
+            (void)prepare_xefitq_v4_slab_proj_meta(st, "layers.3.mlp.experts.8.down_proj", N, K, 65536u, 16u);
+        } catch (const std::exception&) { threw_aux = true; }
+        check(threw_w && threw_aux, "GLM-5 slab prep fails closed on payload/aux capacity overflow");
+    }
+
+    // 3. Fail-closed: missing s_row when FLAG_HAS_S_ROW set & FP16 overflow on g_scale.
+    {
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1; h.wire_ver_raw = kKroqWireVer1; h.wire_ver_u32 = kKroqWireVer1;
+        h.n_out = N; h.k_in = K; h.n_pad = N; h.k_pad = K;
+        h.state_bits = 16u; h.n16 = n16; h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        h.flags = kXeFitqV4FlagHasSRow;
+        const auto hw = make_kroq_v1_header_words(h);
+
+        const auto d = tmp_dir / "missing_srow";
+        std::filesystem::create_directories(d);
+        write_safetensors_file(d / "model.safetensors", {
+            {"e.kroq_v1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+            {"e.kroq_v1.stream", "U16", {n_tiles, n16}, to_bytes(payload.data(), payload.size())},
+            {"e.kroq_v1.suh_bit1", "U8", {K / 8u}, to_bytes(suh_bit1.data(), suh_bit1.size())},
+            {"e.kroq_v1.svh", "F16", {N}, to_bytes(raw_svh.data(), raw_svh.size())},
+        }, R"({"kroq_version":"1.0","quant_method":"kroq"})");
+        SafetensorsStore st;
+        st.open_dir(d.string());
+        bool threw_missing_sr = false;
+        try {
+            (void)prepare_xefitq_v4_slab_proj_meta(st, "e", N, K, 65536u, 4096u);
+        } catch (const std::exception&) { threw_missing_sr = true; }
+        check(threw_missing_sr, "GLM-5 slab prep fails closed when FLAG_HAS_S_ROW is set but s_row is missing");
+
+        // FP16 overflow in finalize_xefitq_v4_slab_proj_host.
+        XeFitqV4SlabProjMeta ov_meta{};
+        ov_meta.hdr = h;
+        ov_meta.hdr.flags = 0u;
+        ov_meta.raw_g_scale = 100000.0f;
+        ov_meta.g_scale = 100000.0f;
+        std::vector<uint16_t> dst_suh_bf16(K, 0u);
+        std::vector<uint16_t> io_svh = raw_svh;
+        bool threw_ov = false;
+        try {
+            finalize_xefitq_v4_slab_proj_host(ov_meta, {}, suh_bit1.data(), dst_suh_bf16.data(), io_svh.data());
+        } catch (const std::exception&) { threw_ov = true; }
+        check(threw_ov, "GLM-5 slab finalize fails closed on FP16 g_scale overflow");
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1148,6 +1430,7 @@ int main(int argc, char** argv) {
     test_tp_slicing_and_routing();
     test_kroq_canonical_krq1_krz1_and_env_aliases();
     test_kroq_wire_contract_and_scale_folding();
+    test_glm5_slab_kroq_promotion_and_view_binding();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

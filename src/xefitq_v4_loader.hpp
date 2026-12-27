@@ -221,6 +221,233 @@ inline XeFitqV4ScaleFoldResult fold_xefitq_v4_scales_into_svh(
     return {true, 1.0f};
 }
 
+// Metadata for one KroQ/XeFITQ v4.1 linear projection staged inside a non-owning MoE expert slab slot.
+struct XeFitqV4SlabProjMeta {
+    XeFitqV4Header hdr{};
+    XeFitqV4SlicePlan slice{};
+    size_t payload_bytes = 0;
+    size_t suh_bytes = 0;
+    size_t suh_bf16_bytes = 0;
+    size_t svh_bytes = 0;
+    float g_scale = 1.0f;
+    float raw_g_scale = 1.0f;
+    bool scales_folded_into_svh = false;
+    XeFitqV4HMode h_in = XeFitqV4HMode::H16;
+    XeFitqV4HMode h_out = XeFitqV4HMode::H16;
+};
+
+struct XeFitqV4SlabExpertMeta {
+    std::array<XeFitqV4SlabProjMeta, 3> proj{}; // 0=gate_proj, 1=up_proj, 2=down_proj
+    bool populated = false;
+};
+
+struct XeFitqV4SlabProjHostPrep {
+    XeFitqV4SlabProjMeta meta{};
+    const TensorView* tv_payload = nullptr;
+    const TensorView* tv_suh = nullptr;
+    const TensorView* tv_svh = nullptr;
+    std::vector<float> s_row;
+};
+
+// Parse and validate one cold MoE expert KroQ/XeFITQ v4.1 projection from a SafetensorsStore before
+// reading its payload/suh/svh tensors into a slab staging slot (used by both pread/O_DIRECT and io_uring paths).
+inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
+    const SafetensorsStore& st, const std::string& prefix,
+    uint32_t expect_n, uint32_t expect_k, uint64_t max_w_bytes, uint64_t max_aux_bytes,
+    XeFitqV4HMode h_in_mode = XeFitqV4HMode::H16) {
+    const std::string hdr_key = find_kroq_linear_header_key(st, prefix);
+    if (hdr_key.empty()) {
+        throw std::runtime_error("KroQ slab: missing header tensor for '" + prefix + "'");
+    }
+    const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
+    const TensorView& tv_hdr = st.get(hdr_key);
+    if (tv_hdr.nbytes != kXeFitqV4HeaderWords * sizeof(uint32_t)) {
+        throw std::runtime_error("KroQ slab: header byte count != 48 for '" + hdr_key + "'");
+    }
+    std::array<uint32_t, kXeFitqV4HeaderWords> raw_hdr{};
+    st.read_tensor(tv_hdr, raw_hdr.data());
+
+    XeFitqV4Header parsed{};
+    std::string err;
+    if (!parse_xefitq_v4_header(raw_hdr, parsed, &err)) {
+        throw std::runtime_error("KroQ slab: invalid header '" + hdr_key + "': " + err);
+    }
+    if (parsed.n_pad != expect_n || parsed.k_pad != expect_k ||
+        parsed.n_out > parsed.n_pad || parsed.k_in > parsed.k_pad) {
+        throw std::runtime_error("KroQ slab: header shape mismatch for '" + prefix + "'");
+    }
+    XeFitqV4SlicePlan plan{};
+    if (!plan_xefitq_v4_shard_slice(parsed, {}, plan, &err)) {
+        throw std::runtime_error("KroQ slab: slice plan error for '" + prefix + "': " + err);
+    }
+
+    std::string payload_key;
+    for (const char* psuf : {".stream", ".packed", ".payload", ".trellis"}) {
+        if (st.has(stem + psuf)) {
+            payload_key = stem + psuf;
+            break;
+        }
+    }
+    if (payload_key.empty()) {
+        throw std::runtime_error("KroQ slab: missing payload tensor for '" + prefix + "'");
+    }
+    const TensorView& tv_payload = st.get(payload_key);
+    if (tv_payload.nbytes != parsed.payload_bytes() || tv_payload.nbytes > max_w_bytes) {
+        throw std::runtime_error("KroQ slab: payload byte size mismatch/overflow for '" + payload_key + "'");
+    }
+
+    const std::string svh_key = stem + ".svh";
+    if (!st.has(svh_key)) {
+        throw std::runtime_error("KroQ slab: missing svh tensor '" + svh_key + "'");
+    }
+    const TensorView& tv_svh = st.get(svh_key);
+    if (tv_svh.nbytes != static_cast<size_t>(parsed.n_pad) * sizeof(uint16_t)) {
+        throw std::runtime_error("KroQ slab: svh byte size mismatch for '" + svh_key + "'");
+    }
+
+    const bool fp16_suh = parsed.suh_is_fp16();
+    const std::string suh_key = fp16_suh
+        ? (st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh"))
+        : (st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1") : (stem + ".suh"));
+    if (!st.has(suh_key)) {
+        throw std::runtime_error("KroQ slab: missing suh tensor '" + suh_key + "'");
+    }
+    const TensorView& tv_suh = st.get(suh_key);
+    const size_t expect_suh_bytes = fp16_suh
+        ? (static_cast<size_t>(parsed.k_pad) * sizeof(uint16_t))
+        : (static_cast<size_t>(parsed.k_pad) / 8u);
+    if (tv_suh.nbytes != expect_suh_bytes || tv_suh.nbytes > max_aux_bytes) {
+        throw std::runtime_error("KroQ slab: suh byte size mismatch/overflow for '" + suh_key + "'");
+    }
+
+    XeFitqV4SlabProjHostPrep prep{};
+    prep.tv_payload = &tv_payload;
+    prep.tv_suh = &tv_suh;
+    prep.tv_svh = &tv_svh;
+
+    if (parsed.has_s_row() || st.has(stem + ".s_row")) {
+        const std::string sr_key = stem + ".s_row";
+        if (!st.has(sr_key)) {
+            throw std::runtime_error("KroQ slab: FLAG_HAS_S_ROW set but missing '" + sr_key + "'");
+        }
+        const TensorView& tv_sr = st.get(sr_key);
+        const size_t sr_n_out_bytes = static_cast<size_t>(parsed.n_out) * sizeof(float);
+        const size_t sr_n_pad_bytes = static_cast<size_t>(parsed.n_pad) * sizeof(float);
+        if (tv_sr.dtype != "F32" || (tv_sr.nbytes != sr_n_out_bytes && tv_sr.nbytes != sr_n_pad_bytes)) {
+            throw std::runtime_error("KroQ slab: s_row dtype/size mismatch for '" + sr_key + "'");
+        }
+        const size_t sr_elems = tv_sr.nbytes / sizeof(float);
+        prep.s_row.assign(parsed.n_pad, 1.0f);
+        st.read_tensor(tv_sr, prep.s_row.data());
+        for (size_t r = sr_elems; r < parsed.n_pad; ++r) prep.s_row[r] = 1.0f;
+    }
+
+    float raw_g_scale = 1.0f;
+    if (parsed.has_g_scale() || st.has(stem + ".g_scale")) {
+        const std::string gs_key = stem + ".g_scale";
+        if (!st.has(gs_key)) {
+            throw std::runtime_error("KroQ slab: FLAG_HAS_G_SCALE set but missing '" + gs_key + "'");
+        }
+        const TensorView& tv_gs = st.get(gs_key);
+        if (tv_gs.dtype != "F32" || tv_gs.nbytes != sizeof(float)) {
+            throw std::runtime_error("KroQ slab: g_scale must be F32 (4 bytes) for '" + gs_key + "'");
+        }
+        st.read_tensor(tv_gs, &raw_g_scale);
+    }
+
+    prep.meta.hdr = parsed;
+    prep.meta.slice = plan;
+    prep.meta.payload_bytes = tv_payload.nbytes;
+    prep.meta.suh_bytes = tv_suh.nbytes;
+    prep.meta.suh_bf16_bytes = static_cast<size_t>(parsed.k_pad) * sizeof(uint16_t);
+    prep.meta.svh_bytes = tv_svh.nbytes;
+    prep.meta.raw_g_scale = raw_g_scale;
+    prep.meta.g_scale = raw_g_scale;
+    prep.meta.scales_folded_into_svh = false;
+    prep.meta.h_in = h_in_mode;
+    prep.meta.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::H16;
+    return prep;
+}
+
+// Finalize one staged host slab projection after raw suh/svh I/O completes:
+//   1) Materialize BF16 suh [k_pad] into dst_suh_bf16 (canonical bit==1 => -1.0f, or FP16 -> BF16 RNE).
+//   2) Fold optional s_row and g_scale into io_svh_f16 [n_pad] via fold_xefitq_v4_scales_into_svh.
+inline void finalize_xefitq_v4_slab_proj_host(
+    XeFitqV4SlabProjMeta& meta, std::span<const float> s_row,
+    const uint8_t* raw_suh_bytes, uint16_t* dst_suh_bf16, uint16_t* io_svh_f16) {
+    if (!raw_suh_bytes || !dst_suh_bf16 || !io_svh_f16) {
+        throw std::invalid_argument("KroQ slab finalize: null host staging pointer");
+    }
+    if (meta.hdr.k_pad == 0u || meta.hdr.n_pad == 0u) {
+        throw std::invalid_argument("KroQ slab finalize: uninitialized header dimensions");
+    }
+
+    std::vector<uint16_t> suh_bf16;
+    if (meta.hdr.suh_is_fp16()) {
+        std::vector<uint16_t> suh_f16(meta.hdr.k_pad);
+        std::memcpy(suh_f16.data(), raw_suh_bytes, static_cast<size_t>(meta.hdr.k_pad) * sizeof(uint16_t));
+        suh_bf16 = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
+    } else {
+        const std::span<const uint8_t> suh_bit1(raw_suh_bytes, static_cast<size_t>(meta.hdr.k_pad) / 8u);
+        suh_bf16 = materialize_xefitq_suh_bf16_from_bit1(suh_bit1, meta.hdr.k_pad);
+    }
+    std::memcpy(dst_suh_bf16, suh_bf16.data(), suh_bf16.size() * sizeof(uint16_t));
+    meta.suh_bf16_bytes = suh_bf16.size() * sizeof(uint16_t);
+
+    std::vector<uint16_t> raw_svh(meta.hdr.n_pad);
+    std::memcpy(raw_svh.data(), io_svh_f16, static_cast<size_t>(meta.hdr.n_pad) * sizeof(uint16_t));
+    std::vector<uint16_t> folded_svh(meta.hdr.n_pad);
+    std::string fold_err;
+    const XeFitqV4ScaleFoldResult fold = fold_xefitq_v4_scales_into_svh(
+        raw_svh, s_row, meta.raw_g_scale, folded_svh, &fold_err);
+    if (!fold.folded_all) {
+        throw std::runtime_error("KroQ slab finalize: scale folding failed: " + fold_err);
+    }
+    std::memcpy(io_svh_f16, folded_svh.data(), folded_svh.size() * sizeof(uint16_t));
+    meta.g_scale = fold.residual_g_scale; // 1.0f
+    meta.scales_folded_into_svh = true;
+}
+
+// Bind a non-owning slab view (works identically on XeFitqV4Linear and CPU test view structs).
+template <typename LinearView>
+inline void bind_xefitq_v4_slab_view_fields(
+    LinearView& dst, uint8_t* slot_base,
+    uint64_t off_w, uint64_t off_aux, uint64_t off_suh_bf16, uint64_t off_svh,
+    const XeFitqV4SlabProjMeta& meta) {
+    if (!slot_base) throw std::invalid_argument("KroQ slab bind: null slot_base");
+    if (meta.hdr.k_pad == 0u || meta.hdr.n_pad == 0u || !meta.scales_folded_into_svh) {
+        throw std::invalid_argument("KroQ slab bind: unfinalized KroQ projection metadata");
+    }
+    dst.hdr = meta.hdr;
+    dst.slice = meta.slice;
+    dst.d_payload = slot_base + off_w;
+    dst.payload_bytes = meta.payload_bytes;
+    if (meta.hdr.suh_is_fp16()) {
+        dst.d_suh_f16 = slot_base + off_aux;
+        dst.suh_f16_bytes = meta.suh_bytes;
+        dst.d_suh_bit1 = nullptr;
+        dst.suh_bit1_bytes = 0;
+    } else {
+        dst.d_suh_bit1 = slot_base + off_aux;
+        dst.suh_bit1_bytes = meta.suh_bytes;
+        dst.d_suh_f16 = nullptr;
+        dst.suh_f16_bytes = 0;
+    }
+    dst.d_suh_bf16 = slot_base + off_suh_bf16;
+    dst.suh_bf16_bytes = meta.suh_bf16_bytes;
+    dst.d_svh_f16 = slot_base + off_svh;
+    dst.svh_f16_bytes = meta.svh_bytes;
+    dst.d_s_row = nullptr;
+    dst.s_row_bytes = 0;
+    dst.d_warped_lut_s8 = nullptr;
+    dst.warped_lut_bytes = 0;
+    dst.g_scale = meta.g_scale;
+    dst.raw_g_scale = meta.raw_g_scale;
+    dst.scales_folded_into_svh = meta.scales_folded_into_svh;
+    dst.h_in = meta.h_in;
+    dst.h_out = meta.h_out;
+}
+
 #ifndef XE_SAFETENSORS_CPU_ONLY
 
 // Move-only RAII GPU weight container for one XeFITQ v4.0/v4.1 / KroQ v1.0 linear projection.
@@ -537,6 +764,16 @@ private:
         h_out = o.h_out;
     }
 };
+
+inline void bind_xefitq_v4_slab_view(
+    XeFitqV4Linear& dst, uint8_t* slot_base,
+    uint64_t off_w, uint64_t off_aux, uint64_t off_suh_bf16, uint64_t off_svh,
+    const XeFitqV4SlabProjMeta& meta) {
+    if (dst.l0 != nullptr) {
+        throw std::logic_error("bind_xefitq_v4_slab_view: cannot rebind an owning XeFitqV4Linear");
+    }
+    bind_xefitq_v4_slab_view_fields(dst, slot_base, off_w, off_aux, off_suh_bf16, off_svh, meta);
+}
 
 struct XeFitqV4LayerParts {
     XeFitqV4Linear q_proj;
