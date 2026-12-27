@@ -17,11 +17,12 @@
 namespace xe2 {
 
 enum class XeFitqV4Route : uint8_t {
-    DecodeM1        = 0, // M == 1 dual-K-slice zero-SLM
-    VerifyXmxM2_16  = 1, // M in [2, 16] DPAS verify (0 B SLM, bit-invariant across M)
-    DirectRegM16_32 = 2, // M in [16, 32] K=4 B=16 direct-register s8 x s8 (0 B strip)
-    L2StripS8S8     = 3, // M > 32 L2-strip s8 x s8 (367 TOPS, Local=512, 8x4 SGs)
-    ExactFp16       = 4, // Gemma-4 12B auto or --prefill-precision bf16 / XE_XEFITQ_PREFILL_FP16=1
+    DecodeM1          = 0, // M == 1 dual-K-slice zero-SLM
+    VerifyXmxM2_16    = 1, // M in [2, 16] DPAS verify (0 B SLM, bit-invariant across M)
+    DirectRegM16_32   = 2, // M in [16, 32] K=4 B=16 direct-register s8 x s8 (0 B strip)
+    L2StripS8S8       = 3, // M > 32 L2-strip s8 x s8 (367 TOPS, Local=512, 8x4 SGs)
+    ExactFp16         = 4, // Gemma-4 12B auto or --prefill-precision bf16 / XE_XEFITQ_PREFILL_FP16=1
+    DirectRegBatchXmx = 5, // M in [2, 32] B=16 n16 in [24, 80] direct-register s8 x s8 + fused H_128_out
 };
 
 // 1/8-bpw M=1 specialized decode rungs plus integer k2/k3/k4/k5.
@@ -51,6 +52,11 @@ inline XeFitqV4Route select_xefitq_v4_route(int m_rows, const XeFitqV4Header& hd
     const bool no_h128_or_tail = (!hdr.use_h128_out() && hdr.n_out == hdr.n_pad);
     if (m_rows <= 16 && !env.no_verify_xmx && no_h128_or_tail && (is_k4_b16 || is_k2_b16)) {
         return XeFitqV4Route::VerifyXmxM2_16;
+    }
+    const bool h128_aligned = (!hdr.use_h128_out() || (hdr.n_pad & 127u) == 0u);
+    if (m_rows <= 32 && !env.no_batch_xmx && h128_aligned &&
+        hdr.state_bits == 16u && hdr.n16 >= 24u && hdr.n16 <= 80u) {
+        return XeFitqV4Route::DirectRegBatchXmx;
     }
     if (m_rows <= 32 && no_h128_or_tail && is_k4_b16) {
         return XeFitqV4Route::DirectRegM16_32;
@@ -104,6 +110,7 @@ inline void xefitq_v4_for_each_strip_rows(
 struct XeFitqV4Kernels {
     ze_module_handle_t mod_decode = nullptr;
     ze_module_handle_t mod_prefill = nullptr;
+    ze_module_handle_t mod_batch_xmx = nullptr;
 
     // Decode (128-GRF, 0 B spill on bmg_g21 & bmg_g31).
     ze_kernel_handle_t k_dec_m1_generic = nullptr;
@@ -160,6 +167,20 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_gemm_s8s8_32x32 = nullptr;
     ze_kernel_handle_t k_gemm_f16_32x32 = nullptr;
     ze_kernel_handle_t k_direct_reg_m32_k4 = nullptr;
+
+    // Optional single-pass batch/spec-verify XMX + fused H_128_out (128-GRF, 0 B spill).
+    ze_kernel_handle_t k_batch_m16_k2 = nullptr;
+    ze_kernel_handle_t k_batch_m16_k3 = nullptr;
+    ze_kernel_handle_t k_batch_m16_k4 = nullptr;
+    ze_kernel_handle_t k_batch_m16_even_le48 = nullptr;
+    ze_kernel_handle_t k_batch_m16_even_gt48 = nullptr;
+    ze_kernel_handle_t k_batch_m16_generic = nullptr;
+    ze_kernel_handle_t k_batch_m32_k2 = nullptr;
+    ze_kernel_handle_t k_batch_m32_k3 = nullptr;
+    ze_kernel_handle_t k_batch_m32_k4 = nullptr;
+    ze_kernel_handle_t k_batch_m32_even_le48 = nullptr;
+    ze_kernel_handle_t k_batch_m32_even_gt48 = nullptr;
+    ze_kernel_handle_t k_batch_m32_generic = nullptr;
 
     int xe_cores = 16;
     bool loaded = false;
@@ -237,6 +258,24 @@ struct XeFitqV4Kernels {
         k_gemm_s8s8_32x32   = l0.try_get_kernel(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_epilogue");
         k_gemm_f16_32x32    = l0.try_get_kernel(mod_prefill, "xefitq_v4_gemm_f16_32x32_h128_epilogue");
         k_direct_reg_m32_k4 = l0.try_get_kernel(mod_prefill, "xefitq_v4_direct_reg_s8s8_m32_k4");
+
+        try {
+            mod_batch_xmx = l0.load_module(kernel_dir, "xefitq_v4_batch_xmx", kDecFlags);
+            k_batch_m16_k2        = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_k2");
+            k_batch_m16_k3        = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_k3");
+            k_batch_m16_k4        = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_k4");
+            k_batch_m16_even_le48 = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_even_le48");
+            k_batch_m16_even_gt48 = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_even_gt48");
+            k_batch_m16_generic   = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_generic");
+            k_batch_m32_k2        = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_k2");
+            k_batch_m32_k3        = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_k3");
+            k_batch_m32_k4        = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_k4");
+            k_batch_m32_even_le48 = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_even_le48");
+            k_batch_m32_even_gt48 = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_even_gt48");
+            k_batch_m32_generic   = l0.try_get_kernel(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_generic");
+        } catch (...) {
+            mod_batch_xmx = nullptr;
+        }
 
         loaded = (k_dec_m1_generic != nullptr && k_h128_epilogue != nullptr &&
                   k_gemm_s8s8_32x32 != nullptr);
@@ -608,6 +647,46 @@ inline void xefitq_v4_launch_prefill_fp16_exact(
     }
 }
 
+inline ze_kernel_handle_t xefitq_v4_select_batch_xmx_kernel(
+    const XeFitqV4Kernels& k, int m_rows, const XeFitqV4Header& hdr) noexcept {
+    if (hdr.state_bits != 16u || hdr.n16 < 24u || hdr.n16 > 80u) return nullptr;
+    const bool use_m32 = (m_rows > 16);
+    if (hdr.n16 == 32u) return use_m32 ? k.k_batch_m32_k2 : k.k_batch_m16_k2;
+    if (hdr.n16 == 48u) return use_m32 ? k.k_batch_m32_k3 : k.k_batch_m16_k3;
+    if (hdr.n16 == 64u) return use_m32 ? k.k_batch_m32_k4 : k.k_batch_m16_k4;
+    if ((hdr.n16 & 1u) == 0u) {
+        if (hdr.n16 <= 46u) return use_m32 ? k.k_batch_m32_even_le48 : k.k_batch_m16_even_le48;
+        return use_m32 ? k.k_batch_m32_even_gt48 : k.k_batch_m16_even_gt48;
+    }
+    return use_m32 ? k.k_batch_m32_generic : k.k_batch_m16_generic;
+}
+
+inline bool xefitq_v4_launch_batch_xmx(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    const void* d_a_i8, const void* d_sx_f32, const void* d_res_bf16, void* d_y_bf16,
+    int m_rows, int ldc, int col_off, float w_scale) {
+    if (m_rows <= 0 || m_rows > 32) return false;
+    if (w.hdr.use_h128_out() && (w.hdr.n_pad & 127u) != 0u) return false;
+    ze_kernel_handle_t bk = xefitq_v4_select_batch_xmx_kernel(k, m_rows, w.hdr);
+    if (bk == nullptr) return false;
+    const int n_tot = static_cast<int>(w.hdr.n_pad);
+    const int n_out = static_cast<int>(w.hdr.n_out);
+    const int k_dim = static_cast<int>(w.hdr.k_pad);
+    const int n16 = static_cast<int>(w.hdr.n16);
+    const int ka = static_cast<int>(w.hdr.n16 >> 4);
+    const uint32_t mask16 = static_cast<uint32_t>(w.hdr.mask16);
+    const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
+    const int has_res = (d_res_bf16 != nullptr) ? 1 : 0;
+    const int tile_m = (m_rows > 16) ? 32 : 16;
+    const uint32_t gx = static_cast<uint32_t>((n_tot + 127) / 128);
+    const uint32_t gy = static_cast<uint32_t>((m_rows + tile_m - 1) / tile_m);
+    l0.launch(bk, gx, gy, 1u, 512u, 1u, 1u,
+              d_a_i8, d_sx_f32, w.d_payload, w.d_svh_f16, d_res_bf16, d_y_bf16,
+              m_rows, n_tot, k_dim, ldc, col_off, n_out, n16, ka, mask16,
+              w_scale, apply_h128, has_res);
+    return true;
+}
+
 inline void xefitq_v4_launch_prefill_linear(
     L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
     const void* d_a_i8, const void* d_sx_f32, void* d_strip_i8, size_t strip_cap_bytes,
@@ -629,7 +708,16 @@ inline void xefitq_v4_launch_prefill_linear(
     const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
     const float w_scale = kXeFitqV4Scale3600 * eff_g;
 
-    if (route == XeFitqV4Route::DirectRegM16_32 && k.k_direct_reg_m32_k4 != nullptr && d_res_bf16 == nullptr) {
+    if (route == XeFitqV4Route::DirectRegBatchXmx &&
+        xefitq_v4_launch_batch_xmx(l0, k, w, d_a_i8, d_sx_f32, d_res_bf16, d_y_bf16,
+                                   m_rows, ldc, col_off, w_scale)) {
+        return;
+    }
+
+    if ((route == XeFitqV4Route::DirectRegM16_32 ||
+         (route == XeFitqV4Route::DirectRegBatchXmx && !w.hdr.use_h128_out() &&
+          w.hdr.n_out == w.hdr.n_pad && w.hdr.state_bits == 16u && w.hdr.n16 == 64u)) &&
+        k.k_direct_reg_m32_k4 != nullptr && d_res_bf16 == nullptr) {
         const uint32_t gx = static_cast<uint32_t>((n_tot + 127) / 128);
         const uint32_t gy = static_cast<uint32_t>((m_rows + 31) / 32);
         l0.launch(k.k_direct_reg_m32_k4, gx, gy, 1u, 128u, 1u, 1u,

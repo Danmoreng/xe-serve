@@ -113,6 +113,7 @@ enum class XeFitqV4HMode : int {
 struct XeFitqV4EnvFlags {
     bool no_fuse = false;        // XE_KROQ_NO_FUSE=1 / XE_XEFITQ_NO_FUSE=1
     bool no_verify_xmx = false;  // XE_KROQ_NO_VERIFY_XMX=1 / XE_XEFITQ_NO_VERIFY_XMX=1
+    bool no_batch_xmx = false;   // XE_KROQ_NO_BATCH_XMX=1 / XE_XEFITQ_NO_BATCH_XMX=1
     bool prefill_fp16 = false;   // XE_KROQ_PREFILL_FP16=1 / XE_XEFITQ_PREFILL_FP16=1
     bool lora_no_double = false; // XE_KROQ_LORA_NO_DOUBLE=1 / XE_XEFITQ_LORA_NO_DOUBLE=1
 };
@@ -121,6 +122,7 @@ inline XeFitqV4EnvFlags read_xefitq_v4_env_flags() {
     XeFitqV4EnvFlags f;
     f.no_fuse        = env_flag_on("XE_KROQ_NO_FUSE")        || env_flag_on("XE_XEFITQ_NO_FUSE");
     f.no_verify_xmx  = env_flag_on("XE_KROQ_NO_VERIFY_XMX")  || env_flag_on("XE_XEFITQ_NO_VERIFY_XMX");
+    f.no_batch_xmx   = env_flag_on("XE_KROQ_NO_BATCH_XMX")   || env_flag_on("XE_XEFITQ_NO_BATCH_XMX");
     f.prefill_fp16   = env_flag_on("XE_KROQ_PREFILL_FP16")   || env_flag_on("XE_XEFITQ_PREFILL_FP16");
     f.lora_no_double = env_flag_on("XE_KROQ_LORA_NO_DOUBLE") || env_flag_on("XE_XEFITQ_LORA_NO_DOUBLE");
     return f;
