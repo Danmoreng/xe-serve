@@ -234,7 +234,10 @@ inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& i
     bool has_explicit_lm_head = false;
     if (is_kroq) {
         for (const auto& t : infos) {
-            if (t.name.compare(0, 8, "lm_head.") == 0) has_explicit_lm_head = true;
+            if (t.name.compare(0, 8, "lm_head.") == 0 || t.name.compare(0, 7, "output.") == 0 ||
+                t.name.compare(0, 5, "head.") == 0) {
+                has_explicit_lm_head = true;
+            }
             if (pp_census_ends_with(t.name, ".inv_perm")) saw_zipf_inv_perm = true;
         }
     }
@@ -255,13 +258,15 @@ inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& i
         // lm_head runs as per-row INT8 by default for dense checkpoints; EXL3/KroQ keep compressed layout.
         if (!is_exl3 && !is_kroq && t.name == "lm_head.weight") {
             c.back_extra += t.nbytes / (bf16_lm_head ? 1 : 2);
-        } else if (t.name.compare(0, 8, "lm_head.") == 0) {
+        } else if (t.name.compare(0, 8, "lm_head.") == 0 ||
+                   (is_kroq && (t.name.compare(0, 7, "output.") == 0 || t.name.compare(0, 5, "head.") == 0))) {
             c.back_extra += bytes;
             if (is_kroq && !saw_zipf_inv_perm && pp_census_ends_with(t.name, ".row_scale")) {
                 c.back_extra += pp_census_align64(t.nbytes * 2ULL); // host-built uint32 inv_perm [V]
             }
         } else if (is_kroq && !has_explicit_lm_head &&
-                   (t.name.find("embed_tokens.") != std::string::npos) &&
+                   (t.name.find("embed_tokens.") != std::string::npos ||
+                    t.name.find("tok_embeddings.") != std::string::npos) &&
                    (t.name.find("zipf") != std::string::npos || t.name.find(".krz1.") != std::string::npos ||
                     t.name.find(".xez4.") != std::string::npos)) {
             c.back_extra += bytes;

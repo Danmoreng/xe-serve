@@ -88,6 +88,7 @@
 #include "env_num.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_moe_kv_lend.hpp"
+#include "xefitq_v4_multigpu_plan.hpp"
 #include "qwen4_nvme_prefix_cache.hpp"
 #include "qwen4_nvme_idle_persist.hpp"
 #include "host_prefix_nvme.hpp"
@@ -13229,8 +13230,46 @@ static int run_main(int argc, char** original_argv) {
         selected = std::move(glm_selected);
     }
 
+    auto log_pp_auto_plan = [&](const std::vector<int>& candidate_ids, const xe2::PPPlan& plan,
+                                xe2::PPCacheMode mode, const char* fmt_tag, const char* cache_note) {
+        auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
+        std::string gpus, stages;
+        for (size_t i = 0; i < candidate_ids.size(); ++i) {
+            const auto& d = topology_devices[(size_t)candidate_ids[i]];
+            gpus += (i ? ", " : "") + std::to_string(candidate_ids[i]) + ":" + g(stage_fit_vram(d.topo.vram_bytes)) + " GiB " + d.arch_tag;
+        }
+        for (int k = 0; k < plan.pp(); ++k)
+            stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
+                      std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
+        const char* experts = cache_note ? cache_note
+                            : plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
+                                                                             : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
+                                             : "experts: resident in VRAM";
+        std::fprintf(stderr, "[xe-serve] topology (--pp auto%s): %zu GPU%s [%s] -> pp=%d | %s | %s\n",
+                     fmt_tag ? fmt_tag : "", candidate_ids.size(), candidate_ids.size() == 1 ? "" : "s",
+                     gpus.c_str(), plan.pp(), stages.c_str(), experts);
+    };
+
+    const bool dir_is_kroq = xe2::hwpolicy::dir_has_kroq_safetensors_header(model_dir);
     if (pp_auto && !qwen4_moe_type && !moe_pp_family && !muse_glimmer_type) {
-        std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+        if (dir_is_kroq) {
+            try {
+                bool is_kroq = false;
+                const xe2::PPCensus kc = xe2::kroq_pp_census_dir(model_dir, &is_kroq);
+                if (is_kroq && !kc.layer_bytes.empty()) {
+                    std::fprintf(stderr,
+                                 "[xe-serve] --pp auto (format=kroq, exact census=%.2f GiB): model_type=%s runs on one GPU "
+                                 "(pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n",
+                                 (double)kc.resident_total() / 1073741824.0, model_type.c_str());
+                } else {
+                    std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+                }
+            } catch (...) {
+                std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+        }
         pp_auto = false;
         pp_size = 1;
         selected = explicit_topology_ids.empty() ? choose_topology(1, false) : std::vector<int>{explicit_topology_ids.front()};
@@ -13252,20 +13291,28 @@ static int run_main(int argc, char** original_argv) {
         if (pp_size > 1 && !hy41_type) {
             pp_split_arg = xe2::topology_ids(std::vector<int>(plan.bounds.begin() + 1, plan.bounds.end() - 1));
         }
-        auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
-        std::string gpus, stages;
-        for (size_t i = 0; i < candidate_ids.size(); ++i) {
-            const auto& d = topology_devices[(size_t)candidate_ids[i]];
-            gpus += (i ? ", " : "") + std::to_string(candidate_ids[i]) + ":" + g(stage_fit_vram(d.topo.vram_bytes)) + " GiB " + d.arch_tag;
+        log_pp_auto_plan(candidate_ids, plan, mode, dir_is_kroq ? ", format=kroq" : "", nullptr);
+    } else if (pp_auto && dir_is_kroq && (muse_glimmer_type || nemochonk_type)) {
+        bool is_kroq = false;
+        const xe2::PPCensus kc = xe2::kroq_pp_census_dir(model_dir, &is_kroq);
+        if (is_kroq && !kc.layer_bytes.empty()) {
+            std::vector<xe2::PPDevice> cand;
+            cand.reserve(selected.size());
+            for (int id : selected) {
+                const auto& d = topology_devices[(size_t)id];
+                cand.push_back({id, stage_fit_vram(d.topo.vram_bytes), d.topo.bandwidth_gbps});
+            }
+            const std::vector<int> candidate_ids = selected;
+            const xe2::PPCacheMode mode = muse_glimmer_type ? xe2::PPCacheMode::Off : xe2::PPCacheMode::Auto;
+            const xe2::PPPlan plan = xe2::pp_auto_plan(kc, cand, mode);
+            pp_size = plan.pp();
+            pp_auto = false;
+            pp_set = true;
+            selected = plan.devices;
+            const char* note = muse_glimmer_type ? "dense: resident in VRAM"
+                             : plan.moe_cache ? "experts: streamed via engine tiering" : "experts: resident in VRAM";
+            log_pp_auto_plan(candidate_ids, plan, mode, ", format=kroq", note);
         }
-        for (int k = 0; k < plan.pp(); ++k)
-            stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
-                      std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
-        const char* experts = plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
-                                                                             : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
-                                             : "experts: resident in VRAM";
-        std::fprintf(stderr, "[xe-serve] topology (--pp auto): %zu GPU%s [%s] -> pp=%d | %s | %s\n", candidate_ids.size(), candidate_ids.size() == 1 ? "" : "s",
-                     gpus.c_str(), pp_size, stages.c_str(), experts);
     }
     if (selected.empty()) throw std::runtime_error("Fail-closed: GPU topology selection produced no device");
     device_idx = selected.front();
@@ -13785,7 +13832,7 @@ static int run_main(int argc, char** original_argv) {
         if (tp_size > 1 || ep_size > 1) {
             po.pp = 1;
         } else {
-            if (pp_auto || implicit_moe_pp) po.pp = 0;
+            if ((pp_auto || implicit_moe_pp) && !pp_set) po.pp = 0;
             else po.pp = pp_size;
         }
         po.devices = selected;

@@ -21,6 +21,7 @@
 #include "xefitq_v4_format.hpp"
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_lora.hpp"
+#include "xefitq_v4_multigpu_plan.hpp"
 #include "xefitq_v4_zipf_lmhead.hpp"
 
 #include <algorithm>
@@ -9600,29 +9601,50 @@ MuseGlimmerPipeline::MuseGlimmerPipeline(const std::string& model_dir, const Mus
 
     // General N-stage --pp auto / --pp 1..8+ across available GPUs
     int n_stages = opt_.pp;
+    std::vector<int> kroq_auto_cuts;
     if (n_stages <= 0) {
-        // Estimate total weight + KV bytes and choose minimum stages that fit comfortably across available GPUs.
-        const double bpw = is_xefitq ? 0.54 : ((cfg.quant_format == MuseQuantFormat::BF16) ? 2.0 : 0.54);
-        const uint64_t layer_params =
-            (uint64_t)cfg.hidden_size * ((uint64_t)cfg.num_attention_heads * (uint64_t)cfg.head_dim * 3ULL +
-                                         (uint64_t)cfg.num_key_value_heads * (uint64_t)cfg.head_dim * 2ULL +
-                                         (uint64_t)cfg.intermediate_size * 3ULL);
-        const uint64_t total_w = (uint64_t)((double)(layer_params * (uint64_t)cfg.num_hidden_layers +
-                                                     2ULL * (uint64_t)cfg.vocab_size * (uint64_t)cfg.hidden_size) * bpw) +
-                                 (opt_.model.dflash_dir.empty() ? 0ULL : (2ULL << 30));
         auto probed = L0Runtime::probe_devices();
-        uint64_t min_vram = UINT64_MAX;
-        for (int d_id : devs) {
-            if (d_id >= 0 && d_id < (int)probed.size() && probed[(size_t)d_id].vram_bytes > 0) {
-                min_vram = std::min(min_vram, probed[(size_t)d_id].vram_bytes);
-            }
+        bool is_kroq_census = false;
+        PPCensus kc;
+        if (is_xefitq) {
+            try { kc = kroq_pp_census_dir(model_dir, &is_kroq_census); } catch (...) { is_kroq_census = false; }
         }
-        const uint64_t usable = (min_vram != UINT64_MAX && min_vram > (3ULL << 30))
-                                    ? ((min_vram - (2ULL << 30)) * 88ULL / 100ULL)
-                                    : (12ULL << 30);
-        const uint64_t needed = (total_w + usable - 1ULL) / std::max<uint64_t>(1ULL, usable);
-        n_stages = (int)std::min<uint64_t>(std::max<uint64_t>(1ULL, needed),
-                                           (uint64_t)std::min((int)devs.size(), cfg.num_hidden_layers));
+        if (is_kroq_census && (int)kc.layer_bytes.size() == cfg.num_hidden_layers) {
+            if (!opt_.model.dflash_dir.empty()) kc.back_extra += (2ULL << 30);
+            std::vector<PPDevice> cand;
+            cand.reserve(devs.size());
+            for (int d_id : devs) {
+                const uint64_t vb = (d_id >= 0 && d_id < (int)probed.size() && probed[(size_t)d_id].vram_bytes > 0)
+                    ? probed[(size_t)d_id].vram_bytes : (16ULL << 30);
+                cand.push_back({d_id, vb, 0});
+            }
+            const PPPlan plan = pp_auto_plan(kc, cand, PPCacheMode::Off);
+            n_stages = plan.pp();
+            devs = plan.devices;
+            kroq_auto_cuts = plan.bounds;
+        } else {
+            // Estimate total weight + KV bytes and choose minimum stages that fit comfortably across available GPUs.
+            const double bpw = (cfg.quant_format == MuseQuantFormat::BF16) ? 2.0 : 0.54;
+            const uint64_t layer_params =
+                (uint64_t)cfg.hidden_size * ((uint64_t)cfg.num_attention_heads * (uint64_t)cfg.head_dim * 3ULL +
+                                             (uint64_t)cfg.num_key_value_heads * (uint64_t)cfg.head_dim * 2ULL +
+                                             (uint64_t)cfg.intermediate_size * 3ULL);
+            const uint64_t total_w = (uint64_t)((double)(layer_params * (uint64_t)cfg.num_hidden_layers +
+                                                         2ULL * (uint64_t)cfg.vocab_size * (uint64_t)cfg.hidden_size) * bpw) +
+                                     (opt_.model.dflash_dir.empty() ? 0ULL : (2ULL << 30));
+            uint64_t min_vram = UINT64_MAX;
+            for (int d_id : devs) {
+                if (d_id >= 0 && d_id < (int)probed.size() && probed[(size_t)d_id].vram_bytes > 0) {
+                    min_vram = std::min(min_vram, probed[(size_t)d_id].vram_bytes);
+                }
+            }
+            const uint64_t usable = (min_vram != UINT64_MAX && min_vram > (3ULL << 30))
+                                        ? ((min_vram - (2ULL << 30)) * 88ULL / 100ULL)
+                                        : (12ULL << 30);
+            const uint64_t needed = (total_w + usable - 1ULL) / std::max<uint64_t>(1ULL, usable);
+            n_stages = (int)std::min<uint64_t>(std::max<uint64_t>(1ULL, needed),
+                                               (uint64_t)std::min((int)devs.size(), cfg.num_hidden_layers));
+        }
     }
     n_stages = std::max(1, std::min(n_stages, (int)std::min((int)devs.size(), cfg.num_hidden_layers)));
 
@@ -9633,11 +9655,14 @@ MuseGlimmerPipeline::MuseGlimmerPipeline(const std::string& model_dir, const Mus
         if (opt_.force_spirv) runtimes_.back()->force_spirv_ = true;
     }
 
-    // Balance 52 layers across N stages (reserving slightly fewer layers on last stage for lm_head + DFlash-2)
-    std::vector<int> cuts(1, 0);
-    if (n_stages == 1) {
-        cuts.push_back(cfg.num_hidden_layers);
+    // Balance decoder layers across N stages (reserving slightly fewer layers on last stage for lm_head + DFlash-2)
+    std::vector<int> cuts;
+    if ((int)kroq_auto_cuts.size() == n_stages + 1) {
+        cuts = std::move(kroq_auto_cuts);
+    } else if (n_stages == 1) {
+        cuts = {0, cfg.num_hidden_layers};
     } else {
+        cuts.assign(1, 0);
         const int tail_penalty = opt_.model.dflash_dir.empty() ? 3 : 8;
         const int head_penalty = 2;
         const int total_cost = cfg.num_hidden_layers + head_penalty + tail_penalty;

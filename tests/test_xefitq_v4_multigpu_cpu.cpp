@@ -403,6 +403,183 @@ static void test_pp_microbatch_wave_dispatch() {
     CHECK(aborted_wave == 2, "microbatch wave aborted at wave 2");
 }
 
+static void write_synth_safetensors(const std::filesystem::path& path, const std::string& header_json,
+                                    uint64_t data_bytes = 0) {
+    const uint64_t hn = header_json.size();
+    unsigned char le[8]{};
+    for (int i = 0; i < 8; ++i) le[i] = static_cast<unsigned char>((hn >> (i * 8)) & 0xFFu);
+    {
+        std::ofstream sf(path, std::ios::binary);
+        sf.write(reinterpret_cast<const char*>(le), 8);
+        sf.write(header_json.data(), static_cast<std::streamsize>(header_json.size()));
+    }
+    if (data_bytes > 0) {
+        std::filesystem::resize_file(path, 8 + hn + data_bytes);
+    }
+}
+
+static std::string read_text_file(const std::string& path) {
+    std::ifstream f(path);
+    std::string out((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return out;
+}
+
+static void test_ep4_config_and_2rank_collective_guards() {
+    const std::string ds = read_text_file("src/deepseek_v41_model.cpp");
+    CHECK(!ds.empty(), "read src/deepseek_v41_model.cpp");
+    CHECK(ds.find("if (ep_size_ != 1 && ep_size_ != 2 && ep_size_ != 4)") != std::string::npos,
+          "DSV41 lifts EP config guard to {1, 2, 4}");
+    CHECK(ds.find("deepseek_v41 runtime P2P EP alloc currently supports ep_size=2 only") != std::string::npos,
+          "DSV41 setup_ep_alloc guards ep_size!=2");
+    CHECK(ds.find("deepseek_v41 runtime P2P EP link currently supports ep_size=2 only") != std::string::npos,
+          "DSV41 link_ep_peers guards ep_size!=2");
+    CHECK(ds.find("deepseek_v41 runtime P2P EP AllReduce currently supports ep_size=2 only") != std::string::npos,
+          "DSV41 ep_allreduce_routed guards ep_size!=2");
+    CHECK(ds.find("pp_census_is_kroq_meta_only(name)") != std::string::npos,
+          "DSV41 PP census drops KroQ host-only metadata");
+
+    const std::string gm = read_text_file("src/glm5_next_engine.cpp");
+    CHECK(!gm.empty(), "read src/glm5_next_engine.cpp");
+    CHECK(gm.find("if (ep_size_ != 1 && ep_size_ != 2 && ep_size_ != 4)") != std::string::npos,
+          "GLM5 lifts EP config guard to {1, 2, 4}");
+    CHECK(gm.find("glm5_next runtime P2P EP alloc currently supports ep_size=2 only") != std::string::npos,
+          "GLM5 setup_ep_alloc guards ep_size!=2");
+    CHECK(gm.find("glm5_next runtime P2P EP link currently supports ep_size=2 only") != std::string::npos,
+          "GLM5 link_ep_peers guards ep_size!=2");
+    CHECK(gm.find("glm5_next runtime P2P EP AllReduce currently supports ep_size=2 only") != std::string::npos,
+          "GLM5 ep_allreduce_routed guards ep_size!=2");
+}
+
+static void test_kroq_pp_auto_census_all_families() {
+    auto gib = [](double g) { return static_cast<uint64_t>(g * 1073741824.0); };
+    // 1. dir_has_kroq_safetensors_header matches all canonical & legacy KroQ/Zipf suffixes.
+    for (const char* suffix : {".kroq_v1.header", ".kroq.header", ".kroq_v1_zipf.header",
+                               ".kroq_zipf.header", ".kroq.zipf.header", ".krz1.header",
+                               ".xefitq_v4p1.header", ".xefitq_v4.header", ".xefitq.header",
+                               ".xefitq_v4p1_zipf.header", ".xefitq_zipf.header", ".xez4.header"}) {
+        const auto td = std::filesystem::temp_directory_path() / "xe_test_kroq_suffix_cpu";
+        std::filesystem::remove_all(td);
+        std::filesystem::create_directories(td);
+        write_synth_safetensors(td / "model.safetensors",
+            std::string("{\"model.layers.0.q_proj") + suffix + "\":{\"dtype\":\"U32\",\"shape\":[12],\"data_offsets\":[0,48]}}");
+        CHECK(hwpolicy::dir_has_kroq_safetensors_header(td.string()), "detects suffix %s", suffix);
+        std::filesystem::remove_all(td);
+    }
+
+    // 2. Real temp safetensors dirs for Qwen4-35B, Muse-30B, NemoChonk-95B, Llama, Gemma.
+    struct FamilyCase {
+        const char* name;
+        const char* layer_pfx;
+        const char* head_key; // explicit head or tied embed_tokens/tok_embeddings
+        bool has_experts;
+        uint64_t stream_bytes;
+    };
+    const FamilyCase cases[] = {
+        {"qwen4_35b",    "model.language_model.layers.", "model.language_model.embed_tokens", true,  1048576ULL},
+        {"muse_30b",     "model.layers.",                "lm_head",                           false, 2097152ULL},
+        {"nemochonk_95b","layers.",                      "tok_embeddings",                    true,  1048576ULL},
+        {"llama",        "model.layers.",                "model.embed_tokens",                false, 524288ULL},
+        {"gemma",        "model.language_model.layers.", "model.language_model.embed_tokens", false, 524288ULL},
+    };
+    for (const auto& fc : cases) {
+        const auto td = std::filesystem::temp_directory_path() / (std::string("xe_test_kroq_census_") + fc.name);
+        std::filesystem::remove_all(td);
+        std::filesystem::create_directories(td);
+        std::string hdr = "{";
+        uint64_t off = 0;
+        auto add = [&](const std::string& k, const char* dt, const std::string& sh, uint64_t nb) {
+            if (hdr.size() > 1) hdr += ",";
+            hdr += "\"" + k + "\":{\"dtype\":\"" + dt + "\",\"shape\":" + sh + ",\"data_offsets\":[" +
+                   std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+            off += nb;
+        };
+        const uint64_t expert_bytes = 524288ULL;
+        for (int l = 0; l < 4; ++l) {
+            const std::string lp = std::string(fc.layer_pfx) + std::to_string(l);
+            add(lp + ".self_attn.q_proj.kroq_v1.header",   "U32", "[12]", 48ULL);
+            add(lp + ".self_attn.q_proj.kroq_v1.stream",   "U16", "[" + std::to_string(fc.stream_bytes / 2) + "]", fc.stream_bytes);
+            add(lp + ".self_attn.q_proj.kroq_v1.suh_bit1", "U8",  "[256]", 256ULL);   // expands 16x -> 4096 B
+            add(lp + ".self_attn.q_proj.kroq_v1.svh",      "F16", "[2048]", 4096ULL);
+            add(lp + ".self_attn.q_proj.kroq_v1.s_row",    "F32", "[2048]", 8192ULL); // folded -> 0 B
+            add(lp + ".self_attn.q_proj.kroq_v1.g_scale",  "F32", "[1]", 4ULL);       // folded -> 0 B
+            if (fc.has_experts) {
+                add(lp + ".experts.0.w1.kroq_v1.header", "U32", "[12]", 48ULL);
+                add(lp + ".experts.0.w1.kroq_v1.stream", "U16", "[" + std::to_string(expert_bytes / 2) + "]", expert_bytes);
+            }
+        }
+        const std::string hk = std::string(fc.head_key) + ".kroq_v1_zipf";
+        add(hk + ".header",      "U32", "[12]", 48ULL);
+        add(hk + ".payload_all", "U16", "[524288]", 1048576ULL);
+        add(hk + ".row_scale",   "F16", "[1024]", 2048ULL);
+        add(hk + ".suh_bit1",    "U8",  "[256]", 256ULL);
+        hdr += "}";
+        write_synth_safetensors(td / "model.safetensors", hdr, off);
+
+        bool is_kroq = false;
+        const PPCensus c = kroq_pp_census_dir(td.string(), &is_kroq);
+        CHECK(is_kroq, "%s detected as KroQ by kroq_pp_census_dir", fc.name);
+        CHECK(c.layer_bytes.size() == 4u, "%s finds 4 layers", fc.name);
+        const uint64_t exp_layer = fc.stream_bytes + 4096ULL + 4096ULL + (fc.has_experts ? expert_bytes : 0ULL);
+        CHECK(c.layer_bytes[0] == exp_layer, "%s layer 0 exact KroQ bytes (%llu vs %llu)",
+              fc.name, (unsigned long long)c.layer_bytes[0], (unsigned long long)exp_layer);
+        CHECK(c.expert_bytes[0] == (fc.has_experts ? expert_bytes : 0ULL), "%s expert bytes exact", fc.name);
+        const uint64_t exp_back = 1048576ULL + 2048ULL + 256ULL + 4096ULL; // + host inv_perm
+        CHECK(c.back_extra == exp_back, "%s Zipf back_extra exact (%llu vs %llu)",
+              fc.name, (unsigned long long)c.back_extra, (unsigned long long)exp_back);
+        const PPPlan plan = pp_auto_plan(c, {{0, gib(32.0), 608}, {1, gib(32.0), 608}},
+                                         fc.has_experts ? PPCacheMode::Auto : PPCacheMode::Off);
+        CHECK(plan.resident && plan.pp() == 1, "%s feeds pp_auto_plan cleanly", fc.name);
+        std::filesystem::remove_all(td);
+    }
+
+    // 3. NemoChonk explicit output.* head also routes to back_extra and suppresses tied tok_embeddings.
+    {
+        const auto td = std::filesystem::temp_directory_path() / "xe_test_kroq_census_nc_explicit_out";
+        std::filesystem::remove_all(td);
+        std::filesystem::create_directories(td);
+        const std::string hdr =
+            R"({"layers.0.attention.wq.kroq_v1.header":{"dtype":"U32","shape":[12],"data_offsets":[0,48]},)"
+            R"("layers.0.attention.wq.kroq_v1.stream":{"dtype":"U16","shape":[32768],"data_offsets":[48,65584]},)"
+            R"("output.kroq_v1_zipf.header":{"dtype":"U32","shape":[12],"data_offsets":[65584,65632]},)"
+            R"("output.kroq_v1_zipf.payload_all":{"dtype":"U16","shape":[65536],"data_offsets":[65632,196704]},)"
+            R"("tok_embeddings.kroq_v1_zipf.header":{"dtype":"U32","shape":[12],"data_offsets":[196704,196752]},)"
+            R"("tok_embeddings.kroq_v1_zipf.payload_all":{"dtype":"U16","shape":[65536],"data_offsets":[196752,327824]}})";
+        write_synth_safetensors(td / "model.safetensors", hdr, 327824ULL);
+        bool is_kroq = false;
+        const PPCensus c = kroq_pp_census_dir(td.string(), &is_kroq);
+        CHECK(is_kroq && c.layer_bytes.size() == 1u && c.back_extra == 131072ULL,
+              "NemoChonk explicit output.* suppresses double-counting tok_embeddings");
+        std::filesystem::remove_all(td);
+    }
+
+    // 4. Non-KroQ directory returns is_kroq=false cleanly.
+    {
+        const auto td = std::filesystem::temp_directory_path() / "xe_test_non_kroq_census";
+        std::filesystem::remove_all(td);
+        std::filesystem::create_directories(td);
+        write_synth_safetensors(td / "model.safetensors",
+            R"({"model.layers.0.self_attn.q_proj.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[0,8192]}})",
+            8192ULL);
+        bool is_kroq = true;
+        const PPCensus c = kroq_pp_census_dir(td.string(), &is_kroq);
+        CHECK(!is_kroq && c.layer_bytes.empty(), "BF16 dir returns is_kroq=false");
+        std::filesystem::remove_all(td);
+    }
+
+    // 5. Wiring checks in main.cpp, muse_glimmer_model.cpp, nemochonk_model.cpp.
+    const std::string maincpp = read_text_file("src/main.cpp");
+    CHECK(maincpp.find("xe2::kroq_pp_census_dir(model_dir, &is_kroq)") != std::string::npos,
+          "main.cpp invokes kroq_pp_census_dir for --pp auto");
+    CHECK(maincpp.find("dir_is_kroq && (muse_glimmer_type || nemochonk_type)") != std::string::npos,
+          "main.cpp plans KroQ --pp auto for Muse and NemoChonk");
+    CHECK(maincpp.find("format=kroq, exact census=") != std::string::npos,
+          "main.cpp logs exact KroQ census on single-GPU families");
+    CHECK(read_text_file("src/muse_glimmer_model.cpp").find("kroq_pp_census_dir(model_dir, &is_kroq_census)") != std::string::npos,
+          "MuseGlimmerPipeline auto PP uses exact KroQ census");
+    CHECK(read_text_file("src/nemochonk_model.cpp").find("kroq_pp_census_dir(model_dir, &is_kroq_census)") != std::string::npos,
+          "NemoChonkPipeline auto PP uses exact KroQ census");
+}
+
 int main() {
     test_kroq_byte_estimator_and_census();
     test_pp_auto_heterogeneous_and_homogeneous();
@@ -410,6 +587,8 @@ int main() {
     test_pp_microbatch_schedules();
     test_pp_microbatch_wave_dispatch();
     test_doctor_kroq_detection();
+    test_ep4_config_and_2rank_collective_guards();
+    test_kroq_pp_auto_census_all_families();
     if (g_failed != 0) {
         std::printf("FAILED: %d / %d checks\n", g_failed, g_checks);
         return 1;

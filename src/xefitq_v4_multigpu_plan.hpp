@@ -156,6 +156,31 @@ inline PPCensus build_kroq_pp_census(const KroqModelGeometry& g, uint32_t kv_seq
     return c;
 }
 
+inline PPCensus kroq_pp_census_from_store(const SafetensorsStore& store, bool* out_is_kroq = nullptr) {
+    std::vector<PPCensusTensor> infos;
+    infos.reserve(store.num_tensors());
+    bool is_kroq = false;
+    for (const auto& kv : store.tensors()) {
+        if (!is_kroq && (pp_census_is_kroq_header(kv.first) || pp_census_is_kroq_zipf_header(kv.first))) {
+            is_kroq = true;
+        }
+        std::vector<uint64_t> shape;
+        shape.reserve(kv.second.shape.size());
+        for (int64_t d : kv.second.shape) shape.push_back(static_cast<uint64_t>(d));
+        infos.push_back({kv.first, kv.second.nbytes, std::move(shape)});
+    }
+    if (out_is_kroq) *out_is_kroq = is_kroq;
+    if (!is_kroq) return {};
+    return pp_census_from_tensor_infos(infos, /*is_exl3=*/false, /*exl3_dense_i8=*/false, /*bf16_lm_head=*/false);
+}
+
+inline PPCensus kroq_pp_census_dir(const std::string& model_dir, bool* out_is_kroq = nullptr) {
+    if (out_is_kroq) *out_is_kroq = false;
+    SafetensorsStore store;
+    store.open_dir(model_dir);
+    return kroq_pp_census_from_store(store, out_is_kroq);
+}
+
 struct KroqPPAutoResult {
     PPPlan plan{};
     std::vector<uint64_t> stage_linear_bytes, stage_moe_bytes, stage_kv_bytes, stage_zipf_bytes, stage_scratch_bytes;

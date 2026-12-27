@@ -16,6 +16,7 @@
 #include "xefitq_v4_moe_dispatch.hpp"
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_moe_slab.hpp"
+#include "xefitq_v4_multigpu_plan.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10095,24 +10096,42 @@ NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoCho
 
     // Pipeline-parallel (--pp 1, --pp 2, --pp 4, --pp 8, or --pp auto across ALL available GPUs!)
     int n_stages = opt_.pp;
+    std::vector<int> kroq_auto_cuts;
     if (n_stages <= 0) {
-        // Auto: size stage count across 1..N GPUs (2x, 4x, 8x...) to maximize VRAM expert residency!
-        const uint64_t one_exp_b = (uint64_t)cfg.expert_hidden_dim * (uint64_t)cfg.expert_latent_dim * 17ULL / 16ULL;
-        const uint64_t total_exp_b = (uint64_t)(cfg.num_moe_layers + (cfg.has_mtp && !opt_.model.mtp_disable ? 1 : 0))
-                                   * (uint64_t)cfg.num_experts * one_exp_b;
-        const uint64_t dense_est_b = (cfg.dim >= 4096) ? (14ULL << 30) : (8ULL << 30);
         auto probed = L0Runtime::probe_devices();
-        uint64_t min_vram = UINT64_MAX;
-        for (int d_id : devs) {
-            if (d_id >= 0 && d_id < (int)probed.size() && probed[(size_t)d_id].vram_bytes > 0) {
-                min_vram = std::min(min_vram, probed[(size_t)d_id].vram_bytes);
+        bool is_kroq_census = false;
+        PPCensus kc;
+        try { kc = kroq_pp_census_dir(model_dir, &is_kroq_census); } catch (...) { is_kroq_census = false; }
+        if (is_kroq_census && (int)kc.layer_bytes.size() == cfg.num_blocks()) {
+            std::vector<PPDevice> cand;
+            cand.reserve(devs.size());
+            for (int d_id : devs) {
+                const uint64_t vb = (d_id >= 0 && d_id < (int)probed.size() && probed[(size_t)d_id].vram_bytes > 0)
+                    ? probed[(size_t)d_id].vram_bytes : (24ULL << 30);
+                cand.push_back({d_id, vb, 0});
             }
+            const PPPlan plan = pp_auto_plan(kc, cand, PPCacheMode::Auto);
+            n_stages = plan.pp();
+            devs = plan.devices;
+            kroq_auto_cuts = plan.bounds;
+        } else {
+            // Auto: size stage count across 1..N GPUs (2x, 4x, 8x...) to maximize VRAM expert residency!
+            const uint64_t one_exp_b = (uint64_t)cfg.expert_hidden_dim * (uint64_t)cfg.expert_latent_dim * 17ULL / 16ULL;
+            const uint64_t total_exp_b = (uint64_t)(cfg.num_moe_layers + (cfg.has_mtp && !opt_.model.mtp_disable ? 1 : 0))
+                                       * (uint64_t)cfg.num_experts * one_exp_b;
+            const uint64_t dense_est_b = (cfg.dim >= 4096) ? (14ULL << 30) : (8ULL << 30);
+            uint64_t min_vram = UINT64_MAX;
+            for (int d_id : devs) {
+                if (d_id >= 0 && d_id < (int)probed.size() && probed[(size_t)d_id].vram_bytes > 0) {
+                    min_vram = std::min(min_vram, probed[(size_t)d_id].vram_bytes);
+                }
+            }
+            const uint64_t usable_per_gpu = (min_vram != UINT64_MAX && min_vram > (4ULL << 30))
+                                                ? ((min_vram - (3ULL << 30)) * 90ULL / 100ULL) : (24ULL << 30);
+            const uint64_t needed = (total_exp_b + dense_est_b + usable_per_gpu - 1ULL) / std::max<uint64_t>(1ULL, usable_per_gpu);
+            n_stages = (int)std::min<uint64_t>(std::max<uint64_t>(1ULL, needed),
+                                               (uint64_t)std::min((int)devs.size(), cfg.num_blocks()));
         }
-        const uint64_t usable_per_gpu = (min_vram != UINT64_MAX && min_vram > (4ULL << 30))
-                                            ? ((min_vram - (3ULL << 30)) * 90ULL / 100ULL) : (24ULL << 30);
-        const uint64_t needed = (total_exp_b + dense_est_b + usable_per_gpu - 1ULL) / std::max<uint64_t>(1ULL, usable_per_gpu);
-        n_stages = (int)std::min<uint64_t>(std::max<uint64_t>(1ULL, needed),
-                                           (uint64_t)std::min((int)devs.size(), cfg.num_blocks()));
     }
     n_stages = std::min(n_stages, (int)devs.size());
     if (n_stages < 1) n_stages = 1;
@@ -10125,10 +10144,13 @@ NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoCho
     }
 
     // Balance blocks across stages by MoE layer count (+2 weight penalty on last stage for lm_head + MTP)
-    std::vector<int> cuts(1, 0);
-    if (n_stages == 1) {
-        cuts.push_back(cfg.num_blocks());
+    std::vector<int> cuts;
+    if ((int)kroq_auto_cuts.size() == n_stages + 1) {
+        cuts = std::move(kroq_auto_cuts);
+    } else if (n_stages == 1) {
+        cuts = {0, cfg.num_blocks()};
     } else {
+        cuts.assign(1, 0);
         int total_cost = 0;
         std::vector<int> blk_cost((size_t)cfg.num_blocks(), 1);
         for (int i = 0; i < cfg.num_blocks(); ++i) {

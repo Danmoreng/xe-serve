@@ -1142,8 +1142,8 @@ struct Glm5NextModel::Impl {
         ep_size_ = opt.ep_size;
         ep_rank_ = opt.ep_rank;
         ep_peer_ = opt.ep_peer;
-        if (ep_size_ != 1 && ep_size_ != 2) {
-            throw std::runtime_error("Fail-closed: glm5_next --ep must be 1 or 2 (got " + std::to_string(ep_size_) + ")");
+        if (ep_size_ != 1 && ep_size_ != 2 && ep_size_ != 4) {
+            throw std::runtime_error("Fail-closed: glm5_next --ep must be 1, 2, or 4 (got " + std::to_string(ep_size_) + ")");
         }
         if (ep_size_ > 1) {
             if (ep_rank_ < 0 || ep_rank_ >= ep_size_) {
@@ -1151,18 +1151,21 @@ struct Glm5NextModel::Impl {
                                          std::to_string(ep_size_) + ")");
             }
             if (cfg.routed_experts < ep_size_) {
-                throw std::runtime_error("Fail-closed: glm5_next --ep 2 needs at least 2 routed experts per layer");
+                throw std::runtime_error("Fail-closed: glm5_next --ep " + std::to_string(ep_size_) +
+                                         " needs at least " + std::to_string(ep_size_) + " routed experts per layer");
             }
             if (cfg.hidden % 256 != 0) {
-                throw std::runtime_error("Fail-closed: glm5_next --ep 2 needs hidden_size divisible by 256 (got " +
-                                         std::to_string(cfg.hidden) + ")");
+                throw std::runtime_error("Fail-closed: glm5_next --ep " + std::to_string(ep_size_) +
+                                         " needs hidden_size divisible by 256 (got " + std::to_string(cfg.hidden) + ")");
             }
             if (lb != 0 || le != cfg.layers) {
-                throw std::runtime_error("Fail-closed: glm5_next --ep 2 runs the full layer stack on every rank (got layers [" +
+                throw std::runtime_error("Fail-closed: glm5_next --ep " + std::to_string(ep_size_) +
+                                         " runs the full layer stack on every rank (got layers [" +
                                          std::to_string(lb) + ", " + std::to_string(le) + "))");
             }
             if (!ep_peer_) {
-                throw std::runtime_error("Fail-closed: glm5_next --ep 2 requires the pipeline peer coordinator");
+                throw std::runtime_error("Fail-closed: glm5_next --ep " + std::to_string(ep_size_) +
+                                         " requires the pipeline peer coordinator");
             }
         }
         const char* env_s = std::getenv("XE_GLM5_STATS");
@@ -1676,6 +1679,10 @@ struct Glm5NextModel::Impl {
     // ------------------------------------------------------------------------------------------------------------
     void setup_ep_alloc() {
         if (ep_size_ <= 1) return;
+        if (ep_size_ != 2) {
+            throw std::runtime_error("Fail-closed: glm5_next runtime P2P EP alloc currently supports ep_size=2 only (got " +
+                                     std::to_string(ep_size_) + "); 4-rank sharding/planning is CPU-validated");
+        }
         if (!ep_peer_) throw std::runtime_error("Fail-closed: glm5_next --ep 2 setup without peer coordinator");
         const int slot_rows = std::max(kDsv41EpSmallMaxRows, kDsv41EpArTileRows);
         ep_slot_elems_ = (size_t)slot_rows * (size_t)cfg.hidden;
@@ -1706,6 +1713,10 @@ struct Glm5NextModel::Impl {
 
     void link_ep_peers() {
         if (ep_size_ <= 1) return;
+        if (ep_size_ != 2) {
+            throw std::runtime_error("Fail-closed: glm5_next runtime P2P EP link currently supports ep_size=2 only (got " +
+                                     std::to_string(ep_size_) + "); 4-rank sharding/planning is CPU-validated");
+        }
         if (!ep_peer_) throw std::runtime_error("Fail-closed: glm5_next --ep 2 link without peer coordinator");
         if (!ep_peer_->p2p) {
             if (!h_ep_host_ || !ep_peer_->rank_host[1 - ep_rank_]) {
@@ -1751,6 +1762,10 @@ struct Glm5NextModel::Impl {
             return;
         }
         if (M <= 0) return;
+        if (ep_size_ != 2) {
+            throw std::runtime_error("Fail-closed: glm5_next runtime P2P EP AllReduce currently supports ep_size=2 only (got " +
+                                     std::to_string(ep_size_) + "); 4-rank sharding/planning is CPU-validated");
+        }
         if (!ep_peer_) throw std::runtime_error("Fail-closed: glm5_next --ep 2 AllReduce without peer coordinator");
         const int H = cfg.hidden;
         if (ep_peer_->p2p) {

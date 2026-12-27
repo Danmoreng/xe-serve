@@ -1565,15 +1565,16 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     ep_size_ = opt_.ep_size;
     ep_rank_ = opt_.ep_rank;
     ep_peer_ = opt_.ep_peer;
-    if (ep_size_ < 1 || ep_size_ > 2) {
-        throw std::runtime_error("Fail-closed: deepseek_v41 --ep must be 1 or 2 (got " + std::to_string(ep_size_) + ")");
+    if (ep_size_ != 1 && ep_size_ != 2 && ep_size_ != 4) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep must be 1, 2, or 4 (got " + std::to_string(ep_size_) + ")");
     }
     if (ep_size_ > 1 && (ep_rank_ < 0 || ep_rank_ >= ep_size_)) {
         throw std::runtime_error("Fail-closed: deepseek_v41 --ep rank out of range (" + std::to_string(ep_rank_) + "/" +
                                  std::to_string(ep_size_) + ")");
     }
     if (ep_size_ > 1 && cfg_.E < ep_size_) {
-        throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 needs at least 2 routed experts per layer");
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep " + std::to_string(ep_size_) +
+                                 " needs at least " + std::to_string(ep_size_) + " routed experts per layer");
     }
     async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", false);
     cold_uring_ = dsv41_parse_cold_uring(std::getenv("XE_DSV41_COLD_URING"));
@@ -1601,7 +1602,8 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     le_ = opt_.layer_end < 0 ? cfg_.n_layers : opt_.layer_end;
     if (lb_ < 0 || le_ > cfg_.n_layers || lb_ >= le_) throw std::runtime_error("deepseek_v41: bad stage layer range");
     if (ep_size_ > 1 && (lb_ != 0 || le_ != cfg_.n_layers)) {
-        throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 runs the full layer stack on every rank (got layers [" +
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep " + std::to_string(ep_size_) +
+                                 " runs the full layer stack on every rank (got layers [" +
                                  std::to_string(lb_) + ", " + std::to_string(le_) + "))");
     }
     if (opt_.slots < 1 || opt_.slots > kMaxSlots) {
@@ -1701,7 +1703,10 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     load_weights();
     if (dry_) { finish_report(); return; }
     if (ep_size_ > 1) {
-        if (!opt_.ep_peer) throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 requires the pipeline peer coordinator");
+        if (!opt_.ep_peer) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 --ep " + std::to_string(ep_size_) +
+                                     " requires the pipeline peer coordinator");
+        }
         setup_ep_alloc();
     }
     build_rope_tables();
@@ -1814,6 +1819,10 @@ int DeepseekV41Model::ep_layer_key(const Layer& y, int e) const {
 }
 
 void DeepseekV41Model::setup_ep_alloc() {
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 runtime P2P EP alloc currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + "); 4-rank sharding/planning is CPU-validated");
+    }
     const int slot_rows = std::max(kDsv41EpSmallMaxRows, kDsv41EpArTileRows);
     ep_slot_elems_ = (size_t)slot_rows * (size_t)cfg_.H;
     ep_recv_bytes_ = 2u * ep_slot_elems_ * sizeof(float);
@@ -1854,6 +1863,10 @@ void DeepseekV41Model::setup_ep_alloc() {
 
 void DeepseekV41Model::link_ep_peers() {
     if (ep_size_ <= 1) return;
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 runtime P2P EP link currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + "); 4-rank sharding/planning is CPU-validated");
+    }
     if (!ep_peer_) throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 link without peer coordinator");
     if (!ep_peer_->p2p) {
         if (!h_ep_host_ || !ep_peer_->rank_host[1 - ep_rank_]) {
@@ -1885,6 +1898,10 @@ void DeepseekV41Model::link_ep_peers() {
 
 void DeepseekV41Model::ep_allreduce_routed(void* acc, int S) {
     if (ep_size_ <= 1 || S <= 0) return;
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 runtime P2P EP AllReduce currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + "); 4-rank sharding/planning is CPU-validated");
+    }
     if (!ep_peer_) throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 AllReduce without peer coordinator");
     const int H = cfg_.H;
     if (ep_peer_->p2p) {
@@ -8738,6 +8755,22 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
     DsPipelinePlanInput in;
     in.layer_bytes.assign((size_t)L, 0);
     in.layer_dense.assign((size_t)L, 0);
+    bool is_kroq_ckpt = false;
+    for (const auto& kv : st.tensors()) {
+        if (pp_census_is_kroq_header(kv.first) || pp_census_is_kroq_zipf_header(kv.first)) {
+            is_kroq_ckpt = true;
+            break;
+        }
+    }
+    auto kroq_tensor_bytes = [&](const std::string& name, uint64_t nbytes) -> uint64_t {
+        if (!is_kroq_ckpt) return nbytes;
+        if (pp_census_is_kroq_meta_only(name)) return 0;
+        const bool is_zipf = (name.find("zipf") != std::string::npos ||
+                              name.find(".krz1.") != std::string::npos ||
+                              name.find(".xez4.") != std::string::npos);
+        if (!is_zipf && pp_census_ends_with(name, ".suh_bit1")) return nbytes * 16ULL;
+        return nbytes;
+    };
     static const std::regex lay(R"(^layers\.(\d+)\.(.*)$)");
     std::smatch m;
     uint64_t engram_rows_bytes = 0;
@@ -8747,8 +8780,9 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         if (l >= L) continue;   // MTP layers are not loaded
         const std::string rest = m[2].str();
         if (rest.rfind("engram.embed.", 0) == 0) { engram_rows_bytes += kv.second.nbytes; continue; }   // stays on disk
-        in.layer_bytes[(size_t)l] += kv.second.nbytes;
-        if (rest.rfind("ffn.experts.", 0) != 0) in.layer_dense[(size_t)l] += kv.second.nbytes;
+        const uint64_t nb = kroq_tensor_bytes(kv.first, kv.second.nbytes);
+        in.layer_bytes[(size_t)l] += nb;
+        if (rest.rfind("ffn.experts.", 0) != 0) in.layer_dense[(size_t)l] += nb;
     }
     (void)engram_rows_bytes;
     const uint64_t T = (uint64_t)opt.model.max_seq_len;

@@ -585,9 +585,14 @@ inline bool dir_has_kroq_safetensors_header(const std::string& dir) {
         if (hdr.find(".kroq_v1.header\"") != std::string::npos ||
             hdr.find(".kroq.header\"") != std::string::npos ||
             hdr.find(".kroq_v1_zipf.header\"") != std::string::npos ||
+            hdr.find(".kroq_zipf.header\"") != std::string::npos ||
+            hdr.find(".kroq.zipf.header\"") != std::string::npos ||
             hdr.find(".krz1.header\"") != std::string::npos ||
             hdr.find(".xefitq_v4p1.header\"") != std::string::npos ||
             hdr.find(".xefitq_v4.header\"") != std::string::npos ||
+            hdr.find(".xefitq.header\"") != std::string::npos ||
+            hdr.find(".xefitq_v4p1_zipf.header\"") != std::string::npos ||
+            hdr.find(".xefitq_zipf.header\"") != std::string::npos ||
             hdr.find(".xez4.header\"") != std::string::npos) return true;
     }
     return false;
