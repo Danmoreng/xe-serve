@@ -463,6 +463,15 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         cn = min(cn, c_seg_end - cj.pos);
                                     }
                                     if (cn <= 0) continue;
+                                    if (model.config().quant_format == MuseQuantFormat::EXL3_MUL1) {
+                                        // Keep this slot's own chunk boundary. Taking only the free rows
+                                        // can change the projection path of both this chunk and its tail.
+                                        int solo = prefill_rows(limit, ram_cache_on ? cj.pos : cj.pos - cj.segment_start,
+                                                                c_seg_end - cj.pos, !decoding.empty());
+                                        if (ram_cache_on && c_next_bp > 0) solo = min(solo, c_next_bp - cj.pos);
+                                        if (cn != solo || !muse_exl3_prefill_compatible(n, cn, packed_rows + cn, model.tp2()))
+                                            continue;
+                                    }
                                     if (!cj.started) {
                                         cj.started = true;
                                         if (cr.on_start) cr.on_start();
