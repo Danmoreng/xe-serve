@@ -405,6 +405,7 @@ SUITES = [
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
     "test_xefitq_v4_batch_xmx_gpu": "needs an Intel GPU and compiled kernel modules (KroQ Sprint K2 batch XMX parity and ABBA microbench)",
+    "test_xefitq_v4_moe_gpu": "needs an Intel GPU and compiled kernel modules (KroQ Sprint K4-A grouped MoE parity and ABBA microbench)",
     "test_muse_rope_gpu": "needs an Intel GPU and compiled kernel modules (Muse RoPE consistency across decode paths)",
     "test_muse_batch_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse multi-slot XMX attention vs single-span Q4 and BF16)",
     "test_muse_q4_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse Q4 global KV attention, CPU reference, M-invariance)",

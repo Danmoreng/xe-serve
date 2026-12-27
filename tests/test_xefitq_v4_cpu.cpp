@@ -2337,6 +2337,96 @@ void test_k1_prefill_humo_planners() {
     verify_plan(2048, 0, 2048, 1024);
 }
 
+static void test_kroq_k4a_moe_dev_meta() {
+    static_assert(sizeof(XeFitqV4MoeExpertDevMeta) == 64u, "XeFitqV4MoeExpertDevMeta must stay 64 bytes");
+    check(sizeof(XeFitqV4MoeExpertDevMeta) == 64u, "XeFitqV4MoeExpertDevMeta ABI size == 64");
+
+    auto make_hdr = [](uint32_t n16, uint16_t mask16, uint16_t state_bits) {
+        XeFitqV4Header h{};
+        h.n16 = n16;
+        h.mask16 = mask16;
+        h.state_bits = state_bits;
+        return h;
+    };
+
+    // Flag packing invariants.
+    {
+        const uint32_t f_b16 = pack_xefitq_v4_moe_proj_flags(
+            make_hdr(32u, 0u, 16u), XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, true);
+        check((f_b16 & kXeFitqMoeFlagIsB18) == 0u, "pack flags b16");
+        check(((f_b16 >> kXeFitqMoeFlagHInShift) & 3u) == 2u, "pack flags h_in");
+        check(((f_b16 >> kXeFitqMoeFlagHOutShift) & 3u) == 2u, "pack flags h_out");
+        check(((f_b16 >> kXeFitqMoeFlagUseSuhShift) & 3u) == 1u, "pack flags use_suh");
+        check((f_b16 & kXeFitqMoeFlagShareGuSuh) != 0u, "pack flags share_gu_suh");
+
+        const uint32_t f_b18 = pack_xefitq_v4_moe_proj_flags(
+            make_hdr(48u, 0u, 18u), XeFitqV4HMode::H16, XeFitqV4HMode::Identity, 0u, false);
+        check((f_b18 & kXeFitqMoeFlagIsB18) != 0u, "pack flags b18");
+        check(((f_b18 >> kXeFitqMoeFlagHInShift) & 3u) == 1u, "pack flags h_in=1");
+        check(((f_b18 >> kXeFitqMoeFlagHOutShift) & 3u) == 0u, "pack flags h_out=0");
+        check(((f_b18 >> kXeFitqMoeFlagUseSuhShift) & 3u) == 0u, "pack flags use_suh=0");
+        check((f_b18 & kXeFitqMoeFlagShareGuSuh) == 0u, "pack flags share_gu_suh=0");
+    }
+
+    // Matching gate/up h_in & use_suh preserves share_gu_suh on gate_flags only.
+    {
+        const auto gh = make_hdr(42u, xefitq_v4_bresenham_mask16(10u), 16u);
+        const auto uh = make_hdr(32u, 0u, 16u);
+        const auto dh = make_hdr(64u, 0u, 18u);
+        const XeFitqV4MoeExpertDevMeta dm = make_xefitq_v4_moe_dev_meta(
+            4096u, 8192u, 12288u, gh, uh, dh,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 0.5f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 0.25f,
+            true);
+        check(dm.gate_off == 4096u && dm.up_off == 8192u && dm.down_off == 12288u, "dev meta offsets");
+        check(dm.gate_n16 == 42u && dm.up_n16 == 32u && dm.down_n16 == 64u, "dev meta n16");
+        check(dm.gate_mask16 == xefitq_v4_bresenham_mask16(10u) && dm.up_mask16 == 0u && dm.down_mask16 == 0u, "dev meta mask16");
+        check((dm.gate_flags & kXeFitqMoeFlagShareGuSuh) != 0u && (dm.up_flags & kXeFitqMoeFlagShareGuSuh) == 0u,
+              "dev meta sets share_gu_suh on gate_flags when gate/up h_in & use_suh match");
+        check((dm.down_flags & kXeFitqMoeFlagIsB18) != 0u, "dev meta marks down B=18");
+        check(dm.gate_g == 0.5f && dm.up_g == 1.0f && dm.down_g == 0.25f, "dev meta scales");
+    }
+
+    // Mismatched gate/up h_in or use_suh clears share_gu_suh.
+    {
+        const auto h = make_hdr(32u, 0u, 16u);
+        const auto dm1 = make_xefitq_v4_moe_dev_meta(
+            0u, 4096u, 8192u, h, h, h,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            XeFitqV4HMode::Identity, XeFitqV4HMode::H128, 1u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            true);
+        const auto dm2 = make_xefitq_v4_moe_dev_meta(
+            0u, 4096u, 8192u, h, h, h,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 0u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            true);
+        check((dm1.gate_flags & kXeFitqMoeFlagShareGuSuh) == 0u,
+              "dev meta clears share_gu_suh on h_in mismatch");
+        check((dm2.gate_flags & kXeFitqMoeFlagShareGuSuh) == 0u,
+              "dev meta clears share_gu_suh on use_suh mismatch");
+    }
+
+    // Fail-closed overflow guard for uint32_t offsets.
+    {
+        const auto h = make_hdr(32u, 0u, 16u);
+        bool threw = false;
+        try {
+            (void)make_xefitq_v4_moe_dev_meta(
+                0u, 0x100000000ULL, 8192u, h, h, h,
+                XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+                XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+                XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+                true);
+        } catch (const std::overflow_error&) {
+            threw = true;
+        }
+        check(threw, "make_xefitq_v4_moe_dev_meta throws overflow_error on >4GiB expert offset");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2362,6 +2452,7 @@ int main(int argc, char** argv) {
     test_qwen4_nemochonk_kroq_slab_dequant_parity();
     test_kroq_multigpu_slab_sharding_and_allreduce_parity();
     test_canonical_16x16_perm_a_h128_matvec();
+    test_kroq_k4a_moe_dev_meta();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

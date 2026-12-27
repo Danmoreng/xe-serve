@@ -3856,12 +3856,12 @@ struct NemoChonkModel::Impl {
         xf_moe_x_bytes_ = (size_t)cap * (size_t)L * 2u;
         xf_moe_h_bytes_ = (size_t)cap * (size_t)I * 2u;
         xf_moe_y_bytes_ = (size_t)cap * (size_t)L * 2u;
-        xf_moe_ptok_bytes_ = (size_t)cap * sizeof(int32_t);
+        xf_moe_ptok_bytes_ = (size_t)cap * 2u * sizeof(int32_t);
         xf_moe_x_ = rt->alloc_device(xf_moe_x_bytes_, 64);
         xf_moe_h_ = rt->alloc_device(xf_moe_h_bytes_, 64);
         xf_moe_y_ = rt->alloc_device(xf_moe_y_bytes_, 64);
         xf_moe_ptok_ = rt->alloc_device(xf_moe_ptok_bytes_, 64);
-        xf_moe_h_ids_ = static_cast<int32_t*>(rt->alloc_host(xf_moe_ptok_bytes_, 64));
+        xf_moe_h_ids_ = static_cast<int32_t*>(rt->alloc_host((size_t)cap * sizeof(int32_t), 64));
         xf_moe_h_ptok_ = static_cast<int32_t*>(rt->alloc_host(xf_moe_ptok_bytes_, 64));
         xf_moe_pair_cap_ = cap;
     }
@@ -4087,22 +4087,41 @@ struct NemoChonkModel::Impl {
             if (le < 0) continue;
             ++counts[(size_t)le];
         }
+        std::vector<int> exp_off((size_t)E_loc, 0);
+        std::vector<int> exp_cursor((size_t)E_loc, 0);
+        int total_local = 0;
+        for (int le = 0; le < E_loc; ++le) {
+            if (counts[(size_t)le] <= 0) continue;
+            exp_off[(size_t)le] = total_local;
+            exp_cursor[(size_t)le] = total_local;
+            total_local += counts[(size_t)le];
+        }
+        if (total_local <= 0) return;
+
+        int32_t* h_ptok_base = xf_moe_h_ptok_;
+        int32_t* h_dst_base = xf_moe_h_ptok_ + P;
+        for (int p = 0; p < P; ++p) {
+            const int le = local_slot(xf_moe_h_ids_[p]);
+            if (le < 0) continue;
+            const int idx = exp_cursor[(size_t)le]++;
+            h_ptok_base[idx] = p / TK;
+            h_dst_base[idx] = p;
+        }
+        {
+            L0Runtime::DmaUnwindGuard guard(*rt);
+            rt->h2d(xf_moe_ptok_, xf_moe_h_ptok_, (size_t)P * 2u * sizeof(int32_t));
+            rt->sync();
+        }
+        const bool use_batch_helpers = xefitq_kernels_.has_moe_batch_helpers();
+        int32_t* d_ptok_base = static_cast<int32_t*>(xf_moe_ptok_);
+        int32_t* d_dst_base = d_ptok_base + P;
+
         for (int le = 0; le < E_loc; ++le) {
             const int n = counts[(size_t)le];
             if (n <= 0) continue;
-            const int ge = (ep_sz > 1) ? (le * ep_sz + ep_rk) : le;
-            int filled = 0;
-            for (int p = 0; p < P; ++p) {
-                if (xf_moe_h_ids_[p] != ge) continue;
-                xf_moe_h_ptok_[filled++] = p / TK;
-            }
-            {
-                L0Runtime::DmaUnwindGuard guard(*rt);
-                rt->h2d(xf_moe_ptok_, xf_moe_h_ptok_, (size_t)n * sizeof(int32_t));
-                rt->sync();
-            }
+            const int off_e = exp_off[(size_t)le];
             rt->launch(k_moe_gather_bf16, (uint32_t)n, 1, 1, 256, 1, 1,
-                       s_moe_u, xf_moe_ptok_, xf_moe_x_, L);
+                       s_moe_u, d_ptok_base + off_e, xf_moe_x_, L);
             uint8_t* slot = expert_payload(le);
             XeFitqV4Linear w1, w2;
             bind_proj(w1, slot, le, 0, lay.gate_off);
@@ -4115,13 +4134,15 @@ struct NemoChonkModel::Impl {
                        1.0f / cfg.squared_relu_tanh_clamp_scale);
             xefitq_v4_launch_linear_rows(*rt, xefitq_kernels_, w2, xf_moe_h_, xf_moe_y_, n, sc,
                                          xefitq_prefill_policy_, env);
-            filled = 0;
-            for (int p = 0; p < P; ++p) {
-                if (xf_moe_h_ids_[p] != ge) continue;
-                rt->d2d(static_cast<uint16_t*>(s_moe_y) + (size_t)p * (size_t)L,
-                        static_cast<uint16_t*>(xf_moe_y_) + (size_t)filled * (size_t)L,
-                        (size_t)L * 2u);
-                ++filled;
+            if (use_batch_helpers) {
+                xefitq_v4_launch_moe_scatter_rows(*rt, xefitq_kernels_, xf_moe_y_, s_moe_y, d_dst_base + off_e, n, L);
+            } else {
+                for (int r = 0; r < n; ++r) {
+                    const int dst_p = h_dst_base[off_e + r];
+                    rt->d2d(static_cast<uint16_t*>(s_moe_y) + (size_t)dst_p * (size_t)L,
+                            static_cast<uint16_t*>(xf_moe_y_) + (size_t)r * (size_t)L,
+                            (size_t)L * 2u);
+                }
             }
         }
     }
