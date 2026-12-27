@@ -5548,7 +5548,8 @@ void Hy41Engine::rollback_to(int new_pos, int commit_row_idx) {
 }
 
 int Hy41Engine::prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                        bool sample_last, std::vector<float>* out_logits) {
+                        bool sample_last, std::vector<float>* out_logits,
+                        const std::function<bool(int)>& on_progress) {
     if (n <= 0 || pos_ + n > max_seq_) {
         throw std::runtime_error("hy_v4_flash: prefill exceeds max_seq");
     }
@@ -5559,6 +5560,7 @@ int Hy41Engine::prefill(const int32_t* tokens, int n, const SamplingParams& sp, 
         const int tok = run_stage_chunk(tokens + offset, nullptr, nullptr, chunk, pos_,
                                         is_last && sample_last, sp, sampler, is_last ? out_logits : nullptr);
         offset += chunk;
+        if (on_progress && !on_progress(offset)) return -1;
         if (is_last && sample_last) return tok;
     }
     return -1;
@@ -5717,7 +5719,8 @@ void Hy41TpGroup::save_hot_profile() {
 }
 
 int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                         bool sample_last, std::vector<float>* out_logits) {
+                         bool sample_last, std::vector<float>* out_logits,
+                         const std::function<bool(int)>& on_progress) {
     if (n <= 0 || ranks_[0]->pos() + n > ranks_[0]->max_seq()) {
         throw std::runtime_error("hy_v4_flash: prefill exceeds max_seq");
     }
@@ -5768,6 +5771,7 @@ int Hy41TpGroup::prefill(const int32_t* tokens, int n, const SamplingParams& sp,
             }
         }
         offset += chunk;
+        if (on_progress && !on_progress(offset)) return -1;
         if (is_last && sample_last) return tok;
     }
     return -1;
@@ -5983,13 +5987,14 @@ void Hy41Pipeline::save_hot_profile() {
 }
 
 int Hy41Pipeline::prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                          bool sample_last, std::vector<float>* out_logits) {
-    if (tp_group_) return tp_group_->prefill(tokens, n, sp, sampler, sample_last, out_logits);
+                          bool sample_last, std::vector<float>* out_logits,
+                          const std::function<bool(int)>& on_progress) {
+    if (tp_group_) return tp_group_->prefill(tokens, n, sp, sampler, sample_last, out_logits, on_progress);
     if (n <= 0 || pos_ + n > max_seq()) {
         throw std::runtime_error("hy_v4_flash: prefill exceeds max_seq");
     }
     if (stages_.size() == 1) {
-        const int tok = stages_[0]->prefill(tokens, n, sp, sampler, sample_last, out_logits);
+        const int tok = stages_[0]->prefill(tokens, n, sp, sampler, sample_last, out_logits, on_progress);
         pos_ = stages_[0]->pos();
         return tok;
     }
@@ -6006,6 +6011,7 @@ int Hy41Pipeline::prefill(const int32_t* tokens, int n, const SamplingParams& sp
         }
         pos_ += chunk;
         offset += chunk;
+        if (on_progress && !on_progress(offset)) return -1;
         if (is_last && sample_last) return tok;
     }
     return -1;

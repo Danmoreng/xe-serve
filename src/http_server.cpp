@@ -735,33 +735,82 @@ bool parse_xml_tool_call(std::string_view body,
     if (schema == schemas.end()) return false;
     body.remove_prefix(gt + 1);
 
+    // A value may quote the model's own call format. Qwen4 has no control ID for </parameter>, so a
+    // closing tag ends its parameter only when the tail is whitespace or a "<parameter=" whose
+    // remaining list parses: candidates are tried left to right and the first structurally valid one
+    // wins, keeping embedded tags inside the value. Inline (not newline-delimited) values stay strict:
+    // an embedded parameter tag never survives.
+    struct RawParam { std::string key; std::string_view value; };
+    std::vector<RawParam> raw;
+    const auto parse_params = [&](auto&& self, std::string_view rest) -> bool {
+        while (true) {
+            const size_t start = rest.find_first_not_of(" \t\r\n");
+            if (start == std::string_view::npos) return true;
+            rest.remove_prefix(start);
+            if (!rest.starts_with(param_open)) return false;
+            rest.remove_prefix(param_open.size());
+            const size_t param_gt = rest.find('>');
+            if (param_gt == std::string_view::npos) return false;
+            const std::string key = ascii_trim(rest.substr(0, param_gt));
+            if (key.empty() || key.find('<') != std::string::npos ||
+                std::any_of(raw.begin(), raw.end(), [&](const RawParam& p) { return p.key == key; })) return false;
+            rest.remove_prefix(param_gt + 1);
+            const size_t mark = raw.size();
+            for (size_t end = rest.find(param_close); end != std::string_view::npos;
+                 end = rest.find(param_close, end + param_close.size())) {
+                const std::string_view value = rest.substr(0, end);
+                const std::string_view rem = rest.substr(end + param_close.size());
+                if (value.starts_with('\n') || value.starts_with("\r\n")) {
+                    // Multi-line value: a literal closing tag may sit inside it, but the accepted one
+                    // must still close its own line. A literal parameter opener survives only inside a
+                    // quoted function call; anywhere else it is the malformed repeat it reads as --
+                    // unless the model simply omitted this parameter's closer and the embedded opener
+                    // names a known, not-yet-collected parameter whose continuation parses whole.
+                    if (value.find(param_close) != std::string_view::npos && value.back() != '\n') continue;
+                    if (value.find(param_open) != std::string_view::npos &&
+                        value.find(fn_open) == std::string_view::npos) {
+                        bool recovered = false;
+                        for (size_t occ = value.find(param_open); occ != std::string_view::npos;
+                             occ = value.find(param_open, occ + 1)) {
+                            const size_t eg = value.find('>', occ + param_open.size());
+                            if (eg == std::string_view::npos) continue;
+                            const std::string ekey = ascii_trim(
+                                value.substr(occ + param_open.size(), eg - occ - param_open.size()));
+                            if (ekey.empty() || ekey.find('<') != std::string::npos ||
+                                !schema->second.param_types.contains(ekey) ||
+                                std::any_of(raw.begin(), raw.end(),
+                                            [&](const RawParam& p) { return p.key == ekey; })) continue;
+                            raw.push_back({key, value.substr(0, occ)});
+                            // value is a prefix of rest, so the continuation from the embedded opener
+                            // carries the embedded parameter plus everything after the candidate closer.
+                            if (self(self, rest.substr(occ))) { recovered = true; break; }
+                            raw.pop_back();
+                        }
+                        if (!recovered) continue;
+                        return true;
+                    }
+                } else if (value.find(param_close) != std::string_view::npos ||
+                           value.find(param_open) != std::string_view::npos) {
+                    continue;
+                }
+                const size_t rem_start = rem.find_first_not_of(" \t\r\n");
+                if (rem_start != std::string_view::npos && !rem.substr(rem_start).starts_with(param_open)) continue;
+                raw.push_back({key, value});
+                if (rem_start != std::string_view::npos && !self(self, rem)) { raw.resize(mark); continue; }
+                return true;
+            }
+            raw.resize(mark);
+            return false;
+        }
+    };
+    if (!parse_params(parse_params, body)) return false;
     JsonVal args;
     args.type = JsonVal::Object;
-    while (true) {
-        const size_t start = body.find_first_not_of(" \t\r\n");
-        if (start == std::string_view::npos) break;
-        body.remove_prefix(start);
-        if (!body.starts_with(param_open)) return false;
-        body.remove_prefix(param_open.size());
-        const size_t param_gt = body.find('>');
-        if (param_gt == std::string_view::npos) return false;
-        const auto key = ascii_trim(body.substr(0, param_gt));
-        if (key.empty() || key.find('<') != std::string::npos || args.obj.contains(key)) return false;
-        body.remove_prefix(param_gt + 1);
-        // Qwen4 has no control ID for </parameter>. Limit the search to this
-        // field, then prefer a final closing line over literal tags in its value.
-        // Keep inline syntax strict, including duplicate inline closing tags.
-        const auto field = body.substr(0, body.find(param_open));
-        const size_t end = field.rfind(param_close);
-        if (end == field.npos) return false;
-        if (field.find(param_close) != end &&
-            (!(field.starts_with('\n') || field.starts_with("\r\n")) || field[end - 1] != '\n')) return false;
-        const auto value = strip_one_outer_newline(body.substr(0, end));
-        const auto& types = schema->second.param_types;
-        const auto type = types.find(key);
-        args.key_order.push_back(key);
-        args.obj[key] = coerce_tool_param_value(value, type == types.end() ? "" : type->second);
-        body.remove_prefix(end + param_close.size());
+    const auto& types = schema->second.param_types;
+    for (const auto& p : raw) {
+        args.key_order.push_back(p.key);
+        const auto type = types.find(p.key);
+        args.obj[p.key] = coerce_tool_param_value(strip_one_outer_newline(p.value), type == types.end() ? "" : type->second);
     }
     out.name = name;
     out.arguments_json = json_stringify_ordered(args);
@@ -1001,6 +1050,9 @@ public:
         visible_bytes_ = received_bytes_;
     }
 
+    // Test seam: frame calls by control-token IDs without a Tokenizer (the state use_control_tokens sets).
+    void use_control_token_ids(int32_t open_id, int32_t close_id) { open_id_ = open_id; close_id_ = close_id; }
+
     bool invalid_call() const { return invalid_call_; }
 
     // Report Qwen XML calls while they decode, as ToolParseOut::events: Start once <function=NAME> names a known tool,
@@ -1053,7 +1105,21 @@ public:
 
         while (true) {
             if (!in_call_) {
-                size_t pos = open_id_ >= 0 ? find_control(open_) : hold_.find(open_);
+                size_t pos = std::string::npos;
+                bool literal = false;
+                if (open_id_ >= 0) {
+                    pos = find_control(open_);
+                    // The model can imitate its own call format as plain text: a long agent history shows it
+                    // literal markup, and sampling can prefer text pieces over the control token. Outside a
+                    // call a literal opener frames one just the same; that call closes by text scan.
+                    const size_t lit = hold_.find(open_);
+                    if (lit != std::string::npos && (pos == std::string::npos || lit < pos)) {
+                        pos = lit;
+                        literal = true;
+                    }
+                } else {
+                    pos = hold_.find(open_);
+                }
                 if (pos != std::string::npos) {
                     std::string pre = hold_.substr(0, pos);
                     if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) {
@@ -1061,6 +1127,9 @@ public:
                     }
                     hold_.erase(0, pos + open_.size());
                     in_call_ = true;
+                    literal_call_ = literal;
+                    qwen_close_scan_ = 0;
+                    pending_end_ = 0;
                     continue;
                 }
                 size_t keep = 0;
@@ -1075,14 +1144,76 @@ public:
                     hold_.erase(0, hold_.size() - keep);
                 }
                 break;
+            } else if (format_ == ToolFormat::Qwen && open_id_ >= 0 && !literal_call_) {
+                // Control-token mode: the model can quote its own call format, emitting <tool_call> and
+                // </tool_call> as real control tokens inside an argument value. A parseable closing token
+                // only becomes PENDING; it commits when an opening token follows it (the next call starts)
+                // or at end of stream. A later closing token that also parses extends the value instead:
+                // the earlier close was literal markup inside that value.
+                while (true) {
+                    size_t pos = 0;
+                    const int ev = next_control_event(qwen_close_scan_, pos);
+                    if (ev == 0) break;
+                    if (ev == 2) {
+                        ParsedToolCall probe;
+                        if (parse_tool_call_body(hold_.substr(0, pos), schemas_, probe)) {
+                            pending_end_ = pos + close_.size();
+                            qwen_close_scan_ = pending_end_;
+                        } else {
+                            qwen_close_scan_ = pos + close_.size();
+                        }
+                    } else if (!pending_end_ || pos < pending_end_) {
+                        continue; // an opening token inside the open body is literal markup
+                    } else {
+                        // The pending call closed before this opening token: emit it, keep the text between
+                        // the two tags, and open the next call at this token.
+                        const std::string body = hold_.substr(0, pending_end_ - close_.size());
+                        const std::string gap = hold_.substr(pending_end_, pos - pending_end_);
+                        if (!gap.empty() && !is_all_ascii_ws(gap)) add_text(out, gap);
+                        hold_.erase(0, pos + open_.size());
+                        in_call_ = true;
+                        literal_call_ = false;
+                        pending_end_ = 0;
+                        qwen_close_scan_ = 0;
+                        if (started_) end_stream(body, out);
+                        else {
+                            ParsedToolCall tc;
+                            if (parse_tool_call_body(body, schemas_, tc)) {
+                                tc.index = next_index_++;
+                                tc.id = make_tool_call_id();
+                                add_call(out, std::move(tc));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (stream_) step_stream(out);
+                break;
             } else {
-                size_t pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
-                           : (format_ == ToolFormat::Glm || format_ == ToolFormat::Hy41) ? hold_.find(close_)
-                           : open_id_ >= 0 ? find_control(close_) : find_text_close();
+                // A literal-framed Qwen call (or a direct-parser user without control IDs) may carry an
+                // argument that quotes nested close spellings, so the first textual candidate is not
+                // necessarily the end. A quoted block ending in its own function close can make a
+                // truncated prefix parse, so take the LAST candidate whose body parses as a whole call
+                // (bodies spanning a second opener never parse, so sequential calls are unaffected);
+                // cap the probes and fall back to the textual heuristic when none does.
+                size_t pos = std::string::npos;
+                if (format_ == ToolFormat::Qwen && (open_id_ < 0 || literal_call_)) {
+                    for (size_t cand = hold_.find(close_), probes = 0;
+                         cand != std::string::npos && probes < 64;
+                         cand = hold_.find(close_, cand + close_.size()), ++probes) {
+                        ParsedToolCall probe;
+                        if (parse_tool_call_body(hold_.substr(0, cand), schemas_, probe)) pos = cand;
+                    }
+                }
+                if (pos == std::string::npos)
+                    pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
+                          : (format_ == ToolFormat::Glm || format_ == ToolFormat::Hy41) ? hold_.find(close_)
+                          : open_id_ >= 0 && !literal_call_ ? find_control(close_) : find_text_close();
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
                     in_call_ = false;
+                    literal_call_ = false;
                     if (started_) {
                         end_stream(body, out);
                         continue;
@@ -1134,7 +1265,14 @@ public:
         }
         if (in_call_) {
             ParsedToolCall tc;
-            if (started_) {
+            if (started_ && pending_end_ && !parse_tool_call_body(ascii_trim(hold_), schemas_, tc)) {
+                // The stream ended after a parseable closing token that no opening token confirmed: end
+                // the call there, whole; whatever follows it is text.
+                end_stream(hold_.substr(0, pending_end_ - close_.size()), out);
+                hold_.erase(0, pending_end_);
+                pending_end_ = 0;
+                if (!hold_.empty() && !(next_index_ > 0 && is_all_ascii_ws(hold_))) add_text(out, hold_);
+            } else if (started_) {
                 // The client already has this call open: it ends here, whole if its body parses, else cut.
                 end_stream(hold_, out);
             } else if (format_ == ToolFormat::Qwen && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc)) {
@@ -1142,11 +1280,19 @@ public:
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
                 add_call(out, std::move(tc));
+            } else if (pending_end_ && parse_tool_call_body(hold_.substr(0, pending_end_ - close_.size()), schemas_, tc)) {
+                tc.index = next_index_++;
+                tc.id = make_tool_call_id();
+                add_call(out, std::move(tc));
+                hold_.erase(0, pending_end_);
+                pending_end_ = 0;
+                if (!hold_.empty() && !(next_index_ > 0 && is_all_ascii_ws(hold_))) add_text(out, hold_);
             } else if (!(length_limited && format_ == ToolFormat::Qwen)) {
                 add_text(out, open_ + hold_);
             }
             hold_.clear();
             in_call_ = false;
+            literal_call_ = false;
         } else if (!hold_.empty()) {
             if (!(next_index_ > 0 && is_all_ascii_ws(hold_))) {
                 add_text(out, hold_);
@@ -1186,8 +1332,9 @@ private:
 
     // hold_ is the open call's body so far, and only grows until the call closes. Start once <function=NAME> names a
     // tool of the request (parse_xml_tool_call refuses any other name, and such a call still ends as text). The whole
-    // parse reads a value up to the last </parameter> before the next <parameter=, so a parameter is delimited once
-    // the next <parameter= or </function> follows it; the body up to there then parses as a whole call, and its JSON
+    // parse reads a value up to the first </parameter> whose tail is trailing whitespace or a next <parameter= whose
+    // list parses, so a parameter is delimited once a structurally valid closer follows it; the body up to there then
+    // parses as a whole call, and its JSON
     // less the closing brace extends what was sent. So the pieces are always a prefix of the whole parse.
     void step_stream(ToolParseOut& out) {
         static constexpr std::string_view fn_open = "<function=", param_open = "<parameter=", fn_close = "</function>";
@@ -1346,12 +1493,32 @@ private:
         return std::string::npos;
     }
 
-    size_t find_control(std::string_view tag) {
+    // The next control mark at or after MIN_POS: 0 = none (or all consumed), 1 = opening tag at POS,
+    // 2 = closing tag at POS. Closing tags end with the opening tag's text, so check them first.
+    int next_control_event(size_t min_pos, size_t& pos) {
         while (next_control_ < control_ends_.size() && control_ends_[next_control_] <= received_bytes_) {
             const size_t end = control_ends_[next_control_++];
             const size_t base = received_bytes_ - hold_.size();
-            if (end >= base + tag.size() && std::string_view(hold_).substr(0, end - base).ends_with(tag))
-                return end - base - tag.size();
+            const std::string_view text(hold_);
+            if (end >= base + close_.size() && text.substr(0, end - base).ends_with(close_)) {
+                const size_t p = end - base - close_.size();
+                if (p >= min_pos) { pos = p; return 2; }
+            } else if (end >= base + open_.size() && text.substr(0, end - base).ends_with(open_)) {
+                const size_t p = end - base - open_.size();
+                if (p >= min_pos) { pos = p; return 1; }
+            }
+        }
+        return 0;
+    }
+
+    size_t find_control(std::string_view tag, size_t min_pos = 0) {
+        while (next_control_ < control_ends_.size() && control_ends_[next_control_] <= received_bytes_) {
+            const size_t end = control_ends_[next_control_++];
+            const size_t base = received_bytes_ - hold_.size();
+            if (end >= base + tag.size() && std::string_view(hold_).substr(0, end - base).ends_with(tag)) {
+                const size_t pos = end - base - tag.size();
+                if (pos >= min_pos) return pos;
+            }
         }
         return std::string::npos;
     }
@@ -1477,8 +1644,11 @@ private:
     ToolFormat format_;
     std::string open_, close_; // DSML: open_ is the calls tag as the model wrote it, with the whitespace before it
     bool in_call_ = false;
+    bool literal_call_ = false; // control mode: the open call was framed by literal <tool_call> text, not a control token
     bool invalid_call_ = false;
     std::string hold_;
+    size_t qwen_close_scan_ = 0; // Qwen control mode: marks below this offset in hold_ were consumed
+    size_t pending_end_ = 0;     // Qwen control mode: byte past the last parseable, uncommitted close
     int next_index_ = 0;
     int block_out_ = 0; // DSML: invokes of the open calls block already returned (as calls, or as text)
     xe2::MuseAtemSchemaMap muse_schemas_;
@@ -2257,6 +2427,7 @@ struct PreparedChat {
     bool is_chat = true;
     bool stream = false;
     bool include_usage = false;
+    bool return_progress = false;
     ChatTemplateOptions chat_opt;
     std::unordered_map<std::string, ToolParamSchema> tool_schemas;
     bool tools_enabled = false;
@@ -2366,6 +2537,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
     bool have_flag = false;
     if (!read_optional_bool(jbody, "stream", p.stream, have_flag, e.message)) return false;
+    if (!read_optional_bool(jbody, "return_progress", p.return_progress, have_flag, e.message)) return false;
     if (jbody.has("stream_options") && jbody.at("stream_options").type != JsonVal::Null) {
         const auto& so = jbody.at("stream_options");
         if (so.type != JsonVal::Object) {
@@ -2683,6 +2855,7 @@ struct GenSink {
     std::function<bool(const std::string&)> on_tool_args;
     std::function<bool(const ParsedToolCall&)> on_tool_end;
     std::function<bool()> on_wait; // polled while the request is queued or prefilling (keep-alives)
+    std::function<bool(const xe2::PromptProgress&)> on_prompt_progress;
     xe2::HttpLogprobReports* logprobs = nullptr;
 };
 
@@ -2709,6 +2882,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
     Tokenizer::ReasoningSplitter rsplit(cfg.model_family, p.prompt_reasoning);
     rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
+    rsplit.set_end_tag_token(p.greq.thinking_close_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
     std::optional<xe2::StopLogprobBuffer> stop_reports;
     if (sink.logprobs && stop_filter.active()) stop_reports.emplace(*sink.logprobs);
@@ -2874,6 +3048,16 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         }
         return stop_requested() || peer_disconnected();
     };
+    if (sink.on_prompt_progress) {
+        p.greq.on_prompt_progress = [&](const xe2::PromptProgress& prog) -> bool {
+            if (stop_requested() || peer_disconnected()) return false;
+            if (!sink.on_prompt_progress(prog)) {
+                r.client_disconnected = true;
+                return false;
+            }
+            return true;
+        };
+    }
 
     p.greq.on_generated_token = [&metrics] { metrics.record_live_token(); };
     try {
@@ -2906,11 +3090,13 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         });
     } catch (const std::exception& ex) {
         p.greq.abort_probe = nullptr;
+        p.greq.on_prompt_progress = nullptr;
         r.failed = true;
         r.error = ex.what();
         return r;
     }
     p.greq.abort_probe = nullptr;
+    p.greq.on_prompt_progress = nullptr;
 
     if (stop_filter.stopped()) r.stats.finish_reason = "stop";
 
@@ -3097,6 +3283,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"reasoning_efforts\":" + efforts_json +
            ",\"default_reasoning_effort\":" + json_escape(eff_def_name) +
            ",\"prefix_cache\":" + (cfg.prefix_cache ? "true" : "false") +
+           ",\"prompt_progress\":true" +
            ",\"vision\":" + (cfg.vision ? "true" : "false") +
            ",\"vision_vram_mib\":" + std::to_string(cfg.vision ? cfg.vision_vram_mib : 0) +
            ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
@@ -3542,6 +3729,15 @@ int run_openai_http_server(
                 GenSink sink;
                 if (prep.greq.sampling.reports_logprobs()) sink.logprobs = &token_reports;
                 if (stream) {
+                    if (prep.return_progress) {
+                        const std::string req_id_json = json_escape(req_id);
+                        const std::string model_id_json = json_escape(cfg.model_id);
+                        sink.on_prompt_progress = [&, is_chat, req_id_json, created, model_id_json](
+                                                      const xe2::PromptProgress& prog) -> bool {
+                            return send_sse_frame(xe2::build_prompt_progress_sse(
+                                is_chat, req_id_json, created, model_id_json, prog));
+                        };
+                    }
                     sink.on_reasoning = [&](const std::string& st) -> bool {
                         return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
                     };

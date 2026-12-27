@@ -582,12 +582,14 @@ public:
         size_t hits = 0;
         for (size_t pi = 0; pi < stg.experts.size(); ++pi) {
             const int e = stg.experts[pi];
-            if (std::find(experts, experts + n, e) == experts + n || host_.lookup(layer * E_ + e) >= 0) continue;
+            const int key = layer * E_ + e;
+            if (std::find(experts, experts + n, e) == experts + n || host_.lookup(key) >= 0 ||
+                (backfill_ && backfill_->pending(key))) continue;
             const int s = host_.take_victim_exclusive(epoch_, 0, in_l1);
             if (s < 0) break;
             compact_slot_tensors(layer, e, stg.slot_ptrs[pi]);
             std::memcpy(slot_base(s), stg.slot_ptrs[pi], slot_bytes_);
-            host_.assign(s, layer * E_ + e); host_.pin(s, epoch_); ++hits;
+            host_.assign(s, key); host_.pin(s, epoch_); ++hits;
         }
         return hits;
     }

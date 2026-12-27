@@ -154,6 +154,18 @@ int main() {
     check(metrics.prometheus().find("xe_serve_live_generation_tokens_total 2\n") != std::string::npos, "live counter");
     check(metrics.prometheus().find("xe_serve_generation_tokens_total 4\n") != std::string::npos, "live counter leaves the completion counter");
 
+    // llama-server-compatible prompt_progress JSON clamping matches timings cache_n/prompt_n semantics.
+    {
+        const JsonVal pp = JsonParser::parse(xe2::build_prompt_progress_json({100, 40, 70, 35}));
+        check(pp.at("total").as_int() == 100 && pp.at("cache").as_int() == 40 &&
+              pp.at("processed").as_int() == 70 && pp.at("time_ms").as_int() == 35,
+              "prompt_progress fields");
+        const JsonVal clamped = JsonParser::parse(xe2::build_prompt_progress_json({10, 25, 5, -2}));
+        check(clamped.at("total").as_int() == 10 && clamped.at("cache").as_int() == 10 &&
+              clamped.at("processed").as_int() == 10 && clamped.at("time_ms").as_int() == 0,
+              "prompt_progress clamps invalid bounds");
+    }
+
     if (g_fail) {
         std::fprintf(stderr, "test_http_timings: %d failure(s)\n", g_fail);
         return 1;

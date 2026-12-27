@@ -4,8 +4,10 @@
 // GPU check of the Mistral 5 / NemoChonk Pixtral vision encoder against a reference (no text model loaded).
 //
 //   cmake --build build --target test_nemochonk_vision_gpu
-//   build/test_nemochonk_vision_gpu <model_dir> <kernel_dir> <image> [ref_f32.bin] [--vram] [--repeat N]
+//   build/test_nemochonk_vision_gpu <model_dir> <kernel_dir> <image> [ref_f32.bin] [--vram] [--repeat N] [--expect-bf16 FILE]
 //
+// --expect-bf16 FILE requires packed execution and compares all outputs against
+// the .xe_embeds.bin from an earlier XE_NC_VISION_EXL3=0 run on the same image.
 // --repeat N bypasses the image cache for N encodes and checks bitwise repeatability,
 // exercising staging buffer reuse. Omit it to check concurrent cold callers and a warm hit.
 // ref_f32.bin: raw FP32 [n_tokens, text_dim] embeddings from an independent FP32 Pixtral forward (e.g. a numpy port).
@@ -30,16 +32,19 @@
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: %s <model_dir> <kernel_dir> <image> [ref_f32.bin] [--vram] [--repeat N]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model_dir> <kernel_dir> <image> [ref_f32.bin] [--vram] [--repeat N] [--expect-bf16 FILE]\n", argv[0]);
         return 2;
     }
-    std::string ref_path;
+    std::string ref_path, expected;
     bool vram = false;
     int repeat = 0;
     for (int i = 4; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--vram") {
             vram = true;
+        } else if (a == "--expect-bf16") {
+            if (++i == argc) return 2;
+            expected = argv[i];
         } else if (a == "--repeat") {
             if (++i == argc) return 2;
             const std::string n = argv[i];
@@ -71,6 +76,15 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double>(t1 - t0).count(), vram ? "vram" : "ram",
                 enc.device_weight_bytes() / 1073741824.0, enc.host_weight_bytes() / 1073741824.0);
 
+    const auto planned = xe2::NemoChonkVisionEncoder::planned_vram_bytes(enc.config(), vram, enc.packed_weights());
+    constexpr double mib = 1048576.0;
+    std::printf("weights=%s prefetch=%s planned=%.2f MiB device=%.2f MiB host=%.2f MiB\n",
+                enc.packed_weights() ? "exl3-6" : "bf16", enc.async_prefetch() ? "bcs" : "off",
+                planned / mib, enc.device_weight_bytes() / mib, enc.host_weight_bytes() / mib);
+    if (planned < enc.device_weight_bytes() || (vram && (enc.host_weight_bytes() || enc.async_prefetch()))) {
+        std::fprintf(stderr, "FAIL: vision residency or capacity mismatch\n");
+        return 1;
+    }
     int gh = 0, gw = 0, nt = 0;
     std::string err;
     if (!enc.probe_image(img.data(), img.size(), gh, gw, nt, err)) {
@@ -96,7 +110,10 @@ int main(int argc, char** argv) {
     const auto& embeds = *e.embeds_bf16;
     if (repeat) {
         for (int i = 1; i < repeat; ++i) {
+            t0 = std::chrono::steady_clock::now();
             const auto again = encode();
+            t1 = std::chrono::steady_clock::now();
+            std::printf("encode #%d: %.1f ms\n", i + 1, std::chrono::duration<double, std::milli>(t1 - t0).count());
             if (!again.embeds_bf16 || again.embeds_bf16 == e.embeds_bf16 || *again.embeds_bf16 != embeds) {
                 std::fprintf(stderr, "FAIL: uncached encode %d did not reproduce embeddings independently\n", i + 1);
                 return 1;
@@ -141,6 +158,17 @@ int main(int argc, char** argv) {
     }
     std::printf("mean|x| = %.5f finite=%d\n", mabs / embeds.size(), (int)finite);
     if (!finite) return 1;
+    if (!expected.empty()) {
+        // Read before writing the dump, even when both paths are the same.
+        std::ifstream input(expected, std::ios::binary);
+        std::vector<uint16_t> ref(embeds.size());
+        if (!enc.packed_weights() || !input.read(reinterpret_cast<char*>(ref.data()), ref.size() * sizeof(uint16_t)) ||
+            input.peek() != std::char_traits<char>::eof() || ref != embeds) {
+            std::fprintf(stderr, "FAIL: packed execution and an exact BF16 reference match are required\n");
+            return 1;
+        }
+        std::printf("packed vs expanded: %zu BF16 elements identical\n", ref.size());
+    }
     {
         std::ofstream o(std::string(argv[3]) + ".xe_embeds.bin", std::ios::binary);
         o.write(reinterpret_cast<const char*>(embeds.data()), (std::streamsize)(embeds.size() * 2));

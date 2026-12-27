@@ -10529,7 +10529,8 @@ int NemoChonkPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, st
 
 int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk,
                                     std::vector<float>* logits, bool capture_mtp,
-                                    const std::function<bool()>& abort_fn, bool skip_output) {
+                                    const std::function<bool()>& abort_fn, bool skip_output,
+                                    const std::function<bool(int)>& on_progress) {
     const int total = (int)prompt.size();
     if (start_pos >= total) return -1;
     tp_reserve_slot(active_slot_, total);
@@ -10614,6 +10615,7 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
                     if (abort_fn && abort_fn()) return -1;
                 }
             }
+            if (on_progress && !on_progress(p + n)) return -1;
         }
         return tok;
     }
@@ -10685,6 +10687,11 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
             }
             pp_workers_->run(jobs);
             if (got_last) tok = last_tok;
+            if (on_progress && wave >= S - 1) {
+                const int done_c = wave - (S - 1);
+                if (done_c >= 0 && done_c < nc && !on_progress(chunks[(size_t)done_c].first + chunks[(size_t)done_c].second))
+                    return -1;
+            }
         }
         return tok;
     }
@@ -10738,6 +10745,7 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
                 if (abort_fn && abort_fn()) return -1;
             }
         }
+        if (on_progress && !on_progress(p + n)) return -1;
     }
     return tok;
 }

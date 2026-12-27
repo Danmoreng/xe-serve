@@ -186,7 +186,8 @@ public:
     bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int*, int, int, int) {}
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
+                                    const std::function<bool()>& = nullptr, bool = false,
+                                    const std::function<bool(int)>& = {}) { return 0; }
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) {
         throw std::runtime_error("Fail-closed: batched commit_verify_batch is not supported with --ep 2");

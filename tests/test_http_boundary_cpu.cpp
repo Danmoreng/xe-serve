@@ -69,6 +69,8 @@ struct Backend {
     std::atomic<bool> blocked{false};
     std::atomic<int> token_ms{0};     // pause before each token
     std::atomic<int> cached{0};       // prefix-hit length to report, like an engine cache lookup
+    std::atomic<bool> emit_progress{false}; // emit synthetic prefill progress steps via req.on_prompt_progress
+    std::atomic<bool> last_had_progress_cb{false};
     GenerateRequest last;             // copy of the most recent request
     std::vector<int> script;          // token ids to emit instead of `tokens` x id 0 (guarded by mu)
     std::mutex mu;
@@ -79,6 +81,8 @@ struct Backend {
         fail = false;
         token_ms = 0;
         cached = 0;
+        emit_progress = false;
+        last_had_progress_cb = false;
         std::lock_guard lock(mu);
         script.clear();
     }
@@ -89,6 +93,7 @@ struct Backend {
             last = req;
             ids = script;
         }
+        last_had_progress_cb = static_cast<bool>(req.on_prompt_progress);
         ++calls;
         blocked.wait(true);
         if (fail) throw std::runtime_error("Fail-closed: stub engine failure");
@@ -99,6 +104,12 @@ struct Backend {
         if (s.cached_tokens > 0) {
             s.prefill_tokens = s.prompt_tokens - s.cached_tokens;
             s.prefix_result = PrefixCacheResult::Snapshot;
+        }
+        if (emit_progress && req.on_prompt_progress) {
+            const int mid = s.cached_tokens + std::max(1, (s.prompt_tokens - s.cached_tokens) / 2);
+            if (!report_prompt_progress(req, s.prompt_tokens, s.cached_tokens, s.cached_tokens, 0)) return s;
+            if (!report_prompt_progress(req, s.prompt_tokens, s.cached_tokens, std::min(mid, s.prompt_tokens), 12)) return s;
+            if (!report_prompt_progress(req, s.prompt_tokens, s.cached_tokens, s.prompt_tokens, 25)) return s;
         }
         const int n = ids.empty() ? tokens.load() : (int)ids.size();
         for (int i = 0; i < n && i < req.max_tokens; ++i) {
@@ -148,6 +159,20 @@ void test_schema_hardening_http(int port) {
     const auto max_len_ok = request(port, "/v1/chat/completions",
         schema_body(R"({"type":"object","properties":{"s":{"type":"string","maxLength":1024}},"required":["s"],"additionalProperties":false})"));
     check(status_of(max_len_ok) == "HTTP/1.1 200 OK", "HTTP maxLength 1024 schema is accepted", status_of(max_len_ok));
+    const auto max_len_format = request(port, "/v1/chat/completions",
+        schema_body(R"({"type":"object","properties":{"s":{"type":"string","maxLength":100000}},"required":["s"],"additionalProperties":false})"));
+    check(status_of(max_len_format) == "HTTP/1.1 400 Bad Request" && has(body_of(max_len_format), "maxLength"),
+          "HTTP response_format maxLength above the grammar bound -> clean 400", body_of(max_len_format));
+    auto tool_max_len = [&](const std::string& value) {
+        return request(port, "/v1/chat/completions",
+            "{" + user + R"(,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string","maxLength":)" + value + "}}}}}]}");
+    };
+    const auto tool_max_len_ok = tool_max_len("100000");
+    check(status_of(tool_max_len_ok) == "HTTP/1.1 200 OK",
+          "HTTP tool schema maxLength above the grammar bound is accepted", body_of(tool_max_len_ok));
+    const auto tool_max_len_bad = tool_max_len("-1");
+    check(status_of(tool_max_len_bad) == "HTTP/1.1 400 Bad Request" && has(body_of(tool_max_len_bad), "maxLength"),
+          "HTTP negative tool schema maxLength -> clean 400", body_of(tool_max_len_bad));
     g_backend.reset();
 
     const std::string multi_think = R"({"max_tokens":2,"messages":[
@@ -199,6 +224,10 @@ void test_scalar_types(int port) {
     const struct { const char* path; const char* body; const char* message; } bad[] = {
         {"/v1/completions", R"({"prompt":"a","stream":"true"})", "stream must be a boolean"},
         {"/v1/completions", R"({"prompt":"a","stream":1})", "stream must be a boolean"},
+        {"/v1/completions", R"({"prompt":"a","return_progress":"true"})", "return_progress must be a boolean"},
+        {"/v1/completions", R"({"prompt":"a","return_progress":1})", "return_progress must be a boolean"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"return_progress":"yes"})",
+         "return_progress must be a boolean"},
         {"/v1/completions", R"({"prompt":"a","stream_options":"x"})", "stream_options must be an object"},
         {"/v1/completions", R"({"prompt":"a","stream":true,"stream_options":{"include_usage":"yes"}})",
          "stream_options.include_usage must be a boolean"},
@@ -240,8 +269,8 @@ void test_scalar_types(int port) {
 
     // null means "unset" and must keep working; so must correct types.
     const char* good[] = {
-        R"({"prompt":"a","stream":null,"stream_options":null,"max_tokens":null,"temperature":null,"top_p":null,"top_k":null,"seed":null})",
-        R"({"prompt":"a","max_tokens":1,"temperature":0.5,"top_p":0.9,"top_k":4,"seed":7,"stream":false})",
+        R"({"prompt":"a","stream":null,"return_progress":null,"stream_options":null,"max_tokens":null,"temperature":null,"top_p":null,"top_k":null,"seed":null})",
+        R"({"prompt":"a","max_tokens":1,"temperature":0.5,"top_p":0.9,"top_k":4,"seed":7,"stream":false,"return_progress":true})",
     };
     for (const char* body : good) {
         const auto r = request(port, "/v1/completions", body);
@@ -1582,8 +1611,9 @@ void test_model_residency(const Tokenizer& tok) {
     check(next.at("previous_response_id").str == saved.at("id").str, "Responses history survives reload");
     check(has(status_of(control("/v1/load")), " 200 ") && loads == 3, "idempotent load");
     Client probe(cfg.port);
-    probe.send(health);
-    check(has(body_of(probe.response()), R"("vram_gib":3.00)"), "health uses the current model callbacks");
+    // Read until the server closes: it holds the model lease until then, and a held lease refuses the unload below.
+    probe.send("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    check(has(body_of(probe.until_closed()), R"("vram_gib":3.00)"), "health uses the current model callbacks");
     check(has(status_of(generate()), " 200 "), "inference after reload");
     check(metric(cfg.port, "xe_serve_prefix_cache_idle_persisted_total") == 9,
           "reloaded residency reports idle persist metrics");
@@ -2034,8 +2064,61 @@ int main() {
                   "chat UI exposes model-card sampling defaults and top-k control");
             check(has(body_of(r), "liveStatus") && has(body_of(r), "first token"),
                   "chat UI reports live streaming TTFT/tok-s then final stats");
+            check(has(body_of(r), "return_progress") && has(body_of(r), "prompt_progress"),
+                  "chat UI requests and renders llama-style prompt_progress updates");
             check(!has(body_of(r), "https://") && !has(body_of(r), "http://"),
                   "chat UI makes no external requests");
+        }
+        // Capabilities advertise prompt_progress support.
+        {
+            Client c(port);
+            c.send("GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            const std::string caps = c.response();
+            check(status_of(caps) == "HTTP/1.1 200 OK" && has(body_of(caps), "\"prompt_progress\":true"),
+                  "/v1/capabilities advertises prompt_progress:true", body_of(caps));
+        }
+        // llama-server-compatible prompt_progress SSE updates on /v1/chat/completions and /v1/completions.
+        {
+            g_backend.reset();
+            g_backend.emit_progress = true;
+            g_backend.cached = 1;
+            const std::string chat_sse = request_closed(
+                port, "/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"aaaa"}],"max_tokens":2,"stream":true,"return_progress":true})");
+            check(status_of(chat_sse) == "HTTP/1.1 200 OK", "chat return_progress stream returns 200");
+            check(g_backend.last_had_progress_cb.load(), "chat stream + return_progress:true wires on_prompt_progress");
+            const std::string body = body_of(chat_sse);
+            const size_t first_pp = body.find("\"prompt_progress\":");
+            const size_t role_pos = body.find("\"role\":\"assistant\"");
+            check(first_pp != std::string::npos && role_pos != std::string::npos && first_pp < role_pos,
+                  "chat prompt_progress chunks arrive before assistant role/content chunks", body);
+            check(has(body, "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"prompt_progress\":{"),
+                  "chat prompt_progress chunk carries OpenAI-compatible empty delta choice", body);
+            check(has(body, "\"cache\":1") && has(body, "\"time_ms\":25"),
+                  "chat prompt_progress includes cache and elapsed time_ms", body);
+
+            const std::string cmpl_sse = request_closed(
+                port, "/v1/completions",
+                R"({"prompt":"aaaa","max_tokens":2,"stream":true,"return_progress":true})");
+            check(status_of(cmpl_sse) == "HTTP/1.1 200 OK", "completions return_progress stream returns 200");
+            check(has(body_of(cmpl_sse), "\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":null}],\"prompt_progress\":{"),
+                  "completions prompt_progress chunk carries empty text choice", body_of(cmpl_sse));
+
+            // Omitting or disabling return_progress emits no prompt_progress chunks and leaves callback null.
+            const std::string no_prog = request_closed(
+                port, "/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"aaaa"}],"max_tokens":2,"stream":true,"return_progress":false})");
+            check(status_of(no_prog) == "HTTP/1.1 200 OK" && !has(body_of(no_prog), "prompt_progress"),
+                  "return_progress:false emits no prompt_progress frames", body_of(no_prog));
+            check(!g_backend.last_had_progress_cb.load(), "return_progress:false leaves on_prompt_progress null");
+
+            // Non-streaming return_progress:true is accepted and leaves callback null.
+            const std::string non_stream = request(
+                port, "/v1/completions",
+                R"({"prompt":"aaaa","max_tokens":2,"stream":false,"return_progress":true})");
+            check(status_of(non_stream) == "HTTP/1.1 200 OK" && !has(body_of(non_stream), "prompt_progress"),
+                  "non-streaming return_progress:true succeeds without progress chunks", body_of(non_stream));
+            check(!g_backend.last_had_progress_cb.load(), "non-streaming leaves on_prompt_progress null");
         }
     });
     {

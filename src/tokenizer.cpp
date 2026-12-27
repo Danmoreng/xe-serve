@@ -5335,6 +5335,21 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
         // Only the new piece, plus a partial tag just before it, can complete the end tag.
         const size_t from = (was_thinking && prev_size >= end_tag_.size()) ? prev_size - end_tag_.size() + 1 : 0;
         size_t pos = hold_.find(end_tag_, from);
+        if (id >= 0 && id == end_tag_id_ && !end_tag_.empty()) {
+            // The real close token always ends the block, even when the reasoning right before it
+            // ends with a backtick or quotes the tag.
+            pos = hold_.rfind(end_tag_);
+        } else if (pos != std::string::npos) {
+            // The model quotes the end tag inside its reasoning: `</think>`, "</think>" and
+            // '</think>' are prose about the tag, not the block's end. A spelling directly after a
+            // quote character never closes it. Spellings not directly after a quote still do, so a
+            // model that writes the close with ordinary tokens can still end the block.
+            while (pos != std::string::npos) {
+                const char prev = pos > 0 ? hold_[pos - 1] : last_out_;
+                if (prev != '`' && prev != '"' && prev != '\'') break;
+                pos = hold_.find(end_tag_, pos + end_tag_.size());
+            }
+        }
         if (pos != std::string::npos) {
             std::string reasoning = hold_.substr(0, pos);
             // A held block that closed empty ("<think>\n\n</think>") carries no reasoning.
@@ -5355,6 +5370,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
             }
             if (hold_.size() > keep) {
                 d.reasoning += hold_.substr(0, hold_.size() - keep);
+                last_out_ = hold_[hold_.size() - keep - 1];
                 hold_.erase(0, hold_.size() - keep);
             }
         }

@@ -34,7 +34,7 @@ static inline double since(Clock::time_point t) { return chrono::duration<double
 // Both halves must stay above the FP16 strip dispatch threshold.
 inline int prefill_rows(int limit, int pos, int remaining, bool decoding) {
     const int rows = min(limit - pos % limit, remaining);
-    if (decoding && limit == 4096 && rows >= 2048 + kExl3DpMinRowsFp16)
+    if (decoding && limit >= 4096 && rows >= 2048 + kExl3DpMinRowsFp16)
         return 2048;
     return rows;
 }
@@ -115,8 +115,18 @@ struct Job {
     mutex output_mu;
     condition_variable output_ready;
     deque<int> tokens;
+    PromptProgressSlot progress;
     atomic<bool> cancelled{false};
     bool finished = false;
+    void publish_progress(int processed, int64_t elapsed_ms) {
+        if (!req.on_prompt_progress) return;
+        bool notify = false;
+        {
+            lock_guard lock(output_mu);
+            notify = progress.publish_locked({(int)req.prompt_ids.size(), stats.cached_tokens, processed, elapsed_ms});
+        }
+        if (notify) output_ready.notify_one();
+    }
     // Give each consumer its own diagnostic. Do not rethrow a single
     // worker exception concurrently on all client threads.
     array<char, 512> error{};
@@ -146,19 +156,21 @@ struct Job {
         bool notified = false;
         unique_lock lock(output_mu);
         while (true) {
-            if (tokens.empty() && finished)
+            if (!progress.pending && tokens.empty() && finished)
                 break;
-            if (tokens.empty()) {
-                auto ready = [&] { return !tokens.empty() || finished; };
+            if (!progress.pending && tokens.empty()) {
+                auto ready = [&] { return progress.pending || !tokens.empty() || finished; };
                 if (req.abort_probe) {
                     output_ready.wait_for(lock, chrono::milliseconds(100), ready);
                 } else {
                     output_ready.wait(lock, ready);
                 }
             }
-            if (tokens.empty() && finished)
+            if (!progress.pending && tokens.empty() && finished)
                 break;
-            const bool has = !tokens.empty();
+            PromptProgress prog{};
+            const bool has_prog = progress.take_locked(prog);
+            const bool has = !has_prog && !tokens.empty();
             int t = has ? tokens.front() : 0;
             if (has)
                 tokens.pop_front();
@@ -167,7 +179,10 @@ struct Job {
             if (resumed) queue_event(false);
             try {
                 if (!cancelled && !stopped) {
-                    if (has) {
+                    if (has_prog) {
+                        if (req.on_prompt_progress && !req.on_prompt_progress(prog))
+                            cancelled = true;
+                    } else if (has) {
                         ++observed;
                         if (req.on_generated_token) req.on_generated_token();
                         if (t < 0)
@@ -253,14 +268,14 @@ struct Job {
             static const int c1_k  = env_k("XE_MUSE_C1_K", 7);
             static const int c2_k  = env_k("XE_MUSE_C2_K", 7);
             static const int c4_k  = env_k("XE_MUSE_C4_K", 3);
-            static const int c8_k  = env_k("XE_MUSE_C8_K", 0);
+            static const int c8_k  = env_k("XE_MUSE_C8_K", 1);
             static const int c16_k = env_k("XE_MUSE_C16_K", 0);
             int want = K;
             if (active == 1) want = min(K, c1_k);
             else if (active == 2) want = min(K, c2_k);
             else if (active == 3) want = min(K, 4);
             else if (active == 4) want = min(K, c4_k);
-            else if (active <= 6) want = (c8_k > 0) ? min(K, c8_k) : min(K, (16 / active) - 1);
+            else if (active <= 6) want = max(min(K, (16 / active) - 1), min(K, c8_k));
             else if (active <= 8) want = min(K, c8_k);
             else want = min(K, c16_k);
             cap = (reduced && active > 1) ? min(want, 3) : want;
