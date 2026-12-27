@@ -1412,6 +1412,180 @@ void test_glm5_slab_kroq_promotion_and_view_binding() {
     std::filesystem::remove_all(tmp_dir);
 }
 
+uint32_t cpu_bresenham_mask16(uint32_t p) {
+    uint32_t mask = 0u;
+    for (uint32_t j = 0; j < 16u; ++j) {
+        const uint32_t d = (((j + 1u) * p) >> 4) - ((j * p) >> 4);
+        mask |= (d << j);
+    }
+    return mask;
+}
+
+uint16_t cpu_extract_u16_endbit(const uint16_t* tw16, uint32_t end_bit, uint32_t total_bits, uint32_t total_u16) {
+    const int sb = static_cast<int>(end_bit) - 16;
+    const uint32_t start_bit = static_cast<uint32_t>(sb < 0 ? sb + static_cast<int>(total_bits) : sb);
+    const uint32_t u16_idx = start_bit >> 4;
+    const uint32_t bit_in = start_bit & 15u;
+    const uint32_t u16_nxt = (u16_idx + 1u == total_u16) ? 0u : (u16_idx + 1u);
+    const uint32_t pair = (static_cast<uint32_t>(tw16[u16_idx]) << 16) | static_cast<uint32_t>(tw16[u16_nxt]);
+    return static_cast<uint16_t>(pair >> (16u - bit_in));
+}
+
+uint32_t cpu_reg_word_at(const uint32_t wreg[16][6], uint32_t idx) {
+    return wreg[idx & 15u][idx >> 4];
+}
+
+uint16_t cpu_extract_u16_endbit_regs(const uint32_t wreg[16][6], uint32_t end_bit,
+                                     uint32_t total_bits, uint32_t total_u16) {
+    const int sb = static_cast<int>(end_bit) - 16;
+    const uint32_t start_bit = static_cast<uint32_t>(sb < 0 ? sb + static_cast<int>(total_bits) : sb);
+    const uint32_t u16_idx = start_bit >> 4;
+    const uint32_t bit_in = start_bit & 15u;
+    const uint32_t u16_nxt = (u16_idx + 1u == total_u16) ? 0u : (u16_idx + 1u);
+    const uint32_t pair = (cpu_reg_word_at(wreg, u16_idx) << 16) | cpu_reg_word_at(wreg, u16_nxt);
+    return static_cast<uint16_t>(pair >> (16u - bit_in));
+}
+
+void test_register_cached_generic_horner_parity() {
+    const uint32_t rungs[] = {24u, 28u, 32u, 36u, 40u, 44u, 48u, 52u, 56u, 60u, 64u, 80u};
+    for (uint32_t n16 : rungs) {
+        uint64_t rng = 0xC0FFEEULL ^ (uint64_t(n16) << 17);
+        std::vector<uint32_t> states(256u);
+        for (int t = 0; t < 256; ++t) {
+            const int kt = xefitq_v4_step_bits_n16(n16, t);
+            states[static_cast<size_t>(t)] = static_cast<uint32_t>(xorshift64(rng) & ((1u << kt) - 1u));
+        }
+        std::vector<uint16_t> packed(n16, 0u);
+        check(xefitq_v4_pack_tile_n16(states, n16, packed), "pack tile for register-cached Horner");
+
+        uint32_t wreg[16][6]{};
+        for (int lane = 0; lane < 16; ++lane) {
+            for (int s = 0; s < 6; ++s) {
+                const uint32_t idx = static_cast<uint32_t>(lane) + static_cast<uint32_t>(s) * 16u;
+                wreg[lane][s] = (idx < n16) ? static_cast<uint32_t>(packed[idx]) : 0u;
+            }
+        }
+
+        const uint32_t ka = n16 >> 4;
+        const uint32_t frac_mask16 = cpu_bresenham_mask16(n16 & 15u);
+        const uint32_t total_bits = n16 << 4;
+        const uint32_t cycle_bits = ka * 16u + static_cast<uint32_t>(__builtin_popcount(frac_mask16));
+        for (int lane = 0; lane < 16; ++lane) {
+            const uint32_t base_cyc = static_cast<uint32_t>(lane) * cycle_bits;
+            uint32_t bit_off = 0u;
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t rem0 = static_cast<uint32_t>(i * 2);
+                const uint32_t rem1 = rem0 + 1u;
+                bit_off += ka + ((frac_mask16 >> rem0) & 1u);
+                const uint32_t end0 = base_cyc + bit_off;
+                bit_off += ka + ((frac_mask16 >> rem1) & 1u);
+                const uint32_t end1 = base_cyc + bit_off;
+                const int t0 = lane * 16 + i * 2;
+                const int t1 = t0 + 1;
+                const uint16_t slm0 = cpu_extract_u16_endbit(packed.data(), end0, total_bits, n16);
+                const uint16_t slm1 = cpu_extract_u16_endbit(packed.data(), end1, total_bits, n16);
+                const uint16_t reg0 = cpu_extract_u16_endbit_regs(wreg, end0, total_bits, n16);
+                const uint16_t reg1 = cpu_extract_u16_endbit_regs(wreg, end1, total_bits, n16);
+                const uint32_t ref0 = xefitq_v4_extract_state_at_n16(packed, n16, 16, t0);
+                const uint32_t ref1 = xefitq_v4_extract_state_at_n16(packed, n16, 16, t1);
+                check(reg0 == slm0 && slm0 == static_cast<uint16_t>(ref0),
+                      "register-cached Horner bit-parity vs SLM/global extract");
+                check(reg1 == slm1 && slm1 == static_cast<uint16_t>(ref1),
+                      "register-cached Horner bit-parity vs SLM/global extract (odd)");
+                check(static_cast<uint32_t>(xefitq_v4_end_bit_at_n16(n16, t0)) == end0,
+                      "Horner end_bit schedule matches format end_bit");
+                check(static_cast<uint32_t>(xefitq_v4_end_bit_at_n16(n16, t1)) == end1,
+                      "Horner end_bit schedule matches format end_bit (odd)");
+            }
+        }
+    }
+}
+
+void test_kroq_v4p1_acceptance_and_moe_slabs() {
+    check(is_kroq_format_tag(QuantFormatTag::XeFitqV4), "XeFitqV4 is a KroQ format tag");
+    check(is_kroq_format_tag(QuantFormatTag::XeFitqV4p1), "XeFitqV4p1 (KRQ1) is a KroQ format tag");
+    check(!is_kroq_format_tag(QuantFormatTag::Exl3Mul1), "EXL3 is not a KroQ format tag");
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "xe_test_kroq_v4p1_accept";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    XeFitqV4Header h{};
+    h.magic = kKroqMagicKrq1;
+    h.wire_ver_raw = kKroqWireVer1;
+    h.wire_ver_u32 = kKroqWireVer1;
+    h.n_out = 16; h.k_in = 256; h.n_pad = 16; h.k_pad = 256;
+    h.state_bits = 16; h.n16 = 64;
+    h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+    h.flags = kXeFitqV4FlagZeroSlm3600V1 | kXeFitqV4FlagSuhIsFp16;
+    const auto hw = make_kroq_v1_header_words(h);
+    std::vector<uint16_t> stream(16u * 64u, 0u);
+    write_safetensors_file(tmp_dir / "model.safetensors", {
+        {"layers.0.q_proj.kroq_v1.header", "U32", {12}, to_bytes(hw.data(), hw.size())},
+        {"layers.0.q_proj.kroq_v1.stream", "U16", {16, 64}, to_bytes(stream.data(), stream.size())},
+    }, R"({"kroq_version":"1.0","quant_method":"kroq","format":"kroq_v1"})");
+    SafetensorsStore st;
+    st.open_dir(tmp_dir.string());
+    const auto det = detect_xefitq_format(st);
+    check(det.ok() && det.tag == QuantFormatTag::XeFitqV4p1, "canonical KRQ1 detects as XeFitqV4p1");
+    check(is_kroq_format_tag(det.tag), "Qwen4/engine KroQ gate accepts XeFitqV4p1");
+    XeFitqV4Header parsed{};
+    std::string err;
+    check(parse_xefitq_v4_header(hw, parsed, &err), "KRQ1 header parse for suh_is_fp16");
+    check(parsed.suh_is_fp16(), "KRQ1 FLAG_SUH_IS_FP16 sets suh_is_fp16");
+    check(!(!parsed.suh_is_fp16()), "Qwen4 bit1_suh is false when KRQ1 suh is FP16");
+    std::filesystem::remove_all(tmp_dir);
+
+    for (uint32_t n16 : {48u, 56u, 64u}) {
+        const auto q4 = xefitq_qwen4_35b_expert_shape(n16, false);
+        check(q4.n_proj == 3u && q4.hidden_size == 2048u && q4.moe_inter == 512u,
+              "Qwen4-35B KroQ expert is 3-proj 2048x512");
+        check(q4.up_tiles() == q4.gate_tiles(), "Qwen4 3-proj keeps up tiles");
+        const auto lay = validate_odirect_slab(q4, 256u, 0u);
+        check((lay.expert_stride_bytes % 4096ULL) == 0ULL, "Qwen4 KroQ expert stride 4 KiB aligned");
+        check(lay.up_off == q4.gate_payload_bytes(), "Qwen4 slab packs gate then up");
+        check(lay.down_off == q4.gate_payload_bytes() + q4.up_payload_bytes(), "Qwen4 slab packs down after up");
+    }
+    {
+        const auto q4 = xefitq_qwen4_35b_expert_shape(64u, false);
+        check(q4.raw_payload_bytes() == 1572864ULL, "Qwen4 4.0 bpw raw payload 1,572,864 B");
+        check(xefitq_odirect_pad_bytes(q4.raw_payload_bytes()) == 0ULL, "Qwen4 4.0 bpw 0 B O_DIRECT pad");
+    }
+
+    for (uint32_t n16 : {40u, 48u}) {
+        const auto nc = xefitq_nemochonk_nano_2proj_shape(n16, false);
+        check(nc.n_proj == 2u && nc.hidden_size == 768u && nc.moe_inter == 4096u,
+              "NemoChonk-Nano KroQ expert is 2-proj 768x4096");
+        check(nc.up_tiles() == 0ULL, "NemoChonk 2-proj has no up tiles");
+        check(nc.total_tiles() == 2ULL * nc.gate_tiles(), "NemoChonk 2-proj is w1+w2");
+        const auto lay = validate_odirect_slab(nc, 512u, 0u);
+        check(lay.zero_pad_odirect, "NemoChonk 2-proj zero-pad O_DIRECT");
+        check((lay.expert_stride_bytes % 4096ULL) == 0ULL, "NemoChonk 2-proj stride 4 KiB aligned");
+        check(lay.up_off == lay.down_off, "NemoChonk 2-proj empty up slot");
+        std::vector<uint8_t> w1(static_cast<size_t>(nc.gate_payload_bytes()), 0x11u);
+        std::vector<uint8_t> w2(static_cast<size_t>(nc.down_payload_bytes()), 0x22u);
+        std::vector<uint8_t> slot(static_cast<size_t>(lay.expert_stride_bytes), 0u);
+        pack_xefitq_moe_expert_payload(lay, w1, {}, w2, slot);
+        check(slot[0] == 0x11u && slot[static_cast<size_t>(lay.down_off)] == 0x22u,
+              "NemoChonk 2-proj packs w1 then w2");
+        check(throws_any([&] {
+                  pack_xefitq_moe_expert_payload(lay, w1, w1, w2, slot);
+              }),
+              "NemoChonk 2-proj rejects an up payload");
+    }
+    {
+        const auto nc30 = xefitq_nemochonk_nano_2proj_shape(48u, false);
+        check(nc30.raw_payload_bytes() == 2359296ULL, "NemoChonk 3.0 bpw 2-proj raw payload 2,359,296 B");
+        const auto nc25 = xefitq_nemochonk_nano_2proj_shape(40u, false);
+        check(nc25.raw_payload_bytes() == 1966080ULL, "NemoChonk 2.5 bpw 2-proj raw payload 1,966,080 B");
+    }
+
+    XeFitqMoeExpertShape bad = xefitq_nemochonk_nano_2proj_shape(48u, false);
+    bad.n_proj = 4u;
+    check(throws_any([&] { (void)validate_odirect_slab(bad, 8u, 0u); }),
+          "validate_odirect_slab rejects n_proj not in {2,3}");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1431,6 +1605,8 @@ int main(int argc, char** argv) {
     test_kroq_canonical_krq1_krz1_and_env_aliases();
     test_kroq_wire_contract_and_scale_folding();
     test_glm5_slab_kroq_promotion_and_view_binding();
+    test_register_cached_generic_horner_parity();
+    test_kroq_v4p1_acceptance_and_moe_slabs();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

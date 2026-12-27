@@ -66,6 +66,10 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_dec_m1_k3 = nullptr;
     ze_kernel_handle_t k_dec_m1_k4 = nullptr;
     ze_kernel_handle_t k_dec_m1_k5 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k1p75 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k2p25 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k2p5 = nullptr;
+    ze_kernel_handle_t k_dec_m1_k3p5 = nullptr;
     ze_kernel_handle_t k_pair_gateup_silu = nullptr;
     ze_kernel_handle_t k_triple_qkv = nullptr;
     ze_kernel_handle_t k_h128_epilogue = nullptr;
@@ -118,6 +122,10 @@ struct XeFitqV4Kernels {
         k_dec_m1_k3        = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3");
         k_dec_m1_k4        = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k4");
         k_dec_m1_k5        = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5");
+        k_dec_m1_k1p75     = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k1p75");
+        k_dec_m1_k2p25     = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p25");
+        k_dec_m1_k2p5      = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k2p5");
+        k_dec_m1_k3p5      = l0.try_get_kernel(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k3p5");
         k_pair_gateup_silu = l0.try_get_kernel(mod_decode, "xefitq_v4_pair_dec_gateup_silu");
         k_triple_qkv       = l0.try_get_kernel(mod_decode, "xefitq_v4_triple_dec_qkv");
         k_h128_epilogue    = l0.try_get_kernel(mod_decode, "xefitq_v4_h128_svh_epilogue");
@@ -252,6 +260,10 @@ inline void xefitq_v4_launch_decode_m1(
         else if (w.hdr.n16 == 48u) fast_k = k.k_dec_m1_k3;
         else if (w.hdr.n16 == 64u) fast_k = k.k_dec_m1_k4;
         else if (w.hdr.n16 == 80u) fast_k = k.k_dec_m1_k5;
+        else if (w.hdr.n16 == 28u) fast_k = k.k_dec_m1_k1p75;
+        else if (w.hdr.n16 == 36u) fast_k = k.k_dec_m1_k2p25;
+        else if (w.hdr.n16 == 40u) fast_k = k.k_dec_m1_k2p5;
+        else if (w.hdr.n16 == 56u) fast_k = k.k_dec_m1_k3p5;
         if (fast_k != nullptr) {
             l0.launch(fast_k, gx, 1u, 1u, 256u, 1u, 1u,
                       w.d_payload, d_x_h16, w.d_svh_f16, d_out_bf16, d_dots, n, k_dim, h_mode);

@@ -436,7 +436,8 @@ inline std::vector<NcXeFitqMoeLayerSlab> nc_xefitq_expert_layouts(
         shape.moe_inter = I;
         shape.bpw_n16 = std::max(h1.n16, h2.n16);
         shape.bit1_suh = !h1.suh_is_fp16();
-        shape.share_gu_suh = true;
+        shape.share_gu_suh = false;
+        shape.n_proj = 2;
         const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
         NcXeFitqMoeLayerSlab entry;
         entry.shape = shape;

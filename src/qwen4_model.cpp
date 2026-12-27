@@ -3298,6 +3298,7 @@ struct Qwen4Engine::XeFitqState {
     std::vector<XeFitqMoeSlabLayout> moe_slabs;
     std::vector<XeFitqMoeMetaArena>  moe_meta;
     std::vector<size_t>              moe_row_regions;
+    std::vector<std::vector<uint8_t>> moe_host_payloads;
     std::unordered_map<const void*, std::vector<FusedPart>> linears;
 
     void release(L0Runtime& l0) noexcept {
@@ -3305,6 +3306,7 @@ struct Qwen4Engine::XeFitqState {
         moe_slabs.clear();
         moe_meta.clear();
         moe_row_regions.clear();
+        moe_host_payloads.clear();
         try {
             if (d_h16)   { l0.free_device(d_h16, d_h16_bytes); d_h16 = nullptr; d_h16_bytes = 0; }
             if (d_a8)    { l0.free_device(d_a8, d_a8_bytes); d_a8 = nullptr; d_a8_bytes = 0; }
@@ -3319,9 +3321,91 @@ bool Qwen4Engine::is_xefitq() const noexcept {
     return xefitq_ && xefitq_->active;
 }
 
+static void qwen4_init_xefitq_moe_slab_slot(
+    const SafetensorsStore& st, XeFitqMoeSlabLayout& slab, XeFitqMoeMetaArena& meta,
+    size_t& row_region, const std::string& experts_prefix, int E, int H, int I_moe) {
+    std::string hkey = XeFitqV4Linear::find_header_key(st, experts_prefix + ".0.gate_proj");
+    if (hkey.empty()) hkey = XeFitqV4Linear::find_header_key(st, experts_prefix + ".gate_up_proj");
+    if (hkey.empty()) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE header missing at " + experts_prefix);
+    }
+    const TensorView& hv = st.get(hkey);
+    if (hv.nbytes != kXeFitqV4HeaderBytes) {
+        throw std::runtime_error("Fail-closed: Qwen4 XeFITQ MoE header size mismatch at " + hkey);
+    }
+    uint32_t hbuf[kXeFitqV4HeaderWords]{};
+    st.read_tensor(hv, hbuf);
+    XeFitqV4Header hdr{};
+    std::string herr;
+    if (!parse_xefitq_v4_header(std::span<const uint32_t>{hbuf, kXeFitqV4HeaderWords}, hdr, &herr)) {
+        throw std::runtime_error("Fail-closed: Qwen4 XeFITQ MoE header invalid at " + hkey + ": " + herr);
+    }
+    XeFitqMoeExpertShape shape;
+    shape.hidden_size = (uint32_t)H;
+    shape.moe_inter   = (uint32_t)I_moe;
+    shape.bpw_n16     = hdr.n16;
+    shape.bit1_suh    = !hdr.suh_is_fp16();
+    shape.share_gu_suh = true;
+    shape.n_proj = 3;
+    const uint64_t min_aligned = moe_align_up(shape.raw_payload_bytes());
+    slab = validate_odirect_slab(shape, (uint32_t)E, /*file_base_offset=*/0u, min_aligned,
+                                 /*require_zero_pad=*/false);
+    meta.init(shape, (uint32_t)E);
+    row_region = moe_row_region_bytes((size_t)slab.expert_stride_bytes);
+}
+
+static void qwen4_load_xefitq_moe_layer(
+    const SafetensorsStore& st,
+    std::vector<XeFitqMoeSlabLayout>& slabs,
+    std::vector<XeFitqMoeMetaArena>& meta,
+    std::vector<std::vector<uint8_t>>& host_payloads,
+    int layer, const std::string& experts_prefix, int E, int H, int I_moe) {
+    if (layer < 0 || (size_t)layer >= slabs.size() || (size_t)layer >= host_payloads.size()) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab index out of range");
+    }
+    const XeFitqMoeSlabLayout& lay = slabs[(size_t)layer];
+    if (lay.expert_stride_bytes == 0 || lay.num_experts != (uint32_t)E) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab layout missing for layer " + std::to_string(layer));
+    }
+    const std::string lp = experts_prefix + ".";
+    auto& host = host_payloads[(size_t)layer];
+    host.assign((size_t)lay.total_slab_bytes(), 0);
+    const uint64_t max_w = std::max(lay.up_off - lay.gate_off, lay.expert_raw_bytes - lay.down_off);
+    const uint64_t max_aux = (uint64_t)std::max(H, I_moe) * 2ULL;
+    for (int e = 0; e < E; ++e) {
+        const std::string ep = lp + std::to_string(e) + ".";
+        XeFitqV4SlabProjHostPrep gate = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "gate_proj", (uint32_t)I_moe, (uint32_t)H, max_w, max_aux);
+        XeFitqV4SlabProjHostPrep up = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "up_proj", (uint32_t)I_moe, (uint32_t)H, max_w, max_aux);
+        XeFitqV4SlabProjHostPrep down = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "down_proj", (uint32_t)H, (uint32_t)I_moe, max_w, max_aux);
+        std::vector<uint8_t> gpay(gate.tv_payload->nbytes), upay(up.tv_payload->nbytes), dpay(down.tv_payload->nbytes);
+        st.read_tensor(*gate.tv_payload, gpay.data());
+        st.read_tensor(*up.tv_payload, upay.data());
+        st.read_tensor(*down.tv_payload, dpay.data());
+        pack_xefitq_moe_expert_payload(
+            lay, gpay, upay, dpay,
+            std::span<uint8_t>(host.data() + (size_t)e * (size_t)lay.expert_stride_bytes,
+                               (size_t)lay.expert_stride_bytes));
+
+        std::vector<uint8_t> suh_g(gate.tv_suh->nbytes), suh_d(down.tv_suh->nbytes);
+        st.read_tensor(*gate.tv_suh, suh_g.data());
+        st.read_tensor(*down.tv_suh, suh_d.data());
+        std::vector<uint16_t> svh_g(gate.tv_svh->nbytes / 2u), svh_u(up.tv_svh->nbytes / 2u),
+            svh_d(down.tv_svh->nbytes / 2u);
+        st.read_tensor(*gate.tv_svh, svh_g.data());
+        st.read_tensor(*up.tv_svh, svh_u.data());
+        st.read_tensor(*down.tv_svh, svh_d.data());
+        meta[(size_t)layer].set_expert_meta(
+            (uint32_t)e, gate.meta.hdr, up.meta.hdr, down.meta.hdr,
+            suh_g, suh_d, svh_g, svh_u, svh_d);
+    }
+}
+
 void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& kernel_dir) {
     const XeFitqDetectResult det = detect_xefitq_format_or_throw(st);
-    if (det.tag != QuantFormatTag::XeFitqV4) {
+    if (!is_kroq_format_tag(det.tag)) {
         if (xefitq_) { xefitq_->release(l0_); xefitq_.reset(); }
         return;
     }
@@ -3362,31 +3446,11 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
             std::string hkey = XeFitqV4Linear::find_header_key(st, lp + ".0.gate_proj");
             if (hkey.empty()) hkey = XeFitqV4Linear::find_header_key(st, lp + ".gate_up_proj");
             if (hkey.empty()) continue;
-            const TensorView& hv = st.get(hkey);
-            if (hv.nbytes != kXeFitqV4HeaderBytes) {
-                throw std::runtime_error("Fail-closed: Qwen4 XeFITQ MoE header size mismatch at " + hkey);
-            }
-            uint32_t hbuf[kXeFitqV4HeaderWords]{};
-            st.read_tensor(hv, hbuf);
-            XeFitqV4Header hdr{};
-            std::string herr;
-            if (!parse_xefitq_v4_header(std::span<const uint32_t>{hbuf, kXeFitqV4HeaderWords}, hdr, &herr)) {
-                throw std::runtime_error("Fail-closed: Qwen4 XeFITQ MoE header invalid at " + hkey + ": " + herr);
-            }
-            XeFitqMoeExpertShape shape;
-            shape.hidden_size = (uint32_t)cfg_.hidden_size;
-            shape.moe_inter   = (uint32_t)cfg_.moe_intermediate_size;
-            shape.bpw_n16     = hdr.n16;
-            shape.bit1_suh    = !st.has(lp + ".0.gate_proj.suh_f16");
-            shape.share_gu_suh = true;
-            const uint64_t min_aligned = moe_align_up(shape.raw_payload_bytes());
-            xf->moe_slabs[(size_t)l] = validate_odirect_slab(
-                shape, (uint32_t)cfg_.num_experts, /*file_base_offset=*/0u, min_aligned,
-                /*require_zero_pad=*/false);
-            xf->moe_meta[(size_t)l].init(shape, (uint32_t)cfg_.num_experts);
-            xf->moe_row_regions[(size_t)l] = moe_row_region_bytes(
-                (size_t)xf->moe_slabs[(size_t)l].expert_stride_bytes);
+            qwen4_init_xefitq_moe_slab_slot(
+                st, xf->moe_slabs[(size_t)l], xf->moe_meta[(size_t)l], xf->moe_row_regions[(size_t)l],
+                lp, cfg_.num_experts, cfg_.hidden_size, cfg_.moe_intermediate_size);
         }
+        xf->moe_host_payloads.resize((size_t)cfg_.num_layers);
     }
     xefitq_ = std::move(xf);
     if (tp_rank_ == 0 && layer_begin_ == 0) {
@@ -5034,6 +5098,20 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
         if (E == 0) {
             // nothing routed
+        } else if (is_xefitq() && XeFitqV4Linear::has_layer(st, lp + ".mlp.experts.0.gate_proj")) {
+            qwen4_load_xefitq_moe_layer(st, xefitq_->moe_slabs, xefitq_->moe_meta,
+                                        xefitq_->moe_host_payloads, l,
+                                        lp + ".mlp.experts", E, H, I_moe);
+            lw.exp_gate_up = {};
+            lw.exp_gate_up.bits = 0;
+            lw.exp_gate_up.E = E;
+            lw.exp_gate_up.K = H;
+            lw.exp_gate_up.N = 2 * I_moe;
+            lw.exp_down = {};
+            lw.exp_down.bits = 0;
+            lw.exp_down.E = E;
+            lw.exp_down.K = I_moe;
+            lw.exp_down.N = H;
         } else if (is_exl3_ && st.has(lp + ".mlp.experts.0.gate_proj.trellis")) {
             if (moe_opt_.enabled) {
                 lw.exp_gate_up = peek_exl3_moe_for_cache(st, exl3_cfg, lp, "gate_proj", E, H, I_moe);
@@ -5308,7 +5386,32 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (E > 0) {
             mtp_layer_.router_w    = upload_fused_bf16_rows(l0_, mst, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1, &weight_stream);
             mtp_layer_.sh_gate_w   = mtp_layer_.router_w; // shared-expert gate is fused as row E
-            if (is_exl3_ && mtp_src == &st && mst.has(mp + ".mlp.experts.0.gate_proj.trellis")) {
+            if (is_xefitq() && XeFitqV4Linear::has_layer(mst, mp + ".mlp.experts.0.gate_proj")) {
+                const int mtp_slot = cfg_.num_layers;
+                if ((int)xefitq_->moe_slabs.size() <= mtp_slot) {
+                    xefitq_->moe_slabs.resize((size_t)mtp_slot + 1u);
+                    xefitq_->moe_meta.resize((size_t)mtp_slot + 1u);
+                    xefitq_->moe_row_regions.resize((size_t)mtp_slot + 1u, 0u);
+                    xefitq_->moe_host_payloads.resize((size_t)mtp_slot + 1u);
+                }
+                qwen4_init_xefitq_moe_slab_slot(
+                    mst, xefitq_->moe_slabs[(size_t)mtp_slot], xefitq_->moe_meta[(size_t)mtp_slot],
+                    xefitq_->moe_row_regions[(size_t)mtp_slot], mp + ".mlp.experts",
+                    E, H, I_moe);
+                qwen4_load_xefitq_moe_layer(mst, xefitq_->moe_slabs, xefitq_->moe_meta,
+                                            xefitq_->moe_host_payloads, mtp_slot,
+                                            mp + ".mlp.experts", E, H, I_moe);
+                mtp_layer_.exp_gate_up = {};
+                mtp_layer_.exp_gate_up.bits = 0;
+                mtp_layer_.exp_gate_up.E = E;
+                mtp_layer_.exp_gate_up.K = H;
+                mtp_layer_.exp_gate_up.N = 2 * I_moe;
+                mtp_layer_.exp_down = {};
+                mtp_layer_.exp_down.bits = 0;
+                mtp_layer_.exp_down.E = E;
+                mtp_layer_.exp_down.K = I_moe;
+                mtp_layer_.exp_down.N = H;
+            } else if (is_exl3_ && mtp_src == &st && mst.has(mp + ".mlp.experts.0.gate_proj.trellis")) {
                 if (ep_active()) {
                     mtp_layer_.exp_gate_up = load_exl3_moe_proj_ep(l0_, mst, exl3_cfg, mp, "gate_proj", E, H, I_moe, ep_rank_, ep_size_);
                     mtp_layer_.exp_exl3_up = load_exl3_moe_proj_ep(l0_, mst, exl3_cfg, mp, "up_proj",   E, H, I_moe, ep_rank_, ep_size_);
@@ -10186,6 +10289,14 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     if (cfg_.num_experts == 0) {
         launch_dense_mlp(lw, x, out, M, exact_m1);
         return;
+    }
+    if (is_xefitq() && xefitq_) {
+        for (const auto& payload : xefitq_->moe_host_payloads) {
+            if (!payload.empty()) {
+                throw std::runtime_error(
+                    "Fail-closed: Qwen4 KroQ routed-expert slabs loaded; GPU MoE dispatch is not wired on this path");
+            }
+        }
     }
     static const bool disable_exl3_m32_grp = env_flag_on("XE_NO_EXL3_M32_GRP");
     const bool exl3_global_m32 = (!disable_exl3_m32_grp && lw.exp_gate_up.is_exl3 && lw.moe_cache_idx < 0 &&

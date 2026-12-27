@@ -222,9 +222,44 @@ inline ushort v4_extract_u16_endbit(
     return (ushort)(pair >> (16u - bit_in));
 }
 
-// Same extractor against a subgroup-local SLM tile (filled by coalesced loads).
-inline ushort v4_extract_u16_endbit_local(
-    __local const ushort *__restrict tw16,
+// Coalesced subgroup fill of one n16-word tile into registers (n16 in [24, 96]).
+// Lane L holds words L, L+16, ... — consecutive addresses, zero SLM, zero scalar gather.
+inline void v4_fill_tile_u16_regs(
+    __global const ushort *__restrict tw16,
+    uint wreg[6],
+    const uint total_u16,
+    const int lane
+) {
+    const uint ulane = (uint)lane;
+    #pragma unroll
+    for (int s = 0; s < 6; ++s) {
+        const uint idx = ulane + (uint)s * 16u;
+        wreg[s] = (idx < total_u16) ? (uint)tw16[idx] : 0u;
+    }
+}
+
+// Gather one cached uint16 from the subgroup register window. Every shuffle is
+// unconditional; the slot select is lane-local (converged collective contract).
+inline uint v4_reg_word_at(const uint wreg[6], const uint idx) {
+    const uint owner = idx & 15u;
+    const uint slot  = idx >> 4;
+#ifdef XEFITQ_PORTABLE_CPU
+    (void)owner;
+    return wreg[slot];
+#else
+    uint v = intel_sub_group_shuffle(wreg[0], owner);
+    v = select(v, intel_sub_group_shuffle(wreg[1], owner), slot == 1u);
+    v = select(v, intel_sub_group_shuffle(wreg[2], owner), slot == 2u);
+    v = select(v, intel_sub_group_shuffle(wreg[3], owner), slot == 3u);
+    v = select(v, intel_sub_group_shuffle(wreg[4], owner), slot == 4u);
+    v = select(v, intel_sub_group_shuffle(wreg[5], owner), slot == 5u);
+    return v;
+#endif
+}
+
+// Same extractor against the register-cached tile (ZERO SLM reads in the Horner loop).
+inline ushort v4_extract_u16_endbit_regs(
+    const uint wreg[6],
     const uint end_bit,
     const uint total_bits,
     const uint total_u16
@@ -234,27 +269,8 @@ inline ushort v4_extract_u16_endbit_local(
     const uint u16_idx = start_bit >> 4;
     const uint bit_in  = start_bit & 15u;
     const uint u16_nxt = select(u16_idx + 1u, 0u, u16_idx + 1u == total_u16);
-    const uint pair = ((uint)tw16[u16_idx] << 16) | (uint)tw16[u16_nxt];
+    const uint pair = (v4_reg_word_at(wreg, u16_idx) << 16) | v4_reg_word_at(wreg, u16_nxt);
     return (ushort)(pair >> (16u - bit_in));
-}
-
-// Coalesced subgroup fill of one n16-word tile into SLM (n16 in [24, 96]).
-// Lane L loads words L, L+16, ... — consecutive addresses, zero scalar gather.
-inline void v4_fill_tile_u16_slm(
-    __global const ushort *__restrict tw16,
-    __local ushort *__restrict slm_tw,
-    const uint total_u16,
-    const int lane
-) {
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    const uint ulane = (uint)lane;
-    if (ulane < total_u16) slm_tw[ulane] = tw16[ulane];
-    if (ulane + 16u < total_u16) slm_tw[ulane + 16u] = tw16[ulane + 16u];
-    if (ulane + 32u < total_u16) slm_tw[ulane + 32u] = tw16[ulane + 32u];
-    if (ulane + 48u < total_u16) slm_tw[ulane + 48u] = tw16[ulane + 48u];
-    if (ulane + 64u < total_u16) slm_tw[ulane + 64u] = tw16[ulane + 64u];
-    if (ulane + 80u < total_u16) slm_tw[ulane + 80u] = tw16[ulane + 80u];
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 }
 
 // Exact B=16 circular state extraction from 3 contiguous u16 words + prev_u16 (K=3.0)
@@ -522,17 +538,18 @@ inline float v4_dot_tile_k5_horner(
 }
 
 // Generic all-rung dot (K in [1.5, 6.0] incl. 1/2, 1/8, 1/16 Bresenham fractional grids)
-// Coalesced subgroup loads -> SLM tile cache, then SLM bit extract (0 scalar global gathers).
+// Coalesced subgroup loads -> per-lane register window, then shuffle bit extract
+// (ZERO SLM reads inside the Horner inner loop, 0 scalar global gathers).
 inline float v4_dot_tile_generic_horner(
     __global const ushort *__restrict tw16,
     __global const half *__restrict xp,
     const int ka,
     const uint frac_mask16,
     const uint total_u16,
-    const int lane,
-    __local ushort *__restrict slm_tw
+    const int lane
 ) {
-    v4_fill_tile_u16_slm(tw16, slm_tw, total_u16, lane);
+    uint wreg[6];
+    v4_fill_tile_u16_regs(tw16, wreg, total_u16, lane);
     const uint total_bits = total_u16 << 4;
     const uint cycle_bits = (uint)ka * 16u + (uint)popcount(frac_mask16);
     const uint base_cyc = (uint)lane * cycle_bits;
@@ -547,13 +564,25 @@ inline float v4_dot_tile_generic_horner(
         bit_off += (uint)ka + ((frac_mask16 >> rem1) & 1u);
         const uint end1 = base_cyc + bit_off;
         const half2 wp = v4_pair_cubic02_f16(
-            v4_extract_u16_endbit_local(slm_tw, end0, total_bits, total_u16),
-            v4_extract_u16_endbit_local(slm_tw, end1, total_bits, total_u16));
+            v4_extract_u16_endbit_regs(wreg, end0, total_bits, total_u16),
+            v4_extract_u16_endbit_regs(wreg, end1, total_bits, total_u16));
         const float2 xv = vload_half2(lane * 8 + i, xp);
         acc = fma((float)wp.x, xv.x, acc);
         acc = fma((float)wp.y, xv.y, acc);
     }
     return acc;
+}
+
+// Specialized register-only Horner for a compile-time n16 rung (h_mode-agnostic tile dot).
+inline float v4_dot_tile_n16_horner(
+    __global const ushort *__restrict tw16,
+    __global const half *__restrict xp,
+    const uint n16,
+    const int lane
+) {
+    const int ka = (int)(n16 >> 4);
+    const uint frac_mask16 = v4_bresenham_mask16(n16 & 15u);
+    return v4_dot_tile_generic_horner(tw16, xp, ka, frac_mask16, n16, lane);
 }
 
 // ===========================================================================
@@ -746,7 +775,6 @@ __kernel void xefitq_v4_dec_m1_dual_kslice(
     const int h_mode                          // 0 = none, 1 = H_16, 2 = H_128 (uniform)
 ) {
     __local float slm_row[16];
-    __local ushort slm_tile[16][96];          // per-SG coalesced tile cache (n16 <= 96)
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
     const int n_tiles = K >> 8;
@@ -758,11 +786,11 @@ __kernel void xefitq_v4_dec_m1_dual_kslice(
     float acc1 = 0.0f;
     int t = 0;
     for (; t + 1 < n_tiles; t += 2) {
-        acc0 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 0) * total_u16, x_h16 + (size_t)(t + 0) * 256u, ka, frac_mask16, total_u16, lane, slm_tile[sg]);
-        acc1 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 1) * total_u16, x_h16 + (size_t)(t + 1) * 256u, ka, frac_mask16, total_u16, lane, slm_tile[sg]);
+        acc0 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 0) * total_u16, x_h16 + (size_t)(t + 0) * 256u, ka, frac_mask16, total_u16, lane);
+        acc1 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 1) * total_u16, x_h16 + (size_t)(t + 1) * 256u, ka, frac_mask16, total_u16, lane);
     }
     if (t < n_tiles) {
-        acc0 += v4_dot_tile_generic_horner(wrow + (size_t)t * total_u16, x_h16 + (size_t)t * 256u, ka, frac_mask16, total_u16, lane, slm_tile[sg]);
+        acc0 += v4_dot_tile_generic_horner(wrow + (size_t)t * total_u16, x_h16 + (size_t)t * 256u, ka, frac_mask16, total_u16, lane);
     }
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
     V4_M1_STORE_DOT_OR_H16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, DotScratch);
@@ -882,6 +910,40 @@ __kernel void xefitq_v4_dec_m1_dual_kslice_k5(
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
     V4_M1_STORE_DOT_OR_H16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, DotScratch);
 }
+
+#define V4_DEFINE_M1_N16_KERNEL(KNAME, N16) \
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1))) \
+__kernel void KNAME( \
+    __global const ushort *__restrict W_trel, \
+    __global const half *__restrict x_h16, \
+    __global const half *__restrict Svh, \
+    __global ushort *__restrict Out_bf16, \
+    __global float *__restrict DotScratch, \
+    const int N, const int K, const int h_mode \
+) { \
+    __local float slm_row[16]; \
+    const int sg   = (int)get_sub_group_id(); \
+    const int lane = (int)get_sub_group_local_id(); \
+    const int n0   = (int)get_group_id(0) * 16; \
+    if (n0 >= N) return; \
+    const int n_tiles = K >> 8; \
+    __global const ushort *wrow = W_trel + (size_t)(n0 + sg) * (size_t)n_tiles * (size_t)(N16); \
+    float acc0 = 0.0f, acc1 = 0.0f; \
+    int t = 0; \
+    for (; t + 1 < n_tiles; t += 2) { \
+        acc0 += v4_dot_tile_n16_horner(wrow + (size_t)(t + 0) * (size_t)(N16), x_h16 + (size_t)(t + 0) * 256u, (uint)(N16), lane); \
+        acc1 += v4_dot_tile_n16_horner(wrow + (size_t)(t + 1) * (size_t)(N16), x_h16 + (size_t)(t + 1) * 256u, (uint)(N16), lane); \
+    } \
+    if (t < n_tiles) acc0 += v4_dot_tile_n16_horner(wrow + (size_t)t * (size_t)(N16), x_h16 + (size_t)t * 256u, (uint)(N16), lane); \
+    const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1); \
+    V4_M1_STORE_DOT_OR_H16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, DotScratch); \
+}
+
+// (5b) Specialized 1/8-bpw register-only Horner rungs (h_mode in {0,1,2})
+V4_DEFINE_M1_N16_KERNEL(xefitq_v4_dec_m1_dual_kslice_k1p75, 28)
+V4_DEFINE_M1_N16_KERNEL(xefitq_v4_dec_m1_dual_kslice_k2p25, 36)
+V4_DEFINE_M1_N16_KERNEL(xefitq_v4_dec_m1_dual_kslice_k2p5,  40)
+V4_DEFINE_M1_N16_KERNEL(xefitq_v4_dec_m1_dual_kslice_k3p5,  56)
 
 // ===========================================================================
 // (6) M=1 Fused W_gate + W_up + SiLU(gate)*up (1 launch, 0 intermediate DRAM)

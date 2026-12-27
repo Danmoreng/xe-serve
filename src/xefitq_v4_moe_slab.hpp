@@ -33,13 +33,14 @@ struct XeFitqMoeExpertShape {
     uint32_t bpw_n16 = 64;     // 1/16 bpw integer (64 = 4.000 bpw)
     bool bit1_suh = true;      // bit-1 Rademacher suh (K/8 B) vs FP16 (2*K B)
     bool share_gu_suh = true;  // gate & up share one input suh vector
+    uint32_t n_proj = 3;       // 3 = gate/up/down; 2 = NemoChonk w1+w2 (no up)
 
     uint64_t gate_tiles() const noexcept {
         return (uint64_t(moe_inter) * uint64_t(hidden_size)) / static_cast<uint64_t>(kXeFitqV4TileLen);
     }
-    uint64_t up_tiles() const noexcept { return gate_tiles(); }
+    uint64_t up_tiles() const noexcept { return (n_proj == 2u) ? 0ULL : gate_tiles(); }
     uint64_t down_tiles() const noexcept { return gate_tiles(); }
-    uint64_t total_tiles() const noexcept { return 3ULL * gate_tiles(); }
+    uint64_t total_tiles() const noexcept { return gate_tiles() + up_tiles() + down_tiles(); }
     uint64_t tile_bytes() const noexcept { return static_cast<uint64_t>(bpw_n16) * 2ULL; }
     uint64_t gate_payload_bytes() const noexcept { return gate_tiles() * tile_bytes(); }
     uint64_t up_payload_bytes() const noexcept { return up_tiles() * tile_bytes(); }
@@ -47,18 +48,34 @@ struct XeFitqMoeExpertShape {
     uint64_t raw_payload_bytes() const noexcept { return total_tiles() * tile_bytes(); }
 
     uint64_t meta_bytes_inline_unshared() const noexcept {
-        const uint64_t svh = 2ULL * (2ULL * moe_inter + hidden_size);
         const uint64_t suh_gu = bit1_suh ? (hidden_size / 8ULL) : (2ULL * hidden_size);
         const uint64_t suh_dn = bit1_suh ? (moe_inter / 8ULL) : (2ULL * moe_inter);
+        if (n_proj == 2u) {
+            const uint64_t svh = 2ULL * (moe_inter + hidden_size);
+            return 2ULL * kXeFitqV4HeaderBytes + svh + suh_gu + suh_dn;
+        }
+        const uint64_t svh = 2ULL * (2ULL * moe_inter + hidden_size);
         return 3ULL * kXeFitqV4HeaderBytes + svh + 2ULL * suh_gu + suh_dn;
     }
     uint64_t meta_bytes_ram_arena() const noexcept {
-        const uint64_t svh = 2ULL * (2ULL * moe_inter + hidden_size);
         const uint64_t suh_gu = bit1_suh ? (hidden_size / 8ULL) : (2ULL * hidden_size);
         const uint64_t suh_dn = bit1_suh ? (moe_inter / 8ULL) : (2ULL * moe_inter);
+        if (n_proj == 2u) {
+            const uint64_t svh = 2ULL * (moe_inter + hidden_size);
+            return 2ULL * kXeFitqV4HeaderBytes + svh + suh_gu + suh_dn;
+        }
+        const uint64_t svh = 2ULL * (2ULL * moe_inter + hidden_size);
         return 3ULL * kXeFitqV4HeaderBytes + svh + (share_gu_suh ? suh_gu : 2ULL * suh_gu) + suh_dn;
     }
 };
+
+inline constexpr XeFitqMoeExpertShape xefitq_qwen4_35b_expert_shape(uint32_t bpw_n16, bool bit1_suh) noexcept {
+    return XeFitqMoeExpertShape{2048u, 512u, bpw_n16, bit1_suh, true, 3u};
+}
+
+inline constexpr XeFitqMoeExpertShape xefitq_nemochonk_nano_2proj_shape(uint32_t bpw_n16, bool bit1_suh) noexcept {
+    return XeFitqMoeExpertShape{768u, 4096u, bpw_n16, bit1_suh, false, 2u};
+}
 
 // Canonical GLM-5.3 routed expert: gate[2048,4096]+up[2048,4096]+down[4096,2048] = 98,304 tiles.
 // raw_payload(n16) = 98,304 * 2 * n16 = 48 * 4096 * n16 => 0 B O_DIRECT pad for every rung.
@@ -96,6 +113,9 @@ inline XeFitqMoeSlabLayout validate_odirect_slab(
     uint64_t expert_stride_bytes = 0, bool require_zero_pad = true) {
     if (num_experts == 0) throw std::invalid_argument("XeFITQ MoE slab: num_experts must be > 0");
     if (!xefitq_v4_valid_n16_v41(shape.bpw_n16)) throw std::invalid_argument("XeFITQ MoE slab: unsupported bpw_n16");
+    if (shape.n_proj != 2u && shape.n_proj != 3u) {
+        throw std::invalid_argument("XeFITQ MoE slab: n_proj must be 2 (w1+w2) or 3 (gate/up/down)");
+    }
     if (shape.hidden_size == 0 || shape.moe_inter == 0 ||
         (shape.hidden_size % 256u) != 0 || (shape.moe_inter % 256u) != 0) {
         throw std::invalid_argument("XeFITQ MoE slab: hidden_size and moe_inter must be multiples of 256");
@@ -131,6 +151,36 @@ inline XeFitqMoeSlabLayout validate_odirect_slab(
     return out;
 }
 
+// Pack one expert's projection payloads into a 4 KiB-aligned slab slot.
+// 3-proj: gate | up | down. 2-proj: w1 (gate slot) | w2 (down slot); up is empty.
+inline void pack_xefitq_moe_expert_payload(
+    const XeFitqMoeSlabLayout& lay,
+    std::span<const uint8_t> gate_or_w1,
+    std::span<const uint8_t> up_or_empty,
+    std::span<const uint8_t> down_or_w2,
+    std::span<uint8_t> dst) {
+    if (dst.size() < lay.expert_stride_bytes) {
+        throw std::invalid_argument("pack_xefitq_moe_expert_payload: destination shorter than expert stride");
+    }
+    const uint64_t gate_b = lay.up_off - lay.gate_off;
+    const uint64_t up_b = lay.down_off - lay.up_off;
+    const uint64_t down_b = lay.expert_raw_bytes - lay.down_off;
+    if (gate_or_w1.size() != gate_b || down_or_w2.size() != down_b) {
+        throw std::invalid_argument("pack_xefitq_moe_expert_payload: projection payload size mismatch");
+    }
+    if (up_b == 0) {
+        if (!up_or_empty.empty()) {
+            throw std::invalid_argument("pack_xefitq_moe_expert_payload: 2-proj slab rejects an up payload");
+        }
+    } else if (up_or_empty.size() != up_b) {
+        throw std::invalid_argument("pack_xefitq_moe_expert_payload: up payload size mismatch");
+    }
+    std::fill(dst.begin(), dst.begin() + static_cast<std::ptrdiff_t>(lay.expert_stride_bytes), uint8_t{0});
+    std::memcpy(dst.data() + lay.gate_off, gate_or_w1.data(), gate_or_w1.size());
+    if (up_b != 0) std::memcpy(dst.data() + lay.up_off, up_or_empty.data(), up_or_empty.size());
+    std::memcpy(dst.data() + lay.down_off, down_or_w2.data(), down_or_w2.size());
+}
+
 // Separate RAM metadata arena: decouples headers/svh/suh from the 4 KiB O_DIRECT weight slab.
 struct XeFitqMoeExpertMeta {
     XeFitqV4Header gate_hdr, up_hdr, down_hdr;
@@ -148,18 +198,23 @@ public:
         suh_down_bytes_ = shape.bit1_suh ? (shape.moe_inter / 8u) : (shape.moe_inter * 2u);
         svh_gu_bytes_ = shape.moe_inter * 2u;
         svh_down_bytes_ = shape.hidden_size * 2u;
-        const uint32_t per_suh = (shape.share_gu_suh ? 1u : 2u) * suh_gu_bytes_ + suh_down_bytes_;
-        const uint32_t per_svh = 2u * svh_gu_bytes_ + svh_down_bytes_;
+        const bool two_proj = (shape.n_proj == 2u);
+        const uint32_t per_suh = two_proj
+            ? (suh_gu_bytes_ + suh_down_bytes_)
+            : ((shape.share_gu_suh ? 1u : 2u) * suh_gu_bytes_ + suh_down_bytes_);
+        const uint32_t per_svh = two_proj
+            ? (svh_gu_bytes_ + svh_down_bytes_)
+            : (2u * svh_gu_bytes_ + svh_down_bytes_);
         suh_blob_.assign(size_t(num_experts) * per_suh, 0);
         svh_blob_.assign(size_t(num_experts) * per_svh, 0);
         experts_.assign(num_experts, XeFitqMoeExpertMeta{});
         for (uint32_t e = 0; e < num_experts; ++e) {
             auto& m = experts_[e];
             m.suh_gu_off = e * per_suh;
-            m.suh_down_off = m.suh_gu_off + (shape.share_gu_suh ? suh_gu_bytes_ : 2u * suh_gu_bytes_);
+            m.suh_down_off = m.suh_gu_off + (two_proj || shape.share_gu_suh ? suh_gu_bytes_ : 2u * suh_gu_bytes_);
             m.svh_gate_off = e * per_svh;
-            m.svh_up_off = m.svh_gate_off + svh_gu_bytes_;
-            m.svh_down_off = m.svh_up_off + svh_gu_bytes_;
+            m.svh_up_off = two_proj ? m.svh_gate_off : (m.svh_gate_off + svh_gu_bytes_);
+            m.svh_down_off = two_proj ? (m.svh_gate_off + svh_gu_bytes_) : (m.svh_up_off + svh_gu_bytes_);
         }
     }
 
@@ -168,8 +223,10 @@ public:
                          std::span<const uint8_t> suh_down, std::span<const uint16_t> svh_gate,
                          std::span<const uint16_t> svh_up, std::span<const uint16_t> svh_down) {
         if (e >= num_experts_) throw std::out_of_range("XeFitqMoeMetaArena: expert out of range");
+        const bool two_proj = (shape_.n_proj == 2u);
         if (suh_gu.size() != suh_gu_bytes_ || suh_down.size() != suh_down_bytes_ ||
-            svh_gate.size() * 2u != svh_gu_bytes_ || svh_up.size() * 2u != svh_gu_bytes_ ||
+            svh_gate.size() * 2u != svh_gu_bytes_ ||
+            (!two_proj && svh_up.size() * 2u != svh_gu_bytes_) ||
             svh_down.size() * 2u != svh_down_bytes_) {
             throw std::invalid_argument("XeFitqMoeMetaArena: metadata span size mismatch");
         }
@@ -178,7 +235,7 @@ public:
         std::memcpy(suh_blob_.data() + m.suh_gu_off, suh_gu.data(), suh_gu.size());
         std::memcpy(suh_blob_.data() + m.suh_down_off, suh_down.data(), suh_down.size());
         std::memcpy(svh_blob_.data() + m.svh_gate_off, svh_gate.data(), svh_gu_bytes_);
-        std::memcpy(svh_blob_.data() + m.svh_up_off, svh_up.data(), svh_gu_bytes_);
+        if (!two_proj) std::memcpy(svh_blob_.data() + m.svh_up_off, svh_up.data(), svh_gu_bytes_);
         std::memcpy(svh_blob_.data() + m.svh_down_off, svh_down.data(), svh_down_bytes_);
     }
 
@@ -188,8 +245,9 @@ public:
     std::span<const uint8_t> svh_gate_bytes(uint32_t e) const { return {svh_blob_.data() + experts_.at(e).svh_gate_off, svh_gu_bytes_}; }
     uint32_t num_experts() const noexcept { return num_experts_; }
     uint64_t total_ram_bytes() const noexcept {
+        const uint64_t n_hdr = (shape_.n_proj == 2u) ? 2ULL : 3ULL;
         return uint64_t(suh_blob_.size()) + uint64_t(svh_blob_.size()) +
-               uint64_t(experts_.size()) * 3ULL * kXeFitqV4HeaderBytes;
+               uint64_t(experts_.size()) * n_hdr * kXeFitqV4HeaderBytes;
     }
 
 private:
