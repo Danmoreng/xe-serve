@@ -37,6 +37,7 @@ inline CliValue cli_value(std::string_view flag) {
         "no-bf16-hc", "no-bf16-lmh", "prefix-cache", "no-prefix-cache", "no-kv-cache-idle-persist", "update-check",
         "no-update-check", "think", "no-think", "greedy", "no-greedy", "no-graph",
         "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens", "log-requests", "solospec",
+        "dflash-int4",
         "repetition-guard", "no-repetition-guard"
     };
     if (flag == "chat") return CliValue::Chat;
