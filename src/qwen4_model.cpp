@@ -12777,7 +12777,9 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
         moe_ext_->pre_cold_ring.active() && !moe_ext_->pre_cold_stage.pending) {
         const int next_l = layer + 1;
         auto preds = moe_ext_->pre_cold_pred.predict_cold(next_l, [&](int e) {
-            return !in_l1(next_l * E + e) && moe_tier_->host().lookup(next_l * E + e) < 0;
+            const int key = next_l * E + e;
+            return !in_l1(key) && moe_tier_->host().lookup(key) < 0 &&
+                   !(moe_tier_->backfill() && moe_tier_->backfill()->pending(key));
         });
         if (!preds.empty()) {
             auto& stg = moe_ext_->pre_cold_stage;
