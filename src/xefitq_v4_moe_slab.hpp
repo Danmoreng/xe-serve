@@ -181,6 +181,75 @@ inline void pack_xefitq_moe_expert_payload(
     std::memcpy(dst.data() + lay.down_off, down_or_w2.data(), down_or_w2.size());
 }
 
+enum class XeFitqMoeProj : uint8_t { GateOrW1 = 0, Up = 1, DownOrW2 = 2 };
+
+inline uint64_t xefitq_moe_proj_offset(const XeFitqMoeSlabLayout& lay, XeFitqMoeProj proj) {
+    if ((lay.expert_stride_bytes % kMoeIoAlign) != 0 || lay.expert_stride_bytes < lay.expert_raw_bytes) {
+        throw std::runtime_error("XeFITQ MoE slab: expert stride is not a 4 KiB-aligned payload span");
+    }
+    switch (proj) {
+        case XeFitqMoeProj::GateOrW1: return lay.gate_off;
+        case XeFitqMoeProj::Up:
+            if (lay.up_off == lay.down_off) {
+                throw std::invalid_argument("XeFITQ MoE slab: 2-proj layout has no up projection");
+            }
+            return lay.up_off;
+        case XeFitqMoeProj::DownOrW2: return lay.down_off;
+    }
+    throw std::invalid_argument("XeFITQ MoE slab: unknown projection");
+}
+
+inline uint64_t xefitq_moe_proj_bytes(const XeFitqMoeSlabLayout& lay, XeFitqMoeProj proj) {
+    const uint64_t off = xefitq_moe_proj_offset(lay, proj);
+    if (proj == XeFitqMoeProj::GateOrW1) return lay.up_off - lay.gate_off;
+    if (proj == XeFitqMoeProj::Up) return lay.down_off - lay.up_off;
+    return lay.expert_raw_bytes - off;
+}
+
+inline const uint8_t* xefitq_moe_expert_slot_ptr(
+    std::span<const uint8_t> slab, const XeFitqMoeSlabLayout& lay, uint32_t expert_idx) {
+    if (expert_idx >= lay.num_experts) {
+        throw std::out_of_range("XeFITQ MoE slab: expert_idx out of range");
+    }
+    const uint64_t off = uint64_t(expert_idx) * lay.expert_stride_bytes;
+    if (off + lay.expert_stride_bytes > slab.size()) {
+        throw std::runtime_error("XeFITQ MoE slab: packed slab shorter than expert stride span");
+    }
+    return slab.data() + static_cast<size_t>(off);
+}
+
+inline uint8_t* xefitq_moe_expert_slot_ptr(
+    std::span<uint8_t> slab, const XeFitqMoeSlabLayout& lay, uint32_t expert_idx) {
+    return const_cast<uint8_t*>(xefitq_moe_expert_slot_ptr(
+        std::span<const uint8_t>(slab.data(), slab.size()), lay, expert_idx));
+}
+
+inline std::span<const uint8_t> xefitq_moe_proj_payload(
+    std::span<const uint8_t> slab, const XeFitqMoeSlabLayout& lay, uint32_t expert_idx, XeFitqMoeProj proj) {
+    const uint8_t* slot = xefitq_moe_expert_slot_ptr(slab, lay, expert_idx);
+    const uint64_t off = xefitq_moe_proj_offset(lay, proj);
+    const uint64_t n = xefitq_moe_proj_bytes(lay, proj);
+    if (n == 0) throw std::runtime_error("XeFITQ MoE slab: empty projection payload");
+    return {slot + static_cast<size_t>(off), static_cast<size_t>(n)};
+}
+
+// CPU dequant of one packed-slab projection. Payload bytes must match the unpacked KRQ1 stream.
+inline bool xefitq_moe_dequant_packed_proj_matvec_f32(
+    std::span<const uint8_t> packed_payload, const XeFitqV4Header& hdr,
+    std::span<const float> x_in, std::span<float> work_x,
+    std::span<const uint8_t> suh_bits, std::span<const uint16_t> suh_f16,
+    XeFitqV4HMode h_in, XeFitqV4HMode h_out,
+    std::span<const uint16_t> svh_f16, std::span<const float> s_row_f32,
+    size_t n_out, float g_scale, bool use_3600_i8, std::span<float> y_out) noexcept {
+    if (packed_payload.size() != hdr.payload_bytes() || (packed_payload.size() % 2u) != 0u) return false;
+    const auto* words = reinterpret_cast<const uint16_t*>(packed_payload.data());
+    return xefitq_v4_decode_linear_matvec_f32(
+        std::span<const uint16_t>(words, packed_payload.size() / 2u),
+        hdr.n_pad, hdr.k_pad, static_cast<int>(hdr.state_bits), hdr.n16,
+        x_in, work_x, suh_bits, suh_f16, h_in, h_out, svh_f16, s_row_f32,
+        n_out, g_scale, use_3600_i8, y_out);
+}
+
 // Separate RAM metadata arena: decouples headers/svh/suh from the 4 KiB O_DIRECT weight slab.
 struct XeFitqMoeExpertMeta {
     XeFitqV4Header gate_hdr, up_hdr, down_hdr;

@@ -775,6 +775,39 @@ inline void bind_xefitq_v4_slab_view(
     bind_xefitq_v4_slab_view_fields(dst, slot_base, off_w, off_aux, off_suh_bf16, off_svh, meta);
 }
 
+// Bind a non-owning MoE projection whose payload and finalized suh/svh live in separate buffers.
+inline void bind_xefitq_v4_moe_proj_ptrs(
+    XeFitqV4Linear& dst, void* d_payload, void* d_suh_bf16, void* d_svh_f16,
+    const XeFitqV4SlabProjMeta& meta) {
+    if (dst.l0 != nullptr) {
+        throw std::logic_error("bind_xefitq_v4_moe_proj_ptrs: cannot rebind an owning XeFitqV4Linear");
+    }
+    if (!d_payload || !d_svh_f16 || !meta.scales_folded_into_svh) {
+        throw std::invalid_argument("KroQ MoE bind: unfinalized projection or null payload/svh");
+    }
+    dst.hdr = meta.hdr;
+    dst.slice = meta.slice;
+    dst.d_payload = d_payload;
+    dst.payload_bytes = meta.payload_bytes;
+    dst.d_suh_bit1 = nullptr;
+    dst.suh_bit1_bytes = 0;
+    dst.d_suh_f16 = nullptr;
+    dst.suh_f16_bytes = 0;
+    dst.d_suh_bf16 = d_suh_bf16;
+    dst.suh_bf16_bytes = meta.suh_bf16_bytes;
+    dst.d_svh_f16 = d_svh_f16;
+    dst.svh_f16_bytes = meta.svh_bytes;
+    dst.d_s_row = nullptr;
+    dst.s_row_bytes = 0;
+    dst.d_warped_lut_s8 = nullptr;
+    dst.warped_lut_bytes = 0;
+    dst.g_scale = meta.g_scale;
+    dst.raw_g_scale = meta.raw_g_scale;
+    dst.scales_folded_into_svh = true;
+    dst.h_in = meta.h_in;
+    dst.h_out = meta.h_out;
+}
+
 struct XeFitqV4LayerParts {
     XeFitqV4Linear q_proj;
     XeFitqV4Linear k_proj;

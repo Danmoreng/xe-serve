@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1586,6 +1587,128 @@ void test_kroq_v4p1_acceptance_and_moe_slabs() {
           "validate_odirect_slab rejects n_proj not in {2,3}");
 }
 
+void fill_kroq_payload(std::vector<uint8_t>& payload, uint32_t n_pad, uint32_t k_pad, uint32_t n16, uint64_t seed) {
+    const uint32_t tiles = (n_pad * k_pad) / 256u;
+    payload.assign(static_cast<size_t>(tiles) * n16 * 2u, 0);
+    auto* words = reinterpret_cast<uint16_t*>(payload.data());
+    uint64_t rng = seed;
+    std::vector<uint32_t> states(256u);
+    std::vector<uint16_t> packed(n16, 0u);
+    for (uint32_t t = 0; t < tiles; ++t) {
+        for (int i = 0; i < 256; ++i) {
+            const int kt = xefitq_v4_step_bits_n16(n16, i);
+            states[static_cast<size_t>(i)] = static_cast<uint32_t>(xorshift64(rng) & ((1u << kt) - 1u));
+        }
+        check(xefitq_v4_pack_tile_n16(states, n16, packed), "pack KRQ1 tile for slab dequant");
+        std::memcpy(words + static_cast<size_t>(t) * n16, packed.data(), n16 * sizeof(uint16_t));
+    }
+}
+
+XeFitqV4Header make_parsed_kroq_header(uint32_t n_pad, uint32_t k_pad, uint32_t n16, bool fp16_suh) {
+    XeFitqV4Header h{};
+    h.magic = kKroqMagicKrq1;
+    h.wire_ver_raw = kKroqWireVer1;
+    h.n_out = n_pad;
+    h.k_in = k_pad;
+    h.n_pad = n_pad;
+    h.k_pad = k_pad;
+    h.state_bits = 16;
+    h.n16 = n16;
+    h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+    h.flags = kXeFitqV4FlagZeroSlm3600V1 | (fp16_suh ? kXeFitqV4FlagSuhIsFp16 : 0u);
+    const auto words = make_kroq_v1_header_words(h);
+    XeFitqV4Header parsed{};
+    std::string err;
+    check(parse_xefitq_v4_header(words, parsed, &err), "parse synthetic KRQ1 header");
+    return parsed;
+}
+
+void check_packed_proj_dequant(std::span<const uint8_t> packed, std::span<const uint8_t> unpacked,
+                               const XeFitqV4Header& hdr, bool fp16_suh, const char* tag) {
+    check(packed.size() == unpacked.size(), tag);
+    check(std::memcmp(packed.data(), unpacked.data(), packed.size()) == 0, tag);
+    const size_t K = hdr.k_pad, N = hdr.n_pad;
+    std::vector<float> x(K), work(K), y_a(N), y_b(N);
+    for (size_t k = 0; k < K; ++k) x[k] = 0.01f * static_cast<float>((k % 17) - 8);
+    std::vector<uint8_t> suh_bits;
+    std::vector<uint16_t> suh_f16;
+    if (fp16_suh) {
+        suh_f16.assign(K, xefitq_v4_f32_to_fp16_rne(1.0f));
+    } else {
+        suh_bits.assign(K / 8u, 0xA5u);
+    }
+    std::vector<uint16_t> svh(N, xefitq_v4_f32_to_fp16_rne(1.0f));
+    const bool ok_a = xefitq_moe_dequant_packed_proj_matvec_f32(
+        packed, hdr, x, work, suh_bits, suh_f16, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
+        svh, {}, hdr.n_out, 1.0f, true, y_a);
+    const auto* uw = reinterpret_cast<const uint16_t*>(unpacked.data());
+    const bool ok_b = xefitq_v4_decode_linear_matvec_f32(
+        std::span<const uint16_t>(uw, unpacked.size() / 2u),
+        hdr.n_pad, hdr.k_pad, 16, hdr.n16, x, work, suh_bits, suh_f16,
+        XeFitqV4HMode::H16, XeFitqV4HMode::H16, svh, {}, hdr.n_out, 1.0f, true, y_b);
+    check(ok_a && ok_b, tag);
+    float max_abs = 0.0f;
+    for (size_t n = 0; n < N; ++n) max_abs = std::max(max_abs, std::fabs(y_a[n] - y_b[n]));
+    check(max_abs == 0.0f, tag);
+}
+
+void test_qwen4_nemochonk_kroq_slab_dequant_parity() {
+    {
+        XeFitqMoeExpertShape shape{256u, 256u, 64u, false, true, 3u};
+        const auto lay = validate_odirect_slab(shape, 2u, 0u, 0u, /*require_zero_pad=*/false);
+        check((lay.expert_stride_bytes % 4096ULL) == 0ULL, "Qwen4 3-proj test stride 4 KiB aligned");
+        check(lay.up_off == shape.gate_payload_bytes(), "Qwen4 3-proj gate|up offset");
+        check(lay.down_off == shape.gate_payload_bytes() + shape.up_payload_bytes(), "Qwen4 3-proj down offset");
+        const auto hdr_g = make_parsed_kroq_header(256u, 256u, 64u, true);
+        const auto hdr_u = make_parsed_kroq_header(256u, 256u, 64u, true);
+        const auto hdr_d = make_parsed_kroq_header(256u, 256u, 64u, true);
+        check(hdr_g.suh_is_fp16() && !(!hdr_g.suh_is_fp16()), "Qwen4 KRQ1 FLAG_SUH_IS_FP16 clears bit1_suh");
+        std::vector<uint8_t> g, u, d;
+        fill_kroq_payload(g, 256u, 256u, 64u, 0x1111u);
+        fill_kroq_payload(u, 256u, 256u, 64u, 0x2222u);
+        fill_kroq_payload(d, 256u, 256u, 64u, 0x3333u);
+        std::vector<uint8_t> slab(static_cast<size_t>(lay.total_slab_bytes()), 0);
+        pack_xefitq_moe_expert_payload(lay, g, u, d, std::span<uint8_t>(slab.data(), (size_t)lay.expert_stride_bytes));
+        pack_xefitq_moe_expert_payload(
+            lay, g, u, d,
+            std::span<uint8_t>(slab.data() + (size_t)lay.expert_stride_bytes, (size_t)lay.expert_stride_bytes));
+        const auto pg = xefitq_moe_proj_payload(slab, lay, 0u, XeFitqMoeProj::GateOrW1);
+        const auto pu = xefitq_moe_proj_payload(slab, lay, 0u, XeFitqMoeProj::Up);
+        const auto pd = xefitq_moe_proj_payload(slab, lay, 1u, XeFitqMoeProj::DownOrW2);
+        check_packed_proj_dequant(pg, g, hdr_g, true, "Qwen4 3-proj gate packed-slab dequant parity");
+        check_packed_proj_dequant(pu, u, hdr_u, true, "Qwen4 3-proj up packed-slab dequant parity");
+        check_packed_proj_dequant(pd, d, hdr_d, true, "Qwen4 3-proj down packed-slab dequant parity");
+        check(throws_any([&] { (void)xefitq_moe_proj_payload(slab, lay, 2u, XeFitqMoeProj::GateOrW1); }),
+              "Qwen4 slab rejects expert_idx out of range");
+        XeFitqMoeSlabLayout bad = lay;
+        bad.expert_stride_bytes = lay.expert_stride_bytes + 1;
+        check(throws_any([&] { (void)xefitq_moe_proj_offset(bad, XeFitqMoeProj::GateOrW1); }),
+              "Qwen4 slab rejects unaligned expert stride");
+    }
+    {
+        XeFitqMoeExpertShape shape{256u, 256u, 48u, true, false, 2u};
+        const auto lay = validate_odirect_slab(shape, 2u, 0u, 0u, /*require_zero_pad=*/false);
+        check(lay.up_off == lay.down_off, "NemoChonk 2-proj empty up slot");
+        check((lay.expert_stride_bytes % 4096ULL) == 0ULL, "NemoChonk 2-proj test stride 4 KiB aligned");
+        const auto hdr_w1 = make_parsed_kroq_header(256u, 256u, 48u, false);
+        const auto hdr_w2 = make_parsed_kroq_header(256u, 256u, 48u, false);
+        check(!hdr_w1.suh_is_fp16(), "NemoChonk KRQ1 bit1 suh when FLAG_SUH_IS_FP16 is clear");
+        std::vector<uint8_t> w1, w2;
+        fill_kroq_payload(w1, 256u, 256u, 48u, 0x4444u);
+        fill_kroq_payload(w2, 256u, 256u, 48u, 0x5555u);
+        std::vector<uint8_t> slot(static_cast<size_t>(lay.expert_stride_bytes), 0);
+        pack_xefitq_moe_expert_payload(lay, w1, {}, w2, slot);
+        const auto p1 = xefitq_moe_proj_payload(slot, lay, 0u, XeFitqMoeProj::GateOrW1);
+        const auto p2 = xefitq_moe_proj_payload(slot, lay, 0u, XeFitqMoeProj::DownOrW2);
+        check_packed_proj_dequant(p1, w1, hdr_w1, false, "NemoChonk 2-proj w1 packed-slab dequant parity");
+        check_packed_proj_dequant(p2, w2, hdr_w2, false, "NemoChonk 2-proj w2 packed-slab dequant parity");
+        check(throws_any([&] { (void)xefitq_moe_proj_payload(slot, lay, 0u, XeFitqMoeProj::Up); }),
+              "NemoChonk 2-proj rejects up payload span");
+        check(throws_any([&] { pack_xefitq_moe_expert_payload(lay, w1, w1, w2, slot); }),
+              "NemoChonk 2-proj pack still rejects an up payload");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1607,6 +1730,7 @@ int main(int argc, char** argv) {
     test_glm5_slab_kroq_promotion_and_view_binding();
     test_register_cached_generic_horner_parity();
     test_kroq_v4p1_acceptance_and_moe_slabs();
+    test_qwen4_nemochonk_kroq_slab_dequant_parity();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

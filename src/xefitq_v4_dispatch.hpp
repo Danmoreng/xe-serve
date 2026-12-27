@@ -484,6 +484,60 @@ inline void xefitq_v4_launch_zipf_embed(
               m_rows, vocab, k_in, k_pad, num_tiers, z_flags);
 }
 
+struct XeFitqV4RowScratch {
+    void* d_h16 = nullptr;
+    void* d_a8 = nullptr;
+    void* d_sx = nullptr;
+    void* d_strip = nullptr;
+    size_t strip_bytes = 0;
+};
+
+// Dense-equivalent KRQ1 linear: M=1 specialized/Horner decode, M>1 verify/strip/FP16 fallback.
+inline void xefitq_v4_launch_linear_rows(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    const void* d_x_bf16, void* d_out_bf16, int m_rows, const XeFitqV4RowScratch& sc,
+    Exl3PrefillDtype policy, const XeFitqV4EnvFlags& env) {
+    if (m_rows <= 0) return;
+    if (!w.valid() || !sc.d_h16 || !sc.d_a8 || !sc.d_sx || !sc.d_strip) {
+        throw std::runtime_error("KroQ linear rows: missing weights or scratch");
+    }
+    k.require_loaded("xefitq_v4_launch_linear_rows");
+    const int k_dim = static_cast<int>(w.hdr.k_pad);
+    const int n_dim = static_cast<int>(w.hdr.n_pad);
+    const int use_suh = (w.d_suh_bf16 != nullptr) ? 1 : 0;
+    const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
+    const int h_in_mode = use_h128 ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+    constexpr int kChunk = 256;
+    for (int r0 = 0; r0 < m_rows; r0 += kChunk) {
+        const int rows = std::min(kChunk, m_rows - r0);
+        const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
+        void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(n_dim) * 2u;
+        const XeFitqV4Route route = select_xefitq_v4_route(rows, w.hdr, policy, /*is_gemma4_12b=*/false, env);
+        if (route == XeFitqV4Route::DecodeM1) {
+            xefitq_v4_launch_rot_m1(l0, k, xr, w.d_suh_bf16, sc.d_h16, k_dim, use_suh, h_in_mode);
+            xefitq_v4_launch_decode_m1(l0, k, w, sc.d_h16, yr);
+        } else if (route == XeFitqV4Route::ExactFp16) {
+            xefitq_v4_launch_prefill_fp16_exact(
+                l0, k, w, xr, w.d_suh_bf16, sc.d_h16, sc.d_strip, sc.strip_bytes,
+                /*d_res_bf16=*/nullptr, yr, rows, n_dim, /*col_off=*/0, use_suh);
+        } else if (route == XeFitqV4Route::VerifyXmxM2_16) {
+            xefitq_v4_launch_prefill_actq(l0, k, xr, w.d_suh_bf16, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
+            xefitq_v4_launch_verify_m2_16(l0, k, w, sc.d_a8, sc.d_sx, yr, rows);
+        } else {
+            xefitq_v4_launch_prefill_actq(l0, k, xr, w.d_suh_bf16, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
+            xefitq_v4_launch_prefill_linear(
+                l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
+                /*d_res_bf16=*/nullptr, yr, rows, n_dim, /*col_off=*/0, policy,
+                /*is_gemma4_12b=*/false, env,
+                [&]() {
+                    xefitq_v4_launch_prefill_fp16_exact(
+                        l0, k, w, xr, w.d_suh_bf16, sc.d_h16, sc.d_strip, sc.strip_bytes,
+                        /*d_res_bf16=*/nullptr, yr, rows, n_dim, /*col_off=*/0, use_suh);
+                });
+        }
+    }
+}
+
 inline void xefitq_v4_launch_lora_merge(
     L0Runtime& l0, const XeFitqV4Kernels& k,
     const void* d_base_bf16, const void* d_b_mat, const void* d_h_lora,
