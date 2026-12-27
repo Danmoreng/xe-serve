@@ -8,6 +8,7 @@
 
 #include "platform_compat.hpp"
 #include "device_topology.hpp"
+#include "hardware_doctor_tp.hpp"
 #include "hardware_policy.hpp"
 #include "pcie_root_port_reader.hpp"
 #include "json_mini.hpp"
@@ -96,6 +97,7 @@ struct Options {
     std::string cpu_cold_request = "auto";  // --moe-cpu-cold auto|on|off
     bool json = false;
     bool color = false;
+    bool tp_probe = false;
     EnvLookup env_lookup;
     MemlockProbe memlock_probe;
     GroupProbe group_probe;
@@ -106,6 +108,7 @@ struct Options {
     StorageTotalProbe storage_total_probe;
     HostReadProbe host_read_probe;
     TopologyProbe topology_probe; int topology_gpu_count_override = 0; uint64_t topology_vram_bytes_override = 0; // selected-card budget (0 = all)
+    TpLinkProbe tp_link_probe;
     std::string ngram_table;
     std::function<uint64_t(const std::string&)> block_size_probe;  // st_blksize, zero if unavailable
 };
@@ -837,52 +840,16 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     return m;
 }
 
-inline int nominal_gpu_gb(uint64_t vram_bytes) {
-    if (vram_bytes == 0) return 0;
-    static constexpr int sizes[] = {10, 12, 16, 24, 32, 48, 64};
-    const double gib = (double)vram_bytes / 1073741824.0;
-    int best = 0;
-    double best_dist = 1e100;
-    for (int s : sizes) {
-        const double d = std::abs((double)s - gib);
-        if (d < best_dist) { best_dist = d; best = s; }
-    }
-    return best;
-}
+inline int nominal_gpu_gb(uint64_t vram_bytes) { return tp_nominal_gpu_gb(vram_bytes); }
 
-// Informational mixed-rig topology recipe. `cards` uses Level Zero ordinals supplied by main;
-// it deliberately does not infer anything from DRM card numbering.
 inline void add_mixed_topology_check(Report& r, const std::vector<TopologyGpu>& cards) {
-    if (cards.size() < 3) return;
-    std::vector<TopologyGpu> ranked = topology_ranked(cards);
-    const int strongest = nominal_gpu_gb(ranked[0].vram_bytes);
-    const int weakest = nominal_gpu_gb(ranked.back().vram_bytes);
-    if (strongest == 0 || weakest == 0 || strongest == weakest) return;
-    size_t pair_end = 1;
-    while (pair_end < ranked.size() && nominal_gpu_gb(ranked[pair_end].vram_bytes) == strongest) ++pair_end;
-    if (pair_end < 2 || pair_end >= ranked.size()) return;   // need one matched pair plus at least one auxiliary card
-    std::vector<int> pair;
-    try {
-        pair = select_devices(cards, {}, 2, true);   // prefer the matched mutual-P2P pair, not merely the first two ranked cards
-    } catch (...) {
-        return;
-    }
-    if (pair.size() != 2) return;
-    const TopologyGpu& aux = ranked.back();
-    uint64_t nominal = 0;
-    for (const auto& g : cards) if (g.vram_bytes > 0) nominal += (uint64_t)nominal_gpu_gb(g.vram_bytes);
-    const std::string pair_ids = topology_ids(pair);
-    std::ostringstream detail;
-    detail << "Nominal pooled capacity: " << nominal << " GB across " << cards.size() << " GPUs. "
-           << "Keep the matched pair on the tensor-parallel endpoint and the auxiliary card free for a second serving lane.\n"
-           << "A. Unified heterogeneous pipeline\n"
-           << "  xe-serve serve --model \"$POOLED_MODEL\" --pp auto --devices all\n"
-           << "B. Dual-server split fleet (run separately)\n"
-           << "  xe-serve serve --model \"$FLAGSHIP_MODEL\" --tp 2 --devices " << pair_ids << " --port 8000\n"
-           << "  xe-serve serve --model \"$CODING_MODEL\" --devices " << aux.index << " --port 8001";
-    add_check(r, "gpu.mixed_topology", "gpu", Status::Pass,
-              "Mixed GPU host: matched pair " + pair_ids + " plus auxiliary GPU " + std::to_string(aux.index),
-              detail.str());
+    add_mixed_topology_check_impl(
+        r, cards,
+        [](Report& rep, const std::string& id, const std::string& cat, Status st,
+           const std::string& sum, const std::string& det, const std::string& fix) {
+            add_check(rep, id, cat, st, sum, det, fix);
+        },
+        Status::Pass);
 }
 
 // Host topology for `serve --moe-cpu-cold auto`: CPU, memory and GPU facts from real /proc and /sys.
@@ -958,7 +925,17 @@ inline Report collect_report(const Options& input_opts) {
 
     if (opt.topology_probe) {
         try {
-            add_mixed_topology_check(r, opt.topology_probe());
+            const auto cards = opt.topology_probe();
+            add_mixed_topology_check(r, cards);
+            if (opt.tp_probe) {
+                add_tp_probe_checks(
+                    r, cards, read_gpu_numa_nodes(gpus), opt.tp_link_probe,
+                    [](Report& rep, const std::string& id, const std::string& cat, Status st,
+                       const std::string& sum, const std::string& det, const std::string& fix) {
+                        add_check(rep, id, cat, st, sum, det, fix);
+                    },
+                    Status::Pass, Status::Warn);
+            }
         } catch (...) {
             // Topology recipes are informational; the hard Level Zero visibility check below remains authoritative.
         }
@@ -1686,7 +1663,7 @@ inline std::string report_human(const Report& r, bool color) {
 }
 
 inline std::string usage() {
-    return "Usage: xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--model <dir>] [--ngram-table <path>]\n"
+    return "Usage: xe-serve doctor [--json] [--tp-probe] [--kernels <dir>] [--models-dir <dir>] [--model <dir>] [--ngram-table <path>]\n"
            "                       [--moe-cpu-cold auto|on|off] [--no-color]\n"
            "\n"
            "Diagnoses Intel Arc Battlemage Linux setup pitfalls: xe/i915 driver binding,\n"
@@ -1720,7 +1697,8 @@ inline bool env_no_color(const EnvLookup& env) {
 
 inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& level_zero_probe,
                                  std::string* captured_out = nullptr, std::string* captured_err = nullptr,
-                                 const TopologyProbe& topology_probe = {}) {
+                                 const TopologyProbe& topology_probe = {},
+                                 const TpLinkProbe& tp_link_probe = {}) {
     auto emit_out = [&](const std::string& s) {
         if (captured_out) *captured_out += s;
         else { std::fputs(s.c_str(), stdout); std::fflush(stdout); }
@@ -1741,6 +1719,8 @@ inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& le
                 return 0;
             } else if (a == "--json") {
                 opt.json = true;
+            } else if (a == "--tp-probe") {
+                opt.tp_probe = true;
             } else if (a == "--no-color") {
                 no_color = true;
             } else if (a == "--kernels") {
@@ -1774,6 +1754,7 @@ inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& le
     opt.kernel_dir = resolve_kernel_dir(kernel_arg);
     opt.level_zero_probe = level_zero_probe;
     opt.topology_probe = topology_probe;
+    opt.tp_link_probe = tp_link_probe;
     opt.color = !no_color && !env_no_color(opt.env_lookup) && ::isatty(STDOUT_FILENO) != 0;
     const Report report = collect_report(opt);
     emit_out(opt.json ? report_json(report) : report_human(report, opt.color));

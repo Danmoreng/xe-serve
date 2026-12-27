@@ -4,6 +4,7 @@
 #include "checkpoint_inspect.hpp"
 #include "json_mini.hpp"
 #include "muse_glimmer_config.hpp"
+#include "muse_q4_pack.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -1243,6 +1244,65 @@ void test_exl3_target_and_dflash_config_dir() {
     std::filesystem::remove_all(base);
 }
 
+void test_muse_rtn_q4_g256_pack() {
+    // Verify RTN BF16 -> fractional_q4 (gs=256) packing, transposed [G, N] layout, edge cases, and MT parity.
+    constexpr int N = 96;
+    constexpr int K = 512; // G = 2
+    constexpr int G = K / 256;
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 0.05f);
+    std::vector<uint16_t> w_bf16((size_t)N * (size_t)K, 0u);
+    for (int r = 0; r < N; ++r) {
+        for (int k = 0; k < K; ++k) {
+            float v = dist(rng);
+            if (r == 0 && k < 256) v = 0.0f;           // all-zero group
+            if (r == 1 && k < 256) v = 0.25f;          // constant non-zero group
+            if (r == 2 && k >= 256) v += 0.5f;         // skewed group (non-zero offset)
+            if (r == 3 && k < 256) v = 100.0f + 1e-3f * (float)(k % 16); // huge shift, tiny range
+            w_bf16[(size_t)r * (size_t)K + (size_t)k] = xe2::muse_q4_detail::f32_to_bf16(v);
+        }
+    }
+
+    std::vector<uint8_t> pk1, pk4;
+    std::vector<uint16_t> sc1, sc4, off1, off4;
+    xe2::quantize_bf16_to_fractional_q4_g256(w_bf16.data(), N, K, pk1, sc1, off1, 1);
+    xe2::quantize_bf16_to_fractional_q4_g256(w_bf16.data(), N, K, pk4, sc4, off4, 4);
+
+    assert(pk1.size() == (size_t)N * (size_t)(K / 2));
+    assert(sc1.size() == (size_t)G * (size_t)N);
+    assert(off1.size() == (size_t)G * (size_t)N);
+    assert(pk1 == pk4 && sc1 == sc4 && off1 == off4);
+
+    // Check dequant accuracy and verify transposed [G, N] indexing matches reference
+    std::vector<float> deq;
+    xe2::dequantize_fractional_q4_g256_transposed(pk1.data(), sc1.data(), off1.data(), N, K, deq);
+    for (int r = 0; r < N; ++r) {
+        for (int g = 0; g < G; ++g) {
+            const float sc = xe2::muse_q4_detail::f16_to_f32(sc1[(size_t)g * (size_t)N + (size_t)r]);
+            const float off = xe2::muse_q4_detail::f16_to_f32(off1[(size_t)g * (size_t)N + (size_t)r]);
+            assert(std::isfinite(sc) && std::isfinite(off));
+            for (int j = 0; j < 256; ++j) {
+                const float orig = xe2::muse_q4_detail::bf16_to_f32(w_bf16[(size_t)r * (size_t)K + (size_t)g * 256 + (size_t)j]);
+                const float got = deq[(size_t)r * (size_t)K + (size_t)g * 256 + (size_t)j];
+                assert(std::isfinite(got));
+                const float max_err = (r == 0 && g == 0) ? 0.0f : (0.55f * sc + 0.05f * std::fabs(orig));
+                assert(std::fabs(got - orig) <= max_err);
+                // Verify low-nibble = even col, high-nibble = odd col explicitly
+                const uint8_t byte = pk1[(size_t)r * (size_t)(K / 2) + (size_t)g * 128 + (size_t)(j / 2)];
+                const int q = (j & 1) ? (byte >> 4) : (byte & 0x0F);
+                const float expect = ((float)q + off) * sc;
+                assert(std::fabs(got - expect) <= 1e-6f);
+            }
+        }
+    }
+    // All-zero group must dequantize to exact 0.0f
+    for (int j = 0; j < 256; ++j) assert(deq[(size_t)j] == 0.0f);
+    // Constant non-zero group (r=1, g=0, v=0.25f) must use a normal FP16 scale and dequantize accurately
+    const uint16_t const_sc_h = sc1[1];
+    assert((const_sc_h & 0x7C00u) != 0u && (const_sc_h & 0x7C00u) != 0x7C00u);
+    for (int j = 0; j < 256; ++j) assert(std::fabs(deq[512 + (size_t)j] - 0.25f) <= 1e-3f);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1253,6 +1313,7 @@ int main(int argc, char** argv) {
     test_exl3_target_and_dflash_config_dir();
     test_checkpoint_inspect_muse_glimmer();
     test_fractional_q4_gs256_and_qat_int8_dot();
+    test_muse_rtn_q4_g256_pack();
     test_fractional_q4_kv_gs32();
     test_rmsnorm_centered_vs_plain();
     test_gated_attention_qknorm_rope_nope();

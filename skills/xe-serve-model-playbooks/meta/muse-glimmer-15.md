@@ -217,4 +217,23 @@ Measured live on `Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`25.16B` dense = `50.33 GFL
   - `exl3_dp_gemm_i8_row` sustains **`229.4 TOPS` (`84.0%` of live 230 W XMX peak, including H128 + BF16 epilogue)** on `1×` and **`224 TOPS`/card (`82%`)** on `TP=2`. Every non-GEMM prep/norm/SwiGLU/strip kernel runs at **`93–113%` of `456 GB/s` GDDR6 peak**.
   - On `16K`, `TP=2` (`5,494.3 tok/s`) now beats `PP=2` (`5,127.2 tok/s`) by **`+367 tok/s`** while simultaneously delivering **`55 tok/s`** serial decode vs `35 tok/s`.
 
+---
+
+## 10. Lyapunov Mixed-BPW EXL3, KV Sensitivity, Host-RAM Suffix Pool & Tier-3 NVMe
+
+- **Lyapunov-guided mixed-BPW EXL3 quantization (`L34-L51 + L07` protection):**
+  - Empirical perturbation sweeps on `Muse-Glimmer-1.5-30B` show that quantization error amplification is strongly **late-heavy** across layers `L34-L51` plus global layer `L07` (the second global NoPE layer).
+  - Protecting `L34-L51` and `L07` at `5-6 bpw` while allocating `3-4 bpw` to early/mid SWA layers achieves `10-19x` lower logit KL than uniform `4.0 bpw` at the same `~4.0 bpw` average model size, with zero change to runtime kernels (`exl3_quad_dec_b{6,8,10}`).
+- **Asymmetric Q4 global KV (`--kv-quant int4`) vs `L07` sensitivity:**
+  - `xe-serve` stores global KV using asymmetric per-32-element scale + offset (`Q4_0_asym`), keeping `4K`/`16K` logit KL vs BF16 KV at `0.0052` / `0.0077` with `5/5` exact `64K` needle recall.
+  - Empirically, holding only `L07` in BF16 cuts `16K` KL by `2.25x` (`0.00771 -> 0.00342`), confirming `L07` as the most KV-sensitive global layer, at a cost of `+0.69 GiB/card` VRAM at `524K x 4` slots and `~3%` `200K` decode overhead. Default `--kv-quant int4` keeps all 13 global layers Q4 for maximum context capacity (`524K-1M`).
+- **Host-RAM shared suffix/n-gram pool & lossless tree branch fusion (`--ngram-ram-mb`, `--ngram-seed-dir`, `XE_RAM_NGRAM_PERSIST`):**
+  - Default `256 MiB` lazy-grown host-RAM pool (`< 2 MiB` cold RSS; `--ngram-ram-mb 0` disables) indexes prior completed sessions and optional `--ngram-seed-dir <repo>` directories with dual 6-gram + 3-gram hash chains (`kSep` document isolation, `XENG v1` CRC32C persistence via `XE_RAM_NGRAM_PERSIST=<path>`).
+  - High-confidence (`>= 8`-token) matches bypass DFlash-2 completely (`ndiff = 0`, `615-664 tok/s` across restarts on `2x B70 --tp 2` at real `T=1.0, P=0.95, K=64`); `C=5..8` continuous batching applies wave-capped copy staying within `M <= 16` L0 batch graph replay (`355+ agg tok/s` on `C=8` code-edit).
+- **Vision RAM residency (`--vision-residency ram`) & Tier-3 NVMe prefix cache (`--prefix-cache-nvme-dir`):**
+  - `--vision-residency ram` keeps the 50L BF16 ViT weights in pinned host RAM (`3.58 -> 0.06 GiB` VRAM on card 0, `-3.52 GiB` saved) with identical OCR output (`ndiff = 0`) and only `+~300 ms` latency on image prompts (0 ms impact on text prompts).
+  - `--prefix-cache-nvme-dir <dir>` on Muse `--tp 2` multi-slot serves checkpoints `MuseRamPrefixCache` snapshots to NVMe (`XEB1` family 4, CRC32C fail-closed, image-SHA256 aware) when idle, restoring `15K` prompts across a cold server restart in **`77 ms` (`37x` TTFT reduction)** with `ndiff = 0`.
+  - Run `xe-serve doctor --tp-probe` on multi-GPU hosts to verify mutual Level Zero P2P cliques, NUMA affinity, `numQueues` / BCS copy queues, and live `64 KiB` / `4 MiB` P2P latency and bandwidth.
+
+
 

@@ -881,15 +881,16 @@ void test_high_concurrency_slots() {
         assert(rejected);
     }
 
-    // 2. Adaptive DFlash depth for active=5..32: single-wave M<=16 budget (5->2, 6->1, 7+->0 by default).
+    // 2. Adaptive DFlash depth for active=5..32: single-wave M<=16 budget (5->2, 6..8->1, 9+->0 by default).
     {
         using xe2::muse_batch::Job;
         GenerateRequest req = request(128);
         Job j(req, 7);
         assert(j.depth(5, 7, true) == 2);
         assert(j.depth(6, 7, true) == 1);
-        assert(j.depth(7, 7, true) == 0);
-        assert(j.depth(8, 7, true) == 0);
+        assert(j.depth(7, 7, true) == 1);
+        assert(j.depth(8, 7, true) == 1);
+        assert(j.depth(9, 7, true) == 0);
         assert(j.depth(16, 7, true) == 0);
         assert(j.depth(32, 7, true) == 0);
         assert(j.depth(16, 3, false) == 3);
@@ -1441,6 +1442,11 @@ int main() {
     assert(prefill_rows(4096, 6144, 1536, true) == 1536);
     assert(prefill_rows(4096, 4096, 3583, true) == 3583);
     assert(prefill_rows(2048, 0, 4096, true) == 2048);
+    assert(prefill_rows(8192, 0, 16384, false) == 8192);
+    assert(prefill_rows(8192, 0, 16384, true) == 2048);
+    assert(prefill_rows(8192, 2048, 14336, true) == 2048);
+    assert(prefill_rows(8192, 4096, 3584, true) == 2048);
+    assert(prefill_rows(8192, 6144, 2048, false) == 2048);
     test_vision();
     test_deferred_vision_history();
     test_high_concurrency_slots();

@@ -253,8 +253,43 @@ static int test_no_tier3() {
     return 0;
 }
 
+// Issue #524: PRE_COLD must not map an expert still owned by an unreaped union backfill read, while still admitting
+// independent staged experts so a subsequent decode hits both without re-reading tier 3.
+static int test_precold_backfill_ownership() {
+    Fixture fx(2, 8, 4096);
+    auto st = fx.store(4);
+    st->enable_backfill(1);
+    const int e = 2, e_ind = 3;
+    const int key = 8 + e, key_ind = 8 + e_ind;
+    st->backfill_queue(key, st->host().take_free_unpinned(UINT64_MAX));
+    st->backfill()->wait_all();
+    MoePreColdStage stage;
+    stage.init(2, st->slot_bytes());
+    stage.target_layer = 1;
+    stage.experts = {e, e_ind};
+    st->fill_read_jobs(1, e, stage.slot_ptrs[0], stage.jobs);
+    st->fill_read_jobs(1, e_ind, stage.slot_ptrs[1], stage.jobs);
+    MoePreadPool pool(1);
+    pool.run(stage.jobs.data(), stage.jobs.size());
+    const int ex[2] = {e, e_ind};
+    const auto no_l1 = [](int) { return false; };
+    const size_t hits = st->ingest_pre_cold_batch(1, ex, 2, stage, no_l1);
+    CHECK(hits == 1, "PRE_COLD skips pending backfill expert and admits independent expert");
+    CHECK(st->host().lookup(key) < 0 && st->host().lookup(key_ind) >= 0, "only independent expert mapped before settle");
+    bool threw = false;
+    try { st->backfill_settle(1, ex, 2); } catch (const std::exception&) { threw = true; }
+    CHECK(!threw, "backfill_settle does not throw on overlapping PRE_COLD batch");
+    CHECK(st->host().lookup(key) >= 0 && st->host().lookup(key_ind) >= 0, "both experts resident after settle");
+    const uint8_t* out[2] = {};
+    MoeIoPlan io;
+    st->prepare_decode_ex(1, ex, 2, out, io, true, true, no_l1);
+    CHECK(io.n_t3 == 0 && fx.same(out[0], key) && fx.same(out[1], key_ind), "subsequent decode hits both experts with exact bytes");
+    st->host().check_invariants();
+    return 0;
+}
+
 int main() {
-    if (test_policy() || test_speculative() || test_backfill() || test_no_tier3()) return 1;
+    if (test_policy() || test_speculative() || test_backfill() || test_no_tier3() || test_precold_backfill_ownership()) return 1;
     std::printf("QWEN4-MOE-UNION-PASS (%d checks)\n", g_checks);
     return 0;
 }

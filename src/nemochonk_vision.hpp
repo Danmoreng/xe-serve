@@ -7,10 +7,12 @@
 // NemoChonkPipeline::set_embed_overrides; [IMG_BREAK]/[IMG_END] keep their token embeddings.
 //
 // Weight residency (--vision-residency):
-//   ram  (default): the 30 transformer layers (~3.3 GB BF16) stay in pinned host RAM and are copied one layer at a
-//        time into a ~109 MB VRAM arena while an image encodes, so the MoE expert tier keeps that VRAM.
-//   vram: all layers are uploaded once and stay resident.
-// The stem, merger and adapter (~68 MB) always live in VRAM.
+//   ram (default): stage one layer at a time from pinned memory. Nano EXL3
+//       towers with 6-bit projections keep those projections packed and
+//       prefetch the next layer on the copy engine when available.
+//   vram: keep layers resident, expanded to BF16 by default.
+// XE_NC_VISION_EXL3=0/1 selects expanded/packed storage for eligible towers.
+// Both use the same BF16 GEMM. XE_NC_VISION_SYNC=1 disables prefetch.
 
 #include "nemochonk_vision_cpu.hpp"
 #include "qwen4_image_cache.hpp"
@@ -35,12 +37,13 @@ public:
     // Consolidated or HF EXL3 configuration with a matching patch convolution.
     static bool has_vision_weights(const std::string& model_dir);
     // Validate the embedded tower before reserving VRAM. No weight conversion or GPU allocation.
-    static void validate_exl3(const std::string& model_dir, const NcVisionConfig& cfg);
+    // Throws for invalid weights. Returns whether to reserve a packed tower.
+    static bool validate_exl3(const std::string& model_dir, const NcVisionConfig& cfg, bool resident);
     // The optional nemochonk_vision kernel module (AOT .bin or portable .spv) is in kernel_dir.
     static bool kernels_present(const std::string& kernel_dir);
     // VRAM this encoder needs at peak (resident weights + arena + the largest image's scratch), for the
     // engine's expert-slot auto-sizing reserve.
-    static uint64_t planned_vram_bytes(const NcVisionConfig& cfg, bool resident_weights);
+    static uint64_t planned_vram_bytes(const NcVisionConfig& cfg, bool resident_weights, bool packed);
 
     NemoChonkVisionEncoder(L0Runtime& rt, const std::string& kernel_dir, const std::string& model_dir,
                            bool resident_weights, size_t cache_bytes = Qwen4ImageCache::default_capacity_bytes);
@@ -56,6 +59,8 @@ public:
     Qwen4ImageCache::Stats image_cache_stats() const;
     const NcVisionConfig& config() const;
     bool resident_weights() const;
+    bool packed_weights() const;
+    bool async_prefetch() const;
     uint64_t host_weight_bytes() const;
     uint64_t device_weight_bytes() const;
 
