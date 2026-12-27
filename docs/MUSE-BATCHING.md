@@ -101,6 +101,12 @@ prefill finishes. The limit excludes active inputs and GPU scratch.
 See `xe_serve_vision_image_cache_*` in `/metrics`. Hits and misses count
 initial lookups. A queued miss can reuse another slot's completed encoding.
 
+On Arc Pro B70, the encoder fuses the 1536-to-8960 FC1 projection with bias and
+GELU for native BF16 weights in VRAM and at least 128 patch rows. It retains
+both BF16 rounding steps. Older kernel packs use the separate operations.
+Set `XE_MUSE_VIS_FUSED_FC1=0` to compare against that path. Disable the image
+cache with `--vision-image-cache-mb 0` for repeated encoder measurements.
+
 With a vision-enabled server and at least 8192 context tokens, run
 `python3 tools/muse_batch_check.py /tmp/muse-images --vision --repeats 0`
 to compare serial and concurrent greedy responses and check malformed PNG
