@@ -328,6 +328,12 @@ inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_acti
     return {};
 }
 
+// Whether EXL3 experts may skip the tier when all of them fit in VRAM. One slot does by default, several slots only with
+// XE_NC_X3_SLOT_RESIDENT=1 (`slot_opt_in`). XE_NC_X3_TIER=1 (`force_tier`) always keeps the tier.
+inline bool nc_exl3_can_reside(bool resident_kernels, int slots, bool slot_opt_in, bool force_tier) {
+    return resident_kernels && !force_tier && (slots <= 1 || slot_opt_in);
+}
+
 // Rows of one prefill forward, the same rule NemoChonkPipeline::prefill_from applies: XE_NC_PREFILL_CHUNK
 // (`env_chunk`, 0 = unset), else --prefill-chunk capped to 2048 (3-tier) or 4096, else 2048 / 4096 (TP) / 1024.
 // Resident EXL3 experts take 2048: decoding a trellis tile costs the same for 20 rows as for 128.

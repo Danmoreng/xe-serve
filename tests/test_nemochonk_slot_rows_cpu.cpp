@@ -458,6 +458,15 @@ static void test_config_gate() {
     CHECK(nc_slots_residency_error(4, true, true).empty());       // EXL3 streams experts by design (#225)
     CHECK(nc_slots_residency_error(4, false, false).empty());
     CHECK(!nc_slots_residency_error(4, false, true).empty());
+
+    // EXL3 without the tier: one slot by default, several only on request, never without the kernels or when forced off.
+    CHECK(nc_exl3_can_reside(true, 1, false, false));
+    CHECK(!nc_exl3_can_reside(true, 4, false, false));
+    CHECK(nc_exl3_can_reside(true, 4, true, false));
+    for (int slots : {1, 4}) {
+        CHECK(!nc_exl3_can_reside(true, slots, true, true));
+        CHECK(!nc_exl3_can_reside(false, slots, true, false));
+    }
 }
 
 // Two ranks with the same slot layout; each maps tokens from its own pool. A slot that is not the requester can be
