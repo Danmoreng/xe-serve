@@ -310,8 +310,54 @@ inline void xm_fill_slm_xf16(
     }
 }
 
-// Lean 0-spill K-block accumulator: fast coalesced paths for K=4 (n16=64) and K=2 (n16=32),
-// plus low-register Bresenham loop for all fractional n16 in [24..96] and B=18.
+inline uint xm_pack4_shifts(
+    const uint ka, const uint mask16, uint *eb, const uint base_sh
+) {
+    uint e = *eb;
+    uint packed = 0u;
+    e += ka + ((mask16 >> 0) & 1u); packed |= (base_sh - e) <<  0;
+    e += ka + ((mask16 >> 1) & 1u); packed |= (base_sh - e) <<  8;
+    e += ka + ((mask16 >> 2) & 1u); packed |= (base_sh - e) << 16;
+    e += ka + ((mask16 >> 3) & 1u); packed |= (base_sh - e) << 24;
+    *eb = e;
+    return packed;
+}
+
+#define XM_FRAC_STEP16(R0, R1, R2, R3, XP_PTR) do { \
+    const float4 _xl = convert_float4(vload4(0, (XP_PTR))); \
+    const float4 _xh = convert_float4(vload4(2, (XP_PTR))); \
+    const uint _w0 = rotate((R0), 16u); \
+    const uint _w1 = rotate((R1), 16u); \
+    const uint _w2 = rotate((R2), 16u); \
+    const uint _w3 = rotate((R3), 16u); \
+    const uint _s0 = (_w0 << boff) | ((_w1 >> rsh) & nz_mask); \
+    const uint _s1 = (_w1 << boff) | ((_w2 >> rsh) & nz_mask); \
+    const uint _s2 = (_w2 << boff) | ((_w3 >> rsh) & nz_mask); \
+    const ulong _win0 = ((ulong)_s0 << 32) | (ulong)_s1; \
+    const ulong _win1 = ((ulong)_s1 << 32) | (ulong)_s2; \
+    const ulong _wq2 = q2_hi   ? _win1 : _win0; \
+    const ulong _wq3 = need_w3 ? _win1 : _win0; \
+    a0 = fma(xm_cubic02_f32_from_s16((ushort)(_win0 >> ((p0 >>  0) & 0x3Fu))), _xl.x, a0); \
+    a0 = fma(xm_cubic02_f32_from_s16((ushort)(_win0 >> ((p0 >>  8) & 0x3Fu))), _xl.y, a0); \
+    a0 = fma(xm_cubic02_f32_from_s16((ushort)(_win0 >> ((p0 >> 16) & 0x3Fu))), _xh.x, a0); \
+    a0 = fma(xm_cubic02_f32_from_s16((ushort)(_win0 >> ((p0 >> 24) & 0x3Fu))), _xh.y, a0); \
+    a1 = fma(xm_cubic02_f32_from_s16((ushort)(_win0 >> ((p1 >>  0) & 0x3Fu))), _xl.x, a1); \
+    a1 = fma(xm_cubic02_f32_from_s16((ushort)(_win0 >> ((p1 >>  8) & 0x3Fu))), _xl.y, a1); \
+    a1 = fma(xm_cubic02_f32_from_s16((ushort)(_win0 >> ((p1 >> 16) & 0x3Fu))), _xh.x, a1); \
+    a1 = fma(xm_cubic02_f32_from_s16((ushort)(_win0 >> ((p1 >> 24) & 0x3Fu))), _xh.y, a1); \
+    a0 = fma(xm_cubic02_f32_from_s16((ushort)(_wq2  >> ((p2 >>  0) & 0x3Fu))), _xl.z, a0); \
+    a0 = fma(xm_cubic02_f32_from_s16((ushort)(_wq2  >> ((p2 >>  8) & 0x3Fu))), _xl.w, a0); \
+    a0 = fma(xm_cubic02_f32_from_s16((ushort)(_wq2  >> ((p2 >> 16) & 0x3Fu))), _xh.z, a0); \
+    a0 = fma(xm_cubic02_f32_from_s16((ushort)(_wq2  >> ((p2 >> 24) & 0x3Fu))), _xh.w, a0); \
+    a1 = fma(xm_cubic02_f32_from_s16((ushort)(_wq3  >> ((p3 >>  0) & 0x3Fu))), _xl.z, a1); \
+    a1 = fma(xm_cubic02_f32_from_s16((ushort)(_wq3  >> ((p3 >>  8) & 0x3Fu))), _xl.w, a1); \
+    a1 = fma(xm_cubic02_f32_from_s16((ushort)(_wq3  >> ((p3 >> 16) & 0x3Fu))), _xh.z, a1); \
+    a1 = fma(xm_cubic02_f32_from_s16((ushort)(_wq3  >> ((p3 >> 24) & 0x3Fu))), _xh.w, a1); \
+} while (0)
+
+// Lean 0-spill K-block accumulator: 1-ahead pipelined coalesced paths for K=4 (n16=64) and K=2 (n16=32),
+// 2-tile-batched zero-SLM register-resident ulong bit-window loop for ALL other even n16 in
+// [24..80] (including K=3 / n16=48), plus low-register SLM Bresenham fallback for odd n16 and B=18.
 inline void xm_accum_kblk(
     __global const uchar *__restrict w_base,
     __local const half *xp_blk,
@@ -326,132 +372,127 @@ inline void xm_accum_kblk(
     if (is_b18 == 0 && total_u16 == 64u) {
         const size_t tk_stride = (size_t)tiles_n * 32u;
         __global const uint *tw = (__global const uint *)w_base + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 32u;
-        __attribute__((opencl_unroll_hint(1)))
-        for (int p = 0; p < p_lim; ++p) {
-            const uint2 pa = vload2((size_t)lane, tw);
-            const uint w0 = rotate(pa.x, 16u);
-            const uint w1 = rotate(pa.y, 16u);
-            const uint prev = xm_shfl_prev_u32(w1, sub_group_broadcast(w1, 15u), lane);
-            __local const half *xp = xp_blk + (p << 4);
-            const float4 xl = convert_float4(vload4(0, xp));
-            const float4 xh = convert_float4(vload4(2, xp));
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 28u)), xl.x, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 24u)), xl.y, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 20u)), xh.x, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 16u)), xh.y, a0);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 12u)), xl.x, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev,  8u)), xl.y, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev,  4u)), xh.x, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev,  0u)), xh.y, a1);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   28u)), xl.z, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   24u)), xl.w, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   20u)), xh.z, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   16u)), xh.w, a0);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   12u)), xl.z, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,    8u)), xl.w, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,    4u)), xh.z, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,    0u)), xh.w, a1);
+        if (p_lim > 0) {
+            uint2 pa = vload2((size_t)lane, tw);
             tw += tk_stride;
+            __attribute__((opencl_unroll_hint(1)))
+            for (int p = 0; p < p_lim; ++p) {
+                uint2 pa_nxt = pa;
+                if (p + 1 < p_lim) {
+                    pa_nxt = vload2((size_t)lane, tw);
+                    tw += tk_stride;
+                }
+                __local const half *xp = xp_blk + (p << 4);
+                const float4 xl = convert_float4(vload4(0, xp));
+                const float4 xh = convert_float4(vload4(2, xp));
+                const uint w0 = rotate(pa.x, 16u);
+                const uint w1 = rotate(pa.y, 16u);
+                const uint prev = xm_shfl_prev_u32(w1, sub_group_broadcast(w1, 15u), lane);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 28u)), xl.x, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 24u)), xl.y, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 20u)), xh.x, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 16u)), xh.y, a0);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev, 12u)), xl.x, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev,  8u)), xl.y, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev,  4u)), xh.x, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w0, prev,  0u)), xh.y, a1);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   28u)), xl.z, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   24u)), xl.w, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   20u)), xh.z, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   16u)), xh.w, a0);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,   12u)), xl.z, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,    8u)), xl.w, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,    4u)), xh.z, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k4_b16(w1, w0,    0u)), xh.w, a1);
+                pa = pa_nxt;
+            }
         }
     } else if (is_b18 == 0 && total_u16 == 32u) {
         const size_t tk_stride = (size_t)tiles_n * 16u;
         __global const uint *tw = (__global const uint *)w_base + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 16u;
-        __attribute__((opencl_unroll_hint(1)))
-        for (int p = 0; p < p_lim; ++p) {
-            const uint w0 = rotate(intel_sub_group_block_read(tw), 16u);
-            const uint prev = xm_shfl_prev_u32(w0, sub_group_broadcast(w0, 15u), lane);
-            __local const half *xp = xp_blk + (p << 4);
-            const float4 xl = convert_float4(vload4(0, xp));
-            const float4 xh = convert_float4(vload4(2, xp));
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 30u)), xl.x, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 28u)), xl.y, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 26u)), xh.x, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 24u)), xh.y, a0);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 22u)), xl.x, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 20u)), xl.y, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 18u)), xh.x, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 16u)), xh.y, a1);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 14u)), xl.z, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 12u)), xl.w, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 10u)), xh.z, a0);
-            a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  8u)), xh.w, a0);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  6u)), xl.z, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  4u)), xl.w, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  2u)), xh.z, a1);
-            a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  0u)), xh.w, a1);
+        if (p_lim > 0) {
+            uint raw = intel_sub_group_block_read(tw);
             tw += tk_stride;
-        }
-    } else if (is_b18 == 0 && total_u16 == 48u) {
-        const size_t tk_stride = (size_t)tiles_n * 48u;
-        __global const ushort *tw = (__global const ushort *)w_base +
-                                    ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 48u;
-        const int u_base = lane * 3;
-        __attribute__((opencl_unroll_hint(1)))
-        for (int p = 0; p < p_lim; ++p) {
-            const uint u0 = (uint)tw[u_base + 0];
-            const uint u1 = (uint)tw[u_base + 1];
-            const uint u2 = (uint)tw[u_base + 2];
-            const uint pu = xm_shfl_prev_u32(u2, sub_group_broadcast(u2, 15u), lane);
-            const uint h0 = (pu << 16) | u0;
-            const uint h1 = (u0 << 16) | u1;
-            const uint h2 = (u1 << 16) | u2;
-            __local const half *xp = xp_blk + (p << 4);
-            const float4 xl = convert_float4(vload4(0, xp));
-            const float4 xh = convert_float4(vload4(2, xp));
-            a0 = fma(xm_cubic02_f32_from_s16((ushort)(h0 >> 13)), xl.x, a0);
-            a0 = fma(xm_cubic02_f32_from_s16((ushort)(h0 >> 10)), xl.y, a0);
-            a0 = fma(xm_cubic02_f32_from_s16((ushort)(h0 >>  7)), xh.x, a0);
-            a0 = fma(xm_cubic02_f32_from_s16((ushort)(h0 >>  4)), xh.y, a0);
-            a1 = fma(xm_cubic02_f32_from_s16((ushort)(h0 >>  1)), xl.x, a1);
-            a1 = fma(xm_cubic02_f32_from_s16((ushort)(h1 >> 14)), xl.y, a1);
-            a1 = fma(xm_cubic02_f32_from_s16((ushort)(h1 >> 11)), xh.x, a1);
-            a1 = fma(xm_cubic02_f32_from_s16((ushort)(h1 >>  8)), xh.y, a1);
-            a0 = fma(xm_cubic02_f32_from_s16((ushort)(h1 >>  5)), xl.z, a0);
-            a0 = fma(xm_cubic02_f32_from_s16((ushort)(h1 >>  2)), xl.w, a0);
-            a0 = fma(xm_cubic02_f32_from_s16((ushort)(h2 >> 15)), xh.z, a0);
-            a0 = fma(xm_cubic02_f32_from_s16((ushort)(h2 >> 12)), xh.w, a0);
-            a1 = fma(xm_cubic02_f32_from_s16((ushort)(h2 >>  9)), xl.z, a1);
-            a1 = fma(xm_cubic02_f32_from_s16((ushort)(h2 >>  6)), xl.w, a1);
-            a1 = fma(xm_cubic02_f32_from_s16((ushort)(h2 >>  3)), xh.z, a1);
-            a1 = fma(xm_cubic02_f32_from_s16((ushort)(h2 >>  0)), xh.w, a1);
-            tw += tk_stride;
+            __attribute__((opencl_unroll_hint(1)))
+            for (int p = 0; p < p_lim; ++p) {
+                uint raw_nxt = raw;
+                if (p + 1 < p_lim) {
+                    raw_nxt = intel_sub_group_block_read(tw);
+                    tw += tk_stride;
+                }
+                __local const half *xp = xp_blk + (p << 4);
+                const float4 xl = convert_float4(vload4(0, xp));
+                const float4 xh = convert_float4(vload4(2, xp));
+                const uint w0 = rotate(raw, 16u);
+                const uint prev = xm_shfl_prev_u32(w0, sub_group_broadcast(w0, 15u), lane);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 30u)), xl.x, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 28u)), xl.y, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 26u)), xh.x, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 24u)), xh.y, a0);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 22u)), xl.x, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 20u)), xl.y, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 18u)), xh.x, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 16u)), xh.y, a1);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 14u)), xl.z, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 12u)), xl.w, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev, 10u)), xh.z, a0);
+                a0 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  8u)), xh.w, a0);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  6u)), xl.z, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  4u)), xl.w, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  2u)), xh.z, a1);
+                a1 = fma(xm_cubic02_f32_from_s16(xm_extract_k2_b16(w0, prev,  0u)), xh.w, a1);
+                raw = raw_nxt;
+            }
         }
     } else if (is_b18 == 0 && total_u16 >= 24u && total_u16 <= 80u && (total_u16 & 1u) == 0u) {
+        const uint n32 = total_u16 >> 1;
         const uint ka = total_u16 >> 4;
-        const uint total_bits = total_u16 << 4;
-        const uint base_bit = (uint)lane * total_u16;
-        const size_t tk_stride = (size_t)tiles_n * (size_t)total_u16;
-        __global const ushort *tw = (__global const ushort *)w_base +
-                                    ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)total_u16;
+        const uint sb = (lane == 0) ? (total_u16 * 16u - 16u) : ((uint)lane * total_u16 - 16u);
+        const uint u0_i = sb >> 5;
+        const uint u1_i = select(u0_i + 1u, 0u, u0_i + 1u == n32);
+        const uint u2_i = select(u1_i + 1u, 0u, u1_i + 1u == n32);
+        const int need_w3 = (total_u16 > 48u);
+        const int q2_hi   = (total_u16 > 62u);
+        const uint u3_i = need_w3 ? select(u2_i + 1u, 0u, u2_i + 1u == n32) : u2_i;
+        const uint boff = sb & 31u;
+        const uint rsh = (32u - boff) & 31u;
+        const uint nz_mask = (uint)(-(int)(boff != 0u));
+        const size_t tk_stride = (size_t)tiles_n * (size_t)n32;
+        __global const uint *tw = (__global const uint *)w_base +
+                                  ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32;
+        __global const uint *tp0 = tw + u0_i;
+        __global const uint *tp1 = tw + u1_i;
+        __global const uint *tp2 = tw + u2_i;
+        __global const uint *tp3 = tw + u3_i;
+        uint eb = 0u;
+        // Proven safe for ANY mask16 with popcount == frac:
+        //   n16 <= 48: E_0..E_15 <= 48 (all win0, base 48)
+        //   50..62:    E_0..E_11 <= 48 (win0, base 48), E_12..E_15 in [39..62] (win1, base 80)
+        //   66..80:    E_0..E_7  <= 40 (win0, base 48), E_8..E_15  in [36..80] (win1, base 80)
+        const uint p0 = xm_pack4_shifts(ka, mask16 >>  0, &eb, 48u);
+        const uint p1 = xm_pack4_shifts(ka, mask16 >>  4, &eb, 48u);
+        const uint p2 = xm_pack4_shifts(ka, mask16 >>  8, &eb, q2_hi   ? 80u : 48u);
+        const uint p3 = xm_pack4_shifts(ka, mask16 >> 12, &eb, need_w3 ? 80u : 48u);
+        int p = 0;
         __attribute__((opencl_unroll_hint(1)))
-        for (int p = 0; p < p_lim; ++p) {
-            xm_fill_tile_u16_slm(tw, slm_tw, total_u16, lane);
+        for (; p + 1 < p_lim; p += 2) {
+            const uint a_r0 = tp0[0], a_r1 = tp1[0], a_r2 = tp2[0];
+            const uint a_r3 = need_w3 ? tp3[0] : 0u;
+            const uint b_r0 = tp0[tk_stride], b_r1 = tp1[tk_stride], b_r2 = tp2[tk_stride];
+            const uint b_r3 = need_w3 ? tp3[tk_stride] : 0u;
+            tp0 += 2u * tk_stride; tp1 += 2u * tk_stride;
+            tp2 += 2u * tk_stride; tp3 += 2u * tk_stride;
             __local const half *xp = xp_blk + (p << 4);
-            const float4 xl = convert_float4(vload4(0, xp));
-            const float4 xh = convert_float4(vload4(2, xp));
-            uint b = base_bit;
-            __attribute__((opencl_unroll_hint(1)))
-            for (int q = 0; q < 4; ++q) {
-                const uint m4 = mask16 >> (uint)(q * 4);
-                const float x0 = (q & 2) ? xl.z : xl.x;
-                const float x1 = (q & 2) ? xl.w : xl.y;
-                const float x2 = (q & 2) ? xh.z : xh.x;
-                const float x3 = (q & 2) ? xh.w : xh.y;
-                float acc = (q & 1) ? a1 : a0;
-                b += ka + ((m4 >> 0) & 1u);
-                acc = fma(xm_cubic02_f32_from_s16(xm_extract_u16_endbit_slm(slm_tw, b, total_bits, total_u16)), x0, acc);
-                b += ka + ((m4 >> 1) & 1u);
-                acc = fma(xm_cubic02_f32_from_s16(xm_extract_u16_endbit_slm(slm_tw, b, total_bits, total_u16)), x1, acc);
-                b += ka + ((m4 >> 2) & 1u);
-                acc = fma(xm_cubic02_f32_from_s16(xm_extract_u16_endbit_slm(slm_tw, b, total_bits, total_u16)), x2, acc);
-                b += ka + ((m4 >> 3) & 1u);
-                acc = fma(xm_cubic02_f32_from_s16(xm_extract_u16_endbit_slm(slm_tw, b, total_bits, total_u16)), x3, acc);
-                if (q & 1) a1 = acc;
-                else       a0 = acc;
-            }
-            tw += tk_stride;
+            XM_FRAC_STEP16(a_r0, a_r1, a_r2, a_r3, xp);
+            XM_FRAC_STEP16(b_r0, b_r1, b_r2, b_r3, xp + 16);
+        }
+        if (p < p_lim) {
+            const uint a_r0 = tp0[0], a_r1 = tp1[0], a_r2 = tp2[0];
+            const uint a_r3 = need_w3 ? tp3[0] : 0u;
+            XM_FRAC_STEP16(a_r0, a_r1, a_r2, a_r3, xp_blk + (p << 4));
         }
     } else {
+#undef XM_FRAC_STEP16
         const uint ka = total_u16 >> 4;
         const uint total_bits = total_u16 << 4;
         const uint base_bit = (uint)lane * total_u16;

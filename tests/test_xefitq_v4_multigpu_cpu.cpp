@@ -309,6 +309,98 @@ static void test_doctor_kroq_detection() {
     const auto prof2 = doctor::load_model_profile(tmp2.string(), g, known);
     CHECK(known && prof2.format == hwpolicy::ModelFormat::Kroq, "doctor detects .kroq_v1.header in safetensors");
     std::filesystem::remove_all(tmp2);
+
+    // NemoChonk params.json + .kroq_v1.header -> Kroq (not Mxfp4!).
+    const auto tmp3 = std::filesystem::temp_directory_path() / "xe_test_kroq_doctor_nemochonk_cpu";
+    std::filesystem::remove_all(tmp3);
+    std::filesystem::create_directories(tmp3);
+    {
+        std::ofstream pf(tmp3 / "params.json");
+        pf << R"({"hybrid_layer_pattern":"M*","moe":{"num_experts":128}})";
+    }
+    {
+        const std::string hdr = R"({"layers.0.attention.wq.kroq_v1.header":{"dtype":"U32","shape":[12],"data_offsets":[0,48]}})";
+        const uint64_t hn = hdr.size();
+        unsigned char le[8]{};
+        for (int i = 0; i < 8; ++i) le[i] = static_cast<unsigned char>((hn >> (i * 8)) & 0xFFu);
+        std::ofstream sf(tmp3 / "model-00001-of-00001.safetensors", std::ios::binary);
+        sf.write(reinterpret_cast<const char*>(le), 8);
+        sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    }
+    known = false;
+    const auto prof3 = doctor::load_model_profile(tmp3.string(), g, known);
+    CHECK(known && prof3.model_type == "nemochonk" && prof3.format == hwpolicy::ModelFormat::Kroq,
+          "doctor detects NemoChonk KroQ via params.json + .kroq_v1.header");
+    std::filesystem::remove_all(tmp3);
+
+    // NemoChonk params.json WITHOUT KroQ header -> stays Mxfp4 fallback.
+    const auto tmp4 = std::filesystem::temp_directory_path() / "xe_test_mxfp4_doctor_nemochonk_cpu";
+    std::filesystem::remove_all(tmp4);
+    std::filesystem::create_directories(tmp4);
+    {
+        std::ofstream pf(tmp4 / "params.json");
+        pf << R"({"hybrid_layer_pattern":"M*","moe":{"num_experts":128}})";
+    }
+    known = false;
+    const auto prof4 = doctor::load_model_profile(tmp4.string(), g, known);
+    CHECK(known && prof4.model_type == "nemochonk" && prof4.format == hwpolicy::ModelFormat::Mxfp4,
+          "doctor keeps Mxfp4 fallback for non-KroQ NemoChonk params.json");
+    std::filesystem::remove_all(tmp4);
+}
+
+static void test_pp_microbatch_wave_dispatch() {
+    for (int s : {2, 4}) {
+        for (int c = 1; c <= 16; ++c) {
+            for (int max_mb : {1, 2, 4}) {
+                std::vector<int> outputs(static_cast<size_t>(c), -1);
+                std::vector<int> seen(static_cast<size_t>(c), 0);
+                // Double-buffered hop state keyed by [boundary * 2 + parity][slot_id] -> value.
+                std::vector<std::vector<int>> hop_buf(static_cast<size_t>((s - 1) * 2),
+                                                      std::vector<int>(static_cast<size_t>(c), -1));
+                std::vector<int> stage_done(static_cast<size_t>(s) * static_cast<size_t>(c), 0);
+                PPMicroBatchSchedule used{};
+                const bool ok = q4_pp_run_microbatch_slots(
+                    s, c, max_mb,
+                    [](int) { return true; },
+                    [&](const Q4PPPipeTask& t, const PPMicroBatchSlot& mb) {
+                        for (int sid : mb.slot_ids) {
+                            const int val = (t.stage == 0)
+                                ? (sid * 17 + 5)
+                                : (hop_buf[static_cast<size_t>((t.stage - 1) * 2 + t.hop_read_slot)][static_cast<size_t>(sid)] * 3 + t.stage);
+                            if (t.stage + 1 < s) {
+                                hop_buf[static_cast<size_t>(t.stage * 2 + t.hop_write_slot)][static_cast<size_t>(sid)] = val;
+                            }
+                            if (t.is_last_stage) {
+                                outputs[static_cast<size_t>(sid)] = val;
+                                seen[static_cast<size_t>(sid)] += 1;
+                            }
+                            stage_done[static_cast<size_t>(t.stage) * static_cast<size_t>(c) + static_cast<size_t>(sid)] += 1;
+                        }
+                    },
+                    &used);
+                CHECK(ok, "microbatch dispatch ok S=%d C=%d mb=%d", s, c, max_mb);
+                CHECK(verify_pp_microbatch_schedule(used), "used schedule valid S=%d C=%d mb=%d", s, c, max_mb);
+                for (int sid = 0; sid < c; ++sid) {
+                    int ref = sid * 17 + 5;
+                    for (int st = 1; st < s; ++st) ref = ref * 3 + st;
+                    CHECK(seen[static_cast<size_t>(sid)] == 1, "slot %d seen once S=%d C=%d mb=%d", sid, s, c, max_mb);
+                    CHECK(outputs[static_cast<size_t>(sid)] == ref, "slot %d order/value exact S=%d C=%d mb=%d", sid, s, c, max_mb);
+                    for (int st = 0; st < s; ++st) {
+                        CHECK(stage_done[static_cast<size_t>(st) * static_cast<size_t>(c) + static_cast<size_t>(sid)] == 1,
+                              "stage %d ran slot %d once", st, sid);
+                    }
+                }
+            }
+        }
+    }
+    // Abort path returns false cleanly without running past abort wave.
+    int aborted_wave = -1;
+    CHECK(!q4_pp_run_microbatch_slots(
+              4, 8, 1,
+              [&](int w) { aborted_wave = w; return w < 2; },
+              [](const Q4PPPipeTask&, const PPMicroBatchSlot&) {}),
+          "microbatch wave abort returns false");
+    CHECK(aborted_wave == 2, "microbatch wave aborted at wave 2");
 }
 
 int main() {
@@ -316,6 +408,7 @@ int main() {
     test_pp_auto_heterogeneous_and_homogeneous();
     test_tp_ep_alignment_and_guards();
     test_pp_microbatch_schedules();
+    test_pp_microbatch_wave_dispatch();
     test_doctor_kroq_detection();
     if (g_failed != 0) {
         std::printf("FAILED: %d / %d checks\n", g_failed, g_checks);

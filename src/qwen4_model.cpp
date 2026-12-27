@@ -18,6 +18,7 @@
 #include "xefitq_v4_moe_dispatch.hpp"
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_moe_slab.hpp"
+#include "xefitq_v4_multigpu_plan.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1819,7 +1820,7 @@ static Q4MoE load_exl3_moe_proj(L0Runtime& l0, const SafetensorsStore& st, const
 static Q4MoE load_exl3_moe_proj_ep(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                    const std::string& layer_prefix, const char* proj_name, int E,
                                    int full_K, int full_N, int ep_rank, int ep_size) {
-    if (ep_size != 2 || ep_rank < 0 || ep_rank >= ep_size) {
+    if ((ep_size != 2 && ep_size != 4) || ep_rank < 0 || ep_rank >= ep_size) {
         throw std::runtime_error("Fail-closed: EXL3 MoE EP invalid rank/size");
     }
     const int bits2 = ecfg.validate_uniform_moe_layer(layer_prefix, proj_name, E);
@@ -2887,7 +2888,7 @@ Q4MoE load_q4_moe_tp(L0Runtime& l0, const SafetensorsStore& st, const std::strin
 static Q4MoE load_q4_moe_ep(L0Runtime& l0, const SafetensorsStore& st, const std::string& prefix,
                             int E, int full_K, int full_N, int ep_rank, int ep_size,
                             const i8tiers::I8TierTable& i8) {
-    if (ep_size != 2 || ep_rank < 0 || ep_rank >= ep_size) {
+    if ((ep_size != 2 && ep_size != 4) || ep_rank < 0 || ep_rank >= ep_size) {
         throw std::runtime_error("Fail-closed: Qwen4 MoE EP invalid rank/size");
     }
     const int E_loc = q4_ep_local_count(E, ep_rank, ep_size);
@@ -3168,21 +3169,21 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     ep_size_ = ep_size;
     ep_peer_ = ep_peer;
     defer_tp_moe_ = defer_tp_moe;
-    if (ep_size_ != 1 && ep_size_ != 2) {
-        throw std::runtime_error("Fail-closed: --ep must be 1 or 2 (got " + std::to_string(ep_size_) + ")");
+    if (!q4_ep_size_supported(ep_size_)) {
+        throw std::runtime_error("Fail-closed: --ep must be 1, 2, or 4 (got " + std::to_string(ep_size_) + ")");
     }
     if (ep_size_ > 1) {
         if (ep_rank_ < 0 || ep_rank_ >= ep_size_) {
             throw std::runtime_error("Fail-closed: invalid EP rank " + std::to_string(ep_rank_));
         }
         if (tp_size_ != 1 || layer_begin != 0 || layer_end >= 0) {
-            throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --tp or --pp");
+            throw std::runtime_error("Fail-closed: --ep cannot combine with --tp or --pp");
         }
         if (moe_opt_.enabled) {
-            throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --moe-cache-slots");
+            throw std::runtime_error("Fail-closed: --ep cannot combine with --moe-cache-slots");
         }
         if (!ep_peer_) {
-            throw std::runtime_error("Fail-closed: --ep 2 requires the peer coordinator");
+            throw std::runtime_error("Fail-closed: --ep requires the peer coordinator");
         }
     }
     if (tp_size_ != 1 && (layer_begin != 0 || layer_end >= 0)) {
@@ -3398,8 +3399,8 @@ static void qwen4_init_xefitq_moe_slab_slot(
     if (tp_size > 1 && ep_size > 1) {
         throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE does not combine --tp > 1 and --ep > 1");
     }
-    if (ep_size != 1 && ep_size != 2) {
-        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE --ep supports only 1 or 2");
+    if (!q4_ep_size_supported(ep_size)) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE --ep supports only 1, 2, or 4");
     }
     if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size || ep_rank < 0 || ep_rank >= ep_size) {
         throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE rank/world out of range");
@@ -3524,8 +3525,8 @@ static void qwen4_load_xefitq_moe_layer(
     if (tp_size > 1 && ep_size > 1) {
         throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE does not combine --tp > 1 and --ep > 1");
     }
-    if (ep_size != 1 && ep_size != 2) {
-        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE --ep supports only 1 or 2");
+    if (!q4_ep_size_supported(ep_size)) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE --ep supports only 1, 2, or 4");
     }
     const uint32_t E_loc_u = xf.moe_local_experts[(size_t)layer];
     const uint32_t I_begin_u = xf.moe_inter_begin[(size_t)layer];
@@ -10850,8 +10851,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         if (tp_size_ > 1 && ep_active()) {
             throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab dispatch does not combine --tp > 1 and --ep > 1");
         }
-        if (ep_active() && ep_size_ != 2) {
-            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab --ep supports only 1 or 2");
+        if (ep_active() && !q4_ep_size_supported(ep_size_)) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab --ep supports only 1, 2, or 4");
         }
         if (offload_phase != 0) {
             throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slabs do not use the EXL3/XeBit offload phases");
@@ -23330,6 +23331,115 @@ void Qwen4PPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
     for (auto& rk : ranks_) {
         for (int m = 0; m < M; ++m) rk->ensure_slot_kv_capacity(slot_ids[m], positions[m] + 1);
     }
+    const bool no_pp_mb = env_flag_on("XE_NO_PP_MICROBATCH");
+    bool ts_on = false;
+    for (const auto& rk : ranks_) ts_on = ts_on || rk->l0_.ts_enabled_;
+    if (!no_pp_mb && !verify && !front.mrope_step_active_ && !ts_on && pp_size_ >= 2 && M >= 2) {
+        for (auto& rk : ranks_) {
+            if (rk->imm_dirty_) { rk->l0_.sync(); rk->imm_dirty_ = false; }
+        }
+        const size_t hc_bytes_per_row = (size_t)cfg_.hc_dim() * 2u;
+        const int max_mb = 1;
+        ensure_pp_pipe_hops((size_t)max_mb * hc_bytes_per_row);
+        std::vector<std::vector<int>> slot_saved((size_t)pp_size_, std::vector<int>((size_t)max_mb));
+        std::vector<std::vector<int>> pos_saved((size_t)pp_size_, std::vector<int>((size_t)max_mb));
+        bool need_ple_relay = false;
+        for (size_t s = 1; s < ranks_.size(); ++s) {
+            if (ranks_[s]->owns_layer(cfg_.ple_layer_idx)) need_ple_relay = true;
+        }
+        std::vector<std::vector<uint16_t>> ple_saved;
+        if (need_ple_relay) {
+            const size_t ple_elems = (size_t)max_mb * (size_t)cfg_.ple_embed_dim;
+            ple_saved.assign((size_t)pp_size_, std::vector<uint16_t>(ple_elems));
+        }
+        std::vector<int> mb_toks((size_t)max_mb);
+        const PPMicroBatchSchedule sch_ref = plan_pp_microbatches(pp_size_, M, max_mb);
+        try {
+            (void)q4_pp_run_microbatch_slots(
+                pp_size_, M, max_mb,
+                [&](int wave) -> bool {
+                    const auto wtasks = q4_pp_wave_tasks(pp_size_, sch_ref.num_microbatches, wave);
+                    // Update stages in reverse order so stage s reads stage s-1's previous wave buffer before overwrite.
+                    for (int ti = (int)wtasks.size() - 1; ti >= 0; --ti) {
+                        const auto& t = wtasks[(size_t)ti];
+                        if (t.stage == 0) continue;
+                        const auto& mb = sch_ref.microbatches[(size_t)t.chunk];
+                        const int mb_m = (int)mb.slot_ids.size();
+                        for (int j = 0; j < mb_m; ++j) {
+                            const int idx = mb.slot_ids[(size_t)j];
+                            slot_saved[(size_t)t.stage][(size_t)j] = slot_ids[idx];
+                            pos_saved[(size_t)t.stage][(size_t)j] = positions[idx];
+                        }
+                        std::memcpy(ranks_[(size_t)t.stage]->h_pos_stage_, pos_saved[(size_t)t.stage].data(),
+                                    (size_t)mb_m * sizeof(int));
+                        if (need_ple_relay) {
+                            std::memcpy(ple_saved[(size_t)t.stage].data(), ple_saved[(size_t)(t.stage - 1)].data(),
+                                        (size_t)mb_m * (size_t)cfg_.ple_embed_dim * 2u);
+                            if (ranks_[(size_t)t.stage]->owns_layer(cfg_.ple_layer_idx)) {
+                                std::memcpy(ranks_[(size_t)t.stage]->h_ple_stage_, ple_saved[(size_t)t.stage].data(),
+                                            (size_t)mb_m * (size_t)cfg_.ple_embed_dim * 2u);
+                            }
+                        }
+                    }
+                    if (wave < sch_ref.num_microbatches) {
+                        const auto& mb = sch_ref.microbatches[(size_t)wave];
+                        const int mb_m = (int)mb.slot_ids.size();
+                        for (int j = 0; j < mb_m; ++j) {
+                            const int idx = mb.slot_ids[(size_t)j];
+                            slot_saved[0][(size_t)j] = slot_ids[idx];
+                            pos_saved[0][(size_t)j] = positions[idx];
+                            mb_toks[(size_t)j] = tok_ids[idx];
+                        }
+                        front.gather_multi_slot_host_inputs(slot_saved[0].data(),
+                                                            mb_toks.data(),
+                                                            pos_saved[0].data(),
+                                                            mb_m, /*verify=*/false);
+                        if (need_ple_relay) {
+                            std::memcpy(ple_saved[0].data(), front.h_ple_stage_,
+                                        (size_t)mb_m * (size_t)cfg_.ple_embed_dim * 2u);
+                        }
+                    }
+                    return true;
+                },
+                [&](const Q4PPPipeTask& t, const PPMicroBatchSlot& mb) {
+                    Qwen4Engine& e = *ranks_[(size_t)t.stage];
+                    const int mb_m = (int)mb.slot_ids.size();
+                    const size_t bytes = (size_t)mb_m * hc_bytes_per_row;
+                    if (t.stage > 0) {
+                        const size_t idx = (size_t)(t.stage - 1) * 2u + (size_t)t.hop_read_slot;
+                        if (peer_p2p_) e.l0_.d2d(e.d_hc_state_, d_pp_hop_[idx], bytes);
+                        else           e.l0_.h2d(e.d_hc_state_, h_pp_hop_[idx], bytes);
+                    }
+                    e.enqueue_multi_slot_step_body(slot_saved[(size_t)t.stage].data(),
+                                                   pos_saved[(size_t)t.stage].data(),
+                                                   mb_m, compute_topk, /*verify=*/false);
+                    if (t.stage + 1 < pp_size_) {
+                        const size_t idx = (size_t)t.stage * 2u + (size_t)t.hop_write_slot;
+                        if (peer_p2p_) e.l0_.d2d(d_pp_hop_[idx], e.d_hc_state_, bytes);
+                        else           e.l0_.d2h(h_pp_hop_[idx], e.d_hc_state_, bytes);
+                    }
+                    e.l0_.sync();
+                    if (t.is_last_stage && out_next_tokens) {
+                        for (int j = 0; j < mb_m; ++j) {
+                            out_next_tokens[mb.slot_ids[(size_t)j]] = back.h_out_tok_[j];
+                        }
+                    }
+                });
+        } catch (...) {
+            for (auto& rk : ranks_) {
+                try { rk->l0_.sync(); } catch (...) {}
+                try {
+                    if (rk->d_router_cnt_) rk->l0_.memset_zero(rk->d_router_cnt_, 64);
+                    if (rk->d_moe_gu_cnt_) rk->l0_.memset_zero(rk->d_moe_gu_cnt_, rk->d_moe_gu_cnt_bytes_);
+                    if (rk->d_router_cnt_ || rk->d_moe_gu_cnt_) rk->l0_.sync();
+                } catch (...) {}
+            }
+            throw;
+        }
+        for (auto& rk : ranks_) rk->imm_dirty_ = false;
+        back.topk_ready_ = true;
+        return;
+    }
     front.gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M, verify);
     for (size_t s = 1; s < ranks_.size(); ++s) ranks_[s]->copy_host_stage_from(front, M);
     try {
@@ -23359,6 +23469,10 @@ void Qwen4PPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
 // =========================================================================
 void Qwen4Engine::link_ep_peers() {
     if (!ep_active()) return;
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: Qwen4 runtime P2P EP link currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + ")");
+    }
     if (!ep_peer_) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 link without peer coordinator");
     if (!ep_peer_->p2p) {
         if (!h_ep_host_ || !ep_peer_->rank_host[1 - ep_rank_]) {
@@ -23412,6 +23526,10 @@ void Qwen4Engine::check_ep_errors() {
 
 void Qwen4Engine::ep_exch_rows_bf16(void* exp_out, const void* orig_ids, int M, int top_k) {
     if (!ep_active() || M <= 0) return;
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: Qwen4 runtime P2P row exchange currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + ")");
+    }
     if (!ep_peer_) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 row exchange without peer coordinator");
     if (!q4_ep_use_row_exch(M, top_k)) {
         throw std::runtime_error("Fail-closed: qwen4_ep_exch_rows_bf16 called outside M<=16, top_k<=16");
@@ -23457,6 +23575,10 @@ void Qwen4Engine::ep_exch_rows_bf16(void* exp_out, const void* orig_ids, int M, 
 
 void Qwen4Engine::ep_allreduce_routed_f32(void* acc, int M) {
     if (!ep_active() || M <= 0) return;
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: Qwen4 runtime P2P routed AllReduce currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + ")");
+    }
     if (!ep_peer_) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 AllReduce without peer coordinator");
     const int H = cfg_.hidden_size;
     if (!ep_peer_->p2p) {
@@ -23524,7 +23646,7 @@ Qwen4EPGroup::Qwen4EPGroup(const std::vector<int>& device_indices, bool force_sp
                            const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch,
                            Q4KvLayout kv_layout, bool kv_unified, size_t kv_pool_bytes, int max_decode_batch)
     : ep_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
-    if (ep_size_ != 2) throw std::runtime_error("Fail-closed: Qwen4EPGroup requires exactly 2 devices (--ep 2)");
+    if (ep_size_ != 2) throw std::runtime_error("Fail-closed: Qwen4EPGroup runtime P2P currently supports 2 devices (--ep 2); 4-rank sharding/planning is CPU-validated");
     if (device_indices[0] == device_indices[1]) {
         throw std::runtime_error("Fail-closed: --ep 2 ranks need distinct devices (--devices)");
     }

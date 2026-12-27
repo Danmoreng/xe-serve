@@ -750,7 +750,9 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         if (!pf || !JsonParser::try_parse_strict(pbuf.str(), pcfg) || pcfg.type != JsonVal::Object) return m;
         if (!pcfg.has("hybrid_layer_pattern") || !pcfg.has("moe")) return m;
         m.model_type = "nemochonk";
-        m.format = hwpolicy::ModelFormat::Mxfp4;
+        m.format = hwpolicy::dir_has_kroq_safetensors_header(dir)
+            ? hwpolicy::ModelFormat::Kroq
+            : hwpolicy::ModelFormat::Mxfp4;
         m.moe = true;
         known = true;
         for (const auto& ent : fs::directory_iterator(dir, ec)) {

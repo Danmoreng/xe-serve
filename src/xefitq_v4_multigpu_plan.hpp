@@ -8,6 +8,7 @@
 //   2. Exact --tp N / --ep N sharding and 256-alignment validator (N in {1, 2, 4}) across 12 families.
 //   3. Micro-batched 1F PP concurrency schedule planner eliminating pipeline bubbles (C = 2..32).
 
+#include "qwen4_pp_pipe.hpp"
 #include "qwen4_pp_split.hpp"
 #include "tp_collective.hpp"
 #include "xefitq_v4_format.hpp"
@@ -380,6 +381,55 @@ inline bool verify_pp_microbatch_schedule(const PPMicroBatchSchedule& s) {
                 return false;
         }
     }
+    return true;
+}
+
+// Dispatches `active_slots` across `pp_size` pipeline stages using `plan_pp_microbatches()` and
+// executes every wave through `q4_pp_run_wave_schedule()` when `pp_size >= 2 && K >= 2`.
+// For `active_slots == 0` returns true immediately; for `pp_size == 1` or `K == 1` runs serially
+// through the same callbacks with matching Q4PPPipeTask metadata.
+template <class BeforeWave, class RunMicrobatch>
+inline bool q4_pp_run_microbatch_slots(
+    int pp_size, int active_slots, int max_microbatch,
+    BeforeWave&& before_wave, RunMicrobatch&& run_mb,
+    PPMicroBatchSchedule* out_schedule = nullptr) {
+    const PPMicroBatchSchedule sch = plan_pp_microbatches(pp_size, active_slots, max_microbatch);
+    if (active_slots == 0) {
+        if (out_schedule) *out_schedule = sch;
+        return true;
+    }
+    if (!verify_pp_microbatch_schedule(sch)) {
+        throw std::runtime_error("Fail-closed: q4_pp_run_microbatch_slots produced invalid schedule");
+    }
+    if (pp_size >= 2 && sch.num_microbatches >= 2) {
+        const bool ok = q4_pp_run_wave_schedule(
+            pp_size, sch.num_microbatches,
+            std::forward<BeforeWave>(before_wave),
+            [&](const Q4PPPipeTask& t) {
+                run_mb(t, sch.microbatches[static_cast<size_t>(t.chunk)]);
+            });
+        if (out_schedule) *out_schedule = sch;
+        return ok;
+    }
+    for (int w = 0; w < sch.total_waves; ++w) {
+        if (!before_wave(w)) {
+            if (out_schedule) *out_schedule = sch;
+            return false;
+        }
+        for (const auto& step : sch.steps) {
+            if (step.wave != w) continue;
+            Q4PPPipeTask t;
+            t.stage = step.stage;
+            t.chunk = step.microbatch_id;
+            t.hop_read_slot = (step.stage > 0) ? q4_pp_hop_slot(step.microbatch_id) : -1;
+            t.hop_write_slot = (step.stage + 1 < pp_size) ? q4_pp_hop_slot(step.microbatch_id) : -1;
+            t.is_first_stage = (step.stage == 0);
+            t.is_last_stage = (step.stage + 1 == pp_size);
+            t.is_last_chunk = (step.microbatch_id + 1 == sch.num_microbatches);
+            run_mb(t, sch.microbatches[static_cast<size_t>(step.microbatch_id)]);
+        }
+    }
+    if (out_schedule) *out_schedule = sch;
     return true;
 }
 
