@@ -61,7 +61,7 @@ inline XeFitqV4Route select_xefitq_v4_route(int m_rows, const XeFitqV4Header& hd
 // Per-SKU L2-strip width (multiple of 128 cols; bounded by scratch capacity and Xe-core count).
 inline int xefitq_v4_strip_n_for_sku(int n_total, int k_in, int xe_cores, size_t max_strip_bytes) noexcept {
     if (n_total <= 0 || k_in <= 0) return 0;
-    const int target = (xe_cores >= 32) ? 1024 : 512;
+    const int target = (xe_cores >= 32) ? 2048 : 512;
     int cap_n = target;
     if (max_strip_bytes > 0) {
         const size_t by_mem = max_strip_bytes / static_cast<size_t>(k_in);
@@ -69,6 +69,34 @@ inline int xefitq_v4_strip_n_for_sku(int n_total, int k_in, int xe_cores, size_t
     }
     cap_n = std::max(128, (cap_n / 128) * 128);
     return std::min(n_total, cap_n);
+}
+
+inline int xefitq_v4_row_chunk_cap(int max_rows) noexcept {
+    return (max_rows > 0) ? max_rows : 256;
+}
+
+inline int xefitq_v4_strip_unpack_count(int n_total, int k_in, int xe_cores, size_t max_strip_bytes) noexcept {
+    const int strip_n = xefitq_v4_strip_n_for_sku(n_total, k_in, xe_cores, max_strip_bytes);
+    if (strip_n <= 0) return 0;
+    return (n_total + strip_n - 1) / strip_n;
+}
+
+// Visits every N-strip once on the outside and row chunks on the inside so strip_s8/strip_f16
+// executes exactly ceil(n_total / strip_n) times regardless of m_rows.
+template <typename OnStrip, typename OnRowChunk>
+inline void xefitq_v4_for_each_strip_rows(
+    int m_rows, int max_rows, int n_total, int strip_n,
+    OnStrip&& on_strip, OnRowChunk&& on_row_chunk) {
+    if (m_rows <= 0 || n_total <= 0 || strip_n <= 0) return;
+    const int chunk_rows = xefitq_v4_row_chunk_cap(max_rows);
+    for (int n_begin = 0; n_begin < n_total; n_begin += strip_n) {
+        const int n_cnt = std::min(strip_n, n_total - n_begin);
+        on_strip(n_begin, n_cnt);
+        for (int r0 = 0; r0 < m_rows; r0 += chunk_rows) {
+            const int rows = std::min(chunk_rows, m_rows - r0);
+            on_row_chunk(n_begin, n_cnt, r0, rows);
+        }
+    }
 }
 
 #ifndef XE_SAFETENSORS_CPU_ONLY
@@ -645,9 +673,12 @@ struct XeFitqV4RowScratch {
     void* d_sx = nullptr;
     void* d_strip = nullptr;
     size_t strip_bytes = 0;
+    int max_rows = 256;
 };
 
 // Dense-equivalent KRQ1 linear: M=1 specialized/Horner decode, M>1 verify/strip/FP16 fallback.
+// When m_rows > sc.max_rows on L2StripS8S8/ExactFp16, hoists strip_s8/strip_f16 outside the
+// row-chunk loop so each N-strip is unpacked exactly once regardless of m_rows.
 inline void xefitq_v4_launch_linear_rows(
     L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
     const void* d_x_bf16, void* d_out_bf16, int m_rows, const XeFitqV4RowScratch& sc,
@@ -658,38 +689,98 @@ inline void xefitq_v4_launch_linear_rows(
     }
     k.require_loaded("xefitq_v4_launch_linear_rows");
     const int k_dim = static_cast<int>(w.hdr.k_pad);
+    const int n_tot = static_cast<int>(w.hdr.n_pad);
     const int n_dim = static_cast<int>(w.hdr.n_out);
     int use_suh = 0;
     const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
     const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
-    constexpr int kChunk = 256;
-    for (int r0 = 0; r0 < m_rows; r0 += kChunk) {
-        const int rows = std::min(kChunk, m_rows - r0);
-        const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
-        void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(n_dim) * 2u;
-        const XeFitqV4Route route = select_xefitq_v4_route(rows, w.hdr, policy, /*is_gemma4_12b=*/false, env);
-        if (route == XeFitqV4Route::DecodeM1) {
-            xefitq_v4_launch_decode_m1_fused(l0, k, w, xr, d_suh, use_suh, yr, sc.d_strip, sc.strip_bytes);
-        } else if (route == XeFitqV4Route::ExactFp16) {
-            xefitq_v4_launch_prefill_fp16_exact(
-                l0, k, w, xr, d_suh, sc.d_h16, sc.d_strip, sc.strip_bytes,
-                /*d_res_bf16=*/nullptr, yr, rows, n_dim, /*col_off=*/0, use_suh);
-        } else if (route == XeFitqV4Route::VerifyXmxM2_16) {
-            xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
-            xefitq_v4_launch_verify_m2_16(l0, k, w, sc.d_a8, sc.d_sx, yr, rows);
-        } else {
-            xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
-            xefitq_v4_launch_prefill_linear(
-                l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
-                /*d_res_bf16=*/nullptr, yr, rows, n_dim, /*col_off=*/0, policy,
-                /*is_gemma4_12b=*/false, env,
-                [&]() {
-                    xefitq_v4_launch_prefill_fp16_exact(
-                        l0, k, w, xr, d_suh, sc.d_h16, sc.d_strip, sc.strip_bytes,
-                        /*d_res_bf16=*/nullptr, yr, rows, n_dim, /*col_off=*/0, use_suh);
-                });
-        }
+    const int chunk_rows = xefitq_v4_row_chunk_cap(sc.max_rows);
+    const XeFitqV4Route route = select_xefitq_v4_route(m_rows, w.hdr, policy, /*is_gemma4_12b=*/false, env);
+
+    if (route == XeFitqV4Route::DecodeM1) {
+        xefitq_v4_launch_decode_m1_fused(l0, k, w, d_x_bf16, d_suh, use_suh, d_out_bf16, sc.d_strip, sc.strip_bytes);
+        return;
     }
+    if (route == XeFitqV4Route::VerifyXmxM2_16) {
+        xefitq_v4_launch_prefill_actq(l0, k, d_x_bf16, d_suh, sc.d_a8, sc.d_sx, m_rows, k_dim, use_h128, use_suh);
+        xefitq_v4_launch_verify_m2_16(l0, k, w, sc.d_a8, sc.d_sx, d_out_bf16, m_rows);
+        return;
+    }
+    if (route == XeFitqV4Route::ExactFp16) {
+        if (m_rows <= chunk_rows) {
+            xefitq_v4_launch_prefill_fp16_exact(
+                l0, k, w, d_x_bf16, d_suh, sc.d_h16, sc.d_strip, sc.strip_bytes,
+                /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, n_dim, /*col_off=*/0, use_suh);
+            return;
+        }
+        if (!k.k_rot_f16 || !k.k_strip_f16 || !k.k_gemm_f16_32x32) {
+            throw std::runtime_error("missing xefitq_v4 exact FP16 prefill fallback kernels");
+        }
+        const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+        const int n_tiles_n_tot = n_tot >> 4;
+        const int ka = static_cast<int>(w.hdr.n16 >> 4);
+        const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
+        const int is_b18 = (w.hdr.state_bits == 18u) ? 1 : 0;
+        const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
+        const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+        const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, k.xe_cores, sc.strip_bytes / 2u);
+        xefitq_v4_for_each_strip_rows(
+            m_rows, chunk_rows, n_tot, strip_n,
+            [&](int n_begin, int n_cnt) {
+                const uint32_t sgx = static_cast<uint32_t>((n_cnt + 127) / 128);
+                const uint32_t sgy = static_cast<uint32_t>(k_dim >> 4);
+                l0.launch(k.k_strip_f16, sgx, sgy, 1u, 128u, 1u, 1u,
+                          w.d_payload, sc.d_strip, n_begin, n_cnt, k_dim, n_tiles_n_tot, ka, frac_mask16, is_b18);
+            },
+            [&](int n_begin, int n_cnt, int r0, int rows) {
+                const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
+                void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(n_dim) * 2u;
+                l0.launch(k.k_rot_f16, static_cast<uint32_t>(rows), 1u, 1u, 128u, 1u, 1u,
+                          xr, d_suh, sc.d_h16, rows, k_dim, use_suh, h_in_mode);
+                const uint32_t ggx = static_cast<uint32_t>((n_cnt + 127) / 128);
+                const uint32_t ggy = static_cast<uint32_t>((rows + 255) / 256);
+                l0.launch(k.k_gemm_f16_32x32, ggx, ggy, 1u, 512u, 1u, 1u,
+                          sc.d_h16, sc.d_strip, w.d_svh_f16, nullptr, yr,
+                          rows, n_cnt, k_dim, n_begin, n_dim, 0, n_dim, eff_g, apply_h128, 0);
+            });
+        return;
+    }
+
+    if (m_rows <= chunk_rows) {
+        xefitq_v4_launch_prefill_actq(l0, k, d_x_bf16, d_suh, sc.d_a8, sc.d_sx, m_rows, k_dim, use_h128, use_suh);
+        xefitq_v4_launch_prefill_linear(
+            l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
+            /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, n_dim, /*col_off=*/0, policy,
+            /*is_gemma4_12b=*/false, env,
+            [&]() {
+                xefitq_v4_launch_prefill_fp16_exact(
+                    l0, k, w, d_x_bf16, d_suh, sc.d_h16, sc.d_strip, sc.strip_bytes,
+                    /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, n_dim, /*col_off=*/0, use_suh);
+            });
+        return;
+    }
+
+    // m_rows > chunk_rows on L2StripS8S8: unpack each N-strip once outside the row loop.
+    if (!k.k_gemm_s8s8_32x32) throw std::runtime_error("missing xefitq_v4_gemm_s8s8_32x32_h128_epilogue");
+    const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+    const float w_scale = kXeFitqV4Scale3600 * eff_g;
+    const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
+    const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, k.xe_cores, sc.strip_bytes);
+    xefitq_v4_for_each_strip_rows(
+        m_rows, chunk_rows, n_tot, strip_n,
+        [&](int n_begin, int n_cnt) {
+            xefitq_v4_launch_strip_s8(l0, k, w, sc.d_strip, nullptr, n_begin, n_cnt, 0);
+        },
+        [&](int n_begin, int n_cnt, int r0, int rows) {
+            const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
+            void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(n_dim) * 2u;
+            xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
+            const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
+            const uint32_t gy = static_cast<uint32_t>((rows + 255) / 256);
+            l0.launch(k.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
+                      sc.d_a8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
+                      rows, n_cnt, k_dim, n_begin, n_dim, 0, n_dim, w_scale, apply_h128, 0);
+        });
 }
 
 inline void xefitq_v4_launch_lora_merge(

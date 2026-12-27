@@ -2217,6 +2217,91 @@ void test_canonical_16x16_perm_a_h128_matvec() {
     }
 }
 
+void test_k1_prefill_humo_planners() {
+    // 1. Default & 5-field aggregate init backward compatibility for XeFitqV4RowScratch::max_rows.
+    check(xefitq_v4_row_chunk_cap(0) == 256, "row_chunk_cap(0) defaults to 256");
+    check(xefitq_v4_row_chunk_cap(-1) == 256, "row_chunk_cap(-1) defaults to 256");
+    check(xefitq_v4_row_chunk_cap(256) == 256, "row_chunk_cap(256) == 256");
+    check(xefitq_v4_row_chunk_cap(2048) == 2048, "row_chunk_cap(2048) == 2048");
+    check(xefitq_v4_row_chunk_cap(4096) == 4096, "row_chunk_cap(4096) == 4096");
+
+    // 2. strip_n_for_sku invariants across SKUs and memory budgets.
+    for (int xe : {16, 20, 32}) {
+        for (size_t cap : {size_t(4) << 20, size_t(16) << 20, size_t(20) << 20}) {
+            for (int k : {2048, 4096, 7680, 8192}) {
+                for (int n : {128, 512, 2048, 7680}) {
+                    const int sn = xefitq_v4_strip_n_for_sku(n, k, xe, cap);
+                    check(sn > 0 && sn <= n, "strip_n in (0, n]");
+                    if (sn < n) check((sn % 128) == 0, "partial strip_n is multiple of 128");
+                    const size_t by_mem = std::max<size_t>(128u, ((cap / static_cast<size_t>(k)) / 128u) * 128u);
+                    check(static_cast<size_t>(sn) <= by_mem, "strip_n respects strip_cap_bytes");
+                    const int unpacks = xefitq_v4_strip_unpack_count(n, k, xe, cap);
+                    check(unpacks == (n + sn - 1) / sn, "strip_unpack_count == ceil(n / strip_n)");
+                }
+            }
+        }
+    }
+    check(xefitq_v4_strip_n_for_sku(0, 2048, 32, 16u << 20) == 0, "strip_n(0, ...) == 0");
+    check(xefitq_v4_strip_n_for_sku(2048, 0, 32, 16u << 20) == 0, "strip_n(..., 0) == 0");
+    check(xefitq_v4_strip_n_for_sku(7680, 2048, 32, 16u << 20) == 2048, "B70 32 Xe-cores uses strip_n=2048");
+    check(xefitq_v4_strip_n_for_sku(7680, 2048, 20, 16u << 20) == 512, "B580 20 Xe-cores uses strip_n=512");
+
+    // 3. Hoisted strip-then-rows invariant: strip_s8 ALWAYS runs exactly once per N-strip regardless of m_rows.
+    auto verify_plan = [&](int m_rows, int max_rows, int n_tot, int strip_n) {
+        int strip_calls = 0;
+        int cur_n_begin = -1;
+        int cur_n_cnt = 0;
+        int cur_rows_sum = 0;
+        int total_n_cnt = 0;
+        int max_seen_rows = 0;
+        int chunk_calls = 0;
+
+        auto flush_strip = [&]() {
+            if (cur_n_begin >= 0) {
+                check(cur_rows_sum == m_rows, "hoisted strip covered all m_rows before next strip");
+                total_n_cnt += cur_n_cnt;
+            }
+        };
+
+        xefitq_v4_for_each_strip_rows(
+            m_rows, max_rows, n_tot, strip_n,
+            [&](int n_begin, int n_cnt) {
+                flush_strip();
+                check(n_begin == total_n_cnt, "strips contiguous in N");
+                cur_n_begin = n_begin;
+                cur_n_cnt = n_cnt;
+                cur_rows_sum = 0;
+                ++strip_calls;
+            },
+            [&](int n_begin, int n_cnt, int r0, int rows) {
+                check(n_begin == cur_n_begin && n_cnt == cur_n_cnt, "row chunk belongs to active hoisted strip");
+                check(r0 == cur_rows_sum, "row chunks contiguous within strip");
+                check(rows > 0 && rows <= xefitq_v4_row_chunk_cap(max_rows), "row chunk <= max_rows");
+                cur_rows_sum += rows;
+                max_seen_rows = std::max(max_seen_rows, rows);
+                ++chunk_calls;
+            });
+        flush_strip();
+
+        const int expect_strips = (m_rows > 0 && n_tot > 0 && strip_n > 0) ? ((n_tot + strip_n - 1) / strip_n) : 0;
+        const int eff_cap = xefitq_v4_row_chunk_cap(max_rows);
+        const int expect_row_chunks = (m_rows > 0 && n_tot > 0 && strip_n > 0) ? ((m_rows + eff_cap - 1) / eff_cap) : 0;
+        check(strip_calls == expect_strips, "strip unpack count == ceil(n_tot / strip_n), independent of m_rows");
+        check(chunk_calls == expect_strips * expect_row_chunks, "row chunk count exact");
+        check(total_n_cnt == ((m_rows > 0 && strip_n > 0) ? n_tot : 0), "all N columns covered");
+        if (m_rows > 0 && n_tot > 0) check(max_seen_rows <= eff_cap, "max seen chunk rows respected");
+    };
+
+    verify_plan(2048, 256, 7680, 1024); // 8 strips (NOT 64!)
+    verify_plan(4096, 256, 7680, 2048); // 4 strips (NOT 64!)
+    verify_plan(4096, 2048, 7680, 2048);
+    verify_plan(2048, 4096, 7680, 1024);
+    verify_plan(513, 256, 300, 128);    // tail rows=1 & tail cols=44
+    verify_plan(0, 256, 7680, 1024);
+    verify_plan(2048, 256, 0, 1024);
+    verify_plan(2048, 0, 2048, 1024);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2233,6 +2318,7 @@ int main(int argc, char** argv) {
     test_lora_involution_and_guards();
     test_fail_closed_safetensors_detector();
     test_tp_slicing_and_routing();
+    test_k1_prefill_humo_planners();
     test_kroq_canonical_krq1_krz1_and_env_aliases();
     test_kroq_wire_contract_and_scale_folding();
     test_glm5_slab_kroq_promotion_and_view_binding();

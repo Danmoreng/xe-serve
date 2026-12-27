@@ -250,6 +250,7 @@ struct Lfm3XeFitqScratch {
     size_t sx_bytes = 0;
     void* d_strip = nullptr;
     size_t strip_bytes = 0;
+    int max_rows = 0;
     mutable XeFitqV4RotM1Cache rot_cache;
 
     ~Lfm3XeFitqScratch() noexcept { release(); }
@@ -263,6 +264,7 @@ struct Lfm3XeFitqScratch {
         free_b(d_a_i8, a_i8_bytes);
         free_b(d_sx, sx_bytes);
         free_b(d_strip, strip_bytes);
+        max_rows = 0;
         rot_cache.clear();
         l0 = nullptr;
     }
@@ -279,6 +281,7 @@ struct Lfm3XeFitqScratch {
             d_a_i8  = rt.alloc_device(a_i8_bytes, 64);
             d_sx    = rt.alloc_device(sx_bytes, 64);
             d_strip = rt.alloc_device(strip_bytes, 64);
+            max_rows = static_cast<int>(max_m);
         } catch (...) {
             release();
             throw;

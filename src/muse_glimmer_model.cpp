@@ -1155,8 +1155,10 @@ struct MuseXeFitqScratch {
         const size_t need_sx  = (size_t)max_rows * (size_t)(max_k / 16 + 1) * sizeof(float);
         const int strip_n = xefitq_v4_strip_n_for_sku(std::max(128, max_n), std::max(256, max_k),
                                                       xe_cores, size_t(20) << 20);
-        const size_t need_strip = std::max<size_t>(size_t(4) << 20,
-                                                   (size_t)strip_n * (size_t)max_k * sizeof(uint16_t));
+        const size_t need_strip = std::min<size_t>(
+            size_t(20) << 20,
+            std::max<size_t>(size_t(4) << 20,
+                             (size_t)strip_n * (size_t)max_k * sizeof(uint16_t)));
         try {
             d_a_f16 = r.alloc_device(need_f16, 64); a_f16_bytes = need_f16;
             d_a_i8  = r.alloc_device(need_i8, 64);  a_i8_bytes  = need_i8;

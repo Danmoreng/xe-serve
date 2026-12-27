@@ -501,7 +501,203 @@ inline void xf_actq_row_core(
     }
 }
 
-// (A1) PRIMARY H_16 fused activation quantizer (0x4B400000 zero-clamp FMA, 100% bit-exact)
+// Register-buffered core for qmode == 0 (0x4B400000 zero-clamp FMA, 100% bit-exact):
+// Eliminates the 32 KiB slm_row buffer completely (only 32 B SLM for sg_max reduction).
+// For K <= 8192 (n128 <= 64, <= 8 blocks/SG), keeps transformed float[8] blocks in registers.
+inline void xf_actq_row_reg_core(
+    __global const ushort *__restrict X_bf16,
+    __global const ushort *__restrict Suh_bf16,
+    __global char         *__restrict Out_s8,
+    __global float        *__restrict Sx,
+    __local float         *slm_red,
+    const int M,
+    const int K,
+    const int use_suh,
+    const int use_h128
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n128 = K >> 7;
+    __global const ushort *xp = X_bf16 + (long)m * K;
+    __global char *op = Out_s8 + (long)m * K;
+
+    if (n128 == 16) {
+        float vb0[8], vb1[8];
+        float sg_max = 0.0f;
+        {
+            const int k0 = sg * 128;
+            const ushort8 xr = xf_sg_load_us8(xp + k0, lane);
+            const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) vb0[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
+            if (use_h128 != 0) {
+                xf_fwht128_sg16(vb0, lane);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) vb0[j] = xf_fwht16_lane(vb0[j], lane) * INV_SQRT16_F32;
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sg_max = fmax(sg_max, fabs(vb0[j]));
+        }
+        {
+            const int k0 = (sg + 8) * 128;
+            const ushort8 xr = xf_sg_load_us8(xp + k0, lane);
+            const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) vb1[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
+            if (use_h128 != 0) {
+                xf_fwht128_sg16(vb1, lane);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) vb1[j] = xf_fwht16_lane(vb1[j], lane) * INV_SQRT16_F32;
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sg_max = fmax(sg_max, fabs(vb1[j]));
+        }
+        sg_max = sub_group_reduce_max(sg_max);
+        if (lane == 0) slm_red[sg] = sg_max;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float rmax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) rmax = fmax(rmax, slm_red[i]);
+        const bool valid_rmax = isfinite(rmax) && (rmax > 1e-12f);
+        const float scale = valid_rmax ? fmax(rmax * (1.0f / 127.0f), 1e-12f) : 1e-12f;
+        const float inv_s = valid_rmax ? (127.0f / rmax) : 0.0f;
+        if (sg == 0 && lane == 0) Sx[m] = scale;
+
+        uchar8 ob0, ob1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            ob0[j] = (uchar)(as_uint(fma(valid_rmax ? vb0[j] : 0.0f, inv_s, FP32_MAGIC_BIAS)) & 0xFFu);
+            ob1[j] = (uchar)(as_uint(fma(valid_rmax ? vb1[j] : 0.0f, inv_s, FP32_MAGIC_BIAS)) & 0xFFu);
+        }
+        xf_sg_store_uc8((__global uchar *)(op + sg * 128), ob0, lane);
+        xf_sg_store_uc8((__global uchar *)(op + (sg + 8) * 128), ob1, lane);
+        return;
+    }
+
+    if (n128 <= 64) {
+        float vb[8][8];
+        float sg_max = 0.0f;
+        #pragma unroll
+        for (int bi = 0; bi < 8; ++bi) {
+            const int blk = sg + (bi << 3);
+            if (blk < n128) {
+                const int k0 = blk * 128;
+                const ushort8 xr = xf_sg_load_us8(xp + k0, lane);
+                const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+                float v[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    v[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
+                }
+                if (use_h128 != 0) {
+                    xf_fwht128_sg16(v, lane);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    sg_max = fmax(sg_max, fabs(v[j]));
+                    vb[bi][j] = v[j];
+                }
+            }
+        }
+        sg_max = sub_group_reduce_max(sg_max);
+        if (lane == 0) slm_red[sg] = sg_max;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float rmax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) rmax = fmax(rmax, slm_red[i]);
+        const bool valid_rmax = isfinite(rmax) && (rmax > 1e-12f);
+        const float scale = valid_rmax ? fmax(rmax * (1.0f / 127.0f), 1e-12f) : 1e-12f;
+        const float inv_s = valid_rmax ? (127.0f / rmax) : 0.0f;
+        if (sg == 0 && lane == 0) Sx[m] = scale;
+
+        #pragma unroll
+        for (int bi = 0; bi < 8; ++bi) {
+            const int blk = sg + (bi << 3);
+            if (blk < n128) {
+                const int k0 = blk * 128;
+                uchar8 ob;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float val = valid_rmax ? vb[bi][j] : 0.0f;
+                    const uint b = as_uint(fma(val, inv_s, FP32_MAGIC_BIAS));
+                    ob[j] = (uchar)(b & 0xFFu);
+                }
+                xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
+            }
+        }
+        return;
+    }
+
+    // Large K > 8192 fallback: 2-pass global reads, 0 B slm_row.
+    float sg_max = 0.0f;
+    for (int blk = sg; blk < n128; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 xr = xf_sg_load_us8(xp + k0, lane);
+        const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
+        }
+        if (use_h128 != 0) {
+            xf_fwht128_sg16(v, lane);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sg_max = fmax(sg_max, fabs(v[j]));
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) rmax = fmax(rmax, slm_red[i]);
+    const bool valid_rmax = isfinite(rmax) && (rmax > 1e-12f);
+    const float scale = valid_rmax ? fmax(rmax * (1.0f / 127.0f), 1e-12f) : 1e-12f;
+    const float inv_s = valid_rmax ? (127.0f / rmax) : 0.0f;
+    if (sg == 0 && lane == 0) Sx[m] = scale;
+
+    for (int blk = sg; blk < n128; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 xr = xf_sg_load_us8(xp + k0, lane);
+        const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
+        }
+        if (use_h128 != 0) {
+            xf_fwht128_sg16(v, lane);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
+        }
+        uchar8 ob;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float vj = valid_rmax ? v[j] : 0.0f;
+            const uint b = as_uint(fma(vj, inv_s, FP32_MAGIC_BIAS));
+            ob[j] = (uchar)(b & 0xFFu);
+        }
+        xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
+    }
+}
+
+// (A1) PRIMARY H_16 fused activation quantizer (0x4B400000 zero-clamp FMA, 100% bit-exact, 32 B SLM)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_prefill_had16_actq_s8(
     __global const ushort *__restrict X_bf16,
@@ -513,8 +709,7 @@ __kernel void xefitq_v4_prefill_had16_actq_s8(
     const int use_suh
 ) {
     __local float slm_red[8];
-    __local float slm_row[8192];
-    xf_actq_row_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, slm_row, M, K, use_suh, 0, 0);
+    xf_actq_row_reg_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, M, K, use_suh, 0);
 }
 
 // (A2) Reference: convert_char_sat_rte(clamp(...))
@@ -549,7 +744,7 @@ __kernel void xefitq_v4_prefill_had16_actq_s8_f16bias(
     xf_actq_row_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, slm_row, M, K, use_suh, 0, 2);
 }
 
-// (A4) Full XeFITQ v4.0/v4.1 H_128 fused activation quantizer (0x4B400000 zero-clamp FMA)
+// (A4) Full XeFITQ v4.0/v4.1 H_128 fused activation quantizer (0x4B400000 zero-clamp FMA, 32 B SLM)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_prefill_had128_actq_s8(
     __global const ushort *__restrict X_bf16,
@@ -561,8 +756,7 @@ __kernel void xefitq_v4_prefill_had128_actq_s8(
     const int use_suh
 ) {
     __local float slm_red[8];
-    __local float slm_row[8192];
-    xf_actq_row_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, slm_row, M, K, use_suh, 1, 0);
+    xf_actq_row_reg_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, M, K, use_suh, 1);
 }
 
 // (A5) Exact FP16 activation rotation for zero-A8-loss fallback (Gemma-4 / sensitive layers)
@@ -685,6 +879,26 @@ inline void xf_emit_tile_rowmajor_f16(
     dst[1] = (uint4)(q2x, q2y, q3x, q3y);
 }
 
+// Remaps (wg_x, wg_y, sg) so 8 SGs in a WG share nt_n across 8 adjacent K-tiles (128 B dual
+// cache-line writes per row instead of scattered 16 B partial sector writes across WGs). Exact
+// bijection for gy_tot % 8 == 0 (K % 128 == 0), falling back to 4-K-tile (K % 64 == 0) or direct.
+inline void xf_strip_tile_coords(const int sg, int *out_nt_n, int *out_nt_k) {
+    const int wg_x   = (int)get_group_id(0);
+    const int wg_y   = (int)get_group_id(1);
+    const int gy_tot = (int)get_num_groups(1);
+    if ((gy_tot & 7) == 0) {
+        *out_nt_n = wg_x * 8 + (wg_y & 7);
+        *out_nt_k = (wg_y & ~7) + sg;
+    } else if ((gy_tot & 3) == 0) {
+        const int n_grp = wg_x * 4 + (wg_y & 3);
+        *out_nt_n = n_grp * 2 + (sg >> 2);
+        *out_nt_k = (wg_y & ~3) + (sg & 3);
+    } else {
+        *out_nt_n = wg_x * 8 + sg;
+        *out_nt_k = wg_y;
+    }
+}
+
 // (B1) Specialized K=4.0 (B=16, 32 uint32/tile, 0 B SLM)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_strip_s8_zeroslm_k4(
@@ -700,8 +914,8 @@ __kernel void xefitq_v4_strip_s8_zeroslm_k4(
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int nt_k = (int)get_group_id(1);
-    const int nt_n = (int)get_group_id(0) * 8 + sg;
+    int nt_n, nt_k;
+    xf_strip_tile_coords(sg, &nt_n, &nt_k);
     const int n0   = nt_n << 4;
     if (n0 >= n_cnt) return;
     const int k0   = nt_k << 4;
@@ -744,8 +958,8 @@ __kernel void xefitq_v4_strip_s8_zeroslm_k3(
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int nt_k = (int)get_group_id(1);
-    const int nt_n = (int)get_group_id(0) * 8 + sg;
+    int nt_n, nt_k;
+    xf_strip_tile_coords(sg, &nt_n, &nt_k);
     const int n0   = nt_n << 4;
     if (n0 >= n_cnt) return;
     const int k0   = nt_k << 4;
@@ -791,8 +1005,8 @@ __kernel void xefitq_v4_strip_s8_zeroslm_k2(
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int nt_k = (int)get_group_id(1);
-    const int nt_n = (int)get_group_id(0) * 8 + sg;
+    int nt_n, nt_k;
+    xf_strip_tile_coords(sg, &nt_n, &nt_k);
     const int n0   = nt_n << 4;
     if (n0 >= n_cnt) return;
     const int k0   = nt_k << 4;
@@ -819,9 +1033,164 @@ __kernel void xefitq_v4_strip_s8_zeroslm_k2(
     if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
 }
 
+// Fast register-resident bitstream window helpers (0 per-weight global loads, 0 wrap branches).
+inline uint xf_wrap_idx_once(const uint idx, const uint n) {
+    return (idx >= n) ? (idx - n) : idx;
+}
+
+inline uint xf_load_u32_be16_wrap(__global const uint *__restrict tu, const uint n32, const uint idx) {
+    return xf_load_be16(tu[xf_wrap_idx_once(idx, n32)]);
+}
+
+inline uint xf_load_u16_pair_wrap(__global const ushort *__restrict tw, const uint n16, const uint idx) {
+    const uint i0 = xf_wrap_idx_once(idx, n16);
+    const uint i1 = xf_wrap_idx_once(i0 + 1u, n16);
+    return ((uint)tw[i0] << 16) | (uint)tw[i1];
+}
+
+// Loads 3 or 4 aligned 32-bit MSB-first bitstream words starting at bit offset `sb` into (hi, mid, lo, xlo).
+// For even n_u16 (all 1/8 bpw rungs + integers): 3-5 aligned uint32 loads/lane via rotate(tu[i], 16u).
+// For odd n_u16 (1/16 bpw rungs): 4-5 paired ushort loads/lane with 1-subtract wrap.
+// Caller sets need_words = 2 (<=64 bits), 3 (<=96 bits), or 4 (<=128 bits).
+inline void xf_load_bitwin(
+    __global const ushort *__restrict tw,
+    const uint n_u16,
+    const uint sb,
+    const int need_words,
+    uint *out_hi,
+    uint *out_mid,
+    uint *out_lo,
+    uint *out_xlo
+) {
+    if ((n_u16 & 1u) == 0u) {
+        __global const uint *__restrict tu = (__global const uint *__restrict)tw;
+        const uint n32     = n_u16 >> 1;
+        const uint u0_i    = sb >> 5;
+        const uint boff    = sb & 31u;
+        const uint rsh     = (32u - boff) & 31u;
+        const uint nz_mask = (uint)(-(int)(boff != 0u));
+
+        const uint a0 = xf_load_be16(tu[u0_i]);
+        const uint u1_i = xf_wrap_idx_once(u0_i + 1u, n32);
+        const uint a1 = xf_load_be16(tu[u1_i]);
+        const uint u2_i = xf_wrap_idx_once(u1_i + 1u, n32);
+        const uint a2 = xf_load_be16(tu[u2_i]);
+        *out_hi  = (a0 << boff) | ((a1 >> rsh) & nz_mask);
+        *out_mid = (a1 << boff) | ((a2 >> rsh) & nz_mask);
+        if (need_words >= 3) {
+            const uint u3_i = xf_wrap_idx_once(u2_i + 1u, n32);
+            const uint a3 = xf_load_be16(tu[u3_i]);
+            *out_lo = (a2 << boff) | ((a3 >> rsh) & nz_mask);
+            if (need_words >= 4) {
+                const uint u4_i = xf_wrap_idx_once(u3_i + 1u, n32);
+                const uint a4 = xf_load_be16(tu[u4_i]);
+                *out_xlo = (a3 << boff) | ((a4 >> rsh) & nz_mask);
+            } else {
+                *out_xlo = 0u;
+            }
+        } else {
+            *out_lo = 0u;
+            *out_xlo = 0u;
+        }
+    } else {
+        const uint wi0     = sb >> 4;
+        const uint boff    = sb & 15u;
+        const uint rsh     = (32u - boff) & 31u;
+        const uint nz_mask = (uint)(-(int)(boff != 0u));
+
+        const uint a0 = xf_load_u16_pair_wrap(tw, n_u16, wi0);
+        const uint a1 = xf_load_u16_pair_wrap(tw, n_u16, wi0 + 2u);
+        const uint a2 = xf_load_u16_pair_wrap(tw, n_u16, wi0 + 4u);
+        *out_hi  = (a0 << boff) | ((a1 >> rsh) & nz_mask);
+        *out_mid = (a1 << boff) | ((a2 >> rsh) & nz_mask);
+        if (need_words >= 3) {
+            const uint a3 = xf_load_u16_pair_wrap(tw, n_u16, wi0 + 6u);
+            *out_lo = (a2 << boff) | ((a3 >> rsh) & nz_mask);
+            if (need_words >= 4) {
+                const uint a4 = xf_load_u16_pair_wrap(tw, n_u16, wi0 + 8u);
+                *out_xlo = (a3 << boff) | ((a4 >> rsh) & nz_mask);
+            } else {
+                *out_xlo = 0u;
+            }
+        } else {
+            *out_lo = 0u;
+            *out_xlo = 0u;
+        }
+    }
+}
+
+// Compute 16 uniform cumulative step endpoints from (ka, m16).
+#define XF_COMPUTE_E16(KA, M16) \
+    const uint e00 = (uint)(KA) + (((M16) >>  0) & 1u); \
+    const uint e01 = e00 + (uint)(KA) + (((M16) >>  1) & 1u); \
+    const uint e02 = e01 + (uint)(KA) + (((M16) >>  2) & 1u); \
+    const uint e03 = e02 + (uint)(KA) + (((M16) >>  3) & 1u); \
+    const uint e04 = e03 + (uint)(KA) + (((M16) >>  4) & 1u); \
+    const uint e05 = e04 + (uint)(KA) + (((M16) >>  5) & 1u); \
+    const uint e06 = e05 + (uint)(KA) + (((M16) >>  6) & 1u); \
+    const uint e07 = e06 + (uint)(KA) + (((M16) >>  7) & 1u); \
+    const uint e10 = e07 + (uint)(KA) + (((M16) >>  8) & 1u); \
+    const uint e11 = e10 + (uint)(KA) + (((M16) >>  9) & 1u); \
+    const uint e12 = e11 + (uint)(KA) + (((M16) >> 10) & 1u); \
+    const uint e13 = e12 + (uint)(KA) + (((M16) >> 11) & 1u); \
+    const uint e14 = e13 + (uint)(KA) + (((M16) >> 12) & 1u); \
+    const uint e15 = e14 + (uint)(KA) + (((M16) >> 13) & 1u); \
+    const uint e16 = e15 + (uint)(KA) + (((M16) >> 14) & 1u); \
+    const uint e17 = e16 + (uint)(KA) + (((M16) >> 15) & 1u)
+
+// Extract 16 states (B=16) from a register-resident (hi, mid, lo, xlo) window with 0 global loads.
+inline void xf_extract16_b16_from_win(
+    const uint n_u16, const uint hi, const uint mid, const uint lo, const uint xlo,
+    const uint e00, const uint e01, const uint e02, const uint e03,
+    const uint e04, const uint e05, const uint e06, const uint e07,
+    const uint e10, const uint e11, const uint e12, const uint e13,
+    const uint e14, const uint e15, const uint e16, const uint e17,
+    ushort s[16]
+) {
+    const ulong w01 = ((ulong)hi  << 32) | (ulong)mid;
+    const ulong w12 = ((ulong)mid << 32) | (ulong)lo;
+    if (n_u16 <= 48u) {
+        s[ 0] = (ushort)(w01 >> (48u - e00)); s[ 1] = (ushort)(w01 >> (48u - e01));
+        s[ 2] = (ushort)(w01 >> (48u - e02)); s[ 3] = (ushort)(w01 >> (48u - e03));
+        s[ 4] = (ushort)(w01 >> (48u - e04)); s[ 5] = (ushort)(w01 >> (48u - e05));
+        s[ 6] = (ushort)(w01 >> (48u - e06)); s[ 7] = (ushort)(w01 >> (48u - e07));
+        s[ 8] = (ushort)(w01 >> (48u - e10)); s[ 9] = (ushort)(w01 >> (48u - e11));
+        s[10] = (ushort)(w01 >> (48u - e12)); s[11] = (ushort)(w01 >> (48u - e13));
+        s[12] = (ushort)(w01 >> (48u - e14)); s[13] = (ushort)(w01 >> (48u - e15));
+        s[14] = (ushort)(w01 >> (48u - e16)); s[15] = (ushort)(w01 >> (48u - e17));
+    } else if (n_u16 <= 64u) {
+        s[ 0] = (ushort)(w01 >> (48u - e00)); s[ 1] = (ushort)(w01 >> (48u - e01));
+        s[ 2] = (ushort)(w01 >> (48u - e02)); s[ 3] = (ushort)(w01 >> (48u - e03));
+        s[ 4] = (ushort)(w01 >> (48u - e04)); s[ 5] = (ushort)(w01 >> (48u - e05));
+        s[ 6] = (ushort)(w01 >> (48u - e06)); s[ 7] = (ushort)(w01 >> (48u - e07));
+        s[ 8] = (ushort)(w01 >> (48u - e10)); s[ 9] = (ushort)(w01 >> (48u - e11));
+        s[10] = (ushort)(w01 >> (48u - e12)); s[11] = (ushort)(w01 >> (48u - e13));
+        s[12] = (ushort)(w12 >> (80u - e14)); s[13] = (ushort)(w12 >> (80u - e15));
+        s[14] = (ushort)(w12 >> (80u - e16)); s[15] = (ushort)(w12 >> (80u - e17));
+    } else if (n_u16 <= 80u) {
+        s[ 0] = (ushort)(w01 >> (48u - e00)); s[ 1] = (ushort)(w01 >> (48u - e01));
+        s[ 2] = (ushort)(w01 >> (48u - e02)); s[ 3] = (ushort)(w01 >> (48u - e03));
+        s[ 4] = (ushort)(w01 >> (48u - e04)); s[ 5] = (ushort)(w01 >> (48u - e05));
+        s[ 6] = (ushort)(w01 >> (48u - e06)); s[ 7] = (ushort)(w01 >> (48u - e07));
+        s[ 8] = (ushort)(w12 >> (80u - e10)); s[ 9] = (ushort)(w12 >> (80u - e11));
+        s[10] = (ushort)(w12 >> (80u - e12)); s[11] = (ushort)(w12 >> (80u - e13));
+        s[12] = (ushort)(w12 >> (80u - e14)); s[13] = (ushort)(w12 >> (80u - e15));
+        s[14] = (ushort)(w12 >> (80u - e16)); s[15] = (ushort)(w12 >> (80u - e17));
+    } else {
+        const ulong w23 = ((ulong)lo << 32) | (ulong)xlo;
+        s[ 0] = (ushort)(w01 >> (48u - e00)); s[ 1] = (ushort)(w01 >> (48u - e01));
+        s[ 2] = (ushort)(w01 >> (48u - e02)); s[ 3] = (ushort)(w01 >> (48u - e03));
+        s[ 4] = (ushort)(w01 >> (48u - e04)); s[ 5] = (ushort)(w01 >> (48u - e05));
+        s[ 6] = (ushort)(w01 >> (48u - e06)); s[ 7] = (ushort)(w01 >> (48u - e07));
+        s[ 8] = (ushort)(w12 >> (80u - e10)); s[ 9] = (ushort)(w12 >> (80u - e11));
+        s[10] = (ushort)(w12 >> (80u - e12)); s[11] = (ushort)(w12 >> (80u - e13));
+        s[12] = (ushort)(w23 >> (112u - e14)); s[13] = (ushort)(w23 >> (112u - e15));
+        s[14] = (ushort)(w23 >> (112u - e16)); s[15] = (ushort)(w23 >> (112u - e17));
+    }
+}
+
 // (B4) Generic ALL 1/8 & 1/16 bpw Bresenham rungs (n16 in [24, 96], B=16, 0 B SLM)
-//      frac_mask16: bit j (0..15) = 1 iff step j in each 16-step cycle uses ka+1 bits
-//      (e.g., 0x0000 for integer bpw, 0xAAAA for .5 bpw, Bresenham mask for any 1/8 or 1/16 bpw).
+//      Register-resident bitstream window: 3-5 aligned loads/lane instead of 48 scalar loads.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_strip_s8_zeroslm_generic(
     __global const ushort *__restrict tw16_all,
@@ -838,49 +1207,33 @@ __kernel void xefitq_v4_strip_s8_zeroslm_generic(
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int nt_k = (int)get_group_id(1);
-    const int nt_n = (int)get_group_id(0) * 8 + sg;
+    int nt_n, nt_k;
+    xf_strip_tile_coords(sg, &nt_n, &nt_k);
     const int n0   = nt_n << 4;
     if (n0 >= n_cnt) return;
     const int k0   = nt_k << 4;
 
     const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
-    const int  cycle_bits = 16 * ka + (int)popcount(m16);
-    const int  total_bits = 16 * cycle_bits;
-    const int  n_u16      = cycle_bits; // exact: 16 * cycle_bits / 16 == cycle_bits
+    const uint n_u16      = (uint)(16 * ka) + popcount(m16);
+    const uint total_bits = n_u16 << 4;
     const long tile_idx   = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
     __global const ushort *tw = tw16_all + tile_idx * (long)n_u16;
 
-    const int base0 = lane * cycle_bits;
-    const int b00 = base0 + ka + (int)((m16 >>  0) & 1u);
-    const int b01 = b00   + ka + (int)((m16 >>  1) & 1u);
-    const int b02 = b01   + ka + (int)((m16 >>  2) & 1u);
-    const int b03 = b02   + ka + (int)((m16 >>  3) & 1u);
-    const int b04 = b03   + ka + (int)((m16 >>  4) & 1u);
-    const int b05 = b04   + ka + (int)((m16 >>  5) & 1u);
-    const int b06 = b05   + ka + (int)((m16 >>  6) & 1u);
-    const int b07 = b06   + ka + (int)((m16 >>  7) & 1u);
-    const int b10 = b07   + ka + (int)((m16 >>  8) & 1u);
-    const int b11 = b10   + ka + (int)((m16 >>  9) & 1u);
-    const int b12 = b11   + ka + (int)((m16 >> 10) & 1u);
-    const int b13 = b12   + ka + (int)((m16 >> 11) & 1u);
-    const int b14 = b13   + ka + (int)((m16 >> 12) & 1u);
-    const int b15 = b14   + ka + (int)((m16 >> 13) & 1u);
-    const int b16 = b15   + ka + (int)((m16 >> 14) & 1u);
-    const int b17 = b16   + ka + (int)((m16 >> 15) & 1u);
+    const uint sb = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+    const int need_words = (n_u16 <= 48u) ? 2 : ((n_u16 <= 80u) ? 3 : 4);
+    uint hi, mid, lo, xlo;
+    xf_load_bitwin(tw, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
 
-    const uint c0_lo = xf_v4_quad_s8_3600(
-        xf_read_b16_circ(tw, n_u16, b00, total_bits), xf_read_b16_circ(tw, n_u16, b01, total_bits),
-        xf_read_b16_circ(tw, n_u16, b10, total_bits), xf_read_b16_circ(tw, n_u16, b11, total_bits));
-    const uint c0_hi = xf_v4_quad_s8_3600(
-        xf_read_b16_circ(tw, n_u16, b02, total_bits), xf_read_b16_circ(tw, n_u16, b03, total_bits),
-        xf_read_b16_circ(tw, n_u16, b12, total_bits), xf_read_b16_circ(tw, n_u16, b13, total_bits));
-    const uint c1_lo = xf_v4_quad_s8_3600(
-        xf_read_b16_circ(tw, n_u16, b04, total_bits), xf_read_b16_circ(tw, n_u16, b05, total_bits),
-        xf_read_b16_circ(tw, n_u16, b14, total_bits), xf_read_b16_circ(tw, n_u16, b15, total_bits));
-    const uint c1_hi = xf_v4_quad_s8_3600(
-        xf_read_b16_circ(tw, n_u16, b06, total_bits), xf_read_b16_circ(tw, n_u16, b07, total_bits),
-        xf_read_b16_circ(tw, n_u16, b16, total_bits), xf_read_b16_circ(tw, n_u16, b17, total_bits));
+    XF_COMPUTE_E16(ka, m16);
+    ushort s[16];
+    xf_extract16_b16_from_win(n_u16, hi, mid, lo, xlo,
+                              e00, e01, e02, e03, e04, e05, e06, e07,
+                              e10, e11, e12, e13, e14, e15, e16, e17, s);
+
+    const uint c0_lo = xf_v4_quad_s8_3600(s[0], s[1], s[ 8], s[ 9]);
+    const uint c0_hi = xf_v4_quad_s8_3600(s[2], s[3], s[10], s[11]);
+    const uint c1_lo = xf_v4_quad_s8_3600(s[4], s[5], s[12], s[13]);
+    const uint c1_hi = xf_v4_quad_s8_3600(s[6], s[7], s[14], s[15]);
 
     xf_emit_tile_rowmajor_s8(c0_lo, c0_hi, c1_lo, c1_hi, W_i8, n0, k0, K, lane);
     if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
@@ -901,8 +1254,8 @@ __kernel void xefitq_v4_strip_s8_zeroslm_b18_k4(
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int nt_k = (int)get_group_id(1);
-    const int nt_n = (int)get_group_id(0) * 8 + sg;
+    int nt_n, nt_k;
+    xf_strip_tile_coords(sg, &nt_n, &nt_k);
     const int n0   = nt_n << 4;
     if (n0 >= n_cnt) return;
     const int k0   = nt_k << 4;
@@ -930,6 +1283,56 @@ __kernel void xefitq_v4_strip_s8_zeroslm_b18_k4(
     if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
 }
 
+// Extract 16 states (B=18) from a register-resident (hi, mid, lo, xlo) window starting at sb = base - 18.
+inline void xf_extract16_b18_from_win(
+    const uint n_u16, const uint hi, const uint mid, const uint lo, const uint xlo,
+    const uint e00, const uint e01, const uint e02, const uint e03,
+    const uint e04, const uint e05, const uint e06, const uint e07,
+    const uint e10, const uint e11, const uint e12, const uint e13,
+    const uint e14, const uint e15, const uint e16, const uint e17,
+    uint s[16]
+) {
+    // With sb = base - 18, state j spans [sb + e .. sb + e + 17], so shift = 46 - e in w01 ([0..63]).
+    const ulong w01 = ((ulong)hi  << 32) | (ulong)mid;
+    const ulong w12 = ((ulong)mid << 32) | (ulong)lo;
+    if (n_u16 <= 46u) {
+        s[ 0] = (uint)(w01 >> (46u - e00)) & 0x3FFFFu; s[ 1] = (uint)(w01 >> (46u - e01)) & 0x3FFFFu;
+        s[ 2] = (uint)(w01 >> (46u - e02)) & 0x3FFFFu; s[ 3] = (uint)(w01 >> (46u - e03)) & 0x3FFFFu;
+        s[ 4] = (uint)(w01 >> (46u - e04)) & 0x3FFFFu; s[ 5] = (uint)(w01 >> (46u - e05)) & 0x3FFFFu;
+        s[ 6] = (uint)(w01 >> (46u - e06)) & 0x3FFFFu; s[ 7] = (uint)(w01 >> (46u - e07)) & 0x3FFFFu;
+        s[ 8] = (uint)(w01 >> (46u - e10)) & 0x3FFFFu; s[ 9] = (uint)(w01 >> (46u - e11)) & 0x3FFFFu;
+        s[10] = (uint)(w01 >> (46u - e12)) & 0x3FFFFu; s[11] = (uint)(w01 >> (46u - e13)) & 0x3FFFFu;
+        s[12] = (uint)(w01 >> (46u - e14)) & 0x3FFFFu; s[13] = (uint)(w01 >> (46u - e15)) & 0x3FFFFu;
+        s[14] = (uint)(w01 >> (46u - e16)) & 0x3FFFFu; s[15] = (uint)(w01 >> (46u - e17)) & 0x3FFFFu;
+    } else if (n_u16 <= 78u) {
+        s[ 0] = (uint)(w01 >> (46u - e00)) & 0x3FFFFu; s[ 1] = (uint)(w01 >> (46u - e01)) & 0x3FFFFu;
+        s[ 2] = (uint)(w01 >> (46u - e02)) & 0x3FFFFu; s[ 3] = (uint)(w01 >> (46u - e03)) & 0x3FFFFu;
+        s[ 4] = (uint)(w01 >> (46u - e04)) & 0x3FFFFu; s[ 5] = (uint)(w01 >> (46u - e05)) & 0x3FFFFu;
+        s[ 6] = (uint)(w01 >> (46u - e06)) & 0x3FFFFu; s[ 7] = (uint)(w01 >> (46u - e07)) & 0x3FFFFu;
+        s[ 8] = (uint)(e10 <= 46u ? (w01 >> (46u - e10)) : (w12 >> (78u - e10))) & 0x3FFFFu;
+        s[ 9] = (uint)(e11 <= 46u ? (w01 >> (46u - e11)) : (w12 >> (78u - e11))) & 0x3FFFFu;
+        s[10] = (uint)(e12 <= 46u ? (w01 >> (46u - e12)) : (w12 >> (78u - e12))) & 0x3FFFFu;
+        s[11] = (uint)(e13 <= 46u ? (w01 >> (46u - e13)) : (w12 >> (78u - e13))) & 0x3FFFFu;
+        s[12] = (uint)(w12 >> (78u - e14)) & 0x3FFFFu; s[13] = (uint)(w12 >> (78u - e15)) & 0x3FFFFu;
+        s[14] = (uint)(w12 >> (78u - e16)) & 0x3FFFFu; s[15] = (uint)(w12 >> (78u - e17)) & 0x3FFFFu;
+    } else {
+        const ulong w23 = ((ulong)lo << 32) | (ulong)xlo;
+        s[ 0] = (uint)(w01 >> (46u - e00)) & 0x3FFFFu; s[ 1] = (uint)(w01 >> (46u - e01)) & 0x3FFFFu;
+        s[ 2] = (uint)(w01 >> (46u - e02)) & 0x3FFFFu; s[ 3] = (uint)(w01 >> (46u - e03)) & 0x3FFFFu;
+        s[ 4] = (uint)(w01 >> (46u - e04)) & 0x3FFFFu; s[ 5] = (uint)(w01 >> (46u - e05)) & 0x3FFFFu;
+        s[ 6] = (uint)(e06 <= 46u ? (w01 >> (46u - e06)) : (w12 >> (78u - e06))) & 0x3FFFFu;
+        s[ 7] = (uint)(e07 <= 46u ? (w01 >> (46u - e07)) : (w12 >> (78u - e07))) & 0x3FFFFu;
+        s[ 8] = (uint)(e10 <= 46u ? (w01 >> (46u - e10)) : (w12 >> (78u - e10))) & 0x3FFFFu;
+        s[ 9] = (uint)(w12 >> (78u - e11)) & 0x3FFFFu;
+        s[10] = (uint)(w12 >> (78u - e12)) & 0x3FFFFu;
+        s[11] = (uint)(w12 >> (78u - e13)) & 0x3FFFFu;
+        s[12] = (uint)(e14 <= 78u ? (w12 >> (78u - e14)) : (w23 >> (110u - e14))) & 0x3FFFFu;
+        s[13] = (uint)(e15 <= 78u ? (w12 >> (78u - e15)) : (w23 >> (110u - e15))) & 0x3FFFFu;
+        s[14] = (uint)(e16 <= 78u ? (w12 >> (78u - e16)) : (w23 >> (110u - e16))) & 0x3FFFFu;
+        s[15] = (uint)(e17 <= 78u ? (w12 >> (78u - e17)) : (w23 >> (110u - e17))) & 0x3FFFFu;
+    }
+}
+
 // (B6) Generic ALL 1/8 & 1/16 bpw Bresenham rungs for B=18 (0 B SLM)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_strip_s8_zeroslm_b18_generic(
@@ -947,49 +1350,33 @@ __kernel void xefitq_v4_strip_s8_zeroslm_b18_generic(
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int nt_k = (int)get_group_id(1);
-    const int nt_n = (int)get_group_id(0) * 8 + sg;
+    int nt_n, nt_k;
+    xf_strip_tile_coords(sg, &nt_n, &nt_k);
     const int n0   = nt_n << 4;
     if (n0 >= n_cnt) return;
     const int k0   = nt_k << 4;
 
     const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
-    const int  cycle_bits = 16 * ka + (int)popcount(m16);
-    const int  total_bits = 16 * cycle_bits;
-    const int  n_u16      = cycle_bits;
+    const uint n_u16      = (uint)(16 * ka) + popcount(m16);
+    const uint total_bits = n_u16 << 4;
     const long tile_idx   = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
     __global const ushort *tw = tw16_all + tile_idx * (long)n_u16;
 
-    const int base0 = lane * cycle_bits;
-    const int b00 = base0 + ka + (int)((m16 >>  0) & 1u);
-    const int b01 = b00   + ka + (int)((m16 >>  1) & 1u);
-    const int b02 = b01   + ka + (int)((m16 >>  2) & 1u);
-    const int b03 = b02   + ka + (int)((m16 >>  3) & 1u);
-    const int b04 = b03   + ka + (int)((m16 >>  4) & 1u);
-    const int b05 = b04   + ka + (int)((m16 >>  5) & 1u);
-    const int b06 = b05   + ka + (int)((m16 >>  6) & 1u);
-    const int b07 = b06   + ka + (int)((m16 >>  7) & 1u);
-    const int b10 = b07   + ka + (int)((m16 >>  8) & 1u);
-    const int b11 = b10   + ka + (int)((m16 >>  9) & 1u);
-    const int b12 = b11   + ka + (int)((m16 >> 10) & 1u);
-    const int b13 = b12   + ka + (int)((m16 >> 11) & 1u);
-    const int b14 = b13   + ka + (int)((m16 >> 12) & 1u);
-    const int b15 = b14   + ka + (int)((m16 >> 13) & 1u);
-    const int b16 = b15   + ka + (int)((m16 >> 14) & 1u);
-    const int b17 = b16   + ka + (int)((m16 >> 15) & 1u);
+    const uint sb = (lane == 0) ? (total_bits - 18u) : ((uint)lane * n_u16 - 18u);
+    const int need_words = (n_u16 <= 46u) ? 2 : ((n_u16 <= 78u) ? 3 : 4);
+    uint hi, mid, lo, xlo;
+    xf_load_bitwin(tw, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
 
-    const uint c0_lo = xf_v4_quad_s8_b18_3600(
-        xf_read_b18_circ(tw, n_u16, b00, total_bits), xf_read_b18_circ(tw, n_u16, b01, total_bits),
-        xf_read_b18_circ(tw, n_u16, b10, total_bits), xf_read_b18_circ(tw, n_u16, b11, total_bits));
-    const uint c0_hi = xf_v4_quad_s8_b18_3600(
-        xf_read_b18_circ(tw, n_u16, b02, total_bits), xf_read_b18_circ(tw, n_u16, b03, total_bits),
-        xf_read_b18_circ(tw, n_u16, b12, total_bits), xf_read_b18_circ(tw, n_u16, b13, total_bits));
-    const uint c1_lo = xf_v4_quad_s8_b18_3600(
-        xf_read_b18_circ(tw, n_u16, b04, total_bits), xf_read_b18_circ(tw, n_u16, b05, total_bits),
-        xf_read_b18_circ(tw, n_u16, b14, total_bits), xf_read_b18_circ(tw, n_u16, b15, total_bits));
-    const uint c1_hi = xf_v4_quad_s8_b18_3600(
-        xf_read_b18_circ(tw, n_u16, b06, total_bits), xf_read_b18_circ(tw, n_u16, b07, total_bits),
-        xf_read_b18_circ(tw, n_u16, b16, total_bits), xf_read_b18_circ(tw, n_u16, b17, total_bits));
+    XF_COMPUTE_E16(ka, m16);
+    uint s[16];
+    xf_extract16_b18_from_win(n_u16, hi, mid, lo, xlo,
+                              e00, e01, e02, e03, e04, e05, e06, e07,
+                              e10, e11, e12, e13, e14, e15, e16, e17, s);
+
+    const uint c0_lo = xf_v4_quad_s8_b18_3600(s[0], s[1], s[ 8], s[ 9]);
+    const uint c0_hi = xf_v4_quad_s8_b18_3600(s[2], s[3], s[10], s[11]);
+    const uint c1_lo = xf_v4_quad_s8_b18_3600(s[4], s[5], s[12], s[13]);
+    const uint c1_hi = xf_v4_quad_s8_b18_3600(s[6], s[7], s[14], s[15]);
 
     xf_emit_tile_rowmajor_s8(c0_lo, c0_hi, c1_lo, c1_hi, W_i8, n0, k0, K, lane);
     if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
@@ -1013,60 +1400,52 @@ __kernel void xefitq_v4_strip_f16_generic(
 ) {
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int nt_k = (int)get_group_id(1);
-    const int nt_n = (int)get_group_id(0) * 8 + sg;
+    int nt_n, nt_k;
+    xf_strip_tile_coords(sg, &nt_n, &nt_k);
     const int n0   = nt_n << 4;
     if (n0 >= n_cnt) return;
     const int k0   = nt_k << 4;
 
     const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
-    const int  cycle_bits = 16 * ka + (int)popcount(m16);
-    const int  total_bits = 16 * cycle_bits;
-    const int  n_u16      = cycle_bits;
+    const uint n_u16      = (uint)(16 * ka) + popcount(m16);
+    const uint total_bits = n_u16 << 4;
     const long tile_idx   = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
     __global const ushort *tw = tw16_all + tile_idx * (long)n_u16;
 
-    const int base0 = lane * cycle_bits;
-    const int b00 = base0 + ka + (int)((m16 >>  0) & 1u);
-    const int b01 = b00   + ka + (int)((m16 >>  1) & 1u);
-    const int b02 = b01   + ka + (int)((m16 >>  2) & 1u);
-    const int b03 = b02   + ka + (int)((m16 >>  3) & 1u);
-    const int b04 = b03   + ka + (int)((m16 >>  4) & 1u);
-    const int b05 = b04   + ka + (int)((m16 >>  5) & 1u);
-    const int b06 = b05   + ka + (int)((m16 >>  6) & 1u);
-    const int b07 = b06   + ka + (int)((m16 >>  7) & 1u);
-    const int b10 = b07   + ka + (int)((m16 >>  8) & 1u);
-    const int b11 = b10   + ka + (int)((m16 >>  9) & 1u);
-    const int b12 = b11   + ka + (int)((m16 >> 10) & 1u);
-    const int b13 = b12   + ka + (int)((m16 >> 11) & 1u);
-    const int b14 = b13   + ka + (int)((m16 >> 12) & 1u);
-    const int b15 = b14   + ka + (int)((m16 >> 13) & 1u);
-    const int b16 = b15   + ka + (int)((m16 >> 14) & 1u);
-    const int b17 = b16   + ka + (int)((m16 >> 15) & 1u);
+    XF_COMPUTE_E16(ka, m16);
+    uint b[16];
+    if (is_b18 != 0) {
+        const uint sb = (lane == 0) ? (total_bits - 18u) : ((uint)lane * n_u16 - 18u);
+        const int need_words = (n_u16 <= 46u) ? 2 : ((n_u16 <= 78u) ? 3 : 4);
+        uint hi, mid, lo, xlo;
+        xf_load_bitwin(tw, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
+        uint s[16];
+        xf_extract16_b18_from_win(n_u16, hi, mid, lo, xlo,
+                                  e00, e01, e02, e03, e04, e05, e06, e07,
+                                  e10, e11, e12, e13, e14, e15, e16, e17, s);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) b[j] = xf_bsum_b18_6400(s[j]);
+    } else {
+        const uint sb = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+        const int need_words = (n_u16 <= 48u) ? 2 : ((n_u16 <= 80u) ? 3 : 4);
+        uint hi, mid, lo, xlo;
+        xf_load_bitwin(tw, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
+        ushort s[16];
+        xf_extract16_b16_from_win(n_u16, hi, mid, lo, xlo,
+                                  e00, e01, e02, e03, e04, e05, e06, e07,
+                                  e10, e11, e12, e13, e14, e15, e16, e17, s);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) b[j] = xf_bsum_b16_6400(s[j]);
+    }
 
-    const uint2 c0_lo = (uint2)(
-        xf_v4_pair_f16_u32(xf_read_bsum_circ(tw, n_u16, b00, total_bits, is_b18),
-                           xf_read_bsum_circ(tw, n_u16, b01, total_bits, is_b18)),
-        xf_v4_pair_f16_u32(xf_read_bsum_circ(tw, n_u16, b10, total_bits, is_b18),
-                           xf_read_bsum_circ(tw, n_u16, b11, total_bits, is_b18)));
-    const uint2 c0_hi = (uint2)(
-        xf_v4_pair_f16_u32(xf_read_bsum_circ(tw, n_u16, b02, total_bits, is_b18),
-                           xf_read_bsum_circ(tw, n_u16, b03, total_bits, is_b18)),
-        xf_v4_pair_f16_u32(xf_read_bsum_circ(tw, n_u16, b12, total_bits, is_b18),
-                           xf_read_bsum_circ(tw, n_u16, b13, total_bits, is_b18)));
-    const uint2 c1_lo = (uint2)(
-        xf_v4_pair_f16_u32(xf_read_bsum_circ(tw, n_u16, b04, total_bits, is_b18),
-                           xf_read_bsum_circ(tw, n_u16, b05, total_bits, is_b18)),
-        xf_v4_pair_f16_u32(xf_read_bsum_circ(tw, n_u16, b14, total_bits, is_b18),
-                           xf_read_bsum_circ(tw, n_u16, b15, total_bits, is_b18)));
-    const uint2 c1_hi = (uint2)(
-        xf_v4_pair_f16_u32(xf_read_bsum_circ(tw, n_u16, b06, total_bits, is_b18),
-                           xf_read_bsum_circ(tw, n_u16, b07, total_bits, is_b18)),
-        xf_v4_pair_f16_u32(xf_read_bsum_circ(tw, n_u16, b16, total_bits, is_b18),
-                           xf_read_bsum_circ(tw, n_u16, b17, total_bits, is_b18)));
+    const uint2 c0_lo = (uint2)(xf_v4_pair_f16_u32(b[0], b[1]), xf_v4_pair_f16_u32(b[ 8], b[ 9]));
+    const uint2 c0_hi = (uint2)(xf_v4_pair_f16_u32(b[2], b[3]), xf_v4_pair_f16_u32(b[10], b[11]));
+    const uint2 c1_lo = (uint2)(xf_v4_pair_f16_u32(b[4], b[5]), xf_v4_pair_f16_u32(b[12], b[13]));
+    const uint2 c1_hi = (uint2)(xf_v4_pair_f16_u32(b[6], b[7]), xf_v4_pair_f16_u32(b[14], b[15]));
 
     xf_emit_tile_rowmajor_f16(c0_lo, c0_hi, c1_lo, c1_hi, W_f16, n0, k0, K, lane);
 }
+#undef XF_COMPUTE_E16
 
 // ===========================================================================
 // (C) Local=512 (8x4 SGs = 32Mx32N/SG, 64 acc GRFs, 256-GRF legal)
