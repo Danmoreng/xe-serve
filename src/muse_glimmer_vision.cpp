@@ -3,6 +3,7 @@
 
 #include "muse_glimmer_vision.hpp"
 #include "vision_sidecar.hpp"
+#include "env_flag.hpp"
 #include "json_mini.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
@@ -326,6 +327,7 @@ struct VisLinear {
     void* sc_dev = nullptr;   // F16 [N, K/32]
     void* mn_dev = nullptr;   // F16 [N, K/32] (Q4 only)
     void* bias_dev = nullptr; // optional BF16 [N]
+    bool native_bf16 = false; // excludes unpacked EXL3 and converted weights
     bool host = false;        // w_dev is BF16 in pinned host RAM: stage it in VRAM before use
 
     size_t bf16_bytes() const { return static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t); }
@@ -478,6 +480,7 @@ struct MuseGlimmerVisionEncoder::Impl {
     ze_kernel_handle_t k_vis_rope_2d = nullptr;
     ze_kernel_handle_t k_vis_attn = nullptr;
     ze_kernel_handle_t k_vis_attn_xmx = nullptr; // null on older kernel packs, or with XE_MUSE_VIS_XMX_ATTN=0
+    ze_kernel_handle_t k_vis_fc1_gelu = nullptr; // optional on older kernel packs
     ze_kernel_handle_t k_vis_pixel_shuffle = nullptr;
 
     // Weights
@@ -673,6 +676,7 @@ struct MuseGlimmerVisionEncoder::Impl {
                 throw std::runtime_error("MuseGlimmerVision: shape mismatch for BF16 linear '" + base + "'");
             }
             lin.fmt = VisLinFmt::BF16;
+            lin.native_bf16 = tv_w.dtype == "BF16";
             if (host_weights) {
                 std::vector<uint16_t> bf16;
                 read_tensor_bf16_host(st, stream, tv_w, bf16);
@@ -757,6 +761,13 @@ struct MuseGlimmerVisionEncoder::Impl {
         k_vis_gather_rows   = rt->get_kernel(mod128, "mg_vis_gather_rows_bf16");
         k_vis_rope_2d       = rt->get_kernel(mod128, "mg_vis_rope_2d_bf16");
         k_vis_attn          = rt->get_kernel(mod128, "mg_vis_attn_bf16");
+        // Match the B70 device IDs from quickstart_advisor. Keep other SKUs on the original path.
+        const auto pci = rt->device_id_;
+        const bool b70 = pci == 0xE220u || pci == 0xE221u || pci == 0xE223u;
+        if (b70 && cfg.hidden_size == 1536 && cfg.intermediate_size == 8960 &&
+            (!std::getenv("XE_MUSE_VIS_FUSED_FC1") || env_flag_on("XE_MUSE_VIS_FUSED_FC1"))) {
+            k_vis_fc1_gelu = rt->try_get_kernel(mod256, "mg_vis_fc1_gelu_bf16");
+        }
         const char* xa = std::getenv("XE_MUSE_VIS_XMX_ATTN");
         if (!(xa && xa[0] == '0' && xa[1] == 0) && cfg.head_dim == 96) {
             k_vis_attn_xmx = rt->try_get_kernel(mod256, "mg_vis_attn_xmx_d96_bf16");
@@ -864,7 +875,12 @@ struct MuseGlimmerVisionEncoder::Impl {
                                static_cast<uint8_t*>(d_x.ptr) + off, 2);
                 }
             } else {
-                run_linear(L.fc1, d_h.ptr, d_mlp.ptr, N_p, nullptr, 1);
+                if (k_vis_fc1_gelu && N_p >= 128 && L.fc1.native_bf16 && L.fc1.bias_dev) {
+                    rt->launch(k_vis_fc1_gelu, ceil_div_u32(L.fc1.N, 128), ceil_div_u32(N_p, 256), 1, 512, 1, 1,
+                               d_h.ptr, L.fc1.w_dev, L.fc1.bias_dev, d_mlp.ptr, N_p);
+                } else {
+                    run_linear(L.fc1, d_h.ptr, d_mlp.ptr, N_p, nullptr, 1);
+                }
                 run_linear(L.fc2, d_mlp.ptr, d_v.ptr, N_p, d_x.ptr, 2);
             }
         }

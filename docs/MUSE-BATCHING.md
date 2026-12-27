@@ -81,10 +81,15 @@ server loads one vision encoder for all slots. Allow room for the encoder and
 temporary image buffers in addition to the KV pool. Check `/v1/capabilities`
 for vision availability. Text-only checkpoints and `--no-vision` reject images.
 
-The HTTP thread validates the ordered patch runs and decodes each image before
-opening a stream. Up to four image requests can be preparing, waiting or
-prefilling at once (HTTP 503 when full). Each accepts up to 8192 image tokens
-in total (HTTP 400 above that limit). A malformed image fails its request.
+The HTTP thread validates image geometry and ordered patch runs. Up to four
+image requests can be preparing, waiting or prefilling at once (HTTP 503 when
+full). For up to 8192 image tokens in total, the HTTP thread prepares all
+images before opening a stream. Longer histories retain compressed bytes and
+SHA-256 digests. The scheduler skips images covered by a verified prefix,
+prepares only images needed by the next prefill chunk, and releases their
+embeddings after the last overlapping chunk. A late image decode error can
+therefore occur after streaming starts and fails only that request. The
+processor's per-image limit, context window and HTTP size limits still apply.
 Image preprocessing serializes full-resolution resize scratch. The GPU worker
 runs at most one image per turn, then resumes ready decoders. One large image
 can still pause other streams for seconds. At 262144 tokens per slot on
@@ -96,10 +101,16 @@ per-slot history and requires no image inputs.
 
 `--vision-image-cache-mb` limits the shared host embedding cache (default
 512 MiB, zero disables it). Keys are SHA-256 digests of the original bytes
-within one encoder. Active requests can hold embeddings after eviction until
-prefill finishes. The limit excludes active inputs and GPU scratch.
+within one encoder. Active requests may retain embeddings after eviction until
+the consuming prefill work finishes. The limit excludes active inputs and GPU scratch.
 See `xe_serve_vision_image_cache_*` in `/metrics`. Hits and misses count
 initial lookups. A queued miss can reuse another slot's completed encoding.
+
+On Arc Pro B70, the encoder fuses the 1536-to-8960 FC1 projection with bias and
+GELU for native BF16 weights in VRAM and at least 128 patch rows. It retains
+both BF16 rounding steps. Older kernel packs use the separate operations.
+Set `XE_MUSE_VIS_FUSED_FC1=0` to compare against that path. Disable the image
+cache with `--vision-image-cache-mb 0` for repeated encoder measurements.
 
 With a vision-enabled server and at least 8192 context tokens, run
 `python3 tools/muse_batch_check.py /tmp/muse-images --vision --repeats 0`
