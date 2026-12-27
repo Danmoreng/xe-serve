@@ -14700,13 +14700,9 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Qwen4 MoE engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        if (moe_cache.enabled && prefill_chunk == 0) {
-            // Prefill scratch grows with the chunk; the cache wants the VRAM for expert slots instead.
-            // Unset or 0 means no cap (as in L0Runtime), so only a real cap of at most 10 GiB shrinks the chunk.
-            const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
-            chunk = (cap_gib > 0.0 && cap_gib <= 10.0) ? 512 : 1024;
-        }
+        const double cap_gib = (moe_cache.enabled && prefill_chunk == 0)
+            ? xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error) : 0.0;
+        int chunk = xe2::qwen4_auto_prefill_chunk_base(prefill_chunk, l0.is_integrated_, moe_cache.enabled, max_seq, cap_gib);
         if (moe_cache.enabled) {
             // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
             // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
@@ -14792,7 +14788,7 @@ static int run_main(int argc, char** original_argv) {
                 req_decode_batch = std::max(req_decode_batch, std::min(xe2::kMaxMultiSlotVerifyM, max_concurrent * (std::min(dflash_k, 7) + 1)));
             }
         }
-        if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
+        if (xe2::qwen4_allow_large_prefill_upgrade(prefill_chunk, l0.is_integrated_, moe_cache.enabled, max_seq, l0.total_vram_bytes_)) {
             // Auto-upgrade to 4096-token prefill chunks when resident weights + KV + post-engine reserves
             // leave >= 3.5 GiB headroom (M=2048 -> M=4096 scratch delta is ~0.81 GiB).
             try {

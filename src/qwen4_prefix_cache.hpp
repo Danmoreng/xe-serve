@@ -970,10 +970,10 @@ public:
         if (!enabled_ || budget_mb == 0) return;
         max_bytes_ = select_budget_bytes(avail_bytes, budget_mb);
         if (budget_mb > 0 && (uint64_t)budget_mb > (max_bytes_ >> 20)) {
+            const char* reason = (avail_bytes < (8ULL << 30)) ? "< 8 GiB Tier-2 floor; live-slot reuse stays ON; MemAvailable=" : "25% of MemAvailable=";
             std::fprintf(stderr,
-                "[WARNING] [prefix-cache] --prefix-cache-mb %lld clamped to %zu MiB "
-                "(25%% of %.2f GiB MemAvailable; check effective budget or use --kv-quant int8 to halve snapshot RAM)\n",
-                (long long)budget_mb, max_bytes_ >> 20, avail_bytes / 1073741824.0);
+                "[WARNING] [prefix-cache] --prefix-cache-mb %lld clamped to %zu MiB (%s%.2f GiB; use --kv-quant int8 to halve snapshot RAM)\n",
+                (long long)budget_mb, max_bytes_ >> 20, reason, avail_bytes / 1073741824.0);
         }
     }
 
