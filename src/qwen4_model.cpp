@@ -3331,6 +3331,7 @@ struct Qwen4Engine::XeFitqState {
     void* d_moe_perm = nullptr;
     size_t d_moe_perm_bytes = 0;
     int* h_moe_perm = nullptr;
+    int* h_moe_topk = nullptr;
     bool moe_resident = false;
     bool moe_all_resident = true;
     bool moe_has_slabs = false;
@@ -3375,6 +3376,7 @@ struct Qwen4Engine::XeFitqState {
                 if (moe_d_dev_meta[i]) l0.free_device(moe_d_dev_meta[i], moe_d_dev_meta_bytes[i]);
             }
             if (h_moe_perm) { l0.free_host(h_moe_perm); h_moe_perm = nullptr; }
+            if (h_moe_topk) { l0.free_host(h_moe_topk); h_moe_topk = nullptr; }
         } catch (...) {}
         moe_d_payloads.clear(); moe_d_payload_bytes.clear();
         moe_d_suh_bf16.clear(); moe_d_suh_bytes.clear();
@@ -3570,11 +3572,11 @@ static void qwen4_load_xefitq_moe_layer(
         }
         const std::string ep = lp + std::to_string(ge) + ".";
         XeFitqV4SlabProjHostPrep gate = prepare_xefitq_v4_slab_proj_meta(
-            st, ep + "gate_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H16, gate_shard);
+            st, ep + "gate_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H128, gate_shard);
         XeFitqV4SlabProjHostPrep up = prepare_xefitq_v4_slab_proj_meta(
-            st, ep + "up_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H16, up_shard);
+            st, ep + "up_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H128, up_shard);
         XeFitqV4SlabProjHostPrep down = prepare_xefitq_v4_slab_proj_meta(
-            st, ep + "down_proj", (uint32_t)H, I_loc_u, max_w, max_aux, XeFitqV4HMode::H16, down_shard);
+            st, ep + "down_proj", (uint32_t)H, I_loc_u, max_w, max_aux, XeFitqV4HMode::H128, down_shard);
         if (tp_size > 1 &&
             (gate.meta.slice.row_begin != I_begin_u || gate.meta.slice.row_count != I_loc_u ||
              up.meta.slice.row_begin != I_begin_u || up.meta.slice.row_count != I_loc_u ||
@@ -3748,6 +3750,7 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
         xf->d_moe_y = l0_.alloc_device(xf->d_moe_y_bytes, 64);
         xf->d_moe_perm = l0_.alloc_device(xf->d_moe_perm_bytes, 64);
         xf->h_moe_perm = static_cast<int*>(l0_.alloc_host(xf->d_moe_perm_bytes, 64));
+        xf->h_moe_topk = static_cast<int*>(l0_.alloc_host((size_t)P_max * sizeof(int), 64));
     }
     bool has_moe_slabs = false;
     for (const auto& s : xf->moe_slabs) {
@@ -3877,12 +3880,16 @@ void Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
         return;
     }
 
-    if (!h_topk_ids_ || !xf.h_moe_perm) {
+    int* h_topk = h_topk_ids_ ? h_topk_ids_ : xf.h_moe_topk;
+    if (!h_topk || !xf.h_moe_perm) {
         throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE host routing buffers missing");
+    }
+    if ((size_t)P * 2u * sizeof(int) > xf.d_moe_perm_bytes) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE routing pair count exceeds pinned buffer");
     }
     {
         L0Runtime::DmaUnwindGuard guard(l0_);
-        l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
+        l0_.d2h(h_topk, d_topk_ids_, (size_t)P * sizeof(int));
         l0_.sync();
     }
     const XeFitqV4RowScratch sc{
@@ -3926,7 +3933,7 @@ void Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
 
     if (M == 1) {
         for (int p = 0; p < P; ++p) {
-            const int slot_e = local_slot(h_topk_ids_[p]);
+            const int slot_e = local_slot(h_topk[p]);
             if (slot_e < 0) continue;
             uint8_t* slot = expert_payload(slot_e);
             XeFitqV4Linear gate, up, down;
@@ -3948,7 +3955,7 @@ void Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
     // M > 1: hoist ALL active experts' gather perm + scatter dst_p indices into a SINGLE batched h2d/layer!
     std::vector<int> counts((size_t)cfg_.num_experts, 0);
     for (int p = 0; p < P; ++p) {
-        const int e = h_topk_ids_[p];
+        const int e = h_topk[p];
         if (e < 0 || e >= cfg_.num_experts) {
             throw std::runtime_error("Fail-closed: Qwen4 KroQ router expert id outside [0, E)");
         }
@@ -3968,7 +3975,7 @@ void Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
     int* h_perm = xf.h_moe_perm;
     int* h_dst  = xf.h_moe_perm + P;
     for (int p = 0; p < P; ++p) {
-        const int e = h_topk_ids_[p];
+        const int e = h_topk[p];
         if (local_slot(e) < 0) continue;
         const int idx = exp_cursor[(size_t)e]++;
         h_perm[idx] = (p / cfg_.top_k) * cfg_.top_k; // gather uses Perm/top_k
