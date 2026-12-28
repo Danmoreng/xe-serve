@@ -2969,13 +2969,14 @@ struct NemoChonkModel::Impl {
     // For M > 4 (prefill): uses 256-GRF XMX Tensor Core blocked GEMM!
     void run_linear(const DevLinear& W, void* A, void* C, int M, int a_stride,
                     int c_stride, int c_col_off = 0, bool out_f32 = false,
-                    int ts_layer = -2, const char* ts_name = nullptr) {
+                    int ts_layer = -2, const char* ts_name = nullptr, int fp8_parent_n = 0) {
+        const bool narrow_fp8 = nc_fp8_narrow(W.N, W.K, fp8_parent_n);
         const bool m16_allowed = (M > kNemoChonkRowChunk && M <= 16) && !env_flag_on("XE_NC_NO_M16_KERNELS") &&
                                  (W.exl3_bits2 == 0) && !W.is_i4_g32 && (W.K % 128 == 0);
         const bool can_m16 = m16_allowed && (
             W.is_i8_row ? (k_i8_row_gemv_m16 != nullptr)
             : (out_f32 && !W.is_fp8 && W.N <= 1024 && (W.K % 512 == 0)) ? (k_bf16_narrow_gemv_f32_m16 != nullptr)
-            : W.is_fp8 ? (!out_f32 && ((W.N <= 1024 && (W.K % 512 == 0)) ? (k_fp8_narrow_gemv_m16 != nullptr)
+            : W.is_fp8 ? (!out_f32 && (narrow_fp8 ? (k_fp8_narrow_gemv_m16 != nullptr)
                                        : (W.K <= 1024) ? (k_fp8_smallk_gemv_m16 != nullptr)
                                        : (k_fp8_gemv_m16 != nullptr)))
             : (k_bf16_gemv_m16 != nullptr));
@@ -2986,7 +2987,7 @@ struct NemoChonkModel::Impl {
             for (const NcRowChunk& ch : nc_row_chunks(M)) {
                 run_linear(W, static_cast<uint8_t*>(A) + (size_t)ch.r0 * (size_t)a_stride * 2,
                            static_cast<uint8_t*>(C) + (size_t)ch.r0 * (size_t)c_stride * c_elem,
-                           ch.n, a_stride, c_stride, c_col_off, out_f32, ts_layer, ts_name);
+                           ch.n, a_stride, c_stride, c_col_off, out_f32, ts_layer, ts_name, fp8_parent_n);
             }
             return;
         }
@@ -3046,7 +3047,7 @@ struct NemoChonkModel::Impl {
             if (M <= 4 && (W.K % 128 == 0)) {
                 if (W.is_fp8) {
                     if (out_f32) throw std::runtime_error("NemoChonk: FP8 linear does not support FP32 output");
-                    if (W.N <= 1024 && (W.K % 512 == 0)) {
+                    if (narrow_fp8) {
                         rt->launch(k_fp8_narrow_gemv, (uint32_t)W.N, 1, 1, 64, 1, 1,
                                    A, W.w_dev, W.w_sc_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off);
                     } else if (W.K <= 1024) {
@@ -3069,7 +3070,7 @@ struct NemoChonkModel::Impl {
             if (can_m16 && (slot_step || (W.is_fp8 && M <= 8))) {
                 if (W.is_fp8) {
                     if (out_f32) throw std::runtime_error("NemoChonk: FP8 linear does not support FP32 output");
-                    if (W.N <= 1024 && (W.K % 512 == 0)) {
+                    if (narrow_fp8) {
                         rt->launch(k_fp8_narrow_gemv_m16, (uint32_t)W.N, 1, 1, 64, 1, 1,
                                    A, W.w_dev, W.w_sc_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off);
                     } else if (W.K <= 1024) {
@@ -4764,7 +4765,7 @@ struct NemoChonkModel::Impl {
     // When kv_only=true (prefill sync & mtp_catchup), only populates MTP DSA KV + indexer K cache
     // using zero-VRAM wkv_only (N=512, 9x-17x less GEMM than full wqkv) and skips attention + MoE!
     void run_mtp_forward(const std::vector<int32_t>& tokens, void* h_in_dev, int start_pos, bool kv_only = false,
-                         const std::vector<NemoChonkSlotRow>* slot_rows = nullptr) {
+                         const std::vector<NemoChonkSlotRow>* slot_rows = nullptr, bool catchup = false) {
         const int M = (int)tokens.size();
         const int D = cfg.dim;
         ensure_scratch(M);
@@ -4784,7 +4785,10 @@ struct NemoChonkModel::Impl {
         if (kv_only) {
             void* null_pos = dev_null_pos_buf;
             if (mtp.dsa.wkv_only.w_dev != nullptr) {
-                run_linear(mtp.dsa.wkv_only, s_x, s_dsa_qkv, M, D, 512, 0, false);
+                // The catch-up K/V subview must use the same dot product as the
+                // corresponding rows of a complete draft step, including rounding.
+                run_linear(mtp.dsa.wkv_only, s_x, s_dsa_qkv, M, D, 512, 0, false, -2, nullptr,
+                           catchup ? mtp.dsa.wqkv.N : 0);
                 if (cfg.mtp_dsa_fp8_kv_cache) {
                     rt->launch(k_dsa_kv_store_fp8, (uint32_t)M, 4, 1, 128, 1, 1,
                                s_dsa_qkv, s_dsa_qkv, mtp.dsa.kv_cache, start_pos,
@@ -5501,13 +5505,16 @@ struct NemoChonkModel::Impl {
                     q.recent_h_count = 0;
                     continue;
                 }
-                if (q.recent_h_start + q.recent_h_count != p || q.recent_h_count >= MtpRuntime::kRecentHCap) {
-                    q.recent_h_start = p;
-                    q.recent_h_count = 0;
+                const auto plan = nc_mtp_append(q.recent_h_start, q.recent_h_count, p, q.synced_pos,
+                                                q.verify_pending_commit ? q.bak_pos : -1, MtpRuntime::kRecentHCap);
+                auto* h = static_cast<uint8_t*>(q.mtp_p[3]);
+                const size_t row_bytes = (size_t)D * 2;
+                if (plan.copy) {
+                    rt->d2d(h, h + (q.recent_h_count - plan.copy) * row_bytes, plan.copy * row_bytes);
                 }
-                rt->d2d(static_cast<uint8_t*>(q.mtp_p[3]) + (size_t)q.recent_h_count * (size_t)D * 2,
-                        static_cast<const uint8_t*>(s_x) + (size_t)r * (size_t)D * 2, (size_t)D * 2);
-                ++q.recent_h_count;
+                rt->d2d(h + plan.row * row_bytes, static_cast<const uint8_t*>(s_x) + r * row_bytes, row_bytes);
+                q.recent_h_start = plan.start;
+                q.recent_h_count = plan.row + 1;
             }
         };
 
@@ -8976,7 +8983,10 @@ void NemoChonkModel::mtp_catchup(const std::vector<int32_t>& hist, int up_to_pos
     for (int i = 0; i < cnt; ++i) toks[(size_t)i] = hist.at((size_t)(p0 + i + 1));
     void* h_ptr = static_cast<uint8_t*>(d.mtp.recent_h_dev) +
                   (size_t)(p0 - d.mtp.recent_h_start) * (size_t)cfg_.dim * 2;
-    d.run_mtp_forward(toks, h_ptr, p0, /*kv_only=*/true);
+    // Keep decode reduction order for the other projections as well when
+    // proposals resume after several steps, including the chunked fallback.
+    Impl::SlotStepScope step_scope(d.slot_step);
+    d.run_mtp_forward(toks, h_ptr, p0, /*kv_only=*/true, nullptr, /*catchup=*/true);
     d.mtp.synced_pos = p1;
 }
 
