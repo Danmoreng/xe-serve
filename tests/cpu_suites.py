@@ -270,6 +270,8 @@ SUITES = [
     cpp("test_muse_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_qwen4_vision_cpu", srcs=TOK + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/l0_runtime.cpp"],
         flags=GC + PTHREAD),
+    cpp("test_qwen4_vision_cpu_avx2", srcs=["src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/safetensors.cpp", "src/l0_runtime.cpp"],
+        flags=GC + PTHREAD),
     cpp("test_tp_collective_cpu"),
     cpp("test_qwen4_cua_vision_cpu", srcs=TOK + STRUCT + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/l0_runtime.cpp"],
         flags=GC + PTHREAD),
