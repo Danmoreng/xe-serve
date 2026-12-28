@@ -3947,11 +3947,11 @@ void Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
             if (forced_tile > 0) tile_sz = forced_tile;
             else if (avg_exp >= 96 && (H & 511) == 0 && (I & 511) == 0 && xf.kernels.k_moe_bucket_xmx_m128_n512_k4) tile_sz = 128;
             else if (xf.kernels.k_moe_bucket_xmx_m64_k4 || xf.kernels.k_moe_bucket_xmx_m64_n512_k4) tile_sz = 64;
-        } else if (all_k3 && (H & 511) == 0 && (I & 511) == 0) {
+        } else if (all_k3) {
             const int avg_exp = P / std::max(1, cfg_.num_experts);
-            if (forced_tile == 64 || forced_tile == 128) tile_sz = forced_tile;
-            else if (avg_exp >= 96 && xf.kernels.k_moe_bucket_xmx_m128_n512_k3) tile_sz = 128;
-            else if (xf.kernels.k_moe_bucket_xmx_m64_n512_k3) tile_sz = 64;
+            if (forced_tile > 0) tile_sz = forced_tile;
+            else if (avg_exp >= 96 && (H & 511) == 0 && (I & 511) == 0 && xf.kernels.k_moe_bucket_xmx_m128_n512_k3) tile_sz = 128;
+            else if (xf.kernels.k_moe_bucket_xmx_m64_k3 || ((H & 511) == 0 && (I & 511) == 0 && xf.kernels.k_moe_bucket_xmx_m64_n512_k3)) tile_sz = 64;
         }
         const int max_tiles = P / tile_sz + cfg_.num_experts + 1;
         uint16_t* d_up_buf = static_cast<uint16_t*>(d_exp_gu_) + (size_t)P * (size_t)I;

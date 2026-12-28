@@ -1158,6 +1158,8 @@ int main(int argc, char** argv) {
     all_ok = test_bucket_wide_tiles("bucket_m128_k3_1x",     2048, 512, 9, 0, 1, 128, true,  3) && all_ok;
     all_ok = test_bucket_wide_tiles("bucket_m128_k3_nonsh",  2048, 512, 9, 0, 1, 128, false, 3) && all_ok;
     all_ok = test_bucket_wide_tiles("bucket_m128_k3_EP2_r1", 2048, 512, 9, 1, 2, 128, true,  3) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m64_k3_TP2",     2048, 256, 9, 0, 1,  64, true,  3) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m64_k3_nonshTP2",2048, 256, 9, 0, 1,  64, false, 3) && all_ok;
 
     if (!all_ok) {
         std::fprintf(stderr, "test_xefitq_v4_moe_gpu: FAILED\n");

@@ -148,7 +148,8 @@ inline void xefitq_v4_launch_moe_bucket_xmx_m32(
     } else if (eff_k == 3 && tile_sz == 64 && !no_n512 && (N & 511) == 0 && k.k_moe_bucket_xmx_m64_n512_k3) {
         kern = k.k_moe_bucket_xmx_m64_n512_k3;
         gx = static_cast<uint32_t>(N >> 9);
-    } else kern = (eff_k == 4) ? k.k_moe_bucket_xmx_m32_k4 : k.k_moe_bucket_xmx_m32_generic;
+    } else if (eff_k == 3 && tile_sz == 64 && k.k_moe_bucket_xmx_m64_k3) kern = k.k_moe_bucket_xmx_m64_k3;
+    else kern = (eff_k == 4) ? k.k_moe_bucket_xmx_m32_k4 : k.k_moe_bucket_xmx_m32_generic;
     if (!kern) throw std::runtime_error("missing xefitq_v4_moe_bucket_xmx kernel");
     l0.launch(kern, gx, static_cast<uint32_t>(max_tiles), static_cast<uint32_t>(proj_cnt),
               512u, 1u, 1u,

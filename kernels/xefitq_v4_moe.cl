@@ -2104,6 +2104,117 @@ __kernel void xefitq_v4_moe_bucket_xmx_m64_n512_k3(
     XM_N512_FLUSH8(c4, 32); XM_N512_FLUSH8(c5, 40);
     XM_N512_FLUSH8(c6, 48); XM_N512_FLUSH8(c7, 56);
 }
+
+// Kernel 12: Bucketed INT8 XMX M64xN128 K3 (n16=48, 3.000 bpw, arbitrary N%128)
+//   Exact K=3 twin of m64_k4 for TP=2 (I_local=256) where N%512 != 0.
+//   Grid:  (ceil(N / 128), max_tiles, proj_cnt), Local: (512, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(512, 1, 1)))
+__kernel void xefitq_v4_moe_bucket_xmx_m64_k3(
+    __global const uchar                    *__restrict d_slab,
+    __global const XeFitqV4MoeExpertDevMeta *__restrict d_exp_meta,
+    __global const half                     *__restrict d_svh_all,
+    __global const int                      *__restrict d_tiles,
+    __global const int                      *__restrict d_ntiles,
+    __global const int                      *__restrict d_perm,
+    __global const char                     *__restrict d_a8,
+    __global const float                    *__restrict d_sx,
+    __global ushort                         *__restrict d_out,
+    const ulong expert_stride_bytes,
+    const uint  svh_stride,
+    const int   P,
+    const int   K,
+    const int   N,
+    const int   I_local,
+    const int   proj_base,
+    const int   E_total,
+    const int   E_loc,
+    const int   ep_rank,
+    const int   ep_size
+) {
+    __local float slm_f[8][8][16];
+    __local float slm_h[8][8][16];
+    __local int   slm_i[3][8][8][16];
+    const int wg_x = (int)get_group_id(0);
+    const int t    = (int)get_group_id(1);
+    const int gz   = (int)get_group_id(2);
+    if (t >= d_ntiles[0]) return;
+    const int e    = d_tiles[3 * t + 0];
+    const int row0 = d_tiles[3 * t + 1];
+    const int nr   = d_tiles[3 * t + 2];
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int sg_n = sg & 7;
+    const int sg_k = sg >> 3;
+    const int pj   = proj_base + gz;
+    __global ushort *Y_out = d_out + (size_t)gz * (size_t)P * (size_t)N;
+    const int slot_e = xm_resolve_local_slot(e, E_total, E_loc, ep_rank, ep_size);
+    if (slot_e < 0) {
+        if (pj == 2) {
+            const int lid = sg * 16 + lane;
+            const int col = wg_x * 128 + (lid & 127);
+            if (col < N) {
+                for (int rr = (lid >> 7); rr < nr; rr += 4) {
+                    const int gm = row0 + rr;
+                    const int dst_r = (d_perm != 0) ? d_perm[gm] : gm;
+                    Y_out[(long)dst_r * N + col] = (ushort)0;
+                }
+            }
+        }
+        return;
+    }
+    const XeFitqV4MoeExpertDevMeta meta = d_exp_meta[slot_e];
+    const uint p_off   = (pj == 0) ? meta.gate_off    : ((pj == 1) ? meta.up_off    : meta.down_off);
+    const uint p_flags = (pj == 0) ? meta.gate_flags  : ((pj == 1) ? meta.up_flags  : meta.down_flags);
+    const float p_g    = (pj == 0) ? meta.gate_g      : ((pj == 1) ? meta.up_g      : meta.down_g);
+    const int p_hout   = (int)((p_flags >> XF_MOE_FLAG_H_OUT_SHIFT) & 3u);
+    const float w_scale = XM_SW_3600_F32 * p_g;
+    const float k_h128  = w_scale * XM_INV_SQRT128;
+    __global const uchar *w_base = d_slab + (ulong)slot_e * expert_stride_bytes + (ulong)p_off;
+    __global const half  *svh_p  = d_svh_all + (size_t)slot_e * (size_t)svh_stride + (size_t)(pj * I_local);
+    const int sn     = sg_n >> 1;
+    const int odd_n  = sg_n & 1;
+    const int n_tile = wg_x * 8 + sg_n;
+    const int n0     = n_tile << 4;
+    const int col    = n0 + lane;
+    const bool live_n = (n0 < N);
+    const bool ok_col = (col < N);
+    const int n_tiles_n = N >> 4;
+    const int k_tiles   = K >> 4;
+    int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0);
+    int8 c4 = (int8)(0), c5 = (int8)(0), c6 = (int8)(0), c7 = (int8)(0);
+    if (live_n) {
+        const long tw_step = (long)n_tiles_n * 24L;
+        __global const uint *tw_p = (__global const uint *)w_base + (long)n_tile * 24L;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int kt = sg_k * 2; kt < k_tiles; kt += 8) {
+            __global const uint *tw_cur = tw_p + (long)kt * tw_step;
+            const int4 b_lo = xm_unpack_k3_raw(xm_load_k3_raw(tw_cur, lane), lane);
+            const int4 b_hi = xm_unpack_k3_raw(xm_load_k3_raw(tw_cur + tw_step, lane), lane);
+            XM_N512K3_DPAS_HALF(c0, c1, c2, c3,  0,  0);
+            XM_N512K3_DPAS_HALF(c4, c5, c6, c7, 32, 32);
+        }
+    }
+    const float sv = ok_col ? (float)svh_p[col] : 0.0f;
+    const bool fast_st = (d_perm == 0) && ((N & 31) == 0) && ((n0 & 3) == 0) && (wg_x * 128 + sn * 32 + 32 <= N);
+    XM_REDUCE_K_I8(c0, slm_i);
+    if (nr >  8) XM_REDUCE_K_I8(c1, slm_i);
+    if (nr > 16) XM_REDUCE_K_I8(c2, slm_i);
+    if (nr > 24) XM_REDUCE_K_I8(c3, slm_i);
+    { const float8 f0 = convert_float8(c0); XM_EPI_CHUNK_BUCKET(f0,  0); }
+    if (nr >  8) { const float8 f1 = convert_float8(c1); XM_EPI_CHUNK_BUCKET(f1,  8); }
+    if (nr > 16) { const float8 f2 = convert_float8(c2); XM_EPI_CHUNK_BUCKET(f2, 16); }
+    if (nr > 24) { const float8 f3 = convert_float8(c3); XM_EPI_CHUNK_BUCKET(f3, 24); }
+    if (nr > 32) {
+        XM_REDUCE_K_I8(c4, slm_i);
+        if (nr > 40) XM_REDUCE_K_I8(c5, slm_i);
+        if (nr > 48) XM_REDUCE_K_I8(c6, slm_i);
+        if (nr > 56) XM_REDUCE_K_I8(c7, slm_i);
+        { const float8 f4 = convert_float8(c4); XM_EPI_CHUNK_BUCKET(f4, 32); }
+        if (nr > 40) { const float8 f5 = convert_float8(c5); XM_EPI_CHUNK_BUCKET(f5, 40); }
+        if (nr > 48) { const float8 f6 = convert_float8(c6); XM_EPI_CHUNK_BUCKET(f6, 48); }
+        if (nr > 56) { const float8 f7 = convert_float8(c7); XM_EPI_CHUNK_BUCKET(f7, 56); }
+    }
+}
 #undef XM_N512K3_DPAS_HALF
 #undef XM_N512K3_PREFETCH_A
 #undef XM_N512_FLUSH8

@@ -370,7 +370,7 @@ TARGETS = [
     # (kernels/xefitq_v4_moe.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_moe", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     11, True, None),
+     12, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:
