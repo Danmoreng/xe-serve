@@ -1268,10 +1268,11 @@ struct MuseXeFitqState {
             static_cast<int>(s.w.hdr.k_pad) != inter_k) return false;
         const XeFitqV4Route route = select_xefitq_v4_route(M, s.w.hdr, policy, /*is_gemma4_12b=*/false, env);
         if (route == XeFitqV4Route::ExactFp16) return false;
-        const int use_suh = (s.d_suh_bf16 != nullptr) ? 1 : 0;
+        int use_suh = 0;
+        const void* d_suh = xefitq_v4_suh_ptr(s.w, use_suh);
         const int use_h128 = (s.w.h_in == XeFitqV4HMode::H128) ? 1 : 0;
         xefitq_v4_launch_prefill_silu_mul_actq(
-            rt, kernels, gate_bf16, up_bf16, s.d_suh_bf16,
+            rt, kernels, gate_bf16, up_bf16, d_suh,
             scratch.d_a_i8, scratch.d_sx, M, inter_k, inter_k, use_suh, use_h128);
         if (route == XeFitqV4Route::VerifyXmxM2_16 &&
             out_n == static_cast<int>(s.w.hdr.n_pad) && !s.w.hdr.use_h128_out()) {

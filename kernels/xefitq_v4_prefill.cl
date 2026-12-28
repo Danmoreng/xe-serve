@@ -2393,7 +2393,7 @@ inline float8 xf_slm_get8(const __local uint *p, const int lane) {
 #endif
 
 #define XF_EPI_STORE8(H0, H1, ROFF, KSC) { \
-    if (fast_cols && (m0 + (ROFF) + 8 <= M)) { \
+    if (fast_cols && (m0 + 32 <= M)) { \
         const float8 _scv = vload8(0, Sx + m0 + (ROFF)) * (KSC); \
         const float8 _a = (H0) * (_scv * sv0); \
         const float8 _b = (H1) * (_scv * sv1); \
