@@ -701,6 +701,8 @@ private:
         pass_count_.fetch_add(1, std::memory_order_relaxed);
         std::unordered_set<std::string> completed_keys;
         completed_keys.reserve(items.size());
+        std::vector<std::vector<int32_t>> kept_tokens;
+        kept_tokens.reserve(items.size());
         for (size_t i = 0; i < items.size(); ++i) {
             if (require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy()))
                 return false;
@@ -711,9 +713,16 @@ private:
                 item.tokens.clear();
                 item.tokens.shrink_to_fit();
             };
+            if (nvme_io::is_superseded_by_kept(item.tokens, kept_tokens)) {
+                idle_skipped_dedup_.fetch_add(1, std::memory_order_relaxed);
+                completed_keys.insert(key);
+                release_item();
+                continue;
+            }
             if (store_.has_persisted_key(key)) {
                 idle_skipped_dedup_.fetch_add(1, std::memory_order_relaxed);
                 completed_keys.insert(key);
+                kept_tokens.push_back(std::move(item.tokens));
                 release_item();
                 continue;
             }
@@ -734,14 +743,13 @@ private:
             try {
                 ok = store_.persist_stream(item.tokens, item.payload_bytes, item.write_payload);
             } catch (const std::bad_alloc&) {
-                std::fprintf(stderr,
-                             "[prefix-cache-nvme] skipping idle persist of %zu-token entry (%llu MiB): low host memory\n",
-                             item.tokens.size(),
-                             static_cast<unsigned long long>(disk_need >> 20));
+                std::fprintf(stderr, "[prefix-cache-nvme] skipping idle persist (%zu tok, %llu MiB): low host memory\n",
+                             item.tokens.size(), static_cast<unsigned long long>(disk_need >> 20));
                 release_item();
                 continue;
             }
             completed_keys.insert(key);
+            if (ok) kept_tokens.push_back(std::move(item.tokens));
             release_item();
             if (!ok) continue;
             const auto after = store_.stats();
@@ -770,19 +778,13 @@ private:
                            activity_->seq() != last_clean_seq;
                 }, recheck_ms);
                 if (stopping_.load(std::memory_order_acquire)) break;
-                if (activity_->seq() != last_clean_seq) {
-                    clean_idle_done = false;
-                    continue;
-                }
-                if (activity_->busy()) {
+                if (activity_->seq() != last_clean_seq || activity_->busy()) {
                     clean_idle_done = false;
                     continue;
                 }
                 const uint64_t seq_before = activity_->seq();
                 const bool done = persist_pass(/*require_idle=*/true, /*skip_if_unchanged=*/true);
-                if (!done || activity_->busy() || activity_->seq() != seq_before) {
-                    clean_idle_done = false;
-                }
+                if (!done || activity_->busy() || activity_->seq() != seq_before) clean_idle_done = false;
                 continue;
             }
             clean_idle_done = false;

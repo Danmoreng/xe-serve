@@ -78,6 +78,7 @@ struct NvmeHostBlobStats {
     uint64_t cur_disk_bytes = 0;
     uint64_t entry_count = 0;
     uint64_t startup_scan_ns = 0;
+    uint64_t pruned_ancestors = 0;
 };
 
 struct NvmeHostBlob {
@@ -153,6 +154,7 @@ public:
         s.cur_disk_bytes = cur_disk_bytes_;
         s.entry_count = index_.size();
         s.startup_scan_ns = stats_scan_ns_;
+        s.pruned_ancestors = pruned_ancestors_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -289,6 +291,7 @@ private:
     std::atomic<uint64_t> bytes_written_{0};
     std::atomic<uint64_t> bytes_read_{0};
     std::atomic<uint64_t> evictions_{0};
+    std::atomic<uint64_t> pruned_ancestors_{0};
     std::atomic<uint64_t> skipped_dedup_{0};
     std::atomic<uint64_t> tmp_cleaned_{0};
     std::atomic<uint64_t> tmp_seq_{0};
@@ -531,19 +534,83 @@ private:
         }
         guard.committed = true;
 
-        std::lock_guard<std::mutex> lk(mu_);
-        IndexEntry ie;
-        ie.key = key;
-        ie.path = final_path;
-        ie.disk_bytes = disk_bytes;
-        ie.token_hash_64 = tok_hash;
-        ie.token_count = static_cast<uint32_t>(tokens.size());
-        ie.lru_tick = ++lru_tick_;
-        index_[key] = std::move(ie);
-        spills_.fetch_add(1, std::memory_order_relaxed);
-        bytes_written_.fetch_add(disk_bytes, std::memory_order_relaxed);
-        evict_locked(0, 0);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            IndexEntry ie;
+            ie.key = key;
+            ie.path = final_path;
+            ie.disk_bytes = disk_bytes;
+            ie.token_hash_64 = tok_hash;
+            ie.token_count = static_cast<uint32_t>(tokens.size());
+            ie.lru_tick = ++lru_tick_;
+            index_[key] = std::move(ie);
+            spills_.fetch_add(1, std::memory_order_relaxed);
+            bytes_written_.fetch_add(disk_bytes, std::memory_order_relaxed);
+            evict_locked(0, 0);
+        }
+        prune_superseded_ancestors(key, tokens);
         return true;
+    }
+
+    static bool verify_blob_tokens_prefix(const std::string& path,
+                                          const std::vector<int32_t>& tokens,
+                                          uint32_t prefix_len) {
+        if (prefix_len == 0 || prefix_len >= tokens.size()) return false;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        const size_t tok_bytes = static_cast<size_t>(prefix_len) * sizeof(int32_t);
+        std::vector<uint8_t> buf(8 + tok_bytes);
+        int err = 0;
+        const bool ok = nvme_io::pread_all(fd, buf.data(), buf.size(), 4096, err);
+        ::close(fd);
+        if (!ok) return false;
+        uint64_t stored_n = 0;
+        std::memcpy(&stored_n, buf.data(), 8);
+        if (stored_n != tok_bytes) return false;
+        return std::memcmp(buf.data() + 8, tokens.data(), tok_bytes) == 0;
+    }
+
+    // Unlink older on-disk strict-prefix turns superseded by `tokens` (geometric >= len/2 rule).
+    // Short shared prefixes (< len/2) and divergent branches are untouched.
+    void prune_superseded_ancestors(const std::string& new_key, const std::vector<int32_t>& tokens) {
+        const size_t new_len = tokens.size();
+        if (new_len < 2) return;
+        std::vector<IndexEntry> cands;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& [k, ie] : index_) {
+                if (k == new_key) continue;
+                if (ie.token_count == 0 || ie.token_count >= new_len) continue;
+                if (static_cast<size_t>(ie.token_count) * 2 < new_len) continue;
+                cands.push_back(ie);
+            }
+        }
+        if (cands.empty()) return;
+        std::sort(cands.begin(), cands.end(),
+                  [](const IndexEntry& a, const IndexEntry& b) { return a.token_count < b.token_count; });
+        std::vector<IndexEntry> hash_hits;
+        uint64_t h = 1469598103934665603ull;
+        size_t pos = 0;
+        for (const auto& ie : cands) {
+            while (pos < ie.token_count) {
+                h ^= static_cast<uint32_t>(tokens[pos]);
+                h *= 1099511628211ull;
+                ++pos;
+            }
+            if (h == ie.token_hash_64) hash_hits.push_back(ie);
+        }
+        for (const auto& ie : hash_hits) {
+            if (!verify_blob_tokens_prefix(ie.path, tokens, ie.token_count)) continue;
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = index_.find(ie.key);
+            if (it == index_.end()) continue;
+            if (::unlink(it->second.path.c_str()) != 0 && errno != ENOENT) continue;
+            cur_disk_bytes_ = (cur_disk_bytes_ >= it->second.disk_bytes)
+                                  ? cur_disk_bytes_ - it->second.disk_bytes
+                                  : 0;
+            index_.erase(it);
+            pruned_ancestors_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     std::shared_ptr<NvmeHostBlob> read_blob(const std::string& path) const {

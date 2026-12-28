@@ -412,11 +412,96 @@ static void test_cow_lazy_persister_no_spin_and_mem_guard() {
     fs::remove_all(tmp, ec);
 }
 
+static void test_in_pass_linear_ancestor_skip_and_branch_keep() {
+    const fs::path tmp = fs::temp_directory_path() / ("xe_muse_nvme_anc_" + std::to_string((long)::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+
+    const uint64_t id_hash = muse_nvme_identity_hash("/models/muse-exl3", 2u, 1u, 2, 65536, true);
+    MuseRamPrefixCache cache(64ULL << 20);
+    auto make_seq = [](int n, int diverge_at = -1, int diverge_val = 0) {
+        std::vector<int32_t> t((size_t)n);
+        for (int i = 0; i < n; ++i) t[(size_t)i] = 4000 + i;
+        if (diverge_at >= 0 && diverge_at < n) t[(size_t)diverge_at] = diverge_val;
+        return t;
+    };
+
+    // Short shared system prompt (20 tok) + linear chain (80, 98, 100, 120 tok) + divergent branch (110 tok).
+    auto s_sys = make_test_snapshot(make_seq(20));
+    auto s_80 = make_test_snapshot(make_seq(80));
+    auto s_98 = make_test_snapshot(make_seq(98));
+    auto s_100 = make_test_snapshot(make_seq(100));
+    auto s_120 = make_test_snapshot(make_seq(120));
+    auto s_branch = make_test_snapshot(make_seq(110, /*diverge_at=*/90, /*diverge_val=*/99999));
+    assert(cache.insert(s_sys));
+    assert(cache.insert(s_80));
+    assert(cache.insert(s_98));
+    assert(cache.insert(s_100));
+    assert(cache.insert(s_120));
+    assert(cache.insert(s_branch));
+
+    NvmeHostBlobConfig cfg;
+    cfg.dir = tmp.string();
+    cfg.max_bytes = 64ULL << 20;
+    cfg.family = kXeb1FamilyMuse;
+    cfg.identity_hash = id_hash;
+    NvmeHostBlobStore store(cfg);
+
+    std::atomic<int> write_calls{0};
+    auto base_collect = muse_collect_fn(cache);
+    auto counted_collect = [base_collect, &write_calls] {
+        auto items = base_collect();
+        for (auto& item : items) {
+            auto inner = std::move(item.write_payload);
+            item.write_payload = [inner = std::move(inner), &write_calls](uint8_t* dst, size_t cap) {
+                write_calls.fetch_add(1, std::memory_order_relaxed);
+                return inner(dst, cap);
+            };
+        }
+        return items;
+    };
+
+    HostNvmeIdlePersister persister(store, NvmeIdlePersistOptions{true, 50}, counted_collect);
+    persister.persist_now_for_test(/*require_idle=*/false);
+
+    // Must persist: s_120 (leaf A), s_branch (leaf B), s_sys (short shared base prompt < 110/2).
+    // Must SKIP (never materialize): s_100, s_98, and shared pre-fork s_80 (len*2 >= 120) so
+    // persisted leaves never ping-pong with on-disk prune_superseded_ancestors().
+    assert(store.has_persisted_key(store.make_key(s_120->tokens)));
+    assert(store.has_persisted_key(store.make_key(s_branch->tokens)));
+    assert(store.has_persisted_key(store.make_key(s_sys->tokens)));
+    assert(!store.has_persisted_key(store.make_key(s_100->tokens)));
+    assert(!store.has_persisted_key(store.make_key(s_98->tokens)));
+    assert(!store.has_persisted_key(store.make_key(s_80->tokens)));
+    assert(write_calls.load() == 3);
+
+    // Multi-pass stability: extending leaf A (s_120 -> s_124) must write ONLY s_124, prune s_120,
+    // keep s_branch and s_sys, and perform ZERO ping-pong writes on a subsequent pass.
+    auto s_124 = make_test_snapshot(make_seq(124));
+    assert(cache.insert(s_124));
+    persister.persist_now_for_test(/*require_idle=*/false);
+    assert(write_calls.load() == 4);
+    assert(store.has_persisted_key(store.make_key(s_124->tokens)));
+    assert(!store.has_persisted_key(store.make_key(s_120->tokens)));
+    assert(store.has_persisted_key(store.make_key(s_branch->tokens)));
+    assert(store.has_persisted_key(store.make_key(s_sys->tokens)));
+    assert(store.stats().entry_count == 3);
+
+    // Third pass with unchanged two-branch cache must do 0 writes (no ping-pong).
+    persister.persist_now_for_test(/*require_idle=*/false);
+    assert(write_calls.load() == 4);
+    assert(store.stats().entry_count == 3);
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_serialize_roundtrip_and_corruption();
     test_nvme_idle_persist_and_restart_promote();
     test_large_block_count_exact_size_no_realloc();
     test_cow_lazy_persister_no_spin_and_mem_guard();
-    std::printf("[PASS] test_muse_nvme_prefix_cpu (4/4)\n");
+    test_in_pass_linear_ancestor_skip_and_branch_keep();
+    std::printf("[PASS] test_muse_nvme_prefix_cpu (5/5)\n");
     return 0;
 }

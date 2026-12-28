@@ -280,6 +280,50 @@ static void test_persist_stream_lazy_dedup_and_quota() {
     CHECK(!store.has_persisted_key(store.make_key(longer_tok)));
 }
 
+static void test_ancestor_prune_and_short_root_preserved() {
+    TempDir td("anc_prune");
+    NvmeHostBlobConfig cfg;
+    cfg.dir = td.str();
+    cfg.max_bytes = 64ULL << 20;
+    cfg.family = kXeb1FamilyMuse;
+    cfg.identity_hash = 0x4646;
+    NvmeHostBlobStore store(cfg);
+
+    auto make_seq = [](size_t n, int tail_base = 0) {
+        std::vector<int32_t> t(n);
+        for (size_t i = 0; i < n; ++i) t[i] = 1000 + static_cast<int32_t>(i);
+        if (tail_base != 0 && n > 0) t.back() = tail_base;
+        return t;
+    };
+
+    const auto root_short = make_seq(32);      // shared short system prompt (< 110 / 2)
+    const auto turn1 = make_seq(100);          // linear turn 1
+    const auto turn1_bp = make_seq(98);        // 2-token boundary sibling of turn 1
+    const auto turn2 = make_seq(110);          // linear turn 2 extending turn 1
+    auto branch_b = make_seq(105);
+    branch_b[95] = 99999;                      // divergent branch at pos 95 (not a prefix of turn2)
+    std::vector<uint8_t> pay(16 * 1024, 5);
+
+    CHECK(store.persist(root_short, pay));
+    CHECK(store.persist(turn1_bp, pay));
+    CHECK(store.persist(turn1, pay));
+    // turn1 (100) supersedes turn1_bp (98) since 98*2 >= 100; root_short (32) stays (32*2 < 100).
+    CHECK(!store.has_persisted_key(store.make_key(turn1_bp)));
+    CHECK(store.has_persisted_key(store.make_key(turn1)));
+    CHECK(store.has_persisted_key(store.make_key(root_short)));
+    CHECK(store.stats().pruned_ancestors == 1);
+
+    CHECK(store.persist(branch_b, pay));
+    CHECK(store.persist(turn2, pay));
+    // turn2 (110) prunes turn1 (100), but preserves root_short (32) and divergent branch_b (105).
+    CHECK(!store.has_persisted_key(store.make_key(turn1)));
+    CHECK(store.has_persisted_key(store.make_key(turn2)));
+    CHECK(store.has_persisted_key(store.make_key(root_short)));
+    CHECK(store.has_persisted_key(store.make_key(branch_b)));
+    CHECK(store.stats().entry_count == 3);
+    CHECK(store.stats().pruned_ancestors == 2);
+}
+
 static void test_sigkill_tmp_ignored() {
     TempDir td("kill");
     NvmeHostBlobConfig cfg;
@@ -424,6 +468,7 @@ int main() {
     test_inkling2_roundtrip();
     test_quota_keeps_longer_prefix();
     test_persist_stream_lazy_dedup_and_quota();
+    test_ancestor_prune_and_short_root_preserved();
     test_sigkill_tmp_ignored();
     test_restart_bench();
     std::printf("%s: %d passed, %d failed\n", g_fail ? "FAIL" : "OK", g_pass, g_fail);

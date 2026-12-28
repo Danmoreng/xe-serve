@@ -320,5 +320,26 @@ inline double persist_score(uint32_t tokens, uint64_t bytes) {
     return static_cast<double>(tokens) / gb;
 }
 
+// Geometric ancestor-subsumption rule for flat NVMe blobs: a shorter strict prefix whose length
+// is at least half the longer descendant (e.g. consecutive multi-turn snapshots or 2-token
+// prompt/boundary pairs) is superseded by the longer leaf, while short shared system prompts
+// (< descendant / 2) remain eligible so new conversations still get cold-restart hits.
+inline bool is_superseded_nvme_ancestor(const std::vector<int32_t>& shorter,
+                                        const std::vector<int32_t>& longer) {
+    if (shorter.empty() || shorter.size() >= longer.size()) return false;
+    if (shorter.size() * 2 < longer.size()) return false;
+    return std::memcmp(shorter.data(), longer.data(), shorter.size() * sizeof(int32_t)) == 0;
+}
+
+// Returns true when `cand` is superseded by any already-kept longer snapshot on NVMe
+// (matches NvmeHostBlobStore::prune_superseded_ancestors so idle passes never ping-pong).
+inline bool is_superseded_by_kept(const std::vector<int32_t>& cand,
+                                  const std::vector<std::vector<int32_t>>& kept) {
+    for (const auto& longer : kept) {
+        if (is_superseded_nvme_ancestor(cand, longer)) return true;
+    }
+    return false;
+}
+
 } // namespace nvme_io
 } // namespace xe2
