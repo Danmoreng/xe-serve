@@ -462,6 +462,7 @@ EXCLUDED = {
     "test_nemotron_h_moe_gpu": "needs a GPU and the kernel pack (NemotronH XeBit4 relu^2 expert chain vs CPU reference)",
     "test_nemotron_h_ops_gpu": "needs a GPU and the kernel pack (NemotronH Mamba-2 / router / norm kernels vs CPU reference)",
     "test_nemotron_h_verify_gpu": "needs a GPU, the kernel pack and a NemotronH model directory (verify + Mamba state commit vs serial decode)",
+    "test_nemotron_h_xmx_attn_gpu": "needs a GPU and the kernel pack (NemotronH XMX attention: rows alone vs in a block, byte parity)",
     "test_nemotron_h_slots_ops_gpu": "needs a GPU and the kernel pack (NemotronH multi-slot kernels vs their single-sequence kernels, bit for bit)",
     "test_nemotron_h_slots_gpu": "needs a GPU, the kernel pack and a NemotronH model directory (multi-slot prefill + batched decode vs serial decode)",
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",
