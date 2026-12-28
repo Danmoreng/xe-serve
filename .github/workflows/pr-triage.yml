@@ -3,9 +3,9 @@ name: PR Triage
 # Labels every pull request the moment it opens and lints its metadata against the PR rulebook,
 # without waiting for a workflow approval: `pull_request_target` runs in the base-repository
 # context for first-time contributors too. SECURITY: this workflow has write access to labels and
-# comments, so it must never check out or execute pull request code. It only reads the base
-# revision for scripts/ci/ and talks to the REST API with JSON bodies. Untrusted text (PR title,
-# body, file names) is never expanded into a shell: the scripts read it from the event payload.
+# comments, so it must never check out or execute pull request code. It checks out the default
+# branch (never the PR head or an old stacked base branch) and talks to the REST API with JSON.
+# Untrusted text (PR title, body, file names) is never expanded into a shell.
 
 on:
   pull_request_target:
@@ -18,7 +18,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: pr-triage-${{ github.event.pull_request.number }}
+  group: pr-triage-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -27,10 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout the base revision (never the pull request head)
+      - name: Checkout the default branch (never the pull request head)
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
 
       - name: Label, lint and post the CI status comment
         env:
