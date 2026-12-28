@@ -34,6 +34,8 @@ struct XeFitqV4ShardSpec {
     int rank = 0;
     int world = 1;
     uint32_t align_override = 0; // Optional stricter alignment (must be a multiple of base axis align).
+    uint32_t explicit_begin = 0; // Optional explicit row/col start (used when explicit_count > 0).
+    uint32_t explicit_count = 0; // Optional explicit row/col length; overrides equal rank/world split.
 };
 
 struct XeFitqV4SlicePlan {
@@ -72,55 +74,55 @@ inline bool plan_xefitq_v4_shard_slice(const XeFitqV4Header& hdr, const XeFitqV4
     out.col_begin = 0;
     out.col_count = hdr.k_pad;
 
-    if (shard.world == 1 || shard.axis == XeFitqV4ShardAxis::None) {
-        out.local_k_tiles = out.full_k_tiles;
+    const bool has_explicit = (shard.explicit_count > 0u);
+    auto finish = [&](bool sharded) {
         out.local_payload_bytes = static_cast<size_t>(out.row_count) * out.local_k_tiles * out.words_per_tile * 2u;
-        out.sharded = false;
+        out.sharded = sharded;
         return true;
+    };
+    if ((shard.world == 1 && !has_explicit) || shard.axis == XeFitqV4ShardAxis::None) {
+        out.local_k_tiles = out.full_k_tiles;
+        return finish(false);
     }
-
-    if (shard.axis == XeFitqV4ShardAxis::RowN) {
-        const uint32_t base_align = hdr.use_h128_out() ? 128u : 16u;
-        const uint32_t align = (shard.align_override != 0u) ? shard.align_override : base_align;
-        if (align < base_align || (align % base_align) != 0u) {
-            return fail("XeFITQ RowN shard: align_override invalid for header tile alignment");
-        }
-        if ((hdr.n_pad % align) != 0u) return fail("XeFITQ RowN shard: n_pad not divisible by row tile alignment");
-        const uint32_t total_blocks = hdr.n_pad / align;
-        if (total_blocks < static_cast<uint32_t>(shard.world)) {
-            return fail("XeFITQ RowN shard: fewer aligned row blocks than TP ranks");
-        }
+    const bool is_row = (shard.axis == XeFitqV4ShardAxis::RowN);
+    const uint32_t base_align = is_row ? (hdr.use_h128_out() ? 128u : 16u) : 256u;
+    const uint32_t align = (shard.align_override != 0u) ? shard.align_override : base_align;
+    if (align < base_align || (align % base_align) != 0u) {
+        return fail(is_row ? "XeFITQ RowN shard: align_override invalid for header tile alignment"
+                           : "XeFITQ ColK shard: align_override invalid for 256-col tile alignment");
+    }
+    const uint32_t dim_pad = is_row ? hdr.n_pad : hdr.k_pad;
+    uint32_t begin = 0u, count = dim_pad;
+    if (has_explicit) {
+        if ((shard.explicit_begin % align) != 0u || (shard.explicit_count % align) != 0u)
+            return fail(is_row ? "XeFITQ RowN explicit slice not aligned to tile boundary"
+                               : "XeFITQ ColK explicit slice not aligned to 256-col tile boundary");
+        if (shard.explicit_begin > dim_pad || shard.explicit_count > dim_pad - shard.explicit_begin)
+            return fail(is_row ? "XeFITQ RowN explicit slice out of bounds"
+                               : "XeFITQ ColK explicit slice out of bounds");
+        begin = shard.explicit_begin;
+        count = shard.explicit_count;
+    } else {
+        if ((dim_pad % align) != 0u)
+            return fail(is_row ? "XeFITQ RowN shard: n_pad not divisible by row tile alignment"
+                               : "XeFITQ ColK shard: k_pad not divisible by col tile alignment");
+        const uint32_t total_blocks = dim_pad / align;
+        if (total_blocks < static_cast<uint32_t>(shard.world))
+            return fail(is_row ? "XeFITQ RowN shard: fewer aligned row blocks than TP ranks"
+                               : "XeFITQ ColK shard: fewer 256-col tiles than TP ranks");
         const uint32_t base = total_blocks / static_cast<uint32_t>(shard.world);
         const uint32_t rem = total_blocks % static_cast<uint32_t>(shard.world);
         const uint32_t r = static_cast<uint32_t>(shard.rank);
-        const uint32_t blk_begin = r * base + std::min(r, rem);
-        const uint32_t blk_cnt = base + (r < rem ? 1u : 0u);
-        out.row_begin = blk_begin * align;
-        out.row_count = blk_cnt * align;
-        out.local_k_tiles = out.full_k_tiles;
-    } else {
-        const uint32_t base_align = 256u;
-        const uint32_t align = (shard.align_override != 0u) ? shard.align_override : base_align;
-        if (align < base_align || (align % base_align) != 0u) {
-            return fail("XeFITQ ColK shard: align_override invalid for 256-col tile alignment");
-        }
-        if ((hdr.k_pad % align) != 0u) return fail("XeFITQ ColK shard: k_pad not divisible by col tile alignment");
-        const uint32_t total_tiles = hdr.k_pad / align;
-        if (total_tiles < static_cast<uint32_t>(shard.world)) {
-            return fail("XeFITQ ColK shard: fewer 256-col tiles than TP ranks");
-        }
-        const uint32_t base = total_tiles / static_cast<uint32_t>(shard.world);
-        const uint32_t rem = total_tiles % static_cast<uint32_t>(shard.world);
-        const uint32_t r = static_cast<uint32_t>(shard.rank);
-        const uint32_t t_begin = r * base + std::min(r, rem);
-        const uint32_t t_cnt = base + (r < rem ? 1u : 0u);
-        out.col_begin = t_begin * align;
-        out.col_count = t_cnt * align;
-        out.local_k_tiles = t_cnt;
+        begin = (r * base + std::min(r, rem)) * align;
+        count = (base + (r < rem ? 1u : 0u)) * align;
     }
-    out.local_payload_bytes = static_cast<size_t>(out.row_count) * out.local_k_tiles * out.words_per_tile * 2u;
-    out.sharded = true;
-    return true;
+    if (is_row) {
+        out.row_begin = begin; out.row_count = count; out.local_k_tiles = out.full_k_tiles;
+    } else {
+        out.col_begin = begin; out.col_count = count;
+        out.local_k_tiles = out.col_count / static_cast<uint32_t>(kXeFitqV4TileLen);
+    }
+    return finish(!has_explicit || begin != 0u || count != dim_pad);
 }
 
 inline bool slice_xefitq_v4_payload_host(std::span<const uint16_t> full_payload, const XeFitqV4SlicePlan& plan,

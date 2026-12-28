@@ -5401,15 +5401,24 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 if (n_xf != (int)specs.size()) {
                     throw std::runtime_error("Fail-closed: fused TP column-slice mixes XeFITQ v4.1 with non-XeFITQ at " + specs[0].prefix);
                 }
-                const XeFitqV4ShardSpec shard{
-                    tp_size_ > 1 ? XeFitqV4ShardAxis::RowN : XeFitqV4ShardAxis::None,
-                    tp_rank_, tp_size_};
                 std::vector<XeFitqState::FusedPart> parts;
                 parts.reserve(specs.size());
                 int col_off = 0;
                 for (const auto& sp : specs) {
+                    if (sp.col_start < 0 || sp.col_len <= 0) {
+                        throw std::runtime_error("Fail-closed: invalid TP column-slice bounds at " + sp.prefix);
+                    }
+                    const XeFitqV4ShardSpec shard{
+                        XeFitqV4ShardAxis::RowN, tp_rank_, tp_size_, 0u,
+                        static_cast<uint32_t>(sp.col_start), static_cast<uint32_t>(sp.col_len)};
                     auto lin_ptr = std::make_shared<XeFitqV4Linear>();
                     lin_ptr->load(l0_, st, &weight_stream, sp.prefix, shard);
+                    if ((int)lin_ptr->hdr.n_out != sp.col_len || (int)lin_ptr->hdr.k_in != expected_K) {
+                        throw std::runtime_error("Fail-closed: KroQ TP column-slice shape mismatch at " + sp.prefix +
+                                                 " (got " + std::to_string(lin_ptr->hdr.n_out) + "x" +
+                                                 std::to_string(lin_ptr->hdr.k_in) + ", expected " +
+                                                 std::to_string(sp.col_len) + "x" + std::to_string(expected_K) + ")");
+                    }
                     parts.push_back(XeFitqState::FusedPart{col_off, std::move(lin_ptr)});
                     col_off += sp.col_len;
                 }
@@ -5450,11 +5459,20 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     };
     auto load_linear_row_slice_auto = [&](const std::string& prefix, int full_K, int k_start, int k_len, int expected_N) -> Q4Linear {
         if (is_xefitq() && XeFitqV4Linear::has_layer(st, prefix)) {
+            if (k_start < 0 || k_len <= 0 || k_start + k_len > full_K) {
+                throw std::runtime_error("Fail-closed: invalid TP row-slice bounds at " + prefix);
+            }
             const XeFitqV4ShardSpec shard{
-                tp_size_ > 1 ? XeFitqV4ShardAxis::ColK : XeFitqV4ShardAxis::None,
-                tp_rank_, tp_size_};
+                XeFitqV4ShardAxis::ColK, tp_rank_, tp_size_, 0u,
+                static_cast<uint32_t>(k_start), static_cast<uint32_t>(k_len)};
             auto lin_ptr = std::make_shared<XeFitqV4Linear>();
             lin_ptr->load(l0_, st, &weight_stream, prefix, shard);
+            if ((int)lin_ptr->hdr.k_in != k_len || (int)lin_ptr->hdr.n_out != expected_N) {
+                throw std::runtime_error("Fail-closed: KroQ TP row-slice shape mismatch at " + prefix +
+                                         " (got " + std::to_string(lin_ptr->hdr.n_out) + "x" +
+                                         std::to_string(lin_ptr->hdr.k_in) + ", expected " +
+                                         std::to_string(expected_N) + "x" + std::to_string(k_len) + ")");
+            }
             Q4Linear out{};
             out.bits = 0;
             out.is_exl3 = false;
@@ -19522,6 +19540,11 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
             last_used_recorded_ = true;
             return;
         }
+        if (!qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
+            enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true);
+            imm_dirty_ = true;
+            return;
+        }
         transient_cl_ = l0_.begin_record();
         enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true);
         l0_.end_record(transient_cl_);
@@ -20441,7 +20464,9 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     Q4TPOverlap* active_plan = nullptr;
     const bool overlap_base = tp_overlap_enabled_ && tp_size_ == 2 &&
                               M >= 4096 && !is_verify &&
-                              !ranks_[0]->loop_.enabled && !env_flag_on("XE_NO_TP_SP");
+                              !ranks_[0]->loop_.enabled && !env_flag_on("XE_NO_TP_SP") &&
+                              qwen4_xefitq_moe_graph_ok(ranks_[0]->xefitq_.get(), M) &&
+                              qwen4_xefitq_moe_graph_ok(ranks_[1]->xefitq_.get(), M);
     const bool full_shape = M <= 8192 && (M % 1024) == 0 && !ranks_[0]->mrope_step_active_;
     const bool use_full_overlap = overlap_base && tp_full_overlap_ && full_shape;
     const bool use_overlap = overlap_base && (tp_full_overlap_ ? use_full_overlap : (M % 4096) == 0);
@@ -20622,13 +20647,44 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
             active_plan->issue(cached_ov ? cached_ov->bcs_cl : nullptr);
         } else {
             run_deferred_gather_sync();
-            // 2. Phase 1: record/prepare CLs on ALL ranks BEFORE submitting any rank (P1-2: zero barrier spin during recording!)
+            bool need_imm_parallel = false;
             for (int r = 0; r < tp_size_; ++r) {
-                ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+                if (!qwen4_xefitq_moe_graph_ok(ranks_[r]->xefitq_.get(), M)) {
+                    need_imm_parallel = true;
+                    break;
+                }
             }
-            // Phase 2: submit ALL ranks back-to-back asynchronously!
-            for (int r = 0; r < tp_size_; ++r) {
-                ranks_[r]->submit_prepared_forward_cl();
+            if (need_imm_parallel) {
+                std::vector<std::exception_ptr> rank_err((size_t)tp_size_);
+                std::vector<std::jthread> workers;
+                workers.reserve((size_t)std::max(0, tp_size_ - 1));
+                for (int r = 1; r < tp_size_; ++r) {
+                    workers.emplace_back([&, r]() {
+                        try {
+                            ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+                        } catch (...) {
+                            rank_err[(size_t)r] = std::current_exception();
+                        }
+                    });
+                }
+                try {
+                    ranks_[0]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+                } catch (...) {
+                    rank_err[0] = std::current_exception();
+                }
+                workers.clear();
+                for (auto& ep : rank_err) {
+                    if (ep) std::rethrow_exception(ep);
+                }
+            } else {
+                // 2. Phase 1: record/prepare CLs on ALL ranks BEFORE submitting any rank (P1-2: zero barrier spin during recording!)
+                for (int r = 0; r < tp_size_; ++r) {
+                    ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+                }
+                // Phase 2: submit ALL ranks back-to-back asynchronously!
+                for (int r = 0; r < tp_size_; ++r) {
+                    ranks_[r]->submit_prepared_forward_cl();
+                }
             }
         }
         ranks_[0]->prefetch_next_chunk(hint, M, is_verify, compute_lm_head);
@@ -22277,7 +22333,7 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
         pending_graph_ = &graph->second;
         return;
     }
-    if (tp_size_ > 1) {
+    if (tp_size_ > 1 && qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t cl = nullptr;
         try {
@@ -22422,9 +22478,40 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
             ranks_[r]->mrope_step_active_ = ranks_[0]->mrope_step_active_;
             ranks_[r]->mrope_pool_prev_ = ranks_[0]->mrope_pool_prev_;
         }
-        // 2-phase prepare -> submit across all ranks: zero TP barrier spin during cold CL recording!
-        for (int r = 0; r < tp_size_; ++r) ranks_[r]->prepare_multi_slot_cl(slot_ids, positions, M, true, verify);
-        for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_prepared_multi_slot_cl();
+        bool need_imm_parallel = false;
+        for (int r = 0; r < tp_size_; ++r) {
+            if (!qwen4_xefitq_moe_graph_ok(ranks_[r]->xefitq_.get(), M)) {
+                need_imm_parallel = true;
+                break;
+            }
+        }
+        if (need_imm_parallel) {
+            std::vector<std::exception_ptr> rank_err((size_t)tp_size_);
+            std::vector<std::jthread> workers;
+            workers.reserve((size_t)std::max(0, tp_size_ - 1));
+            for (int r = 1; r < tp_size_; ++r) {
+                workers.emplace_back([&, r]() {
+                    try {
+                        ranks_[r]->prepare_multi_slot_cl(slot_ids, positions, M, true, verify);
+                    } catch (...) {
+                        rank_err[(size_t)r] = std::current_exception();
+                    }
+                });
+            }
+            try {
+                ranks_[0]->prepare_multi_slot_cl(slot_ids, positions, M, true, verify);
+            } catch (...) {
+                rank_err[0] = std::current_exception();
+            }
+            workers.clear();
+            for (auto& ep : rank_err) {
+                if (ep) std::rethrow_exception(ep);
+            }
+        } else {
+            // 2-phase prepare -> submit across all ranks: zero TP barrier spin during cold CL recording!
+            for (int r = 0; r < tp_size_; ++r) ranks_[r]->prepare_multi_slot_cl(slot_ids, positions, M, true, verify);
+            for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_prepared_multi_slot_cl();
+        }
         for (int r = 0; r < tp_size_; ++r) ranks_[r]->finish_multi_slot_sync(M, nullptr);
         check_tp_errors();
     } catch (...) {
