@@ -1,6 +1,6 @@
 # Contributing to `xe-serve`
 
-Thanks for helping build native Intel Arc Battlemage inference! Because `main` iterates rapidly across 10 model engines and 19 static CI gates, this guide shows how to land PRs cleanly on your first push without rebase churn.
+Thanks for helping build native Intel Arc Battlemage inference! Because `main` iterates rapidly across 12 model engines and 25 static CI gates, this guide shows how to land PRs cleanly on your first push without rebase churn.
 
 ## 1. Run the 1-Command Pre-Flight Locally (No GPU Required)
 
@@ -9,7 +9,7 @@ Every PR must pass the exact same CPU + static gates that GitHub Actions runs:
 ./scripts/check-pr.sh
 ```
 This runs (all GPU-free, takes ~1–2 minutes with `ninja`/`ccache`):
-1. `tests/audit_static.py` (all 19 static gates: ABI parity, 0-spill coverage, SPDX headers, `<= 900`-line header budget, DMA lifetimes, hot-decode sync ban, CLI/env doc parity, IGC 2.28 `2d_block_write` safety, privacy hygiene).
+1. `tests/audit_static.py` (all static gates: ABI parity, 0-spill coverage, SPDX headers, `<= 900`-line header budget, DMA lifetimes, hot-decode sync ban, CLI/env doc parity, IGC 2.28 `2d_block_write` safety, privacy hygiene) and `tests/test_ratchet.py` (monotonic slowdown/debt ratchet).
 2. `tests/test_kernel_manifest.py`, `tests/test_engine_parity_matrix.py`, `tests/test_install_pack_pin.py`, `tests/test_kernel_spill_gate.py`.
 3. Every C++20 CPU unit suite (`-O2 -Wall -Wextra -Werror`) and Python CPU suite in `tests/cpu_suites.py`.
 
@@ -55,7 +55,13 @@ If you want a PR that merges cleanly without colliding with fast kernel/engine w
 - **Keep new headers `<= 900` lines** (put heavy implementations in `.cpp` files; Gate 10 enforces this).
 - **Document every new CLI flag or `XE_*` env var** in [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) (Gate 15 enforces this).
 - **Register every new test** in `tests/cpu_suites.py` (Gate 12 enforces this).
-- **Kernel PRs (`kernels/*.cl`):** must pass `./kernels/build_all.sh` with **`0 B` register spills** on BOTH `bmg_g21` and `bmg_g31`, never pass `(private T*)&vector` to `intel_sub_group_2d_block_write*` (use `ushort arr[8]`; Gate 19 enforces this), and prove `ndiff = 0` greedy parity.
+- **Kernel PRs (`kernels/*.cl`):** must pass `./kernels/build_all.sh` with **`0 B` register spills** on BOTH `bmg_g21` and `bmg_g31` under the pinned release `ocloc`, never pass `(private T*)&vector` to `intel_sub_group_2d_block_write*` (use `ushort arr[8]`; Gate 19 enforces this), and prove **long-context, long-horizon lossless parity (`ndiff = 0`, rule `XS-PAR-01`)** — **never** from a few short 64-token greedy prompts alone. Run the depth ladder and paste the receipt under `## Long-Context Lossless Parity (ndiff = 0)`:
+  ```bash
+  python3 tests/xe_exact_parity_harness.py --family <fam> --model <dir> \
+    --long-context --context-depths 8192,32768,65536,131072 \
+    --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both
+  ```
+  (Checks greedy **and** real model-card `T > 0` coupled sampling across `pos0 % 16` boundaries, thinking OFF & ON, with anti-vacuous depth enforcement; `src/` changes that affect logits, KV cache, routing, speculation, or batch/TP execution follow the same rule, or state `N/A: <reason>`.)
 - **Benchmarks:** always measure with **real model-card sampling** across the context curve (`4K → 64K+`), never greedy `temp=0` headline speed numbers.
 - **Privacy hygiene:** no personal host paths (`/home/<user>/...`), LAN IPs, tokens, or credentials in code, tests, or commit messages (Gate 7 enforces this).
 
@@ -81,4 +87,4 @@ A bot maintains labels you can filter the pull request list by:
 
 The bot also posts one sticky comment with the same status and a short checklist (title format, changelog entry, tests, kernel pack impact). It only reads pull request metadata; it never runs your code with extra permissions. Documentation-only PRs skip the compile and sanitizer jobs.
 
-CI cannot prove speed or output quality. Parity (`ndiff = 0`) and real-sampling numbers on real hardware stay part of the review.
+CI cannot prove speed or GPU output quality. **Long-context lossless parity (`ndiff = 0`, `8K -> 128K+`, greedy + real `T>0` sampled, thinking OFF & ON)** and real-sampling speed curves on real hardware stay mandatory parts of review (see [`REVIEW.md`](REVIEW.md) and `skills/xe-serve-contracts/SKILL.md`).
