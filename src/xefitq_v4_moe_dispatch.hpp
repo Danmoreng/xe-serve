@@ -6,12 +6,15 @@
 #include "xefitq_v4_dispatch.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace xe2 {
 
 // Sprint K4-A: GPU-Driven Zero-Sync Grouped MoE KroQ (XeFITQ v4.1) ABI
 inline constexpr uint32_t kXeFitqMoeFlagIsB18 = (1u << 0), kXeFitqMoeFlagShareGuSuh = (1u << 7);
+inline constexpr uint32_t kXeFitqMoeFlagW2dLayout = (1u << 8);
 inline constexpr uint32_t kXeFitqMoeFlagHInShift = 1u, kXeFitqMoeFlagHOutShift = 3u, kXeFitqMoeFlagUseSuhShift = 5u;
 
 // Exact 64-byte ABI matching kernels/xefitq_v4_moe.cl::XeFitqV4MoeExpertDevMeta.
@@ -56,6 +59,61 @@ inline XeFitqV4MoeExpertDevMeta make_xefitq_v4_moe_dev_meta(
     return m;
 }
 
+// In-place EXL3-isomorphic 2D weight repack (0 B extra VRAM, exact per-tile bijection):
+//   K=4 (n16=64, 32 u32/tile): [kt, n_tile, 32] -> [2*kt + {0,1}, N] uint32 row-major (pitch N*4)
+//   K=3 (n16=48, 24 u32/tile): [2*p+{0,1}, n_tile, 24] -> [3*p + {0,1,2}, N] uint32 row-major (pitch N*4)
+inline void xefitq_v4_moe_repack_w2d_inplace(uint8_t* payload, int K, int N, int fixed_k) {
+    if (!payload || K <= 0 || N <= 0 || (K & 31) != 0 || (N & 15) != 0) return;
+    auto* u32 = reinterpret_cast<uint32_t*>(payload);
+    const int k_tiles = K >> 4;
+    const int n_tiles = N >> 4;
+    if (fixed_k == 4) {
+        std::vector<uint32_t> tmp(static_cast<size_t>(2) * N);
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            uint32_t* blk = u32 + static_cast<size_t>(kt) * n_tiles * 32u;
+            uint32_t* r0 = tmp.data();
+            uint32_t* r1 = tmp.data() + N;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw = blk + static_cast<size_t>(nt) * 32u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int j = ((lane & 7) << 1) | (lane >> 3);
+                    d0[lane] = tw[2 * j + 0];
+                    d1[lane] = tw[2 * j + 1];
+                }
+            }
+            std::memcpy(blk, tmp.data(), tmp.size() * sizeof(uint32_t));
+        }
+    } else if (fixed_k == 3) {
+        std::vector<uint32_t> tmp(static_cast<size_t>(3) * N);
+        for (int p = 0; p < (k_tiles >> 1); ++p) {
+            uint32_t* blk = u32 + static_cast<size_t>(p) * 2u * n_tiles * 24u;
+            uint32_t* r0 = tmp.data();
+            uint32_t* r1 = tmp.data() + N;
+            uint32_t* r2 = tmp.data() + 2 * N;
+            const uint32_t* kt0_base = blk;
+            const uint32_t* kt1_base = blk + static_cast<size_t>(n_tiles) * 24u;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw0 = kt0_base + static_cast<size_t>(nt) * 24u;
+                const uint32_t* tw1 = kt1_base + static_cast<size_t>(nt) * 24u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                uint32_t* d2 = r2 + nt * 16;
+                for (int k = 0; k < 8; ++k) {
+                    d0[k]     = tw0[3 * k + 0];
+                    d0[k + 8] = tw0[3 * k + 2];
+                    d1[k]     = tw0[3 * k + 1];
+                    d1[k + 8] = tw1[3 * k + 1];
+                    d2[k]     = tw1[3 * k + 0];
+                    d2[k + 8] = tw1[3 * k + 2];
+                }
+            }
+            std::memcpy(blk, tmp.data(), tmp.size() * sizeof(uint32_t));
+        }
+    }
+}
+
 #ifndef XE_SAFETENSORS_CPU_ONLY
 
 inline void xefitq_v4_launch_moe_grouped_m1_gateup_silu(
@@ -66,7 +124,7 @@ inline void xefitq_v4_launch_moe_grouped_m1_gateup_silu(
     if (P <= 0 || I_local <= 0 || H <= 0) return;
     if (!k.k_moe_grouped_m1_gateup_silu) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_gateup_silu");
     const int eff_tk = (top_k > 0) ? top_k : P;
-    l0.launch(k.k_moe_grouped_m1_gateup_silu, static_cast<uint32_t>((I_local + 127) / 128), static_cast<uint32_t>(P), 1u, 512u, 1u, 1u,
+    l0.launch(k.k_moe_grouped_m1_gateup_silu, static_cast<uint32_t>((I_local + 127) / 128), static_cast<uint32_t>(P), 1u, 1024u, 1u, 1u,
               d_slab, d_exp_meta, d_suh_all, d_svh_all, d_topk_ids, d_x_bf16, d_exp_act,
               static_cast<unsigned long>(expert_stride_bytes), suh_stride, svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size, eff_tk);
 }
@@ -78,7 +136,7 @@ inline void xefitq_v4_launch_moe_grouped_m1_down(
     int H, int I_local, int P, int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
     if (P <= 0 || I_local <= 0 || H <= 0) return;
     if (!k.k_moe_grouped_m1_down) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_down");
-    l0.launch(k.k_moe_grouped_m1_down, static_cast<uint32_t>((H + 127) / 128), static_cast<uint32_t>(P), 1u, 512u, 1u, 1u,
+    l0.launch(k.k_moe_grouped_m1_down, static_cast<uint32_t>((H + 127) / 128), static_cast<uint32_t>(P), 1u, 256u, 1u, 1u,
               d_slab, d_exp_meta, d_suh_all, d_svh_all, d_topk_ids, d_exp_act, d_exp_out,
               static_cast<unsigned long>(expert_stride_bytes), suh_stride, svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size);
 }

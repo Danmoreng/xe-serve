@@ -3663,10 +3663,44 @@ static void qwen4_load_xefitq_moe_layer(
         l0.h2d(xf.moe_d_dev_meta[(size_t)layer], h_dev_meta.data(), meta_b);
         l0.sync();
     }
+    static const int w2d_forced_tile = []() -> int {
+        const char* v = std::getenv("XE_KROQ_BUCKET_TILE");
+        if (!v || !v[0]) return 0;
+        const int t = std::atoi(v);
+        return (t == 32 || t == 64 || t == 128) ? t : 0;
+    }();
+    const int w2d_eff_k = all_k4 ? 4 : (all_k3 ? 3 : 0);
+    const bool can_w2d =
+        !env_flag_on("XE_KROQ_NO_W2D") &&
+        !env_flag_on("XE_KROQ_NO_GROUPED_MOE") &&
+        !env_flag_on("XE_KROQ_NO_BUCKET_XMX") &&
+        !env_flag_on("XE_KROQ_NO_PRE_M128") &&
+        (w2d_forced_tile == 0 || w2d_forced_tile == 128) &&
+        (w2d_eff_k == 4 || w2d_eff_k == 3) && all_hout_h128 &&
+        E + 1 <= 513 && H > 0 && I_loc > 0 && I_loc <= H &&
+        (H & 255) == 0 && (I_loc == 512 || I_loc == 256) &&
+        !xf.engine.env.prefill_fp16 && xefitq_prefill_uses_int8(xf.prefill_dtype, false) &&
+        xf.kernels.has_moe_grouped() && xf.kernels.has_moe_bucket_xmx() &&
+        xf.kernels.has_moe_pre_m128(w2d_eff_k, I_loc);
     void* resident = nullptr;
     try {
         resident = l0.alloc_device(pay_b, 4096);
+        if (can_w2d) {
+            for (int le = 0; le < E_loc; ++le) {
+                uint8_t* slot = host.data() + static_cast<size_t>(le) * static_cast<size_t>(lay.expert_stride_bytes);
+                xefitq_v4_moe_repack_w2d_inplace(slot + lay.gate_off, H, I_loc, w2d_eff_k);
+                xefitq_v4_moe_repack_w2d_inplace(slot + lay.up_off,   H, I_loc, w2d_eff_k);
+                xefitq_v4_moe_repack_w2d_inplace(slot + lay.down_off, I_loc, H, w2d_eff_k);
+                h_dev_meta[(size_t)le].gate_flags |= kXeFitqMoeFlagW2dLayout;
+                h_dev_meta[(size_t)le].up_flags   |= kXeFitqMoeFlagW2dLayout;
+                h_dev_meta[(size_t)le].down_flags |= kXeFitqMoeFlagW2dLayout;
+            }
+        }
         L0Runtime::DmaUnwindGuard guard(l0);
+        if (can_w2d) {
+            l0.h2d(xf.moe_d_dev_meta[(size_t)layer], h_dev_meta.data(), meta_b);
+            l0.sync();
+        }
         l0.h2d(resident, host.data(), pay_b);
         l0.sync();
         xf.moe_d_payloads[(size_t)layer] = resident;
