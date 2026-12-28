@@ -1129,10 +1129,12 @@ struct MuseXeFitqScratch {
         const size_t need_f16 = (size_t)eff_rows * (size_t)max_k * sizeof(uint16_t);
         const size_t need_i8  = (size_t)eff_rows * (size_t)max_k;
         const size_t need_sx  = (size_t)eff_rows * (size_t)(max_k / 16 + 1) * sizeof(float);
-        const int strip_n = xefitq_v4_strip_n_for_sku(std::max(128, max_n), std::max(256, max_k),
-                                                      xe_cores, size_t(20) << 20);
+        const size_t strip_cap = (r.total_vram_bytes_ >= (24ULL << 30) && xe_cores >= 32)
+            ? (size_t(40) << 20) : (size_t(20) << 20);
+        const int strip_n = xefitq_v4_l2_strip_n_s8(std::max(128, max_n), std::max(256, max_k),
+                                                    xe_cores, strip_cap);
         const size_t need_strip = std::min<size_t>(
-            size_t(20) << 20,
+            strip_cap,
             std::max<size_t>(size_t(4) << 20,
                              (size_t)strip_n * (size_t)max_k * sizeof(uint16_t)));
         try {
@@ -1256,6 +1258,31 @@ struct MuseXeFitqState {
         xefitq_v4_launch_linear_rows_ext(rt, kernels, s.w, x_bf16, d_suh, use_suh,
                                          y_bf16, M, out_n, /*col_off=*/0, row_sc, policy,
                                          /*is_gemma4_12b=*/false, env);
+    }
+
+    bool try_launch_silu_mul_down(L0Runtime& rt, int id, const void* gate_bf16, const void* up_bf16,
+                                  void* y_bf16, int M, int inter_k, int out_n) const {
+        if (M <= 1 || M > scratch.cap_rows || !kernels.k_silu_mul_actq || (inter_k & 127) != 0) return false;
+        const auto& s = slots[(size_t)id];
+        if (!s.w.valid() || (s.w.h_in != XeFitqV4HMode::H128 && s.w.h_in != XeFitqV4HMode::H16) ||
+            static_cast<int>(s.w.hdr.k_pad) != inter_k) return false;
+        const XeFitqV4Route route = select_xefitq_v4_route(M, s.w.hdr, policy, /*is_gemma4_12b=*/false, env);
+        if (route == XeFitqV4Route::ExactFp16) return false;
+        const int use_suh = (s.d_suh_bf16 != nullptr) ? 1 : 0;
+        const int use_h128 = (s.w.h_in == XeFitqV4HMode::H128) ? 1 : 0;
+        xefitq_v4_launch_prefill_silu_mul_actq(
+            rt, kernels, gate_bf16, up_bf16, s.d_suh_bf16,
+            scratch.d_a_i8, scratch.d_sx, M, inter_k, inter_k, use_suh, use_h128);
+        if (route == XeFitqV4Route::VerifyXmxM2_16 &&
+            out_n == static_cast<int>(s.w.hdr.n_pad) && !s.w.hdr.use_h128_out()) {
+            xefitq_v4_launch_verify_m2_16(rt, kernels, s.w, scratch.d_a_i8, scratch.d_sx, y_bf16, M);
+            return true;
+        }
+        xefitq_v4_launch_prefill_linear(
+            rt, kernels, s.w, scratch.d_a_i8, scratch.d_sx, scratch.d_strip, scratch.strip_bytes,
+            /*d_res_bf16=*/nullptr, y_bf16, M, out_n, /*col_off=*/0, policy,
+            /*is_gemma4_12b=*/false, env);
+        return true;
     }
 };
 
@@ -6256,7 +6283,14 @@ struct MuseGlimmerModel::Impl {
                 }
                 if (!did_fused_down_prefill) {
                     bool did_silu_down = false;
-                    if (!xefitq_silu_done && !has_down_lora && M <= 64 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    if (!xefitq_silu_done && !has_down_lora && lw.lora_scale == 0.0f &&
+                        opt.tp_size == 1 && M > 1 && xefitq && lw.mlp_down.is_xefitq()) {
+                        rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
+                            did_silu_down = xefitq->try_launch_silu_mul_down(
+                                *rt, lw.mlp_down.xefitq_id, d_mlp_g, d_mlp_u, d_sub_out, M, inter_local, D);
+                        });
+                    }
+                    if (!did_silu_down && !xefitq_silu_done && !has_down_lora && M <= 64 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
                         lw.mlp_down.exl3_parts.size() == 1) {
                         rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
                             did_silu_down = exl3_quad_silu_down_launch(*rt, exl3_sk, lw.mlp_down.exl3_parts[0],

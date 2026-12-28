@@ -305,7 +305,7 @@ const void* lfm3_slot_suh_ptr(const Lfm3XeFitqSlot& slot, int& use_suh) noexcept
 void launch_lfm3_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, const Lfm3XeFitqScratch& sc,
                                const Lfm3XeFitqSlot& slot, const void* d_x_bf16, void* d_out_bf16,
                                int M, int ldc, int col_off, Exl3PrefillDtype policy,
-                               const XeFitqV4EnvFlags& env) {
+                               const XeFitqV4EnvFlags& env, bool actq_prepped = false) {
     const XeFitqV4Linear& w = slot.w;
     const int k_dim = static_cast<int>(w.hdr.k_pad);
     const int n_dim = static_cast<int>(w.hdr.n_pad);
@@ -331,8 +331,10 @@ void launch_lfm3_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, co
         return;
     }
 
-    xefitq_v4_launch_prefill_actq(l0, kernels, d_x_bf16, d_suh,
-                                  sc.d_a_i8, sc.d_sx, M, k_dim, use_h128_in, use_suh);
+    if (!actq_prepped) {
+        xefitq_v4_launch_prefill_actq(l0, kernels, d_x_bf16, d_suh,
+                                      sc.d_a_i8, sc.d_sx, M, k_dim, use_h128_in, use_suh);
+    }
 
     if (route == XeFitqV4Route::VerifyXmxM2_16 && ldc == n_dim && col_off == 0 && !w.hdr.use_h128_out()) {
         xefitq_v4_launch_verify_m2_16(l0, kernels, w, sc.d_a_i8, sc.d_sx, d_out_bf16, M);
@@ -960,15 +962,21 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                             (xl->q_proj.w.h_out == XeFitqV4HMode::H16 ? 1 : 0),
                             xefitq_->core.env);
                     } else {
+                        const bool reuse_kv = (M > 1) && same_suh && same_hin &&
+                            (xl->q_proj.w.hdr.k_pad == xl->k_proj.w.hdr.k_pad) &&
+                            (xl->q_proj.w.hdr.k_pad == xl->v_proj.w.hdr.k_pad) &&
+                            (select_xefitq_v4_route(M, xl->q_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16) &&
+                            (select_xefitq_v4_route(M, xl->k_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16) &&
+                            (select_xefitq_v4_route(M, xl->v_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16);
                         launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->q_proj,
                                                   d_norm_, d_qkv_, M, qkv_n, 0,
                                                   xefitq_->prefill_policy, xefitq_->core.env);
                         launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->k_proj,
                                                   d_norm_, d_qkv_, M, qkv_n, qn,
-                                                  xefitq_->prefill_policy, xefitq_->core.env);
+                                                  xefitq_->prefill_policy, xefitq_->core.env, reuse_kv);
                         launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->v_proj,
                                                   d_norm_, d_qkv_, M, qkv_n, qn + kvn,
-                                                  xefitq_->prefill_policy, xefitq_->core.env);
+                                                  xefitq_->prefill_policy, xefitq_->core.env, reuse_kv);
                     }
                 } else {
                     launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M);
@@ -1057,24 +1065,50 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                         (xl->w1.w.h_out == XeFitqV4HMode::H16 ? 1 : 0));
                     mlp_fused_silu = true;
                 } else {
+                    const bool reuse_w3 = (M > 1) && same_gu &&
+                        (xl->w1.w.hdr.k_pad == xl->w3.w.hdr.k_pad) &&
+                        (select_xefitq_v4_route(M, xl->w1.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16) &&
+                        (select_xefitq_v4_route(M, xl->w3.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16);
                     launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->w1,
                                               d_norm_, d_mlp_gu_, M, 2 * I, 0,
                                               xefitq_->prefill_policy, xefitq_->core.env);
                     launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->w3,
                                               d_norm_, d_mlp_gu_, M, 2 * I, I,
-                                              xefitq_->prefill_policy, xefitq_->core.env);
+                                              xefitq_->prefill_policy, xefitq_->core.env, reuse_w3);
                 }
             } else {
                 launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M);
             }
         });
-        if (!mlp_fused_silu) {
-            l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
-                       d_mlp_gu_, d_mlp_act_, I);
+        const bool can_fuse_silu_actq = !mlp_fused_silu && (M > 1) &&
+            xefitq_ && xl && xl->mlp_down.valid() &&
+            (M <= xefitq_->scratch.max_rows) &&
+            (xefitq_->kernels.k_silu_mul_actq != nullptr) &&
+            (xl->mlp_down.w.h_in == XeFitqV4HMode::H128 || xl->mlp_down.w.h_in == XeFitqV4HMode::H16) &&
+            (static_cast<int>(xl->mlp_down.w.hdr.k_pad) == I) && ((I & 127) == 0) &&
+            (select_xefitq_v4_route(M, xl->mlp_down.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16);
+        if (can_fuse_silu_actq) {
+            project_bytes("mlp_down", xl->mlp_down.w.total_vram_bytes(), [&] {
+                int use_suh = 0;
+                const void* d_suh = lfm3_slot_suh_ptr(xl->mlp_down, use_suh);
+                const int use_h128 = (xl->mlp_down.w.h_in == XeFitqV4HMode::H128) ? 1 : 0;
+                const auto* gu_base = static_cast<const uint16_t*>(d_mlp_gu_);
+                xefitq_v4_launch_prefill_silu_mul_actq(
+                    l0_, xefitq_->kernels, gu_base, gu_base + I, d_suh,
+                    xefitq_->scratch.d_a_i8, xefitq_->scratch.d_sx, M, I, 2 * I, use_suh, use_h128);
+                launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->mlp_down,
+                                          d_mlp_act_, d_mlp_out_, M, lw.mlp_down.N, 0,
+                                          xefitq_->prefill_policy, xefitq_->core.env, /*actq_prepped=*/true);
+            });
+        } else {
+            if (!mlp_fused_silu) {
+                l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
+                           d_mlp_gu_, d_mlp_act_, I);
+            }
+            project_bytes("mlp_down", slot_or_bf16_bytes(xl ? &xl->mlp_down : nullptr, lw.mlp_down), [&] {
+                launch_slot_or_bf16(xl ? &xl->mlp_down : nullptr, lw.mlp_down, d_mlp_act_, d_mlp_out_);
+            });
         }
-        project_bytes("mlp_down", slot_or_bf16_bytes(xl ? &xl->mlp_down : nullptr, lw.mlp_down), [&] {
-            launch_slot_or_bf16(xl ? &xl->mlp_down : nullptr, lw.mlp_down, d_mlp_act_, d_mlp_out_);
-        });
         void* next_norm = (l + 1 < cfg_.num_layers) ? layers_[(size_t)l + 1].operator_norm : final_norm_;
         l0_.launch(k_sandwich_fused_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_mlp_out_, lw.post_ffn_norm, d_hidden_, next_norm, d_norm_, H, cfg_.rms_norm_eps);

@@ -8,27 +8,37 @@
 // Default build compiles at 256-GRF with ZERO spill, ZERO FP64, ZERO SLM LUTs.
 // Portable CPU verification shim is guarded behind #ifdef XEFITQ_PORTABLE_CPU.
 //
-// Pipeline kernels (15 total):
+// Pipeline kernels (23 total):
 //   (A1) xefitq_v4_prefill_had16_actq_s8          : BF16 -> suh -> H_16 -> s8 (0x4B400000 RNE) + f32 scale
 //   (A2) xefitq_v4_prefill_had16_actq_s8_sat      : saturation reference using convert_char_sat_rte
 //   (A3) xefitq_v4_prefill_had16_actq_s8_f16bias  : FP16 0x3600 / 0x6600 magic-bias fast path with FP32 guard
 //   (A4) xefitq_v4_prefill_had128_actq_s8         : BF16 -> suh -> H_128 -> s8 (0x4B400000 RNE) + f32 scale
 //   (A5) xefitq_v4_prefill_rot_f16                : BF16 -> suh -> {none, H_16, H_128} -> exact FP16 [M, K]
-//   (B1) xefitq_v4_strip_s8_zeroslm_k4            : 4.0 bpw (B=16) -> L2-strip [n_cnt, K] s8 (0x3600, 0 B SLM)
-//   (B2) xefitq_v4_strip_s8_zeroslm_k3            : 3.0 bpw (B=16) -> L2-strip [n_cnt, K] s8 (0x3600, 0 B SLM)
-//   (B3) xefitq_v4_strip_s8_zeroslm_k2            : 2.0 bpw (B=16) -> L2-strip [n_cnt, K] s8 (0x3600, 0 B SLM)
-//   (B4) xefitq_v4_strip_s8_zeroslm_generic       : all 1/8 & 1/16 bpw Bresenham rungs (B=16) -> L2-strip s8
-//   (B5) xefitq_v4_strip_s8_zeroslm_b18_k4        : 4.0 bpw (B=18) -> L2-strip [n_cnt, K] s8 (0x3600, 0 B SLM)
-//   (B6) xefitq_v4_strip_s8_zeroslm_b18_generic   : all 1/8 & 1/16 bpw Bresenham rungs (B=18) -> L2-strip s8
+//   (A6) xefitq_v4_prefill_silu_mul_had128_actq_s8: fused SwiGLU (gate/up) -> suh -> H_128 -> s8 + f32 scale
+//   (B1) xefitq_v4_strip_s8_zeroslm_k4            : 4.0 bpw (B=16) -> VNNI L2-strip Wq[n_cnt/16][K/32][8][16] u32
+//   (B2) xefitq_v4_strip_s8_zeroslm_k3            : 3.0 bpw (B=16) -> VNNI L2-strip Wq[n_cnt/16][K/32][8][16] u32
+//   (B3) xefitq_v4_strip_s8_zeroslm_k2            : 2.0 bpw (B=16) -> VNNI L2-strip Wq[n_cnt/16][K/32][8][16] u32
+//   (B3b) xefitq_v4_strip_s8_zeroslm_k5           : 5.0 bpw (B=16) -> VNNI L2-strip Wq[n_cnt/16][K/32][8][16] u32
+//   (B3c) xefitq_v4_strip_s8_zeroslm_even_le48    : even 1/8-bpw (n16<=48, B=16) -> VNNI L2-strip (parallel 32-bit)
+//   (B3d) xefitq_v4_strip_s8_zeroslm_even_gt48    : even 1/8-bpw (48<n16<=96, B=16) -> VNNI L2-strip (parallel 32-bit)
+//   (B4) xefitq_v4_strip_s8_zeroslm_generic       : all 1/8 & 1/16 bpw Bresenham rungs (B=16) -> VNNI L2-strip
+//   (B5) xefitq_v4_strip_s8_zeroslm_b18_k4        : 4.0 bpw (B=18) -> VNNI L2-strip
+//   (B6) xefitq_v4_strip_s8_zeroslm_b18_generic   : all 1/8 & 1/16 bpw Bresenham rungs (B=18) -> VNNI L2-strip
 //   (B7) xefitq_v4_strip_f16_generic              : exact FP16 Horner cubic02 L2-strip [n_cnt, K] half (B=16/18)
-//   (C1) xefitq_v4_gemm_s8s8_32x32_h128_epilogue  : Local=512 (8x4 SGs) s8xs8 XMX DPAS + fused H_128/svh/res -> BF16
+//   (C1) xefitq_v4_gemm_s8s8_32x32_h128_epilogue  : Local=512 (8x4 SGs, 256x128) VNNI s8xs8 XMX DPAS + H_128/svh/res
+//   (C1b) xefitq_v4_gemm_s8s8_128x128_h128_epilogue: Local=256 (4x4 SGs, 128x128) small-grid VNNI s8xs8 XMX DPAS
 //   (C2) xefitq_v4_gemm_f16_32x32_h128_epilogue   : Local=512 (8x4 SGs) exact FP16 XMX DPAS + fused H_128/svh/res -> BF16
-//   (D1) xefitq_v4_direct_reg_s8s8_m32_k4         : M=16..64 medium-batch bridge (Local=128, direct trellis->s8 DPAS)
+//   (D1-D3) xefitq_v4_direct_reg_s8s8_m32_{k4,k3,k2}: M=16..64 medium-batch bridge (Local=128, direct trellis->s8 DPAS)
 
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+#if !defined(XEFITQ_PORTABLE_CPU) && !defined(XE_TARGET_DG2)
+typedef ushort xf_ushort64 __attribute__((ext_vector_type(64)));
+xf_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 
 // ---------------------------------------------------------------------------
 // Portable BF16 & XeTrellis-v4 Folded-Bias / Exact FP16 Constants
@@ -805,45 +815,290 @@ __kernel void xefitq_v4_prefill_rot_f16(
     }
 }
 
-// ===========================================================================
-// (B) ZERO-SLM XeTrellis-v4 -> Row-Major L2-Strip [n_cnt, K] s8 or FP16
-//
-// Consumed directly by intel_sub_group_2d_block_read_transpose_32b_16r8x1c in
-// (C1)/(C2) — ZERO VNNI repack, ZERO SLM.
-//
-// Exact tensor-core permute inversion using ONLY sub_group_shuffle_xor(x, 1):
-//   t = 2*lane + {0, 1}, cg = lane >> 1 in [0..7], odd = lane & 1.
-//   c0 = cg, c1 = cg + 8.
-//   odd==0: t0,t1 cover k={0..3} & k={8..11} for c0, c1.
-//   odd==1: t0,t1 cover k={4..7} & k={12..15} for c0, c1.
-//   Exchange odd==0's c1 with odd==1's c0 via shuffle_xor(..., 1):
-//     odd==0 writes row n0 + cg     : k=0..15 contiguous
-//     odd==1 writes row n0 + cg + 8 : k=0..15 contiguous
-//
-// Grid: (ceil(n_cnt / 128), K / 16, 1), Local: (128, 1, 1) -> 8 tiles/WG, 1 SG/tile.
-// ===========================================================================
-inline void xf_emit_tile_rowmajor_s8(
-    const uint c0_lo, const uint c0_hi,
-    const uint c1_lo, const uint c1_hi,
-    __global char *__restrict W_i8,
-    const int n0,
-    const int k0,
+inline float xf_fast_silu(const float x) {
+#ifdef XEFITQ_PORTABLE_CPU
+    return x / (1.0f + exp(-x));
+#else
+    return x * native_recip(1.0f + native_exp(-x));
+#endif
+}
+
+// (A6) Fused SwiGLU silu(gate)*up + BF16 round + suh + H_128/H_16 + per-row INT8 (0x4B400000 RNE)
+//      Bit-exact (ndiff=0) with silu_mul_bf16 + xefitq_v4_prefill_had{128,16}_actq_s8.
+//      Supports both fused [M, 2*K] (Gate=gu, Up=gu+K, row_stride=2*K) and split (Gate, Up, row_stride=K).
+//      Local=256 (16 SGs): keeps full rotated row in registers up to K <= 18432 (9 blocks/SG, 64 B SLM).
+//      Grid: (M, 1, 1), Local: (256, 1, 1). Requires K % 128 == 0.
+#define XF_SILU_ACTQ_NSG 16
+#define XF_SILU_ACTQ_MAX9 9
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))
+__kernel void xefitq_v4_prefill_silu_mul_had128_actq_s8(
+    __global const ushort *__restrict Gate_bf16,
+    __global const ushort *__restrict Up_bf16,
+    __global const ushort *__restrict Suh_bf16,
+    __global char         *__restrict Out_s8,
+    __global float        *__restrict Sx,
+    const int M,
     const int K,
-    const int lane
+    const int row_stride,
+    const int use_suh,
+    const int use_h128
 ) {
-    const int cg  = lane >> 1;
+    __local float slm_red[XF_SILU_ACTQ_NSG];
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n128 = K >> 7;
+    __global const ushort *gp = Gate_bf16 + (long)m * row_stride;
+    __global const ushort *up = Up_bf16   + (long)m * row_stride;
+    __global char         *op = Out_s8    + (long)m * K;
+
+    if (n128 <= 64) {
+        // Fast 4-block register path (covers K <= 8192, e.g. LFM3 K=7680: 32 float regs/lane).
+        float vb[4][8];
+        float sg_max = 0.0f;
+        #pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+            const int blk = sg + (bi << 4);
+            if (blk < n128) {
+                const int k0 = blk * 128;
+                const ushort8 gr = xf_sg_load_us8(gp + k0, lane);
+                const ushort8 ur = xf_sg_load_us8(up + k0, lane);
+                const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+                float v[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float gv = xf_bf16_to_f32(gr[j]);
+                    const float uv = xf_bf16_to_f32(ur[j]);
+                    const float ab = xf_bf16_to_f32(xf_f32_to_bf16(xf_fast_silu(gv) * uv));
+                    v[j] = ab * xf_suh_decode(sr[j], use_suh);
+                }
+                if (use_h128 != 0) {
+                    xf_fwht128_sg16(v, lane);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
+                }
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    sg_max = fmax(sg_max, fabs(v[j]));
+                    vb[bi][j] = v[j];
+                }
+            }
+        }
+        sg_max = sub_group_reduce_max(sg_max);
+        if (lane == 0) slm_red[sg] = sg_max;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float rmax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < XF_SILU_ACTQ_NSG; ++i) rmax = fmax(rmax, slm_red[i]);
+        const bool valid_rmax = isfinite(rmax) && (rmax > 1e-12f);
+        const float scale = valid_rmax ? fmax(rmax * (1.0f / 127.0f), 1e-12f) : 1e-12f;
+        const float inv_s = valid_rmax ? (127.0f / rmax) : 0.0f;
+        if (sg == 0 && lane == 0) Sx[m] = scale;
+        #pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+            const int blk = sg + (bi << 4);
+            if (blk < n128) {
+                const int k0 = blk * 128;
+                uchar8 ob;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float val = valid_rmax ? vb[bi][j] : 0.0f;
+                    ob[j] = (uchar)(as_uint(fma(val, inv_s, FP32_MAGIC_BIAS)) & 0xFFu);
+                }
+                xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
+            }
+        }
+        return;
+    }
+
+    if (n128 <= (XF_SILU_ACTQ_NSG * XF_SILU_ACTQ_MAX9)) {
+        // Wide register-cached path (covers Muse K=14336..18432 in 1 pass, 0 B row SLM).
+        float vb[XF_SILU_ACTQ_MAX9][8];
+        float sg_max = 0.0f;
+        #pragma unroll
+        for (int bi = 0; bi < XF_SILU_ACTQ_MAX9; ++bi) {
+            const int blk = sg + bi * XF_SILU_ACTQ_NSG;
+            if (blk < n128) {
+                const int k0 = blk * 128;
+                const ushort8 gr = xf_sg_load_us8(gp + k0, lane);
+                const ushort8 ur = xf_sg_load_us8(up + k0, lane);
+                const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+                float v[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float gv = xf_bf16_to_f32(gr[j]);
+                    const float uv = xf_bf16_to_f32(ur[j]);
+                    const float ab = xf_bf16_to_f32(xf_f32_to_bf16(xf_fast_silu(gv) * uv));
+                    v[j] = ab * xf_suh_decode(sr[j], use_suh);
+                }
+                if (use_h128 != 0) {
+                    xf_fwht128_sg16(v, lane);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
+                }
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    sg_max = fmax(sg_max, fabs(v[j]));
+                    vb[bi][j] = v[j];
+                }
+            }
+        }
+        sg_max = sub_group_reduce_max(sg_max);
+        if (lane == 0) slm_red[sg] = sg_max;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float rmax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < XF_SILU_ACTQ_NSG; ++i) rmax = fmax(rmax, slm_red[i]);
+        const bool valid_rmax = isfinite(rmax) && (rmax > 1e-12f);
+        const float scale = valid_rmax ? fmax(rmax * (1.0f / 127.0f), 1e-12f) : 1e-12f;
+        const float inv_s = valid_rmax ? (127.0f / rmax) : 0.0f;
+        if (sg == 0 && lane == 0) Sx[m] = scale;
+        #pragma unroll
+        for (int bi = 0; bi < XF_SILU_ACTQ_MAX9; ++bi) {
+            const int blk = sg + bi * XF_SILU_ACTQ_NSG;
+            if (blk < n128) {
+                const int k0 = blk * 128;
+                uchar8 ob;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float val = valid_rmax ? vb[bi][j] : 0.0f;
+                    ob[j] = (uchar)(as_uint(fma(val, inv_s, FP32_MAGIC_BIAS)) & 0xFFu);
+                }
+                xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
+            }
+        }
+        return;
+    }
+
+    // Fallback for K > 18432: 2-pass global reads, 64 B SLM.
+    float sg_max = 0.0f;
+    for (int blk = sg; blk < n128; blk += XF_SILU_ACTQ_NSG) {
+        const int k0 = blk * 128;
+        const ushort8 gr = xf_sg_load_us8(gp + k0, lane);
+        const ushort8 ur = xf_sg_load_us8(up + k0, lane);
+        const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = xf_bf16_to_f32(gr[j]);
+            const float uv = xf_bf16_to_f32(ur[j]);
+            const float ab = xf_bf16_to_f32(xf_f32_to_bf16(xf_fast_silu(gv) * uv));
+            v[j] = ab * xf_suh_decode(sr[j], use_suh);
+        }
+        if (use_h128 != 0) {
+            xf_fwht128_sg16(v, lane);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sg_max = fmax(sg_max, fabs(v[j]));
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < XF_SILU_ACTQ_NSG; ++i) rmax = fmax(rmax, slm_red[i]);
+    const bool valid_rmax = isfinite(rmax) && (rmax > 1e-12f);
+    const float scale = valid_rmax ? fmax(rmax * (1.0f / 127.0f), 1e-12f) : 1e-12f;
+    const float inv_s = valid_rmax ? (127.0f / rmax) : 0.0f;
+    if (sg == 0 && lane == 0) Sx[m] = scale;
+    for (int blk = sg; blk < n128; blk += XF_SILU_ACTQ_NSG) {
+        const int k0 = blk * 128;
+        const ushort8 gr = xf_sg_load_us8(gp + k0, lane);
+        const ushort8 ur = xf_sg_load_us8(up + k0, lane);
+        const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = xf_bf16_to_f32(gr[j]);
+            const float uv = xf_bf16_to_f32(ur[j]);
+            const float ab = xf_bf16_to_f32(xf_f32_to_bf16(xf_fast_silu(gv) * uv));
+            v[j] = ab * xf_suh_decode(sr[j], use_suh);
+        }
+        if (use_h128 != 0) {
+            xf_fwht128_sg16(v, lane);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
+        }
+        uchar8 ob;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float val = valid_rmax ? v[j] : 0.0f;
+            ob[j] = (uchar)(as_uint(fma(val, inv_s, FP32_MAGIC_BIAS)) & 0xFFu);
+        }
+        xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
+    }
+}
+#undef XF_SILU_ACTQ_MAX9
+#undef XF_SILU_ACTQ_NSG
+
+// ===========================================================================
+// (B) ZERO-SLM XeTrellis-v4 -> VNNI L2-Strip Wq[n_cnt/16][K/32][8][16] uint32
+//     (Exact same n_cnt * K bytes as row-major, 0 extra VRAM)
+//
+// Consumed directly by intel_sub_group_block_read8 in (C1) — contiguous 512 B
+// burst writes in strip + contiguous 512 B burst reads in GEMM, 0 a0 indexing.
+// Grid: (ceil(n_cnt / 128), ceil((K / 32) / XF_STRIP_BLK_PER_ITEM), 1), Local: (128, 1, 1).
+// ===========================================================================
+#ifndef XF_STRIP_BLK_PER_ITEM
+#define XF_STRIP_BLK_PER_ITEM 4
+#endif
+
+// 4-bit cyclic left-rotate pull permutation: v_out[l] = v_in[((l & 7) << 1) | ((l >> 3) & 1)]
+// 3 constant-distance xor-shuffles -> ZERO a0 indirect register addressing on Xe2.
+inline uint xf_rotl4_lane(uint v, const int lane) {
+    const uint p1 = sub_group_shuffle_xor(v, 3);
+    v = (((lane ^ (lane >> 1)) & 1) != 0) ? p1 : v;
+    const uint p2 = sub_group_shuffle_xor(v, 6);
+    v = ((((lane >> 1) ^ (lane >> 2)) & 1) != 0) ? p2 : v;
+    const uint p3 = sub_group_shuffle_xor(v, 12);
+    v = ((((lane >> 2) ^ (lane >> 3)) & 1) != 0) ? p3 : v;
+    return v;
+}
+
+#ifndef XEFITQ_PORTABLE_CPU
+inline uint xf_shfl_prev_u32(const uint cur, const int lane) {
+    const uint w15 = sub_group_broadcast(cur, 15u);
+    const uint up  = sub_group_shuffle_up(cur, 1u);
+    return select(up, w15, lane == 0);
+}
+#endif
+
+inline int4 xf_quads_to_vnni_col(const uint c0_lo, const uint c0_hi,
+                                 const uint c1_lo, const uint c1_hi,
+                                 const int lane) {
     const int odd = lane & 1;
-    const uint send_lo = (odd == 0) ? c1_lo : c0_lo;
-    const uint send_hi = (odd == 0) ? c1_hi : c0_hi;
-    const uint recv_lo = sub_group_shuffle_xor(send_lo, 1);
-    const uint recv_hi = sub_group_shuffle_xor(send_hi, 1);
+    const uint recv_lo = sub_group_shuffle_xor((odd == 0) ? c1_lo : c0_lo, 1);
+    const uint recv_hi = sub_group_shuffle_xor((odd == 0) ? c1_hi : c0_hi, 1);
     const uint q0 = (odd == 0) ? c0_lo : recv_lo;   // k = 0..3
     const uint q1 = (odd == 0) ? recv_lo : c1_lo;   // k = 4..7
     const uint q2 = (odd == 0) ? c0_hi : recv_hi;   // k = 8..11
     const uint q3 = (odd == 0) ? recv_hi : c1_hi;   // k = 12..15
-    const int col = cg + (odd << 3);
-    __global int4 *dst = (__global int4 *)(W_i8 + (long)(n0 + col) * K + k0);
-    dst[0] = (int4)(as_int(q0), as_int(q1), as_int(q2), as_int(q3));
+    return (int4)(
+        as_int(xf_rotl4_lane(q0, lane)),
+        as_int(xf_rotl4_lane(q1, lane)),
+        as_int(xf_rotl4_lane(q2, lane)),
+        as_int(xf_rotl4_lane(q3, lane))
+    );
+}
+
+inline void xf_store_vnni_blk(__global uint *__restrict dst, const int4 b_lo, const int4 b_hi, const int lane) {
+    const uint8 pk = as_uint8((int8)(b_lo, b_hi));
+#ifdef XEFITQ_PORTABLE_CPU
+    dst[0 * 16 + lane] = pk.s0; dst[1 * 16 + lane] = pk.s1;
+    dst[2 * 16 + lane] = pk.s2; dst[3 * 16 + lane] = pk.s3;
+    dst[4 * 16 + lane] = pk.s4; dst[5 * 16 + lane] = pk.s5;
+    dst[6 * 16 + lane] = pk.s6; dst[7 * 16 + lane] = pk.s7;
+#else
+    (void)lane;
+    intel_sub_group_block_write8(dst, pk);
+#endif
 }
 
 inline void xf_emit_tile_rowmajor_f16(
@@ -879,9 +1134,7 @@ inline void xf_emit_tile_rowmajor_f16(
     dst[1] = (uint4)(q2x, q2y, q3x, q3y);
 }
 
-// Remaps (wg_x, wg_y, sg) so 8 SGs in a WG share nt_n across 8 adjacent K-tiles (128 B dual
-// cache-line writes per row instead of scattered 16 B partial sector writes across WGs). Exact
-// bijection for gy_tot % 8 == 0 (K % 128 == 0), falling back to 4-K-tile (K % 64 == 0) or direct.
+// Used by exact FP16 strip_f16_generic.
 inline void xf_strip_tile_coords(const int sg, int *out_nt_n, int *out_nt_k) {
     const int wg_x   = (int)get_group_id(0);
     const int wg_y   = (int)get_group_id(1);
@@ -899,33 +1152,16 @@ inline void xf_strip_tile_coords(const int sg, int *out_nt_n, int *out_nt_k) {
     }
 }
 
-// (B1) Specialized K=4.0 (B=16, 32 uint32/tile, 0 B SLM)
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
-__kernel void xefitq_v4_strip_s8_zeroslm_k4(
-    __global const uint *__restrict trel,   // [K/16, N_tot/16, 32] uint32 words
-    __global char       *__restrict W_i8,   // [n_cnt, K] row-major signed int8
-    __global float      *__restrict W_sc,   // [n_cnt] optional FP32 scale (may be NULL if write_sc==0)
-    const int n_begin,
-    const int n_cnt,
-    const int K,
-    const int n_tiles_n_tot,
-    const float w_scale,
-    const int write_sc
-) {
-    const int sg   = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    int nt_n, nt_k;
-    xf_strip_tile_coords(sg, &nt_n, &nt_k);
-    const int n0   = nt_n << 4;
-    if (n0 >= n_cnt) return;
-    const int k0   = nt_k << 4;
-    const long tile_idx = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
-    __global const uint *tw = trel + tile_idx * 32L;
-
+// Pure-32-bit VNNI tile unpackers (0 ulong, 0 redundant global loads via sub_group_shuffle_up)
+inline int4 xf_strip_unpack_k4_b16(__global const uint *__restrict tw, const int lane) {
+    const uint2 raw = vload2((size_t)lane, tw);
+    const uint w0   = xf_load_be16(raw.x);
+    const uint w1   = xf_load_be16(raw.y);
+#ifdef XEFITQ_PORTABLE_CPU
     const uint prev = xf_load_be16(tw[(lane * 2 - 1) & 31]);
-    const uint w0   = xf_load_be16(tw[lane * 2]);
-    const uint w1   = xf_load_be16(tw[lane * 2 + 1]);
-
+#else
+    const uint prev = xf_shfl_prev_u32(w1, lane);
+#endif
     const uint c0_lo = xf_v4_quad_s8_3600(
         xf_extract_k4_b16(w0, prev, 28u), xf_extract_k4_b16(w0, prev, 24u),
         xf_extract_k4_b16(w1, w0,   28u), xf_extract_k4_b16(w1, w0,   24u));
@@ -938,84 +1174,46 @@ __kernel void xefitq_v4_strip_s8_zeroslm_k4(
     const uint c1_hi = xf_v4_quad_s8_3600(
         xf_extract_k4_b16(w0, prev,  4u), xf_extract_k4_b16(w0, prev,  0u),
         xf_extract_k4_b16(w1, w0,    4u), xf_extract_k4_b16(w1, w0,    0u));
-
-    xf_emit_tile_rowmajor_s8(c0_lo, c0_hi, c1_lo, c1_hi, W_i8, n0, k0, K, lane);
-    if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
+    return xf_quads_to_vnni_col(c0_lo, c0_hi, c1_lo, c1_hi, lane);
 }
 
-// (B2) Specialized K=3.0 (B=16, 48 uint16/tile, 64-bit sliding window, 0 B SLM)
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
-__kernel void xefitq_v4_strip_s8_zeroslm_k3(
-    __global const ushort *__restrict tw16_all, // [K/16, N_tot/16, 48] uint16 words
-    __global char         *__restrict W_i8,
-    __global float        *__restrict W_sc,
-    const int n_begin,
-    const int n_cnt,
-    const int K,
-    const int n_tiles_n_tot,
-    const float w_scale,
-    const int write_sc
-) {
-    const int sg   = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    int nt_n, nt_k;
-    xf_strip_tile_coords(sg, &nt_n, &nt_k);
-    const int n0   = nt_n << 4;
-    if (n0 >= n_cnt) return;
-    const int k0   = nt_k << 4;
-    const long tile_idx = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
-    __global const ushort *tw = tw16_all + tile_idx * 48L;
-
-    const int i0 = lane * 3;
-    const int ip = (i0 == 0) ? 47 : (i0 - 1);
-    const ulong win = ((ulong)tw[ip] << 48)
-                    | ((ulong)tw[i0] << 32)
-                    | ((ulong)tw[i0 + 1] << 16)
-                    | ((ulong)tw[i0 + 2]);
-
+inline int4 xf_strip_unpack_k3_b16(__global const uint *__restrict tw32, const int lane) {
+    const int odd = lane & 1;
+    const int p3  = (lane >> 1) * 3;
+    const uint w0 = tw32[p3 + odd];
+    const uint w1 = tw32[p3 + odd + 1];
+    const uint u0 = (odd != 0) ? (w0 >> 16)     : (w0 & 0xFFFFu);
+    const uint u1 = (odd != 0) ? (w1 & 0xFFFFu) : (w0 >> 16);
+    const uint u2 = (odd != 0) ? (w1 >> 16)     : (w1 & 0xFFFFu);
+#ifdef XEFITQ_PORTABLE_CPU
+    const uint up = (uint)((__global const ushort *)tw32)[(lane == 0) ? 47 : (lane * 3 - 1)];
+#else
+    const uint up = xf_shfl_prev_u32(u2, lane);
+#endif
+    const uint hi = (up << 16) | u0;
+    const uint lo = (u1 << 16) | u2;
     const uint c0_lo = xf_v4_quad_s8_3600(
-        (ushort)(win >> 45), (ushort)(win >> 42),
-        (ushort)(win >> 21), (ushort)(win >> 18));
+        (ushort)(hi >> 13), (ushort)(hi >> 10),
+        (ushort)((u0 << 11) | (u1 >> 5)), (ushort)((u0 << 14) | (u1 >> 2)));
     const uint c0_hi = xf_v4_quad_s8_3600(
-        (ushort)(win >> 39), (ushort)(win >> 36),
-        (ushort)(win >> 15), (ushort)(win >> 12));
+        (ushort)(hi >>  7), (ushort)(hi >>  4),
+        (ushort)(lo >> 15), (ushort)(lo >> 12));
     const uint c1_lo = xf_v4_quad_s8_3600(
-        (ushort)(win >> 33), (ushort)(win >> 30),
-        (ushort)(win >>  9), (ushort)(win >>  6));
+        (ushort)(hi >>  1), (ushort)((hi << 2) | (u1 >> 14)),
+        (ushort)(lo >>  9), (ushort)(lo >>  6));
     const uint c1_hi = xf_v4_quad_s8_3600(
-        (ushort)(win >> 27), (ushort)(win >> 24),
-        (ushort)(win >>  3), (ushort)(win >>  0));
-
-    xf_emit_tile_rowmajor_s8(c0_lo, c0_hi, c1_lo, c1_hi, W_i8, n0, k0, K, lane);
-    if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
+        (ushort)((u0 << 5) | (u1 >> 11)), (ushort)((u0 << 8) | (u1 >> 8)),
+        (ushort)(lo >>  3), (ushort)(lo >>  0));
+    return xf_quads_to_vnni_col(c0_lo, c0_hi, c1_lo, c1_hi, lane);
 }
 
-// (B3) Specialized K=2.0 (B=16, 16 uint32/tile = 1 word/lane, 0 B SLM)
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
-__kernel void xefitq_v4_strip_s8_zeroslm_k2(
-    __global const uint *__restrict trel,   // [K/16, N_tot/16, 16] uint32 words
-    __global char       *__restrict W_i8,
-    __global float      *__restrict W_sc,
-    const int n_begin,
-    const int n_cnt,
-    const int K,
-    const int n_tiles_n_tot,
-    const float w_scale,
-    const int write_sc
-) {
-    const int sg   = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    int nt_n, nt_k;
-    xf_strip_tile_coords(sg, &nt_n, &nt_k);
-    const int n0   = nt_n << 4;
-    if (n0 >= n_cnt) return;
-    const int k0   = nt_k << 4;
-    const long tile_idx = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
-    __global const uint *tw = trel + tile_idx * 16L;
-
+inline int4 xf_strip_unpack_k2_b16(__global const uint *__restrict tw, const int lane) {
+    const uint w = xf_load_be16(tw[lane]);
+#ifdef XEFITQ_PORTABLE_CPU
     const uint prev = xf_load_be16(tw[(lane - 1) & 15]);
-    const uint w    = xf_load_be16(tw[lane]);
-
+#else
+    const uint prev = xf_shfl_prev_u32(w, lane);
+#endif
     const uint c0_lo = xf_v4_quad_s8_3600(
         xf_extract_k2_b16(w, prev, 30u), xf_extract_k2_b16(w, prev, 28u),
         (ushort)(w >> 14), (ushort)(w >> 12));
@@ -1028,15 +1226,328 @@ __kernel void xefitq_v4_strip_s8_zeroslm_k2(
     const uint c1_hi = xf_v4_quad_s8_3600(
         xf_extract_k2_b16(w, prev, 18u), xf_extract_k2_b16(w, prev, 16u),
         (ushort)(w >>  2), (ushort)(w >>  0));
+    return xf_quads_to_vnni_col(c0_lo, c0_hi, c1_lo, c1_hi, lane);
+}
 
-    xf_emit_tile_rowmajor_s8(c0_lo, c0_hi, c1_lo, c1_hi, W_i8, n0, k0, K, lane);
-    if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
+inline int4 xf_strip_unpack_k5_b16(__global const uint *__restrict tw32, const int lane) {
+    const int odd = lane & 1;
+    const int p5  = (lane >> 1) * 5 + (odd << 1);
+    const uint w0 = tw32[p5 + 0];
+    const uint w1 = tw32[p5 + 1];
+    const uint w2 = tw32[p5 + 2];
+    const uint u0 = (odd != 0) ? (w0 >> 16)     : (w0 & 0xFFFFu);
+    const uint u1 = (odd != 0) ? (w1 & 0xFFFFu) : (w0 >> 16);
+    const uint u2 = (odd != 0) ? (w1 >> 16)     : (w1 & 0xFFFFu);
+    const uint u3 = (odd != 0) ? (w2 & 0xFFFFu) : (w1 >> 16);
+    const uint u4 = (odd != 0) ? (w2 >> 16)     : (w2 & 0xFFFFu);
+#ifdef XEFITQ_PORTABLE_CPU
+    const uint up = (uint)((__global const ushort *)tw32)[(lane == 0) ? 79 : (lane * 5 - 1)];
+#else
+    const uint up = xf_shfl_prev_u32(u4, lane);
+#endif
+    const uint r0 = (up << 16) | u0;
+    const uint r1 = (u1 << 16) | u2;
+    const uint r2 = (u3 << 16) | u4;
+    const uint c0_lo = xf_v4_quad_s8_3600(
+        (ushort)(r0 >> 11), (ushort)(r0 >> 6),
+        (ushort)(r1 >>  3), (ushort)((r1 << 2) | (r2 >> 30)));
+    const uint c0_hi = xf_v4_quad_s8_3600(
+        (ushort)(r0 >>  1), (ushort)((r0 << 4) | (r1 >> 28)),
+        (ushort)((r1 << 7) | (r2 >> 25)), (ushort)((r1 << 12) | (r2 >> 20)));
+    const uint c1_lo = xf_v4_quad_s8_3600(
+        (ushort)((r0 << 9) | (r1 >> 23)), (ushort)((r0 << 14) | (r1 >> 18)),
+        (ushort)(r2 >> 15), (ushort)(r2 >> 10));
+    const uint c1_hi = xf_v4_quad_s8_3600(
+        (ushort)(r1 >> 13), (ushort)(r1 >> 8),
+        (ushort)(r2 >>  5), (ushort)(r2 >> 0));
+    return xf_quads_to_vnni_col(c0_lo, c0_hi, c1_lo, c1_hi, lane);
+}
+
+inline int4 xf_strip_unpack_k4_b18(__global const uint *__restrict tw, const int lane) {
+    const uint2 raw = vload2((size_t)lane, tw);
+    const uint w0   = xf_load_be16(raw.x);
+    const uint w1   = xf_load_be16(raw.y);
+#ifdef XEFITQ_PORTABLE_CPU
+    const uint prev = xf_load_be16(tw[(lane * 2 - 1) & 31]);
+#else
+    const uint prev = xf_shfl_prev_u32(w1, lane);
+#endif
+    const uint c0_lo = xf_v4_quad_s8_b18_3600(
+        xf_extract_k4_b18(w0, prev, 28u), xf_extract_k4_b18(w0, prev, 24u),
+        xf_extract_k4_b18(w1, w0,   28u), xf_extract_k4_b18(w1, w0,   24u));
+    const uint c0_hi = xf_v4_quad_s8_b18_3600(
+        xf_extract_k4_b18(w0, prev, 20u), xf_extract_k4_b18(w0, prev, 16u),
+        xf_extract_k4_b18(w1, w0,   20u), xf_extract_k4_b18(w1, w0,   16u));
+    const uint c1_lo = xf_v4_quad_s8_b18_3600(
+        xf_extract_k4_b18(w0, prev, 12u), xf_extract_k4_b18(w0, prev,  8u),
+        xf_extract_k4_b18(w1, w0,   12u), xf_extract_k4_b18(w1, w0,    8u));
+    const uint c1_hi = xf_v4_quad_s8_b18_3600(
+        xf_extract_k4_b18(w0, prev,  4u), xf_extract_k4_b18(w0, prev,  0u),
+        xf_extract_k4_b18(w1, w0,    4u), xf_extract_k4_b18(w1, w0,    0u));
+    return xf_quads_to_vnni_col(c0_lo, c0_hi, c1_lo, c1_hi, lane);
+}
+
+// (B1) Specialized K=4.0 (B=16, 32 uint32/tile, VNNI block_write8, 0 B SLM)
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_strip_s8_zeroslm_k4(
+    __global const uint *__restrict trel,   // [K/16, N_tot/16, 32] uint32 words
+    __global char       *__restrict W_i8,   // VNNI Wq[n_cnt/16][K/32][8][16] uint32
+    __global float      *__restrict W_sc,   // [n_cnt] optional FP32 scale (may be NULL if write_sc==0)
+    const int n_begin,
+    const int n_cnt,
+    const int K,
+    const int n_tiles_n_tot,
+    const float w_scale,
+    const int write_sc
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
+    if (n0 >= n_cnt) return;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
+    const long tw_step = (long)n_tiles_n_tot * 32L;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const uint *tw = trel + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * 32L;
+            const int4 b_lo = xf_strip_unpack_k4_b16(tw, lane);
+            const int4 b_hi = xf_strip_unpack_k4_b16(tw + tw_step, lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
+}
+
+// (B2) Specialized K=3.0 (B=16, 24 uint32/tile, pure 32-bit, VNNI block_write8, 0 B SLM)
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_strip_s8_zeroslm_k3(
+    __global const ushort *__restrict tw16_all, // [K/16, N_tot/16, 48] uint16 words
+    __global char         *__restrict W_i8,
+    __global float        *__restrict W_sc,
+    const int n_begin,
+    const int n_cnt,
+    const int K,
+    const int n_tiles_n_tot,
+    const float w_scale,
+    const int write_sc
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
+    if (n0 >= n_cnt) return;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
+    const long tw_step = (long)n_tiles_n_tot * 24L;
+    __global const uint *trel = (__global const uint *)tw16_all;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const uint *tw = trel + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * 24L;
+            const int4 b_lo = xf_strip_unpack_k3_b16(tw, lane);
+            const int4 b_hi = xf_strip_unpack_k3_b16(tw + tw_step, lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
+}
+
+// (B3) Specialized K=2.0 (B=16, 16 uint32/tile, pure 32-bit, VNNI block_write8, 0 B SLM)
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_strip_s8_zeroslm_k2(
+    __global const uint *__restrict trel,   // [K/16, N_tot/16, 16] uint32 words
+    __global char       *__restrict W_i8,
+    __global float      *__restrict W_sc,
+    const int n_begin,
+    const int n_cnt,
+    const int K,
+    const int n_tiles_n_tot,
+    const float w_scale,
+    const int write_sc
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
+    if (n0 >= n_cnt) return;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
+    const long tw_step = (long)n_tiles_n_tot * 16L;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const uint *tw = trel + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * 16L;
+            const int4 b_lo = xf_strip_unpack_k2_b16(tw, lane);
+            const int4 b_hi = xf_strip_unpack_k2_b16(tw + tw_step, lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
+}
+
+// (B3b) Specialized K=5.0 (B=16, n16=80, 40 uint32/tile, pure 32-bit, VNNI block_write8, 0 B SLM)
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_strip_s8_zeroslm_k5(
+    __global const ushort *__restrict tw16_all, // [K/16, N_tot/16, 80] uint16 words
+    __global char         *__restrict W_i8,
+    __global float        *__restrict W_sc,
+    const int n_begin,
+    const int n_cnt,
+    const int K,
+    const int n_tiles_n_tot,
+    const float w_scale,
+    const int write_sc
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
+    if (n0 >= n_cnt) return;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
+    const long tw_step = (long)n_tiles_n_tot * 40L;
+    __global const uint *trel = (__global const uint *)tw16_all;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const uint *tw = trel + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * 40L;
+            const int4 b_lo = xf_strip_unpack_k5_b16(tw, lane);
+            const int4 b_hi = xf_strip_unpack_k5_b16(tw + tw_step, lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
 }
 
 // Fast register-resident bitstream window helpers (0 per-weight global loads, 0 wrap branches).
 inline uint xf_wrap_idx_once(const uint idx, const uint n) {
     return (idx >= n) ? (idx - n) : idx;
 }
+
+// (B3e) Compile-time specialized 1/8-bpw strip kernels (n16 in [40..82] even, B=16, 0 B SLM, 0 barriers).
+//       Every Bresenham endpoint e00..e17 is a compile-time enum constant -> single literal shift/OR per state.
+#define XF_SEL_W(HI, MI, LO, XL, W) (((W) == 0u) ? (HI) : (((W) == 1u) ? (MI) : (((W) == 2u) ? (LO) : (XL))))
+#define XF_EXTR16_C(HI, MI, LO, XL, E) ( \
+    (((E) & 31u) <= 16u) \
+        ? (ushort)(XF_SEL_W(HI, MI, LO, XL, (E) >> 5) >> ((16u - ((E) & 31u)) & 31u)) \
+        : (ushort)((XF_SEL_W(HI, MI, LO, XL, (E) >> 5) << ((((E) & 31u) - 16u) & 31u)) \
+                 | (XF_SEL_W(HI, MI, LO, XL, ((E) >> 5) + 1u) >> ((48u - ((E) & 31u)) & 31u))) )
+
+#define XF_STRIP_UNPACK_EVEN_C(TW, N32, U0, U1, U2, U3, BOFF, RSH, NZM, KA, M16, LANE, OUT_V) { \
+    const uint _a0 = xf_load_be16((TW)[U0]); \
+    const uint _a1 = xf_load_be16((TW)[U1]); \
+    const uint _a2 = xf_load_be16((TW)[U2]); \
+    const uint _a3 = ((N32) > 24u) ? xf_load_be16((TW)[U3]) : 0u; \
+    const uint _hi = (_a0 << (BOFF)) | ((_a1 >> (RSH)) & (NZM)); \
+    const uint _mi = (_a1 << (BOFF)) | ((_a2 >> (RSH)) & (NZM)); \
+    const uint _lo = ((N32) > 24u) ? ((_a2 << (BOFF)) | ((_a3 >> (RSH)) & (NZM))) : 0u; \
+    const uint _xl = ((N32) > 40u) ? (_a3 << (BOFF)) : 0u; \
+    enum { \
+        _e00 = (KA) + (((M16) >>  0) & 1u),        _e01 = _e00 + (KA) + (((M16) >>  1) & 1u), \
+        _e02 = _e01 + (KA) + (((M16) >>  2) & 1u), _e03 = _e02 + (KA) + (((M16) >>  3) & 1u), \
+        _e04 = _e03 + (KA) + (((M16) >>  4) & 1u), _e05 = _e04 + (KA) + (((M16) >>  5) & 1u), \
+        _e06 = _e05 + (KA) + (((M16) >>  6) & 1u), _e07 = _e06 + (KA) + (((M16) >>  7) & 1u), \
+        _e10 = _e07 + (KA) + (((M16) >>  8) & 1u), _e11 = _e10 + (KA) + (((M16) >>  9) & 1u), \
+        _e12 = _e11 + (KA) + (((M16) >> 10) & 1u), _e13 = _e12 + (KA) + (((M16) >> 11) & 1u), \
+        _e14 = _e13 + (KA) + (((M16) >> 12) & 1u), _e15 = _e14 + (KA) + (((M16) >> 13) & 1u), \
+        _e16 = _e15 + (KA) + (((M16) >> 14) & 1u), _e17 = _e16 + (KA) + (((M16) >> 15) & 1u) \
+    }; \
+    const uint _c0_lo = xf_v4_quad_s8_3600( \
+        XF_EXTR16_C(_hi, _mi, _lo, _xl, _e00), XF_EXTR16_C(_hi, _mi, _lo, _xl, _e01), \
+        XF_EXTR16_C(_hi, _mi, _lo, _xl, _e10), XF_EXTR16_C(_hi, _mi, _lo, _xl, _e11)); \
+    const uint _c0_hi = xf_v4_quad_s8_3600( \
+        XF_EXTR16_C(_hi, _mi, _lo, _xl, _e02), XF_EXTR16_C(_hi, _mi, _lo, _xl, _e03), \
+        XF_EXTR16_C(_hi, _mi, _lo, _xl, _e12), XF_EXTR16_C(_hi, _mi, _lo, _xl, _e13)); \
+    const uint _c1_lo = xf_v4_quad_s8_3600( \
+        XF_EXTR16_C(_hi, _mi, _lo, _xl, _e04), XF_EXTR16_C(_hi, _mi, _lo, _xl, _e05), \
+        XF_EXTR16_C(_hi, _mi, _lo, _xl, _e14), XF_EXTR16_C(_hi, _mi, _lo, _xl, _e15)); \
+    const uint _c1_hi = xf_v4_quad_s8_3600( \
+        XF_EXTR16_C(_hi, _mi, _lo, _xl, _e06), XF_EXTR16_C(_hi, _mi, _lo, _xl, _e07), \
+        XF_EXTR16_C(_hi, _mi, _lo, _xl, _e16), XF_EXTR16_C(_hi, _mi, _lo, _xl, _e17)); \
+    (OUT_V) = xf_quads_to_vnni_col(_c0_lo, _c0_hi, _c1_lo, _c1_hi, (LANE)); \
+}
+
+#define XF_DEFINE_STRIP_EVEN_CONST(KNAME, N_U16, KA, M16) \
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1))) \
+__kernel void KNAME( \
+    __global const ushort *__restrict tw16_all, \
+    __global char         *__restrict W_i8, \
+    __global float        *__restrict W_sc, \
+    const int n_begin, const int n_cnt, const int K, \
+    const int n_tiles_n_tot, const float w_scale, const int write_sc \
+) { \
+    const int sg     = (int)get_sub_group_id(); \
+    const int lane   = (int)get_sub_group_local_id(); \
+    const int nt_n   = (int)get_group_id(0) * 8 + sg; \
+    const int n0     = nt_n << 4; \
+    if (n0 >= n_cnt) return; \
+    const int kb_tot = K >> 5; \
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM; \
+    const int g_nt_n = (n_begin >> 4) + nt_n; \
+    const uint n32   = (uint)((N_U16) >> 1); \
+    const uint sb    = (lane == 0) ? ((uint)((N_U16) << 4) - 16u) : ((uint)lane * (uint)(N_U16) - 16u); \
+    const uint u0_i  = sb >> 5; \
+    const uint u1_i  = xf_wrap_idx_once(u0_i + 1u, n32); \
+    const uint u2_i  = xf_wrap_idx_once(u1_i + 1u, n32); \
+    const uint u3_i  = xf_wrap_idx_once(u2_i + 1u, n32); \
+    const uint boff  = sb & 31u; \
+    const uint rsh   = (32u - boff) & 31u; \
+    const uint nz_m  = (uint)(-(int)(boff != 0u)); \
+    const long tw_step = (long)n_tiles_n_tot * (long)n32; \
+    __global const uint *trel = (__global const uint *)tw16_all; \
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L; \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) { \
+        const int kb = kb0 + bi; \
+        if (kb < kb_tot) { \
+            __global const uint *tw = trel + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * (long)n32; \
+            int4 b_lo, b_hi; \
+            XF_STRIP_UNPACK_EVEN_C(tw,           n32, u0_i, u1_i, u2_i, u3_i, boff, rsh, nz_m, (KA), (M16), lane, b_lo); \
+            XF_STRIP_UNPACK_EVEN_C(tw + tw_step, n32, u0_i, u1_i, u2_i, u3_i, boff, rsh, nz_m, (KA), (M16), lane, b_hi); \
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane); \
+        } \
+    } \
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale; \
+}
+
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k2p5,   40u, 2u, 0xAAAAu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k2p625, 42u, 2u, 0xDADAu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k2p75,  44u, 2u, 0xEEEEu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k2p875, 46u, 2u, 0xFEFEu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k3p125, 50u, 3u, 0x8080u)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k3p25,  52u, 3u, 0x8888u)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k3p375, 54u, 3u, 0xA4A4u)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k3p5,   56u, 3u, 0xAAAAu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k3p625, 58u, 3u, 0xDADAu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k3p75,  60u, 3u, 0xEEEEu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k3p875, 62u, 3u, 0xFEFEu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k4p125, 66u, 4u, 0x8080u)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k4p25,  68u, 4u, 0x8888u)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k4p375, 70u, 4u, 0xA4A4u)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k4p5,   72u, 4u, 0xAAAAu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k4p625, 74u, 4u, 0xDADAu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k4p75,  76u, 4u, 0xEEEEu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k4p875, 78u, 4u, 0xFEFEu)
+XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k5p125, 82u, 5u, 0x8080u)
+
+#undef XF_DEFINE_STRIP_EVEN_CONST
+#undef XF_STRIP_UNPACK_EVEN_C
+#undef XF_EXTR16_C
+#undef XF_SEL_W
 
 inline uint xf_load_u32_be16_wrap(__global const uint *__restrict tu, const uint n32, const uint idx) {
     return xf_load_be16(tu[xf_wrap_idx_once(idx, n32)]);
@@ -1048,10 +1559,227 @@ inline uint xf_load_u16_pair_wrap(__global const ushort *__restrict tw, const ui
     return ((uint)tw[i0] << 16) | (uint)tw[i1];
 }
 
+// Compute 16 wave-uniform cumulative step endpoints from (ka, m16).
+#define XF_COMPUTE_E16(KA, M16) \
+    const uint e00 = (uint)(KA) + (((M16) >>  0) & 1u); \
+    const uint e01 = e00 + (uint)(KA) + (((M16) >>  1) & 1u); \
+    const uint e02 = e01 + (uint)(KA) + (((M16) >>  2) & 1u); \
+    const uint e03 = e02 + (uint)(KA) + (((M16) >>  3) & 1u); \
+    const uint e04 = e03 + (uint)(KA) + (((M16) >>  4) & 1u); \
+    const uint e05 = e04 + (uint)(KA) + (((M16) >>  5) & 1u); \
+    const uint e06 = e05 + (uint)(KA) + (((M16) >>  6) & 1u); \
+    const uint e07 = e06 + (uint)(KA) + (((M16) >>  7) & 1u); \
+    const uint e10 = e07 + (uint)(KA) + (((M16) >>  8) & 1u); \
+    const uint e11 = e10 + (uint)(KA) + (((M16) >>  9) & 1u); \
+    const uint e12 = e11 + (uint)(KA) + (((M16) >> 10) & 1u); \
+    const uint e13 = e12 + (uint)(KA) + (((M16) >> 11) & 1u); \
+    const uint e14 = e13 + (uint)(KA) + (((M16) >> 12) & 1u); \
+    const uint e15 = e14 + (uint)(KA) + (((M16) >> 13) & 1u); \
+    const uint e16 = e15 + (uint)(KA) + (((M16) >> 14) & 1u); \
+    const uint e17 = e16 + (uint)(KA) + (((M16) >> 15) & 1u)
+
+// Branchless pure-32-bit state extractors (0 ulong, 0 branches, 0 serial chain).
+inline ushort xf_extr16_2w_bl(const uint hi, const uint mi, const uint e) {
+    const uint w  = e >> 5;
+    const uint b  = e & 31u;
+    const uint r  = (32u - b) & 31u;
+    const uint nz = (uint)(-(int)(b != 0u));
+    const uint a  = (w == 0u) ? hi : mi;
+    const uint an = (w == 0u) ? mi : 0u;
+    return (ushort)(((a << b) | ((an >> r) & nz)) >> 16);
+}
+
+inline ushort xf_extr16_4w_bl(const uint hi, const uint mi, const uint lo, const uint xlo, const uint e) {
+    const uint w  = e >> 5;
+    const uint b  = e & 31u;
+    const uint r  = (32u - b) & 31u;
+    const uint nz = (uint)(-(int)(b != 0u));
+    const uint a  = (w == 0u) ? hi : ((w == 1u) ? mi : ((w == 2u) ? lo : xlo));
+    const uint an = (w == 0u) ? mi : ((w == 1u) ? lo : xlo);
+    return (ushort)(((a << b) | ((an >> r) & nz)) >> 16);
+}
+
+inline int4 xf_strip_unpack_even_le48_vnni(
+    __global const uint *__restrict tw,
+    const uint u0_i, const uint u1_i, const uint u2_i,
+    const uint boff, const uint rsh, const uint nz_mask,
+    const uint e00, const uint e01, const uint e02, const uint e03,
+    const uint e04, const uint e05, const uint e06, const uint e07,
+    const uint e10, const uint e11, const uint e12, const uint e13,
+    const uint e14, const uint e15, const uint e16, const uint e17,
+    const int lane
+) {
+    const uint a0 = xf_load_be16(tw[u0_i]);
+    const uint a1 = xf_load_be16(tw[u1_i]);
+    const uint a2 = xf_load_be16(tw[u2_i]);
+    const uint hi = (a0 << boff) | ((a1 >> rsh) & nz_mask);
+    const uint mi = (a1 << boff) | ((a2 >> rsh) & nz_mask);
+    const uint c0_lo = xf_v4_quad_s8_3600(
+        (ushort)(hi >> (16u - e00)), (ushort)(hi >> (16u - e01)),
+        xf_extr16_2w_bl(hi, mi, e10), xf_extr16_2w_bl(hi, mi, e11));
+    const uint c0_hi = xf_v4_quad_s8_3600(
+        (ushort)(hi >> (16u - e02)), (ushort)(hi >> (16u - e03)),
+        xf_extr16_2w_bl(hi, mi, e12), xf_extr16_2w_bl(hi, mi, e13));
+    const uint c1_lo = xf_v4_quad_s8_3600(
+        (ushort)(hi >> (16u - e04)), xf_extr16_2w_bl(hi, mi, e05),
+        xf_extr16_2w_bl(hi, mi, e14), xf_extr16_2w_bl(hi, mi, e15));
+    const uint c1_hi = xf_v4_quad_s8_3600(
+        xf_extr16_2w_bl(hi, mi, e06), xf_extr16_2w_bl(hi, mi, e07),
+        xf_extr16_2w_bl(hi, mi, e16), xf_extr16_2w_bl(hi, mi, e17));
+    return xf_quads_to_vnni_col(c0_lo, c0_hi, c1_lo, c1_hi, lane);
+}
+
+inline int4 xf_strip_unpack_even_gt48_vnni(
+    __global const uint *__restrict tw,
+    const uint n32,
+    const uint u0_i, const uint u1_i, const uint u2_i, const uint u3_i, const uint u4_i,
+    const uint boff, const uint rsh, const uint nz_mask,
+    const uint e00, const uint e01, const uint e02, const uint e03,
+    const uint e04, const uint e05, const uint e06, const uint e07,
+    const uint e10, const uint e11, const uint e12, const uint e13,
+    const uint e14, const uint e15, const uint e16, const uint e17,
+    const int lane
+) {
+    const uint a0 = xf_load_be16(tw[u0_i]);
+    const uint a1 = xf_load_be16(tw[u1_i]);
+    const uint a2 = xf_load_be16(tw[u2_i]);
+    const uint a3 = xf_load_be16(tw[u3_i]);
+    const uint a4 = (n32 > 40u) ? xf_load_be16(tw[u4_i]) : 0u;
+    const uint hi  = (a0 << boff) | ((a1 >> rsh) & nz_mask);
+    const uint mi  = (a1 << boff) | ((a2 >> rsh) & nz_mask);
+    const uint lo  = (a2 << boff) | ((a3 >> rsh) & nz_mask);
+    const uint xlo = (n32 > 40u) ? ((a3 << boff) | ((a4 >> rsh) & nz_mask)) : 0u;
+    const uint c0_lo = xf_v4_quad_s8_3600(
+        (ushort)(hi >> (16u - e00)), (ushort)(hi >> (16u - e01)),
+        xf_extr16_4w_bl(hi, mi, lo, xlo, e10), xf_extr16_4w_bl(hi, mi, lo, xlo, e11));
+    const uint c0_hi = xf_v4_quad_s8_3600(
+        (ushort)(((hi << e02) | (mi >> (32u - e02))) >> 16), (ushort)(((hi << e03) | (mi >> (32u - e03))) >> 16),
+        xf_extr16_4w_bl(hi, mi, lo, xlo, e12), xf_extr16_4w_bl(hi, mi, lo, xlo, e13));
+    const uint c1_lo = xf_v4_quad_s8_3600(
+        (ushort)(((hi << e04) | (mi >> (32u - e04))) >> 16), xf_extr16_4w_bl(hi, mi, lo, xlo, e05),
+        xf_extr16_4w_bl(hi, mi, lo, xlo, e14), xf_extr16_4w_bl(hi, mi, lo, xlo, e15));
+    const uint c1_hi = xf_v4_quad_s8_3600(
+        xf_extr16_4w_bl(hi, mi, lo, xlo, e06), xf_extr16_4w_bl(hi, mi, lo, xlo, e07),
+        xf_extr16_4w_bl(hi, mi, lo, xlo, e16), xf_extr16_4w_bl(hi, mi, lo, xlo, e17));
+    return xf_quads_to_vnni_col(c0_lo, c0_hi, c1_lo, c1_hi, lane);
+}
+
+// (B4a) Fast EVEN 1/8-bpw rungs n16 in [24..48] (0 B SLM, 0 barriers, branchless 32-bit extract)
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_strip_s8_zeroslm_even_le48(
+    __global const ushort *__restrict tw16_all,
+    __global char         *__restrict W_i8,
+    __global float        *__restrict W_sc,
+    const int n_begin,
+    const int n_cnt,
+    const int K,
+    const int n_tiles_n_tot,
+    const int ka,
+    const uint frac_mask16,
+    const float w_scale,
+    const int write_sc
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
+    if (n0 >= n_cnt) return;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
+
+    const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
+    const uint n_u16      = (uint)(16 * ka) + popcount(m16);
+    const uint n32        = n_u16 >> 1;
+    const uint total_bits = n_u16 << 4;
+    const uint sb         = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+    const uint u0_i       = sb >> 5;
+    const uint u1_i       = xf_wrap_idx_once(u0_i + 1u, n32);
+    const uint u2_i       = xf_wrap_idx_once(u1_i + 1u, n32);
+    const uint boff       = sb & 31u;
+    const uint rsh        = (32u - boff) & 31u;
+    const uint nz_mask    = (uint)(-(int)(boff != 0u));
+    const long tw_step    = (long)n_tiles_n_tot * (long)n32;
+    __global const uint *trel = (__global const uint *)tw16_all;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
+    XF_COMPUTE_E16(ka, m16);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const uint *tw = trel + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * (long)n32;
+            const int4 b_lo = xf_strip_unpack_even_le48_vnni(
+                tw, u0_i, u1_i, u2_i, boff, rsh, nz_mask,
+                e00, e01, e02, e03, e04, e05, e06, e07, e10, e11, e12, e13, e14, e15, e16, e17, lane);
+            const int4 b_hi = xf_strip_unpack_even_le48_vnni(
+                tw + tw_step, u0_i, u1_i, u2_i, boff, rsh, nz_mask,
+                e00, e01, e02, e03, e04, e05, e06, e07, e10, e11, e12, e13, e14, e15, e16, e17, lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
+}
+
+// (B4b) Fast EVEN 1/8-bpw rungs n16 in [50..96] (0 B SLM, 0 barriers, branchless 32-bit extract)
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_strip_s8_zeroslm_even_gt48(
+    __global const ushort *__restrict tw16_all,
+    __global char         *__restrict W_i8,
+    __global float        *__restrict W_sc,
+    const int n_begin,
+    const int n_cnt,
+    const int K,
+    const int n_tiles_n_tot,
+    const int ka,
+    const uint frac_mask16,
+    const float w_scale,
+    const int write_sc
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
+    if (n0 >= n_cnt) return;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
+
+    const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
+    const uint n_u16      = (uint)(16 * ka) + popcount(m16);
+    const uint n32        = n_u16 >> 1;
+    const uint total_bits = n_u16 << 4;
+    const uint sb         = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+    const uint u0_i       = sb >> 5;
+    const uint u1_i       = xf_wrap_idx_once(u0_i + 1u, n32);
+    const uint u2_i       = xf_wrap_idx_once(u1_i + 1u, n32);
+    const uint u3_i       = xf_wrap_idx_once(u2_i + 1u, n32);
+    const uint u4_i       = xf_wrap_idx_once(u3_i + 1u, n32);
+    const uint boff       = sb & 31u;
+    const uint rsh        = (32u - boff) & 31u;
+    const uint nz_mask    = (uint)(-(int)(boff != 0u));
+    const long tw_step    = (long)n_tiles_n_tot * (long)n32;
+    __global const uint *trel = (__global const uint *)tw16_all;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
+    XF_COMPUTE_E16(ka, m16);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const uint *tw = trel + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * (long)n32;
+            const int4 b_lo = xf_strip_unpack_even_gt48_vnni(
+                tw, n32, u0_i, u1_i, u2_i, u3_i, u4_i, boff, rsh, nz_mask,
+                e00, e01, e02, e03, e04, e05, e06, e07, e10, e11, e12, e13, e14, e15, e16, e17, lane);
+            const int4 b_hi = xf_strip_unpack_even_gt48_vnni(
+                tw + tw_step, n32, u0_i, u1_i, u2_i, u3_i, u4_i, boff, rsh, nz_mask,
+                e00, e01, e02, e03, e04, e05, e06, e07, e10, e11, e12, e13, e14, e15, e16, e17, lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
+}
+
 // Loads 3 or 4 aligned 32-bit MSB-first bitstream words starting at bit offset `sb` into (hi, mid, lo, xlo).
-// For even n_u16 (all 1/8 bpw rungs + integers): 3-5 aligned uint32 loads/lane via rotate(tu[i], 16u).
-// For odd n_u16 (1/16 bpw rungs): 4-5 paired ushort loads/lane with 1-subtract wrap.
-// Caller sets need_words = 2 (<=64 bits), 3 (<=96 bits), or 4 (<=128 bits).
+// Used by generic (odd 1/16-bpw), b18_generic, and strip_f16_generic.
 inline void xf_load_bitwin(
     __global const ushort *__restrict tw,
     const uint n_u16,
@@ -1119,25 +1847,6 @@ inline void xf_load_bitwin(
     }
 }
 
-// Compute 16 uniform cumulative step endpoints from (ka, m16).
-#define XF_COMPUTE_E16(KA, M16) \
-    const uint e00 = (uint)(KA) + (((M16) >>  0) & 1u); \
-    const uint e01 = e00 + (uint)(KA) + (((M16) >>  1) & 1u); \
-    const uint e02 = e01 + (uint)(KA) + (((M16) >>  2) & 1u); \
-    const uint e03 = e02 + (uint)(KA) + (((M16) >>  3) & 1u); \
-    const uint e04 = e03 + (uint)(KA) + (((M16) >>  4) & 1u); \
-    const uint e05 = e04 + (uint)(KA) + (((M16) >>  5) & 1u); \
-    const uint e06 = e05 + (uint)(KA) + (((M16) >>  6) & 1u); \
-    const uint e07 = e06 + (uint)(KA) + (((M16) >>  7) & 1u); \
-    const uint e10 = e07 + (uint)(KA) + (((M16) >>  8) & 1u); \
-    const uint e11 = e10 + (uint)(KA) + (((M16) >>  9) & 1u); \
-    const uint e12 = e11 + (uint)(KA) + (((M16) >> 10) & 1u); \
-    const uint e13 = e12 + (uint)(KA) + (((M16) >> 11) & 1u); \
-    const uint e14 = e13 + (uint)(KA) + (((M16) >> 12) & 1u); \
-    const uint e15 = e14 + (uint)(KA) + (((M16) >> 13) & 1u); \
-    const uint e16 = e15 + (uint)(KA) + (((M16) >> 14) & 1u); \
-    const uint e17 = e16 + (uint)(KA) + (((M16) >> 15) & 1u)
-
 // Extract 16 states (B=16) from a register-resident (hi, mid, lo, xlo) window with 0 global loads.
 inline void xf_extract16_b16_from_win(
     const uint n_u16, const uint hi, const uint mid, const uint lo, const uint xlo,
@@ -1189,8 +1898,7 @@ inline void xf_extract16_b16_from_win(
     }
 }
 
-// (B4) Generic ALL 1/8 & 1/16 bpw Bresenham rungs (n16 in [24, 96], B=16, 0 B SLM)
-//      Register-resident bitstream window: 3-5 aligned loads/lane instead of 48 scalar loads.
+// (B4) Generic ALL 1/8 & 1/16 bpw Bresenham rungs (n16 in [24, 96], B=16, VNNI block_write8, 0 B SLM)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_strip_s8_zeroslm_generic(
     __global const ushort *__restrict tw16_all,
@@ -1205,41 +1913,55 @@ __kernel void xefitq_v4_strip_s8_zeroslm_generic(
     const float w_scale,
     const int write_sc
 ) {
-    const int sg   = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    int nt_n, nt_k;
-    xf_strip_tile_coords(sg, &nt_n, &nt_k);
-    const int n0   = nt_n << 4;
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
     if (n0 >= n_cnt) return;
-    const int k0   = nt_k << 4;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
 
     const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
     const uint n_u16      = (uint)(16 * ka) + popcount(m16);
     const uint total_bits = n_u16 << 4;
-    const long tile_idx   = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
-    __global const ushort *tw = tw16_all + tile_idx * (long)n_u16;
-
-    const uint sb = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
-    const int need_words = (n_u16 <= 48u) ? 2 : ((n_u16 <= 80u) ? 3 : 4);
-    uint hi, mid, lo, xlo;
-    xf_load_bitwin(tw, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
-
+    const uint sb         = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+    const int need_words  = (n_u16 <= 48u) ? 2 : ((n_u16 <= 80u) ? 3 : 4);
+    const long tw_step    = (long)n_tiles_n_tot * (long)n_u16;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
     XF_COMPUTE_E16(ka, m16);
-    ushort s[16];
-    xf_extract16_b16_from_win(n_u16, hi, mid, lo, xlo,
-                              e00, e01, e02, e03, e04, e05, e06, e07,
-                              e10, e11, e12, e13, e14, e15, e16, e17, s);
-
-    const uint c0_lo = xf_v4_quad_s8_3600(s[0], s[1], s[ 8], s[ 9]);
-    const uint c0_hi = xf_v4_quad_s8_3600(s[2], s[3], s[10], s[11]);
-    const uint c1_lo = xf_v4_quad_s8_3600(s[4], s[5], s[12], s[13]);
-    const uint c1_hi = xf_v4_quad_s8_3600(s[6], s[7], s[14], s[15]);
-
-    xf_emit_tile_rowmajor_s8(c0_lo, c0_hi, c1_lo, c1_hi, W_i8, n0, k0, K, lane);
-    if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const ushort *tw0 = tw16_all + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * (long)n_u16;
+            uint hi, mid, lo, xlo;
+            ushort s[16];
+            xf_load_bitwin(tw0, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
+            xf_extract16_b16_from_win(n_u16, hi, mid, lo, xlo,
+                                      e00, e01, e02, e03, e04, e05, e06, e07,
+                                      e10, e11, e12, e13, e14, e15, e16, e17, s);
+            const int4 b_lo = xf_quads_to_vnni_col(
+                xf_v4_quad_s8_3600(s[0], s[1], s[ 8], s[ 9]),
+                xf_v4_quad_s8_3600(s[2], s[3], s[10], s[11]),
+                xf_v4_quad_s8_3600(s[4], s[5], s[12], s[13]),
+                xf_v4_quad_s8_3600(s[6], s[7], s[14], s[15]), lane);
+            xf_load_bitwin(tw0 + tw_step, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
+            xf_extract16_b16_from_win(n_u16, hi, mid, lo, xlo,
+                                      e00, e01, e02, e03, e04, e05, e06, e07,
+                                      e10, e11, e12, e13, e14, e15, e16, e17, s);
+            const int4 b_hi = xf_quads_to_vnni_col(
+                xf_v4_quad_s8_3600(s[0], s[1], s[ 8], s[ 9]),
+                xf_v4_quad_s8_3600(s[2], s[3], s[10], s[11]),
+                xf_v4_quad_s8_3600(s[4], s[5], s[12], s[13]),
+                xf_v4_quad_s8_3600(s[6], s[7], s[14], s[15]), lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
 }
 
-// (B5) Specialized B=18 K=4.0 (0 B SLM)
+// (B5) Specialized B=18 K=4.0 (VNNI block_write8, 0 B SLM)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_strip_s8_zeroslm_b18_k4(
     __global const uint *__restrict trel,
@@ -1252,35 +1974,27 @@ __kernel void xefitq_v4_strip_s8_zeroslm_b18_k4(
     const float w_scale,
     const int write_sc
 ) {
-    const int sg   = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    int nt_n, nt_k;
-    xf_strip_tile_coords(sg, &nt_n, &nt_k);
-    const int n0   = nt_n << 4;
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
     if (n0 >= n_cnt) return;
-    const int k0   = nt_k << 4;
-    const long tile_idx = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
-    __global const uint *tw = trel + tile_idx * 32L;
-
-    const uint prev = xf_load_be16(tw[(lane * 2 - 1) & 31]);
-    const uint w0   = xf_load_be16(tw[lane * 2]);
-    const uint w1   = xf_load_be16(tw[lane * 2 + 1]);
-
-    const uint c0_lo = xf_v4_quad_s8_b18_3600(
-        xf_extract_k4_b18(w0, prev, 28u), xf_extract_k4_b18(w0, prev, 24u),
-        xf_extract_k4_b18(w1, w0,   28u), xf_extract_k4_b18(w1, w0,   24u));
-    const uint c0_hi = xf_v4_quad_s8_b18_3600(
-        xf_extract_k4_b18(w0, prev, 20u), xf_extract_k4_b18(w0, prev, 16u),
-        xf_extract_k4_b18(w1, w0,   20u), xf_extract_k4_b18(w1, w0,   16u));
-    const uint c1_lo = xf_v4_quad_s8_b18_3600(
-        xf_extract_k4_b18(w0, prev, 12u), xf_extract_k4_b18(w0, prev,  8u),
-        xf_extract_k4_b18(w1, w0,   12u), xf_extract_k4_b18(w1, w0,    8u));
-    const uint c1_hi = xf_v4_quad_s8_b18_3600(
-        xf_extract_k4_b18(w0, prev,  4u), xf_extract_k4_b18(w0, prev,  0u),
-        xf_extract_k4_b18(w1, w0,    4u), xf_extract_k4_b18(w1, w0,    0u));
-
-    xf_emit_tile_rowmajor_s8(c0_lo, c0_hi, c1_lo, c1_hi, W_i8, n0, k0, K, lane);
-    if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
+    const long tw_step = (long)n_tiles_n_tot * 32L;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const uint *tw = trel + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * 32L;
+            const int4 b_lo = xf_strip_unpack_k4_b18(tw, lane);
+            const int4 b_hi = xf_strip_unpack_k4_b18(tw + tw_step, lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
 }
 
 // Extract 16 states (B=18) from a register-resident (hi, mid, lo, xlo) window starting at sb = base - 18.
@@ -1333,7 +2047,7 @@ inline void xf_extract16_b18_from_win(
     }
 }
 
-// (B6) Generic ALL 1/8 & 1/16 bpw Bresenham rungs for B=18 (0 B SLM)
+// (B6) Generic ALL 1/8 & 1/16 bpw Bresenham rungs for B=18 (VNNI block_write8, 0 B SLM)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
 __kernel void xefitq_v4_strip_s8_zeroslm_b18_generic(
     __global const ushort *__restrict tw16_all,
@@ -1348,38 +2062,52 @@ __kernel void xefitq_v4_strip_s8_zeroslm_b18_generic(
     const float w_scale,
     const int write_sc
 ) {
-    const int sg   = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    int nt_n, nt_k;
-    xf_strip_tile_coords(sg, &nt_n, &nt_k);
-    const int n0   = nt_n << 4;
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt_n   = (int)get_group_id(0) * 8 + sg;
+    const int n0     = nt_n << 4;
     if (n0 >= n_cnt) return;
-    const int k0   = nt_k << 4;
+    const int kb_tot = K >> 5;
+    const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM;
+    const int g_nt_n = (n_begin >> 4) + nt_n;
 
     const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
     const uint n_u16      = (uint)(16 * ka) + popcount(m16);
     const uint total_bits = n_u16 << 4;
-    const long tile_idx   = (long)nt_k * n_tiles_n_tot + ((n_begin >> 4) + nt_n);
-    __global const ushort *tw = tw16_all + tile_idx * (long)n_u16;
-
-    const uint sb = (lane == 0) ? (total_bits - 18u) : ((uint)lane * n_u16 - 18u);
-    const int need_words = (n_u16 <= 46u) ? 2 : ((n_u16 <= 78u) ? 3 : 4);
-    uint hi, mid, lo, xlo;
-    xf_load_bitwin(tw, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
-
+    const uint sb         = (lane == 0) ? (total_bits - 18u) : ((uint)lane * n_u16 - 18u);
+    const int need_words  = (n_u16 <= 46u) ? 2 : ((n_u16 <= 78u) ? 3 : 4);
+    const long tw_step    = (long)n_tiles_n_tot * (long)n_u16;
+    __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
     XF_COMPUTE_E16(ka, m16);
-    uint s[16];
-    xf_extract16_b18_from_win(n_u16, hi, mid, lo, xlo,
-                              e00, e01, e02, e03, e04, e05, e06, e07,
-                              e10, e11, e12, e13, e14, e15, e16, e17, s);
-
-    const uint c0_lo = xf_v4_quad_s8_b18_3600(s[0], s[1], s[ 8], s[ 9]);
-    const uint c0_hi = xf_v4_quad_s8_b18_3600(s[2], s[3], s[10], s[11]);
-    const uint c1_lo = xf_v4_quad_s8_b18_3600(s[4], s[5], s[12], s[13]);
-    const uint c1_hi = xf_v4_quad_s8_b18_3600(s[6], s[7], s[14], s[15]);
-
-    xf_emit_tile_rowmajor_s8(c0_lo, c0_hi, c1_lo, c1_hi, W_i8, n0, k0, K, lane);
-    if (write_sc != 0 && nt_k == 0) W_sc[n0 + lane] = w_scale;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int bi = 0; bi < XF_STRIP_BLK_PER_ITEM; ++bi) {
+        const int kb = kb0 + bi;
+        if (kb < kb_tot) {
+            __global const ushort *tw0 = tw16_all + ((long)(kb * 2) * n_tiles_n_tot + g_nt_n) * (long)n_u16;
+            uint hi, mid, lo, xlo;
+            uint s[16];
+            xf_load_bitwin(tw0, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
+            xf_extract16_b18_from_win(n_u16, hi, mid, lo, xlo,
+                                      e00, e01, e02, e03, e04, e05, e06, e07,
+                                      e10, e11, e12, e13, e14, e15, e16, e17, s);
+            const int4 b_lo = xf_quads_to_vnni_col(
+                xf_v4_quad_s8_b18_3600(s[0], s[1], s[ 8], s[ 9]),
+                xf_v4_quad_s8_b18_3600(s[2], s[3], s[10], s[11]),
+                xf_v4_quad_s8_b18_3600(s[4], s[5], s[12], s[13]),
+                xf_v4_quad_s8_b18_3600(s[6], s[7], s[14], s[15]), lane);
+            xf_load_bitwin(tw0 + tw_step, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
+            xf_extract16_b18_from_win(n_u16, hi, mid, lo, xlo,
+                                      e00, e01, e02, e03, e04, e05, e06, e07,
+                                      e10, e11, e12, e13, e14, e15, e16, e17, s);
+            const int4 b_hi = xf_quads_to_vnni_col(
+                xf_v4_quad_s8_b18_3600(s[0], s[1], s[ 8], s[ 9]),
+                xf_v4_quad_s8_b18_3600(s[2], s[3], s[10], s[11]),
+                xf_v4_quad_s8_b18_3600(s[4], s[5], s[12], s[13]),
+                xf_v4_quad_s8_b18_3600(s[6], s[7], s[14], s[15]), lane);
+            xf_store_vnni_blk(Wq + (long)kb * 128L, b_lo, b_hi, lane);
+        }
+    }
+    if (write_sc != 0 && kb0 == 0) W_sc[n0 + lane] = w_scale;
 }
 
 // (B7) Exact FP16 Horner cubic02 L2-strip [n_cnt, K] half (zero 0x3600 quantization loss!)
@@ -1466,6 +2194,9 @@ inline int8 xf_cpu_dpas_s8(
 ) {
     const int gn = n0 + lane;
     if (gn >= n_cnt) return acc;
+    const int kb_tot = K >> 5;
+    const int kb = k0 >> 5;
+    __global const uint *wblk = (__global const uint *)W_i8 + ((long)(n0 >> 4) * kb_tot + kb) * 128L;
     int r[8];
     r[0] = acc.s0; r[1] = acc.s1; r[2] = acc.s2; r[3] = acc.s3;
     r[4] = acc.s4; r[5] = acc.s5; r[6] = acc.s6; r[7] = acc.s7;
@@ -1474,9 +2205,12 @@ inline int8 xf_cpu_dpas_s8(
         if (gm < M) {
             int s = r[m_i];
             __global const char *ap = A_i8 + (long)gm * K + k0;
-            __global const char *wp = W_i8 + (long)gn * K + k0;
-            for (int kk = 0; kk < 32; ++kk) {
-                s += (int)ap[kk] * (int)wp[kk];
+            for (int d = 0; d < 8; ++d) {
+                const uint w = wblk[d * 16 + lane];
+                s += (int)ap[d * 4 + 0] * (int)(char)(w & 0xFFu);
+                s += (int)ap[d * 4 + 1] * (int)(char)((w >> 8) & 0xFFu);
+                s += (int)ap[d * 4 + 2] * (int)(char)((w >> 16) & 0xFFu);
+                s += (int)ap[d * 4 + 3] * (int)(char)((w >> 24) & 0xFFu);
             }
             r[m_i] = s;
         }
@@ -1512,275 +2246,299 @@ inline float8 xf_cpu_dpas_f16(
 }
 #endif
 
-// (C1) High-throughput s8 x s8 XMX DPAS GEMM
-__attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(512, 1, 1)))
-__kernel void xefitq_v4_gemm_s8s8_32x32_h128_epilogue(
-    __global const char   *__restrict A_i8,       // [M, K] row-major s8
-    __global const float  *__restrict Sx,         // [M] per-row activation scale
-    __global const char   *__restrict W_i8,       // [n_cnt, K] row-major s8 L2-strip (ZERO repack)
-    __global const half   *__restrict Svh,        // [N_tot] FP16 output scale vector
-    __global const ushort *__restrict Res_bf16,   // [M, ldc] optional residual (may be NULL)
-    __global ushort       *__restrict Y,          // [M, ldc] output BF16
-    const int M,
-    const int n_cnt,
-    const int K,
-    const int n_begin,
-    const int ldc,
-    const int col_off,
-    const int n_out,
-    const float w_scale,                          // sw_3600 * g_scale (uniform across H_128)
-    const int apply_out_h128,                     // 1 = fused Kronecker H_128_out, 0 = direct
-    const int has_residual                        // 1 = Y += Res_bf16
-) {
-    // Conflict-free SLM for H_4 butterfly across the 4 N-subgroups (sg_n = 0..3):
-    // 32 SGs x 2 N-tiles x 8 rows x 16 lanes x 4 B = 32 KiB (1 WG/Xe-core at 256-GRF).
-    __local float slm_epi[32][2][8][16];
-
-    const int gx_tot = (int)get_num_groups(0);
-    const int gy_tot = (int)get_num_groups(1);
-    int wg_x = (int)get_group_id(0);
-    int wg_y = (int)get_group_id(1);
-    if (gx_tot > 1) {
-        const int lin_wg = wg_y * gx_tot + wg_x;
-        const int panel_n = 8;
-        const int wg_per_panel = panel_n * gy_tot;
-        const int panel_id = lin_wg / wg_per_panel;
-        const int rem      = lin_wg - panel_id * wg_per_panel;
-        const int first_nx = panel_id * panel_n;
-        const int pn_w     = min(panel_n, gx_tot - first_nx);
-        wg_y = rem / pn_w;
-        wg_x = first_nx + (rem - wg_y * pn_w);
-    }
-
-    const int sg   = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    const int sg_m = sg >> 2;
-    const int sg_n = sg & 3;
-    const int m0   = wg_y * 256 + sg_m * 32;
-    const int n0   = wg_x * 128 + sg_n * 32;
-    const bool live_m = (m0 < M);
-    const bool live0  = (n0 < n_cnt);
-    const bool live1  = (n0 + 16 < n_cnt);
-    const int  n1_s   = live1 ? (n0 + 16) : n0;
-
-    int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0);
-    int8 d0 = (int8)(0), d1 = (int8)(0), d2 = (int8)(0), d3 = (int8)(0);
-
-#ifdef XEFITQ_PORTABLE_CPU
-    if (live_m && live0) {
-        for (int k0 = 0; k0 < K; k0 += 64) {
-            c0 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  0, n0,   k0, lane, c0);
-            c1 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  8, n0,   k0, lane, c1);
-            c2 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 16, n0,   k0, lane, c2);
-            c3 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 24, n0,   k0, lane, c3);
-            d0 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  0, n1_s, k0, lane, d0);
-            d1 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  8, n1_s, k0, lane, d1);
-            d2 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 16, n1_s, k0, lane, d2);
-            d3 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 24, n1_s, k0, lane, d3);
-
-            c0 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  0, n0,   k0 + 32, lane, c0);
-            c1 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  8, n0,   k0 + 32, lane, c1);
-            c2 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 16, n0,   k0 + 32, lane, c2);
-            c3 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 24, n0,   k0 + 32, lane, c3);
-            d0 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  0, n1_s, k0 + 32, lane, d0);
-            d1 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  8, n1_s, k0 + 32, lane, d1);
-            d2 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 16, n1_s, k0 + 32, lane, d2);
-            d3 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 24, n1_s, k0 + 32, lane, d3);
-        }
-    }
-#else
-    if (live_m && live0) {
-        if (sg_n == 0) {
-            intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void *)A_i8, K, M, K, (int2)(0, m0));
-            if (64 < K) {
-                intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void *)A_i8, K, M, K, (int2)(32, m0));
-            }
-        }
-        if (sg_m == 0) {
-            intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)W_i8, K, n_cnt, K, (int2)(0, n0));
-            if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)W_i8, K, n_cnt, K, (int2)(0, n1_s));
-            if (64 < K) {
-                intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)W_i8, K, n_cnt, K, (int2)(16, n0));
-                if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)W_i8, K, n_cnt, K, (int2)(16, n1_s));
-            }
-        }
-
-        #define XF_MM(AB, OFF, B0, B1, C, D) { \
-            const short8 _a = as_short8(vload8(0, &(AB)[(OFF)])); \
-            C = intel_sub_group_i8_i8_matrix_mad_k32(_a, B0, C); \
-            D = intel_sub_group_i8_i8_matrix_mad_k32(_a, B1, D); }
-
-        __attribute__((opencl_unroll_hint(1)))
-        for (int k0 = 0; k0 < K; k0 += 64) {
-            if (k0 + 128 < K) {
-                const int kp = k0 + 128;
-                if (sg_n == 0) {
-                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void *)A_i8, K, M, K, (int2)(kp >> 1, m0));
-                }
-                if (sg_m == 0) {
-                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)W_i8, K, n_cnt, K, (int2)(kp >> 2, n0));
-                    if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)W_i8, K, n_cnt, K, (int2)(kp >> 2, n1_s));
-                }
-            }
-            ushort a0[64];
-            uint w0a[8], w1a[8], w0b[8], w1b[8];
-            intel_sub_group_2d_block_read_16b_32r16x2c((__global void *)A_i8, K, M, K, (int2)(k0 >> 1, m0), a0);
-            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)W_i8, K, n_cnt, K, (int2)(k0 >> 2,       n0),   w0a);
-            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)W_i8, K, n_cnt, K, (int2)(k0 >> 2,       n1_s), w1a);
-            const int8 ba0 = as_int8(vload8(0, w0a)), ba1 = as_int8(vload8(0, w1a));
-            XF_MM(a0,  0, ba0, ba1, c0, d0);
-            XF_MM(a0,  8, ba0, ba1, c1, d1);
-            XF_MM(a0, 16, ba0, ba1, c2, d2);
-            XF_MM(a0, 24, ba0, ba1, c3, d3);
-            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)W_i8, K, n_cnt, K, (int2)((k0 >> 2) + 8, n0),   w0b);
-            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)W_i8, K, n_cnt, K, (int2)((k0 >> 2) + 8, n1_s), w1b);
-            const int8 bb0 = as_int8(vload8(0, w0b)), bb1 = as_int8(vload8(0, w1b));
-            XF_MM(a0, 32, bb0, bb1, c0, d0);
-            XF_MM(a0, 40, bb0, bb1, c1, d1);
-            XF_MM(a0, 48, bb0, bb1, c2, d2);
-            XF_MM(a0, 56, bb0, bb1, c3, d3);
-        }
-        #undef XF_MM
-    }
+#ifndef XF_GEMM_PF_DIST
+#define XF_GEMM_PF_DIST 1
 #endif
 
-    // Fused Epilogue: Sx[m] * w_scale -> optional H_128_out -> svh[n] -> optional residual -> BF16
-    const float sv0 = (n0 + lane < n_cnt)      ? (float)Svh[n_begin + n0 + lane]      : 0.0f;
-    const float sv1 = (n0 + 16 + lane < n_cnt) ? (float)Svh[n_begin + n0 + 16 + lane] : 0.0f;
-    const int colx0 = col_off + n_begin + n0;
-    const int colx1 = colx0 + 16;
-    const int n_span = live1 ? 32 : 16;
-    const float k_h128 = w_scale * INV_SQRT128_F32;
+inline float8 xf_fwht16_f8(const float8 v, const int lane) {
+    return (float8)(
+        xf_fwht16_lane(v.s0, lane), xf_fwht16_lane(v.s1, lane),
+        xf_fwht16_lane(v.s2, lane), xf_fwht16_lane(v.s3, lane),
+        xf_fwht16_lane(v.s4, lane), xf_fwht16_lane(v.s5, lane),
+        xf_fwht16_lane(v.s6, lane), xf_fwht16_lane(v.s7, lane));
+}
 
-    const float8 f0 = convert_float8(c0), f1 = convert_float8(c1), f2 = convert_float8(c2), f3 = convert_float8(c3);
-    const float8 g0 = convert_float8(d0), g1 = convert_float8(d1), g2 = convert_float8(d2), g3 = convert_float8(d3);
+inline float8 xf_h4_f8(const float8 v0, const float8 v1, const float8 v2, const float8 v3, const int s) {
+    const float8 a0 = (s & 1) ? (v0 - v1) : (v0 + v1);
+    const float8 a1 = (s & 1) ? (v2 - v3) : (v2 + v3);
+    return (s & 2) ? (a0 - a1) : (a0 + a1);
+}
 
 #ifdef XEFITQ_PORTABLE_CPU
+inline void xf_slm_put8(__local uint *p, const float8 v, const int lane) {
+    const uint8 u = as_uint8(v);
+    p[0 * 16 + lane] = u.s0; p[1 * 16 + lane] = u.s1; p[2 * 16 + lane] = u.s2; p[3 * 16 + lane] = u.s3;
+    p[4 * 16 + lane] = u.s4; p[5 * 16 + lane] = u.s5; p[6 * 16 + lane] = u.s6; p[7 * 16 + lane] = u.s7;
+}
+inline float8 xf_slm_get8(const __local uint *p, const int lane) {
+    return as_float8((uint8)(
+        p[0 * 16 + lane], p[1 * 16 + lane], p[2 * 16 + lane], p[3 * 16 + lane],
+        p[4 * 16 + lane], p[5 * 16 + lane], p[6 * 16 + lane], p[7 * 16 + lane]));
+}
 #define XF_EPI_BLOCK_WRITE8(COLX, ROW0, OB) { \
-    for (int _rr = 0; _rr < 8; ++_rr) Y[(long)((ROW0) + _rr) * ldc + (COLX) + lane] = OB[_rr]; \
+    for (int _rr = 0; _rr < 8; ++_rr) Y[(long)((ROW0) + _rr) * ldc + (COLX) + lane] = (OB)[_rr]; \
 }
+#define XF_GEMM_S8_MAIN_LOOP() \
+    if (live_m && live0) { \
+        for (int k0 = 0; k0 < K; k0 += 64) { \
+            c0 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  0, n0,   k0, lane, c0); \
+            c1 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  8, n0,   k0, lane, c1); \
+            c2 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 16, n0,   k0, lane, c2); \
+            c3 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 24, n0,   k0, lane, c3); \
+            d0 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  0, n1_s, k0, lane, d0); \
+            d1 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  8, n1_s, k0, lane, d1); \
+            d2 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 16, n1_s, k0, lane, d2); \
+            d3 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 24, n1_s, k0, lane, d3); \
+            c0 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  0, n0,   k0 + 32, lane, c0); \
+            c1 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  8, n0,   k0 + 32, lane, c1); \
+            c2 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 16, n0,   k0 + 32, lane, c2); \
+            c3 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 24, n0,   k0 + 32, lane, c3); \
+            d0 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  0, n1_s, k0 + 32, lane, d0); \
+            d1 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 +  8, n1_s, k0 + 32, lane, d1); \
+            d2 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 16, n1_s, k0 + 32, lane, d2); \
+            d3 = xf_cpu_dpas_s8(A_i8, W_i8, M, n_cnt, K, m0 + 24, n1_s, k0 + 32, lane, d3); \
+        } \
+    }
 #else
+inline void xf_slm_put8(__local uint *p, const float8 v, const int lane) {
+    (void)lane;
+    intel_sub_group_block_write8(p, as_uint8(v));
+}
+inline float8 xf_slm_get8(const __local uint *p, const int lane) {
+    (void)lane;
+    return as_float8(intel_sub_group_block_read8(p));
+}
 #define XF_EPI_BLOCK_WRITE8(COLX, ROW0, OB) \
-    intel_sub_group_2d_block_write_16b_8r16x1c((__global void *)Y, ldc * 2, M, ldc * 2, (int2)((COLX), (ROW0)), OB)
+    intel_sub_group_2d_block_write_16b_8r16x1c((__global void *)Y, ldc * 2, M, ldc * 2, (int2)((COLX), (ROW0)), (OB))
+#define XF_DP_AROW(XB, RB) as_short8(__builtin_shufflevector((XB), (XB), \
+    8 * (RB), 8 * (RB) + 1, 8 * (RB) + 2, 8 * (RB) + 3, \
+    8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7))
+#define XF_DP_LDB(WT, KB) as_int8(intel_sub_group_block_read8((WT) + (long)(KB) * 128L))
+#define XF_DP_STEP64(KB_BASE) { \
+    const xf_ushort64 _x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2( \
+        (long)A_i8, K - 1, M - 1, K - 1, (int2)((KB_BASE) * 16, m0)); \
+    const int8 _b00 = XF_DP_LDB(wt0, (KB_BASE)),     _b01 = XF_DP_LDB(wt1, (KB_BASE)); \
+    const int8 _b10 = XF_DP_LDB(wt0, (KB_BASE) + 1), _b11 = XF_DP_LDB(wt1, (KB_BASE) + 1); \
+    c0 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 0), _b00, c0); \
+    d0 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 0), _b01, d0); \
+    c1 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 1), _b00, c1); \
+    d1 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 1), _b01, d1); \
+    c2 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 2), _b00, c2); \
+    d2 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 2), _b01, d2); \
+    c3 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 3), _b00, c3); \
+    d3 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 3), _b01, d3); \
+    c0 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 4), _b10, c0); \
+    d0 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 4), _b11, d0); \
+    c1 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 5), _b10, c1); \
+    d1 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 5), _b11, d1); \
+    c2 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 6), _b10, c2); \
+    d2 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 6), _b11, d2); \
+    c3 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 7), _b10, c3); \
+    d3 = intel_sub_group_i8_i8_matrix_mad_k32(XF_DP_AROW(_x, 7), _b11, d3); \
+}
+#define XF_GEMM_S8_MAIN_LOOP() \
+    if (live_m && live0) { \
+        const int kb_tot = K >> 5; \
+        const int n_grp  = K >> 7; \
+        __global const uint *Wq  = (__global const uint *)W_i8; \
+        __global const uint *wt0 = Wq + (long)(n0   >> 4) * kb_tot * 128L; \
+        __global const uint *wt1 = Wq + (long)(n1_s >> 4) * kb_tot * 128L; \
+        if (n_grp > 0) { \
+            if (sg_n == 0) { \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void *)A_i8, K, M, K, (int2)(0, m0)); \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void *)A_i8, K, M, K, (int2)(32, m0)); \
+            } \
+            if (sg_m == 0) { \
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)wt0, 64, kb_tot * 8, 64, (int2)(0, 0)); \
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)wt0, 64, kb_tot * 8, 64, (int2)(0, 16)); \
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)wt1, 64, kb_tot * 8, 64, (int2)(0, 0)); \
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)wt1, 64, kb_tot * 8, 64, (int2)(0, 16)); \
+            } \
+        } \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (int g = 0; g < n_grp; ++g) { \
+            const int kb = g * 4; \
+            if (g + XF_GEMM_PF_DIST < n_grp) { \
+                const int kp = kb + 4 * XF_GEMM_PF_DIST; \
+                if (sg_n == 0) { \
+                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void *)A_i8, K, M, K, (int2)(kp * 16,       m0)); \
+                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void *)A_i8, K, M, K, (int2)((kp + 2) * 16, m0)); \
+                } \
+                if (sg_m == 0) { \
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8)); \
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)wt0, 64, kb_tot * 8, 64, (int2)(0, (kp + 2) * 8)); \
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8)); \
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((__global void *)wt1, 64, kb_tot * 8, 64, (int2)(0, (kp + 2) * 8)); \
+                } \
+            } \
+            _Pragma("unroll") \
+            for (int h = 0; h < 2; ++h) { \
+                XF_DP_STEP64(kb + 2 * h); \
+            } \
+        } \
+        if ((K & 64) != 0) { \
+            XF_DP_STEP64(n_grp * 4); \
+        } \
+    }
 #endif
 
-    if (apply_out_h128 != 0) {
-        const int g0_sg = sg_m * 4;
-        const bool fast_h128_st = (has_residual == 0) && ((ldc & 3) == 0) && ((colx0 & 3) == 0) &&
-                                  ((n_cnt & 31) == 0) && (m0 + 32 <= M) &&
-                                  (n_begin + n0 + n_span <= n_out) && (colx0 + n_span <= ldc);
-        #define XF_EPI_H128(FA, FB, ROFF) { \
-            const float8 _t0 = (FA) + (FB); \
-            const float8 _t1 = (FA) - (FB); \
-            _Pragma("unroll") \
-            for (int _e = 0; _e < 8; ++_e) { \
-                slm_epi[sg][0][_e][lane] = xf_fwht16_lane(_t0[_e], lane); \
-                slm_epi[sg][1][_e][lane] = xf_fwht16_lane(_t1[_e], lane); \
-            } \
-            barrier(CLK_LOCAL_MEM_FENCE); \
-            if (live_m && live0) { \
-                if (fast_h128_st) { \
-                    const float8 _scv = vload8(0, Sx + m0 + (ROFF)) * k_h128; \
-                    ushort _y0[8], _y1[8]; \
-                    _Pragma("unroll") \
-                    for (int _e = 0; _e < 8; ++_e) { \
-                        const float _v0 = xf_h4(slm_epi[g0_sg][0][_e][lane], slm_epi[g0_sg + 1][0][_e][lane], \
-                                                slm_epi[g0_sg + 2][0][_e][lane], slm_epi[g0_sg + 3][0][_e][lane], sg_n) * (_scv[_e] * sv0); \
-                        const float _v1 = xf_h4(slm_epi[g0_sg][1][_e][lane], slm_epi[g0_sg + 1][1][_e][lane], \
-                                                slm_epi[g0_sg + 2][1][_e][lane], slm_epi[g0_sg + 3][1][_e][lane], sg_n) * (_scv[_e] * sv1); \
-                        _y0[_e] = xf_f32_to_bf16(_v0); \
-                        _y1[_e] = xf_f32_to_bf16(_v1); \
-                    } \
-                    XF_EPI_BLOCK_WRITE8(colx0, m0 + (ROFF), _y0); \
-                    if (live1) XF_EPI_BLOCK_WRITE8(colx1, m0 + (ROFF), _y1); \
-                } else { \
-                    const bool _ok0 = (n0 + lane < n_cnt) && (n_begin + n0 + lane < n_out) && (colx0 + lane < ldc); \
-                    const bool _ok1 = (n0 + 16 + lane < n_cnt) && (n_begin + n0 + 16 + lane < n_out) && (colx1 + lane < ldc); \
-                    _Pragma("unroll") \
-                    for (int _e = 0; _e < 8; ++_e) { \
-                        const int _gm = m0 + (ROFF) + _e; \
-                        if (_gm < M) { \
-                            const float _sc = Sx[_gm] * k_h128; \
-                            const float _v0 = xf_h4(slm_epi[g0_sg][0][_e][lane], slm_epi[g0_sg + 1][0][_e][lane], \
-                                                    slm_epi[g0_sg + 2][0][_e][lane], slm_epi[g0_sg + 3][0][_e][lane], sg_n) * _sc * sv0; \
-                            const float _v1 = xf_h4(slm_epi[g0_sg][1][_e][lane], slm_epi[g0_sg + 1][1][_e][lane], \
-                                                    slm_epi[g0_sg + 2][1][_e][lane], slm_epi[g0_sg + 3][1][_e][lane], sg_n) * _sc * sv1; \
-                            const long _row_off = (long)_gm * ldc; \
-                            if (_ok0) { \
-                                const float _r = (has_residual != 0) ? xf_bf16_to_f32(Res_bf16[_row_off + colx0 + lane]) : 0.0f; \
-                                Y[_row_off + colx0 + lane] = xf_f32_to_bf16(_v0 + _r); \
-                            } \
-                            if (_ok1) { \
-                                const float _r = (has_residual != 0) ? xf_bf16_to_f32(Res_bf16[_row_off + colx1 + lane]) : 0.0f; \
-                                Y[_row_off + colx1 + lane] = xf_f32_to_bf16(_v1 + _r); \
-                            } \
-                        } \
-                    } \
-                } \
-            } \
-            barrier(CLK_LOCAL_MEM_FENCE); \
-        }
-        XF_EPI_H128(f0, g0,  0);
-        XF_EPI_H128(f1, g1,  8);
-        XF_EPI_H128(f2, g2, 16);
-        XF_EPI_H128(f3, g3, 24);
-        #undef XF_EPI_H128
-    } else if (live_m && live0) {
-        const bool ok0 = (n0 + lane < n_cnt) && (n_begin + n0 + lane < n_out) && (colx0 + lane < ldc);
-        const bool ok1 = (n0 + 16 + lane < n_cnt) && (n_begin + n0 + 16 + lane < n_out) && (colx1 + lane < ldc);
-#ifndef XEFITQ_PORTABLE_CPU
-        if ((has_residual == 0) && ((ldc & 3) == 0) && ((colx0 & 3) == 0) &&
-            ((n_cnt & 31) == 0) && (m0 + 32 <= M) &&
-            (n_begin + n0 + n_span <= n_out) && (colx0 + n_span <= ldc)) {
-            const float8 s0 = vload8(0, Sx + m0)      * w_scale;
-            const float8 s1 = vload8(0, Sx + m0 + 8)  * w_scale;
-            const float8 s2 = vload8(0, Sx + m0 + 16) * w_scale;
-            const float8 s3 = vload8(0, Sx + m0 + 24) * w_scale;
-            #define XF_ST2(FA, FB, S, ROFF) { \
-                const float8 _a = (FA) * ((S) * sv0); \
-                const float8 _b = (FB) * ((S) * sv1); \
-                ushort _y0[8], _y1[8]; \
-                _Pragma("unroll") \
-                for (int _r = 0; _r < 8; ++_r) { _y0[_r] = xf_f32_to_bf16(_a[_r]); _y1[_r] = xf_f32_to_bf16(_b[_r]); } \
-                intel_sub_group_2d_block_write_16b_8r16x1c((__global void *)Y, ldc * 2, M, ldc * 2, (int2)(colx0, m0 + (ROFF)), _y0); \
-                if (live1) intel_sub_group_2d_block_write_16b_8r16x1c((__global void *)Y, ldc * 2, M, ldc * 2, (int2)(colx1, m0 + (ROFF)), _y1); \
-            }
-            XF_ST2(f0, g0, s0,  0);
-            XF_ST2(f1, g1, s1,  8);
-            XF_ST2(f2, g2, s2, 16);
-            XF_ST2(f3, g3, s3, 24);
-            #undef XF_ST2
-        } else
-#endif
-        {
-            #define XF_SC2(FA, FB, ROFF) { \
-                _Pragma("unroll") \
-                for (int _r = 0; _r < 8; ++_r) { \
-                    const int _gm = m0 + (ROFF) + _r; \
-                    if (_gm < M) { \
-                        const float _sc = Sx[_gm] * w_scale; \
-                        const long _row_off = (long)_gm * ldc; \
-                        if (ok0) { \
-                            const float _res = (has_residual != 0) ? xf_bf16_to_f32(Res_bf16[_row_off + colx0 + lane]) : 0.0f; \
-                            Y[_row_off + colx0 + lane] = xf_f32_to_bf16((FA)[_r] * _sc * sv0 + _res); \
-                        } \
-                        if (ok1) { \
-                            const float _res = (has_residual != 0) ? xf_bf16_to_f32(Res_bf16[_row_off + colx1 + lane]) : 0.0f; \
-                            Y[_row_off + colx1 + lane] = xf_f32_to_bf16((FB)[_r] * _sc * sv1 + _res); \
-                        } \
-                    } \
-                } \
-            }
-            XF_SC2(f0, g0,  0);
-            XF_SC2(f1, g1,  8);
-            XF_SC2(f2, g2, 16);
-            XF_SC2(f3, g3, 24);
-            #undef XF_SC2
-        }
-    }
-#undef XF_EPI_BLOCK_WRITE8
+// Shared VNNI s8 x s8 XMX DPAS GEMM helpers + template with vectorized 16-row SLM H_128 epilogue (3 barriers total).
+#ifdef XEFITQ_PORTABLE_CPU
+#define XF_EPI_F8_TO_BF16(VEC, ARR) { \
+    _Pragma("unroll") \
+    for (int _e = 0; _e < 8; ++_e) (ARR)[_e] = xf_f32_to_bf16((VEC)[_e]); \
 }
+#else
+#define XF_EPI_F8_TO_BF16(VEC, ARR) vstore8(intel_convert_bfloat168_as_ushort8((VEC)), 0, (ARR))
+#endif
+
+#define XF_EPI_STORE8(H0, H1, ROFF, KSC) { \
+    if (fast_cols && (m0 + (ROFF) + 8 <= M)) { \
+        const float8 _scv = vload8(0, Sx + m0 + (ROFF)) * (KSC); \
+        const float8 _a = (H0) * (_scv * sv0); \
+        const float8 _b = (H1) * (_scv * sv1); \
+        ushort _y0[8], _y1[8]; \
+        XF_EPI_F8_TO_BF16(_a, _y0); \
+        XF_EPI_F8_TO_BF16(_b, _y1); \
+        XF_EPI_BLOCK_WRITE8(colx0, m0 + (ROFF), _y0); \
+        if (live1) XF_EPI_BLOCK_WRITE8(colx1, m0 + (ROFF), _y1); \
+    } else { \
+        _Pragma("unroll") \
+        for (int _e = 0; _e < 8; ++_e) { \
+            const int _gm = m0 + (ROFF) + _e; \
+            if (_gm < M) { \
+                const float _sc = Sx[_gm] * (KSC); \
+                const long _row_off = (long)_gm * ldc; \
+                if (ok0) { \
+                    const float _r = (has_residual != 0) ? xf_bf16_to_f32(Res_bf16[_row_off + colx0 + lane]) : 0.0f; \
+                    Y[_row_off + colx0 + lane] = xf_f32_to_bf16((H0)[_e] * _sc * sv0 + _r); \
+                } \
+                if (ok1) { \
+                    const float _r = (has_residual != 0) ? xf_bf16_to_f32(Res_bf16[_row_off + colx1 + lane]) : 0.0f; \
+                    Y[_row_off + colx1 + lane] = xf_f32_to_bf16((H1)[_e] * _sc * sv1 + _r); \
+                } \
+            } \
+        } \
+    } \
+}
+
+#define XF_EPI_H128_PAIR(CA, DA, CB, DB, ROFF0, ROFF1, TAIL_BAR) { \
+    const float8 _fa = convert_float8(CA), _ga = convert_float8(DA); \
+    const float8 _fb = convert_float8(CB), _gb = convert_float8(DB); \
+    xf_slm_put8(&slm_epi[sg][0][0][0], xf_fwht16_f8(_fa + _ga, lane), lane); \
+    xf_slm_put8(&slm_epi[sg][1][0][0], xf_fwht16_f8(_fa - _ga, lane), lane); \
+    xf_slm_put8(&slm_epi[sg][2][0][0], xf_fwht16_f8(_fb + _gb, lane), lane); \
+    xf_slm_put8(&slm_epi[sg][3][0][0], xf_fwht16_f8(_fb - _gb, lane), lane); \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (live_m && live0) { \
+        const float8 _h00 = xf_h4_f8( \
+            xf_slm_get8(&slm_epi[g0_sg + 0][0][0][0], lane), xf_slm_get8(&slm_epi[g0_sg + 1][0][0][0], lane), \
+            xf_slm_get8(&slm_epi[g0_sg + 2][0][0][0], lane), xf_slm_get8(&slm_epi[g0_sg + 3][0][0][0], lane), sg_n); \
+        const float8 _h01 = xf_h4_f8( \
+            xf_slm_get8(&slm_epi[g0_sg + 0][1][0][0], lane), xf_slm_get8(&slm_epi[g0_sg + 1][1][0][0], lane), \
+            xf_slm_get8(&slm_epi[g0_sg + 2][1][0][0], lane), xf_slm_get8(&slm_epi[g0_sg + 3][1][0][0], lane), sg_n); \
+        XF_EPI_STORE8(_h00, _h01, ROFF0, k_h128); \
+        const float8 _h10 = xf_h4_f8( \
+            xf_slm_get8(&slm_epi[g0_sg + 0][2][0][0], lane), xf_slm_get8(&slm_epi[g0_sg + 1][2][0][0], lane), \
+            xf_slm_get8(&slm_epi[g0_sg + 2][2][0][0], lane), xf_slm_get8(&slm_epi[g0_sg + 3][2][0][0], lane), sg_n); \
+        const float8 _h11 = xf_h4_f8( \
+            xf_slm_get8(&slm_epi[g0_sg + 0][3][0][0], lane), xf_slm_get8(&slm_epi[g0_sg + 1][3][0][0], lane), \
+            xf_slm_get8(&slm_epi[g0_sg + 2][3][0][0], lane), xf_slm_get8(&slm_epi[g0_sg + 3][3][0][0], lane), sg_n); \
+        XF_EPI_STORE8(_h10, _h11, ROFF1, k_h128); \
+    } \
+    if (TAIL_BAR) barrier(CLK_LOCAL_MEM_FENCE); \
+}
+
+#define XF_DEFINE_GEMM_S8S8(KNAME, SG_M, WG_SIZE) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+__attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) \
+__kernel void KNAME( \
+    __global const char   *__restrict A_i8,       \
+    __global const float  *__restrict Sx,         \
+    __global const char   *__restrict W_i8,       \
+    __global const half   *__restrict Svh,        \
+    __global const ushort *__restrict Res_bf16,   \
+    __global ushort       *__restrict Y,          \
+    const int M,                                  \
+    const int n_cnt,                              \
+    const int K,                                  \
+    const int n_begin,                            \
+    const int ldc,                                \
+    const int col_off,                            \
+    const int n_out,                              \
+    const float w_scale,                          \
+    const int apply_out_h128,                     \
+    const int has_residual                        \
+) { \
+    __local uint slm_epi[(SG_M) * 4][4][8][16]; \
+    const int gx_tot = (int)get_num_groups(0); \
+    const int gy_tot = (int)get_num_groups(1); \
+    int wg_x = (int)get_group_id(0); \
+    int wg_y = (int)get_group_id(1); \
+    if (gx_tot > 1) { \
+        const int lin_wg = wg_y * gx_tot + wg_x; \
+        const int panel_n = 8; \
+        const int wg_per_panel = panel_n * gy_tot; \
+        const int panel_id = lin_wg / wg_per_panel; \
+        const int rem      = lin_wg - panel_id * wg_per_panel; \
+        const int first_nx = panel_id * panel_n; \
+        const int pn_w     = min(panel_n, gx_tot - first_nx); \
+        wg_y = rem / pn_w; \
+        wg_x = first_nx + (rem - wg_y * pn_w); \
+    } \
+    const int sg   = (int)get_sub_group_id(); \
+    const int lane = (int)get_sub_group_local_id(); \
+    const int sg_m = sg >> 2; \
+    const int sg_n = sg & 3; \
+    const int m0   = wg_y * ((SG_M) * 32) + sg_m * 32; \
+    const int n0   = wg_x * 128 + sg_n * 32; \
+    const bool live_m = (m0 < M); \
+    const bool live0  = (n0 < n_cnt); \
+    const bool live1  = (n0 + 16 < n_cnt); \
+    const int  n1_s   = live1 ? (n0 + 16) : n0; \
+    int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0); \
+    int8 d0 = (int8)(0), d1 = (int8)(0), d2 = (int8)(0), d3 = (int8)(0); \
+    XF_GEMM_S8_MAIN_LOOP(); \
+    const float sv0 = (n0 + lane < n_cnt)      ? (float)Svh[n_begin + n0 + lane]      : 0.0f; \
+    const float sv1 = (n0 + 16 + lane < n_cnt) ? (float)Svh[n_begin + n0 + 16 + lane] : 0.0f; \
+    const int colx0 = col_off + n_begin + n0; \
+    const int colx1 = colx0 + 16; \
+    const int n_span = live1 ? 32 : 16; \
+    const float k_h128 = w_scale * INV_SQRT128_F32; \
+    const bool fast_cols = (has_residual == 0) && ((ldc & 3) == 0) && ((colx0 & 3) == 0) && \
+                           ((n_cnt & 31) == 0) && \
+                           (n_begin + n0 + n_span <= n_out) && (colx0 + n_span <= ldc); \
+    const bool ok0 = (n0 + lane < n_cnt) && (n_begin + n0 + lane < n_out) && (colx0 + lane < ldc); \
+    const bool ok1 = (n0 + 16 + lane < n_cnt) && (n_begin + n0 + 16 + lane < n_out) && (colx1 + lane < ldc); \
+    if (apply_out_h128 != 0) { \
+        const int g0_sg = sg_m * 4; \
+        XF_EPI_H128_PAIR(c0, d0, c1, d1,  0,  8, 1); \
+        XF_EPI_H128_PAIR(c2, d2, c3, d3, 16, 24, 0); \
+    } else if (live_m && live0) { \
+        XF_EPI_STORE8(convert_float8(c0), convert_float8(d0),  0, w_scale); \
+        XF_EPI_STORE8(convert_float8(c1), convert_float8(d1),  8, w_scale); \
+        XF_EPI_STORE8(convert_float8(c2), convert_float8(d2), 16, w_scale); \
+        XF_EPI_STORE8(convert_float8(c3), convert_float8(d3), 24, w_scale); \
+    } \
+}
+
+// (C1) High-throughput VNNI s8 x s8 XMX DPAS GEMM (256M x 128N, Local=512, 8x4 SGs)
+XF_DEFINE_GEMM_S8S8(xefitq_v4_gemm_s8s8_32x32_h128_epilogue, 8, 512)
+
+// (C1b) Small-grid companion VNNI s8 x s8 XMX DPAS GEMM (128M x 128N, Local=256, 4x4 SGs, 2 WGs/Xe-core)
+XF_DEFINE_GEMM_S8S8(xefitq_v4_gemm_s8s8_128x128_h128_epilogue, 4, 256)
+
+#undef XF_DEFINE_GEMM_S8S8
+#undef XF_EPI_H128_PAIR
+#undef XF_EPI_STORE8
+#undef XF_EPI_F8_TO_BF16
+#undef XF_GEMM_S8_MAIN_LOOP
+#ifndef XEFITQ_PORTABLE_CPU
+#undef XF_DP_STEP64
+#undef XF_DP_LDB
+#undef XF_DP_AROW
+#endif
+#undef XF_EPI_BLOCK_WRITE8
 
 // (C2) Exact FP16 XMX DPAS GEMM (zero A8 / 0x3600 quantization loss; Gemma-4 / sensitive layers)
 //      Local=512 (8x4 SGs = 32Mx32N/SG, 64 acc GRFs, 256-GRF legal). Requires K % 32 == 0.
@@ -2052,17 +2810,7 @@ __kernel void xefitq_v4_gemm_f16_32x32_h128_epilogue(
 //
 // Grid: (ceil(N / 128), ceil(M / 32), 1), Local: (128, 1, 1). Requires K % 32 == 0.
 // ===========================================================================
-inline uint xf_rotl4_lane(uint v, const int lane) {
-    // 4-bit cyclic left-rotate pull permutation: v_out[l] = v_in[((l & 7) << 1) | ((l >> 3) & 1)]
-    // 3 constant-distance xor-shuffles -> ZERO a0 indirect register addressing on Xe2.
-    const uint p1 = sub_group_shuffle_xor(v, 3);
-    v = (((lane ^ (lane >> 1)) & 1) != 0) ? p1 : v;
-    const uint p2 = sub_group_shuffle_xor(v, 6);
-    v = ((((lane >> 1) ^ (lane >> 2)) & 1) != 0) ? p2 : v;
-    const uint p3 = sub_group_shuffle_xor(v, 12);
-    v = ((((lane >> 2) ^ (lane >> 3)) & 1) != 0) ? p3 : v;
-    return v;
-}
+// xf_rotl4_lane is defined in Section (B) above.
 
 inline int4 xf_unpack_k4_raw(
     const uint2 raw,
