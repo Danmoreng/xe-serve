@@ -8408,6 +8408,60 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         [] {});
 }
 
+static int run_muse_glimmer_eval_prefill_logits(xe2::MuseGlimmerPipeline& pipe,
+                                                const std::string& in_path,
+                                                const std::string& out_path,
+                                                int prefill_chunk) {
+    std::ifstream ifs(in_path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open --eval-prefill-logits input: " + in_path);
+    int32_t hdr[2] = {0, 0};
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    const int S = hdr[0], L = hdr[1];
+    if (S <= 0 || L <= 0) throw std::runtime_error("--eval-prefill-logits invalid shape");
+    if (L > pipe.max_seq_len()) {
+        throw std::runtime_error("--eval-prefill-logits sequence length " + std::to_string(L) +
+                                 " exceeds max_seq " + std::to_string(pipe.max_seq_len()));
+    }
+    std::vector<int32_t> ids((size_t)S * (size_t)L);
+    ifs.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(ids.size() * sizeof(int32_t)));
+    if (!ifs) throw std::runtime_error("--eval-prefill-logits truncated input");
+    const int V = pipe.config().vocab_size;
+    const int max_ch = xe2::MuseGlimmerModel::kMaxVerify;
+    const int req_ch = (prefill_chunk > 0) ? prefill_chunk : max_ch;
+    const int eff_chunk = std::min(req_ch, max_ch);
+    if (req_ch > max_ch) {
+        std::printf("[eval-prefill-logits] muse_glimmer clamping chunk %d -> %d (MuseGlimmerModel::kMaxVerify)\n",
+                    req_ch, eff_chunk);
+    }
+    std::ofstream ofs(out_path, std::ios::binary);
+    if (!ofs) throw std::runtime_error("Cannot open --eval-prefill-logits output: " + out_path);
+    int32_t ohdr[3] = {S, L, V};
+    ofs.write(reinterpret_cast<const char*>(ohdr), sizeof(ohdr));
+
+    std::vector<int32_t> chunk_toks;
+    chunk_toks.reserve((size_t)eff_chunk);
+    std::vector<float> lg_f32;
+    std::vector<uint16_t> lg_f16((size_t)eff_chunk * (size_t)V);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < S; ++s) {
+        pipe.reset_kv();
+        const int* seq = ids.data() + (size_t)s * (size_t)L;
+        for (int p0 = 0; p0 < L; p0 += eff_chunk) {
+            const int ch = std::min(eff_chunk, L - p0);
+            chunk_toks.assign(seq + p0, seq + p0 + ch);
+            (void)pipe.forward(chunk_toks, p0, &lg_f32, /*all_logits=*/true, /*skip_logits=*/false);
+            eval_write_f16_rows(ofs, lg_f32.data(), lg_f16, (size_t)ch * (size_t)V);
+            if (!ofs) throw std::runtime_error("--eval-prefill-logits write failed: " + out_path);
+        }
+    }
+    ofs.flush();
+    if (!ofs) throw std::runtime_error("--eval-prefill-logits flush failed: " + out_path);
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[eval-prefill-logits] S=%d L=%d V=%d chunk=%d -> %s in %.2fs\n",
+                S, L, V, eff_chunk, out_path.c_str(), dt);
+    return 0;
+}
+
 using Glm5LineageCache = xe2::LineagePrefixCache<xe2::Glm5NextPipeline::PrefixSnap>;
 using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixSnap>;
 
@@ -10730,7 +10784,7 @@ static void print_usage() {
         "                                Requires --dflash for tap geometry; incompatible with serve/TP/PP/structured output.\n"
         "  --eval-seq-logits IN OUT     Write teacher-forced decode/verify row logits as [S,L,V] FP16.\n"
         "  --eval-prefill-logits IN OUT Write row logits scored after the real chunked prefill path as [S,L,V] FP16\n"
-        "                                (single-GPU Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense; unsupported shapes fail closed).\n"
+        "                                (single-GPU Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense, Muse Glimmer; unsupported shapes fail closed).\n"
         "  --eval-prefill-split P       With --eval-seq-logits: prefill [0,P), score [P,L) as [S,L-P,V] FP16.\n"
         "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
         "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
@@ -12658,12 +12712,12 @@ static int run_main(int argc, char** original_argv) {
     }
     const bool gemma4_type = (model_type == "gemma4" || model_type == "gemma4_text");
     const bool eval_seq_supported = qwen4_moe_type || qwen3_hybrid_type || gemma4_type;
-    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type;
+    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type || muse_glimmer_type;
     if (!eval_seq_in.empty() && !eval_seq_supported) {
         throw std::runtime_error("Fail-closed: --eval-seq-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, and Gemma-4 only (got model_type=" + model_type + ")");
     }
     if (!eval_prefill_in.empty() && !eval_prefill_supported) {
-        throw std::runtime_error("Fail-closed: --eval-prefill-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, and Llama/Qwen3 dense only (got model_type=" + model_type + ")");
+        throw std::runtime_error("Fail-closed: --eval-prefill-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense, and Muse Glimmer only (got model_type=" + model_type + ")");
     }
     if (want_dflash && qwen3_hybrid_type) {
         if (!dflash2_dir.empty()) {
@@ -14032,6 +14086,12 @@ static int run_main(int argc, char** original_argv) {
         xe2::MuseGlimmerPipeline pipe(model_dir, po);
         const int eff_dflash_k = pipe.has_dflash() ? std::min(dflash_k, pipe.dflash_max_k()) : 0;
         std::printf("[muse_glimmer] %s | dflash_k=%d\n", pipe.describe().c_str(), eff_dflash_k);
+        if (!eval_prefill_in.empty()) {
+            if (!vision_path.empty() || want_vision || !cli_image_paths.empty()) {
+                throw std::runtime_error("Fail-closed: --eval-prefill-logits on muse_glimmer is text-only (omit --vision/--image)");
+            }
+            return run_muse_glimmer_eval_prefill_logits(pipe, eval_prefill_in, eval_prefill_out, prefill_chunk);
+        }
         if (!vision_path.empty()) {
             throw std::runtime_error("Fail-closed: muse_glimmer loads embedded vision weights from --model; separate --vision <path> is not supported");
         }
