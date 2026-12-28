@@ -78,7 +78,7 @@ public:
         }
         if (best == lru_.end() || best_len == 0) return 0;
         try {
-            engine_.restore_slot_prefix(slot, best->snap);
+            engine_.restore_slot_prefix(slot, *best->snap);
         } catch (...) {
             // A corrupt snapshot must never fail the request: drop it and fall back to a miss.
             cur_bytes_ -= best->bytes;
@@ -124,7 +124,7 @@ public:
         e.tokens = tokens;
         e.hash = hash;
         e.n_tokens = n_tokens;
-        e.snap = std::move(snap);
+        e.snap = std::make_shared<Ink2SlotPrefix>(std::move(snap));
         e.bytes = entry_bytes;
         e.lru = ++lru_tick_;
         cur_bytes_ += e.bytes;
@@ -146,7 +146,7 @@ public:
 
     struct RamSnap {
         std::vector<int32_t> tokens;
-        Ink2SlotPrefix snap;
+        std::shared_ptr<const Ink2SlotPrefix> snap;
         size_t bytes = 0;
     };
 
@@ -174,7 +174,7 @@ public:
         e.tokens = std::move(tokens);
         e.hash = ink2_prefix_hash(e.tokens, e.tokens.size());
         e.n_tokens = e.tokens.size();
-        e.snap = std::move(snap);
+        e.snap = std::make_shared<Ink2SlotPrefix>(std::move(snap));
         e.bytes = entry_bytes;
         e.lru = ++lru_tick_;
         cur_bytes_ += e.bytes;
@@ -211,7 +211,7 @@ private:
         std::vector<int32_t> tokens;
         uint64_t hash = 0;
         int n_tokens = 0;
-        Ink2SlotPrefix snap;
+        std::shared_ptr<const Ink2SlotPrefix> snap;
         size_t bytes = 0;
         uint64_t lru = 0;
     };

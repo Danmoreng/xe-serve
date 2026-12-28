@@ -223,6 +223,63 @@ static void test_quota_keeps_longer_prefix() {
     CHECK(!store.has_persisted_key(store.make_key(short_tok)));
 }
 
+static void test_persist_stream_lazy_dedup_and_quota() {
+    TempDir td("lazy_stream");
+    NvmeHostBlobConfig cfg;
+    cfg.dir = td.str();
+    cfg.family = kXeb1FamilyLlama;
+    cfg.identity_hash = 0x4545;
+    std::vector<int32_t> long_tok(64, 1);
+    std::vector<uint8_t> long_pay(64 * 1024, 7);
+    std::vector<int32_t> short_tok(8, 2);
+    {
+        NvmeHostBlobStore probe(cfg);
+        CHECK(probe.persist(long_tok, long_pay));
+        cfg.max_bytes = probe.stats().cur_disk_bytes + 4096;
+    }
+    TempDir td2("lazy_stream2");
+    cfg.dir = td2.str();
+    NvmeHostBlobStore store(cfg);
+
+    int write_calls = 0;
+    auto make_writer = [&](uint8_t fill) {
+        return [&, fill](uint8_t* dst, size_t cap) {
+            ++write_calls;
+            std::memset(dst, fill, cap);
+            return true;
+        };
+    };
+
+    // First persist invokes writer once.
+    CHECK(store.persist_stream(long_tok, long_pay.size(), make_writer(7)));
+    CHECK(write_calls == 1);
+    const uint64_t disk_after_long = store.stats().cur_disk_bytes;
+
+    // Duplicate key skips before invoking writer.
+    CHECK(store.persist_stream(long_tok, long_pay.size(), make_writer(9)));
+    CHECK(write_calls == 1);
+    CHECK(store.stats().skipped_dedup >= 1);
+
+    // Quota-rejected shorter entry must NOT invoke writer.
+    CHECK(!store.persist_stream(short_tok, long_pay.size(), make_writer(8)));
+    CHECK(write_calls == 1);
+
+    // Oversized entry (> max_bytes) must NOT invoke writer.
+    CHECK(!store.persist_stream(short_tok, cfg.max_bytes + 8192, make_writer(8)));
+    CHECK(write_calls == 1);
+
+    // Simulated writer failure on a longer candidate must release reservation and clean tmp.
+    std::vector<int32_t> longer_tok(128, 3);
+    int fail_calls = 0;
+    CHECK(!store.persist_stream(longer_tok, 8192, [&](uint8_t*, size_t) {
+        ++fail_calls;
+        return false;
+    }));
+    CHECK(fail_calls == 1);
+    CHECK(store.stats().cur_disk_bytes <= disk_after_long);
+    CHECK(!store.has_persisted_key(store.make_key(longer_tok)));
+}
+
 static void test_sigkill_tmp_ignored() {
     TempDir td("kill");
     NvmeHostBlobConfig cfg;
@@ -294,8 +351,20 @@ static void test_restart_bench() {
         HostNvmeIdlePersister persister(
             store, NvmeIdlePersistOptions{true, 10},
             [&] {
-                std::vector<std::pair<std::vector<int32_t>, std::vector<uint8_t>>> out;
-                for (auto& it : items) out.emplace_back(it.tok, it.pay);
+                std::vector<HostNvmePersistItem> out;
+                out.reserve(items.size());
+                for (auto& it : items) {
+                    HostNvmePersistItem item;
+                    item.tokens = it.tok;
+                    item.payload_bytes = it.pay.size();
+                    const auto* pay_ptr = &it.pay;
+                    item.write_payload = [pay_ptr](uint8_t* dst, size_t cap) {
+                        if (cap != pay_ptr->size()) return false;
+                        if (!pay_ptr->empty()) std::memcpy(dst, pay_ptr->data(), cap);
+                        return true;
+                    };
+                    out.push_back(std::move(item));
+                }
                 return out;
             },
             activity);
@@ -354,6 +423,7 @@ int main() {
     test_llama_roundtrip();
     test_inkling2_roundtrip();
     test_quota_keeps_longer_prefix();
+    test_persist_stream_lazy_dedup_and_quota();
     test_sigkill_tmp_ignored();
     test_restart_bench();
     std::printf("%s: %d passed, %d failed\n", g_fail ? "FAIL" : "OK", g_pass, g_fail);

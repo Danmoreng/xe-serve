@@ -319,6 +319,36 @@ static void test_preemption_and_idle_resume() {
     persister.stop();
 }
 
+static void test_idle_worker_does_not_spin() {
+    TempDir td("nospin");
+    constexpr size_t kHostRam = 64ULL << 30;
+    auto cfg = make_cfg(td, 64ULL << 20, "nospin");
+    auto store = std::make_shared<NvmePrefixStore>(cfg);
+    Q4PrefixCache cache(true, 64, kHostRam);
+    cache.attach_tier3(store);
+    CHECK(cache.put(make_entry(make_tokens(7500, 128), 45)));
+    CHECK(cache.put(make_entry(make_tokens(7800, 128), 46)));
+
+    NvmeIdlePersistOptions opt;
+    opt.enabled = true;
+    opt.idle_ms = 25;
+    NvmeIdlePersister persister(cache, *store, opt);
+    persister.start();
+    CHECK(wait_until([&] { return persister.stats().idle_persisted == 2; }, 2000));
+    // Give the worker one short beat to finish updating last_clean_keys_ and enter idle sleep.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const uint64_t passes_1 = persister.pass_count();
+    const uint64_t dedup_1 = persister.stats().idle_skipped_dedup;
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    CHECK(persister.pass_count() == passes_1);
+    CHECK(persister.stats().idle_skipped_dedup == dedup_1);
+
+    // A new entry inserted while idle is still discovered by the bounded periodic recheck.
+    CHECK(cache.put(make_entry(make_tokens(7950, 128), 47)));
+    CHECK(wait_until([&] { return persister.stats().idle_persisted == 3; }, 2000));
+    persister.stop();
+}
+
 static void test_crash_truncated_tmp_ignored() {
     TempDir td("crash");
     auto cfg = make_cfg(td, 64ULL << 20, "crash");
@@ -482,6 +512,7 @@ int main() {
     SECTION("Dedup across idle cycles and later RAM eviction", test_dedup_idle_and_eviction);
     SECTION("Idle persist reuses the NVMe byte cap", test_budget_enforcement);
     SECTION("Active request pauses idle writes; idle resumes after", test_preemption_and_idle_resume);
+    SECTION("Idle worker sleeps without spinning once clean", test_idle_worker_does_not_spin);
     SECTION("Truncated temp file is cleaned without harming valid entries", test_crash_truncated_tmp_ignored);
     SECTION("Concurrent capture/lookup/shutdown stays consistent", test_concurrency_and_shutdown);
     SECTION("Qwen4 idle persist restart bench", test_qwen4_restart_bench);

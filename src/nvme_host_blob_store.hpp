@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -168,7 +169,18 @@ public:
     }
 
     bool persist(const std::vector<int32_t>& tokens, const std::vector<uint8_t>& payload) {
-        if (tokens.empty()) return false;
+        return persist_stream(tokens, payload.size(), [&](uint8_t* dst, size_t cap) {
+            if (cap != payload.size()) return false;
+            if (!payload.empty()) std::memcpy(dst, payload.data(), payload.size());
+            return true;
+        });
+    }
+
+    // Direct-write persist: checks dedup, max_bytes, and quota BEFORE invoking `write_payload`,
+    // then serializes straight into one page-aligned I/O buffer (zero intermediate copy).
+    bool persist_stream(const std::vector<int32_t>& tokens, uint64_t raw_payload_bytes,
+                        const std::function<bool(uint8_t* dst, size_t cap)>& write_payload) {
+        if (tokens.empty() || !write_payload) return false;
         const std::string key = make_key(tokens);
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -179,7 +191,7 @@ public:
                 return true;
             }
         }
-        return write_blob(key, tokens, payload);
+        return write_blob_stream(key, tokens, raw_payload_bytes, write_payload);
     }
 
     std::shared_ptr<NvmeHostBlob> load_key(const std::string& key) {
@@ -314,6 +326,14 @@ private:
 
     void evict_locked(uint64_t bytes_needed, uint32_t incoming_tokens) {
         if (bytes_needed > cfg_.max_bytes) return;
+        if (incoming_tokens > 0 && cur_disk_bytes_ > cfg_.max_bytes - bytes_needed) {
+            uint64_t evictable = 0;
+            for (const auto& [_, ie] : index_) {
+                if (ie.token_count <= incoming_tokens) evictable += ie.disk_bytes;
+            }
+            const uint64_t pinned = (cur_disk_bytes_ >= evictable) ? (cur_disk_bytes_ - evictable) : 0;
+            if (pinned > cfg_.max_bytes - bytes_needed) return;
+        }
         while (cur_disk_bytes_ > cfg_.max_bytes - bytes_needed) {
             std::vector<nvme_io::QuotaCandidate> cands;
             std::vector<std::string> keys;
@@ -405,10 +425,11 @@ private:
         return true;
     }
 
-    bool write_blob(const std::string& key, const std::vector<int32_t>& tokens,
-                    const std::vector<uint8_t>& payload) {
+    bool write_blob_stream(const std::string& key, const std::vector<int32_t>& tokens,
+                           uint64_t raw_payload_bytes,
+                           const std::function<bool(uint8_t* dst, size_t cap)>& write_payload) {
         const uint64_t tokens_bytes = tokens.size() * sizeof(int32_t);
-        const uint64_t payload_bytes = 8 + tokens_bytes + payload.size();
+        const uint64_t payload_bytes = 8 + tokens_bytes + raw_payload_bytes;
         const uint64_t disk_bytes = nvme_io::align_up(4096 + payload_bytes);
         if (disk_bytes > cfg_.max_bytes) return false;
 
@@ -423,7 +444,7 @@ private:
                 return true;
             }
             evict_locked(disk_bytes, static_cast<uint32_t>(tokens.size()));
-            if (cur_disk_bytes_ + disk_bytes > cfg_.max_bytes) return false;
+            if (cur_disk_bytes_ > cfg_.max_bytes - disk_bytes) return false;
             cur_disk_bytes_ += disk_bytes; // reserve so concurrent persists cannot overshoot the quota
         }
 
@@ -432,21 +453,43 @@ private:
                                      "." + std::to_string(seq);
         const std::string final_path = cfg_.dir + "/" + key + ".xeb1";
 
-        bool used_direct = false;
-        int fd = nvme_io::open_write_excl(tmp_path, used_direct);
-        if (fd < 0) return false;
+        struct WriteGuard {
+            NvmeHostBlobStore* self;
+            uint64_t reserved;
+            const std::string* tmp;
+            int fd = -1;
+            bool created = false;
+            bool committed = false;
+            ~WriteGuard() {
+                if (fd >= 0) ::close(fd);
+                if (!committed) {
+                    if (created && tmp) ::unlink(tmp->c_str());
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    self->cur_disk_bytes_ = (self->cur_disk_bytes_ >= reserved)
+                                                ? self->cur_disk_bytes_ - reserved
+                                                : 0;
+                }
+            }
+        } guard{this, disk_bytes, &tmp_path};
 
-        // Assemble the aligned payload once; CRC walks those bytes a single time.
+        bool used_direct = false;
+        guard.fd = nvme_io::open_write_excl(tmp_path, used_direct);
+        if (guard.fd < 0) return false;
+        guard.created = true;
+
+        // Assemble the aligned payload directly into one page-aligned buffer; CRC walks those bytes once.
         const uint64_t disk_payload = disk_bytes - 4096;
         nvme_io::AlignedBuf body(static_cast<size_t>(disk_payload));
-        std::memset(body.ptr, 0, body.cap);
         uint8_t* dst = body.ptr;
         const uint64_t tok_n = tokens_bytes;
         std::memcpy(dst, &tok_n, 8);
         dst += 8;
         if (tokens_bytes) std::memcpy(dst, tokens.data(), static_cast<size_t>(tokens_bytes));
         dst += tokens_bytes;
-        if (!payload.empty()) std::memcpy(dst, payload.data(), payload.size());
+        if (!write_payload(dst, static_cast<size_t>(raw_payload_bytes))) return false;
+        if (disk_payload > payload_bytes) {
+            std::memset(body.ptr + payload_bytes, 0, static_cast<size_t>(disk_payload - payload_bytes));
+        }
         uint32_t payload_crc = 0;
         for (uint64_t off = 0; off < payload_bytes;) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(nvme_io::kChunk, payload_bytes - off));
@@ -476,25 +519,17 @@ private:
         nvme_io::AlignedBuf hdr_page(4096);
         std::memcpy(hdr_page.ptr, &hdr, sizeof(hdr));
         int werr = 0;
-        bool ok = nvme_io::write_all(fd, hdr_page.ptr, 4096, werr) &&
-                  nvme_io::parallel_pwrite_fd(fd, body.ptr, disk_payload, 4096, werr);
-        if (ok && cfg_.fsync_writes) ok = ::fsync(fd) == 0;
-        if (ok && !used_direct) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-        ::close(fd);
-        auto release_reserve = [&] {
-            std::lock_guard<std::mutex> lk(mu_);
-            cur_disk_bytes_ = (cur_disk_bytes_ >= disk_bytes) ? cur_disk_bytes_ - disk_bytes : 0;
-        };
-        if (!ok) {
-            ::unlink(tmp_path.c_str());
-            release_reserve();
-            return false;
-        }
+        bool ok = nvme_io::write_all(guard.fd, hdr_page.ptr, 4096, werr) &&
+                  nvme_io::parallel_pwrite_fd(guard.fd, body.ptr, disk_payload, 4096, werr);
+        if (ok && cfg_.fsync_writes) ok = ::fsync(guard.fd) == 0;
+        if (ok && !used_direct) (void)::posix_fadvise(guard.fd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(guard.fd);
+        guard.fd = -1;
+        if (!ok) return false;
         if (::renameat2(AT_FDCWD, tmp_path.c_str(), AT_FDCWD, final_path.c_str(), RENAME_NOREPLACE) != 0) {
-            ::unlink(tmp_path.c_str());
-            release_reserve();
             return false;
         }
+        guard.committed = true;
 
         std::lock_guard<std::mutex> lk(mu_);
         IndexEntry ie;

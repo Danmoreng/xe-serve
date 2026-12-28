@@ -21,6 +21,9 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 namespace xe2 {
 namespace nvme_io {
@@ -35,32 +38,63 @@ inline uint64_t align_up(uint64_t n) {
 }
 
 struct AlignedBuf {
+    static constexpr size_t kMmapThreshold = 256ULL << 10;
     uint8_t* ptr = nullptr;
     size_t cap = 0;
+    bool mapped = false;
     AlignedBuf() = default;
     explicit AlignedBuf(size_t n) { alloc(n); }
-    ~AlignedBuf() { std::free(ptr); }
+    ~AlignedBuf() { reset(); }
     AlignedBuf(const AlignedBuf&) = delete;
     AlignedBuf& operator=(const AlignedBuf&) = delete;
-    AlignedBuf(AlignedBuf&& o) noexcept : ptr(o.ptr), cap(o.cap) {
+    AlignedBuf(AlignedBuf&& o) noexcept : ptr(o.ptr), cap(o.cap), mapped(o.mapped) {
         o.ptr = nullptr;
         o.cap = 0;
+        o.mapped = false;
     }
     AlignedBuf& operator=(AlignedBuf&& o) noexcept {
         if (this != &o) {
-            std::free(ptr);
+            reset();
             ptr = o.ptr;
             cap = o.cap;
+            mapped = o.mapped;
             o.ptr = nullptr;
             o.cap = 0;
+            o.mapped = false;
         }
         return *this;
     }
+    void reset() noexcept {
+        if (ptr) {
+#if !defined(_WIN32)
+            if (mapped) ::munmap(ptr, cap);
+            else std::free(ptr);
+#else
+            std::free(ptr);
+#endif
+        }
+        ptr = nullptr;
+        cap = 0;
+        mapped = false;
+    }
     void alloc(size_t n) {
-        std::free(ptr);
-        cap = static_cast<size_t>(align_up(n == 0 ? kAlign : n));
-        ptr = static_cast<uint8_t*>(std::aligned_alloc(kAlign, cap));
-        if (!ptr) throw std::bad_alloc();
+        reset();
+        const size_t bytes = static_cast<size_t>(align_up(n == 0 ? kAlign : n));
+#if !defined(_WIN32)
+        if (bytes >= kMmapThreshold) {
+            void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) throw std::bad_alloc();
+            ptr = static_cast<uint8_t*>(p);
+            cap = bytes;
+            mapped = true;
+            return;
+        }
+#endif
+        void* p = std::aligned_alloc(kAlign, bytes);
+        if (!p) throw std::bad_alloc();
+        ptr = static_cast<uint8_t*>(p);
+        cap = bytes;
+        mapped = false;
     }
 };
 
