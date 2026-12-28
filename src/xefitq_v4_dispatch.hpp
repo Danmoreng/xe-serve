@@ -143,10 +143,8 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_gemm_s8s8_32x32 = nullptr, k_gemm_s8s8_128x128 = nullptr, k_gemm_f16_32x32 = nullptr, k_direct_reg_m32_k4 = nullptr;
 
     // Optional single-pass batch/spec-verify XMX + fused H_128_out (128-GRF, 0 B spill).
-    ze_kernel_handle_t k_batch_m16_k2 = nullptr, k_batch_m16_k3 = nullptr, k_batch_m16_k4 = nullptr;
-    ze_kernel_handle_t k_batch_m16_even_le48 = nullptr, k_batch_m16_even_gt48 = nullptr, k_batch_m16_generic = nullptr;
-    ze_kernel_handle_t k_batch_m32_k2 = nullptr, k_batch_m32_k3 = nullptr, k_batch_m32_k4 = nullptr;
-    ze_kernel_handle_t k_batch_m32_even_le48 = nullptr, k_batch_m32_even_gt48 = nullptr, k_batch_m32_generic = nullptr;
+    // Modes: 0=k2, 1=k2p5, 2=k3, 3=k3p5, 4=k3p75, 5=k4, 6=k4p5, 7=k5, 8=even_le48, 9=even_gt48, 10=generic
+    ze_kernel_handle_t k_batch_m16[11] = {}, k_batch_m32[11] = {}, k_batch_splitk_epi = nullptr;
 
     // Optional GPU-driven zero-sync grouped MoE (128-GRF, 0 B spill on bmg_g21 & bmg_g31).
     ze_kernel_handle_t k_moe_grouped_m1_gateup_silu = nullptr, k_moe_grouped_m1_down = nullptr;
@@ -224,14 +222,15 @@ struct XeFitqV4Kernels {
 
         try {
             mod_batch_xmx = l0.load_module(kernel_dir, "xefitq_v4_batch_xmx", kDecFlags);
-            k_batch_m16_k2 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_k2"); k_batch_m16_k3 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_k3");
-            k_batch_m16_k4 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_k4"); k_batch_m16_even_le48 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_even_le48");
-            k_batch_m16_even_gt48 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_even_gt48"); k_batch_m16_generic = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m16_generic");
-            k_batch_m32_k2 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_k2"); k_batch_m32_k3 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_k3");
-            k_batch_m32_k4 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_k4"); k_batch_m32_even_le48 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_even_le48");
-            k_batch_m32_even_gt48 = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_even_gt48"); k_batch_m32_generic = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_m32_generic");
+            static constexpr const char* kBM[11] = {"k2","k2p5","k3","k3p5","k3p75","k4","k4p5","k5","even_le48","even_gt48","generic"};
+            for (int i = 0; i < 11; ++i) {
+                k_batch_m16[i] = gk(mod_batch_xmx, (std::string("xefitq_v4_batch_xmx_m16_") + kBM[i]).c_str());
+                k_batch_m32[i] = gk(mod_batch_xmx, (std::string("xefitq_v4_batch_xmx_m32_") + kBM[i]).c_str());
+            }
+            k_batch_splitk_epi = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_splitk_epilogue");
         } catch (...) {
-            mod_batch_xmx = nullptr;
+            mod_batch_xmx = nullptr; k_batch_splitk_epi = nullptr;
+            for (int i = 0; i < 11; ++i) k_batch_m16[i] = k_batch_m32[i] = nullptr;
         }
 
         try {
@@ -602,34 +601,48 @@ inline void xefitq_v4_launch_prefill_fp16_exact(
 inline ze_kernel_handle_t xefitq_v4_select_batch_xmx_kernel(
     const XeFitqV4Kernels& k, int m_rows, const XeFitqV4Header& hdr) noexcept {
     if (hdr.state_bits != 16u || hdr.n16 < 24u || hdr.n16 > 80u) return nullptr;
-    const bool use_m32 = (m_rows > 16);
-    if (hdr.n16 == 32u) return use_m32 ? k.k_batch_m32_k2 : k.k_batch_m16_k2;
-    if (hdr.n16 == 48u) return use_m32 ? k.k_batch_m32_k3 : k.k_batch_m16_k3;
-    if (hdr.n16 == 64u) return use_m32 ? k.k_batch_m32_k4 : k.k_batch_m16_k4;
-    if ((hdr.n16 & 1u) == 0u) {
-        if (hdr.n16 <= 46u) return use_m32 ? k.k_batch_m32_even_le48 : k.k_batch_m16_even_le48;
-        return use_m32 ? k.k_batch_m32_even_gt48 : k.k_batch_m16_even_gt48;
+    const auto* arr = (m_rows > 16) ? k.k_batch_m32 : k.k_batch_m16;
+    const uint32_t m16 = static_cast<uint32_t>(hdr.mask16);
+    switch (hdr.n16) {
+        case 32u: return arr[0]; case 40u: return (m16 == 0xAAAAu) ? arr[1] : arr[8];
+        case 48u: return arr[2]; case 56u: return (m16 == 0xAAAAu) ? arr[3] : arr[9];
+        case 60u: return (m16 == 0xEEEEu) ? arr[4] : arr[9]; case 64u: return arr[5];
+        case 72u: return (m16 == 0xAAAAu) ? arr[6] : arr[9]; case 80u: return arr[7];
+        default:  return ((hdr.n16 & 1u) == 0u) ? ((hdr.n16 <= 46u) ? arr[8] : arr[9]) : arr[10];
     }
-    return use_m32 ? k.k_batch_m32_generic : k.k_batch_m16_generic;
 }
 
 inline bool xefitq_v4_launch_batch_xmx(
     L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
     const void* d_a_i8, const void* d_sx_f32, const void* d_res_bf16, void* d_y_bf16,
-    int m_rows, int ldc, int col_off, float w_scale) {
-    if (m_rows <= 0 || m_rows > 32) return false;
-    if (w.hdr.use_h128_out() && (w.hdr.n_pad & 127u) != 0u) return false;
+    int m_rows, int ldc, int col_off, float w_scale, void* d_partial = nullptr, size_t partial_cap_bytes = 0) {
+    if (m_rows <= 0 || m_rows > 32 || (w.hdr.use_h128_out() && (w.hdr.n_pad & 127u) != 0u)) return false;
     ze_kernel_handle_t bk = xefitq_v4_select_batch_xmx_kernel(k, m_rows, w.hdr);
     if (bk == nullptr) return false;
     const int n_tot = static_cast<int>(w.hdr.n_pad), n_out = static_cast<int>(w.hdr.n_out), k_dim = static_cast<int>(w.hdr.k_pad);
     const int n16 = static_cast<int>(w.hdr.n16), ka = static_cast<int>(w.hdr.n16 >> 4);
-    const uint32_t mask16 = static_cast<uint32_t>(w.hdr.mask16);
+    const uint32_t mask16 = static_cast<uint32_t>(w.hdr.mask16), gx = static_cast<uint32_t>((n_tot + 127) / 128);
     const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0, has_res = (d_res_bf16 != nullptr) ? 1 : 0;
-    const int tile_m = (m_rows > 16) ? 32 : 16;
-    const uint32_t gx = static_cast<uint32_t>((n_tot + 127) / 128), gy = static_cast<uint32_t>((m_rows + tile_m - 1) / tile_m);
-    l0.launch(bk, gx, gy, 1u, 512u, 1u, 1u,
-              d_a_i8, d_sx_f32, w.d_payload, w.d_svh_f16, d_res_bf16, d_y_bf16,
-              m_rows, n_tot, k_dim, ldc, col_off, n_out, n16, ka, mask16, w_scale, apply_h128, has_res);
+    const uint32_t gy = static_cast<uint32_t>((m_rows + ((m_rows > 16) ? 31 : 15)) / ((m_rows > 16) ? 32 : 16));
+    int k_splits = 1;
+    if (k.k_batch_splitk_epi && d_partial && k_dim >= 512) {
+        const int slots = std::max(1, k.xe_cores * 2), bwgs = static_cast<int>(gx * gy), kp = k_dim >> 5;
+        const size_t rbytes = static_cast<size_t>((m_rows + 15) & ~15) * static_cast<size_t>(n_tot) * 4u;
+        const int max_s = std::min({12, kp / ((bwgs * 2 <= slots) ? 8 : (bwgs < slots ? 48 : 16)), rbytes ? static_cast<int>(std::min<size_t>(partial_cap_bytes, 6u << 20) / rbytes) : 0});
+        auto eff = [&](int g) { return static_cast<float>(g) / static_cast<float>(((g + slots - 1) / slots) * slots); };
+        float best = eff(bwgs), thresh = best + 0.05f;
+        for (int s = 2; (thresh < 0.99f) && s <= max_s; ++s) {
+            const float e = eff(bwgs * s) - 0.008f * static_cast<float>(s);
+            if (e > best && e > thresh) { best = e; k_splits = s; }
+        }
+    }
+    l0.launch(bk, gx, gy, static_cast<uint32_t>(k_splits), 512u, 1u, 1u,
+              d_a_i8, d_sx_f32, w.d_payload, w.d_svh_f16, d_res_bf16, d_y_bf16, d_partial,
+              m_rows, n_tot, k_dim, ldc, col_off, n_out, n16, ka, mask16, w_scale, apply_h128, has_res, k_splits);
+    if (k_splits > 1)
+        l0.launch(k.k_batch_splitk_epi, gx, static_cast<uint32_t>((m_rows + 15) / 16), 1u, 128u, 1u, 1u,
+                  d_partial, d_sx_f32, w.d_svh_f16, d_res_bf16, d_y_bf16,
+                  m_rows, n_tot, ldc, col_off, n_out, w_scale, apply_h128, has_res, k_splits);
     return true;
 }
 
@@ -670,7 +683,7 @@ inline void xefitq_v4_launch_prefill_linear(
     if ((route == XeFitqV4Route::DirectRegBatchXmx ||
          (route == XeFitqV4Route::VerifyXmxM2_16 && !env.no_batch_xmx)) &&
         xefitq_v4_launch_batch_xmx(l0, k, w, d_a_i8, d_sx_f32, d_res_bf16, d_y_bf16,
-                                   m_rows, ldc, col_off, w_scale)) {
+                                   m_rows, ldc, col_off, w_scale, d_strip_i8, strip_cap_bytes)) {
         return;
     }
 

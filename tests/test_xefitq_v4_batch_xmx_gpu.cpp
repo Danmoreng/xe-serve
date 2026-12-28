@@ -177,7 +177,7 @@ static void run_cpu_fp32_ref(
 static bool test_parity_case(
     L0Runtime& l0, const XeFitqV4Kernels& kern, uint64_t& rng,
     int M, int N, int K, uint32_t n16, int apply_h128, int has_res,
-    int n_out, int ldc, int col_off, bool check_cpu_ref) {
+    int n_out, int ldc, int col_off, bool check_cpu_ref, bool allow_splitk = false) {
     const size_t n_tiles = (static_cast<size_t>(N) * K) / 256u;
     const size_t payload_u16 = n_tiles * n16;
 
@@ -200,12 +200,13 @@ static bool test_parity_case(
     std::vector<uint16_t> h_y_ref(y_elems, kSentinel);
     std::vector<uint16_t> h_y_new(y_elems, kSentinel);
 
+    const size_t strip_bytes = std::max<size_t>(static_cast<size_t>(N) * K, 8ULL << 20);
     void* d_a = l0.alloc_device(h_a.size());
     void* d_sx = l0.alloc_device(h_sx.size() * 4);
     void* d_w = l0.alloc_device(h_w.size() * 2);
     void* d_svh = l0.alloc_device(h_svh.size() * 2);
     void* d_res = l0.alloc_device(h_res.size() * 2);
-    void* d_strip = l0.alloc_device(static_cast<size_t>(N) * K);
+    void* d_strip = l0.alloc_device(strip_bytes);
     void* d_y_ref = l0.alloc_device(y_elems * 2);
     void* d_y_new = l0.alloc_device(y_elems * 2);
 
@@ -247,11 +248,12 @@ static bool test_parity_case(
     l0.launch(kern.k_gemm_s8s8_32x32, rgx, rgy, 1u, 512u, 1u, 1u,
               d_a, d_sx, d_strip, d_svh, has_res ? d_res : nullptr, d_y_ref,
               M, N, K, 0, ldc, col_off, n_out, w_scale, apply_h128, has_res);
+    l0.barrier();
 
-    // 2. NEW single-pass batch_xmx
+    // 2. NEW single-pass / Split-K batch_xmx (reuses d_strip as L2-resident Split-K partial)
     const bool launched = xefitq_v4_launch_batch_xmx(
         l0, kern, w, d_a, d_sx, has_res ? d_res : nullptr, d_y_new,
-        M, ldc, col_off, w_scale);
+        M, ldc, col_off, w_scale, allow_splitk ? d_strip : nullptr, allow_splitk ? strip_bytes : 0u);
     l0.sync();
 
     l0.d2h(h_y_ref.data(), d_y_ref, y_elems * 2);
@@ -366,14 +368,21 @@ static double median(std::vector<double> v) {
 
 static void run_abba_bench(L0Runtime& l0, const XeFitqV4Kernels& kern) {
     std::printf("\n=== Interleaved A B B A Microbench (B70 GPU 1, cold L2 rotation, H_128_out=1) ===\n");
-    std::printf("%-11s %4s %3s | %10s %10s | %8s | %7s %7s | %8s\n",
-                "Shape(KxN)", "n16", "M", "2-pass us", "batch us", "speedup", "effGB/s", "TOPS", "W_MB");
-    std::printf("-----------------------------------------------------------------------------------------\n");
+    std::printf("%-13s %4s %3s | %10s %10s | %8s | %7s %6s %7s | %8s\n",
+                "Shape(KxN)", "n16", "M", "2-pass us", "batch us", "speedup", "effGB/s", "%MBU", "TOPS", "W_MB");
+    std::printf("--------------------------------------------------------------------------------------------------\n");
 
     struct Shape { int K; int N; };
-    const std::vector<Shape> shapes = {{2048, 7680}, {7680, 2048}, {4096, 14336}};
-    const std::vector<uint32_t> n16s = {32u, 48u, 64u, 72u};
-    const std::vector<int> ms = {2, 4, 8, 16, 32};
+    const std::vector<Shape> shapes = {
+        {6656, 6656},   // Muse-30B HxH
+        {6656, 19968},  // Muse-30B mlp.gate / mlp.up
+        {19968, 6656},  // Muse-30B mlp.down
+        {6656, 4096},   // Muse-30B q_proj / gate_proj
+        {2048, 8192},   // Qwen4-35B dense in_proj / q_proj
+        {4096, 2048},   // Qwen4-35B dense out_proj / o_proj
+    };
+    const std::vector<uint32_t> n16s = {40u, 48u, 60u, 64u, 72u, 80u};
+    const std::vector<int> ms = {4, 8, 16, 32};
 
     uint64_t rng = 0xC0FFEE12345678ULL;
     void* d_t0 = l0.alloc_device(8);
@@ -382,11 +391,12 @@ static void run_abba_bench(L0Runtime& l0, const XeFitqV4Kernels& kern) {
     const uint64_t ts_mask = l0.ts_mask_;
 
     // Allocate shared activation/output/strip buffers for largest shape.
-    const int maxK = 7680, maxN = 14336, maxM = 32;
+    const int maxK = 19968, maxN = 19968, maxM = 32;
+    const size_t strip_cap = 64ULL * 1024 * 1024;
     void* d_a = l0.alloc_device(static_cast<size_t>(maxM) * maxK);
     void* d_sx = l0.alloc_device(static_cast<size_t>(maxM) * 4);
     void* d_svh = l0.alloc_device(static_cast<size_t>(maxN) * 2);
-    void* d_strip = l0.alloc_device(static_cast<size_t>(maxN) * 4096); // max K for N=14336 is 4096
+    void* d_strip = l0.alloc_device(strip_cap);
     void* d_y = l0.alloc_device(static_cast<size_t>(maxM) * maxN * 2);
 
     std::vector<int8_t> h_a(static_cast<size_t>(maxM) * maxK, 3);
@@ -423,7 +433,7 @@ static void run_abba_bench(L0Runtime& l0, const XeFitqV4Kernels& kern) {
                 w.hdr.flags = kXeFitqV4FlagUseH128Out;
                 w.d_payload = d_w; w.d_svh_f16 = d_svh; w.g_scale = 0.73f;
                 const float w_scale = kXeFitqV4Scale3600 * 0.73f;
-                const int strip_n = xefitq_v4_strip_n_for_sku(N, K, kern.xe_cores, static_cast<size_t>(maxN) * 4096);
+                const int strip_n = xefitq_v4_strip_n_for_sku(N, K, kern.xe_cores, strip_cap);
                 l0.barrier();
                 zeCommandListAppendWriteGlobalTimestamp(l0.active_cl_, static_cast<uint64_t*>(d_t0), nullptr, 0, nullptr);
                 l0.barrier();
@@ -457,7 +467,7 @@ static void run_abba_bench(L0Runtime& l0, const XeFitqV4Kernels& kern) {
                 l0.barrier();
                 zeCommandListAppendWriteGlobalTimestamp(l0.active_cl_, static_cast<uint64_t*>(d_t0), nullptr, 0, nullptr);
                 l0.barrier();
-                xefitq_v4_launch_batch_xmx(l0, kern, w, d_a, d_sx, nullptr, d_y, M, N, 0, w_scale);
+                xefitq_v4_launch_batch_xmx(l0, kern, w, d_a, d_sx, nullptr, d_y, M, N, 0, w_scale, d_strip, strip_cap);
                 l0.barrier();
                 zeCommandListAppendWriteGlobalTimestamp(l0.active_cl_, static_cast<uint64_t*>(d_t1), nullptr, 0, nullptr);
                 l0.barrier();
@@ -485,9 +495,10 @@ static void run_abba_bench(L0Runtime& l0, const XeFitqV4Kernels& kern) {
                 const double med_new = median(t_new);
                 const double spd = med_old / std::max(1e-9, med_new);
                 const double gbps = (static_cast<double>(w_bytes) / 1e9) / (med_new * 1e-6);
+                const double mbu = 100.0 * gbps / 590.0;
                 const double tops = (2.0 * M * K * N / 1e12) / (med_new * 1e-6);
-                std::printf("%4dx%-5d %4u %3d | %10.1f %10.1f | %7.2fx | %7.1f %7.2f | %7.2f\n",
-                            K, N, n16, M, med_old, med_new, spd, gbps, tops,
+                std::printf("%5dx%-6d %4u %3d | %10.1f %10.1f | %7.2fx | %7.1f %5.1f%% %7.2f | %7.2f\n",
+                            K, N, n16, M, med_old, med_new, spd, gbps, mbu, tops,
                             static_cast<double>(w_bytes) / (1024.0 * 1024.0));
             }
             for (void* p : d_ws) l0.free_device(p);
@@ -512,11 +523,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Failed to load xefitq_v4 kernels from %s\n", kdir.c_str());
         return 1;
     }
-    if (!kern.mod_batch_xmx || !kern.k_batch_m16_k2 || !kern.k_batch_m32_generic) {
+    if (!kern.mod_batch_xmx || !kern.k_batch_m16[0] || !kern.k_batch_m32[10] || !kern.k_batch_splitk_epi) {
         std::fprintf(stderr, "Failed to load optional xefitq_v4_batch_xmx module from %s\n", kdir.c_str());
         return 1;
     }
-    std::printf("Loaded xefitq_v4_batch_xmx cleanly (xe_cores=%d)\n", kern.xe_cores);
+    std::printf("Loaded xefitq_v4_batch_xmx cleanly (xe_cores=%d, 23 kernels incl. splitk_epilogue)\n", kern.xe_cores);
 
     // Quick timer unit print
     ze_device_properties_t dp{};
@@ -529,20 +540,19 @@ int main(int argc, char** argv) {
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     int total = 0, passed = 0;
 
-    // 1. Full parity matrix vs 2-pass strip_s8 + gemm_s8s8_32x32_h128_epilogue
+    // 1. Full parity matrix vs 2-pass strip_s8 + gemm_s8s8_32x32_h128_epilogue (k_splits=1)
     const std::vector<int> test_ms = {2, 4, 8, 12, 16, 17, 24, 32};
-    const std::vector<uint32_t> test_n16s = {24u, 25u, 28u, 32u, 39u, 42u, 46u, 48u, 51u, 56u, 64u, 72u, 79u, 80u};
+    const std::vector<uint32_t> test_n16s = {24u, 25u, 28u, 32u, 39u, 40u, 42u, 46u, 48u, 51u, 56u, 60u, 64u, 68u, 72u, 79u, 80u};
     for (int M : test_ms) {
         for (uint32_t n16 : test_n16s) {
             for (int h128 : {0, 1}) {
                 for (int res : {0, 1}) {
                     ++total;
-                    // Aligned case
                     const bool check_cpu = (M == 8 || M == 24) && (res == 0) &&
                                            (n16 == 28u || n16 == 32u || n16 == 42u || n16 == 48u ||
                                             n16 == 56u || n16 == 64u || n16 == 72u || n16 == 79u);
                     if (test_parity_case(l0, kern, rng, M, 256, 256, n16, h128, res,
-                                         256, 256, 0, check_cpu)) {
+                                         256, 256, 0, check_cpu, false)) {
                         ++passed;
                     }
                 }
@@ -550,14 +560,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 2. Non-aligned n_out / ldc / col_off tail + 0xDEAD sentinel OOB checks
+    // 2. Non-aligned n_out / ldc / col_off tail + 0xDEAD sentinel OOB checks (both k_splits=1 and Split-K)
     for (int M : {2, 7, 16, 23, 32}) {
-        for (uint32_t n16 : {28u, 32u, 42u, 48u, 56u, 64u, 72u, 79u}) {
+        for (uint32_t n16 : {28u, 32u, 40u, 48u, 56u, 60u, 64u, 72u, 79u, 80u}) {
             for (int h128 : {0, 1}) {
                 for (int res : {0, 1}) {
                     ++total;
                     if (test_parity_case(l0, kern, rng, M, 512, 512, n16, h128, res,
-                                         437, 530, 13, (M == 7 && h128 == 1))) {
+                                         437, 530, 13, (M == 7 && h128 == 1), true)) {
                         ++passed;
                     }
                 }
@@ -565,13 +575,26 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. Verify apply_h128=0 with N not divisible by 128 (e.g. N=192, n_out=177)
-    for (int M : {4, 16, 24}) {
-        for (uint32_t n16 : {32u, 42u, 48u, 64u, 72u}) {
+    // 3. Verify apply_h128=0 with N not divisible by 128 (e.g. N=192, n_out=177) with Split-K
+    for (int M : {4, 16, 24, 32}) {
+        for (uint32_t n16 : {32u, 40u, 48u, 64u, 72u, 80u}) {
             ++total;
-            if (test_parity_case(l0, kern, rng, M, 192, 256, n16, 0, 1,
-                                 177, 211, 7, false)) {
+            if (test_parity_case(l0, kern, rng, M, 192, 1024, n16, 0, 1,
+                                 177, 211, 7, false, true)) {
                 ++passed;
+            }
+        }
+    }
+
+    // 4. Dedicated large-K Split-K parity (K=2048/4096, aligned fast-path 2D block write + H128 + direct)
+    for (int M : {4, 8, 16, 24, 32}) {
+        for (uint32_t n16 : {32u, 40u, 48u, 56u, 60u, 64u, 72u, 80u, 42u, 68u, 79u}) {
+            for (int h128 : {0, 1}) {
+                ++total;
+                if (test_parity_case(l0, kern, rng, M, 1024, 2048, n16, h128, 0,
+                                     1024, 1024, 0, false, true)) {
+                    ++passed;
+                }
             }
         }
     }
