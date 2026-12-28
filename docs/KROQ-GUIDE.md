@@ -100,14 +100,19 @@ python3 -m kroq.cli quantize \
 ### Step 2 — Collect Calibration Hessians & Quantize (`1×` or `2× B70`)
 
 1. **Calibration (`-cc 4096` on hybrid/sparse models):** collect 6-domain balanced activations (`wiki`, `code`, `math`, `stru`, `mult`, `chat`). Packed upper-triangular (`triu`) Hessian caching cuts Hessian disk usage by `~50%` and allows multi-rung reuse from a single pass.
-2. **Pre-heal + 2-sided Kronecker-Fisher + `1/8 bpw` Bresenham + `Lever F`:**
+2. **Pre-heal + 2-sided Kronecker-Fisher + `1/8 bpw` Bresenham + `Lever F` + Turbo Trellis (`beam_circ_k1024` / `beam_circ_k512`):**
+   - **Always use the Turbo circular-beam trellis solver:** **`beam_circ_k1024`** (`KROQ_TRELLIS_MODE=auto` / `KROQ_RUN_TRELLIS_MODE=5`) is **`6×–11×` faster AND `+0.08..+0.14 dB` higher SQNR** than brute-force `exact W=16` (`mode=3`) with `0 B` wire change; **`beam_circ_k512`** (`mode=6`) is **`10×–20×` faster** (`16,951 / 10,812 / 4,702 tiles/s` at `2/3/4 bpw` on Intel Arc Pro B70 OpenCL, `0` spills, `0-ULP`). Reserve `mode=-1` (`fp32_exact`) strictly for the 2-second startup self-test.
+   - Set `KROQ_CPU_FP64_LDL_MIN_K=12288` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` so wide matrices (`K >= 12288`, e.g. `Muse-30B` `mlp.down_proj` `K=19,968`) run FP64 OAS/Cholesky/LDL on CPU (`0 B` GPU VRAM, keeping `24 GB`-class GPUs under `~10 GiB` peak).
    - On `2×` GPUs, use LPT-balanced dual-GPU scheduling (`--devices 0,1`) with atomic per-layer resume checkpoints (`tmp -> os.replace`) so interrupted runs never lose completed layers.
    - Keep `candidate_selector` (DFlash-2 drafters) at `int8_g128`, never 4-bit.
    - On MoE models (`>= 64` experts), enable router-frequency-weighted DP-MCKP (never cross-expert shared mean/low-rank delta coding) and `4 KiB`-aligned raw expert slabs (`raw_payload % 4096 == 0`).
-3. **Post-heal + `+0 B` fold:** run forward-KL healing (`--heal-lr-scale 1e-3`) and fold the healed factors back into `svh` / `suh` / `g_scale` / norms with zero runtime overhead.
+3. **Optional Dual Forward-KL heal (`+0 B` folded — No-Heal vs Healed):**
+   - **No-Heal (fast / data-free or calib-only):** skips post-healing for the quickest turnaround. At **`>= 4.0 bpw`**, KroQ already delivers near-BF16 accuracy (e.g., data-free uniform `Qwen4-35B 4.0 bpw` statistically ties Hessian-calibrated `EXL3-4.17`).
+   - **With Dual Forward-KL heal (`--heal-lr-scale 1e-3`, recommended for publication & `<= 3.5 bpw`):** runs micro-batched per-layer post-heal plus short end-to-end forward-KL healing folded directly into FP16 `svh` / `suh` / `g_scale` / norms. Adds **`0` extra bytes and `0` runtime latency**, while cutting held-out KL by **`-10%` to `-25%`** and preventing long-generation drift and thinking-token bloat at `2.0–3.5 bpw`.
 
 ```bash
-# Full Turbo conversion (1x or 2x GPU, resumable):
+# Full Turbo conversion (1x or 2x GPU, beam_circ_k1024 default, resumable):
+KROQ_TRELLIS_MODE=auto KROQ_RUN_TRELLIS_MODE=5 KROQ_CPU_FP64_LDL_MIN_K=12288 \
 python3 -m kroq.cli quantize \
   --model ~/models/MyModel-BF16 \
   --out ~/models/MyModel-KroQ-3.5bpw \
