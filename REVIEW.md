@@ -43,6 +43,6 @@ Risk is a property of the change, never the author.
 - No kernel compile gate in CI -> trunk drifted to a `256 B` spill under release `ocloc 26.44` (`qwen3_gdn`, fixed by PR #542) -> added `Kernel 0-spill gate`.
 - First-time contributor CI silently stalled (`14` open PRs, oldest 10 days) -> added `ci-watchdog.yml` + `ci: approval needed` label.
 - Batched/TP/verify paths drifting from serial (~40/195 changelog fixes) -> added `--long-context` ladder in `tests/xe_exact_parity_harness.py` + `XS-PAR-01` gate.
-- `547` `try_get_kernel(` and `502` `getenv(` call sites in `src/` -> locked via `tests/test_ratchet.py`.
+- `547` `try_get_kernel(`, `502` `getenv(`, `57` `barrier(`, `14` `ZE_EVENT_POOL_FLAG_HOST_VISIBLE`, `4` `zeEventHostReset(`, and `7` `zeCommandQueueSynchronize(` sites in `src/` (+ `0` unguarded `double` in `kernels/*.cl`) -> locked via comment-stripped `tests/test_ratchet.py`.
 - Rebase churn (`59%` of external PRs), missing `CHANGELOG.md` (`27%` of `src/` PRs), missing tests (`17%`) -> flagged by `pr-triage.yml` sticky comment.
 - Bloated/contradictory agent docs (`AGENTS.md` ~8.3K tok/turn, stale pack/engine counts) -> slimmed `AGENTS.md` + rule-ID `skills/xe-serve-contracts/SKILL.md`.
