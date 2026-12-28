@@ -3336,6 +3336,10 @@ struct Qwen4Engine::XeFitqState {
     bool moe_resident = false;
     bool moe_all_resident = true;
     bool moe_has_slabs = false;
+    ze_kernel_handle_t k_pair_m1_k4 = nullptr;
+    ze_kernel_handle_t k_pair_m1_k3 = nullptr;
+    ze_kernel_handle_t k_triple_m1_k4 = nullptr;
+    ze_kernel_handle_t k_triple_m1_k3 = nullptr;
     std::unordered_map<const void*, std::vector<FusedPart>> linears;
 
     void release(L0Runtime& l0) noexcept {
@@ -3704,6 +3708,12 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
     xf->prefill_dtype = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
     xf->kernels.try_load(l0_, kernel_dir);
     xf->kernels.require_loaded("Qwen4Engine::init_xefitq");
+    if (xf->kernels.mod_decode != nullptr) {
+        xf->k_pair_m1_k4 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
+        xf->k_pair_m1_k3 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
+        xf->k_triple_m1_k4 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
+        xf->k_triple_m1_k3 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
+    }
 
     const int max_k = std::max({cfg_.hidden_size, cfg_.qsa_q_dim(), cfg_.gdn_v_dim(),
                                 cfg_.shared_expert_intermediate_size, cfg_.moe_intermediate_size, 128});
@@ -3830,6 +3840,78 @@ static bool qwen4_xefitq_moe_graph_ok(const Qwen4Engine::XeFitqState* xf, int M)
     return !disabled && M >= 1 && M <= qwen4_xefitq_moe_grouped_max_m() && xf->moe_all_resident && xf->kernels.has_moe_grouped();
 }
 
+static bool qwen4_xefitq_m1_part_fuse_ok(const XeFitqV4Linear& w) noexcept {
+    return w.valid() && w.hdr.state_bits == 16u &&
+           (w.hdr.n16 == 64u || w.hdr.n16 == 48u) &&
+           (w.hdr.n_pad & 127u) == 0u && (w.hdr.k_pad & 127u) == 0u &&
+           w.hdr.n_out == w.hdr.n_pad;
+}
+
+static ze_kernel_handle_t qwen4_xefitq_m1_pair_kernel(const Qwen4Engine::XeFitqState& xf,
+                                                     const XeFitqV4Linear& a,
+                                                     const XeFitqV4Linear& b) noexcept {
+    if (!qwen4_xefitq_m1_part_fuse_ok(a) || !qwen4_xefitq_m1_part_fuse_ok(b)) return nullptr;
+    if (a.hdr.n16 != b.hdr.n16 || a.hdr.k_pad != b.hdr.k_pad || a.h_in != b.h_in || a.h_out != b.h_out) {
+        return nullptr;
+    }
+    return (a.hdr.n16 == 64u) ? xf.k_pair_m1_k4 : xf.k_pair_m1_k3;
+}
+
+static ze_kernel_handle_t qwen4_xefitq_m1_triple_kernel(const Qwen4Engine::XeFitqState& xf,
+                                                       const XeFitqV4Linear& a,
+                                                       const XeFitqV4Linear& b,
+                                                       const XeFitqV4Linear& c) noexcept {
+    if (!qwen4_xefitq_m1_part_fuse_ok(a) || !qwen4_xefitq_m1_part_fuse_ok(b) ||
+        !qwen4_xefitq_m1_part_fuse_ok(c)) {
+        return nullptr;
+    }
+    if (a.hdr.n16 != b.hdr.n16 || a.hdr.n16 != c.hdr.n16 ||
+        a.hdr.k_pad != b.hdr.k_pad || a.hdr.k_pad != c.hdr.k_pad ||
+        a.h_in != b.h_in || a.h_in != c.h_in ||
+        a.h_out != b.h_out || a.h_out != c.h_out) {
+        return nullptr;
+    }
+    return (a.hdr.n16 == 64u) ? xf.k_triple_m1_k4 : xf.k_triple_m1_k3;
+}
+
+static int qwen4_xefitq_h_in_mode(const XeFitqV4Linear& w) noexcept {
+    return (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+}
+
+static int qwen4_xefitq_h_out_mode(const XeFitqV4Linear& w) noexcept {
+    return (w.h_out == XeFitqV4HMode::H16) ? 1 : (w.h_out == XeFitqV4HMode::H128 ? 2 : 0);
+}
+
+static int qwen4_xefitq_m1_part_ksplits(const Qwen4Engine::XeFitqState& xf, const XeFitqV4Linear& w) noexcept {
+    return xefitq_v4_choose_m1_ksplits(xf.kernels, w, (int)w.hdr.n_pad, (int)w.hdr.k_pad,
+                                       xf.d_strip, xf.d_strip_bytes);
+}
+
+static float* qwen4_xefitq_m1_partial_slice(void* base, size_t cap, size_t& off,
+                                            int n_pad, int k_splits) noexcept {
+    if (k_splits <= 1) return nullptr;
+    const size_t need = (size_t)n_pad * (size_t)k_splits * sizeof(float);
+    if (base == nullptr || off + need > cap) return reinterpret_cast<float*>(static_cast<uintptr_t>(1));
+    float* p = reinterpret_cast<float*>(static_cast<char*>(base) + off);
+    off += need;
+    return p;
+}
+
+static bool qwen4_xefitq_m1_partial_ok(const float* p) noexcept {
+    return p != reinterpret_cast<float*>(static_cast<uintptr_t>(1));
+}
+
+static void qwen4_xefitq_m1_splitk_epilogue(L0Runtime& l0, const XeFitqV4Kernels& k,
+                                            const XeFitqV4Linear& w, float* partial, void* out,
+                                            int col_offset, int k_splits) {
+    if (k_splits <= 1 || partial == nullptr || k.k_splitk_epilogue == nullptr) return;
+    const uint32_t gx = (w.hdr.n_pad + 127u) / 128u;
+    auto* dst = static_cast<uint16_t*>(out) + col_offset;
+    l0.launch(k.k_splitk_epilogue, gx, 1u, 1u, 128u, 1u, 1u,
+              partial, w.d_svh_f16, dst, (int)w.hdr.n_pad, (int)w.hdr.n_out,
+              k_splits, qwen4_xefitq_h_out_mode(w));
+}
+
 bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, int M) {
     if (lin.bits != 0 || lin.is_exl3 || !xefitq_ || !xefitq_->active || lin.q_pack == nullptr) {
         return false;
@@ -3840,7 +3922,89 @@ bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, 
     }
     if (M <= 0) return true;
     const XeFitqV4Kernels& k = xefitq_->kernels;
-    for (const auto& part : it->second) {
+    auto& parts = it->second;
+    if (M == 1 && !xefitq_->engine.env.no_fuse && parts.size() == 2) {
+        const XeFitqV4Linear& a = *parts[0].lin;
+        const XeFitqV4Linear& b = *parts[1].lin;
+        ze_kernel_handle_t pk = qwen4_xefitq_m1_pair_kernel(*xefitq_, a, b);
+        if (pk != nullptr && parts[0].col_offset == 0 &&
+            parts[1].col_offset == (int)a.hdr.n_out) {
+            int use_suh_a = 0, use_suh_b = 0;
+            const void* suh_a = xefitq_v4_suh_ptr(a, use_suh_a);
+            const void* suh_b = xefitq_v4_suh_ptr(b, use_suh_b);
+            auto* out_a = static_cast<uint16_t*>(out) + parts[0].col_offset;
+            auto* out_b = static_cast<uint16_t*>(out) + parts[1].col_offset;
+            const int ks_a = qwen4_xefitq_m1_part_ksplits(*xefitq_, a);
+            const int ks_b = qwen4_xefitq_m1_part_ksplits(*xefitq_, b);
+            size_t poff = 0;
+            float* partial_a = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)a.hdr.n_pad, ks_a);
+            float* partial_b = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)b.hdr.n_pad, ks_b);
+            if (qwen4_xefitq_m1_partial_ok(partial_a) && qwen4_xefitq_m1_partial_ok(partial_b) &&
+                ((ks_a <= 1 && ks_b <= 1) || k.k_splitk_epilogue != nullptr)) {
+                const uint32_t gx = (a.hdr.n_pad + b.hdr.n_pad) >> 7;
+                const uint32_t gy = (uint32_t)std::max(ks_a, ks_b);
+                l0_.launch(pk, gx, gy, 1u, 512u, 1u, 1u,
+                           a.d_payload, b.d_payload, x, suh_a, suh_b,
+                           a.d_svh_f16, b.d_svh_f16, out_a, out_b, partial_a, partial_b,
+                           (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                           (int)a.hdr.k_pad, use_suh_a, use_suh_b,
+                           qwen4_xefitq_h_in_mode(a), qwen4_xefitq_h_out_mode(a),
+                           ks_a, ks_b);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, a, partial_a, out, parts[0].col_offset, ks_a);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, b, partial_b, out, parts[1].col_offset, ks_b);
+                return true;
+            }
+        }
+    }
+    if (M == 1 && !xefitq_->engine.env.no_fuse && parts.size() == 3) {
+        const XeFitqV4Linear& a = *parts[0].lin;
+        const XeFitqV4Linear& b = *parts[1].lin;
+        const XeFitqV4Linear& c = *parts[2].lin;
+        ze_kernel_handle_t tk = qwen4_xefitq_m1_triple_kernel(*xefitq_, a, b, c);
+        if (tk != nullptr && parts[0].col_offset == 0 &&
+            parts[1].col_offset == (int)a.hdr.n_out &&
+            parts[2].col_offset == (int)a.hdr.n_out + (int)b.hdr.n_out) {
+            int use_suh_a = 0, use_suh_b = 0, use_suh_c = 0;
+            const void* suh_a = xefitq_v4_suh_ptr(a, use_suh_a);
+            const void* suh_b = xefitq_v4_suh_ptr(b, use_suh_b);
+            const void* suh_c = xefitq_v4_suh_ptr(c, use_suh_c);
+            auto* out_a = static_cast<uint16_t*>(out) + parts[0].col_offset;
+            auto* out_b = static_cast<uint16_t*>(out) + parts[1].col_offset;
+            auto* out_c = static_cast<uint16_t*>(out) + parts[2].col_offset;
+            const int ks_a = qwen4_xefitq_m1_part_ksplits(*xefitq_, a);
+            const int ks_b = qwen4_xefitq_m1_part_ksplits(*xefitq_, b);
+            const int ks_c = qwen4_xefitq_m1_part_ksplits(*xefitq_, c);
+            size_t poff = 0;
+            float* partial_a = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)a.hdr.n_pad, ks_a);
+            float* partial_b = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)b.hdr.n_pad, ks_b);
+            float* partial_c = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)c.hdr.n_pad, ks_c);
+            if (qwen4_xefitq_m1_partial_ok(partial_a) && qwen4_xefitq_m1_partial_ok(partial_b) &&
+                qwen4_xefitq_m1_partial_ok(partial_c) &&
+                ((ks_a <= 1 && ks_b <= 1 && ks_c <= 1) || k.k_splitk_epilogue != nullptr)) {
+                const uint32_t gx = (a.hdr.n_pad + b.hdr.n_pad + c.hdr.n_pad) >> 7;
+                const uint32_t gy = (uint32_t)std::max(ks_a, std::max(ks_b, ks_c));
+                l0_.launch(tk, gx, gy, 1u, 512u, 1u, 1u,
+                           a.d_payload, b.d_payload, c.d_payload, x, suh_a, suh_b, suh_c,
+                           a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, out_a, out_b, out_c,
+                           partial_a, partial_b, partial_c,
+                           (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                           (int)c.hdr.n_pad, (int)c.hdr.n_out, (int)a.hdr.k_pad,
+                           use_suh_a, use_suh_b, use_suh_c,
+                           qwen4_xefitq_h_in_mode(a), qwen4_xefitq_h_out_mode(a),
+                           ks_a, ks_b, ks_c);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, a, partial_a, out, parts[0].col_offset, ks_a);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, b, partial_b, out, parts[1].col_offset, ks_b);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, c, partial_c, out, parts[2].col_offset, ks_c);
+                return true;
+            }
+        }
+    }
+    for (const auto& part : parts) {
         const XeFitqV4Linear& w = *part.lin;
         const int k_dim = (int)w.hdr.k_pad;
         int use_suh = 0;
