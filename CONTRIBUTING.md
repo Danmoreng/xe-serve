@@ -45,7 +45,23 @@ If you want a PR that merges cleanly without colliding with fast kernel/engine w
 - **CPU unit tests & fuzz/edge-case coverage:** add `tests/test_<feature>_cpu.cpp` (or `.py`) and register it in `tests/cpu_suites.py` (Gate 12 enforces CI wiring).
 - **Hardware receipts & docs:** `docs/HARDWARE-SETUP-GUIDE.md`, `docs/BENCHMARKS.md`, community card reports (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`).
 
-## 3. Core PR Rules
+## 3. Read the Right Skill First (Save Rework & Avoid Known Dead Ends)
+
+Before touching kernels, engines, or speculative decoding, load the matching repo skill so you inherit Battlemage Xe2/XMX laws, closed dead ends, and lossless parity contracts instead of re-deriving them:
+
+| Area | Skill |
+|---|---|
+| Rules, rule IDs (`XS-*`), ratchets, DMA/VMEM/RAII, long-context `ndiff = 0` | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
+| Repo map, 12 engines, closed dead ends | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
+| OpenCL `.cl` kernels, GRF/0-spill gates, AB/BA timing | [`skills/xe-serve-kernel-pr/SKILL.md`](skills/xe-serve-kernel-pr/SKILL.md) |
+| Xe2/XMX roofline playbooks, DPAS/SLM FlashDecoding, verified dead ends | [`skills/xe-serve-xe2-xmx-playbooks/SKILL.md`](skills/xe-serve-xe2-xmx-playbooks/SKILL.md) |
+| Upstream Intel XPU/Xe2 optimization & kernel-doctor reference | [`skills/intel-xpu-inference-optimisation/SKILL.md`](skills/intel-xpu-inference-optimisation/SKILL.md) |
+| Speculative decoding (MTP, DFlash-2, Glimpse, DSpark, suffix) | [`skills/xe-serve-speculative-decoding/SKILL.md`](skills/xe-serve-speculative-decoding/SKILL.md) |
+| Adding a new model architecture or sidecar (Day-0 X-Ray gate) | [`skills/xe-serve-adding-a-model/SKILL.md`](skills/xe-serve-adding-a-model/SKILL.md) |
+
+Full router (KV/prefix cache, MoE offload, multi-GPU, serving, quant finder, rig advisor): [`AGENTS.md`](AGENTS.md) · Review tiers & blockers: [`REVIEW.md`](REVIEW.md).
+
+## 4. Core PR Rules
 
 - **SPDX header required** on every new source/script/test file:
   ```cpp
@@ -65,7 +81,7 @@ If you want a PR that merges cleanly without colliding with fast kernel/engine w
 - **Benchmarks:** always measure with **real model-card sampling** across the context curve (`4K → 64K+`), never greedy `temp=0` headline speed numbers.
 - **Privacy hygiene:** no personal host paths (`/home/<user>/...`), LAN IPs, tokens, or credentials in code, tests, or commit messages (Gate 7 enforces this).
 
-## 4. What CI Checks, and How to Read It
+## 5. What CI Checks, and How to Read It
 
 Every pull request gets the same workflow, **Static & CPU Regression Gates**, and one summary check:
 
