@@ -1886,7 +1886,7 @@ private:
     void init_xefitq(const SafetensorsStore& st, const std::string& kernel_dir);
     bool launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, int M);
     bool qwen4_xefitq_moe_ready(int layer) const;
-    void launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M);
+    bool launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M);
     struct Q4RsFuse {
         void* dst = nullptr;
         void* err_flag = nullptr;

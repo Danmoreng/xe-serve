@@ -1161,6 +1161,154 @@ int main(int argc, char** argv) {
     all_ok = test_bucket_wide_tiles("bucket_m64_k3_TP2",     2048, 256, 9, 0, 1,  64, true,  3) && all_ok;
     all_ok = test_bucket_wide_tiles("bucket_m64_k3_nonshTP2",2048, 256, 9, 0, 1,  64, false, 3) && all_ok;
 
+    auto test_pre_m128_fused = [&](const char* tag, int H, int I, int E, int top_k, int ep_rank, int ep_size,
+                                   bool share_gu, int fixed_k, bool use_gu_tok, bool dn_t512, bool use_inv_perm) -> bool {
+        BenchCfg bc{tag, H, I, E, top_k, ep_rank, ep_size, share_gu, false, 0, 0};
+        SlabData s = build_slab(l0, rng, bc, {(uint32_t)(fixed_k * 16)});
+        const std::vector<int> exp_cnts = {1, 32, 33, 63, 64, 65, 96, 128, 137};
+        int P = 0; for (int c : exp_cnts) P += c;
+        const int M = (P + top_k - 1) / top_k; P = M * top_k;
+        std::vector<int> h_ids(P, 0);
+        int curp = 0;
+        for (int e = 0; e < (int)exp_cnts.size(); ++e)
+            for (int c = 0; c < exp_cnts[e]; ++c) h_ids[curp++] = e % E;
+        while (curp < P) { h_ids[curp] = (curp * 3) % E; ++curp; }
+        for (int i = P - 1; i > 0; --i) {
+            int j = static_cast<int>(rng_next(rng) % static_cast<uint64_t>(i + 1));
+            std::swap(h_ids[i], h_ids[j]);
+        }
+        auto build_tiles = [&](int tsz, std::vector<int>& perm, std::vector<int>& inv_perm, std::vector<int>& tiles) {
+            std::vector<int> cnt(E, 0), cur(E, 0);
+            perm.assign(P, 0); inv_perm.assign(P, 0); tiles.clear();
+            for (int p = 0; p < P; ++p) cnt[h_ids[p]]++;
+            int run = 0;
+            for (int e = 0; e < E; ++e) {
+                cur[e] = run;
+                int rem = cnt[e], r0 = run;
+                while (rem > 0) {
+                    int nr = std::min(tsz, rem);
+                    tiles.push_back(e); tiles.push_back(r0); tiles.push_back(nr);
+                    r0 += nr; rem -= nr;
+                }
+                run += cnt[e];
+            }
+            for (int p = 0; p < P; ++p) {
+                const int pos = cur[h_ids[p]]++;
+                perm[pos] = p;
+                inv_perm[p] = pos;
+            }
+        };
+        std::vector<int> h_perm32, h_inv32, h_tiles32, h_perm128, h_inv128, h_tiles128;
+        build_tiles(32,  h_perm32,  h_inv32,  h_tiles32);
+        build_tiles(128, h_perm128, h_inv128, h_tiles128);
+        const int nt32 = static_cast<int>(h_tiles32.size() / 3), nt128 = static_cast<int>(h_tiles128.size() / 3);
+        const int max_t32 = nt32 + 2, max_t128 = nt128 + 2;
+        std::vector<uint16_t> h_x(static_cast<size_t>(M) * H);
+        for (auto& v : h_x) v = f32_to_bf16_rne((static_cast<int>(rng_next(rng) % 200u) - 100) * 0.01f);
+        const int guard = 1024;
+        const uint16_t kSent = 0xBEEFu;
+        const size_t x_b = h_x.size() * 2u, gu_b = static_cast<size_t>(P) * 2u * I * 2u;
+        const size_t out_e = static_cast<size_t>(P) * H, out_a = (out_e + 2u * guard) * 2u;
+        void* d_x = l0.alloc_device(x_b, 64);
+        void* d_ids = l0.alloc_device(static_cast<size_t>(P) * 4u, 64);
+        void* d_perm = l0.alloc_device(static_cast<size_t>(P) * 4u, 64);
+        void* d_inv  = l0.alloc_device(static_cast<size_t>(P) * 4u, 64);
+        void* d_tiles = l0.alloc_device(static_cast<size_t>(std::max(max_t32, max_t128)) * 12u, 64);
+        void* d_nt = l0.alloc_device(4u, 64);
+        void* d_a8 = l0.alloc_device(static_cast<size_t>(P) * std::max(H, I), 64);
+        void* d_sx = l0.alloc_device(static_cast<size_t>(P) * 4u, 64);
+        void* d_a8_u = l0.alloc_device(static_cast<size_t>(P) * std::max(H, I), 64);
+        void* d_sx_u = l0.alloc_device(static_cast<size_t>(P) * 4u, 64);
+        void* d_gu = l0.alloc_device(gu_b, 64);
+        void* d_out_buf = l0.alloc_device(out_a, 64);
+        uint16_t* d_out = static_cast<uint16_t*>(d_out_buf) + guard;
+        uint16_t* d_up = static_cast<uint16_t*>(d_gu) + static_cast<size_t>(P) * I;
+        l0.h2d(d_x, h_x.data(), x_b);
+        l0.h2d(d_ids, h_ids.data(), static_cast<size_t>(P) * 4u);
+
+        // Reference: m32 pipeline
+        std::vector<uint16_t> init_o(out_e + 2u * guard, kSent), ref(out_e + 2u * guard), got(out_e + 2u * guard);
+        l0.h2d(d_perm, h_perm32.data(), h_perm32.size() * 4u);
+        l0.h2d(d_tiles, h_tiles32.data(), h_tiles32.size() * 4u);
+        l0.h2d(d_nt, &nt32, 4u);
+        l0.h2d(d_out_buf, init_o.data(), out_a);
+        l0.sync();
+        const bool is_k4 = (fixed_k == 4);
+        xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, P, top_k, 0, E, s.E_loc, ep_rank, ep_size);
+        if (share_gu) {
+            xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, is_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_gu, s.stride, s.svh_stride, P, max_t32, H, I, I, 0, 2, E, s.E_loc, ep_rank, ep_size, 32, fixed_k);
+        } else {
+            xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, is_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_gu, s.stride, s.svh_stride, P, max_t32, H, I, I, 0, 1, E, s.E_loc, ep_rank, ep_size, 32, fixed_k);
+            xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, P, top_k, 1, E, s.E_loc, ep_rank, ep_size);
+            xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, is_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_up, s.stride, s.svh_stride, P, max_t32, H, I, I, 1, 1, E, s.E_loc, ep_rank, ep_size, 32, fixed_k);
+        }
+        xefitq_v4_launch_moe_bucket_silu_actq_s8(l0, kern, d_gu, d_up, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, I, P, E, s.E_loc, ep_rank, ep_size);
+        xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, is_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, d_perm, d_a8, d_sx, d_out, s.stride, s.svh_stride, P, max_t32, I, H, I, 2, 1, E, s.E_loc, ep_rank, ep_size, 32, fixed_k);
+        l0.sync();
+        l0.d2h(ref.data(), d_out_buf, out_a);
+        l0.sync();
+
+        // Candidate: Wave 6 M128 fused pipeline
+        l0.h2d(d_perm, h_perm128.data(), h_perm128.size() * 4u);
+        l0.h2d(d_inv,  h_inv128.data(),  h_inv128.size() * 4u);
+        l0.h2d(d_tiles, h_tiles128.data(), h_tiles128.size() * 4u);
+        l0.h2d(d_nt, &nt128, 4u);
+        l0.h2d(d_out_buf, init_o.data(), out_a);
+        l0.sync();
+        void *a8_g = d_a8, *sx_g = d_sx, *a8_u_p = nullptr, *sx_u_p = nullptr, *a8_dn = nullptr, *sx_dn = nullptr;
+        if (share_gu) {
+            xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, P, top_k, 0, E, s.E_loc, ep_rank, ep_size);
+            a8_u_p = d_a8; sx_u_p = d_sx; a8_dn = d_a8_u; sx_dn = d_sx_u;
+        } else if (use_gu_tok) {
+            xefitq_v4_launch_moe_bucket_actq_gu_tok_s8(l0, kern, d_x, d_inv, d_ids, s.d_meta, s.d_suh, d_a8, d_a8_u, d_sx, d_sx_u, s.suh_stride, M, H, top_k, E, s.E_loc, ep_rank, ep_size);
+            a8_u_p = d_a8_u; sx_u_p = d_sx_u; a8_dn = d_a8; sx_dn = d_sx;
+        } else {
+            xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, P, top_k, 0, E, s.E_loc, ep_rank, ep_size);
+            xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8_u, d_sx_u, s.suh_stride, H, P, top_k, 1, E, s.E_loc, ep_rank, ep_size);
+            a8_u_p = d_a8_u; sx_u_p = d_sx_u; a8_dn = d_a8; sx_dn = d_sx;
+        }
+        xefitq_v4_launch_moe_pre_m128_pure(l0, kern, fixed_k, (I == 512), s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, a8_g, sx_g, d_gu, s.stride, s.svh_stride, P, max_t128, H, I, I, 0, 1, E, s.E_loc, ep_rank, ep_size);
+        xefitq_v4_launch_moe_pre_m128_silu(l0, kern, fixed_k, s.d_slab, s.d_meta, s.d_svh, s.d_suh, d_tiles, d_nt, a8_u_p, sx_u_p, d_gu, a8_dn, sx_dn, s.stride, s.svh_stride, s.suh_stride, P, max_t128, H, I, E, s.E_loc, ep_rank, ep_size);
+        xefitq_v4_launch_moe_pre_m128_pure(l0, kern, fixed_k, dn_t512, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, use_inv_perm ? nullptr : d_perm, a8_dn, sx_dn, d_out, s.stride, s.svh_stride, P, max_t128, I, H, I, 2, 1, E, s.E_loc, ep_rank, ep_size);
+        l0.sync();
+        l0.d2h(got.data(), d_out_buf, out_a);
+        l0.sync();
+
+        int oob = 0, ep_nz = 0, max_ulp = 0;
+        for (int i = 0; i < guard; ++i) {
+            if (got[i] != kSent || got[guard + out_e + i] != kSent) ++oob;
+        }
+        for (int p = 0; p < P; ++p) {
+            const bool owned = (ep_size <= 1) || ((h_ids[p] % ep_size) == ep_rank);
+            const int row_g = use_inv_perm ? h_inv128[p] : p;
+            for (int c = 0; c < H; ++c) {
+                const uint16_t g = got[guard + static_cast<size_t>(row_g) * H + c];
+                const uint16_t r = ref[guard + static_cast<size_t>(p) * H + c];
+                if (!owned && g != 0u) ++ep_nz;
+                max_ulp = std::max(max_ulp, bf16_ulp_diff(g, r));
+            }
+        }
+        l0.free_device(d_x, x_b); l0.free_device(d_ids, static_cast<size_t>(P) * 4u);
+        l0.free_device(d_perm, static_cast<size_t>(P) * 4u); l0.free_device(d_inv, static_cast<size_t>(P) * 4u);
+        l0.free_device(d_tiles, static_cast<size_t>(std::max(max_t32, max_t128)) * 12u);
+        l0.free_device(d_nt, 4u); l0.free_device(d_a8, static_cast<size_t>(P) * std::max(H, I));
+        l0.free_device(d_sx, static_cast<size_t>(P) * 4u); l0.free_device(d_a8_u, static_cast<size_t>(P) * std::max(H, I));
+        l0.free_device(d_sx_u, static_cast<size_t>(P) * 4u); l0.free_device(d_gu, gu_b); l0.free_device(d_out_buf, out_a);
+        s.release(l0);
+        const bool ok = (oob == 0 && ep_nz == 0 && max_ulp <= 1);
+        std::printf("[PARITY] %-26s (m128) | out_ulp=%d oob=%d ep_nz=%d P=%d tiles=%d | %s\n",
+                    tag, max_ulp, oob, ep_nz, P, nt128, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+    all_ok = test_pre_m128_fused("pre_m128_k4_1x_gutok",     2048, 512, 9, 8, 0, 1, false, 4, true,  false, true)  && all_ok;
+    all_ok = test_pre_m128_fused("pre_m128_k4_1x_sh_dnt512", 2048, 512, 9, 8, 0, 1, true,  4, false, true,  false) && all_ok;
+    all_ok = test_pre_m128_fused("pre_m128_k4_TP2_gutok",    2048, 256, 9, 8, 0, 1, false, 4, true,  false, true)  && all_ok;
+    all_ok = test_pre_m128_fused("pre_m128_k4_EP2_r1_gutok", 2048, 512, 9, 8, 1, 2, false, 4, true,  false, true)  && all_ok;
+    all_ok = test_pre_m128_fused("pre_m128_k3_1x_gutok",     2048, 512, 9, 8, 0, 1, false, 3, true,  false, true)  && all_ok;
+    all_ok = test_pre_m128_fused("pre_m128_k3_1x_sh_dnt512", 2048, 512, 9, 8, 0, 1, true,  3, false, true,  false) && all_ok;
+    all_ok = test_pre_m128_fused("pre_m128_k3_TP2_gutok",    2048, 256, 9, 8, 0, 1, false, 3, true,  false, true)  && all_ok;
+    all_ok = test_pre_m128_fused("pre_m128_k3_EP2_r1_gutok", 2048, 512, 9, 8, 1, 2, false, 3, true,  false, true)  && all_ok;
+
     if (!all_ok) {
         std::fprintf(stderr, "test_xefitq_v4_moe_gpu: FAILED\n");
         return 1;

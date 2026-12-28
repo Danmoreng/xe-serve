@@ -366,10 +366,14 @@ TARGETS = [
     ("xefitq_v4_batch_xmx", "xefitq_v4_batch_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      23, True, None),
-    # Optional KroQ / XeFITQ v4.1 GPU-driven zero-sync grouped MoE kernels (M=1..32, L0 graph replay)
-    # (kernels/xefitq_v4_moe.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    # Optional KroQ / XeFITQ v4.1 GPU-driven grouped MoE kernels (256-GRF M=128 T512/T256 + fused Up+SiLU+ActQ + bucketed XMX)
+    # (kernels/xefitq_v4_moe.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_moe", "xefitq_v4_moe.cl",
-     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     21, True, None),
+    # Optional 128-GRF companion for decode / small-batch / bucket-actq kernels in kernels/xefitq_v4_moe.cl (2x thread occupancy).
+    ("xefitq_v4_moe_decode128", "xefitq_v4_moe.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXF_MOE_DECODE128_ONLY",
      12, True, None),
 ]
 
