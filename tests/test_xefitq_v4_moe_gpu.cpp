@@ -707,6 +707,451 @@ int main(int argc, char** argv) {
     }
     all_ok = test_m_gt_1_helpers(l0, kern, rng) && all_ok;
 
+    // Multi-M zero-sync grouped MoE parity: verify token-row indexing p / top_k across M=1,4,8,16.
+    auto test_grouped_multi_m = [&](const char* tag, int M, int H, int I, int E_tot, int top_k,
+                                    int ep_rank, int ep_size) -> bool {
+        BenchCfg mcfg{tag, H, I, E_tot, top_k, ep_rank, ep_size, true, false, 1, 1};
+        SlabData s = build_slab(l0, rng, mcfg, n16_pool);
+        const int P = M * top_k;
+        const int guard = 512;
+        const uint16_t kSent = 0xBEEFu;
+
+        std::vector<uint16_t> h_x(static_cast<size_t>(M) * H);
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = f32_to_bf16_rne((static_cast<int>(rng_next(rng) % 200u) - 100) * 0.01f);
+        }
+        std::vector<int> h_ids(P);
+        for (int p = 0; p < P; ++p) h_ids[p] = static_cast<int>(rng_next(rng) % static_cast<uint64_t>(E_tot));
+        if (ep_size == 2 && P >= 2) {
+            h_ids[0] = ep_rank;
+            h_ids[1] = 1 - ep_rank;
+        }
+
+        const size_t x_bytes = h_x.size() * 2u;
+        const size_t act_elems = static_cast<size_t>(P) * I;
+        const size_t out_elems = static_cast<size_t>(P) * H;
+        const size_t act_alloc = (act_elems + 2u * guard) * 2u;
+        const size_t out_alloc = (out_elems + 2u * guard) * 2u;
+        const size_t strip_bytes = 64u * 1024u;
+
+        void* d_x = l0.alloc_device(x_bytes, 64);
+        void* d_ids = l0.alloc_device(static_cast<size_t>(P) * sizeof(int), 64);
+        void* d_strip = l0.alloc_device(strip_bytes, 64);
+        void* d_gate = l0.alloc_device(static_cast<size_t>(top_k) * I * 2u, 64);
+        void* d_up = l0.alloc_device(static_cast<size_t>(top_k) * I * 2u, 64);
+        void* d_act_ref = l0.alloc_device(act_elems * 2u, 64);
+        void* d_out_ref = l0.alloc_device(out_elems * 2u, 64);
+        void* d_act_buf = l0.alloc_device(act_alloc, 64);
+        void* d_out_buf = l0.alloc_device(out_alloc, 64);
+        uint16_t* d_act_new = static_cast<uint16_t*>(d_act_buf) + guard;
+        uint16_t* d_out_new = static_cast<uint16_t*>(d_out_buf) + guard;
+
+        std::vector<uint16_t> h_zero_act(act_elems, 0u), h_zero_out(out_elems, 0u);
+        std::vector<uint16_t> h_init_act(act_elems + 2u * guard, kSent), h_init_out(out_elems + 2u * guard, kSent);
+        l0.h2d(d_x, h_x.data(), x_bytes);
+        l0.h2d(d_ids, h_ids.data(), static_cast<size_t>(P) * sizeof(int));
+        l0.h2d(d_act_ref, h_zero_act.data(), act_elems * 2u);
+        l0.h2d(d_out_ref, h_zero_out.data(), out_elems * 2u);
+        l0.h2d(d_act_buf, h_init_act.data(), act_alloc);
+        l0.h2d(d_out_buf, h_init_out.data(), out_alloc);
+        l0.sync();
+
+        for (int m = 0; m < M; ++m) {
+            std::vector<int> ids_m(h_ids.begin() + m * top_k, h_ids.begin() + (m + 1) * top_k);
+            launch_old_serial_m1(
+                l0, kern, s, d_ids, ids_m.data(),
+                static_cast<uint16_t*>(d_x) + static_cast<size_t>(m) * H,
+                d_gate, d_up,
+                static_cast<uint16_t*>(d_act_ref) + static_cast<size_t>(m) * top_k * I,
+                static_cast<uint16_t*>(d_out_ref) + static_cast<size_t>(m) * top_k * H,
+                nullptr, 0, top_k, /*do_sync_d2h=*/false);
+        }
+        l0.sync();
+
+        ze_command_list_handle_t graph_cl = l0.begin_record();
+        xefitq_v4_launch_moe_grouped_m1_gateup_silu(
+            l0, kern, s.d_slab, s.d_meta, s.d_suh, s.d_svh, d_ids, d_x, d_act_new,
+            s.stride, s.suh_stride, s.svh_stride, H, I, P, s.E_total, s.E_loc, s.ep_rank, s.ep_size, top_k);
+        xefitq_v4_launch_moe_grouped_m1_down(
+            l0, kern, s.d_slab, s.d_meta, s.d_suh, s.d_svh, d_ids, d_act_new, d_out_new,
+            s.stride, s.suh_stride, s.svh_stride, H, I, P, s.E_total, s.E_loc, s.ep_rank, s.ep_size);
+        l0.end_record(graph_cl);
+        l0.execute_recorded(graph_cl);
+        l0.sync();
+        l0.destroy_recorded(graph_cl);
+
+        std::vector<uint16_t> ref_act(act_elems), ref_out(out_elems);
+        std::vector<uint16_t> got_act(act_elems + 2u * guard), got_out(out_elems + 2u * guard);
+        l0.d2h(ref_act.data(), d_act_ref, act_elems * 2u);
+        l0.d2h(ref_out.data(), d_out_ref, out_elems * 2u);
+        l0.d2h(got_act.data(), d_act_buf, act_alloc);
+        l0.d2h(got_out.data(), d_out_buf, out_alloc);
+        l0.sync();
+
+        int oob = 0, ep_nz = 0, max_ulp_act = 0, max_ulp_out = 0;
+        bool p_act = false, p_out = false;
+        for (int i = 0; i < guard; ++i) {
+            if (got_act[i] != kSent || got_act[guard + act_elems + i] != kSent) ++oob;
+            if (got_out[i] != kSent || got_out[guard + out_elems + i] != kSent) ++oob;
+        }
+        for (int p = 0; p < P; ++p) {
+            const bool owned = (ep_size <= 1) || ((h_ids[p] % ep_size) == ep_rank);
+            const int le = (ep_size > 1) ? (h_ids[p] / ep_size) : h_ids[p];
+            for (int i = 0; i < I; ++i) {
+                const uint16_t g = got_act[guard + static_cast<size_t>(p) * I + i];
+                const uint16_t r = ref_act[static_cast<size_t>(p) * I + i];
+                if (!owned && g != 0u) ++ep_nz;
+                const int ulp = bf16_ulp_diff(g, r);
+                if (!p_act && ulp > 1) {
+                    p_act = true;
+                    std::printf("  [M-ACT] %s p=%d e=%d le=%d n16_g=%u n16_u=%u i=%d got=%.6f(0x%04x) ref=%.6f(0x%04x) ulp=%d\n",
+                                tag, p, h_ids[p], le, s.h_hdr_g[le].n16, s.h_hdr_u[le].n16, i, bf16_to_f32(g), g, bf16_to_f32(r), r, ulp);
+                }
+                max_ulp_act = std::max(max_ulp_act, ulp);
+            }
+            for (int i = 0; i < H; ++i) {
+                const uint16_t g = got_out[guard + static_cast<size_t>(p) * H + i];
+                const uint16_t r = ref_out[static_cast<size_t>(p) * H + i];
+                if (!owned && g != 0u) ++ep_nz;
+                const int ulp = bf16_ulp_diff(g, r);
+                if (!p_out && ulp > 1) {
+                    p_out = true;
+                    std::printf("  [M-OUT] %s p=%d e=%d le=%d n16_d=%u i=%d got=%.6f(0x%04x) ref=%.6f(0x%04x) ulp=%d\n",
+                                tag, p, h_ids[p], le, s.h_hdr_d[le].n16, i, bf16_to_f32(g), g, bf16_to_f32(r), r, ulp);
+                }
+                max_ulp_out = std::max(max_ulp_out, ulp);
+            }
+        }
+
+        l0.free_device(d_x, x_bytes);
+        l0.free_device(d_ids, static_cast<size_t>(P) * sizeof(int));
+        l0.free_device(d_strip, strip_bytes);
+        l0.free_device(d_gate, static_cast<size_t>(top_k) * I * 2u);
+        l0.free_device(d_up, static_cast<size_t>(top_k) * I * 2u);
+        l0.free_device(d_act_ref, act_elems * 2u);
+        l0.free_device(d_out_ref, out_elems * 2u);
+        l0.free_device(d_act_buf, act_alloc);
+        l0.free_device(d_out_buf, out_alloc);
+        s.release(l0);
+
+        const bool ok = (oob == 0 && ep_nz == 0 && max_ulp_act <= 1 && max_ulp_out <= 1);
+        std::printf("[PARITY] %-26s (graph) | act_ulp=%d out_ulp=%d oob=%d ep_nz=%d | %s\n",
+                    tag, max_ulp_act, max_ulp_out, oob, ep_nz, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+
+    all_ok = test_grouped_multi_m("grouped_M1_E64",     1, 2048, 512, 64, 8, 0, 1) && all_ok;
+    all_ok = test_grouped_multi_m("grouped_M4_E64",     4, 2048, 512, 64, 8, 0, 1) && all_ok;
+    all_ok = test_grouped_multi_m("grouped_M8_E64",     8, 2048, 512, 64, 8, 0, 1) && all_ok;
+    all_ok = test_grouped_multi_m("grouped_M16_E64",   16, 2048, 512, 64, 8, 0, 1) && all_ok;
+    all_ok = test_grouped_multi_m("grouped_M8_EP2_r1",  8, 2048, 512, 64, 8, 1, 2) && all_ok;
+    all_ok = test_grouped_multi_m("grouped_M8_TP2",     8, 2048, 256, 64, 8, 0, 1) && all_ok;
+
+    auto test_bucket_xmx_parity = [&](const char* tag, int H, int I, int E, int top_k, int ep_rank, int ep_size,
+                                      bool all_k4, bool share_gu, const std::vector<uint32_t>& pool) -> bool {
+        BenchCfg bc{tag, H, I, E, top_k, ep_rank, ep_size, share_gu, false, 0, 0};
+        SlabData s = build_slab(l0, rng, bc, pool);
+        // Expert counts deliberately cover nr tails 1, 8, 9, 16, 17, 24, 25, 32 and multi-tile 37 (32 + 5)
+        const std::vector<int> exp_cnts = {1, 8, 9, 16, 17, 24, 25, 37};
+        int P = 0;
+        for (int c : exp_cnts) P += c;
+        const int M = (P + top_k - 1) / top_k;
+        P = M * top_k;
+        std::vector<int> h_ids(P, 0);
+        int cursor = 0;
+        for (int e = 0; e < (int)exp_cnts.size(); ++e) {
+            for (int c = 0; c < exp_cnts[e]; ++c) h_ids[cursor++] = e % E;
+        }
+        while (cursor < P) h_ids[cursor++] = (cursor * 3) % E;
+        // Shuffle pairs so d_perm scatter is non-identity!
+        for (int i = P - 1; i > 0; --i) {
+            int j = static_cast<int>(rng_next(rng) % static_cast<uint64_t>(i + 1));
+            std::swap(h_ids[i], h_ids[j]);
+        }
+
+        // Build perm, tiles, ntiles identically to qwen4_moe_bucket_*
+        std::vector<int> counts(E, 0), off(E, 0), cur(E, 0), h_perm(P, 0), h_tiles;
+        for (int p = 0; p < P; ++p) counts[h_ids[p]]++;
+        int run = 0;
+        for (int e = 0; e < E; ++e) {
+            off[e] = run; cur[e] = run;
+            int rem = counts[e], r0 = run;
+            while (rem > 0) {
+                int nr = std::min(32, rem);
+                h_tiles.push_back(e); h_tiles.push_back(r0); h_tiles.push_back(nr);
+                r0 += nr; rem -= nr;
+            }
+            run += counts[e];
+        }
+        for (int p = 0; p < P; ++p) h_perm[cur[h_ids[p]]++] = p;
+        const int ntiles = static_cast<int>(h_tiles.size() / 3);
+        const int max_tiles = ntiles + 4;
+
+        std::vector<uint16_t> h_x(static_cast<size_t>(M) * H);
+        for (auto& v : h_x) v = f32_to_bf16_rne((static_cast<int>(rng_next(rng) % 200u) - 100) * 0.01f);
+
+        const int guard = 1024;
+        const uint16_t kSent = 0xBEEFu;
+        const size_t x_b = h_x.size() * 2u;
+        const size_t gu_elems = static_cast<size_t>(P) * 2u * I;
+        const size_t out_elems = static_cast<size_t>(P) * H;
+        const size_t gu_alloc = (gu_elems + 2u * guard) * 2u;
+        const size_t out_alloc = (out_elems + 2u * guard) * 2u;
+        const size_t a8_b = static_cast<size_t>(P) * std::max(H, I);
+
+        void* d_x = l0.alloc_device(x_b, 64);
+        void* d_ids = l0.alloc_device(static_cast<size_t>(P) * sizeof(int), 64);
+        void* d_perm = l0.alloc_device(static_cast<size_t>(P) * sizeof(int), 64);
+        void* d_tiles = l0.alloc_device(static_cast<size_t>(max_tiles) * 3u * sizeof(int), 64);
+        void* d_ntiles = l0.alloc_device(sizeof(int), 64);
+        void* d_a8 = l0.alloc_device(a8_b, 64);
+        void* d_sx = l0.alloc_device(static_cast<size_t>(P) * sizeof(float), 64);
+        void* d_gu_buf = l0.alloc_device(gu_alloc, 64);
+        void* d_out_buf = l0.alloc_device(out_alloc, 64);
+        uint16_t* d_gu = static_cast<uint16_t*>(d_gu_buf) + guard;
+        uint16_t* d_out = static_cast<uint16_t*>(d_out_buf) + guard;
+
+        std::vector<uint16_t> init_gu(gu_elems + 2u * guard, kSent), init_out(out_elems + 2u * guard, kSent);
+        l0.h2d(d_x, h_x.data(), x_b);
+        l0.h2d(d_ids, h_ids.data(), static_cast<size_t>(P) * sizeof(int));
+        l0.h2d(d_perm, h_perm.data(), static_cast<size_t>(P) * sizeof(int));
+        l0.h2d(d_tiles, h_tiles.data(), h_tiles.size() * sizeof(int));
+        l0.h2d(d_ntiles, &ntiles, sizeof(int));
+        l0.h2d(d_gu_buf, init_gu.data(), gu_alloc);
+        l0.h2d(d_out_buf, init_out.data(), out_alloc);
+        l0.sync();
+
+        uint16_t* d_up_buf = d_gu + static_cast<size_t>(P) * I;
+        xefitq_v4_launch_moe_bucket_actq_s8(
+            l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx,
+            s.suh_stride, H, P, top_k, 0, E, s.E_loc, ep_rank, ep_size);
+        if (share_gu) {
+            xefitq_v4_launch_moe_bucket_xmx_m32(
+                l0, kern, all_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_ntiles, nullptr, d_a8, d_sx, d_gu,
+                s.stride, s.svh_stride, P, max_tiles, H, I, I, 0, 2, E, s.E_loc, ep_rank, ep_size);
+        } else {
+            xefitq_v4_launch_moe_bucket_xmx_m32(
+                l0, kern, all_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_ntiles, nullptr, d_a8, d_sx, d_gu,
+                s.stride, s.svh_stride, P, max_tiles, H, I, I, 0, 1, E, s.E_loc, ep_rank, ep_size);
+            xefitq_v4_launch_moe_bucket_actq_s8(
+                l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx,
+                s.suh_stride, H, P, top_k, 1, E, s.E_loc, ep_rank, ep_size);
+            xefitq_v4_launch_moe_bucket_xmx_m32(
+                l0, kern, all_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_ntiles, nullptr, d_a8, d_sx, d_up_buf,
+                s.stride, s.svh_stride, P, max_tiles, H, I, I, 1, 1, E, s.E_loc, ep_rank, ep_size);
+        }
+        xefitq_v4_launch_moe_bucket_silu_actq_s8(
+            l0, kern, d_gu, d_up_buf, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx,
+            s.suh_stride, H, I, P, E, s.E_loc, ep_rank, ep_size);
+        xefitq_v4_launch_moe_bucket_xmx_m32(
+            l0, kern, all_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_ntiles, d_perm, d_a8, d_sx, d_out,
+            s.stride, s.svh_stride, P, max_tiles, I, H, I, 2, 1, E, s.E_loc, ep_rank, ep_size);
+        l0.sync();
+
+        // Reference per-tile via existing prefill_actq + batch_xmx + repack_silu_mul
+        std::vector<uint16_t> ref_out(out_elems, 0u);
+        void* d_rx = l0.alloc_device(static_cast<size_t>(32) * H * 2u, 64);
+        void* d_rg = l0.alloc_device(static_cast<size_t>(32) * I * 2u, 64);
+        void* d_ru = l0.alloc_device(static_cast<size_t>(32) * I * 2u, 64);
+        void* d_ra = l0.alloc_device(static_cast<size_t>(32) * I * 2u, 64);
+        void* d_ro = l0.alloc_device(static_cast<size_t>(32) * H * 2u, 64);
+        void* d_ra8 = l0.alloc_device(static_cast<size_t>(32) * std::max(H, I), 64);
+        void* d_rsx = l0.alloc_device(static_cast<size_t>(32) * sizeof(float), 64);
+        for (int t = 0; t < ntiles; ++t) {
+            const int e = h_tiles[3 * t + 0], r0 = h_tiles[3 * t + 1], nr = h_tiles[3 * t + 2];
+            if (ep_size > 1 && (e % ep_size) != ep_rank) continue;
+            const int le = (ep_size > 1) ? (e / ep_size) : e;
+            std::vector<uint16_t> h_rx(static_cast<size_t>(nr) * H);
+            for (int rr = 0; rr < nr; ++rr) {
+                int tok = h_perm[r0 + rr] / top_k;
+                std::memcpy(h_rx.data() + static_cast<size_t>(rr) * H, h_x.data() + static_cast<size_t>(tok) * H, H * 2u);
+            }
+            l0.h2d(d_rx, h_rx.data(), h_rx.size() * 2u);
+            l0.sync();
+            uint8_t* slot = static_cast<uint8_t*>(s.d_slab) + static_cast<size_t>(le) * static_cast<size_t>(s.stride);
+            uint16_t* suh_b = static_cast<uint16_t*>(s.d_suh) + static_cast<size_t>(le) * s.suh_stride;
+            uint16_t* svh_b = static_cast<uint16_t*>(s.d_svh) + static_cast<size_t>(le) * s.svh_stride;
+            XeFitqV4Linear wg{}, wu{}, wd{};
+            wg.hdr = s.h_hdr_g[le]; wg.d_payload = slot + s.gate_off; wg.d_suh_bf16 = suh_b; wg.d_svh_f16 = svh_b; wg.h_in = wg.h_out = XeFitqV4HMode::H128; wg.g_scale = 1.0f;
+            wu.hdr = s.h_hdr_u[le]; wu.d_payload = slot + s.up_off; wu.d_suh_bf16 = suh_b + H; wu.d_svh_f16 = svh_b + I; wu.h_in = wu.h_out = XeFitqV4HMode::H128; wu.g_scale = 1.0f;
+            wd.hdr = s.h_hdr_d[le]; wd.d_payload = slot + s.down_off; wd.d_suh_bf16 = suh_b + 2 * H; wd.d_svh_f16 = svh_b + 2 * I; wd.h_in = wd.h_out = XeFitqV4HMode::H128; wd.g_scale = 1.0f;
+            xefitq_v4_launch_prefill_actq(l0, kern, d_rx, suh_b, d_ra8, d_rsx, nr, H, true, 1);
+            if (!xefitq_v4_launch_batch_xmx(l0, kern, wg, d_ra8, d_rsx, nullptr, d_rg, nr, I, 0, kXeFitqV4Scale3600)) return false;
+            if (!share_gu) xefitq_v4_launch_prefill_actq(l0, kern, d_rx, suh_b + H, d_ra8, d_rsx, nr, H, true, 1);
+            if (!xefitq_v4_launch_batch_xmx(l0, kern, wu, d_ra8, d_rsx, nullptr, d_ru, nr, I, 0, kXeFitqV4Scale3600)) return false;
+            xefitq_v4_launch_moe_repack_silu_mul(l0, kern, d_rg, d_ru, d_ra, nr, I);
+            xefitq_v4_launch_prefill_actq(l0, kern, d_ra, suh_b + 2 * H, d_ra8, d_rsx, nr, I, true, 1);
+            if (!xefitq_v4_launch_batch_xmx(l0, kern, wd, d_ra8, d_rsx, nullptr, d_ro, nr, H, 0, kXeFitqV4Scale3600)) return false;
+            l0.sync();
+            std::vector<uint16_t> h_ro(static_cast<size_t>(nr) * H);
+            l0.d2h(h_ro.data(), d_ro, h_ro.size() * 2u);
+            l0.sync();
+            for (int rr = 0; rr < nr; ++rr) {
+                int dst_p = h_perm[r0 + rr];
+                std::memcpy(ref_out.data() + static_cast<size_t>(dst_p) * H, h_ro.data() + static_cast<size_t>(rr) * H, H * 2u);
+            }
+        }
+        l0.free_device(d_rx, static_cast<size_t>(32) * H * 2u);
+        l0.free_device(d_rg, static_cast<size_t>(32) * I * 2u);
+        l0.free_device(d_ru, static_cast<size_t>(32) * I * 2u);
+        l0.free_device(d_ra, static_cast<size_t>(32) * I * 2u);
+        l0.free_device(d_ro, static_cast<size_t>(32) * H * 2u);
+        l0.free_device(d_ra8, static_cast<size_t>(32) * std::max(H, I));
+        l0.free_device(d_rsx, static_cast<size_t>(32) * sizeof(float));
+
+        std::vector<uint16_t> got_gu(gu_elems + 2u * guard), got_out(out_elems + 2u * guard);
+        l0.d2h(got_gu.data(), d_gu_buf, gu_alloc);
+        l0.d2h(got_out.data(), d_out_buf, out_alloc);
+        l0.sync();
+
+        int oob = 0, ep_nz = 0, max_ulp = 0;
+        for (int i = 0; i < guard; ++i) {
+            if (got_gu[i] != kSent || got_gu[guard + gu_elems + i] != kSent) ++oob;
+            if (got_out[i] != kSent || got_out[guard + out_elems + i] != kSent) ++oob;
+        }
+        for (int p = 0; p < P; ++p) {
+            const bool owned = (ep_size <= 1) || ((h_ids[p] % ep_size) == ep_rank);
+            for (int c = 0; c < H; ++c) {
+                const uint16_t g = got_out[guard + static_cast<size_t>(p) * H + c];
+                const uint16_t r = ref_out[static_cast<size_t>(p) * H + c];
+                if (!owned && g != 0u) ++ep_nz;
+                const int ulp = bf16_ulp_diff(g, r);
+                max_ulp = std::max(max_ulp, ulp);
+            }
+        }
+        l0.free_device(d_x, x_b); l0.free_device(d_ids, static_cast<size_t>(P) * sizeof(int));
+        l0.free_device(d_perm, static_cast<size_t>(P) * sizeof(int));
+        l0.free_device(d_tiles, static_cast<size_t>(max_tiles) * 3u * sizeof(int));
+        l0.free_device(d_ntiles, sizeof(int)); l0.free_device(d_a8, a8_b);
+        l0.free_device(d_sx, static_cast<size_t>(P) * sizeof(float));
+        l0.free_device(d_gu_buf, gu_alloc); l0.free_device(d_out_buf, out_alloc);
+        s.release(l0);
+
+        const bool ok = (oob == 0 && ep_nz == 0 && max_ulp <= 1);
+        std::printf("[PARITY] %-26s (bkt ) | out_ulp=%d oob=%d ep_nz=%d P=%d tiles=%d | %s\n",
+                    tag, max_ulp, oob, ep_nz, P, ntiles, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+
+    all_ok = test_bucket_xmx_parity("bucket_xmx_k4_1x",       2048, 512, 8, 2, 0, 1, true,  true,  {64}) && all_ok;
+    all_ok = test_bucket_xmx_parity("bucket_xmx_k4_nonshare", 2048, 512, 8, 2, 0, 1, true,  false, {64}) && all_ok;
+    all_ok = test_bucket_xmx_parity("bucket_xmx_generic_mix", 2048, 512, 8, 2, 0, 1, false, true,  {32, 48, 56, 64, 72}) && all_ok;
+    all_ok = test_bucket_xmx_parity("bucket_xmx_k4_TP2",      2048, 256, 8, 2, 0, 1, true,  true,  {64}) && all_ok;
+    all_ok = test_bucket_xmx_parity("bucket_xmx_k4_EP2_r1",   2048, 512, 8, 2, 1, 2, true,  true,  {64}) && all_ok;
+
+    auto test_bucket_wide_tiles = [&](const char* tag, int H, int I, int E, int ep_rank, int ep_size,
+                                      int tile_sz, bool share_gu) -> bool {
+        BenchCfg bc{tag, H, I, E, 2, ep_rank, ep_size, share_gu, false, 0, 0};
+        SlabData s = build_slab(l0, rng, bc, {64});
+        const std::vector<int> exp_cnts = {1, 32, 33, 63, 64, 65, 96, 128, 137};
+        int P = 0; for (int c : exp_cnts) P += c;
+        const int M = (P + 1) / 2; P = M * 2;
+        std::vector<int> h_ids(P, 0);
+        int curp = 0;
+        for (int e = 0; e < (int)exp_cnts.size(); ++e)
+            for (int c = 0; c < exp_cnts[e]; ++c) h_ids[curp++] = e % E;
+        while (curp < P) h_ids[curp++] = (curp * 3) % E;
+        for (int i = P - 1; i > 0; --i) {
+            int j = static_cast<int>(rng_next(rng) % static_cast<uint64_t>(i + 1));
+            std::swap(h_ids[i], h_ids[j]);
+        }
+        auto build_tiles = [&](int tsz, std::vector<int>& perm, std::vector<int>& tiles) {
+            std::vector<int> cnt(E, 0), cur(E, 0);
+            perm.assign(P, 0); tiles.clear();
+            for (int p = 0; p < P; ++p) cnt[h_ids[p]]++;
+            int run = 0;
+            for (int e = 0; e < E; ++e) {
+                cur[e] = run;
+                int rem = cnt[e], r0 = run;
+                while (rem > 0) {
+                    int nr = std::min(tsz, rem);
+                    tiles.push_back(e); tiles.push_back(r0); tiles.push_back(nr);
+                    r0 += nr; rem -= nr;
+                }
+                run += cnt[e];
+            }
+            for (int p = 0; p < P; ++p) perm[cur[h_ids[p]]++] = p;
+        };
+        std::vector<int> h_perm32, h_tiles32, h_permW, h_tilesW;
+        build_tiles(32, h_perm32, h_tiles32);
+        build_tiles(tile_sz, h_permW, h_tilesW);
+        const int nt32 = static_cast<int>(h_tiles32.size() / 3), ntW = static_cast<int>(h_tilesW.size() / 3);
+        const int max_t32 = nt32 + 2, max_tW = ntW + 2;
+        std::vector<uint16_t> h_x(static_cast<size_t>(M) * H);
+        for (auto& v : h_x) v = f32_to_bf16_rne((static_cast<int>(rng_next(rng) % 200u) - 100) * 0.01f);
+        const int guard = 1024;
+        const uint16_t kSent = 0xBEEFu;
+        const size_t x_b = h_x.size() * 2u, gu_b = static_cast<size_t>(P) * 2u * I * 2u;
+        const size_t out_e = static_cast<size_t>(P) * H, out_a = (out_e + 2u * guard) * 2u;
+        void* d_x = l0.alloc_device(x_b, 64);
+        void* d_ids = l0.alloc_device(static_cast<size_t>(P) * 4u, 64);
+        void* d_perm = l0.alloc_device(static_cast<size_t>(P) * 4u, 64);
+        void* d_tiles = l0.alloc_device(static_cast<size_t>(std::max(max_t32, max_tW)) * 12u, 64);
+        void* d_nt = l0.alloc_device(4u, 64);
+        void* d_a8 = l0.alloc_device(static_cast<size_t>(P) * std::max(H, I), 64);
+        void* d_sx = l0.alloc_device(static_cast<size_t>(P) * 4u, 64);
+        void* d_gu = l0.alloc_device(gu_b, 64);
+        void* d_out_buf = l0.alloc_device(out_a, 64);
+        uint16_t* d_out = static_cast<uint16_t*>(d_out_buf) + guard;
+        uint16_t* d_up = static_cast<uint16_t*>(d_gu) + static_cast<size_t>(P) * I;
+        l0.h2d(d_x, h_x.data(), x_b);
+        l0.h2d(d_ids, h_ids.data(), static_cast<size_t>(P) * 4u);
+        auto run_one = [&](int tsz, const std::vector<int>& pm, const std::vector<int>& tl, int nt, int mt, std::vector<uint16_t>& dst) {
+            std::vector<uint16_t> init_o(out_e + 2u * guard, kSent);
+            l0.h2d(d_perm, pm.data(), pm.size() * 4u);
+            l0.h2d(d_tiles, tl.data(), tl.size() * 4u);
+            l0.h2d(d_nt, &nt, 4u);
+            l0.h2d(d_out_buf, init_o.data(), out_a);
+            l0.sync();
+            xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, P, 2, 0, E, s.E_loc, ep_rank, ep_size);
+            if (share_gu) {
+                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, true, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_gu, s.stride, s.svh_stride, P, mt, H, I, I, 0, 2, E, s.E_loc, ep_rank, ep_size, tsz);
+            } else {
+                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, true, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_gu, s.stride, s.svh_stride, P, mt, H, I, I, 0, 1, E, s.E_loc, ep_rank, ep_size, tsz);
+                xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, P, 2, 1, E, s.E_loc, ep_rank, ep_size);
+                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, true, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_up, s.stride, s.svh_stride, P, mt, H, I, I, 1, 1, E, s.E_loc, ep_rank, ep_size, tsz);
+            }
+            xefitq_v4_launch_moe_bucket_silu_actq_s8(l0, kern, d_gu, d_up, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, I, P, E, s.E_loc, ep_rank, ep_size);
+            xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, true, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, d_perm, d_a8, d_sx, d_out, s.stride, s.svh_stride, P, mt, I, H, I, 2, 1, E, s.E_loc, ep_rank, ep_size, tsz);
+            l0.sync();
+            dst.resize(out_e + 2u * guard);
+            l0.d2h(dst.data(), d_out_buf, out_a);
+            l0.sync();
+        };
+        std::vector<uint16_t> ref, got;
+        run_one(32, h_perm32, h_tiles32, nt32, max_t32, ref);
+        run_one(tile_sz, h_permW, h_tilesW, ntW, max_tW, got);
+        int oob = 0, ep_nz = 0, max_ulp = 0;
+        for (int i = 0; i < guard; ++i) {
+            if (got[i] != kSent || got[guard + out_e + i] != kSent) ++oob;
+        }
+        for (int p = 0; p < P; ++p) {
+            const bool owned = (ep_size <= 1) || ((h_ids[p] % ep_size) == ep_rank);
+            for (int c = 0; c < H; ++c) {
+                const uint16_t g = got[guard + static_cast<size_t>(p) * H + c];
+                const uint16_t r = ref[guard + static_cast<size_t>(p) * H + c];
+                if (!owned && g != 0u) ++ep_nz;
+                max_ulp = std::max(max_ulp, bf16_ulp_diff(g, r));
+            }
+        }
+        l0.free_device(d_x, x_b); l0.free_device(d_ids, static_cast<size_t>(P) * 4u);
+        l0.free_device(d_perm, static_cast<size_t>(P) * 4u); l0.free_device(d_tiles, static_cast<size_t>(std::max(max_t32, max_tW)) * 12u);
+        l0.free_device(d_nt, 4u); l0.free_device(d_a8, static_cast<size_t>(P) * std::max(H, I));
+        l0.free_device(d_sx, static_cast<size_t>(P) * 4u); l0.free_device(d_gu, gu_b); l0.free_device(d_out_buf, out_a);
+        s.release(l0);
+        const bool ok = (oob == 0 && ep_nz == 0 && max_ulp == 0);
+        std::printf("[PARITY] %-26s (t%3d) | out_ulp=%d oob=%d ep_nz=%d P=%d tiles=%d | %s\n",
+                    tag, tile_sz, max_ulp, oob, ep_nz, P, ntW, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+    all_ok = test_bucket_wide_tiles("bucket_m64_k4_1x",      2048, 512, 9, 0, 1,  64, true)  && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m64_k4_nonsh",   2048, 512, 9, 0, 1,  64, false) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m64_k4_EP2_r1",  2048, 512, 9, 1, 2,  64, true)  && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m128_k4_1x",     2048, 512, 9, 0, 1, 128, true)  && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m128_k4_nonsh",  2048, 512, 9, 0, 1, 128, false) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m128_k4_TP2",    2048, 256, 9, 0, 1, 128, true)  && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m128_k4_EP2_r1", 2048, 512, 9, 1, 2, 128, true)  && all_ok;
+
     if (!all_ok) {
         std::fprintf(stderr, "test_xefitq_v4_moe_gpu: FAILED\n");
         return 1;
