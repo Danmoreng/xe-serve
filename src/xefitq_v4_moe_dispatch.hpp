@@ -128,20 +128,27 @@ inline void xefitq_v4_launch_moe_bucket_xmx_m32(
     const void* d_a8, const void* d_sx, void* d_out,
     uint64_t expert_stride_bytes, uint32_t svh_stride,
     int P, int max_tiles, int K, int N, int I_local, int proj_base, int proj_cnt,
-    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1, int tile_sz = 32) {
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1, int tile_sz = 32, int fixed_k = 0) {
     if (P <= 0 || max_tiles <= 0 || K <= 0 || N <= 0 || proj_cnt <= 0) return;
     static const bool no_n512 = (std::getenv("XE_KROQ_NO_N512") != nullptr && std::getenv("XE_KROQ_NO_N512")[0] == '1');
+    const int eff_k = (fixed_k != 0) ? fixed_k : (all_k4 ? 4 : 0);
     ze_kernel_handle_t kern = nullptr;
     uint32_t gx = static_cast<uint32_t>((N + 127) / 128);
-    if (all_k4 && tile_sz == 128 && !no_n512 && (N & 511) == 0 && k.k_moe_bucket_xmx_m128_n512_k4) {
+    if (eff_k == 4 && tile_sz == 128 && !no_n512 && (N & 511) == 0 && k.k_moe_bucket_xmx_m128_n512_k4) {
         kern = k.k_moe_bucket_xmx_m128_n512_k4;
         gx = static_cast<uint32_t>(N >> 9);
-    } else if (all_k4 && tile_sz == 128 && k.k_moe_bucket_xmx_m128_k4) kern = k.k_moe_bucket_xmx_m128_k4;
-    else if (all_k4 && tile_sz == 64 && !no_n512 && (N & 511) == 0 && k.k_moe_bucket_xmx_m64_n512_k4) {
+    } else if (eff_k == 4 && tile_sz == 128 && k.k_moe_bucket_xmx_m128_k4) kern = k.k_moe_bucket_xmx_m128_k4;
+    else if (eff_k == 4 && tile_sz == 64 && !no_n512 && (N & 511) == 0 && k.k_moe_bucket_xmx_m64_n512_k4) {
         kern = k.k_moe_bucket_xmx_m64_n512_k4;
         gx = static_cast<uint32_t>(N >> 9);
-    } else if (all_k4 && tile_sz == 64 && k.k_moe_bucket_xmx_m64_k4) kern = k.k_moe_bucket_xmx_m64_k4;
-    else kern = all_k4 ? k.k_moe_bucket_xmx_m32_k4 : k.k_moe_bucket_xmx_m32_generic;
+    } else if (eff_k == 4 && tile_sz == 64 && k.k_moe_bucket_xmx_m64_k4) kern = k.k_moe_bucket_xmx_m64_k4;
+    else if (eff_k == 3 && tile_sz == 128 && !no_n512 && (N & 511) == 0 && k.k_moe_bucket_xmx_m128_n512_k3) {
+        kern = k.k_moe_bucket_xmx_m128_n512_k3;
+        gx = static_cast<uint32_t>(N >> 9);
+    } else if (eff_k == 3 && tile_sz == 64 && !no_n512 && (N & 511) == 0 && k.k_moe_bucket_xmx_m64_n512_k3) {
+        kern = k.k_moe_bucket_xmx_m64_n512_k3;
+        gx = static_cast<uint32_t>(N >> 9);
+    } else kern = (eff_k == 4) ? k.k_moe_bucket_xmx_m32_k4 : k.k_moe_bucket_xmx_m32_generic;
     if (!kern) throw std::runtime_error("missing xefitq_v4_moe_bucket_xmx kernel");
     l0.launch(kern, gx, static_cast<uint32_t>(max_tiles), static_cast<uint32_t>(proj_cnt),
               512u, 1u, 1u,

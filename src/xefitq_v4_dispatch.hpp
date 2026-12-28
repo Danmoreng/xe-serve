@@ -139,7 +139,7 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_moe_repack_silu_mul = nullptr, k_moe_scatter_rows = nullptr;
     ze_kernel_handle_t k_moe_bucket_actq_s8 = nullptr, k_moe_bucket_silu_actq_s8 = nullptr;
     ze_kernel_handle_t k_moe_bucket_xmx_m32_k4 = nullptr, k_moe_bucket_xmx_m32_generic = nullptr;
-    ze_kernel_handle_t k_moe_bucket_xmx_m64_k4 = nullptr, k_moe_bucket_xmx_m128_k4 = nullptr, k_moe_bucket_xmx_m64_n512_k4 = nullptr, k_moe_bucket_xmx_m128_n512_k4 = nullptr;
+    ze_kernel_handle_t k_moe_bucket_xmx_m64_k4 = nullptr, k_moe_bucket_xmx_m128_k4 = nullptr, k_moe_bucket_xmx_m64_n512_k4 = nullptr, k_moe_bucket_xmx_m128_n512_k4 = nullptr, k_moe_bucket_xmx_m64_n512_k3 = nullptr, k_moe_bucket_xmx_m128_n512_k3 = nullptr;
 
     int xe_cores = 16;
     bool loaded = false;
@@ -204,7 +204,7 @@ struct XeFitqV4Kernels {
         k_gemm_s8s8_32x32   = gk(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_epilogue");
         k_gemm_f16_32x32    = gk(mod_prefill, "xefitq_v4_gemm_f16_32x32_h128_epilogue");
         k_direct_reg_m32_k4 = gk(mod_prefill, "xefitq_v4_direct_reg_s8s8_m32_k4");
-        k_moe_bucket_xmx_m128_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_k4"); k_moe_bucket_xmx_m128_n512_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k4");
+        k_moe_bucket_xmx_m128_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_k4"); k_moe_bucket_xmx_m128_n512_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k4"); k_moe_bucket_xmx_m128_n512_k3 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k3");
 
         try {
             mod_batch_xmx = l0.load_module(kernel_dir, "xefitq_v4_batch_xmx", kDecFlags);
@@ -230,10 +230,11 @@ struct XeFitqV4Kernels {
             k_moe_bucket_xmx_m32_generic = gk(mod_moe, "xefitq_v4_moe_bucket_xmx_m32_generic");
             k_moe_bucket_xmx_m64_k4      = gk(mod_moe, "xefitq_v4_moe_bucket_xmx_m64_k4");
             k_moe_bucket_xmx_m64_n512_k4 = gk(mod_moe, "xefitq_v4_moe_bucket_xmx_m64_n512_k4");
+            k_moe_bucket_xmx_m64_n512_k3 = gk(mod_moe, "xefitq_v4_moe_bucket_xmx_m64_n512_k3");
         } catch (...) {
             mod_moe = nullptr;
             k_moe_grouped_m1_gateup_silu = k_moe_grouped_m1_down = k_moe_repack_silu_mul = k_moe_scatter_rows = nullptr;
-            k_moe_bucket_actq_s8 = k_moe_bucket_silu_actq_s8 = k_moe_bucket_xmx_m32_k4 = k_moe_bucket_xmx_m32_generic = k_moe_bucket_xmx_m64_k4 = k_moe_bucket_xmx_m64_n512_k4 = nullptr;
+            k_moe_bucket_actq_s8 = k_moe_bucket_silu_actq_s8 = k_moe_bucket_xmx_m32_k4 = k_moe_bucket_xmx_m32_generic = k_moe_bucket_xmx_m64_k4 = k_moe_bucket_xmx_m64_n512_k4 = k_moe_bucket_xmx_m64_n512_k3 = nullptr;
         }
 
         loaded = (k_dec_m1_generic != nullptr && k_h128_epilogue != nullptr &&

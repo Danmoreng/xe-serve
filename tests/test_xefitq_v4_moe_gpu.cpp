@@ -1040,9 +1040,9 @@ int main(int argc, char** argv) {
     all_ok = test_bucket_xmx_parity("bucket_xmx_k4_EP2_r1",   2048, 512, 8, 2, 1, 2, true,  true,  {64}) && all_ok;
 
     auto test_bucket_wide_tiles = [&](const char* tag, int H, int I, int E, int ep_rank, int ep_size,
-                                      int tile_sz, bool share_gu) -> bool {
+                                      int tile_sz, bool share_gu, int fixed_k = 4) -> bool {
         BenchCfg bc{tag, H, I, E, 2, ep_rank, ep_size, share_gu, false, 0, 0};
-        SlabData s = build_slab(l0, rng, bc, {64});
+        SlabData s = build_slab(l0, rng, bc, {(uint32_t)(fixed_k * 16)});
         const std::vector<int> exp_cnts = {1, 32, 33, 63, 64, 65, 96, 128, 137};
         int P = 0; for (int c : exp_cnts) P += c;
         const int M = (P + 1) / 2; P = M * 2;
@@ -1104,15 +1104,16 @@ int main(int argc, char** argv) {
             l0.h2d(d_out_buf, init_o.data(), out_a);
             l0.sync();
             xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, P, 2, 0, E, s.E_loc, ep_rank, ep_size);
+            const bool is_k4 = (fixed_k == 4);
             if (share_gu) {
-                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, true, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_gu, s.stride, s.svh_stride, P, mt, H, I, I, 0, 2, E, s.E_loc, ep_rank, ep_size, tsz);
+                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, is_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_gu, s.stride, s.svh_stride, P, mt, H, I, I, 0, 2, E, s.E_loc, ep_rank, ep_size, tsz, fixed_k);
             } else {
-                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, true, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_gu, s.stride, s.svh_stride, P, mt, H, I, I, 0, 1, E, s.E_loc, ep_rank, ep_size, tsz);
+                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, is_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_gu, s.stride, s.svh_stride, P, mt, H, I, I, 0, 1, E, s.E_loc, ep_rank, ep_size, tsz, fixed_k);
                 xefitq_v4_launch_moe_bucket_actq_s8(l0, kern, d_x, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, P, 2, 1, E, s.E_loc, ep_rank, ep_size);
-                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, true, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_up, s.stride, s.svh_stride, P, mt, H, I, I, 1, 1, E, s.E_loc, ep_rank, ep_size, tsz);
+                xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, is_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, nullptr, d_a8, d_sx, d_up, s.stride, s.svh_stride, P, mt, H, I, I, 1, 1, E, s.E_loc, ep_rank, ep_size, tsz, fixed_k);
             }
             xefitq_v4_launch_moe_bucket_silu_actq_s8(l0, kern, d_gu, d_up, d_perm, d_ids, s.d_meta, s.d_suh, d_a8, d_sx, s.suh_stride, H, I, P, E, s.E_loc, ep_rank, ep_size);
-            xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, true, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, d_perm, d_a8, d_sx, d_out, s.stride, s.svh_stride, P, mt, I, H, I, 2, 1, E, s.E_loc, ep_rank, ep_size, tsz);
+            xefitq_v4_launch_moe_bucket_xmx_m32(l0, kern, is_k4, s.d_slab, s.d_meta, s.d_svh, d_tiles, d_nt, d_perm, d_a8, d_sx, d_out, s.stride, s.svh_stride, P, mt, I, H, I, 2, 1, E, s.E_loc, ep_rank, ep_size, tsz, fixed_k);
             l0.sync();
             dst.resize(out_e + 2u * guard);
             l0.d2h(dst.data(), d_out_buf, out_a);
@@ -1151,6 +1152,12 @@ int main(int argc, char** argv) {
     all_ok = test_bucket_wide_tiles("bucket_m128_k4_nonsh",  2048, 512, 9, 0, 1, 128, false) && all_ok;
     all_ok = test_bucket_wide_tiles("bucket_m128_k4_TP2",    2048, 256, 9, 0, 1, 128, true)  && all_ok;
     all_ok = test_bucket_wide_tiles("bucket_m128_k4_EP2_r1", 2048, 512, 9, 1, 2, 128, true)  && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m64_k3_1x",      2048, 512, 9, 0, 1,  64, true,  3) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m64_k3_nonsh",   2048, 512, 9, 0, 1,  64, false, 3) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m64_k3_EP2_r1",  2048, 512, 9, 1, 2,  64, true,  3) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m128_k3_1x",     2048, 512, 9, 0, 1, 128, true,  3) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m128_k3_nonsh",  2048, 512, 9, 0, 1, 128, false, 3) && all_ok;
+    all_ok = test_bucket_wide_tiles("bucket_m128_k3_EP2_r1", 2048, 512, 9, 1, 2, 128, true,  3) && all_ok;
 
     if (!all_ok) {
         std::fprintf(stderr, "test_xefitq_v4_moe_gpu: FAILED\n");

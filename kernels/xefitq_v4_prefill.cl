@@ -2708,6 +2708,189 @@ __kernel void xefitq_v4_moe_bucket_xmx_m128_n512_k4(
     XF_M128N_FLUSH8(cC, 96); XF_M128N_FLUSH8(cD,104); XF_M128N_FLUSH8(cE,112); XF_M128N_FLUSH8(cF,120);
 }
 #undef XF_M128N_DPAS_Q
-#undef XF_M128N_FLUSH8
 #undef XF_M128N_PREFETCH_A
+
+// ---------------------------------------------------------------------------
+// Kernel 18: Zero-K-Split Bucketed INT8 XMX M128xN512 K3 (n16=48, 3.000 bpw)
+//   Exact twin of m128_n512_k4 with 24 uint32/tile K=3 direct-register unpack.
+//   Grid:  (N / 512, max_tiles, proj_cnt), Local: (512, 1, 1)  [requires N % 512 == 0]
+// ---------------------------------------------------------------------------
+inline uint2 xf_load_k3_raw(__global const uint *__restrict tw32, const int lane) {
+    const int odd = lane & 1;
+    const int p3  = (lane >> 1) * 3;
+    return (uint2)(tw32[p3 + odd], tw32[p3 + odd + 1]);
+}
+
+inline int4 xf_unpack_k3_raw(const uint2 raw, const int lane) {
+    const int odd = lane & 1;
+    const uint w0 = raw.x;
+    const uint w1 = raw.y;
+    const uint u0 = (odd != 0) ? (w0 >> 16)       : (w0 & 0xFFFFu);
+    const uint u1 = (odd != 0) ? (w1 & 0xFFFFu)   : (w0 >> 16);
+    const uint u2 = (odd != 0) ? (w1 >> 16)       : (w1 & 0xFFFFu);
+#ifdef XEFITQ_PORTABLE_CPU
+    const uint up = 0u; (void)lane;
+#else
+    const uint u2_last = sub_group_broadcast(u2, 15u);
+    const uint up = (lane == 0) ? u2_last : sub_group_shuffle_up(u2, 1u);
+#endif
+    const uint hi = (up << 16) | u0;
+    const uint lo = (u1 << 16) | u2;
+    const uint c0_lo = xf_v4_quad_s8_3600(
+        (ushort)(hi >> 13), (ushort)(hi >> 10),
+        (ushort)((u0 << 11) | (u1 >> 5)), (ushort)((u0 << 14) | (u1 >> 2)));
+    const uint c0_hi = xf_v4_quad_s8_3600(
+        (ushort)(hi >>  7), (ushort)(hi >>  4),
+        (ushort)(lo >> 15), (ushort)(lo >> 12));
+    const uint c1_lo = xf_v4_quad_s8_3600(
+        (ushort)(hi >>  1), (ushort)((hi << 2) | (u1 >> 14)),
+        (ushort)(lo >>  9), (ushort)(lo >>  6));
+    const uint c1_hi = xf_v4_quad_s8_3600(
+        (ushort)((u0 << 5) | (u1 >> 11)), (ushort)((u0 << 8) | (u1 >> 8)),
+        (ushort)(lo >>  3), (ushort)(lo >>  0));
+    const uint send_lo = (odd == 0) ? c1_lo : c0_lo;
+    const uint send_hi = (odd == 0) ? c1_hi : c0_hi;
+    const uint recv_lo = sub_group_shuffle_xor(send_lo, 1);
+    const uint recv_hi = sub_group_shuffle_xor(send_hi, 1);
+    const uint q0 = (odd == 0) ? c0_lo : recv_lo;
+    const uint q1 = (odd == 0) ? recv_lo : c1_lo;
+    const uint q2 = (odd == 0) ? c0_hi : recv_hi;
+    const uint q3 = (odd == 0) ? recv_hi : c1_hi;
+    return (int4)(
+        as_int(xf_rotl4_lane(q0, lane)),
+        as_int(xf_rotl4_lane(q1, lane)),
+        as_int(xf_rotl4_lane(q2, lane)),
+        as_int(xf_rotl4_lane(q3, lane)));
+}
+
+#define XF_M128NK3_PREFETCH_A(KT_POS) \
+    do { \
+        if (sg < 4 && (sg * 32) < nr) { \
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c( \
+                (__global void *)d_a8, K, P, K, (int2)((KT_POS) << 3, row0 + sg * 32)); \
+        } \
+    } while (0)
+
+#define XF_M128NK3_DPAS_Q(C0, C1, C2, C3, RB) \
+    if (nr > (RB)) { \
+        ushort _a0[32]; \
+        intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)d_a8, K, P, K, (int2)(kt << 3, row0 + (RB)), _a0); \
+        C0 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &_a0[0])),  _b, C0); \
+        if (nr > (RB) +  8) C1 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &_a0[8])),  _b, C1); \
+        if (nr > (RB) + 16) C2 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &_a0[16])), _b, C2); \
+        if (nr > (RB) + 24) C3 = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &_a0[24])), _b, C3); \
+    }
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(512, 1, 1)))
+__kernel void xefitq_v4_moe_bucket_xmx_m128_n512_k3(
+    __global const uchar           *__restrict d_slab,
+    __global const XfMoeDevMeta128 *__restrict d_exp_meta,
+    __global const half            *__restrict d_svh_all,
+    __global const int             *__restrict d_tiles,
+    __global const int             *__restrict d_ntiles,
+    __global const int             *__restrict d_perm,
+    __global const char            *__restrict d_a8,
+    __global const float           *__restrict d_sx,
+    __global ushort                *__restrict d_out,
+    const ulong expert_stride_bytes,
+    const uint  svh_stride,
+    const int   P,
+    const int   K,
+    const int   N,
+    const int   I_local,
+    const int   proj_base,
+    const int   E_total,
+    const int   E_loc,
+    const int   ep_rank,
+    const int   ep_size
+) {
+    __local float slm_f[4][8][8][16];
+    __local float slm_h[4][8][8][16];
+    const int wg_x = (int)get_group_id(0);
+    const int t    = (int)get_group_id(1);
+    const int gz   = (int)get_group_id(2);
+    if (t >= d_ntiles[0]) return;
+    const int e    = d_tiles[3 * t + 0];
+    const int row0 = d_tiles[3 * t + 1];
+    const int nr   = d_tiles[3 * t + 2];
+    if (nr <= 0) return;
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int hb    = sg >> 3;
+    const int sg_n  = sg & 7;
+    const int sn    = sg_n >> 1;
+    const int odd_n = sg_n & 1;
+    const int pj    = proj_base + gz;
+    __global ushort *Y_out = d_out + (size_t)gz * (size_t)P * (size_t)N;
+    const int slot_e = xf_moe128_local_slot(e, E_total, E_loc, ep_rank, ep_size);
+    if (slot_e < 0) {
+        if (pj == 2) {
+            const int col = wg_x * 512 + sg * 16 + lane;
+            if (col < N) {
+                for (int rr = 0; rr < nr; ++rr) {
+                    const int gm = row0 + rr;
+                    const int dst_r = (d_perm != 0) ? d_perm[gm] : gm;
+                    Y_out[(long)dst_r * N + col] = (ushort)0;
+                }
+            }
+        }
+        return;
+    }
+    const XfMoeDevMeta128 meta = d_exp_meta[slot_e];
+    const uint p_off   = (pj == 0) ? meta.gate_off    : ((pj == 1) ? meta.up_off    : meta.down_off);
+    const uint p_flags = (pj == 0) ? meta.gate_flags  : ((pj == 1) ? meta.up_flags  : meta.down_flags);
+    const float p_g    = (pj == 0) ? meta.gate_g      : ((pj == 1) ? meta.up_g      : meta.down_g);
+    const int p_hout   = (int)((p_flags >> 3u) & 3u);
+    const float w_scale = XF_MOE128_SW_3600 * p_g;
+    const float k_h128  = w_scale * XF_MOE128_INV_SQRT128;
+    __global const uchar *w_base = d_slab + (ulong)slot_e * expert_stride_bytes + (ulong)p_off;
+    __global const half  *svh_p  = d_svh_all + (size_t)slot_e * (size_t)svh_stride + (size_t)(pj * I_local);
+    const int n_tile    = wg_x * 32 + sg;
+    const int n0        = n_tile << 4;
+    const int col       = n0 + lane;
+    const bool ok_col   = (col < N);
+    const int n_tiles_n = N >> 4;
+    const int k_tiles   = K >> 4;
+    const long tw_step  = (long)n_tiles_n * 24L;
+    __global const uint *tw_p = (__global const uint *)w_base + (long)n_tile * 24L;
+
+    XF_M128NK3_PREFETCH_A(0);
+    uint2 raw_lo = xf_load_k3_raw(tw_p, lane);
+    uint2 raw_hi = xf_load_k3_raw(tw_p + tw_step, lane);
+
+    int8 c0 = (int8)(0), c1 = (int8)(0), c2 = (int8)(0), c3 = (int8)(0);
+    int8 c4 = (int8)(0), c5 = (int8)(0), c6 = (int8)(0), c7 = (int8)(0);
+    int8 c8 = (int8)(0), c9 = (int8)(0), cA = (int8)(0), cB = (int8)(0);
+    int8 cC = (int8)(0), cD = (int8)(0), cE = (int8)(0), cF = (int8)(0);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int kt = 0; kt < k_tiles; kt += 2) {
+        if ((kt & 3) == 0 && (kt + 4 < k_tiles)) {
+            XF_M128NK3_PREFETCH_A(kt + 4);
+        }
+        uint2 n_lo = raw_lo, n_hi = raw_hi;
+        if (kt + 2 < k_tiles) {
+            __global const uint *tw_next = tw_p + (long)(kt + 2) * tw_step;
+            n_lo = xf_load_k3_raw(tw_next, lane);
+            n_hi = xf_load_k3_raw(tw_next + tw_step, lane);
+        }
+        const int8 _b = (int8)(xf_unpack_k3_raw(raw_lo, lane), xf_unpack_k3_raw(raw_hi, lane));
+        XF_M128NK3_DPAS_Q(c0, c1, c2, c3,  0);
+        XF_M128NK3_DPAS_Q(c4, c5, c6, c7, 32);
+        XF_M128NK3_DPAS_Q(c8, c9, cA, cB, 64);
+        XF_M128NK3_DPAS_Q(cC, cD, cE, cF, 96);
+        raw_lo = n_lo;
+        raw_hi = n_hi;
+    }
+
+    const float sv = ok_col ? (float)svh_p[col] : 0.0f;
+    const bool fast_st = (d_perm == 0) && ((N & 15) == 0) && (n0 + 16 <= N);
+    XF_M128N_FLUSH8(c0,  0); XF_M128N_FLUSH8(c1,  8); XF_M128N_FLUSH8(c2, 16); XF_M128N_FLUSH8(c3, 24);
+    XF_M128N_FLUSH8(c4, 32); XF_M128N_FLUSH8(c5, 40); XF_M128N_FLUSH8(c6, 48); XF_M128N_FLUSH8(c7, 56);
+    XF_M128N_FLUSH8(c8, 64); XF_M128N_FLUSH8(c9, 72); XF_M128N_FLUSH8(cA, 80); XF_M128N_FLUSH8(cB, 88);
+    XF_M128N_FLUSH8(cC, 96); XF_M128N_FLUSH8(cD,104); XF_M128N_FLUSH8(cE,112); XF_M128N_FLUSH8(cF,120);
+}
+#undef XF_M128NK3_DPAS_Q
+#undef XF_M128NK3_PREFETCH_A
+#undef XF_M128N_FLUSH8
+
 
