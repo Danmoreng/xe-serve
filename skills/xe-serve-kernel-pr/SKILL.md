@@ -46,14 +46,20 @@ xe-serve ... --kernels "$SCRATCH"
 - Build **every** module that compiles the changed code, both GRF twins included. A helper change that is only built in the 128-GRF twin is unproven in the 256-GRF one.
 - `build_all.sh` fails on a wrong kernel count, on spill for `bmg_g21` or `bmg_g31`, and on `Float64` in the SPIR-V. `L0Runtime` checks spill again at load.
 - In a `*_decode128` twin the spill check covers only the prefixes listed in `build_all.sh`. List every kernel that decode dispatches, and prune prefill-only kernels with `-D<MOD>_DECODE128_ONLY`.
-- Module lists live in `install.sh` (`KERNEL_STEMS`, `OPTIONAL_KERNEL_STEMS`) and must match `src/hardware_doctor.hpp`. `python3 tests/test_kernel_manifest.py` checks both and prints the current counts. Load optional modules with `try_get_kernel` and a fallback.
+- Module lists live in `install.sh` (`KERNEL_STEMS`, `OPTIONAL_KERNEL_STEMS`) and must match `src/hardware_doctor.hpp`. `python3 tests/test_kernel_manifest.py` checks both and prints the current counts. When loading optional modules, **log clearly on fallback** and never silently drop off XMX to scalar (`XS-FBK-01`); `tests/test_ratchet.py` pins `try_get_kernel(` counts.
 - Search `src/` and `tests/` before you delete a kernel. Add every new test to `tests/cpu_suites.py`.
 
 ## 4. Prove equality
 
 - **Lossless change & `M=1` vs `M>1` raw-bit invariance:** compare **output bytes** (raw FP32 partials and BF16 stores) between old and new kernels with dual-sentinel OOB guards (`0xdead`/`0xbabe`) so missing or OOB stores show. Whenever a `.cl` kernel has `M==1` vs `M>1` or split-KV/tree-mask branches, test `M=1,2,4,8,16`, cancellation impulses (`#462`), partial tiles, `pos0 % 16` boundaries, at least 3 seeds, and for decoders every code in every lane.
 - **Lossy change:** KL or `rel_l2` against BF16, plus `ndiff = 0` against a CPU reference of the same format.
-- **Model level (20-case gate):** **never claim `ndiff = 0` from 1–4 short 64-token greedy prompts alone.** Run `python3 tests/xe_exact_parity_harness.py --family <fam> --model <dir> --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both` (`9` greedy + `11` real `T>0` sampled, `96–256` tokens, checking `reasoning_content`, `content`, `completion_tokens`, `finish_reason`, and cold `cached_tokens == 0`), plus `base_vs_candidate` against `main`.
+- **Model level (20-case + long-context ladder, rule `XS-PAR-01`):** **never claim `ndiff = 0` from 1–4 short 64-token greedy prompts alone.** Run BOTH the 20-case adversarial bank and the **long-context depth ladder** (`8K -> 128K+`, greedy + real `T>0` sampled, thinking OFF & ON, anti-vacuous depth gate):
+  ```bash
+  python3 tests/xe_exact_parity_harness.py --family <fam> --model <dir> \
+    --long-context --context-depths 8192,32768,65536,131072 \
+    --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both
+  ```
+  Plus `base_vs_candidate` against `main` when replacing an existing kernel. Paste the receipt under `## Long-Context Lossless Parity (ndiff = 0)` in the PR.
 
 ## 5. Benchmark
 
@@ -66,4 +72,4 @@ xe-serve ... --kernels "$SCRATCH"
 
 ## 6. Ship
 
-Keep a rollback: an env toggle when the host chooses between kernels, `git revert` when a bit-exact rewrite replaces one in place. In the PR, give the measurement shape, medians with ranges, parity evidence, spill result on both SKUs and an explicit "not tested" line. Then run `xe-serve-contracts` §8.
+Keep a rollback: an env toggle when the host chooses between kernels, `git revert` when a bit-exact rewrite replaces one in place. In the PR, give the measurement shape, medians with ranges, long-context `ndiff = 0` receipt (`XS-PAR-01`), spill result on both SKUs under the pinned release `ocloc`, and an explicit "not tested" line. Then run the `xe-serve-contracts` Verification Ladder (`./scripts/check-pr.sh`).
