@@ -296,6 +296,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
     target_link_libraries(test_qwen4_vision_residency_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
+# Optional two-slot MTP and rejection check against serial, full-vocabulary logits.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_nemochonk_pair_gpu.cpp")
+    add_executable(check_nemochonk_pair_gpu EXCLUDE_FROM_ALL
+        tests/check_nemochonk_pair_gpu.cpp
+        src/nemochonk_model.cpp
+        src/qwen4_model.cpp
+        src/l0_runtime.cpp
+        src/safetensors.cpp
+    )
+    target_include_directories(check_nemochonk_pair_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(check_nemochonk_pair_gpu PRIVATE ${XE_ENGINE_FLAGS})
+    target_link_libraries(check_nemochonk_pair_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
+
 # GPU check of the NemoChonk Pixtral vision encoder against reference embeddings (no text model loaded).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_vision_gpu.cpp")
     add_executable(test_nemochonk_vision_gpu EXCLUDE_FROM_ALL
