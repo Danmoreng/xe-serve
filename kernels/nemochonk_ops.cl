@@ -1336,6 +1336,7 @@ kernel void nc_fp8_xmx_gemm(
         }
     }
 }
+
 #endif
 
 // 128-GRF High-Bandwidth Vectorized BF16 Decode/Verify GEMV (M = 1..4, out_f32 = 0|1).
@@ -2106,10 +2107,10 @@ kernel void nc_fp8_u8_gemv_bf16_pair8(
         const float sc1 = nc_e8m0_to_f((uint)srow1[kb]) * 256.0f;
         const uint4 wq0 = *(global const uint4*)(wrow0 + k);
         const uint4 wq1 = *(global const uint4*)(wrow1 + k);
-        const half8 w0_lo = nc_e4m3_u32x2_to_h8(wq0.x, wq0.y);
-        const half8 w0_hi = nc_e4m3_u32x2_to_h8(wq0.z, wq0.w);
-        const half8 w1_lo = nc_e4m3_u32x2_to_h8(wq1.x, wq1.y);
-        const half8 w1_hi = nc_e4m3_u32x2_to_h8(wq1.z, wq1.w);
+        const float8 w0_lo = convert_float8(nc_e4m3_u32x2_to_h8(wq0.x, wq0.y));
+        const float8 w0_hi = convert_float8(nc_e4m3_u32x2_to_h8(wq0.z, wq0.w));
+        const float8 w1_lo = convert_float8(nc_e4m3_u32x2_to_h8(wq1.x, wq1.y));
+        const float8 w1_hi = convert_float8(nc_e4m3_u32x2_to_h8(wq1.z, wq1.w));
         #define NC_FP8_PAIR8_DOT(ROW, ACC0, ACC1) { \
             global const uint4* ap = (global const uint4*)(A + (size_t)(ROW) * (size_t)a_stride + k); \
             const ushort8 u0 = as_ushort8(ap[0]), u1 = as_ushort8(ap[1]); \
@@ -2117,8 +2118,8 @@ kernel void nc_fp8_u8_gemv_bf16_pair8(
                                         nc_bf2f(u0.s4), nc_bf2f(u0.s5), nc_bf2f(u0.s6), nc_bf2f(u0.s7)); \
             const float8 af1 = (float8)(nc_bf2f(u1.s0), nc_bf2f(u1.s1), nc_bf2f(u1.s2), nc_bf2f(u1.s3), \
                                         nc_bf2f(u1.s4), nc_bf2f(u1.s5), nc_bf2f(u1.s6), nc_bf2f(u1.s7)); \
-            { float8 p = af0 * convert_float8(w0_lo) + af1 * convert_float8(w0_hi); ACC0 += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc0; } \
-            { float8 p = af0 * convert_float8(w1_lo) + af1 * convert_float8(w1_hi); ACC1 += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc1; } \
+            { float8 p = af0 * w0_lo + af1 * w0_hi; ACC0 += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc0; } \
+            { float8 p = af0 * w1_lo + af1 * w1_hi; ACC1 += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc1; } \
         }
         NC_FP8_PAIR8_DOT(0, a00, a10);
         NC_FP8_PAIR8_DOT(1, a01, a11);
@@ -2177,8 +2178,8 @@ kernel void nc_fp8_u8_gemv_bf16_m16(
             const int k = (kb << 5) + (hh << 4);
             const float sc = nc_e8m0_to_f((uint)srow[kb]) * 256.0f;
             const uint4 wq = *(global const uint4*)(wrow + k);
-            const half8 w_lo = nc_e4m3_u32x2_to_h8(wq.x, wq.y);
-            const half8 w_hi = nc_e4m3_u32x2_to_h8(wq.z, wq.w);
+            const float8 wf0 = convert_float8(nc_e4m3_u32x2_to_h8(wq.x, wq.y));
+            const float8 wf1 = convert_float8(nc_e4m3_u32x2_to_h8(wq.z, wq.w));
             #define NC_FP8_M16_DOT(R, ACC) { \
                 global const uint4* ap = (global const uint4*)(A + (size_t)(R) * (size_t)a_stride + k); \
                 const ushort8 u0 = as_ushort8(ap[0]), u1 = as_ushort8(ap[1]); \
@@ -2186,7 +2187,7 @@ kernel void nc_fp8_u8_gemv_bf16_m16(
                                             nc_bf2f(u0.s4), nc_bf2f(u0.s5), nc_bf2f(u0.s6), nc_bf2f(u0.s7)); \
                 const float8 af1 = (float8)(nc_bf2f(u1.s0), nc_bf2f(u1.s1), nc_bf2f(u1.s2), nc_bf2f(u1.s3), \
                                             nc_bf2f(u1.s4), nc_bf2f(u1.s5), nc_bf2f(u1.s6), nc_bf2f(u1.s7)); \
-                const float8 p = af0 * convert_float8(w_lo) + af1 * convert_float8(w_hi); \
+                const float8 p = af0 * wf0 + af1 * wf1; \
                 ACC += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc; \
             }
             NC_M16_SWITCH(M, NC_FP8_M16_DOT)
@@ -2226,12 +2227,11 @@ kernel void nc_fp8_narrow_gemv_bf16_m16(
             const float sc = nc_e8m0_to_f((uint)srow[kb]) * 256.0f;
             const int k = (kb << 5) + (hh << 4);
             const uint4 wq = *(global const uint4*)(wrow + k);
-            const half8 wh0 = nc_e4m3_u32x2_to_h8(wq.x, wq.y);
-            const half8 wh1 = nc_e4m3_u32x2_to_h8(wq.z, wq.w);
+            const float8 wf0 = convert_float8(nc_e4m3_u32x2_to_h8(wq.x, wq.y));
+            const float8 wf1 = convert_float8(nc_e4m3_u32x2_to_h8(wq.z, wq.w));
             #define NC_FP8N_M16_DOT(R, ACC) { \
                 global const uint4* ap = (global const uint4*)(A + (size_t)(R) * (size_t)a_stride + k); \
                 const ushort8 u0 = as_ushort8(ap[0]), u1 = as_ushort8(ap[1]); \
-                const float8 wf0 = convert_float8(wh0), wf1 = convert_float8(wh1); \
                 float d = nc_bf2f(u0.s0)*wf0.s0 + nc_bf2f(u0.s1)*wf0.s1 + nc_bf2f(u0.s2)*wf0.s2 + nc_bf2f(u0.s3)*wf0.s3 \
                         + nc_bf2f(u0.s4)*wf0.s4 + nc_bf2f(u0.s5)*wf0.s5 + nc_bf2f(u0.s6)*wf0.s6 + nc_bf2f(u0.s7)*wf0.s7 \
                         + nc_bf2f(u1.s0)*wf1.s0 + nc_bf2f(u1.s1)*wf1.s1 + nc_bf2f(u1.s2)*wf1.s2 + nc_bf2f(u1.s3)*wf1.s3 \
@@ -2279,12 +2279,12 @@ kernel void nc_fp8_smallk_gemv_bf16_m16(
             const float sc = nc_e8m0_to_f((uint)srow[kb]) * 256.0f;
             const int k = (kb << 5) + (q4 << 3);
             const uint2 wq = *(global const uint2*)(wrow + k);
-            const half8 wh = nc_e4m3_u32x2_to_h8(wq.x, wq.y);
+            const float8 wf = convert_float8(nc_e4m3_u32x2_to_h8(wq.x, wq.y));
             #define NC_FP8SK_M16_DOT(R, ACC) { \
                 const ushort8 u0 = as_ushort8(*(global const uint4*)(A + (size_t)(R) * (size_t)a_stride + k)); \
                 const float8 af0 = (float8)(nc_bf2f(u0.s0), nc_bf2f(u0.s1), nc_bf2f(u0.s2), nc_bf2f(u0.s3), \
                                             nc_bf2f(u0.s4), nc_bf2f(u0.s5), nc_bf2f(u0.s6), nc_bf2f(u0.s7)); \
-                const float8 p = af0 * convert_float8(wh); \
+                const float8 p = af0 * wf; \
                 ACC += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc; \
             }
             NC_M16_SWITCH(M, NC_FP8SK_M16_DOT)

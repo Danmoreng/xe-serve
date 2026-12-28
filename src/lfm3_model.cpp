@@ -98,37 +98,30 @@ struct Lfm3XeFitqSlot {
         tmp.l0 = &rt;
         tmp.w.load(rt, st, stream, prefix, shard, h_in_mode);
 
+        // XeFitqV4Linear::load already uploads w.d_suh_f16 / w.d_suh_bf16 onto the GPU.
+        // Only compute suh_hash on CPU for q/k/v and gate/up ActQ reuse checks (0 extra VRAM, 0 extra syncs!).
         const std::string hdr_key = XeFitqV4Linear::find_header_key(st, prefix);
         const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
         const uint32_t k_pad = tmp.w.hdr.k_pad;
-        std::vector<uint16_t> suh_bf16(k_pad, 0x3F80u);
         if (tmp.w.hdr.suh_is_fp16()) {
             const std::string sk = st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh");
-            std::vector<uint16_t> full_suh(tmp.w.slice.full_k_pad);
-            st.read_tensor(st.get(sk), full_suh.data());
-            tmp.suh_hash = lfm3_fnv1a64(full_suh.data() + tmp.w.slice.col_begin, k_pad * sizeof(uint16_t));
-            for (uint32_t i = 0; i < k_pad; ++i) {
-                suh_bf16[i] = lfm3_f32_to_bf16_rne(xefitq_v4_fp16_to_f32(full_suh[tmp.w.slice.col_begin + i]));
-            }
+            const auto& tv = st.get(sk);
+            const auto* full_suh = reinterpret_cast<const uint16_t*>(tv.data);
+            tmp.suh_hash = lfm3_fnv1a64(full_suh + tmp.w.slice.col_begin, k_pad * sizeof(uint16_t));
         } else {
             const std::string sk = st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1") : (stem + ".suh");
-            std::vector<uint8_t> full_suh(tmp.w.slice.full_k_pad / 8u);
-            st.read_tensor(st.get(sk), full_suh.data());
-            for (uint32_t i = 0; i < k_pad; ++i) {
-                const uint32_t g = tmp.w.slice.col_begin + i;
-                const bool neg = (((full_suh[g >> 3] >> (g & 7u)) & 1u) != 0u);
-                suh_bf16[i] = neg ? 0xBF80u : 0x3F80u;
+            const auto& tv = st.get(sk);
+            const auto* full_suh = reinterpret_cast<const uint8_t*>(tv.data);
+            if ((tmp.w.slice.col_begin & 7u) == 0u && (k_pad & 7u) == 0u) {
+                tmp.suh_hash = lfm3_fnv1a64(full_suh + (tmp.w.slice.col_begin >> 3), k_pad >> 3);
+            } else {
+                std::vector<uint8_t> bits(k_pad);
+                for (uint32_t i = 0; i < k_pad; ++i) {
+                    const uint32_t g = tmp.w.slice.col_begin + i;
+                    bits[i] = static_cast<uint8_t>((full_suh[g >> 3] >> (g & 7u)) & 1u);
+                }
+                tmp.suh_hash = lfm3_fnv1a64(bits.data(), bits.size());
             }
-            tmp.suh_hash = lfm3_fnv1a64(suh_bf16.data(), suh_bf16.size() * sizeof(uint16_t));
-        }
-        tmp.suh_bf16_bytes = suh_bf16.size() * sizeof(uint16_t);
-        try {
-            tmp.d_suh_bf16 = rt.alloc_device(tmp.suh_bf16_bytes, 64);
-            rt.h2d(tmp.d_suh_bf16, suh_bf16.data(), tmp.suh_bf16_bytes);
-            rt.sync();
-        } catch (...) {
-            tmp.release();
-            throw;
         }
         *this = std::move(tmp);
     }
@@ -207,17 +200,14 @@ struct Lfm3XeFitqZipfRuntime {
             gpu.upload_index_tables(rt, std::move(zdata.index), zdata.row_scale, zdata.row_offset, zdata.suh_bit1);
             payload_all_bytes = zdata.payload_all.size() * sizeof(uint16_t);
             d_payload_all = rt.alloc_device(payload_all_bytes, 64);
-            rt.h2d(d_payload_all, zdata.payload_all.data(), payload_all_bytes);
-            rt.sync();
-
             tier_bpw_bytes = tier_bpw.size() * sizeof(uint16_t);
             d_tier_bpw_n16 = rt.alloc_device(tier_bpw_bytes, 64);
-            rt.h2d(d_tier_bpw_n16, tier_bpw.data(), tier_bpw_bytes);
-            rt.sync();
-
             tier_off_bytes = zdata.tier_payload_off.size() * sizeof(uint64_t);
             d_tier_payload_off = rt.alloc_device(tier_off_bytes, 64);
-            rt.h2d(d_tier_payload_off, zdata.tier_payload_off.data(), tier_off_bytes);
+            L0Runtime::DmaUnwindGuard dma_guard(rt);
+            rt.h2d(d_payload_all, zdata.payload_all.data(), payload_all_bytes); // h2d-batch-synced
+            rt.h2d(d_tier_bpw_n16, tier_bpw.data(), tier_bpw_bytes); // h2d-batch-synced
+            rt.h2d(d_tier_payload_off, zdata.tier_payload_off.data(), tier_off_bytes); // h2d-batch-synced
             rt.sync();
         } catch (...) {
             release();
@@ -517,9 +507,16 @@ void Lfm3Engine::load_kernels(const std::string& kernel_dir) {
 
     k_conv_prefill_       = l0_.get_kernel(mod_lfm_, "lfm_conv_prefill_bf16");
     k_conv_state_update_  = l0_.get_kernel(mod_lfm_, "lfm_conv_state_update_bf16");
+    k_conv_fused_small_l7_= l0_.try_get_kernel(mod_lfm_, "lfm_conv_fused_small_l7_bf16");
+    k_conv_prefill_tiled_l7_ = l0_.try_get_kernel(mod_lfm_, "lfm_conv_prefill_tiled_l7_bf16");
     k_attn_gate_mul_      = l0_.get_kernel(mod_lfm_, "lfm_attn_gate_mul_bf16");
+    k_attn_gate_mul_vec_  = l0_.try_get_kernel(mod_lfm_, "lfm_attn_gate_mul_vec_bf16");
+    k_attn_pre_gqa4_xmx_  = l0_.try_get_kernel(mod_lfm_, "lfm_attn_prefill_gqa4_xmx_d128");
     k_sandwich_fused_     = l0_.get_kernel(mod_lfm_, "lfm_rmsnorm_residual_rmsnorm_bf16");
     k_copy_taps_          = l0_.get_kernel(mod_lfm_, "lfm3_copy_taps_bf16");
+    k_zipf_lmh_k4_m16_    = l0_.try_get_kernel(mod_lfm_, "lfm_zipf_lmhead_k4_m16");
+    k_zipf_lmh_k3p5_m16_  = l0_.try_get_kernel(mod_lfm_, "lfm_zipf_lmhead_k3p5_m16");
+    k_zipf_lmh_k6_m16_    = l0_.try_get_kernel(mod_lfm_, "lfm_zipf_lmhead_k6_m16");
     k_bf16_gemm_fast_     = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_fast");
     k_bf16_gemm_v2_       = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_v2");
     k_bf16_actq_i8_       = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_actq_i8_row");
@@ -613,6 +610,9 @@ void Lfm3Engine::load_config_and_weights(const std::string& model_dir, const std
     }
 
     SafetensorsStore::H2DStream stream(l0_);
+    std::vector<std::vector<uint16_t>> conv_lh_staging;
+    conv_lh_staging.reserve((size_t)cfg_.num_layers);
+    L0Runtime::DmaUnwindGuard conv_dma_guard(l0_);
     layers_.resize(cfg_.num_layers);
     for (int l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[(size_t)l];
@@ -660,7 +660,20 @@ void Lfm3Engine::load_config_and_weights(const std::string& model_dir, const std
                 lw.o_proj = load_linear_bf16(l0_, st, {lp + ".self_attn.o_proj"}, q_n, H);
             }
         } else {
-            lw.conv_w = upload_bf16_exact(l0_, st, lp + ".conv.conv.weight", {H, 1, cfg_.conv_kernel_size});
+            const std::string cw_name = lp + ".conv.conv.weight";
+            lw.conv_w = upload_bf16_exact(l0_, st, cw_name, {H, 1, cfg_.conv_kernel_size});
+            const auto& cw_tv = st.get(cw_name);
+            const auto* cw_src = reinterpret_cast<const uint16_t*>(cw_tv.data);
+            const int Lc = cfg_.conv_kernel_size;
+            conv_lh_staging.emplace_back((size_t)Lc * (size_t)H);
+            auto& lh = conv_lh_staging.back();
+            for (int c = 0; c < H; ++c) {
+                for (int k = 0; k < Lc; ++k) {
+                    lh[(size_t)k * H + c] = cw_src[(size_t)c * Lc + k];
+                }
+            }
+            lw.conv_w_lh = l0_.alloc_device(lh.size() * sizeof(uint16_t), 64);
+            l0_.h2d(lw.conv_w_lh, lh.data(), lh.size() * sizeof(uint16_t)); // h2d-batch-synced
             auto* xl = xefitq_ ? &xefitq_->layers[(size_t)l] : nullptr;
             if (xl && try_load_xf(xl->conv_in, lp + ".conv.in_proj")) {
                 lw.conv_in = {nullptr, H, 3 * H};
@@ -866,6 +879,42 @@ void Lfm3Engine::launch_lm_head(void* norm_in, void* logits_out, int lm_M) {
     if (xefitq_ && xefitq_->use_zipf_lmh && xefitq_->zipf.loaded) {
         const auto& z = xefitq_->zipf;
         const auto& zh = z.gpu.index.hdr;
+        const bool can_batch = (lm_M > 1 && lm_M <= 16) &&
+                               ((z.z_flags & (1u << 5)) != 0u) && ((z.z_flags & (1u << 3)) == 0u) &&
+                               !env_flag_on("XE_LFM3_NO_ZIPF_BATCH");
+        if (can_batch) {
+            const auto* base = static_cast<const uint16_t*>(z.d_payload_all);
+            const auto& bpw = z.gpu.index.tier_bpw_n16;
+            const auto& offs = z.gpu.index.tier_offsets;
+            for (size_t t = 0; t < bpw.size(); ++t) {
+                const uint32_t row0 = offs[t];
+                const int rows = static_cast<int>(offs[t + 1u] - row0);
+                if (rows <= 0) continue;
+                const uint32_t n16 = bpw[t];
+                const void* tp = base + z.tier_payload_off[t];
+                ze_kernel_handle_t bk = (n16 == 64u) ? k_zipf_lmh_k4_m16_
+                                      : (n16 == 56u) ? k_zipf_lmh_k3p5_m16_
+                                      : (n16 == 96u) ? k_zipf_lmh_k6_m16_ : nullptr;
+                if (bk != nullptr) {
+                    const uint32_t gx = static_cast<uint32_t>((rows + 31) / 32);
+                    l0_.launch(bk, gx, 1u, 1u, 64u, 1u, 1u,
+                               norm_in, tp, z.gpu.d_row_scale, z.gpu.d_suh_bit1,
+                               z.gpu.d_inv_perm, logits_out,
+                               row0, rows, lm_M, V, (int)zh.hidden_size, (int)zh.k_pad, z.z_flags);
+                } else {
+                    const uint32_t gx = static_cast<uint32_t>((rows + 63) / 64);
+                    for (int r0 = 0; r0 < lm_M; ++r0) {
+                        void* x_r = static_cast<uint16_t*>(norm_in) + (size_t)r0 * H;
+                        void* lg_r = static_cast<float*>(logits_out) + (size_t)r0 * V;
+                        l0_.launch(xefitq_->kernels.k_zipf_lmh_generic, gx, 1u, 1u, 256u, 1u, 1u,
+                                   x_r, tp, z.gpu.d_row_scale, z.gpu.d_row_offset, z.gpu.d_suh_bit1,
+                                   z.gpu.d_inv_perm, lg_r,
+                                   row0, rows, (int)zh.hidden_size, (int)zh.k_pad, n16, z.z_flags);
+                    }
+                }
+            }
+            return;
+        }
         for (int r0 = 0; r0 < lm_M; ++r0) {
             void* x_r = static_cast<uint16_t*>(norm_in) + (size_t)r0 * H;
             void* lg_r = static_cast<float*>(logits_out) + (size_t)r0 * V;
@@ -991,7 +1040,11 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                        d_q_, lw.k_cache, lw.v_cache, Hq, Hkv, D, 1, cfg_.rms_norm_eps);
             const int sw = lw.is_sliding ? cfg_.sliding_window : 0;
             if (M > max_decode_batch_) {
-                if (!lw.is_sliding) {
+                if (k_attn_pre_gqa4_xmx_ != nullptr && gqa == 4 && D == 128 &&
+                    !env_flag_on("XE_LFM3_NO_GQA4_XMX")) {
+                    l0_.launch(k_attn_pre_gqa4_xmx_, (uint32_t)((M + 31) / 32), (uint32_t)Hkv, 1, 256, 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_, M, Hq, Hkv, sw, attn_scale);
+                } else if (!lw.is_sliding) {
                     l0_.launch(k_attn_pre_xmx_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale);
                 } else {
@@ -1011,8 +1064,13 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                                d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, ns);
                 }
             }
-            l0_.launch(k_attn_gate_mul_, (uint32_t)((qn + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                       d_attn_out_, d_attn_gate_, d_attn_out_, Hq, D);
+            if (k_attn_gate_mul_vec_ != nullptr && Hq == 16 && D == 128) {
+                l0_.launch(k_attn_gate_mul_vec_, (uint32_t)M, 1, 1, 256, 1, 1,
+                           d_attn_out_, d_attn_gate_, d_attn_out_);
+            } else {
+                l0_.launch(k_attn_gate_mul_, (uint32_t)((qn + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                           d_attn_out_, d_attn_gate_, d_attn_out_, Hq, D);
+            }
             project_bytes("o_proj", slot_or_bf16_bytes(xl ? &xl->o_proj : nullptr, lw.o_proj), [&] {
                 launch_slot_or_bf16(xl ? &xl->o_proj : nullptr, lw.o_proj, d_attn_out_, d_o_out_);
             });
@@ -1020,11 +1078,23 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
             project_bytes("conv_in", slot_or_bf16_bytes(xl ? &xl->conv_in : nullptr, lw.conv_in), [&] {
                 launch_slot_or_bf16(xl ? &xl->conv_in : nullptr, lw.conv_in, d_norm_, d_conv_bcx_);
             });
-            l0_.launch(k_conv_prefill_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                       d_conv_bcx_, lw.conv_w, lw.conv_state, d_positions_, d_conv_y_,
-                       M, H, cfg_.conv_kernel_size, cfg_.conv_kernel_size - 1);
-            l0_.launch(k_conv_state_update_, (uint32_t)((H + 255) / 256), 1, 1, 256, 1, 1,
-                       d_conv_bcx_, lw.conv_state, d_positions_, M, H, cfg_.conv_kernel_size, cfg_.conv_kernel_size - 1);
+            const bool fast_conv = (cfg_.conv_kernel_size == 7) && (lw.conv_w_lh != nullptr) &&
+                                   !env_flag_on("XE_LFM3_NO_FAST_CONV");
+            if (fast_conv && M <= 25 && k_conv_fused_small_l7_ != nullptr) {
+                l0_.launch(k_conv_fused_small_l7_, (uint32_t)((H + 63) / 64), 1, 1, 64, 1, 1,
+                           d_conv_bcx_, lw.conv_w_lh, lw.conv_state, d_positions_, d_conv_y_, M, H);
+            } else if (fast_conv && k_conv_prefill_tiled_l7_ != nullptr) {
+                l0_.launch(k_conv_prefill_tiled_l7_, (uint32_t)((H + 63) / 64), (uint32_t)((M + 31) / 32), 1, 64, 1, 1,
+                           d_conv_bcx_, lw.conv_w_lh, lw.conv_state, d_positions_, d_conv_y_, M, H);
+                l0_.launch(k_conv_state_update_, (uint32_t)((H + 255) / 256), 1, 1, 256, 1, 1,
+                           d_conv_bcx_, lw.conv_state, d_positions_, M, H, cfg_.conv_kernel_size, cfg_.conv_kernel_size - 1);
+            } else {
+                l0_.launch(k_conv_prefill_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                           d_conv_bcx_, lw.conv_w, lw.conv_state, d_positions_, d_conv_y_,
+                           M, H, cfg_.conv_kernel_size, cfg_.conv_kernel_size - 1);
+                l0_.launch(k_conv_state_update_, (uint32_t)((H + 255) / 256), 1, 1, 256, 1, 1,
+                           d_conv_bcx_, lw.conv_state, d_positions_, M, H, cfg_.conv_kernel_size, cfg_.conv_kernel_size - 1);
+            }
             project_bytes("conv_out", slot_or_bf16_bytes(xl ? &xl->conv_out : nullptr, lw.conv_out), [&] {
                 launch_slot_or_bf16(xl ? &xl->conv_out : nullptr, lw.conv_out, d_conv_y_, d_o_out_);
             });
