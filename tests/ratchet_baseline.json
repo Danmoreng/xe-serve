@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "note": "Monotonic debt ratchet for src/. Counts may only decrease (or stay equal). Lower values in the same PR that removes debt.",
+  "max_counts": {
+    "try_get_kernel_calls": 547,
+    "raw_getenv_calls": 502
+  }
+}

@@ -58,3 +58,27 @@ If you want a PR that merges cleanly without colliding with fast kernel/engine w
 - **Kernel PRs (`kernels/*.cl`):** must pass `./kernels/build_all.sh` with **`0 B` register spills** on BOTH `bmg_g21` and `bmg_g31`, never pass `(private T*)&vector` to `intel_sub_group_2d_block_write*` (use `ushort arr[8]`; Gate 19 enforces this), and prove `ndiff = 0` greedy parity.
 - **Benchmarks:** always measure with **real model-card sampling** across the context curve (`4K → 64K+`), never greedy `temp=0` headline speed numbers.
 - **Privacy hygiene:** no personal host paths (`/home/<user>/...`), LAN IPs, tokens, or credentials in code, tests, or commit messages (Gate 7 enforces this).
+
+## 4. What CI Checks, and How to Read It
+
+Every pull request gets the same workflow, **Static & CPU Regression Gates**, and one summary check:
+
+| Check | What it proves | Runs when |
+|---|---|---|
+| `CI Verdict` | The one check to look at: fails if any gate below failed, or if the change classifier itself failed | always |
+| static gates (`static-and-cpu`) | `tests/audit_static.py`, kernel manifest, pack pin, engine parity matrix | always, also for docs |
+| C++20 CPU suites, Python suites, ASan/UBSan, TSan, torch quantizer suites | Behaviour and memory/thread safety without a GPU | any non-docs change |
+| `Kernel 0-spill gate` | The full AOT pack compiles with `0 B` register spill and the exact kernel count on `bmg_g21` and `bmg_g31` (`docker build --target kernels`, the same build the release image runs) | `kernels/`, `Dockerfile`, `install.sh` or the CI file changed |
+
+A bot maintains labels you can filter the pull request list by:
+
+| Label | Meaning |
+|---|---|
+| `ci: approval needed` | GitHub holds the workflow run of a first-time contributor until a maintainer approves it. Nothing is wrong with the PR. |
+| `ci: running` / `ci: passing` / `ci: failing` | State of the gates on the latest commit |
+| `needs rebase` | The PR conflicts with `main`; CI cannot start until it is rebased |
+| `kernels` / `docs-only` / `size/*` / `first-time contributor` | What the PR touches and how large it is |
+
+The bot also posts one sticky comment with the same status and a short checklist (title format, changelog entry, tests, kernel pack impact). It only reads pull request metadata; it never runs your code with extra permissions. Documentation-only PRs skip the compile and sanitizer jobs.
+
+CI cannot prove speed or output quality. Parity (`ndiff = 0`) and real-sampling numbers on real hardware stay part of the review.
