@@ -7,6 +7,8 @@
 
 #include "format_isa_policy.hpp"
 #include "hardware_doctor.hpp"
+#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_multigpu_plan.hpp"
 
 #include <cmath>
@@ -580,6 +582,98 @@ static void test_kroq_pp_auto_census_all_families() {
           "NemoChonkPipeline auto PP uses exact KroQ census");
 }
 
+static void test_muse_glimmer_kroq_p1_contracts() {
+    const std::string muse_src = read_text_file("src/muse_glimmer_model.cpp");
+
+    // P1-1: No duplicate MuseXeFitqSlot::d_suh_bf16 / suh_bf16_bytes; uses xefitq_v4_suh_ptr everywhere.
+    CHECK(muse_src.find("suh_bf16_bytes") == std::string::npos,
+          "MuseXeFitqSlot dropped duplicate suh_bf16_bytes allocation");
+    CHECK(muse_src.find("s.d_suh_bf16") == std::string::npos &&
+          muse_src.find("sq.d_suh_bf16") == std::string::npos &&
+          muse_src.find("sg.d_suh_bf16") == std::string::npos &&
+          muse_src.find("tmp.d_suh_bf16") == std::string::npos,
+          "MuseXeFitqSlot/State dropped duplicate d_suh_bf16 references");
+    CHECK(muse_src.find("xefitq_v4_suh_ptr(s.w, use_suh)") != std::string::npos,
+          "MuseXeFitqState::launch_linear uses xefitq_v4_suh_ptr (exact FP16 use_suh=2)");
+    CHECK(muse_src.find("xefitq_v4_suh_ptr(sq.w, use_suh)") != std::string::npos &&
+          muse_src.find("xefitq_v4_suh_ptr(sg.w, use_suh)") != std::string::npos,
+          "MuseXeFitqState fused QKV/gate-up helpers use xefitq_v4_suh_ptr");
+    CHECK(muse_src.find("xefitq_v4_suh_ptr(w, use_suh)") != std::string::npos,
+          "launch_xefitq_tp2_overlap_and_allreduce uses xefitq_v4_suh_ptr");
+
+    // P1-2: Explicit RowN/ColK slice bounds + fail-closed header n_out/k_in/k_pad/n_pad validation.
+    CHECK(muse_src.find("exp_begin, exp_count") != std::string::npos &&
+          muse_src.find("static_cast<int>(slot.w.hdr.n_out) != loc_n") != std::string::npos &&
+          muse_src.find("static_cast<int>(slot.w.hdr.k_in) != loc_k") != std::string::npos &&
+          muse_src.find("static_cast<int>(slot.w.hdr.k_pad) != loc_k") != std::string::npos &&
+          muse_src.find("static_cast<int>(slot.w.hdr.n_pad) < loc_n") != std::string::npos,
+          "MuseGlimmer load_lin passes explicit slice bounds and validates n_out/k_in/k_pad/n_pad");
+
+    // Exercise plan_xefitq_v4_shard_slice on Muse-30B TP=2 explicit slices (RowN + ColK + fail-closed).
+    XeFitqV4Header hdr{};
+    hdr.state_bits = 16u;
+    hdr.n16 = 64u;
+    hdr.words_per_tile = 64u;
+    hdr.flags = kXeFitqV4FlagUseH128Out | kXeFitqV4FlagSuhIsFp16;
+    hdr.n_out = 6144u;
+    hdr.n_pad = 6144u;
+    hdr.k_in = 8192u;
+    hdr.k_pad = 8192u;
+    XeFitqV4SlicePlan plan{};
+    std::string err;
+
+    // RowN q_proj / mlp_gate explicit TP=2 rank 1.
+    CHECK(plan_xefitq_v4_shard_slice(hdr, {XeFitqV4ShardAxis::RowN, 1, 2, 0u, 3072u, 3072u}, plan, &err) &&
+          plan.sharded && plan.row_begin == 3072u && plan.row_count == 3072u && plan.col_count == 8192u,
+          "Muse-30B RowN explicit slice rank 1 valid (%s)", err.c_str());
+    // ColK mlp_down explicit TP=2 rank 1 (6144 x 16384 -> 6144 x 8192).
+    hdr.k_in = 16384u;
+    hdr.k_pad = 16384u;
+    CHECK(plan_xefitq_v4_shard_slice(hdr, {XeFitqV4ShardAxis::ColK, 1, 2, 0u, 8192u, 8192u}, plan, &err) &&
+          plan.sharded && plan.col_begin == 8192u && plan.col_count == 8192u && plan.row_count == 6144u,
+          "Muse-30B ColK explicit slice rank 1 valid (%s)", err.c_str());
+    // Asymmetric 128-aligned lm_head RowN explicit slice (e.g. vocab 128256, rank 0 gets 64128, rank 1 gets 64128).
+    hdr.n_out = 128256u;
+    hdr.n_pad = 128256u;
+    hdr.k_in = 6144u;
+    hdr.k_pad = 6144u;
+    CHECK(plan_xefitq_v4_shard_slice(hdr, {XeFitqV4ShardAxis::RowN, 0, 2, 0u, 0u, 64256u}, plan, &err) &&
+          plan.row_begin == 0u && plan.row_count == 64256u,
+          "Asymmetric 128-aligned RowN explicit slice valid (%s)", err.c_str());
+    // Out-of-bounds and misaligned explicit slices must fail closed.
+    CHECK(!plan_xefitq_v4_shard_slice(hdr, {XeFitqV4ShardAxis::RowN, 1, 2, 0u, 128000u, 512u}, plan, &err),
+          "Out-of-bounds RowN explicit slice fails closed");
+    CHECK(!plan_xefitq_v4_shard_slice(hdr, {XeFitqV4ShardAxis::ColK, 1, 2, 0u, 128u, 256u}, plan, &err),
+          "Misaligned ColK explicit slice fails closed");
+
+    // P1-3: Hoisted strip_s8/strip_f16 outside S-slice loop in launch_xefitq_tp2_overlap_and_allreduce.
+    const size_t fn_pos = muse_src.find("int launch_xefitq_tp2_overlap_and_allreduce(");
+    CHECK(fn_pos != std::string::npos, "Found launch_xefitq_tp2_overlap_and_allreduce");
+    if (fn_pos != std::string::npos) {
+        const size_t fn_end = muse_src.find("return 1;", fn_pos);
+        const std::string body = muse_src.substr(fn_pos, (fn_end == std::string::npos ? muse_src.size() : fn_end) - fn_pos);
+        const size_t strip_pos = body.find("xefitq_v4_launch_strip_s8(*rt, xk, w, sc.d_strip");
+        const size_t slice_pos = body.find("for (int si = 0; si < S; ++si)", strip_pos == std::string::npos ? 0 : strip_pos);
+        const size_t bcs_pos = body.find("if (is_last_strip) emit_bcs_slice(si);", slice_pos == std::string::npos ? 0 : slice_pos);
+        CHECK(strip_pos != std::string::npos && slice_pos != std::string::npos && strip_pos < slice_pos &&
+              bcs_pos != std::string::npos && slice_pos < bcs_pos,
+              "strip_s8 hoisted before S-slice loop and BCS fires on final strip");
+    }
+    // Verify Muse-30B B70 strip unpack count (3 strips total, vs 12 with S=4 inside loop => 4x reduction).
+    constexpr size_t kStripCapBytes = size_t(20) << 20;
+    const int o_strips = xefitq_v4_strip_unpack_count(6144, 3072, 32, kStripCapBytes);
+    const int d_strips = xefitq_v4_strip_unpack_count(6144, 8192, 32, kStripCapBytes);
+    CHECK(o_strips == 3 && d_strips == 3,
+          "Muse-30B TP=2 B70 strip counts exact (o=%d, down=%d; 4x fewer than 4x3=12)", o_strips, d_strips);
+    int visited_strips = 0;
+    int visited_slices = 0;
+    xefitq_v4_for_each_strip_rows(4096, 1024, 6144, 2048,
+        [&](int, int) { ++visited_strips; },
+        [&](int, int, int, int) { ++visited_slices; });
+    CHECK(visited_strips == 3 && visited_slices == 12,
+          "strip-outer loop visits each N-strip once across all S=4 slices");
+}
+
 int main() {
     test_kroq_byte_estimator_and_census();
     test_pp_auto_heterogeneous_and_homogeneous();
@@ -589,6 +683,7 @@ int main() {
     test_doctor_kroq_detection();
     test_ep4_config_and_2rank_collective_guards();
     test_kroq_pp_auto_census_all_families();
+    test_muse_glimmer_kroq_p1_contracts();
     if (g_failed != 0) {
         std::printf("FAILED: %d / %d checks\n", g_failed, g_checks);
         return 1;

@@ -978,30 +978,18 @@ std::vector<uint16_t> decode_muse_zipf_bf16(const SafetensorsStore& st, const st
 }
 
 struct MuseXeFitqSlot {
-    L0Runtime* rt = nullptr;
     XeFitqV4Linear w{};
-    void* d_suh_bf16 = nullptr;
-    size_t suh_bf16_bytes = 0;
     std::vector<float> h_suh_f32; // populated only when XE_LORA is active, cleared after LoRA load
     std::vector<float> h_svh_f32; // populated only when XE_LORA is active, cleared after LoRA load
 
     MuseXeFitqSlot() = default;
     MuseXeFitqSlot(const MuseXeFitqSlot&) = delete;
     MuseXeFitqSlot& operator=(const MuseXeFitqSlot&) = delete;
-    MuseXeFitqSlot(MuseXeFitqSlot&& o) noexcept
-        : rt(std::exchange(o.rt, nullptr)),
-          w(std::move(o.w)),
-          d_suh_bf16(std::exchange(o.d_suh_bf16, nullptr)),
-          suh_bf16_bytes(std::exchange(o.suh_bf16_bytes, 0u)),
-          h_suh_f32(std::move(o.h_suh_f32)),
-          h_svh_f32(std::move(o.h_svh_f32)) {}
+    MuseXeFitqSlot(MuseXeFitqSlot&&) noexcept = default;
     MuseXeFitqSlot& operator=(MuseXeFitqSlot&& o) noexcept {
         if (this != &o) {
             release();
-            rt = std::exchange(o.rt, nullptr);
             w = std::move(o.w);
-            d_suh_bf16 = std::exchange(o.d_suh_bf16, nullptr);
-            suh_bf16_bytes = std::exchange(o.suh_bf16_bytes, 0u);
             h_suh_f32 = std::move(o.h_suh_f32);
             h_svh_f32 = std::move(o.h_svh_f32);
         }
@@ -1010,19 +998,13 @@ struct MuseXeFitqSlot {
     ~MuseXeFitqSlot() { release(); }
 
     void release() noexcept {
-        if (rt && d_suh_bf16) {
-            try { rt->free_device(d_suh_bf16, suh_bf16_bytes); } catch (...) {}
-        }
-        d_suh_bf16 = nullptr;
-        suh_bf16_bytes = 0;
         w.release();
         h_suh_f32.clear();
         h_svh_f32.clear();
-        rt = nullptr;
     }
 
     size_t device_bytes() const noexcept {
-        return w.total_vram_bytes() + suh_bf16_bytes;
+        return w.total_vram_bytes();
     }
 
     static std::vector<float> read_sign_vec_f32(const SafetensorsStore& st, const std::string& key,
@@ -1057,39 +1039,28 @@ struct MuseXeFitqSlot {
                     const std::string& base_name, const XeFitqV4ShardSpec& shard,
                     XeFitqV4HMode h_in_mode, bool keep_host_lora_signs) {
         MuseXeFitqSlot tmp;
-        tmp.rt = &r;
         try {
+            // XeFitqV4Linear::load uploads d_suh_f16 (when FLAG_SUH_IS_FP16) or d_suh_bit1 plus d_suh_bf16.
             tmp.w.load(r, st, stream, base_name, shard, h_in_mode);
-            const std::string hdr_key = XeFitqV4Linear::find_header_key(st, base_name);
-            const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
-            const uint32_t k_begin = tmp.w.slice.col_begin;
-            const uint32_t k_cnt = tmp.w.hdr.k_pad;
-            const uint32_t full_k = tmp.w.slice.full_k_pad;
-            std::vector<float> suh_f32;
-            if (tmp.w.hdr.suh_is_fp16() && st.has(stem + ".suh_f16")) {
-                suh_f32 = read_sign_vec_f32(st, stem + ".suh_f16", full_k, k_begin, k_cnt);
-            } else if (tmp.w.hdr.suh_is_fp16() && st.has(stem + ".suh")) {
-                suh_f32 = read_sign_vec_f32(st, stem + ".suh", full_k, k_begin, k_cnt);
-            } else if (st.has(stem + ".suh_bit1")) {
-                suh_f32 = read_sign_vec_f32(st, stem + ".suh_bit1", full_k, k_begin, k_cnt);
-            } else if (st.has(stem + ".suh_f16")) {
-                suh_f32 = read_sign_vec_f32(st, stem + ".suh_f16", full_k, k_begin, k_cnt);
-            } else if (st.has(stem + ".suh")) {
-                suh_f32 = read_sign_vec_f32(st, stem + ".suh", full_k, k_begin, k_cnt);
-            }
-            if (!suh_f32.empty()) {
-                std::vector<uint16_t> suh_bf16(k_cnt);
-                for (uint32_t i = 0; i < k_cnt; ++i) suh_bf16[i] = mg_f2bf_cpu(suh_f32[i]);
-                tmp.suh_bf16_bytes = (size_t)k_cnt * sizeof(uint16_t);
-                tmp.d_suh_bf16 = r.alloc_device(tmp.suh_bf16_bytes, 64);
-                {
-                    L0Runtime::DmaUnwindGuard guard(r);
-                    r.h2d(tmp.d_suh_bf16, suh_bf16.data(), tmp.suh_bf16_bytes);
-                    r.sync();
-                }
-            }
             if (keep_host_lora_signs) {
-                tmp.h_suh_f32 = std::move(suh_f32);
+                const std::string hdr_key = XeFitqV4Linear::find_header_key(st, base_name);
+                const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
+                const uint32_t k_begin = tmp.w.slice.col_begin;
+                const uint32_t k_cnt = tmp.w.hdr.k_pad;
+                const uint32_t full_k = tmp.w.slice.full_k_pad;
+                std::vector<float> suh_f32;
+                if (tmp.w.hdr.suh_is_fp16() && st.has(stem + ".suh_f16")) {
+                    suh_f32 = read_sign_vec_f32(st, stem + ".suh_f16", full_k, k_begin, k_cnt);
+                } else if (tmp.w.hdr.suh_is_fp16() && st.has(stem + ".suh")) {
+                    suh_f32 = read_sign_vec_f32(st, stem + ".suh", full_k, k_begin, k_cnt);
+                } else if (st.has(stem + ".suh_bit1")) {
+                    suh_f32 = read_sign_vec_f32(st, stem + ".suh_bit1", full_k, k_begin, k_cnt);
+                } else if (st.has(stem + ".suh_f16")) {
+                    suh_f32 = read_sign_vec_f32(st, stem + ".suh_f16", full_k, k_begin, k_cnt);
+                } else if (st.has(stem + ".suh")) {
+                    suh_f32 = read_sign_vec_f32(st, stem + ".suh", full_k, k_begin, k_cnt);
+                }
+                if (!suh_f32.empty()) tmp.h_suh_f32 = std::move(suh_f32);
                 const uint32_t n_begin = tmp.w.slice.row_begin;
                 const uint32_t n_cnt = tmp.w.hdr.n_pad;
                 const uint32_t full_n = tmp.w.slice.full_n_pad;
@@ -1202,6 +1173,10 @@ struct MuseXeFitqState {
         }
     }
 
+    // TODO(Wave 6): xefitq_v4_triple_dec_qkv in kernels/xefitq_v4_decode.cl only supports
+    // K=4.0 (state_bits==16, n16==64) without H_128_out and shares one pre-rotated input.
+    // Enabling this for general Muse-30B checkpoints requires H_128_out / generic-K kernel
+    // variants plus matching suh/h_in equality tracking (as in Lfm3Engine).
     bool can_triple_qkv(int q_id, int k_id, int v_id) const noexcept {
         if (env.no_fuse || !kernels.loaded || kernels.k_triple_qkv == nullptr) return false;
         if (q_id < 0 || k_id < 0 || v_id < 0) return false;
@@ -1211,11 +1186,13 @@ struct MuseXeFitqState {
         if (!sq.w.valid() || !sk.w.valid() || !sv.w.valid()) return false;
         return sq.w.hdr.state_bits == 16u && sk.w.hdr.state_bits == 16u && sv.w.hdr.state_bits == 16u &&
                sq.w.hdr.n16 == 64u && sk.w.hdr.n16 == 64u && sv.w.hdr.n16 == 64u &&
+               sq.w.hdr.n_out == sq.w.hdr.n_pad && sk.w.hdr.n_out == sk.w.hdr.n_pad && sv.w.hdr.n_out == sv.w.hdr.n_pad &&
                sq.w.hdr.k_pad == sk.w.hdr.k_pad && sk.w.hdr.k_pad == sv.w.hdr.k_pad &&
                sk.w.hdr.n_pad == sv.w.hdr.n_pad && sq.w.hdr.n_pad >= sk.w.hdr.n_pad &&
                !sq.w.hdr.use_h128_out() && !sk.w.hdr.use_h128_out() && !sv.w.hdr.use_h128_out() &&
                sq.w.h_in == XeFitqV4HMode::H16 && sk.w.h_in == XeFitqV4HMode::H16 && sv.w.h_in == XeFitqV4HMode::H16 &&
-               sq.d_suh_bf16 == nullptr && sk.d_suh_bf16 == nullptr && sv.d_suh_bf16 == nullptr;
+               sq.w.d_suh_f16 == nullptr && sk.w.d_suh_f16 == nullptr && sv.w.d_suh_f16 == nullptr &&
+               sq.w.d_suh_bf16 == nullptr && sk.w.d_suh_bf16 == nullptr && sv.w.d_suh_bf16 == nullptr;
     }
 
     void launch_triple_qkv(L0Runtime& rt, int q_id, int k_id, int v_id,
@@ -1225,15 +1202,21 @@ struct MuseXeFitqState {
         const auto& sv = slots[(size_t)v_id];
         const int k_dim = static_cast<int>(sq.w.hdr.k_pad);
         const int h_in_mode = (sq.w.h_in == XeFitqV4HMode::H128) ? 2 : (sq.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+        int use_suh = 0;
+        const void* d_suh = xefitq_v4_suh_ptr(sq.w, use_suh);
         rt.launch(kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                  x_bf16, sq.d_suh_bf16, scratch.d_a_f16, 1, k_dim, sq.d_suh_bf16 ? 1 : 0, h_in_mode);
+                  x_bf16, d_suh, scratch.d_a_f16, 1, k_dim, use_suh, h_in_mode);
         const int apply_out_h16 = (sq.w.h_out == XeFitqV4HMode::H16) ? 1 : 0;
         xefitq_v4_launch_triple_qkv(rt, kernels, sq.w, sk.w, sv.w,
-                                    scratch.d_a_f16, sq.w.d_suh_f16,
+                                    scratch.d_a_f16, /*d_suh_f16=*/nullptr,
                                     out_q, out_k, out_v,
                                     /*apply_in_h16=*/0, apply_out_h16, env);
     }
 
+    // TODO(Wave 6): xefitq_v4_pair_dec_gateup_silu in kernels/xefitq_v4_decode.cl only supports
+    // K=4.0 (state_bits==16, n16==64) without H_128_out and shares one pre-rotated input.
+    // Enabling this for general Muse-30B checkpoints requires H_128_out / generic-K kernel
+    // variants plus matching suh/h_in equality tracking (as in Lfm3Engine).
     bool can_pair_gateup_silu(int g_id, int u_id, bool has_down_lora) const noexcept {
         if (!muse_xefitq_can_fuse_mlp_down(has_down_lora, env)) return false;
         if (!kernels.loaded || kernels.k_pair_gateup_silu == nullptr) return false;
@@ -1243,7 +1226,8 @@ struct MuseXeFitqState {
         return xefitq_v4_can_pair_gateup_silu(sg.w, su.w, has_down_lora, env) &&
                !sg.w.hdr.use_h128_out() && !su.w.hdr.use_h128_out() &&
                sg.w.h_in == XeFitqV4HMode::H16 && su.w.h_in == XeFitqV4HMode::H16 &&
-               sg.d_suh_bf16 == nullptr && su.d_suh_bf16 == nullptr;
+               sg.w.d_suh_f16 == nullptr && su.w.d_suh_f16 == nullptr &&
+               sg.w.d_suh_bf16 == nullptr && su.w.d_suh_bf16 == nullptr;
     }
 
     void launch_pair_gateup_silu(L0Runtime& rt, int g_id, int u_id,
@@ -1252,21 +1236,24 @@ struct MuseXeFitqState {
         const auto& su = slots[(size_t)u_id];
         const int k_dim = static_cast<int>(sg.w.hdr.k_pad);
         const int h_in_mode = (sg.w.h_in == XeFitqV4HMode::H128) ? 2 : (sg.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+        int use_suh = 0;
+        const void* d_suh = xefitq_v4_suh_ptr(sg.w, use_suh);
         rt.launch(kernels.k_rot_f16, 1u, 1u, 1u, 128u, 1u, 1u,
-                  x_bf16, sg.d_suh_bf16, scratch.d_a_f16, 1, k_dim, sg.d_suh_bf16 ? 1 : 0, h_in_mode);
+                  x_bf16, d_suh, scratch.d_a_f16, 1, k_dim, use_suh, h_in_mode);
         const int apply_out_h16 = (sg.w.h_out == XeFitqV4HMode::H16) ? 1 : 0;
         xefitq_v4_launch_pair_gateup_silu(rt, kernels, sg.w, su.w,
-                                          scratch.d_a_f16, sg.w.d_suh_f16, out_act_bf16,
+                                          scratch.d_a_f16, /*d_suh_f16=*/nullptr, out_act_bf16,
                                           /*apply_in_h16=*/0, apply_out_h16);
     }
 
     void launch_linear(L0Runtime& rt, int id, const void* x_bf16, void* y_bf16, int M, int out_n) const {
         if (M <= 0) return;
         const auto& s = slots[(size_t)id];
-        const int use_suh = (s.d_suh_bf16 != nullptr) ? 1 : 0;
+        int use_suh = 0;
+        const void* d_suh = xefitq_v4_suh_ptr(s.w, use_suh);
         const XeFitqV4RowScratch row_sc{scratch.d_a_f16, scratch.d_a_i8, scratch.d_sx,
                                         scratch.d_strip, scratch.strip_bytes, scratch.cap_rows};
-        xefitq_v4_launch_linear_rows_ext(rt, kernels, s.w, x_bf16, s.d_suh_bf16, use_suh,
+        xefitq_v4_launch_linear_rows_ext(rt, kernels, s.w, x_bf16, d_suh, use_suh,
                                          y_bf16, M, out_n, /*col_off=*/0, row_sc, policy,
                                          /*is_gemma4_12b=*/false, env);
     }
@@ -2839,30 +2826,150 @@ struct MuseGlimmerModel::Impl {
         const uint64_t ep = ++tp_ar_seq;
         const int slot = (int)(ep & 1ULL);
 
+        auto emit_bcs_slice = [&](int si) {
+            const int m0 = si * sm;
+            void* out_s = static_cast<uint8_t*>(out) + (size_t)m0 * (size_t)D * sizeof(uint16_t);
+            const size_t off_s = (size_t)si * slice_bytes;
+            ze_event_handle_t ev_c2b  = rt->copy_event((uint32_t)si);
+            ze_event_handle_t ev_done = (si + 1 == S) ? rt->copy_event(9) : nullptr;
+            void* peer_s = static_cast<uint8_t*>(tp_peer_recv[slot]) + off_s;
+            if (use_i8) {
+                void* pack_s = static_cast<uint8_t*>(tp_pack_local_dev) + off_s;
+                rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)sm, 1, 1, 256, 1, 1, out_s, pack_s, sm, D);
+                rt->ccs_barrier_signal(ev_c2b);
+                rt->bcs_wait(ev_c2b);
+                ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_xe_ov_c2b)");
+                rt->copy_bcs(peer_s, pack_s, slice_bytes, ev_done, 0, nullptr);
+            } else {
+                rt->ccs_barrier_signal(ev_c2b);
+                rt->bcs_wait(ev_c2b);
+                ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_xe_ov_c2b)");
+                rt->copy_bcs(peer_s, out_s, slice_bytes, ev_done, 0, nullptr);
+            }
+        };
+
+        const auto& xslot = xefitq->slots[(size_t)lin.xefitq_id];
+        const auto& w = xslot.w;
+        const auto& xk = xefitq->kernels;
+        const auto& sc = xefitq->scratch;
+        const int n_tot = static_cast<int>(w.hdr.n_pad);
+        const int n_out = static_cast<int>(w.hdr.n_out);
+        const int k_dim = static_cast<int>(w.hdr.k_pad);
+        const int chunk_rows = xefitq_v4_row_chunk_cap(sc.cap_rows);
+        const bool all_actq_once = (M <= chunk_rows) && (k_dim <= sc.cap_k);
+        const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
+        const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
+        const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+        int use_suh = 0;
+        const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
+        const XeFitqV4Route route = select_xefitq_v4_route(sm, w.hdr, xefitq->policy,
+                                                           /*is_gemma4_12b=*/false, xefitq->env);
+
         rt->ts_project(M, layer_idx, proj_name, [&] { return lin.weight_bytes; }, [&] {
+            if (route == XeFitqV4Route::L2StripS8S8 && xk.loaded && w.valid() &&
+                xk.k_gemm_s8s8_32x32 != nullptr &&
+                sc.d_a_i8 != nullptr && sc.d_sx != nullptr && sc.d_strip != nullptr) {
+                const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, xk.xe_cores, sc.strip_bytes);
+                if (strip_n > 0) {
+                    const float w_scale = kXeFitqV4Scale3600 * eff_g;
+                    if (all_actq_once) {
+                        xefitq_v4_launch_prefill_actq(*rt, xk, x, d_suh, sc.d_a_i8, sc.d_sx,
+                                                      M, k_dim, use_h128, use_suh);
+                    }
+                    // Hoist weight strip_s8 unpack outside the S-slice loop so each N-strip
+                    // is unpacked once (S× / 4× less dequant work) with bit-identical ndiff=0.
+                    for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
+                        const int n_cnt = std::min(strip_n, n_tot - n_begin);
+                        const bool is_last_strip = (n_begin + n_cnt >= n_tot);
+                        xefitq_v4_launch_strip_s8(*rt, xk, w, sc.d_strip, nullptr, n_begin, n_cnt, 0);
+                        const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
+                        for (int si = 0; si < S; ++si) {
+                            const int m0 = si * sm;
+                            if (all_actq_once) {
+                                const void* a_ptr = static_cast<const uint8_t*>(sc.d_a_i8) + (size_t)m0 * (size_t)k_dim;
+                                const void* sx_ptr = static_cast<const float*>(sc.d_sx) + (size_t)m0;
+                                void* out_s = static_cast<uint8_t*>(out) + (size_t)m0 * (size_t)D * sizeof(uint16_t);
+                                const uint32_t gy = static_cast<uint32_t>((sm + 255) / 256);
+                                rt->launch(xk.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
+                                           a_ptr, sx_ptr, sc.d_strip, w.d_svh_f16, nullptr, out_s,
+                                           sm, n_cnt, k_dim, n_begin, D, 0, n_out, w_scale, apply_h128, 0);
+                            } else {
+                                for (int r_off = 0; r_off < sm; r_off += chunk_rows) {
+                                    const int rows = std::min(chunk_rows, sm - r_off);
+                                    const int r0 = m0 + r_off;
+                                    const void* xr = static_cast<const uint8_t*>(x) + (size_t)r0 * (size_t)k_dim * 2u;
+                                    void* yr = static_cast<uint8_t*>(out) + (size_t)r0 * (size_t)D * 2u;
+                                    xefitq_v4_launch_prefill_actq(*rt, xk, xr, d_suh, sc.d_a_i8, sc.d_sx,
+                                                                  rows, k_dim, use_h128, use_suh);
+                                    const uint32_t gy = static_cast<uint32_t>((rows + 255) / 256);
+                                    rt->launch(xk.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
+                                               sc.d_a_i8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
+                                               rows, n_cnt, k_dim, n_begin, D, 0, n_out, w_scale, apply_h128, 0);
+                                }
+                            }
+                            if (is_last_strip) emit_bcs_slice(si);
+                        }
+                    }
+                    return;
+                }
+            }
+            if (route == XeFitqV4Route::ExactFp16 && xk.loaded && w.valid() &&
+                xk.k_rot_f16 != nullptr && xk.k_strip_f16 != nullptr && xk.k_gemm_f16_32x32 != nullptr &&
+                sc.d_a_f16 != nullptr && sc.d_strip != nullptr) {
+                const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, xk.xe_cores, sc.strip_bytes / 2u);
+                if (strip_n > 0) {
+                    const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+                    const int n_tiles_n_tot = n_tot >> 4;
+                    const int ka = static_cast<int>(w.hdr.n16 >> 4);
+                    const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
+                    const int is_b18 = (w.hdr.state_bits == 18u) ? 1 : 0;
+                    if (all_actq_once) {
+                        rt->launch(xk.k_rot_f16, static_cast<uint32_t>(M), 1u, 1u, 128u, 1u, 1u,
+                                   x, d_suh, sc.d_a_f16, M, k_dim, use_suh, h_in_mode);
+                    }
+                    for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
+                        const int n_cnt = std::min(strip_n, n_tot - n_begin);
+                        const bool is_last_strip = (n_begin + n_cnt >= n_tot);
+                        const uint32_t sgx = static_cast<uint32_t>((n_cnt + 127) / 128);
+                        const uint32_t sgy = static_cast<uint32_t>(k_dim >> 4);
+                        rt->launch(xk.k_strip_f16, sgx, sgy, 1u, 128u, 1u, 1u,
+                                   w.d_payload, sc.d_strip, n_begin, n_cnt, k_dim, n_tiles_n_tot, ka, frac_mask16, is_b18);
+                        const uint32_t ggx = static_cast<uint32_t>((n_cnt + 127) / 128);
+                        for (int si = 0; si < S; ++si) {
+                            const int m0 = si * sm;
+                            if (all_actq_once) {
+                                const void* a_ptr = static_cast<const uint8_t*>(sc.d_a_f16) + (size_t)m0 * (size_t)k_dim * 2u;
+                                void* out_s = static_cast<uint8_t*>(out) + (size_t)m0 * (size_t)D * 2u;
+                                const uint32_t ggy = static_cast<uint32_t>((sm + 255) / 256);
+                                rt->launch(xk.k_gemm_f16_32x32, ggx, ggy, 1u, 512u, 1u, 1u,
+                                           a_ptr, sc.d_strip, w.d_svh_f16, nullptr, out_s,
+                                           sm, n_cnt, k_dim, n_begin, D, 0, n_out, eff_g, apply_h128, 0);
+                            } else {
+                                for (int r_off = 0; r_off < sm; r_off += chunk_rows) {
+                                    const int rows = std::min(chunk_rows, sm - r_off);
+                                    const int r0 = m0 + r_off;
+                                    const void* xr = static_cast<const uint8_t*>(x) + (size_t)r0 * (size_t)k_dim * 2u;
+                                    void* yr = static_cast<uint8_t*>(out) + (size_t)r0 * (size_t)D * 2u;
+                                    rt->launch(xk.k_rot_f16, static_cast<uint32_t>(rows), 1u, 1u, 128u, 1u, 1u,
+                                               xr, d_suh, sc.d_a_f16, rows, k_dim, use_suh, h_in_mode);
+                                    const uint32_t ggy = static_cast<uint32_t>((rows + 255) / 256);
+                                    rt->launch(xk.k_gemm_f16_32x32, ggx, ggy, 1u, 512u, 1u, 1u,
+                                               sc.d_a_f16, sc.d_strip, w.d_svh_f16, nullptr, yr,
+                                               rows, n_cnt, k_dim, n_begin, D, 0, n_out, eff_g, apply_h128, 0);
+                                }
+                            }
+                            if (is_last_strip) emit_bcs_slice(si);
+                        }
+                    }
+                    return;
+                }
+            }
             for (int si = 0; si < S; ++si) {
                 const int m0 = si * sm;
                 const void* x_s = static_cast<const uint8_t*>(x) + (size_t)m0 * (size_t)lin.K * sizeof(uint16_t);
                 void* out_s     = static_cast<uint8_t*>(out)     + (size_t)m0 * (size_t)D * sizeof(uint16_t);
                 xefitq->launch_linear(*rt, lin.xefitq_id, x_s, out_s, sm, D);
-
-                const size_t off_s = (size_t)si * slice_bytes;
-                ze_event_handle_t ev_c2b  = rt->copy_event((uint32_t)si);
-                ze_event_handle_t ev_done = (si + 1 == S) ? rt->copy_event(9) : nullptr;
-                void* peer_s = static_cast<uint8_t*>(tp_peer_recv[slot]) + off_s;
-                if (use_i8) {
-                    void* pack_s = static_cast<uint8_t*>(tp_pack_local_dev) + off_s;
-                    rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)sm, 1, 1, 256, 1, 1, out_s, pack_s, sm, D);
-                    rt->ccs_barrier_signal(ev_c2b);
-                    rt->bcs_wait(ev_c2b);
-                    ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_xe_ov_c2b)");
-                    rt->copy_bcs(peer_s, pack_s, slice_bytes, ev_done, 0, nullptr);
-                } else {
-                    rt->ccs_barrier_signal(ev_c2b);
-                    rt->bcs_wait(ev_c2b);
-                    ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_xe_ov_c2b)");
-                    rt->copy_bcs(peer_s, out_s, slice_bytes, ev_done, 0, nullptr);
-                }
+                emit_bcs_slice(si);
             }
         });
 
@@ -4426,14 +4533,43 @@ struct MuseGlimmerModel::Impl {
                             bool transpose_q4_scales = true,
                             bool host_resident = false) -> MuseLinear {
             if (xefitq && XeFitqV4Linear::has_layer(st, base)) {
+                if (full_n <= 0 || full_k <= 0 || loc_n <= 0 || loc_k <= 0 ||
+                    row_off < 0 || col_off < 0 ||
+                    row_off > full_n || loc_n > full_n - row_off ||
+                    col_off > full_k || loc_k > full_k - col_off) {
+                    throw std::runtime_error("Fail-closed: invalid MuseGlimmer XeFITQ slice bounds for '" + base +
+                                             "': row [" + std::to_string(row_off) + "+" + std::to_string(loc_n) +
+                                             "/" + std::to_string(full_n) + "], col [" +
+                                             std::to_string(col_off) + "+" + std::to_string(loc_k) +
+                                             "/" + std::to_string(full_k) + "]");
+                }
+                if (axis == XeFitqV4ShardAxis::None &&
+                    (row_off != 0 || loc_n != full_n || col_off != 0 || loc_k != full_k)) {
+                    throw std::runtime_error("Fail-closed: MuseGlimmer XeFITQ unsharded axis with sub-slice for '" + base + "'");
+                }
+                uint32_t exp_begin = 0u;
+                uint32_t exp_count = 0u;
+                if (axis == XeFitqV4ShardAxis::RowN && (row_off != 0 || loc_n != full_n)) {
+                    exp_begin = static_cast<uint32_t>(row_off);
+                    exp_count = static_cast<uint32_t>(loc_n);
+                } else if (axis == XeFitqV4ShardAxis::ColK && (col_off != 0 || loc_k != full_k)) {
+                    exp_begin = static_cast<uint32_t>(col_off);
+                    exp_count = static_cast<uint32_t>(loc_k);
+                }
                 MuseXeFitqSlot slot;
-                const XeFitqV4ShardSpec spec{axis, opt.tp_rank, opt.tp_size};
+                const XeFitqV4ShardSpec spec{axis, opt.tp_rank, opt.tp_size, /*align_override=*/0u,
+                                             exp_begin, exp_count};
                 slot.load_shard(*rt, st, &stream, base, spec, XeFitqV4HMode::H128, keep_lora_signs);
-                if (static_cast<int>(slot.w.hdr.k_pad) != loc_k || static_cast<int>(slot.w.hdr.n_pad) < loc_n) {
-                    throw std::runtime_error("MuseGlimmer XeFITQ shard shape mismatch for '" + base +
-                                             "': got [" + std::to_string(slot.w.hdr.n_pad) + "," +
-                                             std::to_string(slot.w.hdr.k_pad) + "], expected [" +
-                                             std::to_string(loc_n) + "," + std::to_string(loc_k) + "]");
+                if (static_cast<int>(slot.w.hdr.n_out) != loc_n ||
+                    static_cast<int>(slot.w.hdr.k_in) != loc_k ||
+                    static_cast<int>(slot.w.hdr.k_pad) != loc_k ||
+                    static_cast<int>(slot.w.hdr.n_pad) < loc_n) {
+                    throw std::runtime_error("Fail-closed: MuseGlimmer XeFITQ shard shape mismatch for '" + base +
+                                             "': got " + std::to_string(slot.w.hdr.n_out) + "x" +
+                                             std::to_string(slot.w.hdr.k_in) + " (pad " +
+                                             std::to_string(slot.w.hdr.n_pad) + "x" +
+                                             std::to_string(slot.w.hdr.k_pad) + "), expected " +
+                                             std::to_string(loc_n) + "x" + std::to_string(loc_k));
                 }
                 const size_t dev_b = slot.device_bytes();
                 MuseLinear lin;
