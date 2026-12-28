@@ -177,18 +177,20 @@ public:
             barrier_calls_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        (void)spin_then_block_batched<std::chrono::steady_clock, 32, bool>(
-            false, std::chrono::microseconds(spin_us_), std::chrono::microseconds(yield_us_),
-            [&] { return gen_.load(std::memory_order_acquire) != gen || abort_.load(std::memory_order_acquire); },
-            [&] {
-                std::unique_lock<std::mutex> lk(mu_);
-                waiters_.fetch_add(1, std::memory_order_seq_cst);
-                cv_.wait(lk, [&] {
-                    return gen_.load(std::memory_order_seq_cst) != gen || abort_.load(std::memory_order_seq_cst);
+        if (gen_.load(std::memory_order_acquire) == gen && !abort_.load(std::memory_order_acquire)) {
+            (void)spin_then_block_batched<std::chrono::steady_clock, 32, bool>(
+                false, std::chrono::microseconds(spin_us_), std::chrono::microseconds(yield_us_),
+                [&] { return gen_.load(std::memory_order_acquire) != gen || abort_.load(std::memory_order_acquire); },
+                [&] {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    waiters_.fetch_add(1, std::memory_order_seq_cst);
+                    cv_.wait(lk, [&] {
+                        return gen_.load(std::memory_order_seq_cst) != gen || abort_.load(std::memory_order_seq_cst);
+                    });
+                    waiters_.fetch_sub(1, std::memory_order_relaxed);
+                    return true;
                 });
-                waiters_.fetch_sub(1, std::memory_order_relaxed);
-                return true;
-            });
+        }
         if (abort_.load(std::memory_order_acquire)) throw std::runtime_error("hy_v4_flash: TP peer aborted");
     }
 
