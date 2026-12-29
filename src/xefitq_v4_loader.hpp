@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -148,17 +149,37 @@ inline bool slice_xefitq_v4_payload_host(std::span<const uint16_t> full_payload,
     return true;
 }
 
+inline const TensorView* find_xefitq_tensor(const SafetensorsStore& st, const std::string& key) noexcept {
+    const auto& m = st.tensors();
+    const auto it = m.find(key);
+    return (it == m.end()) ? nullptr : &it->second;
+}
+
+inline void read_xefitq_tensor_fast(const SafetensorsStore& st, const TensorView& tv, void* dst) {
+    if (tv.nbytes == 0) return;
+    static const bool evict = (std::getenv("XE_EVICT_WEIGHTS") != nullptr);
+    if (!evict && !SafetensorsStore::is_virtual(tv) && tv.data != nullptr) {
+        std::memcpy(dst, tv.data, tv.nbytes);
+        return;
+    }
+    st.read_tensor(tv, dst);
+}
+
+struct XeFitqV4SuffixHint {
+    int8_t hdr = -1;
+    int8_t pay = -1;
+    int8_t suh = -1;
+};
+
 inline std::string find_kroq_linear_header_key(const SafetensorsStore& st, const std::string& prefix) {
     static constexpr const char* kSuffixes[] = {
-        ".kroq_v1.header",
-        ".kroq.header",
-        ".xefitq_v4p1.header",
-        ".xefitq_v4.header",
-        ".xefitq.header",
+        ".kroq_v1.header", ".kroq.header", ".xefitq_v4p1.header", ".xefitq_v4.header", ".xefitq.header",
     };
+    std::string key;
+    key.reserve(prefix.size() + 24u);
     for (const char* suf : kSuffixes) {
-        const std::string key = prefix + suf;
-        if (st.has(key)) return key;
+        key.assign(prefix).append(suf);
+        if (find_xefitq_tensor(st, key) != nullptr) return key;
     }
     return {};
 }
@@ -273,18 +294,43 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
     const SafetensorsStore& st, const std::string& prefix,
     uint32_t expect_n, uint32_t expect_k, uint64_t max_w_bytes, uint64_t max_aux_bytes,
     XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128,
-    const XeFitqV4ShardSpec& shard = {}) {
-    const std::string hdr_key = find_kroq_linear_header_key(st, prefix);
-    if (hdr_key.empty()) {
-        throw std::runtime_error("KroQ slab: missing header tensor for '" + prefix + "'");
-    }
-    const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
-    const TensorView& tv_hdr = st.get(hdr_key);
-    if (tv_hdr.nbytes != kXeFitqV4HeaderWords * sizeof(uint32_t)) {
+    const XeFitqV4ShardSpec& shard = {},
+    XeFitqV4SuffixHint* hint = nullptr,
+    std::string* key_scratch = nullptr) {
+    static constexpr const char* kHdrSufs[5] = {
+        ".kroq_v1.header", ".kroq.header", ".xefitq_v4p1.header", ".xefitq_v4.header", ".xefitq.header",
+    };
+    static constexpr const char* kPaySufs[4] = {".stream", ".packed", ".payload", ".trellis"};
+    std::string local_key;
+    std::string& key = key_scratch ? *key_scratch : local_key;
+    auto probe = [&](const std::string& base, const char* const* sufs, int count, int8_t* h_slot, const TensorView** out_tv) -> int {
+        if (h_slot && *h_slot >= 0 && *h_slot < count) {
+            key.assign(base).append(sufs[*h_slot]);
+            if (const TensorView* tv = find_xefitq_tensor(st, key)) { *out_tv = tv; return *h_slot; }
+        }
+        for (int i = 0; i < count; ++i) {
+            if (h_slot && i == *h_slot) continue;
+            key.assign(base).append(sufs[i]);
+            if (const TensorView* tv = find_xefitq_tensor(st, key)) {
+                if (h_slot) *h_slot = static_cast<int8_t>(i);
+                *out_tv = tv;
+                return i;
+            }
+        }
+        *out_tv = nullptr;
+        return -1;
+    };
+
+    const TensorView* tv_hdr = nullptr;
+    const int hdr_idx = probe(prefix, kHdrSufs, 5, hint ? &hint->hdr : nullptr, &tv_hdr);
+    if (hdr_idx < 0) throw std::runtime_error("KroQ slab: missing header tensor for '" + prefix + "'");
+    const std::string hdr_key = key;
+    const std::string stem = prefix + std::string(kHdrSufs[hdr_idx], std::strlen(kHdrSufs[hdr_idx]) - 7u);
+    if (tv_hdr->nbytes != kXeFitqV4HeaderWords * sizeof(uint32_t)) {
         throw std::runtime_error("KroQ slab: header byte count != 48 for '" + hdr_key + "'");
     }
     std::array<uint32_t, kXeFitqV4HeaderWords> raw_hdr{};
-    st.read_tensor(tv_hdr, raw_hdr.data());
+    read_xefitq_tensor_fast(st, *tv_hdr, raw_hdr.data());
 
     XeFitqV4Header parsed{};
     std::string err;
@@ -300,85 +346,72 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
         throw std::runtime_error("KroQ slab: header shape mismatch for '" + prefix + "'");
     }
 
-    std::string payload_key;
-    for (const char* psuf : {".stream", ".packed", ".payload", ".trellis"}) {
-        if (st.has(stem + psuf)) {
-            payload_key = stem + psuf;
-            break;
-        }
-    }
-    if (payload_key.empty()) {
+    const TensorView* tv_payload = nullptr;
+    if (probe(stem, kPaySufs, 4, hint ? &hint->pay : nullptr, &tv_payload) < 0) {
         throw std::runtime_error("KroQ slab: missing payload tensor for '" + prefix + "'");
     }
-    const TensorView& tv_payload = st.get(payload_key);
-    if (tv_payload.nbytes != parsed.payload_bytes() || plan.local_payload_bytes > max_w_bytes) {
-        throw std::runtime_error("KroQ slab: payload byte size mismatch/overflow for '" + payload_key + "'");
+    if (tv_payload->nbytes != parsed.payload_bytes() || plan.local_payload_bytes > max_w_bytes) {
+        throw std::runtime_error("KroQ slab: payload byte size mismatch/overflow for '" + key + "'");
     }
 
-    const std::string svh_key = stem + ".svh";
-    if (!st.has(svh_key)) {
-        throw std::runtime_error("KroQ slab: missing svh tensor '" + svh_key + "'");
-    }
-    const TensorView& tv_svh = st.get(svh_key);
-    if (tv_svh.nbytes != static_cast<size_t>(parsed.n_pad) * sizeof(uint16_t)) {
-        throw std::runtime_error("KroQ slab: svh byte size mismatch for '" + svh_key + "'");
+    key.assign(stem).append(".svh");
+    const TensorView* tv_svh = find_xefitq_tensor(st, key);
+    if (!tv_svh) throw std::runtime_error("KroQ slab: missing svh tensor '" + key + "'");
+    if (tv_svh->nbytes != static_cast<size_t>(parsed.n_pad) * sizeof(uint16_t)) {
+        throw std::runtime_error("KroQ slab: svh byte size mismatch for '" + key + "'");
     }
 
     const bool fp16_suh = parsed.suh_is_fp16();
-    const std::string suh_key = fp16_suh
-        ? (st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh"))
-        : (st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1") : (stem + ".suh"));
-    if (!st.has(suh_key)) {
-        throw std::runtime_error("KroQ slab: missing suh tensor '" + suh_key + "'");
+    static constexpr const char* kSuhF16Sufs[2] = {".suh_f16", ".suh"};
+    static constexpr const char* kSuhB1Sufs[2]  = {".suh_bit1", ".suh"};
+    const TensorView* tv_suh = nullptr;
+    if (probe(stem, fp16_suh ? kSuhF16Sufs : kSuhB1Sufs, 2, hint ? &hint->suh : nullptr, &tv_suh) < 0) {
+        key.assign(stem).append(".suh");
+        throw std::runtime_error("KroQ slab: missing suh tensor '" + key + "'");
     }
-    const TensorView& tv_suh = st.get(suh_key);
     const size_t expect_suh_bytes = fp16_suh
         ? (static_cast<size_t>(parsed.k_pad) * sizeof(uint16_t))
         : (static_cast<size_t>(parsed.k_pad) / 8u);
     const size_t local_suh_bytes = fp16_suh
         ? (static_cast<size_t>(plan.col_count) * sizeof(uint16_t))
         : (static_cast<size_t>(plan.col_count) / 8u);
-    if (tv_suh.nbytes != expect_suh_bytes || local_suh_bytes > max_aux_bytes) {
-        throw std::runtime_error("KroQ slab: suh byte size mismatch/overflow for '" + suh_key + "'");
+    if (tv_suh->nbytes != expect_suh_bytes || local_suh_bytes > max_aux_bytes) {
+        throw std::runtime_error("KroQ slab: suh byte size mismatch/overflow for '" + key + "'");
     }
 
     XeFitqV4SlabProjHostPrep prep{};
-    prep.tv_payload = &tv_payload;
-    prep.tv_suh = &tv_suh;
-    prep.tv_svh = &tv_svh;
+    prep.tv_payload = tv_payload;
+    prep.tv_suh = tv_suh;
+    prep.tv_svh = tv_svh;
 
-    if (parsed.has_s_row() || st.has(stem + ".s_row")) {
-        const std::string sr_key = stem + ".s_row";
-        if (!st.has(sr_key)) {
-            throw std::runtime_error("KroQ slab: FLAG_HAS_S_ROW set but missing '" + sr_key + "'");
-        }
-        const TensorView& tv_sr = st.get(sr_key);
+    key.assign(stem).append(".s_row");
+    if (const TensorView* tv_sr = find_xefitq_tensor(st, key)) {
         const size_t sr_n_out_bytes = static_cast<size_t>(parsed.n_out) * sizeof(float);
         const size_t sr_n_pad_bytes = static_cast<size_t>(parsed.n_pad) * sizeof(float);
-        if (tv_sr.dtype != "F32" || (tv_sr.nbytes != sr_n_out_bytes && tv_sr.nbytes != sr_n_pad_bytes)) {
-            throw std::runtime_error("KroQ slab: s_row dtype/size mismatch for '" + sr_key + "'");
+        if (tv_sr->dtype != "F32" || (tv_sr->nbytes != sr_n_out_bytes && tv_sr->nbytes != sr_n_pad_bytes)) {
+            throw std::runtime_error("KroQ slab: s_row dtype/size mismatch for '" + key + "'");
         }
-        const size_t sr_elems = tv_sr.nbytes / sizeof(float);
+        const size_t sr_elems = tv_sr->nbytes / sizeof(float);
         std::vector<float> full_sr(sr_elems);
-        st.read_tensor(tv_sr, full_sr.data());
+        read_xefitq_tensor_fast(st, *tv_sr, full_sr.data());
         prep.s_row.assign(plan.row_count, 1.0f);
         for (uint32_t r = 0; r < plan.row_count; ++r) {
             const uint32_t gr = plan.row_begin + r;
             if (gr < sr_elems) prep.s_row[r] = full_sr[gr];
         }
+    } else if (parsed.has_s_row()) {
+        throw std::runtime_error("KroQ slab: FLAG_HAS_S_ROW set but missing '" + key + "'");
     }
 
     float raw_g_scale = 1.0f;
-    if (parsed.has_g_scale() || st.has(stem + ".g_scale")) {
-        const std::string gs_key = stem + ".g_scale";
-        if (!st.has(gs_key)) {
-            throw std::runtime_error("KroQ slab: FLAG_HAS_G_SCALE set but missing '" + gs_key + "'");
+    key.assign(stem).append(".g_scale");
+    if (const TensorView* tv_gs = find_xefitq_tensor(st, key)) {
+        if (tv_gs->dtype != "F32" || tv_gs->nbytes != sizeof(float)) {
+            throw std::runtime_error("KroQ slab: g_scale must be F32 (4 bytes) for '" + key + "'");
         }
-        const TensorView& tv_gs = st.get(gs_key);
-        if (tv_gs.dtype != "F32" || tv_gs.nbytes != sizeof(float)) {
-            throw std::runtime_error("KroQ slab: g_scale must be F32 (4 bytes) for '" + gs_key + "'");
-        }
-        st.read_tensor(tv_gs, &raw_g_scale);
+        read_xefitq_tensor_fast(st, *tv_gs, &raw_g_scale);
+    } else if (parsed.has_g_scale()) {
+        throw std::runtime_error("KroQ slab: FLAG_HAS_G_SCALE set but missing '" + key + "'");
     }
 
     prep.meta.hdr = parsed;
@@ -401,9 +434,7 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
     return prep;
 }
 
-// Finalize one staged host slab projection after raw suh/svh I/O completes:
-//   1) Materialize BF16 suh [k_pad] into dst_suh_bf16 (canonical bit==1 => -1.0f, or FP16 -> BF16 RNE).
-//   2) Fold optional s_row and g_scale into io_svh_f16 [n_pad] via fold_xefitq_v4_scales_into_svh.
+// Finalize one staged host slab projection after raw suh/svh I/O completes (zero steady-state heap allocs).
 inline void finalize_xefitq_v4_slab_proj_host(
     XeFitqV4SlabProjMeta& meta, std::span<const float> s_row,
     const uint8_t* raw_suh_bytes, uint16_t* dst_suh_bf16, uint16_t* io_svh_f16,
@@ -414,35 +445,32 @@ inline void finalize_xefitq_v4_slab_proj_host(
     if (meta.hdr.k_pad == 0u || meta.hdr.n_pad == 0u) {
         throw std::invalid_argument("KroQ slab finalize: uninitialized header dimensions");
     }
-
+    const uint32_t k_pad = meta.hdr.k_pad;
     if (meta.hdr.suh_is_fp16() && preserve_fp16_suh) {
-        const size_t bytes = static_cast<size_t>(meta.hdr.k_pad) * sizeof(uint16_t);
-        std::memcpy(dst_suh_bf16, raw_suh_bytes, bytes);
-        meta.suh_bf16_bytes = bytes;
-    } else {
-        std::vector<uint16_t> suh_bf16;
-        if (meta.hdr.suh_is_fp16()) {
-            std::vector<uint16_t> suh_f16(meta.hdr.k_pad);
-            std::memcpy(suh_f16.data(), raw_suh_bytes, static_cast<size_t>(meta.hdr.k_pad) * sizeof(uint16_t));
-            suh_bf16 = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
-        } else {
-            const std::span<const uint8_t> suh_bit1(raw_suh_bytes, static_cast<size_t>(meta.hdr.k_pad) / 8u);
-            suh_bf16 = materialize_xefitq_suh_bf16_from_bit1(suh_bit1, meta.hdr.k_pad);
+        std::memcpy(dst_suh_bf16, raw_suh_bytes, static_cast<size_t>(k_pad) * sizeof(uint16_t));
+    } else if (meta.hdr.suh_is_fp16()) {
+        for (uint32_t i = 0; i < k_pad; ++i) {
+            uint16_t h16 = 0u;
+            std::memcpy(&h16, raw_suh_bytes + static_cast<size_t>(i) * 2u, 2u);
+            dst_suh_bf16[i] = xefitq_v4_f32_to_bf16_rne(xefitq_v4_fp16_to_f32(h16));
         }
-        std::memcpy(dst_suh_bf16, suh_bf16.data(), suh_bf16.size() * sizeof(uint16_t));
-        meta.suh_bf16_bytes = suh_bf16.size() * sizeof(uint16_t);
+    } else {
+        for (uint32_t i = 0; i < k_pad; ++i) {
+            const uint8_t bit = static_cast<uint8_t>((raw_suh_bytes[i >> 3] >> (i & 7u)) & 1u);
+            dst_suh_bf16[i] = bit ? static_cast<uint16_t>(0xBF80u) : static_cast<uint16_t>(0x3F80u);
+        }
     }
+    meta.suh_bf16_bytes = static_cast<size_t>(k_pad) * sizeof(uint16_t);
 
-    std::vector<uint16_t> raw_svh(meta.hdr.n_pad);
-    std::memcpy(raw_svh.data(), io_svh_f16, static_cast<size_t>(meta.hdr.n_pad) * sizeof(uint16_t));
-    std::vector<uint16_t> folded_svh(meta.hdr.n_pad);
+    thread_local std::vector<uint16_t> svh_backup;
+    svh_backup.resize(meta.hdr.n_pad);
+    std::memcpy(svh_backup.data(), io_svh_f16, static_cast<size_t>(meta.hdr.n_pad) * sizeof(uint16_t));
     std::string fold_err;
     const XeFitqV4ScaleFoldResult fold = fold_xefitq_v4_scales_into_svh(
-        raw_svh, s_row, meta.raw_g_scale, folded_svh, &fold_err);
+        svh_backup, s_row, meta.raw_g_scale, std::span<uint16_t>(io_svh_f16, meta.hdr.n_pad), &fold_err);
     if (!fold.folded_all) {
         throw std::runtime_error("KroQ slab finalize: scale folding failed: " + fold_err);
     }
-    std::memcpy(io_svh_f16, folded_svh.data(), folded_svh.size() * sizeof(uint16_t));
     meta.g_scale = fold.residual_g_scale; // 1.0f
     meta.scales_folded_into_svh = true;
 }
@@ -555,38 +583,27 @@ struct XeFitqV4Linear {
     }
 
     static std::string find_header_key(const SafetensorsStore& st, const std::string& prefix) {
-        static constexpr const char* kSuffixes[] = {
-            ".kroq_v1.header",
-            ".kroq.header",
-            ".xefitq_v4p1.header",
-            ".xefitq_v4.header",
-            ".xefitq.header",
-        };
-        for (const char* suf : kSuffixes) {
-            const std::string key = prefix + suf;
-            if (st.has(key)) return key;
-        }
-        return {};
+        return find_kroq_linear_header_key(st, prefix);
     }
 
     static bool has_layer(const SafetensorsStore& st, const std::string& prefix) {
-        return !find_header_key(st, prefix).empty();
+        return !find_kroq_linear_header_key(st, prefix).empty();
     }
 
     void load(L0Runtime& rt, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
               const std::string& prefix, const XeFitqV4ShardSpec& shard = {},
               XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128) {
-        const std::string hdr_key = find_header_key(st, prefix);
+        const std::string hdr_key = find_kroq_linear_header_key(st, prefix);
         if (hdr_key.empty()) {
             throw std::runtime_error("KroQLinear::load: missing header tensor for '" + prefix + "'");
         }
         const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
-        const TensorView& tv_hdr = st.get(hdr_key);
-        if (tv_hdr.nbytes != kXeFitqV4HeaderWords * sizeof(uint32_t)) {
+        const TensorView* tv_hdr = find_xefitq_tensor(st, hdr_key);
+        if (!tv_hdr || tv_hdr->nbytes != kXeFitqV4HeaderWords * sizeof(uint32_t)) {
             throw std::runtime_error("KroQLinear::load: header byte count != 48 for '" + hdr_key + "'");
         }
         std::array<uint32_t, kXeFitqV4HeaderWords> raw_hdr{};
-        st.read_tensor(tv_hdr, raw_hdr.data());
+        read_xefitq_tensor_fast(st, *tv_hdr, raw_hdr.data());
 
         XeFitqV4Header parsed{};
         std::string err;
@@ -598,79 +615,68 @@ struct XeFitqV4Linear {
             throw std::runtime_error("KroQLinear::load: shard slice error for '" + prefix + "': " + err);
         }
 
-        std::string payload_key;
+        std::string key;
+        const TensorView* tv_payload = nullptr;
         for (const char* psuf : {".stream", ".packed", ".payload", ".trellis"}) {
-            if (st.has(stem + psuf)) {
-                payload_key = stem + psuf;
-                break;
-            }
+            key.assign(stem).append(psuf);
+            if ((tv_payload = find_xefitq_tensor(st, key)) != nullptr) break;
         }
-        if (payload_key.empty()) {
-            throw std::runtime_error("KroQLinear::load: missing payload tensor for '" + prefix + "'");
-        }
-        const TensorView& tv_payload = st.get(payload_key);
-        if (tv_payload.nbytes != parsed.payload_bytes()) {
-            throw std::runtime_error("KroQLinear::load: payload size mismatch for '" + payload_key + "'");
+        if (!tv_payload) throw std::runtime_error("KroQLinear::load: missing payload tensor for '" + prefix + "'");
+        if (tv_payload->nbytes != parsed.payload_bytes()) {
+            throw std::runtime_error("KroQLinear::load: payload size mismatch for '" + key + "'");
         }
 
-        const std::string svh_key = stem + ".svh";
-        if (!st.has(svh_key)) {
-            throw std::runtime_error("KroQLinear::load: missing svh tensor '" + svh_key + "'");
-        }
-        const TensorView& tv_svh = st.get(svh_key);
-        if (tv_svh.nbytes != static_cast<size_t>(parsed.n_pad) * sizeof(uint16_t)) {
-            throw std::runtime_error("KroQLinear::load: svh byte size mismatch for '" + svh_key + "'");
+        key.assign(stem).append(".svh");
+        const TensorView* tv_svh = find_xefitq_tensor(st, key);
+        if (!tv_svh) throw std::runtime_error("KroQLinear::load: missing svh tensor '" + key + "'");
+        if (tv_svh->nbytes != static_cast<size_t>(parsed.n_pad) * sizeof(uint16_t)) {
+            throw std::runtime_error("KroQLinear::load: svh byte size mismatch for '" + key + "'");
         }
 
         const bool fp16_suh = parsed.suh_is_fp16();
-        const std::string suh_key = fp16_suh
-            ? (st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh"))
-            : (st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1") : (stem + ".suh"));
-        if (!st.has(suh_key)) {
-            throw std::runtime_error("KroQLinear::load: missing suh tensor '" + suh_key + "'");
+        key.assign(stem).append(fp16_suh ? ".suh_f16" : ".suh_bit1");
+        const TensorView* tv_suh = find_xefitq_tensor(st, key);
+        if (!tv_suh) {
+            key.assign(stem).append(".suh");
+            tv_suh = find_xefitq_tensor(st, key);
         }
-        const TensorView& tv_suh = st.get(suh_key);
+        if (!tv_suh) throw std::runtime_error("KroQLinear::load: missing suh tensor '" + key + "'");
         const size_t expect_suh_bytes = fp16_suh
             ? (static_cast<size_t>(parsed.k_pad) * sizeof(uint16_t))
             : (static_cast<size_t>(parsed.k_pad) / 8u);
-        if (tv_suh.nbytes != expect_suh_bytes) {
-            throw std::runtime_error("KroQLinear::load: suh byte size mismatch for '" + suh_key + "'");
+        if (tv_suh->nbytes != expect_suh_bytes) {
+            throw std::runtime_error("KroQLinear::load: suh byte size mismatch for '" + key + "'");
         }
 
-        // Read optional per-row s_row and scalar g_scale up front so we can fold them into svh.
         std::vector<float> local_sr;
-        if (parsed.has_s_row() || st.has(stem + ".s_row")) {
-            const std::string sr_key = stem + ".s_row";
-            if (!st.has(sr_key)) {
-                throw std::runtime_error("KroQLinear::load: FLAG_HAS_S_ROW set but missing '" + sr_key + "'");
+        key.assign(stem).append(".s_row");
+        if (const TensorView* tv_sr = find_xefitq_tensor(st, key)) {
+            const size_t sr_n_out_b = static_cast<size_t>(parsed.n_out) * sizeof(float);
+            const size_t sr_n_pad_b = static_cast<size_t>(parsed.n_pad) * sizeof(float);
+            if (tv_sr->dtype != "F32" || (tv_sr->nbytes != sr_n_out_b && tv_sr->nbytes != sr_n_pad_b)) {
+                throw std::runtime_error("KroQLinear::load: s_row dtype/size mismatch for '" + key + "'");
             }
-            const TensorView& tv_sr = st.get(sr_key);
-            const size_t sr_n_out_bytes = static_cast<size_t>(parsed.n_out) * sizeof(float);
-            const size_t sr_n_pad_bytes = static_cast<size_t>(parsed.n_pad) * sizeof(float);
-            if (tv_sr.dtype != "F32" || (tv_sr.nbytes != sr_n_out_bytes && tv_sr.nbytes != sr_n_pad_bytes)) {
-                throw std::runtime_error("KroQLinear::load: s_row dtype/size mismatch for '" + sr_key + "'");
-            }
-            const size_t sr_elems = tv_sr.nbytes / sizeof(float);
+            const size_t sr_elems = tv_sr->nbytes / sizeof(float);
             std::vector<float> full_sr(sr_elems);
-            st.read_tensor(tv_sr, full_sr.data());
+            read_xefitq_tensor_fast(st, *tv_sr, full_sr.data());
             local_sr.assign(plan.row_count, 1.0f);
             for (uint32_t r = 0; r < plan.row_count; ++r) {
                 const uint32_t gr = plan.row_begin + r;
                 if (gr < sr_elems) local_sr[r] = full_sr[gr];
             }
+        } else if (parsed.has_s_row()) {
+            throw std::runtime_error("KroQLinear::load: FLAG_HAS_S_ROW set but missing '" + key + "'");
         }
 
         float raw_g_scale = 1.0f;
-        if (parsed.has_g_scale() || st.has(stem + ".g_scale")) {
-            const std::string gs_key = stem + ".g_scale";
-            if (!st.has(gs_key)) {
-                throw std::runtime_error("KroQLinear::load: FLAG_HAS_G_SCALE set but missing '" + gs_key + "'");
+        key.assign(stem).append(".g_scale");
+        if (const TensorView* tv_gs = find_xefitq_tensor(st, key)) {
+            if (tv_gs->dtype != "F32" || tv_gs->nbytes != sizeof(float)) {
+                throw std::runtime_error("KroQLinear::load: g_scale must be F32 (4 bytes) for '" + key + "'");
             }
-            const TensorView& tv_gs = st.get(gs_key);
-            if (tv_gs.dtype != "F32" || tv_gs.nbytes != sizeof(float)) {
-                throw std::runtime_error("KroQLinear::load: g_scale must be F32 (4 bytes) for '" + gs_key + "'");
-            }
-            st.read_tensor(tv_gs, &raw_g_scale);
+            read_xefitq_tensor_fast(st, *tv_gs, &raw_g_scale);
+        } else if (parsed.has_g_scale()) {
+            throw std::runtime_error("KroQLinear::load: FLAG_HAS_G_SCALE set but missing '" + key + "'");
         }
 
         XeFitqV4Linear tmp;
@@ -687,30 +693,30 @@ struct XeFitqV4Linear {
         tmp.h_out = parsed.use_h128_out() ? XeFitqV4HMode::H128 : XeFitqV4HMode::Identity;
 
         try {
-            // 1. Upload payload (streaming H2D when unsharded, exact tile-sliced host staging when sharded).
+            std::vector<uint16_t> local_w, folded_svh, local_suh_f16, local_suh_bf16;
+            std::vector<uint8_t> local_suh_b1, lut;
+            L0Runtime::DmaUnwindGuard dma_guard(rt);
+
+            // 1. Upload payload (streaming H2D when unsharded, batched with aux sync when sharded).
             tmp.payload_bytes = plan.local_payload_bytes;
             tmp.d_payload = rt.alloc_device(tmp.payload_bytes, 64);
             if (!plan.sharded) {
-                if (stream != nullptr) stream->upload(st, tv_payload, tmp.d_payload);
-                else st.h2d_from_tensor(rt, tv_payload, tmp.d_payload);
+                if (stream != nullptr) stream->upload(st, *tv_payload, tmp.d_payload);
+                else st.h2d_from_tensor(rt, *tv_payload, tmp.d_payload);
             } else {
-                std::vector<uint16_t> full_w(tv_payload.nbytes / 2u);
-                st.read_tensor(tv_payload, full_w.data());
-                std::vector<uint16_t> local_w(tmp.payload_bytes / 2u);
+                std::vector<uint16_t> full_w(tv_payload->nbytes / 2u);
+                read_xefitq_tensor_fast(st, *tv_payload, full_w.data());
+                local_w.resize(tmp.payload_bytes / 2u);
                 if (!slice_xefitq_v4_payload_host(full_w, plan, local_w)) {
                     throw std::runtime_error("KroQLinear::load: payload tile slice failed");
                 }
-                rt.h2d(tmp.d_payload, local_w.data(), tmp.payload_bytes);
-                rt.sync();
+                rt.h2d(tmp.d_payload, local_w.data(), tmp.payload_bytes); // h2d-batch-synced
             }
-
-            // 2. Fold s_row and g_scale into local_svh and upload (sliced identically on RowN).
-            {
+            { // 2. Fold s_row and g_scale into local_svh and queue H2D.
                 std::vector<uint16_t> full_svh(parsed.n_pad);
-                st.read_tensor(tv_svh, full_svh.data());
-                std::vector<uint16_t> local_svh(full_svh.begin() + plan.row_begin,
-                                                full_svh.begin() + plan.row_begin + plan.row_count);
-                std::vector<uint16_t> folded_svh(local_svh.size());
+                read_xefitq_tensor_fast(st, *tv_svh, full_svh.data());
+                std::span<const uint16_t> local_svh(full_svh.data() + plan.row_begin, plan.row_count);
+                folded_svh.resize(local_svh.size());
                 std::string fold_err;
                 const XeFitqV4ScaleFoldResult fold = fold_xefitq_v4_scales_into_svh(
                     local_svh, local_sr, raw_g_scale, folded_svh, &fold_err);
@@ -721,54 +727,45 @@ struct XeFitqV4Linear {
                 tmp.scales_folded_into_svh = true;
                 tmp.svh_f16_bytes = folded_svh.size() * sizeof(uint16_t);
                 tmp.d_svh_f16 = rt.alloc_device(tmp.svh_f16_bytes, 64);
-                rt.h2d(tmp.d_svh_f16, folded_svh.data(), tmp.svh_f16_bytes);
-                rt.sync();
+                rt.h2d(tmp.d_svh_f16, folded_svh.data(), tmp.svh_f16_bytes); // h2d-batch-synced
             }
-
-            // 3. Upload suh (sliced identically on ColK) AND materialize d_suh_bf16 for prefill kernels.
-            std::vector<uint16_t> local_suh_bf16;
-            if (fp16_suh) {
+            if (fp16_suh) { // 3. Queue suh AND materialized d_suh_bf16 H2D.
                 std::vector<uint16_t> full_suh(parsed.k_pad);
-                st.read_tensor(tv_suh, full_suh.data());
-                std::vector<uint16_t> local_suh(full_suh.begin() + plan.col_begin,
-                                                full_suh.begin() + plan.col_begin + plan.col_count);
-                tmp.suh_f16_bytes = local_suh.size() * sizeof(uint16_t);
+                read_xefitq_tensor_fast(st, *tv_suh, full_suh.data());
+                local_suh_f16.assign(full_suh.begin() + plan.col_begin,
+                                     full_suh.begin() + plan.col_begin + plan.col_count);
+                tmp.suh_f16_bytes = local_suh_f16.size() * sizeof(uint16_t);
                 tmp.d_suh_f16 = rt.alloc_device(tmp.suh_f16_bytes, 64);
-                rt.h2d(tmp.d_suh_f16, local_suh.data(), tmp.suh_f16_bytes);
-                rt.sync();
-                local_suh_bf16 = materialize_xefitq_suh_bf16_from_fp16(local_suh);
+                rt.h2d(tmp.d_suh_f16, local_suh_f16.data(), tmp.suh_f16_bytes); // h2d-batch-synced
+                local_suh_bf16 = materialize_xefitq_suh_bf16_from_fp16(local_suh_f16);
             } else {
                 std::vector<uint8_t> full_suh(parsed.k_pad / 8u);
-                st.read_tensor(tv_suh, full_suh.data());
-                const size_t b0 = plan.col_begin / 8u;
-                const size_t bc = plan.col_count / 8u;
-                std::vector<uint8_t> local_suh(full_suh.begin() + static_cast<ptrdiff_t>(b0),
-                                               full_suh.begin() + static_cast<ptrdiff_t>(b0 + bc));
-                tmp.suh_bit1_bytes = local_suh.size();
+                read_xefitq_tensor_fast(st, *tv_suh, full_suh.data());
+                const size_t b0 = plan.col_begin / 8u, bc = plan.col_count / 8u;
+                local_suh_b1.assign(full_suh.begin() + static_cast<ptrdiff_t>(b0),
+                                    full_suh.begin() + static_cast<ptrdiff_t>(b0 + bc));
+                tmp.suh_bit1_bytes = local_suh_b1.size();
                 tmp.d_suh_bit1 = rt.alloc_device(tmp.suh_bit1_bytes, 64);
-                rt.h2d(tmp.d_suh_bit1, local_suh.data(), tmp.suh_bit1_bytes);
-                rt.sync();
-                local_suh_bf16 = materialize_xefitq_suh_bf16_from_bit1(local_suh, plan.col_count);
+                rt.h2d(tmp.d_suh_bit1, local_suh_b1.data(), tmp.suh_bit1_bytes); // h2d-batch-synced
+                local_suh_bf16 = materialize_xefitq_suh_bf16_from_bit1(local_suh_b1, plan.col_count);
             }
             tmp.suh_bf16_bytes = local_suh_bf16.size() * sizeof(uint16_t);
             tmp.d_suh_bf16 = rt.alloc_device(tmp.suh_bf16_bytes, 64);
-            rt.h2d(tmp.d_suh_bf16, local_suh_bf16.data(), tmp.suh_bf16_bytes);
-            rt.sync();
-
-            // 4. Optional legacy 256 B warped_lut_s8 (0 B allocated when FLAG_ZEROSLM_3600 is set!).
-            const std::string lut_key = stem + ".warped_lut_s8";
-            if (!parsed.zeroslm_3600() && st.has(lut_key)) {
-                const TensorView& tv_lut = st.get(lut_key);
-                if (tv_lut.nbytes != 256u) {
-                    throw std::runtime_error("KroQLinear::load: warped_lut_s8 must be 256 B for '" + lut_key + "'");
+            rt.h2d(tmp.d_suh_bf16, local_suh_bf16.data(), tmp.suh_bf16_bytes); // h2d-batch-synced
+            key.assign(stem).append(".warped_lut_s8"); // 4. Optional legacy 256 B LUT.
+            if (!parsed.zeroslm_3600()) {
+                if (const TensorView* tv_lut = find_xefitq_tensor(st, key)) {
+                    if (tv_lut->nbytes != 256u) {
+                        throw std::runtime_error("KroQLinear::load: warped_lut_s8 must be 256 B for '" + key + "'");
+                    }
+                    lut.resize(256u);
+                    read_xefitq_tensor_fast(st, *tv_lut, lut.data());
+                    tmp.warped_lut_bytes = 256u;
+                    tmp.d_warped_lut_s8 = rt.alloc_device(256u, 64);
+                    rt.h2d(tmp.d_warped_lut_s8, lut.data(), 256u); // h2d-batch-synced
                 }
-                std::vector<uint8_t> lut(256u);
-                st.read_tensor(tv_lut, lut.data());
-                tmp.warped_lut_bytes = 256u;
-                tmp.d_warped_lut_s8 = rt.alloc_device(256u, 64);
-                rt.h2d(tmp.d_warped_lut_s8, lut.data(), 256u);
-                rt.sync();
             }
+            rt.sync();
         } catch (...) {
             tmp.release();
             throw;

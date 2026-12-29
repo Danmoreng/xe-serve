@@ -3465,67 +3465,260 @@ static void qwen4_init_xefitq_moe_slab_slot(
     row_region = moe_row_region_bytes((size_t)slab.expert_stride_bytes);
 }
 
-static void qwen4_read_xefitq_slab_proj_host(
-    const SafetensorsStore& st, const XeFitqV4SlabProjHostPrep& prep,
-    std::vector<uint8_t>& out_pay, std::vector<uint8_t>& out_suh, std::vector<uint16_t>& out_svh) {
-    const XeFitqV4SlicePlan& plan = prep.meta.slice;
-    if (!plan.sharded) {
-        out_pay.resize(prep.tv_payload->nbytes);
-        st.read_tensor(*prep.tv_payload, out_pay.data());
-        out_suh.resize(prep.tv_suh->nbytes);
-        st.read_tensor(*prep.tv_suh, out_suh.data());
-        out_svh.resize(prep.tv_svh->nbytes / 2u);
-        st.read_tensor(*prep.tv_svh, out_svh.data());
-        return;
-    }
-    std::vector<uint16_t> full_w(prep.tv_payload->nbytes / 2u);
-    st.read_tensor(*prep.tv_payload, full_w.data());
-    out_pay.resize(plan.local_payload_bytes);
-    if (!slice_xefitq_v4_payload_host(
-            full_w, plan,
-            std::span<uint16_t>(reinterpret_cast<uint16_t*>(out_pay.data()), plan.local_payload_bytes / 2u))) {
-        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE payload tile slice failed");
-    }
-    if (prep.meta.hdr.suh_is_fp16()) {
-        std::vector<uint16_t> full_suh(plan.full_k_pad);
-        if (prep.tv_suh->nbytes != full_suh.size() * sizeof(uint16_t)) {
-            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE FP16 suh size mismatch");
-        }
-        st.read_tensor(*prep.tv_suh, full_suh.data());
-        out_suh.resize(static_cast<size_t>(plan.col_count) * sizeof(uint16_t));
-        std::memcpy(out_suh.data(), full_suh.data() + plan.col_begin, out_suh.size());
-    } else {
-        std::vector<uint8_t> full_suh(plan.full_k_pad / 8u);
-        if (prep.tv_suh->nbytes != full_suh.size()) {
-            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE 1-bit suh size mismatch");
-        }
-        st.read_tensor(*prep.tv_suh, full_suh.data());
-        const size_t b0 = plan.col_begin / 8u;
-        const size_t bc = plan.col_count / 8u;
-        out_suh.assign(full_suh.begin() + static_cast<ptrdiff_t>(b0),
-                       full_suh.begin() + static_cast<ptrdiff_t>(b0 + bc));
-    }
-    std::vector<uint16_t> full_svh(plan.full_n_pad);
-    if (prep.tv_svh->nbytes != full_svh.size() * sizeof(uint16_t)) {
-        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE svh size mismatch");
-    }
-    st.read_tensor(*prep.tv_svh, full_svh.data());
-    out_svh.assign(full_svh.begin() + static_cast<ptrdiff_t>(plan.row_begin),
-                   full_svh.begin() + static_cast<ptrdiff_t>(plan.row_begin + plan.row_count));
-}
-
 static void qwen4_finalize_xefitq_moe_proj(
     XeFitqV4SlabProjMeta& meta, const XeFitqV4SlabProjHostPrep& prep,
     const uint8_t* raw_suh, uint16_t* dst_suh_bf16, uint16_t* io_svh) {
     finalize_xefitq_v4_slab_proj_host(meta, prep.s_row, raw_suh, dst_suh_bf16, io_svh, /*preserve_fp16_suh=*/true);
 }
 
+static inline void qwen4_xefitq_repack_w2d_inplace_scratch(
+    uint8_t* payload, int K, int N, int fixed_k, std::vector<uint32_t>& tmp) {
+    if (!payload || K <= 0 || N <= 0 || (K & 31) != 0 || (N & 15) != 0) return;
+    auto* u32 = reinterpret_cast<uint32_t*>(payload);
+    const int k_tiles = K >> 4;
+    const int n_tiles = N >> 4;
+    if (fixed_k == 4) {
+        tmp.resize(static_cast<size_t>(2) * N);
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            uint32_t* blk = u32 + static_cast<size_t>(kt) * n_tiles * 32u;
+            uint32_t* r0 = tmp.data();
+            uint32_t* r1 = tmp.data() + N;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw = blk + static_cast<size_t>(nt) * 32u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int j = ((lane & 7) << 1) | (lane >> 3);
+                    d0[lane] = tw[2 * j + 0];
+                    d1[lane] = tw[2 * j + 1];
+                }
+            }
+            std::memcpy(blk, tmp.data(), tmp.size() * sizeof(uint32_t));
+        }
+    } else if (fixed_k == 3) {
+        tmp.resize(static_cast<size_t>(3) * N);
+        for (int p = 0; p < (k_tiles >> 1); ++p) {
+            uint32_t* blk = u32 + static_cast<size_t>(p) * 2u * n_tiles * 24u;
+            uint32_t* r0 = tmp.data();
+            uint32_t* r1 = tmp.data() + N;
+            uint32_t* r2 = tmp.data() + 2 * N;
+            const uint32_t* kt0_base = blk;
+            const uint32_t* kt1_base = blk + static_cast<size_t>(n_tiles) * 24u;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw0 = kt0_base + static_cast<size_t>(nt) * 24u;
+                const uint32_t* tw1 = kt1_base + static_cast<size_t>(nt) * 24u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                uint32_t* d2 = r2 + nt * 16;
+                for (int k = 0; k < 8; ++k) {
+                    d0[k]     = tw0[3 * k + 0];
+                    d0[k + 8] = tw0[3 * k + 2];
+                    d1[k]     = tw0[3 * k + 1];
+                    d1[k + 8] = tw1[3 * k + 1];
+                    d2[k]     = tw1[3 * k + 0];
+                    d2[k + 8] = tw1[3 * k + 2];
+                }
+            }
+            std::memcpy(blk, tmp.data(), tmp.size() * sizeof(uint32_t));
+        }
+    }
+}
+
+static inline bool qwen4_xefitq_repack_w2d_copy(
+    const uint8_t* src_bytes, uint8_t* dst_bytes, int K, int N, int fixed_k) {
+    if (!src_bytes || !dst_bytes || K <= 0 || N <= 0 || (K & 31) != 0 || (N & 15) != 0) return false;
+    const auto* src = reinterpret_cast<const uint32_t*>(src_bytes);
+    auto* dst = reinterpret_cast<uint32_t*>(dst_bytes);
+    const int k_tiles = K >> 4;
+    const int n_tiles = N >> 4;
+    if (fixed_k == 4) {
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            const uint32_t* sblk = src + static_cast<size_t>(kt) * n_tiles * 32u;
+            uint32_t* dblk = dst + static_cast<size_t>(kt) * n_tiles * 32u;
+            uint32_t* r0 = dblk;
+            uint32_t* r1 = dblk + N;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw = sblk + static_cast<size_t>(nt) * 32u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int j = ((lane & 7) << 1) | (lane >> 3);
+                    d0[lane] = tw[2 * j + 0];
+                    d1[lane] = tw[2 * j + 1];
+                }
+            }
+        }
+        return true;
+    }
+    if (fixed_k == 3) {
+        for (int p = 0; p < (k_tiles >> 1); ++p) {
+            const uint32_t* sblk = src + static_cast<size_t>(p) * 2u * n_tiles * 24u;
+            uint32_t* dblk = dst + static_cast<size_t>(p) * 2u * n_tiles * 24u;
+            uint32_t* r0 = dblk;
+            uint32_t* r1 = dblk + N;
+            uint32_t* r2 = dblk + 2 * N;
+            const uint32_t* kt0_base = sblk;
+            const uint32_t* kt1_base = sblk + static_cast<size_t>(n_tiles) * 24u;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw0 = kt0_base + static_cast<size_t>(nt) * 24u;
+                const uint32_t* tw1 = kt1_base + static_cast<size_t>(nt) * 24u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                uint32_t* d2 = r2 + nt * 16;
+                for (int k = 0; k < 8; ++k) {
+                    d0[k]     = tw0[3 * k + 0];
+                    d0[k + 8] = tw0[3 * k + 2];
+                    d1[k]     = tw0[3 * k + 1];
+                    d1[k + 8] = tw1[3 * k + 1];
+                    d2[k]     = tw1[3 * k + 0];
+                    d2[k + 8] = tw1[3 * k + 2];
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static inline size_t kroq_align64(size_t x) noexcept { return (x + 63u) & ~size_t(63u); }
+
+struct KroqMoeLoadPipe {
+    struct Bank {
+        uint8_t* ptr = nullptr;
+        size_t cap = 0;
+        size_t suh_off = 0, svh_off = 0, meta_off = 0;
+        bool pinned = false;
+        ze_event_handle_t ev = nullptr;
+        bool in_flight = false;
+    };
+    L0Runtime& l0;
+    Exl3LoadWorkerPool* workers = nullptr;
+    ze_event_pool_handle_t pool = nullptr;
+    bool use_bcs = false;
+    Bank banks[2];
+    int cur = 0;
+    int layers_loaded = 0;
+    double alloc_ms = 0.0;
+    double meta_ms = 0.0;
+    double io_repack_ms = 0.0;
+    double wait_ms = 0.0;
+    double h2d_ms = 0.0;
+
+    KroqMoeLoadPipe(L0Runtime& rt, Exl3LoadWorkerPool* wp, bool allow_bcs = false)
+        : l0(rt), workers(wp) {
+        ze_event_pool_desc_t pd{};
+        pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+        pd.count = 2;
+        if (zeEventPoolCreate(l0.context_, &pd, 1, &l0.device_, &pool) == ZE_RESULT_SUCCESS) {
+            for (int i = 0; i < 2; ++i) {
+                ze_event_desc_t ed{};
+                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                ed.index = (uint32_t)i;
+                ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+                ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+                zeEventCreate(pool, &ed, &banks[i].ev);
+            }
+        }
+        if (allow_bcs && banks[0].ev && banks[1].ev) {
+            use_bcs = l0.has_copy_engine() || l0.init_copy_engine(1);
+        }
+    }
+    void wait_bank(int idx) {
+        Bank& b = banks[idx];
+        if (!b.in_flight) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (b.ev) {
+            ze_check(zeEventHostSynchronize(b.ev, UINT64_MAX), "KroqMoeLoadPipe wait");
+            ze_check(zeEventHostReset(b.ev), "KroqMoeLoadPipe reset");
+        } else {
+            l0.sync();
+        }
+        wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        b.in_flight = false;
+    }
+    void drain() {
+        wait_bank(0);
+        wait_bank(1);
+    }
+    void free_bank(Bank& b) noexcept {
+        if (!b.ptr) return;
+        try {
+            if (b.pinned) l0.free_host(b.ptr);
+            else delete[] b.ptr;
+        } catch (...) {}
+        b.ptr = nullptr;
+        b.cap = 0;
+        b.pinned = false;
+    }
+    Bank& next_bank(size_t pay_b, size_t suh_b, size_t svh_b, size_t meta_b) {
+        Bank& b = banks[cur];
+        wait_bank(cur);
+        b.suh_off = kroq_align64(pay_b);
+        b.svh_off = b.suh_off + kroq_align64(suh_b);
+        b.meta_off = b.svh_off + kroq_align64(svh_b);
+        const size_t need_bytes = b.meta_off + kroq_align64(meta_b);
+        if (need_bytes > b.cap) {
+            free_bank(b);
+            const size_t alloc_sz = (need_bytes + 4095u) & ~size_t(4095u);
+            try {
+                b.ptr = static_cast<uint8_t*>(l0.alloc_host(alloc_sz, 4096));
+                b.pinned = true;
+            } catch (...) {
+                b.ptr = new uint8_t[alloc_sz];
+                b.pinned = false;
+            }
+            b.cap = alloc_sz;
+        }
+        return b;
+    }
+    void submit_all(void* d_suh, size_t suh_b, void* d_svh, size_t svh_b,
+                    void* d_meta, size_t meta_b, void* d_pay, size_t pay_b,
+                    const void* h_suh, const void* h_svh) {
+        Bank& b = banks[cur];
+        std::memcpy(b.ptr + b.suh_off, h_suh, suh_b);
+        std::memcpy(b.ptr + b.svh_off, h_svh, svh_b);
+        if (use_bcs && b.ev && b.pinned && pay_b > 0) {
+            l0.h2d_bcs(d_suh,  b.ptr + b.suh_off,  suh_b,  nullptr);
+            l0.h2d_bcs(d_svh,  b.ptr + b.svh_off,  svh_b,  nullptr);
+            l0.h2d_bcs(d_meta, b.ptr + b.meta_off, meta_b, nullptr);
+            l0.h2d_bcs(d_pay,  b.ptr,              pay_b,  b.ev);
+            b.in_flight = true;
+        } else {
+            l0.h2d(d_suh,  b.ptr + b.suh_off,  suh_b);
+            l0.h2d(d_svh,  b.ptr + b.svh_off,  svh_b);
+            l0.h2d(d_meta, b.ptr + b.meta_off, meta_b);
+            l0.h2d(d_pay,  b.ptr,              pay_b);
+            if (b.ev) {
+                l0.ccs_barrier_signal(b.ev);
+                b.in_flight = true;
+            } else {
+                l0.sync();
+                b.in_flight = false;
+            }
+        }
+        cur ^= 1;
+    }
+    ~KroqMoeLoadPipe() noexcept {
+        bool drained = true;
+        try { drain(); } catch (...) { drained = false; }
+        if (drained) { free_bank(banks[0]); free_bank(banks[1]); }
+        for (int i = 0; i < 2; ++i) {
+            if (banks[i].ev) zeEventDestroy(banks[i].ev);
+        }
+        if (pool) zeEventPoolDestroy(pool);
+    }
+};
+
 static void qwen4_load_xefitq_moe_layer(
     L0Runtime& l0,
     const SafetensorsStore& st,
     Qwen4Engine::XeFitqState& xf,
     int layer, const std::string& experts_prefix, int E, int H, int I_moe,
-    int tp_rank, int tp_size, int ep_rank, int ep_size) {
+    int tp_rank, int tp_size, int ep_rank, int ep_size,
+    KroqMoeLoadPipe* pipe = nullptr) {
+    const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const auto tl0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (layer < 0 || (size_t)layer >= xf.moe_slabs.size() || (size_t)layer >= xf.moe_host_payloads.size() ||
         (size_t)layer >= xf.moe_local_experts.size() || (size_t)layer >= xf.moe_inter_local.size() ||
         (size_t)layer >= xf.moe_inter_begin.size()) {
@@ -3560,110 +3753,101 @@ static void qwen4_load_xefitq_moe_layer(
         (tp_size > 1) ? XeFitqV4ShardSpec{XeFitqV4ShardAxis::ColK, tp_rank, tp_size, 256u}
                       : XeFitqV4ShardSpec{};
     const std::string lp = experts_prefix + ".";
-    auto& host = xf.moe_host_payloads[(size_t)layer];
-    host.assign((size_t)lay.total_slab_bytes(), 0);
     const uint64_t max_w = std::max(lay.up_off - lay.gate_off, lay.expert_raw_bytes - lay.down_off);
     const uint64_t max_aux = (uint64_t)std::max(H, I_loc) * 2ULL;
     const uint32_t suh_stride = (uint32_t)(2 * H + I_loc); // gate, up, down BF16 suh
     const uint32_t svh_stride = (uint32_t)(2 * I_loc + H);
+    const size_t pay_b = (size_t)lay.total_slab_bytes();
+
     xf.moe_final[(size_t)layer].assign((size_t)E_loc, XeFitqV4SlabExpertMeta{});
-    xf.moe_h_suh_bf16[(size_t)layer].assign((size_t)E_loc * suh_stride, 0);
-    xf.moe_h_svh[(size_t)layer].assign((size_t)E_loc * svh_stride, 0);
+    xf.moe_h_suh_bf16[(size_t)layer].resize((size_t)E_loc * suh_stride);
+    xf.moe_h_svh[(size_t)layer].resize((size_t)E_loc * svh_stride);
     xf.moe_suh_stride[(size_t)layer] = suh_stride;
     xf.moe_svh_stride[(size_t)layer] = svh_stride;
-    std::vector<XeFitqV4MoeExpertDevMeta> h_dev_meta((size_t)E_loc);
-    bool all_k4 = true, all_k3 = true, all_b16 = true, all_share_gu = true, all_hout_h128 = true;
+
+    // Pass 1: fast metadata scan (single hash lookup + suffix hints + mmap memcpy) so we know can_w2d
+    // and physical shard read order before touching a single payload byte.
+    std::vector<XeFitqV4SlabProjHostPrep> preps((size_t)E_loc * 3u);
+    std::vector<int> ord((size_t)E_loc);
+    XeFitqV4SuffixHint hint_g{}, hint_u{}, hint_d{};
+    std::string key_buf, ep;
+    key_buf.reserve(lp.size() + 64u);
+    ep.reserve(lp.size() + 16u);
+    bool all_k4 = true, all_k3 = true, all_b16 = true, all_hout_h128 = true;
     for (int le = 0; le < E_loc; ++le) {
+        ord[(size_t)le] = le;
         const int ge = (ep_size > 1) ? (le * ep_size + ep_rank) : le;
         if (ge < 0 || ge >= E) {
             throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE global expert id out of range");
         }
-        const std::string ep = lp + std::to_string(ge) + ".";
-        XeFitqV4SlabProjHostPrep gate = prepare_xefitq_v4_slab_proj_meta(
-            st, ep + "gate_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H128, gate_shard);
-        XeFitqV4SlabProjHostPrep up = prepare_xefitq_v4_slab_proj_meta(
-            st, ep + "up_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H128, up_shard);
-        XeFitqV4SlabProjHostPrep down = prepare_xefitq_v4_slab_proj_meta(
-            st, ep + "down_proj", (uint32_t)H, I_loc_u, max_w, max_aux, XeFitqV4HMode::H128, down_shard);
+        ep.assign(lp).append(std::to_string(ge)).push_back('.');
+        auto& g = preps[(size_t)le * 3u + 0u];
+        auto& u = preps[(size_t)le * 3u + 1u];
+        auto& d = preps[(size_t)le * 3u + 2u];
+        g = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "gate_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H128, gate_shard, &hint_g, &key_buf);
+        u = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "up_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H128, up_shard, &hint_u, &key_buf);
+        d = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "down_proj", (uint32_t)H, I_loc_u, max_w, max_aux, XeFitqV4HMode::H128, down_shard, &hint_d, &key_buf);
         if (tp_size > 1 &&
-            (gate.meta.slice.row_begin != I_begin_u || gate.meta.slice.row_count != I_loc_u ||
-             up.meta.slice.row_begin != I_begin_u || up.meta.slice.row_count != I_loc_u ||
-             down.meta.slice.col_begin != I_begin_u || down.meta.slice.col_count != I_loc_u)) {
+            (g.meta.slice.row_begin != I_begin_u || g.meta.slice.row_count != I_loc_u ||
+             u.meta.slice.row_begin != I_begin_u || u.meta.slice.row_count != I_loc_u ||
+             d.meta.slice.col_begin != I_begin_u || d.meta.slice.col_count != I_loc_u)) {
             throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE TP 3-proj slice mismatch at layer " +
                                      std::to_string(layer) + " (I_moe=" + std::to_string(I_moe) + ")");
         }
-        std::vector<uint8_t> gpay, upay, dpay, suh_g, suh_u, suh_d;
-        std::vector<uint16_t> svh_g, svh_u, svh_d;
-        qwen4_read_xefitq_slab_proj_host(st, gate, gpay, suh_g, svh_g);
-        qwen4_read_xefitq_slab_proj_host(st, up, upay, suh_u, svh_u);
-        qwen4_read_xefitq_slab_proj_host(st, down, dpay, suh_d, svh_d);
-        pack_xefitq_moe_expert_payload(
-            lay, gpay, upay, dpay,
-            std::span<uint8_t>(host.data() + (size_t)le * (size_t)lay.expert_stride_bytes,
-                               (size_t)lay.expert_stride_bytes));
-
-        xf.moe_meta[(size_t)layer].set_expert_meta(
-            (uint32_t)le, gate.meta.hdr, up.meta.hdr, down.meta.hdr,
-            suh_g, suh_d, svh_g, svh_u, svh_d);
-
-        auto& fin = xf.moe_final[(size_t)layer][(size_t)le];
-        fin.proj[0] = gate.meta;
-        fin.proj[1] = up.meta;
-        fin.proj[2] = down.meta;
-        uint16_t* suh_base = xf.moe_h_suh_bf16[(size_t)layer].data() + (size_t)le * suh_stride;
-        uint16_t* svh_base = xf.moe_h_svh[(size_t)layer].data() + (size_t)le * svh_stride;
-        qwen4_finalize_xefitq_moe_proj(fin.proj[0], gate, suh_g.data(), suh_base, svh_g.data());
-        qwen4_finalize_xefitq_moe_proj(fin.proj[1], up, suh_u.data(), suh_base + H, svh_u.data());
-        qwen4_finalize_xefitq_moe_proj(fin.proj[2], down, suh_d.data(), suh_base + 2 * H, svh_d.data());
-        std::memcpy(svh_base, svh_g.data(), svh_g.size() * sizeof(uint16_t));
-        std::memcpy(svh_base + I_loc, svh_u.data(), svh_u.size() * sizeof(uint16_t));
-        std::memcpy(svh_base + 2 * I_loc, svh_d.data(), svh_d.size() * sizeof(uint16_t));
-        const bool share_gu = (std::memcmp(suh_base, suh_base + H, (size_t)H * sizeof(uint16_t)) == 0);
-        h_dev_meta[(size_t)le] = make_xefitq_v4_moe_dev_meta(
-            lay.gate_off, lay.up_off, lay.down_off,
-            fin.proj[0].hdr, fin.proj[1].hdr, fin.proj[2].hdr,
-            fin.proj[0].h_in, fin.proj[0].h_out, fin.proj[0].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[0].scales_folded_into_svh ? 1.0f : fin.proj[0].g_scale,
-            fin.proj[1].h_in, fin.proj[1].h_out, fin.proj[1].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[1].scales_folded_into_svh ? 1.0f : fin.proj[1].g_scale,
-            fin.proj[2].h_in, fin.proj[2].h_out, fin.proj[2].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[2].scales_folded_into_svh ? 1.0f : fin.proj[2].g_scale,
-            share_gu);
-        all_share_gu = all_share_gu && ((h_dev_meta[(size_t)le].gate_flags & kXeFitqMoeFlagShareGuSuh) != 0u);
         bool all_k3_exp = true;
         for (int pj = 0; pj < 3; ++pj) {
-            const auto& hd = fin.proj[pj].hdr;
-            const bool b16_ok = (hd.state_bits == 16u && hd.n16 >= 16u && hd.n16 <= 96u);
-            all_b16 = all_b16 && b16_ok;
+            const auto& pm = preps[(size_t)le * 3u + (size_t)pj].meta;
+            const auto& hd = pm.hdr;
+            all_b16 = all_b16 && (hd.state_bits == 16u && hd.n16 >= 16u && hd.n16 <= 96u);
             all_k4 = all_k4 && (hd.state_bits == 16u && hd.n16 == 64u && hd.mask16 == 0u);
             all_k3_exp = all_k3_exp && (hd.state_bits == 16u && hd.n16 == 48u && hd.mask16 == 0u);
-            all_hout_h128 = all_hout_h128 && (fin.proj[pj].h_in == XeFitqV4HMode::H128) && (fin.proj[pj].h_out == XeFitqV4HMode::H128);
+            all_hout_h128 = all_hout_h128 && (pm.h_in == XeFitqV4HMode::H128) && (pm.h_out == XeFitqV4HMode::H128);
         }
         all_k3 = all_k3 && all_k3_exp;
-        fin.populated = true;
     }
-    if ((size_t)layer < xf.moe_layer_all_k4.size()) {
-        xf.moe_layer_all_k4[(size_t)layer] = all_k4 ? 1u : 0u;
-        xf.moe_layer_all_k3[(size_t)layer] = all_k3 ? 1u : 0u;
-        xf.moe_layer_all_b16[(size_t)layer] = all_b16 ? 1u : 0u;
-        xf.moe_layer_all_share_gu[(size_t)layer] = all_share_gu ? 1u : 0u;
-        if ((size_t)layer < xf.moe_layer_all_hout_h128.size()) xf.moe_layer_all_hout_h128[(size_t)layer] = all_hout_h128 ? 1u : 0u;
-    }
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+        const TensorView& ta = *preps[(size_t)a * 3u].tv_payload;
+        const TensorView& tb = *preps[(size_t)b * 3u].tv_payload;
+        if (ta.file_idx != tb.file_idx) return ta.file_idx < tb.file_idx;
+        return ta.file_off < tb.file_off;
+    });
+    const auto tl1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-    const size_t pay_b = host.size();
-    const size_t suh_b = xf.moe_h_suh_bf16[(size_t)layer].size() * sizeof(uint16_t);
-    const size_t svh_b = xf.moe_h_svh[(size_t)layer].size() * sizeof(uint16_t);
-    const size_t meta_b = h_dev_meta.size() * sizeof(XeFitqV4MoeExpertDevMeta);
-    xf.moe_d_suh_bf16[(size_t)layer] = l0.alloc_device(suh_b, 64);
-    xf.moe_d_suh_bytes[(size_t)layer] = suh_b;
-    xf.moe_d_svh[(size_t)layer] = l0.alloc_device(svh_b, 64);
-    xf.moe_d_svh_bytes[(size_t)layer] = svh_b;
-    xf.moe_d_dev_meta[(size_t)layer] = l0.alloc_device(meta_b, 64);
-    xf.moe_d_dev_meta_bytes[(size_t)layer] = meta_b;
-    {
-        L0Runtime::DmaUnwindGuard guard(l0);
-        l0.h2d(xf.moe_d_suh_bf16[(size_t)layer], xf.moe_h_suh_bf16[(size_t)layer].data(), suh_b);
-        l0.h2d(xf.moe_d_svh[(size_t)layer], xf.moe_h_svh[(size_t)layer].data(), svh_b);
-        l0.h2d(xf.moe_d_dev_meta[(size_t)layer], h_dev_meta.data(), meta_b);
-        l0.sync();
+    // Reserve resident VRAM up front so we skip allocating/zeroing host_payloads and W2D-repack in one pass.
+    void* resident = nullptr;
+    bool resident_committed = false;
+    try {
+        resident = l0.alloc_device(pay_b, 4096);
+    } catch (...) {
+        resident = nullptr;
+        xf.moe_d_payloads[(size_t)layer] = nullptr;
+        xf.moe_d_payload_bytes[(size_t)layer] = 0;
+        xf.moe_resident = false;
+        xf.moe_all_resident = false;
+        if (!xf.moe_stage || xf.moe_stage_bytes < (size_t)lay.expert_stride_bytes) {
+            if (xf.moe_stage) {
+                try { l0.free_device(xf.moe_stage, xf.moe_stage_bytes); } catch (...) {}
+                xf.moe_stage = nullptr;
+                xf.moe_stage_bytes = 0;
+            }
+            xf.moe_stage_bytes = (size_t)lay.expert_stride_bytes;
+            xf.moe_stage = l0.alloc_device(xf.moe_stage_bytes, 4096);
+        }
     }
+    struct ResidentRollback {
+        L0Runtime& rt; void*& ptr; size_t bytes; bool& committed;
+        ~ResidentRollback() noexcept {
+            if (ptr && !committed) {
+                try { rt.free_device(ptr, bytes); } catch (...) {}
+                ptr = nullptr;
+            }
+        }
+    } res_guard{l0, resident, pay_b, resident_committed};
+
+    const bool can_resident = (resident != nullptr);
     static const int w2d_forced_tile = []() -> int {
         const char* v = std::getenv("XE_KROQ_BUCKET_TILE");
         if (!v || !v[0]) return 0;
@@ -3678,7 +3862,8 @@ static void qwen4_load_xefitq_moe_layer(
     const bool w2d_pre_m128 =
         (w2d_forced_tile == 0 || w2d_forced_tile == 128) &&
         xf.kernels.has_moe_pre_m128(w2d_eff_k, I_loc);
-    const bool can_w2d =
+    const bool do_w2d =
+        can_resident &&
         !env_flag_on("XE_KROQ_NO_W2D") &&
         !env_flag_on("XE_KROQ_NO_GROUPED_MOE") &&
         !env_flag_on("XE_KROQ_NO_BUCKET_XMX") &&
@@ -3689,47 +3874,216 @@ static void qwen4_load_xefitq_moe_layer(
         !xf.engine.env.prefill_fp16 && xefitq_prefill_uses_int8(xf.prefill_dtype, false) &&
         xf.kernels.has_moe_grouped() && xf.kernels.has_moe_bucket_xmx() &&
         (w2d_pre_g128 || w2d_pre_m128);
-    void* resident = nullptr;
-    try {
-        resident = l0.alloc_device(pay_b, 4096);
-        if (can_w2d) {
-            for (int le = 0; le < E_loc; ++le) {
-                uint8_t* slot = host.data() + static_cast<size_t>(le) * static_cast<size_t>(lay.expert_stride_bytes);
-                xefitq_v4_moe_repack_w2d_inplace(slot + lay.gate_off, H, I_loc, w2d_eff_k);
-                xefitq_v4_moe_repack_w2d_inplace(slot + lay.up_off,   H, I_loc, w2d_eff_k);
-                xefitq_v4_moe_repack_w2d_inplace(slot + lay.down_off, I_loc, H, w2d_eff_k);
-                h_dev_meta[(size_t)le].gate_flags |= kXeFitqMoeFlagW2dLayout;
-                h_dev_meta[(size_t)le].up_flags   |= kXeFitqMoeFlagW2dLayout;
-                h_dev_meta[(size_t)le].down_flags |= kXeFitqMoeFlagW2dLayout;
+
+    const auto tl_alloc1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const size_t suh_b = xf.moe_h_suh_bf16[(size_t)layer].size() * sizeof(uint16_t);
+    const size_t svh_b = xf.moe_h_svh[(size_t)layer].size() * sizeof(uint16_t);
+    const size_t meta_b = (size_t)E_loc * sizeof(XeFitqV4MoeExpertDevMeta);
+    uint8_t* stage_ptr = nullptr;
+    XeFitqV4MoeExpertDevMeta* dev_meta_ptr = nullptr;
+    std::vector<XeFitqV4MoeExpertDevMeta> local_dev_meta;
+    KroqMoeLoadPipe::Bank* pipe_bank = nullptr;
+    if (can_resident && pipe != nullptr) {
+        pipe_bank = &pipe->next_bank(pay_b, suh_b, svh_b, meta_b);
+        stage_ptr = pipe_bank->ptr;
+        dev_meta_ptr = reinterpret_cast<XeFitqV4MoeExpertDevMeta*>(pipe_bank->ptr + pipe_bank->meta_off);
+    } else {
+        auto& host = xf.moe_host_payloads[(size_t)layer];
+        host.resize(pay_b); // no redundant full-slab zero-fill; trailing pad zeroed per expert below
+        stage_ptr = host.data();
+        local_dev_meta.resize((size_t)E_loc);
+        dev_meta_ptr = local_dev_meta.data();
+    }
+    const auto tl2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    const size_t pad_bytes = (lay.expert_stride_bytes > lay.expert_raw_bytes)
+        ? (size_t)(lay.expert_stride_bytes - lay.expert_raw_bytes) : 0u;
+    const int nthr = (pipe && pipe->workers) ? pipe->workers->nthr : 1;
+    std::vector<uint8_t> thr_share_gu((size_t)nthr, 1u);
+    static const bool evict_weights = (std::getenv("XE_EVICT_WEIGHTS") != nullptr);
+
+    auto read_proj_host = [&](const XeFitqV4SlabProjHostPrep& prep, uint8_t* dst_pay,
+                              int w2d_K, int w2d_N,
+                              std::vector<uint8_t>& out_suh, uint16_t* dst_svh,
+                              std::vector<uint16_t>& tmp_u16, std::vector<uint8_t>& tmp_b1,
+                              std::vector<uint32_t>& w2d_tmp) {
+        const XeFitqV4SlicePlan& plan = prep.meta.slice;
+        if (!plan.sharded) {
+            if (dst_pay != nullptr) {
+                const bool direct_mmap = !evict_weights &&
+                    !SafetensorsStore::is_virtual(*prep.tv_payload) && prep.tv_payload->data != nullptr;
+                const size_t expect_w2d = (w2d_eff_k == 4)
+                    ? ((size_t)w2d_K * (size_t)w2d_N / 2u)
+                    : ((w2d_eff_k == 3) ? ((size_t)w2d_K * (size_t)w2d_N * 3u / 8u) : 0u);
+                if (do_w2d && direct_mmap && expect_w2d > 0u && prep.tv_payload->nbytes == expect_w2d &&
+                    qwen4_xefitq_repack_w2d_copy(static_cast<const uint8_t*>(prep.tv_payload->data),
+                                                 dst_pay, w2d_K, w2d_N, w2d_eff_k)) {
+                    // Repacked in one streaming pass straight from mmap into pinned bank.
+                } else {
+                    read_xefitq_tensor_fast(st, *prep.tv_payload, dst_pay);
+                    if (do_w2d) qwen4_xefitq_repack_w2d_inplace_scratch(dst_pay, w2d_K, w2d_N, w2d_eff_k, w2d_tmp);
+                }
             }
+            out_suh.resize(prep.tv_suh->nbytes);
+            read_xefitq_tensor_fast(st, *prep.tv_suh, out_suh.data());
+            read_xefitq_tensor_fast(st, *prep.tv_svh, dst_svh);
+            return;
         }
-        L0Runtime::DmaUnwindGuard guard(l0);
-        if (can_w2d) {
-            l0.h2d(xf.moe_d_dev_meta[(size_t)layer], h_dev_meta.data(), meta_b);
-            l0.sync();
+        tmp_u16.resize(prep.tv_payload->nbytes / 2u);
+        read_xefitq_tensor_fast(st, *prep.tv_payload, tmp_u16.data());
+        if (!slice_xefitq_v4_payload_host(
+                tmp_u16, plan,
+                std::span<uint16_t>(reinterpret_cast<uint16_t*>(dst_pay), plan.local_payload_bytes / 2u))) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE payload tile slice failed");
         }
-        l0.h2d(resident, host.data(), pay_b);
-        l0.sync();
+        if (prep.meta.hdr.suh_is_fp16()) {
+            tmp_u16.resize(plan.full_k_pad);
+            if (prep.tv_suh->nbytes != tmp_u16.size() * sizeof(uint16_t)) {
+                throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE FP16 suh size mismatch");
+            }
+            read_xefitq_tensor_fast(st, *prep.tv_suh, tmp_u16.data());
+            out_suh.resize(static_cast<size_t>(plan.col_count) * sizeof(uint16_t));
+            std::memcpy(out_suh.data(), tmp_u16.data() + plan.col_begin, out_suh.size());
+        } else {
+            tmp_b1.resize(plan.full_k_pad / 8u);
+            if (prep.tv_suh->nbytes != tmp_b1.size()) {
+                throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE 1-bit suh size mismatch");
+            }
+            read_xefitq_tensor_fast(st, *prep.tv_suh, tmp_b1.data());
+            const size_t b0 = plan.col_begin / 8u, bc = plan.col_count / 8u;
+            out_suh.assign(tmp_b1.begin() + static_cast<ptrdiff_t>(b0),
+                           tmp_b1.begin() + static_cast<ptrdiff_t>(b0 + bc));
+        }
+        tmp_u16.resize(plan.full_n_pad);
+        if (prep.tv_svh->nbytes != tmp_u16.size() * sizeof(uint16_t)) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE svh size mismatch");
+        }
+        read_xefitq_tensor_fast(st, *prep.tv_svh, tmp_u16.data());
+        std::memcpy(dst_svh, tmp_u16.data() + plan.row_begin,
+                    static_cast<size_t>(plan.row_count) * sizeof(uint16_t));
+        if (do_w2d && dst_pay != nullptr) {
+            qwen4_xefitq_repack_w2d_inplace_scratch(dst_pay, w2d_K, w2d_N, w2d_eff_k, w2d_tmp);
+        }
+    };
+
+    // Pass 2: parallel direct-into-bank fused W2D copy-repack + zero-alloc suh/svh finalize.
+    auto do_range = [&](int t, int n_threads) {
+        const int i0 = (int)((int64_t)t * E_loc / n_threads);
+        const int i1 = (int)((int64_t)(t + 1) * E_loc / n_threads);
+        std::vector<uint8_t> suh_g, suh_u, suh_d, tmp_b1;
+        std::vector<uint16_t> tmp_u16;
+        std::vector<uint32_t> w2d_tmp;
+        bool local_share_gu = true;
+        for (int oi = i0; oi < i1; ++oi) {
+            const int le = ord[(size_t)oi];
+            auto& gate = preps[(size_t)le * 3u + 0u];
+            auto& up   = preps[(size_t)le * 3u + 1u];
+            auto& down = preps[(size_t)le * 3u + 2u];
+            uint8_t* slot = stage_ptr + (size_t)le * (size_t)lay.expert_stride_bytes;
+            uint16_t* suh_base = xf.moe_h_suh_bf16[(size_t)layer].data() + (size_t)le * suh_stride;
+            uint16_t* svh_base = xf.moe_h_svh[(size_t)layer].data() + (size_t)le * svh_stride;
+            uint16_t* svh_g = svh_base;
+            uint16_t* svh_u = svh_base + I_loc;
+            uint16_t* svh_d = svh_base + 2 * I_loc;
+
+            read_proj_host(gate, slot + lay.gate_off, H,     I_loc, suh_g, svh_g, tmp_u16, tmp_b1, w2d_tmp);
+            read_proj_host(up,   slot + lay.up_off,   H,     I_loc, suh_u, svh_u, tmp_u16, tmp_b1, w2d_tmp);
+            read_proj_host(down, slot + lay.down_off, I_loc, H,     suh_d, svh_d, tmp_u16, tmp_b1, w2d_tmp);
+            if (pad_bytes > 0u) {
+                std::memset(slot + lay.expert_raw_bytes, 0, pad_bytes);
+            }
+
+            xf.moe_meta[(size_t)layer].set_expert_meta(
+                (uint32_t)le, gate.meta.hdr, up.meta.hdr, down.meta.hdr,
+                suh_g, suh_d,
+                std::span<const uint16_t>(svh_g, (size_t)I_loc),
+                std::span<const uint16_t>(svh_u, (size_t)I_loc),
+                std::span<const uint16_t>(svh_d, (size_t)H));
+
+            auto& fin = xf.moe_final[(size_t)layer][(size_t)le];
+            fin.proj[0] = gate.meta;
+            fin.proj[1] = up.meta;
+            fin.proj[2] = down.meta;
+            qwen4_finalize_xefitq_moe_proj(fin.proj[0], gate, suh_g.data(), suh_base, svh_g);
+            qwen4_finalize_xefitq_moe_proj(fin.proj[1], up, suh_u.data(), suh_base + H, svh_u);
+            qwen4_finalize_xefitq_moe_proj(fin.proj[2], down, suh_d.data(), suh_base + 2 * H, svh_d);
+            const bool share_gu = (std::memcmp(suh_base, suh_base + H, (size_t)H * sizeof(uint16_t)) == 0);
+            auto dm = make_xefitq_v4_moe_dev_meta(
+                lay.gate_off, lay.up_off, lay.down_off,
+                fin.proj[0].hdr, fin.proj[1].hdr, fin.proj[2].hdr,
+                fin.proj[0].h_in, fin.proj[0].h_out, fin.proj[0].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[0].scales_folded_into_svh ? 1.0f : fin.proj[0].g_scale,
+                fin.proj[1].h_in, fin.proj[1].h_out, fin.proj[1].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[1].scales_folded_into_svh ? 1.0f : fin.proj[1].g_scale,
+                fin.proj[2].h_in, fin.proj[2].h_out, fin.proj[2].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[2].scales_folded_into_svh ? 1.0f : fin.proj[2].g_scale,
+                share_gu);
+            if (do_w2d) {
+                dm.gate_flags |= kXeFitqMoeFlagW2dLayout;
+                dm.up_flags   |= kXeFitqMoeFlagW2dLayout;
+                dm.down_flags |= kXeFitqMoeFlagW2dLayout;
+            }
+            dev_meta_ptr[(size_t)le] = dm;
+            local_share_gu = local_share_gu && ((dm.gate_flags & kXeFitqMoeFlagShareGuSuh) != 0u);
+            fin.populated = true;
+        }
+        thr_share_gu[(size_t)t] = local_share_gu ? 1u : 0u;
+    };
+    if (pipe && pipe->workers) pipe->workers->run(do_range);
+    else do_range(0, 1);
+
+    bool all_share_gu = true;
+    for (uint8_t f : thr_share_gu) all_share_gu = all_share_gu && (f != 0u);
+    if ((size_t)layer < xf.moe_layer_all_k4.size()) {
+        xf.moe_layer_all_k4[(size_t)layer] = all_k4 ? 1u : 0u;
+        xf.moe_layer_all_k3[(size_t)layer] = all_k3 ? 1u : 0u;
+        xf.moe_layer_all_b16[(size_t)layer] = all_b16 ? 1u : 0u;
+        xf.moe_layer_all_share_gu[(size_t)layer] = all_share_gu ? 1u : 0u;
+        if ((size_t)layer < xf.moe_layer_all_hout_h128.size()) xf.moe_layer_all_hout_h128[(size_t)layer] = all_hout_h128 ? 1u : 0u;
+    }
+    const auto tl3 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    // Pass 3: single batched H2D upload (async on decoupled BCS0 when pipe_bank is active).
+    xf.moe_d_suh_bf16[(size_t)layer] = l0.alloc_device(suh_b, 64);
+    xf.moe_d_suh_bytes[(size_t)layer] = suh_b;
+    xf.moe_d_svh[(size_t)layer] = l0.alloc_device(svh_b, 64);
+    xf.moe_d_svh_bytes[(size_t)layer] = svh_b;
+    xf.moe_d_dev_meta[(size_t)layer] = l0.alloc_device(meta_b, 64);
+    xf.moe_d_dev_meta_bytes[(size_t)layer] = meta_b;
+
+    const uint16_t* suh_hptr = xf.moe_h_suh_bf16[(size_t)layer].data();
+    const uint16_t* svh_hptr = xf.moe_h_svh[(size_t)layer].data();
+    if (can_resident && pipe_bank != nullptr) {
+        pipe->submit_all(xf.moe_d_suh_bf16[(size_t)layer], suh_b,
+                         xf.moe_d_svh[(size_t)layer], svh_b,
+                         xf.moe_d_dev_meta[(size_t)layer], meta_b,
+                         resident, pay_b, suh_hptr, svh_hptr);
         xf.moe_d_payloads[(size_t)layer] = resident;
         xf.moe_d_payload_bytes[(size_t)layer] = pay_b;
         xf.moe_resident = true;
-    } catch (...) {
-        if (resident) {
-            try { l0.free_device(resident, pay_b); } catch (...) {}
+        resident_committed = true;
+    } else {
+        L0Runtime::DmaUnwindGuard guard(l0);
+        l0.h2d(xf.moe_d_suh_bf16[(size_t)layer], suh_hptr, suh_b);
+        l0.h2d(xf.moe_d_svh[(size_t)layer], svh_hptr, svh_b);
+        l0.h2d(xf.moe_d_dev_meta[(size_t)layer], dev_meta_ptr, meta_b);
+        if (can_resident) {
+            l0.h2d(resident, stage_ptr, pay_b);
+            l0.sync();
+            xf.moe_d_payloads[(size_t)layer] = resident;
+            xf.moe_d_payload_bytes[(size_t)layer] = pay_b;
+            xf.moe_resident = true;
+            resident_committed = true;
+            xf.moe_host_payloads[(size_t)layer].clear();
+            xf.moe_host_payloads[(size_t)layer].shrink_to_fit();
+        } else {
+            l0.sync();
         }
-        xf.moe_d_payloads[(size_t)layer] = nullptr;
-        xf.moe_d_payload_bytes[(size_t)layer] = 0;
-        xf.moe_resident = false;
-        xf.moe_all_resident = false;
-        if (!xf.moe_stage || xf.moe_stage_bytes < (size_t)lay.expert_stride_bytes) {
-            if (xf.moe_stage) {
-                try { l0.free_device(xf.moe_stage, xf.moe_stage_bytes); } catch (...) {}
-                xf.moe_stage = nullptr;
-                xf.moe_stage_bytes = 0;
-            }
-            xf.moe_stage_bytes = (size_t)lay.expert_stride_bytes;
-            xf.moe_stage = l0.alloc_device(xf.moe_stage_bytes, 4096);
-        }
+    }
+    if (prof && pipe) {
+        const auto tl4 = std::chrono::steady_clock::now();
+        pipe->meta_ms += std::chrono::duration<double, std::milli>(tl1 - tl0).count();
+        pipe->alloc_ms += std::chrono::duration<double, std::milli>(tl_alloc1 - tl1).count();
+        pipe->io_repack_ms += std::chrono::duration<double, std::milli>(tl3 - tl2).count();
+        pipe->h2d_ms += std::chrono::duration<double, std::milli>(tl4 - tl3).count();
+        ++pipe->layers_loaded;
     }
 }
 
@@ -4097,8 +4451,11 @@ bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, 
 
 bool Qwen4Engine::qwen4_xefitq_moe_ready(int layer) const {
     if (!is_xefitq() || !xefitq_ || layer < 0) return false;
-    if ((size_t)layer >= xefitq_->moe_host_payloads.size()) return false;
-    return !xefitq_->moe_host_payloads[(size_t)layer].empty() &&
+    const bool has_dev = (size_t)layer < xefitq_->moe_d_payloads.size() &&
+                         xefitq_->moe_d_payloads[(size_t)layer] != nullptr;
+    const bool has_host = (size_t)layer < xefitq_->moe_host_payloads.size() &&
+                          !xefitq_->moe_host_payloads[(size_t)layer].empty();
+    return (has_dev || has_host) &&
            (size_t)layer < xefitq_->moe_final.size() &&
            !xefitq_->moe_final[(size_t)layer].empty();
 }
@@ -6013,6 +6370,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     };
     Exl3LayerPrefetcher exl3_prefetch;
     Exl3MoeLoadPipe exl3_moe_pipe(l0_);
+    KroqMoeLoadPipe kroq_moe_pipe(l0_, &exl3_moe_pipe.workers,
+                                  /*allow_bcs=*/(tp_size_ == 1 && ep_size_ == 1 && layer_begin_ == 0 && layer_end_ == cfg_.num_layers));
     HcPinnedStage hc_stage(l0_);
     const bool prof_load = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
     const auto tl_layers0 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -6029,6 +6388,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".mlp.experts.");
             }
             if (l + 1 < layer_end_) exl3_prefetch.start(st, l + 1);
+        } else if (is_xefitq()) {
+            if (exl3_drop_pages && tp_size_ == 1 && l > layer_begin_) {
+                st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".mlp.experts.");
+            }
         } else if (!is_exl3_ && l > layer_begin_ && tp_size_ == 1) {
             st.drop_pages();
         }
@@ -6161,7 +6524,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         } else if (is_xefitq() && XeFitqV4Linear::has_layer(st, lp + ".mlp.experts.0.gate_proj")) {
             qwen4_load_xefitq_moe_layer(l0_, st, *xefitq_, l,
                                         lp + ".mlp.experts", E, H, I_moe,
-                                        tp_rank_, tp_size_, ep_rank_, ep_size_);
+                                        tp_rank_, tp_size_, ep_rank_, ep_size_,
+                                        &kroq_moe_pipe);
             if (!xefitq_->moe_all_resident) use_graph_replay_ = false;
             const int E_loc = (int)xefitq_->moe_local_experts[(size_t)l];
             const int I_loc = (int)xefitq_->moe_inter_local[(size_t)l];
@@ -6207,12 +6571,18 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
     }
     exl3_moe_pipe.drain();
+    kroq_moe_pipe.drain();
     if (prof_load) {
         std::fprintf(stderr, "[load-prof] rank=%d layers=[%d,%d) total=%.1fms | pref=%.1fms hc=%.1fms attn+ple=%.1fms router=%.1fms sh=%.1fms | moe_meta=%.1fms moe_repack=%.1fms moe_wait=%.1fms moe_h2d_submit=%.1fms\n",
                      tp_rank_, layer_begin_, layer_end_,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl_layers0).count(),
                      prof_pref_ms, prof_hc_ms, prof_attn_ms, prof_router_ms, prof_sh_ms,
                      exl3_moe_pipe.meta_ms, exl3_moe_pipe.repack_ms, exl3_moe_pipe.wait_ms, exl3_moe_pipe.h2d_ms);
+        if (kroq_moe_pipe.layers_loaded > 0) {
+            std::fprintf(stderr, "[load-prof] kroq-moe layers=%d meta=%.1fms alloc=%.1fms io+repack=%.1fms wait=%.1fms h2d_submit=%.1fms\n",
+                         kroq_moe_pipe.layers_loaded, kroq_moe_pipe.meta_ms, kroq_moe_pipe.alloc_ms,
+                         kroq_moe_pipe.io_repack_ms, kroq_moe_pipe.wait_ms, kroq_moe_pipe.h2d_ms);
+        }
     }
     if (exl3_stream_experts && tp_rank_ == 0 && layer_begin_ < layer_end_) {
         exl3_prefetch.join();
