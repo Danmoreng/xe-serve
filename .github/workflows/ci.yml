@@ -233,10 +233,57 @@ jobs:
             printf "AOT modules: "; ls kernels/*.bin | wc -l
             printf "portable SPIR-V: "; ls kernels/*.spv | wc -l'
 
+  windows-msvc-build:
+    name: Windows MSVC x64 build
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      LEVEL_ZERO_WIN_SDK_VERSION: "1.37.0"
+      LEVEL_ZERO_WIN_SDK_SHA256: "2a8c1b8c1de476c61954f688a39cbe6c97fb71a5f569721993b45300f1e70752"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download & SHA-256 verify Intel Level Zero Windows SDK
+        shell: pwsh
+        run: |
+          $ver = $env:LEVEL_ZERO_WIN_SDK_VERSION
+          $expected = $env:LEVEL_ZERO_WIN_SDK_SHA256.ToLowerInvariant()
+          $zipPath = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk-$ver.zip"
+          $sdkDir = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk"
+          $url = "https://github.com/oneapi-src/level-zero/releases/download/v$ver/level-zero-win-sdk-$ver.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $expected) {
+            throw "Level Zero Windows SDK SHA-256 mismatch (got $got, expected $expected)"
+          }
+          if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
+          Expand-Archive -Path $zipPath -DestinationPath $sdkDir -Force
+          "L0_SDK_DIR=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Windows x86_64 Release binary (MSVC + Ninja)
+        shell: pwsh
+        run: |
+          $inc = (Join-Path $env:L0_SDK_DIR "include").Replace('\', '/')
+          $lib = (Join-Path $env:L0_SDK_DIR "lib\ze_loader.lib").Replace('\', '/')
+          cmake -G Ninja -S . -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DXE_LEVEL_ZERO_INCLUDE_DIR=$inc" `
+            "-DXE_LEVEL_ZERO_LIB=$lib"
+          cmake --build build --parallel --target xe-serve
+          .\build\xe-serve.exe --version
+
   ci-verdict:
     # The one check to require on main. Fails if any gate failed or if the classifier itself did.
     name: CI Verdict
-    needs: [changes, runtime-smoke, static-and-cpu, python-and-binary, sanitizers, python-torch-cpu, kernel-spill-gate]
+    needs: [changes, runtime-smoke, static-and-cpu, python-and-binary, sanitizers, python-torch-cpu, kernel-spill-gate, windows-msvc-build]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -250,13 +297,14 @@ jobs:
           SANITIZERS: ${{ needs.sanitizers.result }}
           PYTHON_TORCH_CPU: ${{ needs.python-torch-cpu.result }}
           KERNEL_SPILL_GATE: ${{ needs.kernel-spill-gate.result }}
+          WINDOWS_MSVC_BUILD: ${{ needs.windows-msvc-build.result }}
         run: |
           status=0
           if [ "$CHANGES" != success ]; then
             echo "::error title=CI Verdict::changes job ended as $CHANGES"
             status=1
           fi
-          for gate in RUNTIME_SMOKE STATIC_AND_CPU PYTHON_AND_BINARY SANITIZERS PYTHON_TORCH_CPU KERNEL_SPILL_GATE; do
+          for gate in RUNTIME_SMOKE STATIC_AND_CPU PYTHON_AND_BINARY SANITIZERS PYTHON_TORCH_CPU KERNEL_SPILL_GATE WINDOWS_MSVC_BUILD; do
             result="${!gate}"
             case "$result" in
               success) echo "::notice title=CI Verdict::$gate passed" ;;

@@ -58,7 +58,7 @@ description: Load before editing src/, kernels/, CI, or releases — rule-ID con
 
 - **Boundaries (`XS-WIRE-01`):** `XEP3 v1` uses 4096-aligned atomic temp+rename + dual CRC32C. `P4DX v1` requires bearer auth on non-loopback binds. `--vision-sidecar` isolates untrusted image decoding in a forked worker. User JSON Schemas fail closed HTTP `400` on cyclic/unresolved `$ref`, depth `> 64`, negative/non-int `maxLength`, and `response_format` `maxLength > 8192`.
 - **Benchmarks (`XS-BENCH-01`):** Real model-card `T>0` sampling (`n >= 3` median) across `4K -> 256K+` (`prefix_cache_hits == 0`) via `tools/xe_release_bench.py`. `--greedy` is for `ndiff = 0` only. Label `--vram-cap` runs `VRAM-cap sim on B70`. Ship lossless speed wins ON by default; reserve `XE_*` flags for emergency rollback/diagnostics. Track fixed staging/scratch VRAM on 12–16 GB cards.
-- **PRs & channels (`XS-HYG-01`):** Merge external contributor PRs via `pull_request_merge` (preserve `refs/pull/<N>/head` ancestry for purple `Merged` badges — never cherry-pick and close). Pre-releases (`-rc.N`/`-alpha.N`) move `:v0.X.Y-<pre>` only, never `:latest`. Run `scripts/check-pr.sh` before pushing.
+- **PRs & channels (`XS-HYG-01`):** Merge external contributor PRs via `pull_request_merge` (preserve `refs/pull/<N>/head` ancestry for purple `Merged` badges — never cherry-pick and close). Pre-releases (`-rc.N`/`-alpha.N`) move `:v0.X.Y-<pre>` only, never `:latest`. Every release ships **both** `linux-x86_64.tar.gz` and `windows-x86_64.zip` prebuilt bundles (`release-bundle.yml` + `windows-msvc-build` CI gate, enforced by `tests/test_install_pack_pin.py`). Run `scripts/check-pr.sh` before pushing.
 
 ## Verification Ladder
 
