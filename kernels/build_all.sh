@@ -80,7 +80,7 @@ TARGETS = [
      12, True, None),
     ("hy41_ops", "hy41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     48, True, None),
+     50, True, None),
     ("hy41_ops_decode128", "hy41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DHY41_DECODE128_ONLY",
      46, True, None),

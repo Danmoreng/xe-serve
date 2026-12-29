@@ -226,12 +226,7 @@ void Hy41Engine::free_all() {
         h_embed_tokens_pinned_ = nullptr;
     }
 
-    if (tp_state_.recv_dev[0]) { l0_.free_device(tp_state_.recv_dev[0]); tp_state_.recv_dev[0] = nullptr; }
-    if (tp_state_.flags_dev) { l0_.free_device(tp_state_.flags_dev); tp_state_.flags_dev = nullptr; }
-    if (tp_state_.sync_dev) { l0_.free_device(tp_state_.sync_dev); tp_state_.sync_dev = nullptr; }
-    if (tp_state_.peer_bufs_dev) { l0_.free_device(tp_state_.peer_bufs_dev); tp_state_.peer_bufs_dev = nullptr; }
-    if (tp_state_.peer_flags_dev) { l0_.free_device(tp_state_.peer_flags_dev); tp_state_.peer_flags_dev = nullptr; }
-    if (tp_state_.host_buf[0]) { l0_.free_host(tp_state_.host_buf[0]); tp_state_.host_buf[0] = nullptr; }
+    Hy41TpComm::free_rank_l0(l0_, tp_state_);
 
     for (void* p : owned_dev_ptrs_) {
         if (p) l0_.free_device(p);
@@ -324,6 +319,8 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
             k_tp2_ar_p2p_ = l0_.get_kernel(mod_mg_, "mg_tp2_ar_p2p_bf16");
             k_tp2_barrier_ = l0_.get_kernel(mod_mg_, "mg_tp2_barrier_peer");
         }
+        tp_state_.k_pack_i8_g128_ = l0_.try_get_kernel(mod_hy41_, "hy41_tp_ar_pack_i8_g128_p2p");
+        tp_state_.k_unpack_add_i8_g128_ = l0_.try_get_kernel(mod_hy41_, "hy41_tp_ar_unpack_add_i8_g128");
     }
 
     // 128-GRF lean module for decode-hot kernels
@@ -2941,10 +2938,29 @@ void Hy41Engine::run_attention(int layer_idx, int M, int start_pos, bool skip_al
                    d_attn_latent_, lw.kv_b_wv, d_attn_gate_, d_attn_out_,
                    M, n_heads, zero_nope_dim, cfg_.v_head_dim, cfg_.kv_lora_rank);
     }
-    launch_linear(lw.o_proj, d_attn_out_, d_sub_out_, M);
-    if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_) {
-        tp_comm_->allreduce_bf16_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, cfg_.hidden_size,
-                                    k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_);
+    const auto tp_cfg = hy41_tp_prefill_config();
+    const auto k_pack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_pack_i8_g128_);
+    const auto k_unpack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_unpack_add_i8_g128_);
+    bool overlapped = false;
+    if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_ && M >= tp_cfg.min_overlap_rows) {
+        const size_t o_k_bytes = static_cast<size_t>(lw.o_proj.K) * sizeof(uint16_t);
+        const size_t h_bytes = static_cast<size_t>(cfg_.hidden_size) * sizeof(uint16_t);
+        overlapped = tp_comm_->allreduce_prefill_overlap_l0(
+            l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, cfg_.hidden_size, tp_cfg,
+            k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8,
+            [&](int r0, int nr) {
+                launch_linear(lw.o_proj,
+                              static_cast<uint8_t*>(d_attn_out_) + static_cast<size_t>(r0) * o_k_bytes,
+                              static_cast<uint8_t*>(d_sub_out_) + static_cast<size_t>(r0) * h_bytes, nr);
+            },
+            []() {});
+    }
+    if (!overlapped) {
+        launch_linear(lw.o_proj, d_attn_out_, d_sub_out_, M);
+        if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_) {
+            tp_comm_->allreduce_prefill_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, cfg_.hidden_size, tp_cfg,
+                                           k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8);
+        }
     }
 }
 
@@ -4024,16 +4040,44 @@ void Hy41Engine::run_moe_exl3_slab(int layer_idx, int M, bool skip_allreduce) {
         }
     }
 
-    // 4. FP32 latent -> BF16 -> routed_up_proj -> add shared -> TP=2/EP=2 AllReduce
-    l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
-               d_moe_latent_acc_, d_moe_latent_out_, lat_tot);
-    launch_linear(lw.routed_up_proj, d_moe_latent_out_, d_moe_routed_, M);
-    const int h_tot = M * H;
-    l0_.launch(k_add_bf16_, (uint32_t)((h_tot + 127) / 128), 1, 1, 128, 1, 1,
-               d_sub_out_, d_moe_routed_, d_sub_out_, h_tot);
-    if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_) {
-        tp_comm_->allreduce_bf16_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H,
-                                    k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_);
+    // 4. FP32 latent -> BF16 -> routed_up_proj -> add shared -> TP/EP AllReduce (BCS/CCS overlapped for prefill)
+    const auto tp_cfg = hy41_tp_prefill_config();
+    const auto k_pack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_pack_i8_g128_);
+    const auto k_unpack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_unpack_add_i8_g128_);
+    bool overlapped = false;
+    if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_ && M >= tp_cfg.min_overlap_rows) {
+        const size_t lat_f32_row_b = static_cast<size_t>(Ldim) * sizeof(float);
+        const size_t lat_bf16_row_b = static_cast<size_t>(Ldim) * sizeof(uint16_t);
+        const size_t h_row_b = static_cast<size_t>(H) * sizeof(uint16_t);
+        overlapped = tp_comm_->allreduce_prefill_overlap_l0(
+            l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H, tp_cfg,
+            k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8,
+            [&](int r0, int nr) {
+                const int nr_lat = nr * Ldim;
+                const int nr_h = nr * H;
+                void* acc_s = static_cast<uint8_t*>(d_moe_latent_acc_) + static_cast<size_t>(r0) * lat_f32_row_b;
+                void* out_s = static_cast<uint8_t*>(d_moe_latent_out_) + static_cast<size_t>(r0) * lat_bf16_row_b;
+                void* routed_s = static_cast<uint8_t*>(d_moe_routed_) + static_cast<size_t>(r0) * h_row_b;
+                void* sub_s = static_cast<uint8_t*>(d_sub_out_) + static_cast<size_t>(r0) * h_row_b;
+                l0_.launch(k_f32_to_bf16_, (uint32_t)((nr_lat + 127) / 128), 1, 1, 128, 1, 1,
+                           acc_s, out_s, nr_lat);
+                launch_linear(lw.routed_up_proj, out_s, routed_s, nr);
+                l0_.launch(k_add_bf16_, (uint32_t)((nr_h + 127) / 128), 1, 1, 128, 1, 1,
+                           sub_s, routed_s, sub_s, nr_h);
+            },
+            []() {});
+    }
+    if (!overlapped) {
+        l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_moe_latent_acc_, d_moe_latent_out_, lat_tot);
+        launch_linear(lw.routed_up_proj, d_moe_latent_out_, d_moe_routed_, M);
+        const int h_tot = M * H;
+        l0_.launch(k_add_bf16_, (uint32_t)((h_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_sub_out_, d_moe_routed_, d_sub_out_, h_tot);
+        if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_) {
+            tp_comm_->allreduce_prefill_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H, tp_cfg,
+                                           k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8);
+        }
     }
 }
 
@@ -4282,16 +4326,44 @@ void Hy41Engine::run_moe(int layer_idx, int M, bool skip_allreduce) {
             }
         }
 
-        // 4. FP32 latent -> BF16 -> routed_up_proj -> add shared -> TP=2/EP=2 AllReduce
-        l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
-                   d_moe_latent_acc_, d_moe_latent_out_, lat_tot);
-        launch_linear(lw.routed_up_proj, d_moe_latent_out_, d_moe_routed_, M);
-        const int h_tot = M * H;
-        l0_.launch(k_add_bf16_, (uint32_t)((h_tot + 127) / 128), 1, 1, 128, 1, 1,
-                   d_sub_out_, d_moe_routed_, d_sub_out_, h_tot);
-        if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_) {
-            tp_comm_->allreduce_bf16_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H,
-                                        k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_);
+        // 4. FP32 latent -> BF16 -> routed_up_proj -> add shared -> TP/EP AllReduce (BCS/CCS overlapped for prefill)
+        const auto tp_cfg = hy41_tp_prefill_config();
+        const auto k_pack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_pack_i8_g128_);
+        const auto k_unpack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_unpack_add_i8_g128_);
+        bool overlapped = false;
+        if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_ && M >= tp_cfg.min_overlap_rows) {
+            const size_t lat_f32_row_b = static_cast<size_t>(latent) * sizeof(float);
+            const size_t lat_bf16_row_b = static_cast<size_t>(latent) * sizeof(uint16_t);
+            const size_t h_row_b = static_cast<size_t>(H) * sizeof(uint16_t);
+            overlapped = tp_comm_->allreduce_prefill_overlap_l0(
+                l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H, tp_cfg,
+                k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8,
+                [&](int r0, int nr) {
+                    const int nr_lat = nr * latent;
+                    const int nr_h = nr * H;
+                    void* acc_s = static_cast<uint8_t*>(d_moe_latent_acc_) + static_cast<size_t>(r0) * lat_f32_row_b;
+                    void* out_s = static_cast<uint8_t*>(d_moe_latent_out_) + static_cast<size_t>(r0) * lat_bf16_row_b;
+                    void* routed_s = static_cast<uint8_t*>(d_moe_routed_) + static_cast<size_t>(r0) * h_row_b;
+                    void* sub_s = static_cast<uint8_t*>(d_sub_out_) + static_cast<size_t>(r0) * h_row_b;
+                    l0_.launch(k_f32_to_bf16_, (uint32_t)((nr_lat + 127) / 128), 1, 1, 128, 1, 1,
+                               acc_s, out_s, nr_lat);
+                    launch_linear(lw.routed_up_proj, out_s, routed_s, nr);
+                    l0_.launch(k_add_bf16_, (uint32_t)((nr_h + 127) / 128), 1, 1, 128, 1, 1,
+                               sub_s, routed_s, sub_s, nr_h);
+                },
+                []() {});
+        }
+        if (!overlapped) {
+            l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                       d_moe_latent_acc_, d_moe_latent_out_, lat_tot);
+            launch_linear(lw.routed_up_proj, d_moe_latent_out_, d_moe_routed_, M);
+            const int h_tot = M * H;
+            l0_.launch(k_add_bf16_, (uint32_t)((h_tot + 127) / 128), 1, 1, 128, 1, 1,
+                       d_sub_out_, d_moe_routed_, d_sub_out_, h_tot);
+            if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_) {
+                tp_comm_->allreduce_prefill_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H, tp_cfg,
+                                               k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8);
+            }
         }
         return;
     }
@@ -4673,22 +4745,50 @@ void Hy41Engine::run_moe(int layer_idx, int M, bool skip_allreduce) {
         }
     }
 
-    // 4. FP32 latent -> BF16 (+ CPU cold-expert sum if any) -> routed_up_proj -> add shared expert -> single TP=2/EP=2 AllReduce
-    l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
-               d_moe_latent_acc_, d_moe_latent_out_, lat_tot);
-    if (have_cpu_acc) {
-        l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
-                   d_moe_cpu_acc_, d_moe_expert_h_, lat_tot);
-        l0_.launch(k_add_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
-                   d_moe_latent_out_, d_moe_expert_h_, d_moe_latent_out_, lat_tot);
+    // 4. FP32 latent -> BF16 (+ CPU cold-expert sum if any) -> routed_up_proj -> add shared -> TP/EP AllReduce
+    const auto tp_cfg = hy41_tp_prefill_config();
+    const auto k_pack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_pack_i8_g128_);
+    const auto k_unpack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_unpack_add_i8_g128_);
+    bool overlapped = false;
+    if (!have_cpu_acc && !skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_ && M >= tp_cfg.min_overlap_rows) {
+        const size_t lat_f32_row_b = static_cast<size_t>(latent) * sizeof(float);
+        const size_t lat_bf16_row_b = static_cast<size_t>(latent) * sizeof(uint16_t);
+        const size_t h_row_b = static_cast<size_t>(H) * sizeof(uint16_t);
+        overlapped = tp_comm_->allreduce_prefill_overlap_l0(
+            l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H, tp_cfg,
+            k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8,
+            [&](int r0, int nr) {
+                const int nr_lat = nr * latent;
+                const int nr_h = nr * H;
+                void* acc_s = static_cast<uint8_t*>(d_moe_latent_acc_) + static_cast<size_t>(r0) * lat_f32_row_b;
+                void* out_s = static_cast<uint8_t*>(d_moe_latent_out_) + static_cast<size_t>(r0) * lat_bf16_row_b;
+                void* routed_s = static_cast<uint8_t*>(d_moe_routed_) + static_cast<size_t>(r0) * h_row_b;
+                void* sub_s = static_cast<uint8_t*>(d_sub_out_) + static_cast<size_t>(r0) * h_row_b;
+                l0_.launch(k_f32_to_bf16_, (uint32_t)((nr_lat + 127) / 128), 1, 1, 128, 1, 1,
+                           acc_s, out_s, nr_lat);
+                launch_linear(lw.routed_up_proj, out_s, routed_s, nr);
+                l0_.launch(k_add_bf16_, (uint32_t)((nr_h + 127) / 128), 1, 1, 128, 1, 1,
+                           sub_s, routed_s, sub_s, nr_h);
+            },
+            []() {});
     }
-    launch_linear(lw.routed_up_proj, d_moe_latent_out_, d_moe_routed_, M);
-    const int h_tot = M * H;
-    l0_.launch(k_add_bf16_, (uint32_t)((h_tot + 127) / 128), 1, 1, 128, 1, 1,
-               d_sub_out_, d_moe_routed_, d_sub_out_, h_tot);
-    if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_) {
-        tp_comm_->allreduce_bf16_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H,
-                                    k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_);
+    if (!overlapped) {
+        l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_moe_latent_acc_, d_moe_latent_out_, lat_tot);
+        if (have_cpu_acc) {
+            l0_.launch(k_f32_to_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                       d_moe_cpu_acc_, d_moe_expert_h_, lat_tot);
+            l0_.launch(k_add_bf16_, (uint32_t)((lat_tot + 127) / 128), 1, 1, 128, 1, 1,
+                       d_moe_latent_out_, d_moe_expert_h_, d_moe_latent_out_, lat_tot);
+        }
+        launch_linear(lw.routed_up_proj, d_moe_latent_out_, d_moe_routed_, M);
+        const int h_tot = M * H;
+        l0_.launch(k_add_bf16_, (uint32_t)((h_tot + 127) / 128), 1, 1, 128, 1, 1,
+                   d_sub_out_, d_moe_routed_, d_sub_out_, h_tot);
+        if (!skip_allreduce && tp_plan_.tp_size > 1 && tp_comm_) {
+            tp_comm_->allreduce_prefill_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H, tp_cfg,
+                                           k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8);
+        }
     }
 }
 
@@ -4807,17 +4907,45 @@ void Hy41Engine::run_layer(int layer_idx, int M, int start_pos, const int32_t* t
     static const bool no_silu_down_fuse = env_flag_on("XE_HY41_NO_SILU_DOWN_FUSE");
     if (!lw.is_moe) {
         launch_linear_pair(lw.dense_gate, lw.dense_up, d_norm_, d_dense_g_, d_dense_u_, M);
-        if (no_silu_down_fuse || !lw.dense_down.exl3.valid() ||
-            !hy41_exl3_silu_down_linear(l0_, exl3_k_, exl3_scratch_, lw.dense_down.exl3,
-                                        d_dense_g_, d_dense_u_, d_sub_out_, M)) {
-            const int tot = M * tsp.dense_inter_local;
-            l0_.launch(k_swiglu_, (uint32_t)((tot + 127) / 128), 1, 1, 128, 1, 1,
-                       d_dense_g_, d_dense_u_, d_dense_act_, tot);
-            launch_linear(lw.dense_down, d_dense_act_, d_sub_out_, M);
+        const auto tp_cfg = hy41_tp_prefill_config();
+        const auto k_pack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_pack_i8_g128_);
+        const auto k_unpack_i8 = static_cast<ze_kernel_handle_t>(tp_state_.k_unpack_add_i8_g128_);
+        bool overlapped = false;
+        if (!skip_ar && tp_plan_.tp_size > 1 && tp_comm_ && M >= tp_cfg.min_overlap_rows) {
+            const size_t inter_bytes = static_cast<size_t>(tsp.dense_inter_local) * sizeof(uint16_t);
+            const size_t h_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
+            overlapped = tp_comm_->allreduce_prefill_overlap_l0(
+                l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H, tp_cfg,
+                k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8,
+                [&](int r0, int nr) {
+                    void* g_s = static_cast<uint8_t*>(d_dense_g_) + static_cast<size_t>(r0) * inter_bytes;
+                    void* u_s = static_cast<uint8_t*>(d_dense_u_) + static_cast<size_t>(r0) * inter_bytes;
+                    void* a_s = static_cast<uint8_t*>(d_dense_act_) + static_cast<size_t>(r0) * inter_bytes;
+                    void* o_s = static_cast<uint8_t*>(d_sub_out_) + static_cast<size_t>(r0) * h_bytes;
+                    if (no_silu_down_fuse || !lw.dense_down.exl3.valid() ||
+                        !hy41_exl3_silu_down_linear(l0_, exl3_k_, exl3_scratch_, lw.dense_down.exl3,
+                                                    g_s, u_s, o_s, nr)) {
+                        const int tot = nr * tsp.dense_inter_local;
+                        l0_.launch(k_swiglu_, (uint32_t)((tot + 127) / 128), 1, 1, 128, 1, 1,
+                                   g_s, u_s, a_s, tot);
+                        launch_linear(lw.dense_down, a_s, o_s, nr);
+                    }
+                },
+                []() {});
         }
-        if (!skip_ar && tp_plan_.tp_size > 1 && tp_comm_) {
-            tp_comm_->allreduce_bf16_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H,
-                                        k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_);
+        if (!overlapped) {
+            if (no_silu_down_fuse || !lw.dense_down.exl3.valid() ||
+                !hy41_exl3_silu_down_linear(l0_, exl3_k_, exl3_scratch_, lw.dense_down.exl3,
+                                            d_dense_g_, d_dense_u_, d_sub_out_, M)) {
+                const int tot = M * tsp.dense_inter_local;
+                l0_.launch(k_swiglu_, (uint32_t)((tot + 127) / 128), 1, 1, 128, 1, 1,
+                           d_dense_g_, d_dense_u_, d_dense_act_, tot);
+                launch_linear(lw.dense_down, d_dense_act_, d_sub_out_, M);
+            }
+            if (!skip_ar && tp_plan_.tp_size > 1 && tp_comm_) {
+                tp_comm_->allreduce_prefill_l0(l0_, tp_plan_.tp_rank, tp_state_, d_sub_out_, M, H, tp_cfg,
+                                               k_tp2_ar_p2p_, k_tp2_barrier_, k_add_bf16_, k_pack_i8, k_unpack_i8);
+            }
         }
     } else {
         run_moe(layer_idx, M, /*skip_allreduce=*/skip_ar);
@@ -5606,10 +5734,14 @@ Hy41TpGroup::Hy41TpGroup(std::array<L0Runtime*, 2> runtimes, const std::string& 
     ranks_[0]->link_tp();
     ranks_[1]->link_tp();
     ranks_[1]->attach_shared_engram(ranks_[0]->engram_store_shared(), ranks_[0]->engram_prefetch_shared());
-    std::fprintf(stderr, "[Hy4.1] TP=2 + EP=2 ready (p2p=%d, dfly=%d(tp=%d), shared_engram=%d)\n",
+    const auto tp_cfg = hy41_tp_prefill_config();
+    const char* tp_ov_mode = !tp_cfg.overlap_enabled
+        ? "off"
+        : (tp_cfg.dtype == core::TpCollectiveDtype::Int8 ? "int8" : "bf16");
+    std::fprintf(stderr, "[Hy4.1] TP=2 + EP=2 ready (p2p=%d, dfly=%d(tp=%d), shared_engram=%d, tp_prefill_overlap=%s)\n",
                  p2p ? 1 : 0, has_dfly() ? 1 : 0,
                  (has_dfly() && ranks_[1]->has_dfly()) ? 2 : (has_dfly() ? 1 : 0),
-                 ranks_[0]->engram_store_shared() ? 1 : 0);
+                 ranks_[0]->engram_store_shared() ? 1 : 0, tp_ov_mode);
 
     worker1_ = std::thread([this] { worker_loop(); });
 }

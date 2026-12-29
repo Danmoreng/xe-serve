@@ -99,6 +99,7 @@ SUITES = [
     cpp("test_hy41_async_cpu", srcs=["src/hy41_engram.cpp", "src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
     cpp("test_hy41_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_hy41_tp_cpu", flags=PTHREAD),
+    cpp("test_hy41_tp_overlap_cpu", flags=PTHREAD),
     cpp("test_hy41_exl3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
