@@ -90,6 +90,14 @@ inline double env_double(const char* name, double dflt, double lo, double hi,
     return parsed;
 }
 
+// String value. Unset or empty -> dflt (nullptr when dflt is nullptr). Any other value is
+// returned verbatim; callers that need a path or a token validate it themselves.
+inline const char* env_str(const char* name, const char* dflt = nullptr) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return dflt;
+    return v;
+}
+
 // Boolean switch. Unset/"" -> off. Accepted spellings are 0/1, true/false, yes/no, on/off in any case;
 // anything else (including " 1", "01", "enabled", "2") stops startup so a typo cannot be read as "on".
 inline bool env_bool(const char* name) {

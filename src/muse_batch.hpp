@@ -677,26 +677,29 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     auto &j = *slots[i];
                     auto &r = j.req;
                     int k = j.depth(decoding.size(), K, adaptive);
-                    // XE_MUSE_ADAPTIVE_K: override the static cap with the exact stopping
-                    // rule. conf[] is the PREVIOUS step's per-step confidence (history-only,
-                    // so the stopping rule stays exact); the selector walk refills j.conf
-                    // with this step's confidence via Proposal::conf for the next step.
-                    // k_cap = the configured K (the --dflash-k ceiling): the policy adapts
-                    // the effective depth WITHIN [1, K], it never exceeds the ceiling.
-                    // Skipped on the spec-copy path: the copy depth is the policy's own.
-                    if (adaptive_k_state.adaptive_k && k > 0 && !j.spec_copy_active) {
-                        if (!joint_k.empty()) {
-                            k = joint_k[di]; // batched ratio-optimal allocation (Option C)
-                        } else {
-                            adaptive_k_state.verify_cost.note_submit();
-                            k = adaptive_k_state.adaptive_policy.choose(j.conf, K, adaptive_k_state.verify_cost);
-                        }
-                    }
                     j.drafts.clear();
                     j.ids.clear();
                     j.probs.clear();
+                    j.spec_copy_active = false;
+                    if (k > 0 && j.spec_policy_on) {
+                        j.spec_policy.propose_copy(k, j.drafts);
+                        if (!j.drafts.empty()) {
+                            j.spec_copy_active = true;
+                            k = (int)j.drafts.size();
+                            if (r.sampling.temperature > 0) {
+                                j.ids.reserve((size_t)k);
+                                j.probs.reserve((size_t)k);
+                                for (int d = 0; d < k; ++d) {
+                                    j.ids.push_back({j.drafts[(size_t)d]});
+                                    j.probs.push_back({1.0f});
+                                }
+                            }
+                        }
+                    }
+                    if (!j.spec_copy_active)
+                        k = adaptive_k_state.choose_depth(k, j.conf, K, joint_k, di);
                     spans.push_back({i, j.pos, k + 1});
-                    if (k) {
+                    if (k && !j.spec_copy_active) {
                         bool sample = r.sampling.temperature > 0;
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
@@ -720,25 +723,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                     }
                     model.layout(spans);
-                    // XE_MUSE_ADAPTIVE_K: time the verify forward so the cost model can
-                    // learn the real verify-vs-rows curve on this machine (the TP4 "lower
-                    // n is faster" effect is exactly what this measures).
-                    const bool cost_step = adaptive_k_state.adaptive_k && !input.empty();
-                    const auto cost_t0 = cost_step ? Clock::now() : Clock::time_point{};
-                    model.forward_topk(input, 0, nullptr, true, rows);
-                    if (cost_step) {
-                        const double step_ms = since(cost_t0);
-                        const int m_ver = (int)input.size();
-                        // The fixed part (draft + commit + ingest) is the step minus verify;
-                        // the cost model separates them so the policy prices marginal rows.
-                        adaptive_k_state.verify_cost.observe(m_ver, step_ms * 0.8, step_ms * 0.2);
-                        // Close the round: the next note_submit() resets slots_ to 1.
-                        // Without this, slots_ grows every step and choose() bails to
-                        // k_cap forever (drafting_slots() > 1). The Muse verify is a
-                        // single batched forward with no per-M command-list recording,
-                        // so recorded() stays all-ones (~0u).
-                        adaptive_k_state.verify_cost.note_finish(~0u);
-                    }
+                    adaptive_k_state.time_verify(
+                        [&] { model.forward_topk(input, 0, nullptr, true, rows); }, input.size());
                     vector<int> counts;
                     vector<pair<int, shared_ptr<Job>>> clean_finished;
                     int off = 0;
@@ -774,15 +760,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             j.observe(k, accepted);
                             if (j.spec_policy_on && k > 0) j.spec_policy.on_tree_draft_round(k, accepted);
                         }
-                        // XE_MUSE_ADAPTIVE_K: recalibrate the policy's per-position acceptance
-                        // EMA from the ACTUAL verify result (vLLM's online acceptance estimator).
-                        // Without this, ema_acc_ stays pinned at its prior and the policy runs on
-                        // uncalibrated self-confidence — which does not predict acceptance on the
-                        // Muse lattice selector. This is the feedback loop that makes it faithful.
-                        // XE_MUSE_JOINT_ADMIT: observe_full — every VERIFIED depth takes a sample
-                        // (outcome d < n_acc), so rejections at deep positions collapse their EMA
-                        // instead of leaving it frozen at the 0.78 prior (which made the joint
-                        // policy draft everyone to k_cap). Gated: base observe() unchanged elsewhere.
+                        // XE_MUSE_ADAPTIVE_K: recalibrate the per-position acceptance
+                        // EMA from the ACTUAL verify result (vLLM's online acceptance
+                        // estimator) — without it ema_acc_ stays pinned at its prior.
+                        // XE_MUSE_JOINT_ADMIT: observe_full samples every VERIFIED
+                        // depth (outcome d < n_acc), so deep rejections collapse
+                        // their EMA instead of freezing at the 0.78 prior.
                         if (adaptive_k_state.adaptive_k) {
                             if (adaptive_k_state.joint_admit) adaptive_k_state.adaptive_policy.observe_full(k, accepted);
                             else adaptive_k_state.adaptive_policy.observe(k, accepted);
