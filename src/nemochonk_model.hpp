@@ -13,6 +13,7 @@
 #include "nemochonk_slot_rows.hpp"
 #include "sampler.hpp"
 #include "nc_dflash_tree.hpp"
+#include "nc_dflash_prefix.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -188,8 +189,9 @@ public:
         std::vector<GdpSnap> gdp;
         std::vector<uint8_t> mtp_last_h;       // [dim] BF16 (last committed target hidden state)
         int mtp_kv_len = 0;
+        NcDraftPrefix draft;
         uint64_t bytes() const {
-            uint64_t b = mtp_last_h.size();
+            uint64_t b = mtp_last_h.size() + draft.data.size();
             for (const auto& g : gdp) b += g.state.size() + g.conv_ring.size();
             return b;
         }
@@ -354,6 +356,7 @@ public:
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }
     bool has_dflash() const;
+    int dflash_prefill_step(int chunk) const;
     void dflash_sampling(float temperature, float min_p);
     void dflash_commit(int pos, int count);
     int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);

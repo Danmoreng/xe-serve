@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **NemoChonk Nano DFlash2 prefix caching.** Single-GPU turns can resume a shared prompt with the draft KV rings and quantization scales restored. Generated tails stay ineligible for direct reuse.
+
 ---
 
 ## [0.20.1] - 2026-12-29
