@@ -3287,6 +3287,7 @@ struct Qwen4Engine::XeFitqState {
     bool active = false;
     XeFitqV4EngineState engine;
     XeFitqV4Kernels kernels;
+    XeFitqV4MoeW10bKernels moe_w10b;
     Exl3PrefillDtype prefill_dtype = Exl3PrefillDtype::Auto;
     void*  d_h16 = nullptr;
     size_t d_h16_bytes = 0;
@@ -3858,14 +3859,17 @@ static void qwen4_load_xefitq_moe_layer(
         const char* v = std::getenv("XE_KROQ_BUCKET_TILE");
         if (!v || !v[0]) return 0;
         const int t = std::atoi(v);
-        return (t == 32 || t == 64 || t == 128) ? t : 0;
+        return (t == 32 || t == 64 || t == 128 || t == 192) ? t : 0;
     }();
     const int w2d_eff_k = all_k4 ? 4 : (all_k3 ? 3 : 0);
     const bool w2d_pre_g128 =
         !env_flag_on("XE_KROQ_NO_PRE_M128") &&
         !env_flag_on("XE_KROQ_NO_MOE_G128") &&
-        (w2d_forced_tile == 0 || w2d_forced_tile == 64) &&
-        xf.kernels.has_moe_pre_m64_g128(w2d_eff_k, I_loc);
+        ((!env_flag_on("XE_KROQ_NO_W10B_MOE") &&
+          (w2d_forced_tile == 0 || w2d_forced_tile == 192) &&
+          xf.moe_w10b.has_m192_g128(w2d_eff_k)) ||
+         ((w2d_forced_tile == 0 || w2d_forced_tile == 64) &&
+          xf.kernels.has_moe_pre_m64_g128(w2d_eff_k, I_loc)));
     const bool w2d_pre_m64 =
         !env_flag_on("XE_KROQ_NO_PRE_M64") &&
         (w2d_forced_tile == 0 || w2d_forced_tile == 64) &&
@@ -4116,6 +4120,7 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
     xf->prefill_dtype = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
     xf->kernels.try_load(l0_, kernel_dir);
     xf->kernels.require_loaded("Qwen4Engine::init_xefitq");
+    xf->moe_w10b.load(l0_, xf->kernels);
     if (xf->kernels.mod_decode != nullptr) {
         xf->k_pair_m1_k4 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
         xf->k_pair_m1_k3 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
@@ -4746,7 +4751,34 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
             const char* v = std::getenv("XE_KROQ_BUCKET_TILE");
             if (!v || !v[0]) return 0;
             const int t = std::atoi(v);
-            return (t == 32 || t == 64 || t == 128) ? t : 0;
+            return (t == 32 || t == 64 || t == 128 || t == 192) ? t : 0;
+        }();
+        static const bool no_w10b_moe        = env_flag_on("XE_KROQ_NO_W10B_MOE");
+        static const bool no_w10b_tile_actq  = env_flag_on("XE_KROQ_NO_W10B_TILE_ACTQ");
+        static const bool no_down_atomic     = env_flag_on("XE_KROQ_NO_DOWN_ATOMIC");
+        static const int w10b_tile_rpw       = []() -> int {
+            const char* v = std::getenv("XE_KROQ_W10B_TILE_RPW");
+            const int r = (v && v[0]) ? std::atoi(v) : 16;
+            return (r >= 8 && r <= 64) ? r : 16;
+        }();
+        static const int w10b_tile_min_m     = []() -> int {
+            const char* v = std::getenv("XE_KROQ_W10B_TILE_MIN_M");
+            return (v && v[0]) ? std::atoi(v) : 1024;
+        }();
+        static const int w10b_gate_width     = []() -> int {
+            const char* v = std::getenv("XE_KROQ_W10B_GATE_WIDTH");
+            const int w = (v && v[0]) ? std::atoi(v) : 0;
+            return (w == 256 || w == 512) ? w : 0;
+        }();
+        static const int w10b_silu_width     = []() -> int {
+            const char* v = std::getenv("XE_KROQ_W10B_SILU_WIDTH");
+            const int w = (v && v[0]) ? std::atoi(v) : 0;
+            return (w == 256 || w == 512) ? w : 0;
+        }();
+        static const int w10b_dn_width       = []() -> int {
+            const char* v = std::getenv("XE_KROQ_W10B_DN_WIDTH");
+            const int w = (v && v[0]) ? std::atoi(v) : 0;
+            return (w == 256 || w == 512) ? w : 0;
         }();
         static const bool no_pre_m64     = env_flag_on("XE_KROQ_NO_PRE_M64");
         static const bool force_m64      = env_flag_on("XE_KROQ_FORCE_M64");
@@ -4766,10 +4798,130 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
         static const bool no_inv_perm    = env_flag_on("XE_KROQ_NO_INV_PERM");
         static const bool dn_t512        = env_flag_on("XE_KROQ_DN_T512");
         static const bool gate_t256      = env_flag_on("XE_KROQ_GATE_T256");
-        static const bool en_down_atomic = env_flag_on("XE_KROQ_DOWN_ATOMIC") && !env_flag_on("XE_KROQ_NO_DOWN_ATOMIC");
+        static const bool en_down_atomic = env_flag_on("XE_KROQ_DOWN_ATOMIC") && !no_down_atomic;
         const int avg_exp = P / std::max(1, cfg_.num_experts);
 
-        // Wave 6b (default): 256-GRF M=64 per-128-group (g128) T512/T256 + Fused Up+SiLU+g128 ActQ + single-pass g128 GU ActQ + contiguous Down (4 launches, 0 dynamic-range crush!).
+        // Wave 10B Rocket 1 (default): Zero-barrier 256-GRF M=192 per-128-group (g128) T512/T256
+        //   + tile-driven single-pass GU g128 ActQ + bit-exact deterministic contiguous T256 Down
+        //   (0-ULP ndiff=0 vs M64 g128, ~2x fewer tiles, opt-in DownAtomic via XE_KROQ_DOWN_ATOMIC=1).
+        const bool use_pre_m192_g128 = !no_w10b_moe && !no_pre_m128 && !no_moe_g128 && all_hout_h128 &&
+                                       (eff_k == 4 || eff_k == 3) &&
+                                       (H & 255) == 0 && (I == 512 || I == 256) &&
+                                       (forced_tile == 0 || forced_tile == 192) &&
+                                       xf.moe_w10b.has_m192_g128(eff_k) &&
+                                       d_moe_xi8_ != nullptr && xf.d_moe_sx != nullptr && xf.d_moe_sx_half_floats > 0;
+        if (use_pre_m192_g128) {
+            const int tile_sz = 192;
+            const int max_tiles = P / tile_sz + cfg_.num_experts + 1;
+            const bool use_down_atomic = en_down_atomic && !ep_active() &&
+                                         xf.moe_atomic_out_bf16 != nullptr &&
+                                         d_sh_out_ != nullptr && d_sh_gate_ != nullptr &&
+                                         xf.kernels.k_moe_atomic_finish_sh != nullptr &&
+                                         xf.moe_w10b.has_m192_g128_down_atomic(eff_k) &&
+                                         xf.d_moe_y != nullptr &&
+                                         xf.d_moe_y_bytes >= (size_t)max_batch_ * (size_t)H * sizeof(float);
+            const bool use_inv_perm_down = !use_down_atomic && !no_inv_perm && d_moe_inv_perm_ != nullptr &&
+                (ep_active() ? (!q4_ep_use_row_exch(M, cfg_.top_k) && k_ep_red_inv_f32_ != nullptr)
+                             : (k_moe_red_sh_inv_w_ != nullptr || k_moe_red_sh_inv_ != nullptr));
+            const bool use_gu_tile_g128 = !share_gu && !no_w10b_tile_actq &&
+                                          H == 2048 && M >= w10b_tile_min_m &&
+                                          xf.moe_w10b.k_actq_gu_tile_g128 != nullptr;
+            const bool use_gu_tok = !share_gu && !use_gu_tile_g128 && !no_gu_tok && d_moe_inv_perm_ != nullptr &&
+                                    H == 2048 && cfg_.top_k <= 8 && xf.kernels.k_moe_bucket_actq_gu_tok_g128_s8 != nullptr;
+            launch_moe_bucket(P, tile_sz, use_inv_perm_down || use_gu_tok, d_topk_ids_, cfg_.num_experts);
+
+            void* sx_half0 = xf.d_moe_sx;
+            void* sx_half1 = static_cast<float*>(xf.d_moe_sx) + xf.d_moe_sx_half_floats;
+            void *a8_g = xf.d_moe_a8, *sx_g = sx_half0;
+            void *a8_u = nullptr, *sx_u = nullptr;
+            void *a8_dn = nullptr, *sx_dn = nullptr;
+            if (share_gu) {
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, sx_half0, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = xf.d_moe_a8; sx_u = sx_half0;
+                a8_dn = d_moe_xi8_; sx_dn = sx_half1;
+            } else if (use_gu_tile_g128) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tile_g128_s8(
+                    l0_, xf.moe_w10b, x, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, sx_half0, sx_half1,
+                    suh_stride, max_tiles, tile_sz, w10b_tile_rpw, P, H, cfg_.top_k,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = sx_half1;
+                a8_dn = xf.d_moe_a8; sx_dn = sx_half0;
+            } else if (use_gu_tok) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tok_g128_s8(
+                    l0_, xf.kernels, x, d_moe_inv_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, sx_half0, sx_half1,
+                    suh_stride, M, H, cfg_.top_k, cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = sx_half1;
+                a8_dn = xf.d_moe_a8; sx_dn = sx_half0;
+            } else {
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, sx_half0, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    d_moe_xi8_, sx_half1, suh_stride, H, P, cfg_.top_k, 1,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = sx_half1;
+                a8_dn = xf.d_moe_a8; sx_dn = sx_half0;
+            }
+
+            const int gate_w = (w10b_gate_width != 0) ? w10b_gate_width : ((I == 512 && !gate_t256) ? 512 : 256);
+            const int silu_w = (w10b_silu_width != 0) ? w10b_silu_width : ((I == 512 && !gate_t256) ? 512 : 256);
+            const int dn_w   = (w10b_dn_width != 0)   ? w10b_dn_width   : (dn_t512 ? 512 : 256);
+            // 1) Gate: [P, H] -> [P, I] BF16 (d_exp_gu_)
+            xefitq_v4_launch_moe_pre_m192_g128_pure(
+                l0_, xf.moe_w10b, eff_k, gate_w,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, nullptr, a8_g, sx_g, d_exp_gu_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 0, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 2) Fused Up + SiLU(gate)*up*suh_d + FWHT128 + g128 A8 quant -> (a8_dn, sx_dn)
+            xefitq_v4_launch_moe_pre_m192_g128_silu(
+                l0_, xf.moe_w10b, eff_k, silu_w,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer],
+                xf.moe_d_svh[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, a8_u, sx_u, d_exp_gu_, a8_dn, sx_dn,
+                lay.expert_stride_bytes, svh_stride, suh_stride, P, max_tiles, H, I,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 3) Down: opt-in FP32 atomic reduce + in-place-zeroing shared finish
+            if (use_down_atomic) {
+                if (!xf.moe_acc_f32_zeroed) {
+                    l0_.memset_zero(xf.d_moe_y, (size_t)max_batch_ * (size_t)H * sizeof(float));
+                    l0_.barrier();
+                    xf.moe_acc_f32_zeroed = true;
+                }
+                xefitq_v4_launch_moe_pre_m192_g128_down_atomic(
+                    l0_, xf.moe_w10b, eff_k, dn_w,
+                    xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                    d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, d_topk_w_, a8_dn, sx_dn, xf.d_moe_y,
+                    lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, cfg_.top_k,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                xefitq_v4_launch_moe_atomic_finish_sh(
+                    l0_, xf.kernels, xf.d_moe_y, d_sh_out_, d_sh_gate_, xf.moe_atomic_out_bf16, M, H);
+                xf.moe_atomic_done = true;
+                return false;
+            }
+            // Default Down: bit-exact deterministic [P, I] -> [P, H] BF16 (d_exp_out_, contiguous if use_inv_perm_down)
+            xefitq_v4_launch_moe_pre_m192_g128_pure(
+                l0_, xf.moe_w10b, eff_k, dn_w,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, use_inv_perm_down ? nullptr : d_moe_perm_, a8_dn, sx_dn, d_exp_out_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, 2, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            return use_inv_perm_down;
+        }
+
+        // Wave 6b (fallback): 256-GRF M=64 per-128-group (g128) T512/T256 + Fused Up+SiLU+g128 ActQ + single-pass g128 GU ActQ + contiguous Down (4 launches, 0 dynamic-range crush!).
         const bool use_pre_m64_g128 = !no_pre_m128 && !no_moe_g128 && all_hout_h128 && (eff_k == 4 || eff_k == 3) &&
                                       (H & 255) == 0 && (I == 512 || I == 256) &&
                                       (forced_tile == 0 || forced_tile == 64) &&
