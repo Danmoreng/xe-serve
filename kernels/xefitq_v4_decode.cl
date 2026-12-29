@@ -2726,6 +2726,485 @@ __kernel void xefitq_v4_quad_splitk_h128_epilogue(
 }
 
 // ===========================================================================
+// (7c) Wave 8B SIMD32 L=1024/L=512 Pre-Rotated L1-X M=1 KroQ Decode (k=3 & k=4)
+//      1. xefitq_v4_rot_x_m1: rotates X once into [n_mats, K_pad] FP32 in the exact
+//         interleaved float8 layout (* V4_FOLD3_ALPHA) so all decode WGs read L1-hot
+//         vload8 with ZERO slm_xf fills, ZERO K-loop barriers, and 2048B SLM.
+//      2. SIMD32 (2 K-tiles/SG, half_sg=lane32>>4) + 4 independent accumulators
+//         (a0,b0,a1,b1) unlocks Xe2 FPU+INT dual-issue (k=3 +24-25% -> 90-95% STREAM)
+//         and lifts k=4 G+Up and Quad Q+Gate+K+V at 128-GRF, 0 B spill (g21 & g31).
+// ===========================================================================
+inline uint v4_shfl_prev16_in_s32(const uint v, const int half_sg, const int lane16) {
+    const uint sh    = sub_group_shuffle_up(v, 1u);
+    const uint wrap0 = sub_group_broadcast(v, 15u);
+    const uint wrap1 = sub_group_broadcast(v, 31u);
+    return (lane16 == 0) ? (half_sg ? wrap1 : wrap0) : sh;
+}
+
+#ifdef XEFITQ_PORTABLE_CPU
+#define V4_VLOAD8_F32(PTR) \
+    (float8)((PTR)[0], (PTR)[1], (PTR)[2], (PTR)[3], (PTR)[4], (PTR)[5], (PTR)[6], (PTR)[7])
+#else
+#define V4_VLOAD8_F32(PTR) vload8(0, (PTR))
+#endif
+
+// Exact perm_a 16-weight 4-accumulator FMA core matching V4_SLM_ACCUM_16.
+// XF holds [0,1,8,9, 2,3,10,11] for odd==0 and [4,5,12,13, 6,7,14,15] for odd==1.
+#define V4_ACCUM16_F8_4ACC(S00,S01,S02,S03,S04,S05,S06,S07,S10,S11,S12,S13,S14,S15,S16,S17, XF, A0, B0, A1, B1) \
+    do { \
+        (A0) = fma(v4_cubic02_fold3_f32_from_s16((S00)), (XF).s0, (A0)); \
+        (B0) = fma(v4_cubic02_fold3_f32_from_s16((S01)), (XF).s1, (B0)); \
+        (A1) = fma(v4_cubic02_fold3_f32_from_s16((S04)), (XF).s0, (A1)); \
+        (B1) = fma(v4_cubic02_fold3_f32_from_s16((S05)), (XF).s1, (B1)); \
+        (A0) = fma(v4_cubic02_fold3_f32_from_s16((S02)), (XF).s2, (A0)); \
+        (B0) = fma(v4_cubic02_fold3_f32_from_s16((S03)), (XF).s3, (B0)); \
+        (A1) = fma(v4_cubic02_fold3_f32_from_s16((S06)), (XF).s2, (A1)); \
+        (B1) = fma(v4_cubic02_fold3_f32_from_s16((S07)), (XF).s3, (B1)); \
+        (A0) = fma(v4_cubic02_fold3_f32_from_s16((S10)), (XF).s4, (A0)); \
+        (B0) = fma(v4_cubic02_fold3_f32_from_s16((S11)), (XF).s5, (B0)); \
+        (A1) = fma(v4_cubic02_fold3_f32_from_s16((S14)), (XF).s4, (A1)); \
+        (B1) = fma(v4_cubic02_fold3_f32_from_s16((S15)), (XF).s5, (B1)); \
+        (A0) = fma(v4_cubic02_fold3_f32_from_s16((S12)), (XF).s6, (A0)); \
+        (B0) = fma(v4_cubic02_fold3_f32_from_s16((S13)), (XF).s7, (B0)); \
+        (A1) = fma(v4_cubic02_fold3_f32_from_s16((S16)), (XF).s6, (A1)); \
+        (B1) = fma(v4_cubic02_fold3_f32_from_s16((S17)), (XF).s7, (B1)); \
+    } while (0)
+
+#define V4_K3_STEP_S32_F8(VA, ODD, XF, HALF_SG, LANE16, A0, B0, A1, B1) \
+    do { \
+        const uint _p_le = v4_shfl_prev16_in_s32((VA).y, (HALF_SG), (LANE16)); \
+        const uint _rx   = v4_load_word_be16((VA).x); \
+        const uint _ml   = ((VA).x & 0xFFFF0000u) | ((VA).y & 0xFFFFu); \
+        const uint _hi   = (ODD) ? _rx : ((_p_le & 0xFFFF0000u) | ((VA).x & 0xFFFFu)); \
+        const uint _mid  = (ODD) ? _ml : _rx; \
+        const uint _lo   = (ODD) ? v4_load_word_be16((VA).y) : _ml; \
+        V4_ACCUM16_F8_4ACC( \
+            (ushort)(_hi  >> 13), (ushort)(_hi  >> 10), (ushort)(_hi  >>  7), (ushort)(_hi  >>  4), \
+            (ushort)(_hi  >>  1), (ushort)(_mid >> 14), (ushort)(_mid >> 11), (ushort)(_mid >>  8), \
+            (ushort)(_mid >>  5), (ushort)(_mid >>  2), (ushort)(_lo  >> 15), (ushort)(_lo  >> 12), \
+            (ushort)(_lo  >>  9), (ushort)(_lo  >>  6), (ushort)(_lo  >>  3), (ushort)(_lo), \
+            (XF), (A0), (B0), (A1), (B1)); \
+    } while (0)
+
+#define V4_K4_STEP_S32_F8(VA, XF, HALF_SG, LANE16, A0, B0, A1, B1) \
+    do { \
+        const uint _p_le = v4_shfl_prev16_in_s32((VA).y, (HALF_SG), (LANE16)); \
+        const uint _m0   = (_p_le & 0xFFFF0000u) | ((VA).x & 0xFFFFu); \
+        const uint _m1   = ((VA).x & 0xFFFF0000u) | ((VA).y & 0xFFFFu); \
+        const uint _w0   = v4_load_word_be16((VA).x); \
+        const uint _w1   = v4_load_word_be16((VA).y); \
+        V4_ACCUM16_F8_4ACC( \
+            (ushort)(_m0 >> 12), (ushort)(_m0 >>  8), (ushort)(_m0 >>  4), (ushort)(_w0 >> 16), \
+            (ushort)(_w0 >> 12), (ushort)(_w0 >>  8), (ushort)(_w0 >>  4), (ushort)(_w0), \
+            (ushort)(_m1 >> 12), (ushort)(_m1 >>  8), (ushort)(_m1 >>  4), (ushort)(_w1 >> 16), \
+            (ushort)(_w1 >> 12), (ushort)(_w1 >>  8), (ushort)(_w1 >>  4), (ushort)(_w1), \
+            (XF), (A0), (B0), (A1), (B1)); \
+    } while (0)
+
+#define V4_M1_S32_EPILOGUE_128(A0, B0, A1, B1, HALF_SG, LANE16, ODD, WG_ACTIVE, WG_N0, N_PAD, N_OUT, SG_N, SG_K, N_SGK, KS_WG, K_SPLITS, SVH, OUT_BF16, PARTIAL, H_MODE, SLM_RED) \
+    do { \
+        const float _r0 = (A0) + (B0); \
+        const float _r1 = (A1) + (B1); \
+        const float _u0 = _r0 + sub_group_shuffle_xor(_r0, 16); \
+        const float _u1 = _r1 + sub_group_shuffle_xor(_r1, 16); \
+        const float _s0 = _u0 + sub_group_shuffle_xor(_u0, 1); \
+        const float _s1 = _u1 + sub_group_shuffle_xor(_u1, 1); \
+        if ((HALF_SG) == 0) { \
+            const int _mc16 = ((LANE16) >> 1) + ((ODD) << 3); \
+            (SLM_RED)[(SG_K)][(SG_N) * 16 + _mc16] = ((ODD) == 0) ? _s0 : _s1; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int _tid = (int)get_local_id(0); \
+        if ((K_SPLITS) > 1) { \
+            if ((WG_ACTIVE) && _tid < 128) { \
+                const int _gn = (WG_N0) + _tid; \
+                if (_gn < (N_PAD)) { \
+                    const float _sum = ((N_SGK) == 4) \
+                        ? (((SLM_RED)[0][_tid] + (SLM_RED)[1][_tid]) + ((SLM_RED)[2][_tid] + (SLM_RED)[3][_tid])) \
+                        : ((SLM_RED)[0][_tid] + (SLM_RED)[1][_tid]); \
+                    (PARTIAL)[(size_t)(KS_WG) * (size_t)(N_PAD) + (size_t)_gn] = _sum; \
+                } \
+            } \
+        } else if ((H_MODE) == 2) { \
+            if (_tid < 128) { \
+                const float _sum = ((N_SGK) == 4) \
+                    ? (((SLM_RED)[0][_tid] + (SLM_RED)[1][_tid]) + ((SLM_RED)[2][_tid] + (SLM_RED)[3][_tid])) \
+                    : ((SLM_RED)[0][_tid] + (SLM_RED)[1][_tid]); \
+                (SLM_RED)[0][_tid] = v4_fwht16_lane(_sum, _tid & 15); \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            if ((WG_ACTIVE) && _tid < 128) { \
+                const int _l16 = _tid & 15; \
+                const int _grp = _tid >> 4; \
+                const float _h128 = v4_h8_row( \
+                    (SLM_RED)[0][0 * 16 + _l16], (SLM_RED)[0][1 * 16 + _l16], \
+                    (SLM_RED)[0][2 * 16 + _l16], (SLM_RED)[0][3 * 16 + _l16], \
+                    (SLM_RED)[0][4 * 16 + _l16], (SLM_RED)[0][5 * 16 + _l16], \
+                    (SLM_RED)[0][6 * 16 + _l16], (SLM_RED)[0][7 * 16 + _l16], _grp); \
+                const int _gn = (WG_N0) + _tid; \
+                if (_gn < (N_OUT)) { \
+                    (OUT_BF16)[_gn] = v4_f32_to_bf16_rne(_h128 * (float)(SVH)[_gn]); \
+                } \
+            } \
+        } else { \
+            if (_tid < 128) { \
+                float _v = ((N_SGK) == 4) \
+                    ? (((SLM_RED)[0][_tid] + (SLM_RED)[1][_tid]) + ((SLM_RED)[2][_tid] + (SLM_RED)[3][_tid])) \
+                    : ((SLM_RED)[0][_tid] + (SLM_RED)[1][_tid]); \
+                if ((H_MODE) == 1) { \
+                    _v = v4_fwht16_lane(_v, _tid & 15) * V4_INV_SQRT16; \
+                } \
+                if (WG_ACTIVE) { \
+                    const int _gn = (WG_N0) + _tid; \
+                    if (_gn < (N_OUT)) { \
+                        (OUT_BF16)[_gn] = v4_f32_to_bf16_rne(_v * (float)(SVH)[_gn]); \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
+
+// SIMD32 in-subgroup 4-elem/lane H_128 butterfly (zero SLM, exact H_32 x H_4)
+inline void v4_fwht128_4elem_s32(float *v0, float *v1, float *v2, float *v3, const int lane32, const int stages) {
+    float a = *v0, b = *v1, c = *v2, d = *v3;
+    const float t0 = a + b, t1 = a - b, t2 = c + d, t3 = c - d;
+    a = t0 + t2; b = t1 + t3; c = t0 - t2; d = t1 - t3;
+    #pragma unroll
+    for (int s = 1; s <= 16; s <<= 1) {
+        if (s <= stages) {
+            const float pa = sub_group_shuffle_xor(a, (uint)s);
+            const float pb = sub_group_shuffle_xor(b, (uint)s);
+            const float pc = sub_group_shuffle_xor(c, (uint)s);
+            const float pd = sub_group_shuffle_xor(d, (uint)s);
+            const int hi = (lane32 & s);
+            a = hi ? (pa - a) : (a + pa);
+            b = hi ? (pb - b) : (b + pb);
+            c = hi ? (pc - c) : (c + pc);
+            d = hi ? (pd - d) : (d + pd);
+        }
+    }
+    *v0 = a; *v1 = b; *v2 = c; *v3 = d;
+}
+
+// Pre-rotate X_in once into [n_mats, K] FP32 interleaved float8 layout (* V4_FOLD3_ALPHA).
+// Grid: (K / 128, n_mats, 1), Local: (32, 1, 1) — coalesced SIMD32 vload4/vstore4 (~1.06 us)!
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(32, 1, 1)))
+__kernel void xefitq_v4_rot_x_m1(
+    __global const ushort *__restrict X_in,
+    __global const ushort *__restrict Suh0,
+    __global const ushort *__restrict Suh1,
+    __global const ushort *__restrict Suh2,
+    __global const ushort *__restrict Suh3,
+    __global float        *__restrict Out_f32,
+    const int K,
+    const int use_suh0, const int use_suh1, const int use_suh2, const int use_suh3,
+    const int h_in_mode
+) {
+    const int blk    = (int)get_group_id(0);
+    const int mat    = (int)get_group_id(1);
+    const int lane32 = (int)get_sub_group_local_id();
+    __global const ushort *Suh = (mat == 0) ? Suh0 : ((mat == 1) ? Suh1 : ((mat == 2) ? Suh2 : Suh3));
+    const int use_suh = (mat == 0) ? use_suh0 : ((mat == 1) ? use_suh1 : ((mat == 2) ? use_suh2 : use_suh3));
+    const int base = (blk << 7) + (lane32 << 2);
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    if (base + 4 <= K) {
+        const ushort4 xr = vload4(0, X_in + base);
+        if (h_in_mode < 0) {
+            v0 = (float)as_half(xr.s0);
+            v1 = (float)as_half(xr.s1);
+            v2 = (float)as_half(xr.s2);
+            v3 = (float)as_half(xr.s3);
+        } else {
+            v0 = v4_bf16_to_f32(xr.s0);
+            v1 = v4_bf16_to_f32(xr.s1);
+            v2 = v4_bf16_to_f32(xr.s2);
+            v3 = v4_bf16_to_f32(xr.s3);
+            if (use_suh == 1) {
+                const ushort4 sr = vload4(0, Suh + base);
+                v0 *= v4_bf16_to_f32(sr.s0);
+                v1 *= v4_bf16_to_f32(sr.s1);
+                v2 *= v4_bf16_to_f32(sr.s2);
+                v3 *= v4_bf16_to_f32(sr.s3);
+            } else if (use_suh == 2) {
+                const ushort4 sr = vload4(0, Suh + base);
+                v0 *= (float)as_half(sr.s0);
+                v1 *= (float)as_half(sr.s1);
+                v2 *= (float)as_half(sr.s2);
+                v3 *= (float)as_half(sr.s3);
+            }
+        }
+    } else {
+        float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = base + i;
+            if (idx < K) {
+                if (h_in_mode < 0) {
+                    tmp[i] = (float)as_half(X_in[idx]);
+                } else {
+                    float xv = v4_bf16_to_f32(X_in[idx]);
+                    if (use_suh == 1)      xv *= v4_bf16_to_f32(Suh[idx]);
+                    else if (use_suh == 2) xv *= (float)as_half(Suh[idx]);
+                    tmp[i] = xv;
+                }
+            }
+        }
+        v0 = tmp[0]; v1 = tmp[1]; v2 = tmp[2]; v3 = tmp[3];
+    }
+    if (h_in_mode == 2) {
+        v4_fwht128_4elem_s32(&v0, &v1, &v2, &v3, lane32, 16);
+        v0 *= V4_INV_SQRT128;
+        v1 *= V4_INV_SQRT128;
+        v2 *= V4_INV_SQRT128;
+        v3 *= V4_INV_SQRT128;
+    } else if (h_in_mode == 1) {
+        v4_fwht128_4elem_s32(&v0, &v1, &v2, &v3, lane32, 2);
+        v0 *= V4_INV_SQRT16;
+        v1 *= V4_INV_SQRT16;
+        v2 *= V4_INV_SQRT16;
+        v3 *= V4_INV_SQRT16;
+    }
+    // Pack as half2 uint before XOR-2 shuffle: guarantees exact IEEE FP16 round-trip matching
+    // v4_rot_block128_to_u16x8 (IGC cannot fold across uint pack/shuffle) AND halves shuffle cost!
+    const uint p01 = as_uint((half2)(convert_half_rte(v0), convert_half_rte(v1)));
+    const uint p23 = as_uint((half2)(convert_half_rte(v2), convert_half_rte(v3)));
+    const int is_hi = (lane32 & 2);
+    const uint send_p = is_hi ? p01 : p23;
+    const uint recv_p = sub_group_shuffle_xor(send_p, 2u);
+    const half2 lo2 = as_half2(is_hi ? recv_p : p01);
+    const half2 hi2 = as_half2(is_hi ? p23    : recv_p);
+    const float4 out4 = (float4)(
+        (float)lo2.x * V4_FOLD3_ALPHA,
+        (float)lo2.y * V4_FOLD3_ALPHA,
+        (float)hi2.x * V4_FOLD3_ALPHA,
+        (float)hi2.y * V4_FOLD3_ALPHA
+    );
+    const int t16 = lane32 >> 2;
+    const int q4  = lane32 & 3;
+    const int map_q4 = ((q4 & 1) << 1) | ((q4 >> 1) & 1);
+    __global float *dst = Out_f32 + (size_t)mat * (size_t)K + (size_t)(blk << 7) + (size_t)((t16 << 4) + (map_q4 << 2));
+    vstore4(out4, 0, dst);
+}
+
+#define V4_S32_M1_BODY(IS_K4, N_SGK, KS_WG_EXPR, XR_PTR) \
+    const int ks_wg     = (KS_WG_EXPR); \
+    const int wg_active = (wg_n0 < N && ks_wg < k_splits); \
+    const int sg      = (int)get_sub_group_id(); \
+    const int lane32  = (int)get_sub_group_local_id(); \
+    const int half_sg = lane32 >> 4; \
+    const int lane16  = lane32 & 15; \
+    const int odd     = lane16 & 1; \
+    const int sg_n    = sg & 7; \
+    const int sg_k    = sg >> 3; \
+    const int tiles_n = N >> 4; \
+    const int tiles_k = K >> 4; \
+    const int tn      = (wg_n0 >> 4) + sg_n; \
+    const uint twords = (IS_K4) ? 32u : 24u; \
+    const size_t tk_stride = (size_t)tiles_n * (size_t)twords; \
+    const size_t loff = (IS_K4) ? (size_t)(lane16 * 2) : (size_t)((lane16 >> 1) * 3 + odd); \
+    const int n_kblk  = K >> 7; \
+    const int w_start = (ks_wg * n_kblk) / k_splits; \
+    const int w_end   = ((ks_wg + 1) * n_kblk) / k_splits; \
+    const int tk0     = w_start << 3; \
+    const int tk1     = min(tiles_k, w_end << 3); \
+    const int k_step  = (N_SGK) * 2; \
+    float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f; \
+    if (wg_active && tn < tiles_n && tk0 < tk1) { \
+        const int tk_base = tk0 + sg_k * 2 + half_sg; \
+        __global const uint *tw = W_trel + ((size_t)tk_base * (size_t)tiles_n + (size_t)tn) * (size_t)twords + loff; \
+        __global const float *xp = (XR_PTR) + (tk_base << 4) + (odd << 3); \
+        const size_t w_step = (size_t)k_step * tk_stride; \
+        const int x_step    = k_step << 4; \
+        int tk = tk0 + sg_k * 2; \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (; tk + k_step < tk1; tk += 2 * k_step) { \
+            const uint2 va = vload2(0, tw); \
+            const uint2 vb = vload2(0, tw + w_step); \
+            tw += 2u * w_step; \
+            const float8 xa = V4_VLOAD8_F32(xp); \
+            const float8 xb = V4_VLOAD8_F32(xp + x_step); \
+            xp += 2 * x_step; \
+            if (IS_K4) { \
+                V4_K4_STEP_S32_F8(va, xa, half_sg, lane16, a0, b0, a1, b1); \
+                V4_K4_STEP_S32_F8(vb, xb, half_sg, lane16, a0, b0, a1, b1); \
+            } else { \
+                V4_K3_STEP_S32_F8(va, odd, xa, half_sg, lane16, a0, b0, a1, b1); \
+                V4_K3_STEP_S32_F8(vb, odd, xb, half_sg, lane16, a0, b0, a1, b1); \
+            } \
+        } \
+        if (tk < tk1) { \
+            const uint2 va = vload2(0, tw); \
+            const float8 xa = V4_VLOAD8_F32(xp); \
+            if (IS_K4) { V4_K4_STEP_S32_F8(va, xa, half_sg, lane16, a0, b0, a1, b1); } \
+            else       { V4_K3_STEP_S32_F8(va, odd, xa, half_sg, lane16, a0, b0, a1, b1); } \
+        } \
+    } \
+    V4_M1_S32_EPILOGUE_128(a0, b0, a1, b1, half_sg, lane16, odd, wg_active, wg_n0, N, n_out, sg_n, sg_k, N_SGK, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red);
+
+// Solo M=1 SIMD32 L=1024 (k=3 & k=4) and L=512 (k=4, 0-ULP reference for Quad k=4)
+#define V4_DEFINE_SOLO_S32(KNAME, IS_K4, LSIZE, N_SGK) \
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(LSIZE, 1, 1))) \
+__kernel void KNAME( \
+    __global const uint  *__restrict W_trel, \
+    __global const float *__restrict X_rot, \
+    __global const half  *__restrict Svh, \
+    __global ushort      *__restrict Out_bf16, \
+    __global float       *__restrict Partial, \
+    const int N, const int n_out, const int K, const int h_mode \
+) { \
+    __local float slm_red[N_SGK][128]; \
+    const int wg_n0    = (int)get_group_id(0) * 128; \
+    const int k_splits = (int)get_num_groups(1); \
+    V4_S32_M1_BODY(IS_K4, N_SGK, (int)get_group_id(1), X_rot) \
+}
+
+V4_DEFINE_SOLO_S32(xefitq_v4_dec_m1_s32_k3,      0, 1024, 4)
+V4_DEFINE_SOLO_S32(xefitq_v4_dec_m1_s32_k4,      1, 1024, 4)
+V4_DEFINE_SOLO_S32(xefitq_v4_dec_m1_s32_l512_k3, 0,  512, 2)
+V4_DEFINE_SOLO_S32(xefitq_v4_dec_m1_s32_l512_k4, 1,  512, 2)
+
+// Pair M=1 SIMD32 L=1024 (k=3 & k=4)
+#define V4_DEFINE_PAIR_S32(KNAME, IS_K4) \
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1))) \
+__kernel void KNAME( \
+    __global const uint  *__restrict W_a, \
+    __global const uint  *__restrict W_b, \
+    __global const float *__restrict X_rot, \
+    __global const half  *__restrict Svh_a, \
+    __global const half  *__restrict Svh_b, \
+    __global ushort      *__restrict Out_a, \
+    __global ushort      *__restrict Out_b, \
+    __global float       *__restrict Partial_a, \
+    __global float       *__restrict Partial_b, \
+    const int N_a, const int n_out_a, \
+    const int N_b, const int n_out_b, \
+    const int K, const int h_mode, \
+    const int k_splits_a, const int k_splits_b, \
+    const int xr_stride \
+) { \
+    __local float slm_red[4][128]; \
+    const int tiles_a = N_a >> 7; \
+    const int gid     = (int)get_group_id(0); \
+    const int which   = (gid < tiles_a) ? 0 : 1; \
+    __global const uint  *W_trel   = which ? W_b       : W_a; \
+    __global const half  *Svh      = which ? Svh_b     : Svh_a; \
+    __global ushort      *Out_bf16 = which ? Out_b     : Out_a; \
+    __global float       *Partial  = which ? Partial_b : Partial_a; \
+    const int N        = which ? N_b        : N_a; \
+    const int n_out    = which ? n_out_b    : n_out_a; \
+    const int wg_n0    = (which ? (gid - tiles_a) : gid) * 128; \
+    const int k_splits = which ? k_splits_b : k_splits_a; \
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride); \
+    V4_S32_M1_BODY(IS_K4, 4, (int)get_group_id(1), Xr) \
+}
+
+V4_DEFINE_PAIR_S32(xefitq_v4_pair_dec_m1_s32_k3, 0)
+V4_DEFINE_PAIR_S32(xefitq_v4_pair_dec_m1_s32_k4, 1)
+
+// Triple M=1 SIMD32 L=1024 (k=3 & k=4)
+#define V4_DEFINE_TRIPLE_S32(KNAME, IS_K4) \
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1))) \
+__kernel void KNAME( \
+    __global const uint  *__restrict W_a, \
+    __global const uint  *__restrict W_b, \
+    __global const uint  *__restrict W_c, \
+    __global const float *__restrict X_rot, \
+    __global const half  *__restrict Svh_a, \
+    __global const half  *__restrict Svh_b, \
+    __global const half  *__restrict Svh_c, \
+    __global ushort      *__restrict Out_a, \
+    __global ushort      *__restrict Out_b, \
+    __global ushort      *__restrict Out_c, \
+    __global float       *__restrict Partial_a, \
+    __global float       *__restrict Partial_b, \
+    __global float       *__restrict Partial_c, \
+    const int N_a, const int n_out_a, \
+    const int N_b, const int n_out_b, \
+    const int N_c, const int n_out_c, \
+    const int K, const int h_mode, \
+    const int k_splits_a, const int k_splits_b, const int k_splits_c, \
+    const int xr_stride \
+) { \
+    __local float slm_red[4][128]; \
+    const int tiles_a = N_a >> 7; \
+    const int tiles_b = N_b >> 7; \
+    const int gid     = (int)get_group_id(0); \
+    const int which   = (gid < tiles_a) ? 0 : ((gid < tiles_a + tiles_b) ? 1 : 2); \
+    __global const uint  *W_trel   = (which == 0) ? W_a       : ((which == 1) ? W_b       : W_c); \
+    __global const half  *Svh      = (which == 0) ? Svh_a     : ((which == 1) ? Svh_b     : Svh_c); \
+    __global ushort      *Out_bf16 = (which == 0) ? Out_a     : ((which == 1) ? Out_b     : Out_c); \
+    __global float       *Partial  = (which == 0) ? Partial_a : ((which == 1) ? Partial_b : Partial_c); \
+    const int N        = (which == 0) ? N_a        : ((which == 1) ? N_b        : N_c); \
+    const int n_out    = (which == 0) ? n_out_a    : ((which == 1) ? n_out_b    : n_out_c); \
+    const int lgid     = (which == 0) ? gid        : ((which == 1) ? (gid - tiles_a) : (gid - tiles_a - tiles_b)); \
+    const int wg_n0    = lgid * 128; \
+    const int k_splits = (which == 0) ? k_splits_a : ((which == 1) ? k_splits_b : k_splits_c); \
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride); \
+    V4_S32_M1_BODY(IS_K4, 4, (int)get_group_id(1), Xr) \
+}
+
+V4_DEFINE_TRIPLE_S32(xefitq_v4_triple_dec_m1_s32_k3, 0)
+V4_DEFINE_TRIPLE_S32(xefitq_v4_triple_dec_m1_s32_k4, 1)
+
+// Packed 4-way Quad M=1 SIMD32 (both k=3 & k=4: L=512 N_SGK=2 for wave-balanced 224-WG split-K on 32 Xe-cores)
+#define V4_DEFINE_QUAD_S32(KNAME, IS_K4, LSIZE, N_SGK) \
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(LSIZE, 1, 1))) \
+__kernel void KNAME( \
+    __global const uint  *__restrict W_a, \
+    __global const uint  *__restrict W_b, \
+    __global const uint  *__restrict W_c, \
+    __global const uint  *__restrict W_d, \
+    __global const float *__restrict X_rot, \
+    __global const half  *__restrict Svh_a, \
+    __global const half  *__restrict Svh_b, \
+    __global const half  *__restrict Svh_c, \
+    __global const half  *__restrict Svh_d, \
+    __global ushort      *__restrict Out_a, \
+    __global ushort      *__restrict Out_b, \
+    __global ushort      *__restrict Out_c, \
+    __global ushort      *__restrict Out_d, \
+    __global float       *__restrict Partial_a, \
+    __global float       *__restrict Partial_b, \
+    __global float       *__restrict Partial_c, \
+    __global float       *__restrict Partial_d, \
+    const int N_a, const int n_out_a, \
+    const int N_b, const int n_out_b, \
+    const int N_c, const int n_out_c, \
+    const int N_d, const int n_out_d, \
+    const int K, const int h_mode, \
+    const int k_splits_a, const int k_splits_b, const int k_splits_c, const int k_splits_d, \
+    const int xr_stride \
+) { \
+    __local float slm_red[N_SGK][128]; \
+    const int tiles_a = N_a >> 7; \
+    const int tiles_b = N_b >> 7; \
+    const int tiles_c = N_c >> 7; \
+    const int tiles_d = N_d >> 7; \
+    const int w_a = tiles_a * k_splits_a; \
+    const int w_b = tiles_b * k_splits_b; \
+    const int w_c = tiles_c * k_splits_c; \
+    const int wg  = (int)get_group_id(0); \
+    const int which = (wg < w_a) ? 0 : ((wg < w_a + w_b) ? 1 : ((wg < w_a + w_b + w_c) ? 2 : 3)); \
+    const int loc   = (which == 0) ? wg : ((which == 1) ? (wg - w_a) : ((which == 2) ? (wg - w_a - w_b) : (wg - w_a - w_b - w_c))); \
+    const int tiles_p  = (which == 0) ? tiles_a    : ((which == 1) ? tiles_b    : ((which == 2) ? tiles_c    : tiles_d)); \
+    const int k_splits = (which == 0) ? k_splits_a : ((which == 1) ? k_splits_b : ((which == 2) ? k_splits_c : k_splits_d)); \
+    const int ks_wg_p  = loc / tiles_p; \
+    const int local_gid = loc - ks_wg_p * tiles_p; \
+    __global const uint  *W_trel   = (which == 0) ? W_a       : ((which == 1) ? W_b       : ((which == 2) ? W_c       : W_d)); \
+    __global const half  *Svh      = (which == 0) ? Svh_a     : ((which == 1) ? Svh_b     : ((which == 2) ? Svh_c     : Svh_d)); \
+    __global ushort      *Out_bf16 = (which == 0) ? Out_a     : ((which == 1) ? Out_b     : ((which == 2) ? Out_c     : Out_d)); \
+    __global float       *Partial  = (which == 0) ? Partial_a : ((which == 1) ? Partial_b : ((which == 2) ? Partial_c : Partial_d)); \
+    const int N       = (which == 0) ? N_a     : ((which == 1) ? N_b     : ((which == 2) ? N_c     : N_d)); \
+    const int n_out   = (which == 0) ? n_out_a : ((which == 1) ? n_out_b : ((which == 2) ? n_out_c : n_out_d)); \
+    const int wg_n0   = local_gid * 128; \
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride); \
+    V4_S32_M1_BODY(IS_K4, N_SGK, ks_wg_p, Xr) \
+}
+
+V4_DEFINE_QUAD_S32(xefitq_v4_quad_dec_m1_s32_k3, 0, 512, 2)
+V4_DEFINE_QUAD_S32(xefitq_v4_quad_dec_m1_s32_k4, 1, 512, 2)
+
+// ===========================================================================
 // (8) Fused RMSNorm + suh + H_16 (+ Optional Zero-Clamp 0x4B400000 A8 Quant)
 //     1 WG per token row, Local = 128 (8 SGs x 16 lanes).
 //     suh_mode: 0 = none, 1 = bit-1 packed uint8 (+1/-1), 2 = fp16_sq half[K]

@@ -355,7 +355,7 @@ TARGETS = [
     # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_decode", "xefitq_v4_decode.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     58, True, None),
+     69, True, None),
     # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 + exact FP16 fallback + 1/8 bpw Bresenham strips)
     # (kernels/xefitq_v4_prefill.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_prefill", "xefitq_v4_prefill.cl",

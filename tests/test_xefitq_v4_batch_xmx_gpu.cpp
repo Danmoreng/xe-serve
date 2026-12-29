@@ -888,10 +888,15 @@ static bool test_muse_rocket_c_parity(L0Runtime& l0, const XeFitqV4Kernels& kern
         }
     }
 
-    // 5f. M=1 Pair decode (xefitq_v4_pair_dec_m1_k4/k3) vs Solo 0-ULP parity on Muse Q+Gate shapes
+    // 5f. M=1 Wave 8B SIMD32 Pair/Quad + Legacy Pair 0-ULP parity on Muse shapes
     {
-        ze_kernel_handle_t k_pair_k4 = l0.get_kernel(kern.mod_decode, "xefitq_v4_pair_dec_m1_k4");
-        ze_kernel_handle_t k_pair_k3 = l0.get_kernel(kern.mod_decode, "xefitq_v4_pair_dec_m1_k3");
+        ze_kernel_handle_t k_pair_k4     = l0.get_kernel(kern.mod_decode, "xefitq_v4_pair_dec_m1_k4");
+        ze_kernel_handle_t k_pair_k3     = l0.get_kernel(kern.mod_decode, "xefitq_v4_pair_dec_m1_k3");
+        ze_kernel_handle_t k_pair_s32_k4 = l0.get_kernel(kern.mod_decode, "xefitq_v4_pair_dec_m1_s32_k4");
+        ze_kernel_handle_t k_pair_s32_k3 = l0.get_kernel(kern.mod_decode, "xefitq_v4_pair_dec_m1_s32_k3");
+        ze_kernel_handle_t k_quad_s32_k4 = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_s32_k4");
+        ze_kernel_handle_t k_quad_s32_k3 = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_s32_k3");
+        ze_kernel_handle_t k_quad_epi    = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
         const int K = 6656, Na = 512, Nb = 512;
         const size_t strip_cap = 16ULL << 20;
         std::vector<uint16_t> h_x(K), h_suh_a(K), h_suh_b(K), h_svh_a(Na), h_svh_b(Nb);
@@ -909,6 +914,8 @@ static bool test_muse_rocket_c_parity(L0Runtime& l0, const XeFitqV4Kernels& kern
         void* d_ob_ref = l0.alloc_device(static_cast<size_t>(Nb) * 2);
         void* d_oa_new = l0.alloc_device(static_cast<size_t>(Na) * 2);
         void* d_ob_new = l0.alloc_device(static_cast<size_t>(Nb) * 2);
+        void* d_oa_leg = l0.alloc_device(static_cast<size_t>(Na) * 2);
+        void* d_ob_leg = l0.alloc_device(static_cast<size_t>(Nb) * 2);
         void* d_strip = l0.alloc_device(strip_cap);
         l0.h2d(d_x, h_x.data(), h_x.size() * 2);
         l0.h2d(d_suha, h_suh_a.data(), h_suh_a.size() * 2);
@@ -939,16 +946,22 @@ static bool test_muse_rocket_c_parity(L0Runtime& l0, const XeFitqV4Kernels& kern
             };
             auto wA = mk(Na, d_wa, d_suha, d_svha);
             auto wB = mk(Nb, d_wb, d_suhb, d_svhb);
-            xefitq_v4_launch_decode_m1_fused(l0, kern, wA, d_x, d_suha, 1, d_oa_ref, d_strip, strip_cap);
-            xefitq_v4_launch_decode_m1_fused(l0, kern, wB, d_x, d_suhb, 1, d_ob_ref, d_strip, strip_cap);
             const int ks_a = xefitq_v4_choose_m1_ksplits(kern, wA, Na, K, d_strip, strip_cap);
             const int ks_b = xefitq_v4_choose_m1_ksplits(kern, wB, Nb, K, d_strip, strip_cap);
             float* pa = (ks_a > 1) ? static_cast<float*>(d_strip) : nullptr;
-            float* pb = (ks_b > 1) ? (static_cast<float*>(d_strip) + (ks_a > 1 ? static_cast<size_t>(Na) * ks_a : 0)) : nullptr;
-            ze_kernel_handle_t pk = (n16 == 64u) ? k_pair_k4 : k_pair_k3;
-            l0.launch(pk, static_cast<uint32_t>((Na + Nb) >> 7), static_cast<uint32_t>(std::max(ks_a, ks_b)), 1u, 512u, 1u, 1u,
-                      d_wa, d_wb, d_x, d_suha, d_suhb, d_svha, d_svhb, d_oa_new, d_ob_new, pa, pb,
-                      Na, Na, Nb, Nb, K, 1, 1, 2, 2, ks_a, ks_b);
+            const size_t off_b = (ks_a > 1) ? static_cast<size_t>(Na) * ks_a : 0;
+            float* pb = (ks_b > 1) ? (static_cast<float*>(d_strip) + off_b) : nullptr;
+            const size_t part_bytes = (off_b + ((ks_b > 1) ? static_cast<size_t>(Nb) * ks_b : 0)) * sizeof(float);
+            float* xrot = reinterpret_cast<float*>(static_cast<char*>(d_strip) + ((part_bytes + 255u) & ~size_t(255u)));
+
+            // 5f-1: Wave 8B s32 Pair (split Suh, xr_stride=K) vs Solo s32 (xefitq_v4_launch_decode_m1_fused) -> ndiff=0
+            xefitq_v4_launch_decode_m1_fused(l0, kern, wA, d_x, d_suha, 1, d_oa_ref, d_strip, strip_cap);
+            xefitq_v4_launch_decode_m1_fused(l0, kern, wB, d_x, d_suhb, 2, d_ob_ref, d_strip, strip_cap);
+            xefitq_v4_launch_rot_x_m1(l0, kern, d_x, d_suha, d_suhb, d_suha, d_suha, xrot, K, 2, 1, 2, 1, 1, 2);
+            ze_kernel_handle_t pk_s32 = (n16 == 64u) ? k_pair_s32_k4 : k_pair_s32_k3;
+            l0.launch(pk_s32, static_cast<uint32_t>((Na + Nb) >> 7), static_cast<uint32_t>(std::max(ks_a, ks_b)), 1u, 1024u, 1u, 1u,
+                      d_wa, d_wb, xrot, d_svha, d_svhb, d_oa_new, d_ob_new, pa, pb,
+                      Na, Na, Nb, Nb, K, 2, ks_a, ks_b, K);
             if (ks_a > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Na, 128), 1u, 1u, 128u, 1u, 1u, pa, d_svha, d_oa_new, Na, Na, ks_a, 2);
             if (ks_b > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nb, 128), 1u, 1u, 128u, 1u, 1u, pb, d_svhb, d_ob_new, Nb, Nb, ks_b, 2);
             l0.sync();
@@ -960,20 +973,89 @@ static bool test_muse_rocket_c_parity(L0Runtime& l0, const XeFitqV4Kernels& kern
             for (int i = 0; i < Na; ++i) if (ra[i] != na[i]) ++nd;
             for (int i = 0; i < Nb; ++i) if (rb[i] != nb[i]) ++nd;
             ++checks;
-            if (nd != 0) {
-                std::fprintf(stderr, "FAIL 5f M=1 pair_dec_m1_k%u vs solo: ndiff=%zu\n", n16 >> 4, nd);
+            if (nd != 0) std::fprintf(stderr, "FAIL 5f-1 M=1 pair_dec_m1_s32_k%u vs solo_s32: ndiff=%zu\n", n16 >> 4, nd);
+            else ++ok;
+
+            // 5f-2: Legacy L=512 Pair vs Legacy Solo (xefitq_v4_launch_decode_m1_core) -> ndiff=0, AND s32 vs Legacy <= 1 BF16 ULP
+            xefitq_v4_launch_decode_m1_core(l0, kern, wA, d_x, d_suha, 1, 2, d_oa_leg, d_strip, ks_a);
+            xefitq_v4_launch_decode_m1_core(l0, kern, wB, d_x, d_suhb, 2, 2, d_ob_leg, d_strip, ks_b);
+            ze_kernel_handle_t pk = (n16 == 64u) ? k_pair_k4 : k_pair_k3;
+            l0.launch(pk, static_cast<uint32_t>((Na + Nb) >> 7), static_cast<uint32_t>(std::max(ks_a, ks_b)), 1u, 512u, 1u, 1u,
+                      d_wa, d_wb, d_x, d_suha, d_suhb, d_svha, d_svhb, d_oa_new, d_ob_new, pa, pb,
+                      Na, Na, Nb, Nb, K, 1, 2, 2, 2, ks_a, ks_b);
+            if (ks_a > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Na, 128), 1u, 1u, 128u, 1u, 1u, pa, d_svha, d_oa_new, Na, Na, ks_a, 2);
+            if (ks_b > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nb, 128), 1u, 1u, 128u, 1u, 1u, pb, d_svhb, d_ob_new, Nb, Nb, ks_b, 2);
+            l0.sync();
+            std::vector<uint16_t> la(Na), lb(Nb);
+            l0.d2h(la.data(), d_oa_leg, Na * 2); l0.d2h(lb.data(), d_ob_leg, Nb * 2);
+            l0.d2h(na.data(), d_oa_new, Na * 2); l0.d2h(nb.data(), d_ob_new, Nb * 2);
+            l0.sync();
+            size_t nd_leg = 0;
+            int max_ulp_s32 = 0;
+            for (int i = 0; i < Na; ++i) {
+                if (la[i] != na[i]) ++nd_leg;
+                if (la[i] != ra[i]) max_ulp_s32 = std::max(max_ulp_s32, std::abs(int(la[i]) - int(ra[i])));
+            }
+            for (int i = 0; i < Nb; ++i) {
+                if (lb[i] != nb[i]) ++nd_leg;
+                if (lb[i] != rb[i]) max_ulp_s32 = std::max(max_ulp_s32, std::abs(int(lb[i]) - int(rb[i])));
+            }
+            ++checks;
+            if (nd_leg != 0 || max_ulp_s32 > 1) {
+                std::fprintf(stderr, "FAIL 5f-2 M=1 legacy pair_k%u ndiff=%zu, s32-vs-legacy max_ulp=%d\n", n16 >> 4, nd_leg, max_ulp_s32);
             } else {
                 ++ok;
             }
+
+            // 5f-3: Wave 8B s32 Quad (L=512 ks=3,3,4,4 for both k=4 & k=3) vs Solo s32 L=512 -> ndiff=0
+            const int qks_a = 3, qks_b = 3, qks_c = 4, qks_d = 4;
+            float* qpa = static_cast<float*>(d_strip);
+            float* qpb = qpa + static_cast<size_t>(Na) * qks_a;
+            float* qpc = qpb + static_cast<size_t>(Nb) * qks_b;
+            float* qpd = qpc + static_cast<size_t>(Na) * qks_c;
+            const size_t qpart_bytes = (static_cast<size_t>(Na) * (qks_a + qks_c) + static_cast<size_t>(Nb) * (qks_b + qks_d)) * sizeof(float);
+            float* qxrot = reinterpret_cast<float*>(static_cast<char*>(d_strip) + ((qpart_bytes + 255u) & ~size_t(255u)));
+            xefitq_v4_launch_rot_x_m1(l0, kern, d_x, d_suha, d_suha, d_suha, d_suha, qxrot, K, 1, 1, 1, 1, 1, 2);
+            ze_kernel_handle_t solo_qref = (n16 == 64u) ? kern.k_dec_m1_s32_l512_k4 : kern.k_dec_m1_s32_l512_k3;
+            l0.launch(solo_qref, static_cast<uint32_t>(Na >> 7), static_cast<uint32_t>(qks_a), 1u, 512u, 1u, 1u, d_wa, qxrot, d_svha, d_oa_ref, qpa, Na, Na, K, 2);
+            l0.launch(kern.k_splitk_epilogue, cdiv_u32(Na, 128), 1u, 1u, 128u, 1u, 1u, qpa, d_svha, d_oa_ref, Na, Na, qks_a, 2);
+            l0.launch(solo_qref, static_cast<uint32_t>(Nb >> 7), static_cast<uint32_t>(qks_d), 1u, 512u, 1u, 1u, d_wb, qxrot, d_svhb, d_ob_ref, qpd, Nb, Nb, K, 2);
+            l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nb, 128), 1u, 1u, 128u, 1u, 1u, qpd, d_svhb, d_ob_ref, Nb, Nb, qks_d, 2);
+            const uint32_t qgx = static_cast<uint32_t>((Na >> 7) * qks_a + (Nb >> 7) * qks_b + (Na >> 7) * qks_c + (Nb >> 7) * qks_d);
+            ze_kernel_handle_t qk_s32 = (n16 == 64u) ? k_quad_s32_k4 : k_quad_s32_k3;
+            l0.launch(qk_s32, qgx, 1u, 1u, 512u, 1u, 1u,
+                      d_wa, d_wb, d_wa, d_wb, qxrot,
+                      d_svha, d_svhb, d_svha, d_svhb,
+                      d_oa_new, d_ob_leg, d_oa_leg, d_ob_new,
+                      qpa, qpb, qpc, qpd,
+                      Na, Na, Nb, Nb, Na, Na, Nb, Nb, K, 2,
+                      qks_a, qks_b, qks_c, qks_d, 0);
+            const uint32_t egx = static_cast<uint32_t>((Na >> 7) + (Nb >> 7) + (Na >> 7) + (Nb >> 7));
+            l0.launch(k_quad_epi, egx, 1u, 1u, 128u, 1u, 1u,
+                      qpa, qpb, qpc, qpd, d_svha, d_svhb, d_svha, d_svhb,
+                      d_oa_new, d_ob_leg, d_oa_leg, d_ob_new,
+                      Na, Na, qks_a, Nb, Nb, qks_b, Na, Na, qks_c, Nb, Nb, qks_d, 2);
+            l0.sync();
+            l0.d2h(ra.data(), d_oa_ref, Na * 2); l0.d2h(rb.data(), d_ob_ref, Nb * 2);
+            l0.d2h(na.data(), d_oa_new, Na * 2); l0.d2h(nb.data(), d_ob_new, Nb * 2);
+            l0.sync();
+            size_t nd_q = 0;
+            for (int i = 0; i < Na; ++i) if (ra[i] != na[i]) ++nd_q;
+            for (int i = 0; i < Nb; ++i) if (rb[i] != nb[i]) ++nd_q;
+            ++checks;
+            if (nd_q != 0) std::fprintf(stderr, "FAIL 5f-3 M=1 quad_dec_m1_s32_k%u vs solo_s32: ndiff=%zu\n", n16 >> 4, nd_q);
+            else ++ok;
+
             l0.free_device(d_wa); l0.free_device(d_wb);
         }
         l0.free_device(d_x); l0.free_device(d_suha); l0.free_device(d_suhb);
         l0.free_device(d_svha); l0.free_device(d_svhb);
         l0.free_device(d_oa_ref); l0.free_device(d_ob_ref);
-        l0.free_device(d_oa_new); l0.free_device(d_ob_new); l0.free_device(d_strip);
+        l0.free_device(d_oa_new); l0.free_device(d_ob_new);
+        l0.free_device(d_oa_leg); l0.free_device(d_ob_leg); l0.free_device(d_strip);
     }
 
-    std::printf("Muse Rocket C Parity: %d/%d PASSED (ndiff=0 on K=19968 SiLU+ActQ, M=5120/8192 hoist, A7-A11, M=1 pair)\n", ok, checks);
+    std::printf("Muse Rocket C Parity: %d/%d PASSED (ndiff=0 on K=19968 SiLU+ActQ, M=5120/8192 hoist, A7-A11, M=1 s32+legacy Pair/Quad)\n", ok, checks);
     return ok == checks;
 }
 
@@ -1311,10 +1393,12 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
         l0.free_device(d_sx); l0.free_device(d_suh); l0.free_device(d_svh); l0.free_device(d_strip); l0.free_device(d_w);
     }
 
-    // --- Strike 5a: M=1 Decode Solo vs Pair (Q,Gate)+(K,V) and (Gate,Up) at 4.0 & 3.0 bpw ---
-    std::printf("\n[Strike 5a] M=1 Decode Solo vs Pair Fusion (Pin=608 GB/s, Empirical STREAM=%.1f GB/s, cold L2 rotation)\n", stream_gbps);
-    std::printf("  %-22s %4s | %9s %9s | %7s | %8s %7s %7s\n", "Muse Pair", "bpw", "Solo us", "Pair us", "Speedup", "EffGB/s", "%608", "%STRM");
+    // --- Strike 5a: Wave 8B M=1 Pair (OLD L=512 vs NEW SIMD32 L=1024 + rot_x_m1) at 4.0 & 3.0 bpw ---
+    std::printf("\n[Strike 5a] Wave 8B M=1 Pair Decode: OLD L=512 (80adfbb9) vs NEW SIMD32 L=1024 (STREAM=%.1f GB/s, cold random weights)\n", stream_gbps);
+    std::printf("  %-22s %4s | %9s %9s | %7s | %8s %7s %7s\n", "Muse Pair", "bpw", "OLD us", "NEW us", "Speedup", "EffGB/s", "%608", "%STRM");
     {
+        ze_kernel_handle_t k_pair_s32_k4 = l0.get_kernel(kern.mod_decode, "xefitq_v4_pair_dec_m1_s32_k4");
+        ze_kernel_handle_t k_pair_s32_k3 = l0.get_kernel(kern.mod_decode, "xefitq_v4_pair_dec_m1_s32_k3");
         struct PairCase { const char* name; int K; int Na; int Nb; };
         const std::vector<PairCase> pcs = {
             {"Q+Gate (6656->4096x2)", 6656, 4096, 4096},
@@ -1329,6 +1413,21 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
         void* d_ob = l0.alloc_device(19968 * 2);
         const size_t strip_cap = 40ULL << 20;
         void* d_strip = l0.alloc_device(strip_cap);
+        fill_dev_bf16(d_x, 6656); fill_dev_bf16(d_suh, 6656); fill_dev_bf16(d_svh, 19968);
+        std::vector<uint32_t> h_rand(1024 * 1024);
+        uint32_t rstate = 0x13579BDFu;
+        for (size_t i = 0; i < h_rand.size(); ++i) {
+            rstate ^= rstate << 13; rstate ^= rstate >> 17; rstate ^= rstate << 5;
+            h_rand[i] = rstate;
+        }
+        auto fill_dev_rand = [&](void* dst, size_t n_bytes) {
+            size_t done = 0;
+            while (done < n_bytes) {
+                size_t chunk = std::min(h_rand.size() * 4u, n_bytes - done);
+                l0.h2d(static_cast<uint8_t*>(dst) + done, h_rand.data(), chunk);
+                done += chunk;
+            }
+        };
         for (const auto& pc : pcs) {
             for (uint32_t n16 : {64u, 48u}) {
                 const size_t ba = (static_cast<size_t>(pc.Na) * pc.K / 256u) * n16 * 2u;
@@ -1339,7 +1438,10 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
                 for (int c = 0; c < n_copies; ++c) {
                     wa[c] = l0.alloc_device(ba);
                     wb[c] = l0.alloc_device(bb);
+                    fill_dev_rand(wa[c], ba);
+                    fill_dev_rand(wb[c], bb);
                 }
+                l0.sync();
                 auto make_w = [&](int N, void* d_p) {
                     XeFitqV4Linear w{};
                     w.hdr.magic = kKroqMagicKrq1; w.hdr.wire_ver_raw = kKroqWireVer1; w.hdr.wire_ver_u32 = kXeFitqV4WireVer41;
@@ -1353,14 +1455,7 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
                     return w;
                 };
                 int ci = 0;
-                auto run_solo = [&]() {
-                    int idx = ci++ % n_copies;
-                    auto wA = make_w(pc.Na, wa[idx]);
-                    auto wB = make_w(pc.Nb, wb[idx]);
-                    xefitq_v4_launch_decode_m1_fused(l0, kern, wA, d_x, d_suh, 1, d_oa, d_strip, strip_cap);
-                    xefitq_v4_launch_decode_m1_fused(l0, kern, wB, d_x, d_suh, 1, d_ob, d_strip, strip_cap);
-                };
-                auto run_pair = [&]() {
+                auto run_old = [&]() {
                     int idx = ci++ % n_copies;
                     auto wA = make_w(pc.Na, wa[idx]);
                     auto wB = make_w(pc.Nb, wb[idx]);
@@ -1375,7 +1470,26 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
                     if (ks_a > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(pc.Na, 128), 1u, 1u, 128u, 1u, 1u, pa, d_svh, d_oa, pc.Na, pc.Na, ks_a, 2);
                     if (ks_b > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(pc.Nb, 128), 1u, 1u, 128u, 1u, 1u, pb, d_svh, d_ob, pc.Nb, pc.Nb, ks_b, 2);
                 };
-                auto [ta, tb] = abba(run_solo, run_pair, 5);
+                auto run_new = [&]() {
+                    int idx = ci++ % n_copies;
+                    auto wA = make_w(pc.Na, wa[idx]);
+                    auto wB = make_w(pc.Nb, wb[idx]);
+                    const int ks_a = xefitq_v4_choose_m1_ksplits(kern, wA, pc.Na, pc.K, d_strip, strip_cap);
+                    const int ks_b = xefitq_v4_choose_m1_ksplits(kern, wB, pc.Nb, pc.K, d_strip, strip_cap);
+                    float* pa = (ks_a > 1) ? static_cast<float*>(d_strip) : nullptr;
+                    const size_t off_b = (ks_a > 1) ? static_cast<size_t>(pc.Na) * ks_a : 0;
+                    float* pb = (ks_b > 1) ? (static_cast<float*>(d_strip) + off_b) : nullptr;
+                    const size_t part_bytes = (off_b + ((ks_b > 1) ? static_cast<size_t>(pc.Nb) * ks_b : 0)) * sizeof(float);
+                    float* xrot = reinterpret_cast<float*>(static_cast<char*>(d_strip) + ((part_bytes + 255u) & ~size_t(255u)));
+                    xefitq_v4_launch_rot_x_m1(l0, kern, d_x, d_suh, d_suh, d_suh, d_suh, xrot, pc.K, 1, 1, 1, 1, 1, 2);
+                    ze_kernel_handle_t pk = (n16 == 64u) ? k_pair_s32_k4 : k_pair_s32_k3;
+                    l0.launch(pk, static_cast<uint32_t>((pc.Na + pc.Nb) >> 7), static_cast<uint32_t>(std::max(ks_a, ks_b)), 1u, 1024u, 1u, 1u,
+                              wa[idx], wb[idx], xrot, d_svh, d_svh, d_oa, d_ob, pa, pb,
+                              pc.Na, pc.Na, pc.Nb, pc.Nb, pc.K, 2, ks_a, ks_b, 0);
+                    if (ks_a > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(pc.Na, 128), 1u, 1u, 128u, 1u, 1u, pa, d_svh, d_oa, pc.Na, pc.Na, ks_a, 2);
+                    if (ks_b > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(pc.Nb, 128), 1u, 1u, 128u, 1u, 1u, pb, d_svh, d_ob, pc.Nb, pc.Nb, ks_b, 2);
+                };
+                auto [ta, tb] = abba(run_old, run_new, 5);
                 const double gbps = (static_cast<double>(tot) / 1e9) / (tb * 1e-6);
                 const double pct_s = (stream_gbps > 0.0) ? (100.0 * gbps / stream_gbps) : 0.0;
                 std::printf("  %-22s %3.1f  | %9.1f %9.1f | %6.2fx | %7.1f %6.1f%% %6.1f%%\n",
@@ -1387,14 +1501,16 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
         l0.free_device(d_oa); l0.free_device(d_ob); l0.free_device(d_strip);
     }
 
-    // --- Step 3: M=1 Packed Quad Q+Gate+K+V (6656 -> 4096+4096+512+512) 0-ULP Parity + AB/BA ---
-    std::printf("\n[Step 3] M=1 Quad Q+Gate+K+V (6656->4096+4096+512+512): 2xPair+4xEpi vs 1xQuad(192WG)+1xQuadEpi\n");
-    std::printf("  %-22s %4s | %9s %9s | %7s | %7s %7s %7s | %s\n",
-                "Muse Quad", "bpw", "2Pair us", "Quad us", "Speedup", "EffGB/s", "%608", "%STRM", "Parity");
+    // --- Step 3: Wave 8B M=1 Quad Q+Gate+K+V (6656 -> 4096+4096+512+512) 0-ULP Parity + AB/BA ---
+    std::printf("\n[Step 3] Wave 8B M=1 Quad Q+Gate+K+V (6656->4096+4096+512+512): OLD L512(192WG+epi) vs NEW SIMD32\n");
+    std::printf("  %-24s %4s | %9s %9s | %7s | %7s %7s %7s | %s\n",
+                "Muse Quad", "bpw", "OLD us", "NEW us", "Speedup", "EffGB/s", "%608", "%STRM", "Parity");
     {
-        ze_kernel_handle_t k_quad_k4 = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_k4");
-        ze_kernel_handle_t k_quad_k3 = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_k3");
-        ze_kernel_handle_t k_quad_epi = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
+        ze_kernel_handle_t k_quad_k4     = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_k4");
+        ze_kernel_handle_t k_quad_k3     = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_k3");
+        ze_kernel_handle_t k_quad_s32_k4 = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_s32_k4");
+        ze_kernel_handle_t k_quad_s32_k3 = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_s32_k3");
+        ze_kernel_handle_t k_quad_epi    = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
         const int K = 6656, Nq = 4096, Ng = 4096, Nk = 512, Nv = 512;
         const size_t strip_cap = 16ULL << 20;
         void* d_x   = l0.alloc_device(K * 2);
@@ -1408,6 +1524,7 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
         fill_dev_bf16(d_x, K); fill_dev_bf16(d_suh, K); fill_dev_bf16(d_svh, Nq);
         l0.sync();
         for (uint32_t n16 : {64u, 48u}) {
+            const bool is_k4 = (n16 == 64u);
             const size_t bq = (static_cast<size_t>(Nq) * K / 256u) * n16 * 2u;
             const size_t bg = (static_cast<size_t>(Ng) * K / 256u) * n16 * 2u;
             const size_t bk = (static_cast<size_t>(Nk) * K / 256u) * n16 * 2u;
@@ -1415,17 +1532,16 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
             const size_t tot = bq + bg + bk + bv;
             const int n_copies = std::max(2, static_cast<int>((40ULL << 20) / std::max<size_t>(tot, 1) + 2));
             std::vector<void*> wq(n_copies), wg(n_copies), wk(n_copies), wv(n_copies);
+            std::vector<uint32_t> hpat(bq / 4u);
+            for (size_t i = 0; i < hpat.size(); ++i) hpat[i] = static_cast<uint32_t>(0x9E3779B9u * (i + 1u) ^ (n16 * 131u));
             for (int c = 0; c < n_copies; ++c) {
                 wq[c] = l0.alloc_device(bq); wg[c] = l0.alloc_device(bg);
                 wk[c] = l0.alloc_device(bk); wv[c] = l0.alloc_device(bv);
+                l0.h2d(wq[c], hpat.data(), bq);
+                l0.h2d(wg[c], hpat.data(), bg);
+                l0.h2d(wk[c], hpat.data(), bk);
+                l0.h2d(wv[c], hpat.data(), bv);
             }
-            // Populate copy 0 with deterministic non-zero pattern for 0-ULP parity verification
-            std::vector<uint32_t> hpat(bq / 4u);
-            for (size_t i = 0; i < hpat.size(); ++i) hpat[i] = static_cast<uint32_t>(0x9E3779B9u * (i + 1u) ^ (n16 * 131u));
-            l0.h2d(wq[0], hpat.data(), bq);
-            l0.h2d(wg[0], hpat.data(), bg);
-            l0.h2d(wk[0], hpat.data(), bk);
-            l0.h2d(wv[0], hpat.data(), bv);
             l0.sync();
             auto make_w = [&](int N, void* d_p) {
                 XeFitqV4Linear w{};
@@ -1440,39 +1556,81 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
                 return w;
             };
             auto wQ0 = make_w(Nq, wq[0]), wG0 = make_w(Ng, wg[0]), wK0 = make_w(Nk, wk[0]), wV0 = make_w(Nv, wv[0]);
-            const int ks_q = xefitq_v4_choose_m1_ksplits(kern, wQ0, Nq, K, d_strip, strip_cap);
-            const int ks_g = xefitq_v4_choose_m1_ksplits(kern, wG0, Ng, K, d_strip, strip_cap);
-            const int ks_k = xefitq_v4_choose_m1_ksplits(kern, wK0, Nk, K, d_strip, strip_cap);
-            const int ks_v = xefitq_v4_choose_m1_ksplits(kern, wV0, Nv, K, d_strip, strip_cap);
-            // 0-ULP parity check: Solo vs Quad on copy 0
-            xefitq_v4_launch_decode_m1_fused(l0, kern, wQ0, d_x, d_suh, 1, d_oq0, d_strip, strip_cap);
-            xefitq_v4_launch_decode_m1_fused(l0, kern, wG0, d_x, d_suh, 1, d_og0, d_strip, strip_cap);
-            xefitq_v4_launch_decode_m1_fused(l0, kern, wK0, d_x, d_suh, 1, d_ok0, d_strip, strip_cap);
-            xefitq_v4_launch_decode_m1_fused(l0, kern, wV0, d_x, d_suh, 1, d_ov0, d_strip, strip_cap);
-            auto launch_quad = [&](int idx, void* oq, void* og, void* ok, void* ov) {
+            const int old_ks_q = xefitq_v4_choose_m1_ksplits(kern, wQ0, Nq, K, d_strip, strip_cap);
+            const int old_ks_g = xefitq_v4_choose_m1_ksplits(kern, wG0, Ng, K, d_strip, strip_cap);
+            const int old_ks_k = xefitq_v4_choose_m1_ksplits(kern, wK0, Nk, K, d_strip, strip_cap);
+            const int old_ks_v = xefitq_v4_choose_m1_ksplits(kern, wV0, Nv, K, d_strip, strip_cap);
+            const int new_ks_q = (kern.xe_cores >= 32) ? 3 : 2;
+            const int new_ks_g = (kern.xe_cores >= 32) ? 3 : 2;
+            const int new_ks_k = 4;
+            const int new_ks_v = 4;
+
+            auto launch_quad_old = [&](int idx, void* oq, void* og, void* ok, void* ov) {
                 float* base = static_cast<float*>(d_strip);
                 size_t off = 0;
-                float* pq = (ks_q > 1) ? (base + off) : nullptr; if (ks_q > 1) off += static_cast<size_t>(Nq) * ks_q;
-                float* pg = (ks_g > 1) ? (base + off) : nullptr; if (ks_g > 1) off += static_cast<size_t>(Ng) * ks_g;
-                float* pk = (ks_k > 1) ? (base + off) : nullptr; if (ks_k > 1) off += static_cast<size_t>(Nk) * ks_k;
-                float* pv = (ks_v > 1) ? (base + off) : nullptr;
-                const uint32_t gx = static_cast<uint32_t>((Nq >> 7) * ks_q + (Ng >> 7) * ks_g + (Nk >> 7) * ks_k + (Nv >> 7) * ks_v);
-                ze_kernel_handle_t qk = (n16 == 64u) ? k_quad_k4 : k_quad_k3;
+                float* pq = (old_ks_q > 1) ? (base + off) : nullptr; if (old_ks_q > 1) off += static_cast<size_t>(Nq) * old_ks_q;
+                float* pg = (old_ks_g > 1) ? (base + off) : nullptr; if (old_ks_g > 1) off += static_cast<size_t>(Ng) * old_ks_g;
+                float* pk = (old_ks_k > 1) ? (base + off) : nullptr; if (old_ks_k > 1) off += static_cast<size_t>(Nk) * old_ks_k;
+                float* pv = (old_ks_v > 1) ? (base + off) : nullptr;
+                const uint32_t gx = static_cast<uint32_t>((Nq >> 7) * old_ks_q + (Ng >> 7) * old_ks_g + (Nk >> 7) * old_ks_k + (Nv >> 7) * old_ks_v);
+                ze_kernel_handle_t qk = is_k4 ? k_quad_k4 : k_quad_k3;
                 l0.launch(qk, gx, 1u, 1u, 512u, 1u, 1u,
                           wq[idx], wg[idx], wk[idx], wv[idx], d_x,
                           d_suh, d_suh, d_suh, d_suh, d_svh, d_svh, d_svh, d_svh,
                           oq, og, ok, ov, pq, pg, pk, pv,
                           Nq, Nq, Ng, Ng, Nk, Nk, Nv, Nv, K,
-                          1, 1, 1, 1, 2, 2, ks_q, ks_g, ks_k, ks_v);
-                if (ks_q > 1 || ks_g > 1 || ks_k > 1 || ks_v > 1) {
-                    const uint32_t egx = static_cast<uint32_t>((ks_q > 1 ? (Nq >> 7) : 0) + (ks_g > 1 ? (Ng >> 7) : 0) +
-                                                               (ks_k > 1 ? (Nk >> 7) : 0) + (ks_v > 1 ? (Nv >> 7) : 0));
+                          1, 1, 1, 1, 2, 2, old_ks_q, old_ks_g, old_ks_k, old_ks_v);
+                if (old_ks_q > 1 || old_ks_g > 1 || old_ks_k > 1 || old_ks_v > 1) {
+                    const uint32_t egx = static_cast<uint32_t>((old_ks_q > 1 ? (Nq >> 7) : 0) + (old_ks_g > 1 ? (Ng >> 7) : 0) +
+                                                               (old_ks_k > 1 ? (Nk >> 7) : 0) + (old_ks_v > 1 ? (Nv >> 7) : 0));
                     l0.launch(k_quad_epi, egx, 1u, 1u, 128u, 1u, 1u,
                               pq, pg, pk, pv, d_svh, d_svh, d_svh, d_svh, oq, og, ok, ov,
-                              Nq, Nq, ks_q, Ng, Ng, ks_g, Nk, Nk, ks_k, Nv, Nv, ks_v, 2);
+                              Nq, Nq, old_ks_q, Ng, Ng, old_ks_g, Nk, Nk, old_ks_k, Nv, Nv, old_ks_v, 2);
                 }
             };
-            launch_quad(0, d_oq1, d_og1, d_ok1, d_ov1);
+            auto launch_quad_new = [&](int idx, void* oq, void* og, void* ok, void* ov) {
+                float* base = static_cast<float*>(d_strip);
+                size_t off = 0;
+                float* pq = (new_ks_q > 1) ? (base + off) : nullptr; if (new_ks_q > 1) off += static_cast<size_t>(Nq) * new_ks_q;
+                float* pg = (new_ks_g > 1) ? (base + off) : nullptr; if (new_ks_g > 1) off += static_cast<size_t>(Ng) * new_ks_g;
+                float* pk = (new_ks_k > 1) ? (base + off) : nullptr; if (new_ks_k > 1) off += static_cast<size_t>(Nk) * new_ks_k;
+                float* pv = (new_ks_v > 1) ? (base + off) : nullptr; if (new_ks_v > 1) off += static_cast<size_t>(Nv) * new_ks_v;
+                float* xrot = reinterpret_cast<float*>(static_cast<char*>(d_strip) + (((off * sizeof(float)) + 255u) & ~size_t(255u)));
+                xefitq_v4_launch_rot_x_m1(l0, kern, d_x, d_suh, d_suh, d_suh, d_suh, xrot, K, 1, 1, 1, 1, 1, 2);
+                const uint32_t gx = static_cast<uint32_t>((Nq >> 7) * new_ks_q + (Ng >> 7) * new_ks_g + (Nk >> 7) * new_ks_k + (Nv >> 7) * new_ks_v);
+                ze_kernel_handle_t qk = is_k4 ? k_quad_s32_k4 : k_quad_s32_k3;
+                l0.launch(qk, gx, 1u, 1u, 512u, 1u, 1u,
+                          wq[idx], wg[idx], wk[idx], wv[idx], xrot,
+                          d_svh, d_svh, d_svh, d_svh,
+                          oq, og, ok, ov, pq, pg, pk, pv,
+                          Nq, Nq, Ng, Ng, Nk, Nk, Nv, Nv, K, 2,
+                          new_ks_q, new_ks_g, new_ks_k, new_ks_v, 0);
+                if (new_ks_q > 1 || new_ks_g > 1 || new_ks_k > 1 || new_ks_v > 1) {
+                    const uint32_t egx = static_cast<uint32_t>((new_ks_q > 1 ? (Nq >> 7) : 0) + (new_ks_g > 1 ? (Ng >> 7) : 0) +
+                                                               (new_ks_k > 1 ? (Nk >> 7) : 0) + (new_ks_v > 1 ? (Nv >> 7) : 0));
+                    l0.launch(k_quad_epi, egx, 1u, 1u, 128u, 1u, 1u,
+                              pq, pg, pk, pv, d_svh, d_svh, d_svh, d_svh, oq, og, ok, ov,
+                              Nq, Nq, new_ks_q, Ng, Ng, new_ks_g, Nk, Nk, new_ks_k, Nv, Nv, new_ks_v, 2);
+                }
+            };
+
+            // 0-ULP parity check: Solo s32 (exact matching L=512 & ks) vs Quad s32 on copy 0
+            {
+                float* xrot = reinterpret_cast<float*>(static_cast<char*>(d_strip) + (1ULL << 20));
+                xefitq_v4_launch_rot_x_m1(l0, kern, d_x, d_suh, d_suh, d_suh, d_suh, xrot, K, 1, 1, 1, 1, 1, 2);
+                ze_kernel_handle_t sk = is_k4 ? kern.k_dec_m1_s32_l512_k4 : kern.k_dec_m1_s32_l512_k3;
+                auto run_s = [&](void* wp, void* out, int N, int ks) {
+                    float* pp = (ks > 1) ? static_cast<float*>(d_strip) : nullptr;
+                    l0.launch(sk, static_cast<uint32_t>(N >> 7), static_cast<uint32_t>(ks), 1u, 512u, 1u, 1u,
+                              wp, xrot, d_svh, out, pp, N, N, K, 2);
+                    if (ks > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(N, 128), 1u, 1u, 128u, 1u, 1u, pp, d_svh, out, N, N, ks, 2);
+                };
+                run_s(wq[0], d_oq0, Nq, new_ks_q);
+                run_s(wg[0], d_og0, Ng, new_ks_g);
+                run_s(wk[0], d_ok0, Nk, new_ks_k);
+                run_s(wv[0], d_ov0, Nv, new_ks_v);
+            }
+            launch_quad_new(0, d_oq1, d_og1, d_ok1, d_ov1);
             l0.sync();
             auto count_diff = [&](void* a, void* b, int n) {
                 std::vector<uint16_t> ha(n), hb(n);
@@ -1483,38 +1641,18 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
             const int ndiff = count_diff(d_oq0, d_oq1, Nq) + count_diff(d_og0, d_og1, Ng) +
                               count_diff(d_ok0, d_ok1, Nk) + count_diff(d_ov0, d_ov1, Nv);
             if (ndiff != 0) {
-                std::fprintf(stderr, "FAIL Step 3 Quad n16=%u parity ndiff=%d\n", n16, ndiff);
+                std::fprintf(stderr, "FAIL Step 3 Quad s32 n16=%u parity ndiff=%d\n", n16, ndiff);
                 std::exit(1);
             }
             int ci = 0;
-            auto run_2pair = [&]() {
-                int idx = ci++ % n_copies;
-                float* base = static_cast<float*>(d_strip);
-                float* pa = (ks_q > 1) ? base : nullptr;
-                float* pb = (ks_g > 1) ? (base + static_cast<size_t>(Nq) * ks_q) : nullptr;
-                ze_kernel_handle_t pk = (n16 == 64u) ? k_pair_k4 : k_pair_k3;
-                l0.launch(pk, static_cast<uint32_t>((Nq + Ng) >> 7), static_cast<uint32_t>(std::max(ks_q, ks_g)), 1u, 512u, 1u, 1u,
-                          wq[idx], wg[idx], d_x, d_suh, d_suh, d_svh, d_svh, d_oq0, d_og0, pa, pb,
-                          Nq, Nq, Ng, Ng, K, 1, 1, 2, 2, ks_q, ks_g);
-                if (ks_q > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nq, 128), 1u, 1u, 128u, 1u, 1u, pa, d_svh, d_oq0, Nq, Nq, ks_q, 2);
-                if (ks_g > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Ng, 128), 1u, 1u, 128u, 1u, 1u, pb, d_svh, d_og0, Ng, Ng, ks_g, 2);
-                float* pc = (ks_k > 1) ? base : nullptr;
-                float* pd = (ks_v > 1) ? (base + static_cast<size_t>(Nk) * ks_k) : nullptr;
-                l0.launch(pk, static_cast<uint32_t>((Nk + Nv) >> 7), static_cast<uint32_t>(std::max(ks_k, ks_v)), 1u, 512u, 1u, 1u,
-                          wk[idx], wv[idx], d_x, d_suh, d_suh, d_svh, d_svh, d_ok0, d_ov0, pc, pd,
-                          Nk, Nk, Nv, Nv, K, 1, 1, 2, 2, ks_k, ks_v);
-                if (ks_k > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nk, 128), 1u, 1u, 128u, 1u, 1u, pc, d_svh, d_ok0, Nk, Nk, ks_k, 2);
-                if (ks_v > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nv, 128), 1u, 1u, 128u, 1u, 1u, pd, d_svh, d_ov0, Nv, Nv, ks_v, 2);
-            };
-            auto run_quad = [&]() {
-                int idx = ci++ % n_copies;
-                launch_quad(idx, d_oq1, d_og1, d_ok1, d_ov1);
-            };
-            auto [ta, tb] = abba(run_2pair, run_quad, 7);
+            auto run_old = [&]() { int idx = ci++ % n_copies; launch_quad_old(idx, d_oq0, d_og0, d_ok0, d_ov0); };
+            auto run_new = [&]() { int idx = ci++ % n_copies; launch_quad_new(idx, d_oq1, d_og1, d_ok1, d_ov1); };
+            auto [ta, tb] = abba(run_old, run_new, 7);
             const double gbps = (static_cast<double>(tot) / 1e9) / (tb * 1e-6);
             const double pct_s = (stream_gbps > 0.0) ? (100.0 * gbps / stream_gbps) : 0.0;
-            std::printf("  %-22s %3.1f  | %9.1f %9.1f | %6.2fx | %7.1f %6.1f%% %6.1f%% | ndiff=%d PASS\n",
-                        "Q+Gate+K+V (192 WGs)", n16 / 16.0, ta, tb, ta / tb, gbps, 100.0 * gbps / 608.0, pct_s, ndiff);
+            std::printf("  %-24s %3.1f  | %9.1f %9.1f | %6.2fx | %7.1f %6.1f%% %6.1f%% | ndiff=%d PASS\n",
+                        (kern.xe_cores >= 32) ? "Q+G+K+V (L512 224WG)" : "Q+G+K+V (L512 160WG)",
+                        n16 / 16.0, ta, tb, ta / tb, gbps, 100.0 * gbps / 608.0, pct_s, ndiff);
             for (int c = 0; c < n_copies; ++c) {
                 l0.free_device(wq[c]); l0.free_device(wg[c]); l0.free_device(wk[c]); l0.free_device(wv[c]);
             }
