@@ -33,10 +33,13 @@ struct Exl3DpKernels {
     ze_kernel_handle_t gemm_f16      = nullptr;
     // Input prep kernels (row-INT8 from exl3_dense_prefill_l2, optionally upgraded to 128-GRF twins from qwen4_exl3_decode128).
     ze_kernel_handle_t prep_i8_row           = nullptr;  // exl3_input_had128_actq_row (128-GRF) or exl3_dp_actq_i8_row
+    ze_kernel_handle_t prep_i8_row_reg       = nullptr;  // exl3_input_had128_actq_row_reg (128-GRF, 0 KiB slm_rot, K <= 4096)
+    ze_kernel_handle_t prep_gdn_i8_row       = nullptr;  // exl3_input_had128_gdn_norm_sig_actq_row (128-GRF, L2-hot GDN norm+gate+H128+actq)
     ze_kernel_handle_t prep_silu_i8_row      = nullptr;  // exl3_dp_silu_mul_actq_i8_row (256-GRF fallback)
     ze_kernel_handle_t prep_silu_i8_row_128  = nullptr;  // exl3_input_had128_silu_mul_actq_row (128-GRF + Scratch_f16)
     ze_kernel_handle_t prep_silu_i8_row_128_reg = nullptr; // exl3_input_had128_silu_mul_actq_row_reg (128-GRF, 0 Scratch_f16, K <= 20480)
-    ze_kernel_handle_t prep_silu_gu_i8_row   = nullptr;  // exl3_dp_silu_mul_actq_i8_row_gu_reg (register-cached fused [M, 2K] layout)
+    ze_kernel_handle_t prep_silu_gu_i8_row   = nullptr;  // exl3_dp_silu_mul_actq_i8_row_gu_reg (256-GRF, K <= 18432)
+    ze_kernel_handle_t prep_silu_gu_i8_row_128 = nullptr; // exl3_input_had128_silu_gu_actq_row_reg (128-GRF, Local=64, K <= 2048)
     ze_kernel_handle_t prep_f16              = nullptr;  // exl3_input_had128_bf16
     ze_kernel_handle_t prep_i8               = nullptr;  // exl3_input_had128_actq_g128
     bool row_i8_enabled = false;                         // default-ON when kernels present; rollback via XE_NO_EXL3_ROW_I8=1
@@ -176,6 +179,15 @@ inline void exl3_dp_attach_decode128_prep(L0Runtime& l0, Exl3DpKernels& k, ze_mo
         if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row")) {
             k.prep_i8_row = check0(h, "exl3_input_had128_actq_row");
         }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row_reg")) {
+            k.prep_i8_row_reg = check0(h, "exl3_input_had128_actq_row_reg");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_gdn_norm_sig_actq_row")) {
+            k.prep_gdn_i8_row = check0(h, "exl3_input_had128_gdn_norm_sig_actq_row");
+        }
+        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_gu_actq_row_reg")) {
+            k.prep_silu_gu_i8_row_128 = check0(h, "exl3_input_had128_silu_gu_actq_row_reg");
+        }
         if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row")) {
             k.prep_silu_i8_row_128 = check0(h, "exl3_input_had128_silu_mul_actq_row");
         }
@@ -205,10 +217,16 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part strip does not fit the scratch");
     }
 
+    static const bool no_actq_reg = []() {
+        const char* v = std::getenv("XE_NO_EXL3_ACTQ_REG");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
     const bool use_row_i8 = i8 && k.row_i8_enabled && (!p.prep_done || p.row_prep_done) && p.K <= 65536;
     if (p.prep_done || p.row_prep_done) {
     } else if (use_row_i8) {
-        l0.launch(k.prep_i8_row, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
+        ze_kernel_handle_t kp = (!no_actq_reg && p.K <= 4096 && k.prep_i8_row_reg != nullptr)
+            ? k.prep_i8_row_reg : k.prep_i8_row;
+        l0.launch(kp, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
     } else if (i8) {
         l0.launch(k.prep_i8, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
     } else {

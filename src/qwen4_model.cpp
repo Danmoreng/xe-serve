@@ -10310,6 +10310,24 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     ze_kernel_handle_t k_gdn_out_actq = fuse_out_i8_actq ? k_gdn_norm_had_actq8_ : k_gdn_norm_sig_fwht128_actq_;
     void* gsigns = fuse_out_actq8 ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
 
+    // Fused GDN RMSNorm + sigmoid gate + EXL3 H128 + per-row INT8 quant (runs once per GDN layer outside the
+    // sub-chunk loop: avoids +450 launches / L2 thrashing of d_wy_* while eliminating d_gdn_y_ DRAM round-trip
+    // and 30 exl3_input_had128_actq_row launches, 0-ULP bit-exact).
+    static const bool no_gdn_exl3_actq = env_flag_on("XE_NO_GDN_EXL3_ACTQ");
+    static const bool dense_auto_i8    = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
+    const bool fuse_out_exl3_actq = (!has_gdn_out_lora && !fuse_out_actq8 && !no_gdn_exl3_actq &&
+                                     lw.gdn_out_proj.is_exl3 && lw.gdn_out_proj.exl3_parts.size() == 1 &&
+                                     cfg_.gdn_v_head_dim == 128 && Hv <= 32 &&
+                                     (Hv * 128) == lw.gdn_out_proj.K && M > kMaxSingleVerifyM &&
+                                     exl3_loaded_ && exl3_sk_.prefill.ready() && exl3_sk_.prefill.row_i8_enabled &&
+                                     exl3_sk_.prefill.prep_gdn_i8_row != nullptr &&
+                                     d_xi8_ != nullptr && d_exl3_sx_ != nullptr && d_exl3_xhat_ != nullptr &&
+                                     (size_t)M * (size_t)lw.gdn_out_proj.K <= d_xi8_bytes_ &&
+                                     exl3_dp_choose(exl3_prefill_dtype_, dense_auto_i8,
+                                                    lw.gdn_out_proj.exl3_parts[0].bits2, M,
+                                                    lw.gdn_out_proj.exl3_parts[0].N,
+                                                    lw.gdn_out_proj.exl3_parts[0].K) == Exl3DpPath::StripInt8);
+
     // Opt-in only: live B70 ablation showed the 3 bit-exact upgrades (WY recur v2 + MoE FGU v3 +
     // HC pre v2/v3) are both faster (+6.23% @ 4K, +2.05% @ 32K, +1.64% @ 128K) and ndiff=0,
     // whereas strided L2-norm inside conv_wy_prep_c64 adds minor rounding drift and slightly lower tok/s.
@@ -10366,6 +10384,19 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     }
     if (fuse_out_actq8) {
         launch_linear(lw.gdn_out_proj, d_gdn_y_, out_buf, M, fuse_out_i8_actq ? d_xi8_ : nullptr, false, d_xi8_, d_sx_);
+    } else if (fuse_out_exl3_actq) {
+        void* dst = out_buf ? out_buf : d_blk_out_;
+        const auto& part = lw.gdn_out_proj.exl3_parts[0];
+        l0_.launch(exl3_sk_.prefill.prep_gdn_i8_row, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                   d_gdn_o_, d_qkvz_, lw.gdn_norm_w, part.suh,
+                   d_xi8_, d_exl3_sx_, d_exl3_xhat_,
+                   z_off, in_stride, Hv, M, cfg_.rms_norm_eps);
+        const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        Exl3DpPart dpp{d_gdn_y_, part.suh, part.w_pack, part.svh, dst, M, part.N, part.K, part.bits2,
+                       lw.gdn_out_proj.N, part.col_offset};
+        dpp.prep_done = true;
+        dpp.row_prep_done = true;
+        exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, Exl3DpPath::StripInt8, dpp);
     } else {
         launch_gdn_output(lw, M, z_off, in_stride, Hv, true, out_buf);
     }
@@ -11229,8 +11260,38 @@ void Qwen4Engine::launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out,
     const int I = lw.sh_down.K;
     launch_linear(lw.sh_gate_up, x, d_sh_gu_, M, nullptr, exact_m1);
     launch_lora_shared_gu(lw, x, M);
-    l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
-    launch_linear(lw.sh_down, d_sh_act_, out, M, nullptr, exact_m1);
+    const bool has_sh_down_lora = (lw.lora_scale != 0.0f &&
+                                   lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedDownProj)].active());
+    static const bool no_sh_exl3_actq = env_flag_on("XE_NO_SH_EXL3_ACTQ");
+    static const bool dense_auto_i8   = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
+    const bool use_sh_128 = (I <= 2048 && exl3_sk_.prefill.prep_silu_gu_i8_row_128 != nullptr);
+    const bool use_sh_256 = (I > 2048 && I <= 18432 && exl3_sk_.prefill.prep_silu_gu_i8_row != nullptr);
+    if (!exact_m1 && M > kMaxSingleVerifyM && !has_sh_down_lora && !no_sh_exl3_actq &&
+        lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 && (I & 127) == 0 && (use_sh_128 || use_sh_256) &&
+        exl3_loaded_ && exl3_sk_.prefill.ready() && exl3_sk_.prefill.row_i8_enabled &&
+        d_xi8_ != nullptr && d_exl3_sx_ != nullptr && d_exl3_xhat_ != nullptr &&
+        (size_t)M * (size_t)I <= d_xi8_bytes_ &&
+        exl3_dp_choose(exl3_prefill_dtype_, dense_auto_i8,
+                       lw.sh_down.exl3_parts[0].bits2, M,
+                       lw.sh_down.exl3_parts[0].N, lw.sh_down.exl3_parts[0].K) == Exl3DpPath::StripInt8) {
+        const auto& part = lw.sh_down.exl3_parts[0];
+        if (use_sh_128) {
+            l0_.launch(exl3_sk_.prefill.prep_silu_gu_i8_row_128, (uint32_t)M, 1u, 1u, 64u, 1u, 1u,
+                       d_sh_gu_, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, I);
+        } else {
+            l0_.launch(exl3_sk_.prefill.prep_silu_gu_i8_row, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                       d_sh_gu_, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, I);
+        }
+        const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        Exl3DpPart dpp{d_sh_act_, part.suh, part.w_pack, part.svh, out, M, part.N, part.K, part.bits2,
+                       lw.sh_down.N, part.col_offset};
+        dpp.prep_done = true;
+        dpp.row_prep_done = true;
+        exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, Exl3DpPath::StripInt8, dpp);
+    } else {
+        l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
+        launch_linear(lw.sh_down, d_sh_act_, out, M, nullptr, exact_m1);
+    }
     launch_lora_shared_down(lw, out, M);
 }
 
@@ -11793,6 +11854,30 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.launch(k_silu_mul_fwht128_actq_, (uint32_t)M, 1, 1, (uint32_t)((I_shared / 128) * 16), 1, 1,
                    d_sh_gu_, shd_signs, d_xi8_, d_sx_, I_shared);
         launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, nullptr, exact_m1, d_xi8_, d_sx_);
+    } else if (!exact_m1 && M > kMaxSingleVerifyM && !has_sh_down_lora && !env_flag_on("XE_NO_SH_EXL3_ACTQ") &&
+               lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 && (I_shared & 127) == 0 &&
+               ((I_shared <= 2048 && exl3_sk_.prefill.prep_silu_gu_i8_row_128 != nullptr) ||
+                (I_shared > 2048 && I_shared <= 18432 && exl3_sk_.prefill.prep_silu_gu_i8_row != nullptr)) &&
+               exl3_loaded_ && exl3_sk_.prefill.ready() && exl3_sk_.prefill.row_i8_enabled &&
+               d_xi8_ != nullptr && d_exl3_sx_ != nullptr && d_exl3_xhat_ != nullptr &&
+               (size_t)M * (size_t)I_shared <= d_xi8_bytes_ &&
+               exl3_dp_choose(exl3_prefill_dtype_, !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8"),
+                              lw.sh_down.exl3_parts[0].bits2, M,
+                              lw.sh_down.exl3_parts[0].N, lw.sh_down.exl3_parts[0].K) == Exl3DpPath::StripInt8) {
+        const auto& part = lw.sh_down.exl3_parts[0];
+        if (I_shared <= 2048 && exl3_sk_.prefill.prep_silu_gu_i8_row_128 != nullptr) {
+            l0_.launch(exl3_sk_.prefill.prep_silu_gu_i8_row_128, (uint32_t)M, 1u, 1u, 64u, 1u, 1u,
+                       d_sh_gu_, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, I_shared);
+        } else {
+            l0_.launch(exl3_sk_.prefill.prep_silu_gu_i8_row, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                       d_sh_gu_, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, I_shared);
+        }
+        const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        Exl3DpPart dpp{d_sh_act_, part.suh, part.w_pack, part.svh, d_sh_out_, M, part.N, part.K, part.bits2,
+                       lw.sh_down.N, part.col_offset};
+        dpp.prep_done = true;
+        dpp.row_prep_done = true;
+        exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, Exl3DpPath::StripInt8, dpp);
     } else {
         l0_.launch(k_silu_mul_, (uint32_t)((I_shared + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I_shared);
         launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, nullptr, exact_m1);
