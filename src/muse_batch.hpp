@@ -773,7 +773,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         } else {
                             j.observe(k, accepted);
                             if (j.spec_policy_on && k > 0) j.spec_policy.on_tree_draft_round(k, accepted);
-
+                        }
                         // XE_MUSE_ADAPTIVE_K: recalibrate the policy's per-position acceptance
                         // EMA from the ACTUAL verify result (vLLM's online acceptance estimator).
                         // Without this, ema_acc_ stays pinned at its prior and the policy runs on
