@@ -3,6 +3,7 @@
 
 #include "glm5_next_model.hpp"
 #include "json_mini.hpp"
+#include "xefitq_v4_format.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -144,7 +145,19 @@ Glm5NextConfig Glm5NextConfig::from_json_text(const std::string& json_text) {
     if (root.has("quantization_config")) {
         const JsonVal& q = root.at("quantization_config");
         c.quant_method = q.has("quant_method") ? q.at("quant_method").as_str() : "";
-        if (c.quant_method == "exl3") {
+        const std::string qfmt = q.has("format") ? q.at("format").as_str() : "";
+        if (c.quant_method == "kroq" || c.quant_method == "kroq_v1" || c.quant_method == "kroq_v1.0" ||
+            c.quant_method == "xefitq" || c.quant_method == "xefitq_v4" || c.quant_method == "xefitq_v4p1" ||
+            qfmt == "kroq" || qfmt == "kroq_v1" || qfmt == "kroq_wire_v1" ||
+            qfmt == "xefitq_v4" || qfmt == "xefitq_v4p1") {
+            c.quant = Glm5QuantKind::XeFitqV4;
+            c.xefitq_wire_ver = q.has("wire_ver") ? q.at("wire_ver").as_str() : "1";
+            if (q.has("bpw_n16")) {
+                c.xefitq_bpw_n16 = static_cast<uint32_t>(q.at("bpw_n16").req_int("quantization_config.bpw_n16"));
+            } else if (q.has("avg_bits")) {
+                c.exl3_avg_bits = q.at("avg_bits").as_double();
+            }
+        } else if (c.quant_method == "exl3") {
             c.quant = Glm5QuantKind::Exl3Mul1;
             c.exl3_codebook = q.has("codebook") ? q.at("codebook").as_str() : "";
             c.exl3_avg_bits = q.has("avg_bits") ? q.at("avg_bits").as_double() : 0.0;
@@ -249,7 +262,10 @@ void Glm5NextConfig::validate() const {
     need(num_nextn_predict_layers >= 0 && num_nextn_predict_layers <= 1, "at most one GLM-5.3 MTP layer is supported");
     need(max_position_embeddings > 0, "positive max_position_embeddings required");
 
-    if (quant == Glm5QuantKind::Exl3Mul1) {
+    if (quant == Glm5QuantKind::XeFitqV4) {
+        need(xefitq_bpw_n16 == 0u || xefitq_v4_valid_n16_v41(xefitq_bpw_n16),
+             "unsupported XeFITQ v4.1 bpw_n16=" + std::to_string(xefitq_bpw_n16));
+    } else if (quant == Glm5QuantKind::Exl3Mul1) {
         need(exl3_codebook.empty() || exl3_codebook == "mul1", "unsupported EXL3 codebook (only mul1 is supported)");
         need(exl3_avg_bits > 0.0 && exl3_avg_bits < 8.0, "EXL3 avg_bits outside the supported range");
         need(exl3_head_bits >= 4 && exl3_head_bits <= 8, "EXL3 head_bits outside the supported range");
@@ -257,7 +273,7 @@ void Glm5NextConfig::validate() const {
         need(fp8_fmt == "e4m3", "only FP8 e4m3 checkpoints are supported");
         need(fp8_block_m == 128 && fp8_block_n == 128, "only FP8 weight_block_size [128,128] is supported");
     } else {
-        fail("missing or unsupported quantization_config (need EXL3 mul1 or FP8 e4m3 [128,128])");
+        fail("missing or unsupported quantization_config (need XeFITQ v4.1, EXL3 mul1 or FP8 e4m3 [128,128])");
     }
 }
 
@@ -338,15 +354,52 @@ void expect_exl3_linear(const SchemaLookup& lookup, Glm5SchemaReport& report, co
     ++report.quantized_linears;
 }
 
+void expect_xefitq_linear(const SchemaLookup& lookup, Glm5SchemaReport& report, const std::string& base,
+                          int64_t N, int64_t K) {
+    std::string stem;
+    if (lookup.find(base + ".kroq_v1.header")) stem = base + ".kroq_v1";
+    else if (lookup.find(base + ".kroq.header")) stem = base + ".kroq";
+    else if (lookup.find(base + ".xefitq_v4p1.header")) stem = base + ".xefitq_v4p1";
+    else if (lookup.find(base + ".xefitq_v4.header")) stem = base + ".xefitq_v4";
+    if (stem.empty()) {
+        expect_tensor(lookup, report, base + ".weight", "BF16", {N, K});
+        ++report.bf16_linears;
+        return;
+    }
+    expect_tensor(lookup, report, stem + ".header", "U32", {static_cast<int64_t>(kXeFitqV4HeaderWords)});
+    const Glm5TensorInfo* payload = lookup.find(stem + ".stream");
+    if (!payload) payload = lookup.find(stem + ".packed");
+    if (!payload) payload = lookup.find(stem + ".payload");
+    if (!payload) payload = lookup.find(stem + ".trellis");
+    if (!payload) fail("missing tensor '" + stem + ".stream/.payload'");
+    if (payload->nbytes == 0) fail("tensor '" + payload->name + "' must be non-empty");
+    ++report.required_tensors;
+    report.required_bytes += payload->nbytes;
+    expect_tensor(lookup, report, stem + ".svh", "F16", {N});
+    if (const Glm5TensorInfo* suh = lookup.find(stem + ".suh_bit1")) {
+        expect_tensor(lookup, report, suh->name, suh->dtype, {K / 8});
+    } else if (const Glm5TensorInfo* suh_f16 = lookup.find(stem + ".suh_f16")) {
+        expect_tensor(lookup, report, suh_f16->name, "F16", {K});
+    } else if (const Glm5TensorInfo* suh_plain = lookup.find(stem + ".suh")) {
+        if (suh_plain->dtype == "U8") expect_tensor(lookup, report, suh_plain->name, "U8", {K / 8});
+        else expect_tensor(lookup, report, suh_plain->name, "F16", {K});
+    } else {
+        fail("missing suh tensor for '" + stem + "'");
+    }
+    ++report.quantized_linears;
+}
+
 void expect_model_quant_linear(const SchemaLookup& lookup, Glm5SchemaReport& report, const std::string& base,
-                               int64_t N, int64_t K, bool exl3, int bm, int bn) {
-    if (exl3) expect_exl3_linear(lookup, report, base, N, K);
+                               int64_t N, int64_t K, Glm5QuantKind quant, int bm, int bn) {
+    if (quant == Glm5QuantKind::XeFitqV4) expect_xefitq_linear(lookup, report, base, N, K);
+    else if (quant == Glm5QuantKind::Exl3Mul1) expect_exl3_linear(lookup, report, base, N, K);
     else expect_fp8_linear(lookup, report, base, N, K, bm, bn);
 }
 
 void expect_exl3_or_raw_linear(const SchemaLookup& lookup, Glm5SchemaReport& report, const std::string& base,
-                               int64_t N, int64_t K, bool quantized, const char* raw_dtype) {
-    if (quantized) expect_exl3_linear(lookup, report, base, N, K);
+                               int64_t N, int64_t K, Glm5QuantKind quant, const char* raw_dtype) {
+    if (quant == Glm5QuantKind::XeFitqV4) expect_xefitq_linear(lookup, report, base, N, K);
+    else if (quant == Glm5QuantKind::Exl3Mul1) expect_exl3_linear(lookup, report, base, N, K);
     else {
         expect_tensor(lookup, report, base + ".weight", raw_dtype, {N, K});
         ++report.bf16_linears;
@@ -362,28 +415,22 @@ void validate_mlp_tensors(const Glm5NextConfig& cfg, const SchemaLookup& lookup,
     const int64_t mi = cfg.moe_intermediate;
     if (!sparse_mlp) {
         for (const char* p : {"gate_proj", "up_proj"}) {
-            if (exl3) expect_exl3_linear(lookup, report, lp + "mlp." + p, di, H);
-            else expect_fp8_linear(lookup, report, lp + "mlp." + p, di, H, cfg.fp8_block_m, cfg.fp8_block_n);
+            expect_model_quant_linear(lookup, report, lp + "mlp." + p, di, H, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
         }
-        if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.down_proj", H, di);
-        else expect_fp8_linear(lookup, report, lp + "mlp.down_proj", H, di, cfg.fp8_block_m, cfg.fp8_block_n);
+        expect_model_quant_linear(lookup, report, lp + "mlp.down_proj", H, di, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
     } else {
         expect_tensor(lookup, report, lp + "mlp.gate.weight", aux16, {cfg.routed_experts, H});
         expect_tensor(lookup, report, lp + "mlp.gate.e_score_correction_bias", "F32", {cfg.routed_experts});
         for (const char* p : {"gate_proj", "up_proj"}) {
-            if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.shared_experts." + p, mi, H);
-            else expect_fp8_linear(lookup, report, lp + "mlp.shared_experts." + p, mi, H, cfg.fp8_block_m, cfg.fp8_block_n);
+            expect_model_quant_linear(lookup, report, lp + "mlp.shared_experts." + p, mi, H, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
         }
-        if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.shared_experts.down_proj", H, mi);
-        else expect_fp8_linear(lookup, report, lp + "mlp.shared_experts.down_proj", H, mi, cfg.fp8_block_m, cfg.fp8_block_n);
+        expect_model_quant_linear(lookup, report, lp + "mlp.shared_experts.down_proj", H, mi, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
         for (int e = 0; e < cfg.routed_experts; ++e) {
             const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
             for (const char* p : {"gate_proj", "up_proj"}) {
-                if (exl3) expect_exl3_linear(lookup, report, ep + p, mi, H);
-                else expect_fp8_linear(lookup, report, ep + p, mi, H, cfg.fp8_block_m, cfg.fp8_block_n);
+                expect_model_quant_linear(lookup, report, ep + p, mi, H, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
             }
-            if (exl3) expect_exl3_linear(lookup, report, ep + "down_proj", H, mi);
-            else expect_fp8_linear(lookup, report, ep + "down_proj", H, mi, cfg.fp8_block_m, cfg.fp8_block_n);
+            expect_model_quant_linear(lookup, report, ep + "down_proj", H, mi, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
         }
     }
 }
@@ -436,6 +483,7 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
     SchemaLookup lookup(tensors);
     Glm5SchemaReport report;
     const bool exl3 = cfg.quant == Glm5QuantKind::Exl3Mul1;
+    const bool xefitq = cfg.quant == Glm5QuantKind::XeFitqV4;
     const char* aux16 = exl3 ? "F16" : "BF16";
     const std::string root = "model.language_model.";
     const int64_t H = cfg.hidden;
@@ -449,17 +497,18 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
 
     expect_tensor(lookup, report, root + "embed_tokens.weight", "BF16", {cfg.vocab, H});
     expect_tensor(lookup, report, root + "norm.weight", "BF16", {H});
-    if (exl3) expect_exl3_linear(lookup, report, "lm_head", cfg.vocab, H);
+    if (xefitq) expect_xefitq_linear(lookup, report, "lm_head", cfg.vocab, H);
+    else if (exl3) expect_exl3_linear(lookup, report, "lm_head", cfg.vocab, H);
     else {
         expect_tensor(lookup, report, "lm_head.weight", "BF16", {cfg.vocab, H});
         ++report.bf16_linears;
     }
 
-    auto validate_attention = [&](int layer, const std::string& lp, bool exl3_linear_layout) {
+    auto validate_attention = [&](int layer, const std::string& lp, bool fused_linear_layout) {
         if (cfg.is_linear_attention(layer)) {
-            if (exl3_linear_layout) {
+            if (fused_linear_layout) {
                 report.fused_kda_layout = true;
-                expect_exl3_or_raw_linear(lookup, report, lp + "self_attn.qkv_proj", 3 * qkv, H, exl3, aux16);
+                expect_exl3_or_raw_linear(lookup, report, lp + "self_attn.qkv_proj", 3 * qkv, H, cfg.quant, aux16);
                 expect_tensor(lookup, report, lp + "self_attn.conv1d.weight", "BF16", {3 * qkv, 1, cfg.linear_conv_kernel});
             } else {
                 // The FP8 reference checkpoint stores unmixed q/k/v projections and depthwise convs.
@@ -477,18 +526,18 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
             expect_tensor(lookup, report, lp + "self_attn.dt_bias", "F32", {qkv});
             expect_tensor(lookup, report, lp + "self_attn.A_log", "F32", {cfg.linear_num_heads});
             expect_tensor(lookup, report, lp + "self_attn.o_norm.weight", "BF16", {cfg.linear_head_dim});
-            expect_exl3_or_raw_linear(lookup, report, lp + "self_attn.o_proj", H, qkv, exl3, "BF16");
+            expect_exl3_or_raw_linear(lookup, report, lp + "self_attn.o_proj", H, qkv, cfg.quant, "BF16");
         } else {
-            expect_model_quant_linear(lookup, report, lp + "self_attn.q_a_proj", ql, H, exl3, cfg.fp8_block_m, cfg.fp8_block_n);
+            expect_model_quant_linear(lookup, report, lp + "self_attn.q_a_proj", ql, H, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
             expect_tensor(lookup, report, lp + "self_attn.q_a_layernorm.weight", "BF16", {ql});
-            expect_model_quant_linear(lookup, report, lp + "self_attn.q_b_proj", hq * qk, ql, exl3, cfg.fp8_block_m, cfg.fp8_block_n);
-            expect_model_quant_linear(lookup, report, lp + "self_attn.kv_a_proj_with_mqa", kl + cfg.qk_rope_head_dim, H, exl3, cfg.fp8_block_m, cfg.fp8_block_n);
+            expect_model_quant_linear(lookup, report, lp + "self_attn.q_b_proj", hq * qk, ql, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
+            expect_model_quant_linear(lookup, report, lp + "self_attn.kv_a_proj_with_mqa", kl + cfg.qk_rope_head_dim, H, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
             expect_tensor(lookup, report, lp + "self_attn.kv_a_layernorm.weight", "BF16", {kl});
             expect_tensor(lookup, report, lp + "self_attn.kv_b_proj.weight", aux16, {hq * (cfg.qk_nope_head_dim + vv), kl});
-            expect_model_quant_linear(lookup, report, lp + "self_attn.o_proj", H, hq * vv, exl3, cfg.fp8_block_m, cfg.fp8_block_n);
+            expect_model_quant_linear(lookup, report, lp + "self_attn.o_proj", H, hq * vv, cfg.quant, cfg.fp8_block_m, cfg.fp8_block_n);
             if (cfg.is_full_indexer(layer)) {
                 const std::string ip = lp + "self_attn.indexer.";
-                expect_exl3_or_raw_linear(lookup, report, ip + "wq_b", idxdim, ql, exl3, "BF16");
+                expect_exl3_or_raw_linear(lookup, report, ip + "wq_b", idxdim, ql, cfg.quant, "BF16");
                 expect_tensor(lookup, report, ip + "wk.weight", aux16, {cfg.index_head_dim, H});
                 expect_tensor(lookup, report, ip + "k_norm.weight", aux16, {cfg.index_head_dim});
                 expect_tensor(lookup, report, ip + "k_norm.bias", aux16, {cfg.index_head_dim});
@@ -513,7 +562,11 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
             expect_tensor(lookup, report, lp + "hc_" + hc + "_scale", "F32", {3});
             expect_tensor(lookup, report, lp + "hc_" + hc + "_fn", exl3 ? "F32" : "BF16", {hc_rows, cfg.hc_mult * H});
         }
-        validate_attention(layer, lp, exl3);
+        const bool fused_kda = exl3 || (xefitq && (lookup.find(lp + "self_attn.qkv_proj.kroq_v1.header") != nullptr ||
+                                                   lookup.find(lp + "self_attn.qkv_proj.kroq.header") != nullptr ||
+                                                   lookup.find(lp + "self_attn.qkv_proj.xefitq_v4p1.header") != nullptr ||
+                                                   lookup.find(lp + "self_attn.qkv_proj.xefitq_v4.header") != nullptr));
+        validate_attention(layer, lp, fused_kda);
         validate_mlp(cfg.is_sparse_mlp(layer), lp);
     }
 

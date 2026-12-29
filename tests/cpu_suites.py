@@ -99,6 +99,7 @@ SUITES = [
     cpp("test_hy41_async_cpu", srcs=["src/hy41_engram.cpp", "src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
     cpp("test_hy41_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_hy41_tp_cpu", flags=PTHREAD),
+    cpp("test_hy41_tp_overlap_cpu", flags=PTHREAD),
     cpp("test_hy41_exl3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
@@ -203,6 +204,12 @@ SUITES = [
     cpp("test_xedraft_ar32_cpu"),
     cpp("test_xedraft_contract_cpu"),
     cpp("test_xedraft_loader_cpu"),
+    cpp("test_xefitq_v4_cpu", srcs=["src/safetensors.cpp"],
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
+        flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
+    cpp("test_xefitq_v4_multigpu_cpu", srcs=["src/safetensors.cpp"],
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
+        flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
     cpp("test_propose_finish_pool_cpu", opt=["-O1", "-g", "-fsanitize=thread"], flags=PTHREAD),
     # Needs the tokenizer and structured-output sources.
     cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
@@ -406,6 +413,8 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_xefitq_v4_batch_xmx_gpu": "needs an Intel GPU and compiled kernel modules (KroQ Sprint K2 batch XMX parity and ABBA microbench)",
+    "test_xefitq_v4_moe_gpu": "needs an Intel GPU and compiled kernel modules (KroQ Sprint K4-A grouped MoE parity and ABBA microbench)",
     "test_muse_rope_gpu": "needs an Intel GPU and compiled kernel modules (Muse RoPE consistency across decode paths)",
     "test_muse_batch_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse multi-slot XMX attention vs single-span Q4 and BF16)",
     "test_muse_q4_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse Q4 global KV attention, CPU reference, M-invariance)",

@@ -11,7 +11,7 @@
 namespace xe2::hwpolicy {
 
 // Existing engine-visible model families relevant to cold-expert CPU execution.
-enum class ModelFormat { Unknown, XeBit, Exl3Mul1, Fp8, Mxfp4, Bf16, Int4, Nvfp4 };
+enum class ModelFormat { Unknown, XeBit, Exl3Mul1, Fp8, Mxfp4, Bf16, Int4, Nvfp4, Kroq };
 
 inline const char* model_format_name(ModelFormat f) noexcept {
     switch (f) {
@@ -22,6 +22,7 @@ inline const char* model_format_name(ModelFormat f) noexcept {
         case ModelFormat::Bf16:     return "bf16";
         case ModelFormat::Int4:     return "int4";
         case ModelFormat::Nvfp4:    return "nvfp4";
+        case ModelFormat::Kroq:     return "kroq";
         default:                    return "unknown";
     }
 }

@@ -475,9 +475,11 @@ public:
     void note_propose_finish(int K, const SamplingParams& sp);
     void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                         int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr,
-                        bool record_finish = true);
+                        bool record_finish = true, Qwen4AdaptiveK* early_stop_policy = nullptr,
+                        int* chosen_k_out = nullptr);
     void propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp, Sampler& sampler,
-                 int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
+                 int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr,
+                 Qwen4AdaptiveK* early_stop_policy = nullptr, int* chosen_k_out = nullptr);
     // 2-Block Chained DFlash-2: stages Block 1's saved self-attention K/V into uncommitted ring slots
     // [blk1_pos .. blk1_pos + blk1_k - 1] (disjoint from the live sliding window since ring_cap >= 2*window)
     // and runs Block 2 anchored at (anchor_tok, blk1_pos + blk1_k) to draft K2 additional tokens.

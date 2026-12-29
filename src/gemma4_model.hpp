@@ -522,11 +522,15 @@ public:
     Gemma4PrefixCache* t2_cache() { return t2_cache_.get(); }
     void attach_t2_nvme(std::shared_ptr<NvmeHostBlobStore> store) { t2_nvme_ = std::move(store); }
 
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
+
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,
                  const MoeCacheOptions& moe_cache = MoeCacheOptions{}, int prefill_chunk = 0,
                  bool allow_t2_default = true, bool has_drafter = false, int num_slots = 1);
     ~Gemma4Engine();
+    bool is_xefitq() const noexcept { return xefitq_ != nullptr; }
     std::string moe_cache_summary() const;
 
     // Multi-slot continuous batching contract (DenseBatchScheduler; non-ring so prefill_slot computes lm_head).

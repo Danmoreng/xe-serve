@@ -5,7 +5,7 @@ description: Use when diagnosing slow prefill/decode or choosing an Xe2/XMX opti
 
 # Xe2/XMX performance playbook
 
-> **Jump:** §1 Regimes · §2 Silicon constants · §3 Decode laws · §4 Prefill laws · §5 Shipped primitives · §6 Dead ends · §7 Host wait-hunter
+> **Jump:** §1 Regimes · §2 Silicon constants · §3 Decode laws · §4 Prefill laws · §5 Shipped primitives · §6 Dead ends · §7 Host wait-hunter · **KroQ / Wave 8–11 deep notes:** [`docs/reference/xe2-xmx-kroq-playbooks.md`](../../docs/reference/xe2-xmx-kroq-playbooks.md)
 
 Applies to Battlemage (`bmg_g21`: B570/B580/B50/B60; `bmg_g31`: Pro B65/B70). Build, spill gate and AB/BA workflow: `xe-serve-kernel-pr`. TP/PP/replay: `xe-serve-multi-gpu-and-graphs`.
 

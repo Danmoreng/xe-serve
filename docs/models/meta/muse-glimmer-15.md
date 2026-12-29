@@ -214,7 +214,7 @@ Measured live on `Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`25.16B` dense = `50.33 GFL
   4. **EXL3 GEMM `Xhat_sum` guard (`exl3_dp_gemm_i8_row`):** restricts `exl3_load_sx8(Xhat_sum)` to `_sp == 0 && lane == 0` where it is consumed (`-6.4 ms` on `1× 4K`, bit-exact `0-ULP`, `0 B` spill dual-SKU).
 - **Physical 230 W silicon roofline (`Muse-Glimmer-1.5-30B`, `50.33 GFLOP/tok`):**
   - Under sustained 230 W INT8 prefill, `Arc Pro B70` (`32` Xe2 cores) sustains **`2,083–2,200 MHz`** (`273–288 TOPS` live INT8 XMX ceiling).
-  - `exl3_dp_gemm_i8_row` sustains **`229.4 TOPS` (`84.0%` of live 230 W XMX peak, including H128 + BF16 epilogue)** on `1×` and **`224 TOPS`/card (`82%`)** on `TP=2`. Every non-GEMM prep/norm/SwiGLU/strip kernel runs at **`93–113%` of `456 GB/s` GDDR6 peak**.
+  - `exl3_dp_gemm_i8_row` sustains **`229.4 TOPS` (`84.0%` of live 230 W XMX peak, including H128 + BF16 epilogue)** on `1×` and **`224 TOPS`/card (`82%`)** on `TP=2`. **Superseding `R153` + Wave 8 ceilings:** single-GEMM **`261.2 TOPS`** (`KroQ 4.0` `6656×19968 @ M=8192`), full-layer **`214–217 TOPS` = `4,575–4,644 tok/s`** @4.0 and **`193–200 TOPS` = `4,130–4,277 tok/s`** @3.0 (Wave 8 tall-K INT32 K-slicing; earlier `212.2 TOPS` / `4,537 tok/s` full-layer and `229.4 TOPS` EXL3 readings are superseded as ceilings). Empirical `bmg_g31` read-only STREAM is **`592.6–595.0 GB/s`** (`97.5–97.9%` of the `608 GB/s` pin) — use alongside `608 GB/s` as the true `M=1` denominator. Every non-GEMM prep/norm/SwiGLU/strip kernel runs at **`93–113%` of `608 GB/s` GDDR6 peak**.
   - On `16K`, `TP=2` (`5,494.3 tok/s`) now beats `PP=2` (`5,127.2 tok/s`) by **`+367 tok/s`** while simultaneously delivering **`55 tok/s`** serial decode vs `35 tok/s`.
 
 ---
@@ -235,5 +235,41 @@ Measured live on `Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`25.16B` dense = `50.33 GFL
   - `--prefix-cache-nvme-dir <dir>` on Muse `--tp 2` multi-slot serves checkpoints `MuseRamPrefixCache` snapshots to NVMe (`XEB1` family 4, CRC32C fail-closed, image-SHA256 aware) when idle, restoring `15K` prompts across a cold server restart in **`77 ms` (`37x` TTFT reduction)** with `ndiff = 0`.
   - Run `xe-serve doctor --tp-probe` on multi-GPU hosts to verify mutual Level Zero P2P cliques, NUMA affinity, `numQueues` / BCS copy queues, and live `64 KiB` / `4 MiB` P2P latency and bandwidth.
 
+---
+
+## 11. Wave 7 Rocket C — `KroQ` roofline push (`R153`, commit `927ca686`; all `ndiff = 0`)
+
+**New measured `1× Arc Pro B70` ceiling (`608 GB/s` HBM, `230 W` / `2.8 GHz`):** `KroQ 4.0` `6656×19968 @ M=8192` hit **`261.2 TOPS` sustained single-GEMM** and, after Wave 8 tall-K K-slicing, full-layer **`214–217 TOPS` = `4,575–4,644 tok/s`** @4.0 and **`193–200 TOPS` = `4,130–4,277 tok/s`** @3.0 on `Muse-30B` (`367 TOPS` nominal; supersedes the earlier `229.4 TOPS` EXL3 and `212.2 TOPS` / `4,537 tok/s` full-layer readings). Every roofline/percentage calculation on this model must use `261.2 TOPS` (single-GEMM) / `214–217 TOPS` (`4,575–4,644 tok/s`, full-layer).
+
+### 11.1 How to spot the bottlenecks (diagnostics)
+
+- **Big-`M` scratch-cap cliff:** sweep `M = 512, 2048, 4096, 8192`. If `tok/s` **drops** from `M=4096` (`4,056`) to `M=8192` (`2,770`), you hit a scratch cap — `a8_max_rows = 4096` < `max_prefill_chunk = 8192` — forcing repeated `ActQ` per N-strip (`xefitq_v4_launch_prefill_actq` re-runs inside the strip callback: ~`72` calls/layer instead of ~`8`) and disabling fused `silu+down` (`~19.8 GB` extra reads per 4K prompt).
+- **K-dimension 2-pass fallback:** `xefitq_v4_prefill_silu_mul_had128_actq_s8` covered only `n128 = K/128 <= 16 SGs × 9 × 128 = 18,432`; Muse `I = 19,968` (`n128 = 156`) fell into the 2-pass global reread/recompute path.
+- **Launch / barrier / epilogue count:** count standalone kernels + `zeCommandListAppendBarrier` per layer/chunk. `Muse` TP2 had `8` host L0 barriers/layer × `52` layers = `416` barriers/chunk; `AttnGate`, `PostAdd`, `PreNorm`, and `ActQ{2,4}` ran as separate tiny launches; `M=16` BF16 `lm_head` ran scalar `mg_bf16_gemv_f32`.
+
+### 11.2 How they were fixed (measured wins)
+
+| Bottleneck | Fix / symbol | Measured result (`1× B70`) |
+|---|---|---|
+| Big-`M` repeated `ActQ` per N-strip | `XeFitqV4RowScratch::a8_max_rows` sized to `max_prefill_chunk` (`8192`, `effective_a8_rows = min(max_rows, 8192)` on `>= 24 GiB` VRAM); hoist `ActQ` once; above cap choose strip-outer vs row-chunk-outer by traffic (`(n_strips-1)*M*2 > (n_rchunks-1)*n_tot` in `xefitq_v4_launch_linear_rows_ext`) | `down_proj` **`2.70×`** (`15.50 → 5.75 ms`) |
+| `K=19,968` 2-pass `SiLU+H128+ActQ` | `XF_SILU_ACTQ_MAX10 = 10` (`16 SGs × 10 × 128 = 20,480`), 0-spill register-only 1-pass, `0 B` row SLM; 2-pass fallback only for `K > 20,480` | **`1.63×`**, `509.5 GB/s` = **`83.8%` HBM** |
+| Standalone `AttnGate` + `ActQ` | `xefitq_v4_prefill_attn_sigmoid_gate_had128_actq_s8` (`A7`) | **`1.94×`** |
+| Standalone `PostAdd` + `PreNorm` + `ActQ{2,4}` | `xefitq_v4_prefill_post_add_pre_norm_actq2_s8` (`A8`), `xefitq_v4_prefill_post_add_pre_norm_actq4_s8` (`A9`) | **`1.49–1.55×`**, **`-364` launches/chunk** |
+| TP2 barriers + unpack/norm/ActQ | TP2 `S=2` slicing default on KroQ `M <= 4096`; `xefitq_v4_prefill_tp2_unpack_add_i8_post_pre_norm_actq2_s8` (`A10`) / `...actq4_s8` (`A11`) | `416 → 208` barriers/chunk (**`-50%`**) |
+| `M=1` separate projections | Pair-fused decode `xefitq_v4_pair_dec_m1_k4` / `_k3` for `(Q,Gate)`, `(K,V)`, `(G,Up)` — **superseded as ceiling by Wave 8 packed 4-way Quad + mid-word trellis unpack (§12)** | `1.23×`, `512.2 GB/s` = `84.2%` HBM → Wave 8 **`556.5–595.4 GB/s`** (`94–100%` STREAM / `97.9%` pin) @4.0, **`420.5–456.5 GB/s`** @3.0 |
+| `M=16` scalar BF16 `lm_head` | `lm_head_bf16_xmx_f32` for `M >= 2` (`M >= 2 && K % 32 == 0`) | **`28.51 → 5.14 ms` = `5.55×`**, `521.2 GB/s` = **`85.7%` HBM** |
+
+- **Parity:** `tests/test_xefitq_v4_batch_xmx_gpu.cpp` Wave 7 Rocket C suite passes `ndiff = 0` on `K=19968` `SiLU+ActQ`, `M=5120/8192` hoist, `A7–A11`, and `M=1` pair decode; `0 B` spill on `bmg_g21` and `bmg_g31` (`kernels/build_all.sh` `xefitq_v4_prefill` kernel count `42 → 47`).
+- **Rollback / A/B env flags:** `XE_MUSE_NO_BIGM_ACTQ_HOIST=1`, `XE_XF_NO_BIGM_HOIST=1`, `XE_MUSE_NO_KROQ_FUSION=1`, `XE_MUSE_NO_PAIR_TRIPLE=1`, `XE_MUSE_NO_BF16_LMHEAD_XMX=1`, `XE_MUSE_TP2_SLICES`.
+
+---
+
+## 12. Wave 8 — empirical STREAM ceiling, `M=1` Quad decode & tall-K INT32 K-slicing (`80adfbb9`; all `ndiff = 0`)
+
+- **Empirical `bmg_g31` read-only STREAM ceiling:** **`592.6–595.0 GB/s`** (`256 MiB` `uint4` sweep = **`97.5–97.9%`** of the `608 GB/s` GDDR6 pin). Use this alongside `608 GB/s` as the true `M = 1` denominator (not `84.2%` of pin).
+- **`M=1` decode ceiling:** mid-word 32-bit trellis unpack + 3-op folded `cubic02` (`fma(t, fma(t, c3, c1), s)`) pushes `4.0 bpw` `G+Up` to **`556.5–595.4 GB/s`** (**`94–100%` STREAM / `97.9%` of pin**) and `3.0 bpw` to **`420.5–456.5 GB/s`**, with `0` spills in 128-GRF. **Packed 4-way `M=1` Quad `Q+Gate+K+V`** (`192 WGs` = `3.0` exact waves on `bmg_g31`) + single `quad_splitk_epilogue` is **`1.12–1.13×`** faster than `2×Pair + 4×epilogues` (`76.7 → 68.5 µs` @4.0, `69.2 → 61.3 µs` @3.0). Apply whenever a layer runs multiple medium/small projections sharing 1 input.
+- **Tall-K AM-GM L2 cliff law:** 32 concurrent `256×128` WGs have a wave working-set floor `>= 2048K` bytes → cliff at **`K > 13,312` on 32-core B70** (`27.3 MB` vs `24 MiB` L2) and **`K > 8,192` on 20-core B580**. Diagnosed with `K = 2048..19968` + `panel_n = {1..8}` sweep: `K = 19968` needs `39 MiB` (`> 24 MiB` B70 L2), collapsing **`248–259 TOPS` → `165–188 TOPS`**.
+- **Exact INT32 tile-major K-slicing:** split `K` into `2 × 9984` slices with tile-major INT32 partials, reusing dead `d_mlp_g` (**0 extra VRAM**) and skipping the `H_128` SLM barrier on non-final slices. Recovers **`1.27×–1.53×`** on `MLP_D` (`ndiff = 0`) and lifts full 48L Muse-30B prefill to **`4,575–4,644 tok/s` (`214–217 TOPS`, `4.0 bpw`)** and **`4,130–4,277 tok/s` (`193–200 TOPS`, `3.0 bpw`)**.
+- **Verified dead ends:** `panel_n = {1..8}` cannot fix the `2048K > L2` cliff; `XF_DP_STEP128` / `PF_DIST=2` regresses `-10–15%`; BF16-residual K-slicing is both less accurate AND slower than INT32 tile-major K-slicing. Earlier claims that `4.0 bpw` `M=1` tops out at `84.2%` (`512 GB/s`) or that Muse-30B prefill tops out at `4,537 tok/s` / `K=19,968` cannot be fixed without `panel_n` are superseded.
 
 

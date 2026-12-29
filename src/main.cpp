@@ -88,6 +88,7 @@
 #include "env_num.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_moe_kv_lend.hpp"
+#include "xefitq_v4_multigpu_plan.hpp"
 #include "qwen4_nvme_prefix_cache.hpp"
 #include "qwen4_nvme_idle_persist.hpp"
 #include "host_prefix_nvme.hpp"
@@ -3700,6 +3701,8 @@ public:
         int spec_rounds = 0;
         xe2::Qwen4DFlash2Drafter* dflash = nullptr;
         xe2::Qwen4AdaptiveK dflash_policy;
+        std::unique_ptr<xe2::SuffixDrafter> suffix;
+        xe2::SuffixCascade suffix_cascade{xe2::SuffixCascadeConfig{}};
         double priority_weight = 1.0;       // x_priority hint consumed only by opt-in DP swarm allocation
         double swarm_acceptance_ema = 0.5;  // opt-in exact row allocator telemetry
         bool prefilling = true;
@@ -4202,7 +4205,10 @@ private:
         int row = 0;
         int k = 0;
         int k_prop = 0;
+        int k_df = 0;
         int selector_k = 0;
+        bool is_suffix = false;
+        std::array<int, xe2::kSwarmMaxDraftK> suffix_toks{};
         std::array<int, xe2::kSwarmMaxDraftK * 64> ids;
         std::array<float, xe2::kSwarmMaxDraftK * 64> probs;
     };
@@ -4344,9 +4350,9 @@ private:
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
-        // Phase 1: pack active drafting slots into <= 16-row batched propose chunks (XE_DFLASH_BATCH_PROPOSE=1)
-        // so shared drafter weights + lm_head are read once per chunk instead of C times; fall back to serial
-        // propose_submit when C == 1, ineligible, or XE_DFLASH_BATCH_PROPOSE=0.
+        // Phase 1: check zero-GPU-cost suffix/prompt lookup first; pack remaining active drafting slots into
+        // <= 16-row batched propose chunks (XE_DFLASH_BATCH_PROPOSE=1) so shared drafter weights + lm_head are
+        // read once per chunk instead of C times; fall back to serial propose_submit when C == 1 or ineligible.
         bool any_propose_ran = false;
         bool any_async_propose = false;
         std::array<int, max_lanes> prop_k{};
@@ -4356,6 +4362,20 @@ private:
             if (auto* df = j.dflash) {
                 const int k = plan.k_plan[i];
                 if (k > 0) {
+                    if (j.suffix != nullptr && !j.req.structured) {
+                        if (const int sb = j.suffix_cascade.budget(k, k); sb > 0) {
+                            const auto sm = j.suffix->match_tail(nullptr, 0, sb, j.suffix_cascade.config().min_match_n);
+                            if (j.suffix_cascade.take(sm)) {
+                                const int take = xe2::cap_suffix_draft_len(sm, k);
+                                if (take > 0) {
+                                    draft.is_suffix = true;
+                                    draft.k = take;
+                                    for (int d = 0; d < take; ++d) draft.suffix_toks[(size_t)d] = sm.tokens[(size_t)d];
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     draft.k_prop = k;
                     draft.selector_k = df->cfg().selector_top_k;
                     prop_k[i] = k;
@@ -4439,11 +4459,14 @@ private:
                 auto& draft = drafts[i];
                 draft.row = rows;
                 tokens[rows] = j.cur_tok;
-                if (draft.k_prop > 0) {
+                if (draft.is_suffix) {
+                    std::memcpy(tokens.data() + rows + 1, draft.suffix_toks.data(), (size_t)draft.k * sizeof(int));
+                } else if (draft.k_prop > 0) {
                     auto* df = j.dflash;
                     df->note_propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()));
                     draft.k = df->adaptive_k() ? j.dflash_policy.choose(confs[(size_t)i].data(), draft.k_prop, df->verify_cost())
                                                : draft.k_prop;
+                    draft.k_df = draft.k;
                     std::memcpy(tokens.data() + rows + 1, draft_toks[(size_t)i].data(), (size_t)draft.k * sizeof(int));
                 }
                 for (int d = 0; d <= draft.k; ++d) {
@@ -4460,14 +4483,45 @@ private:
                 auto& draft = drafts[i];
                 draft.row = rows;
                 tokens[rows] = j.cur_tok;
-                if (draft.k_prop > 0) {
+                if (draft.is_suffix) {
+                    std::memcpy(tokens.data() + rows + 1, draft.suffix_toks.data(), (size_t)draft.k * sizeof(int));
+                } else if (draft.k_prop > 0) {
                     auto* df = j.dflash;
                     std::array<float, max_draft_k> confidence{};
+                    int chosen_k = draft.k_prop;
                     df->propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()),
                                        j.sampler, tokens.data() + rows + 1,
-                                       draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
-                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), draft.k_prop, df->verify_cost())
-                                               : draft.k_prop;
+                                       draft.ids.data(), draft.probs.data(),
+                                       df->adaptive_k() ? confidence.data() : nullptr,
+                                       /*record_finish=*/true,
+                                       df->adaptive_k() ? &j.dflash_policy : nullptr,
+                                       df->adaptive_k() ? &chosen_k : nullptr);
+                    draft.k = chosen_k;
+                    draft.k_df = chosen_k;
+                    if (slots == 1 && j.suffix != nullptr && !j.req.structured &&
+                        draft.k == draft.k_prop && draft.k_prop == df->max_draft()) {
+                        const int k_ext_cap = std::min({
+                            engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, xe2::Qwen4AdaptiveK::kMaxK),
+                            engine_.max_decode_batch_ - 1,
+                            xe2::Qwen4Engine::kMaxSingleVerifyM - 1,
+                            xe2::Qwen4AdaptiveK::kMaxK,
+                            max_rows - 1,
+                            j.req.max_tokens - j.completion_tokens - 1,
+                            engine_.max_seq_ - j.cur_pos - 2});
+                        if (draft.k < k_ext_cap) {
+                            const int s_budget = std::min(xe2::kSuffixExtDefault, k_ext_cap - draft.k);
+                            auto sm = j.suffix->match_tail(tokens.data() + rows + 1, draft.k, s_budget, /*min_match_n=*/3);
+                            if (sm.num_draft > 0) {
+                                const int s_take = df->adaptive_k()
+                                    ? j.dflash_policy.choose_suffix_ext(confidence.data(), draft.k, sm.num_draft, sm.match_len, df->verify_cost())
+                                    : sm.num_draft;
+                                for (int e = 0; e < s_take; ++e) {
+                                    tokens[rows + 1 + draft.k + e] = sm.tokens[(size_t)e];
+                                }
+                                draft.k += s_take;
+                            }
+                        }
+                    }
                 }
                 for (int d = 0; d <= draft.k; ++d) {
                     slot_ids[rows + d] = j.slot_id;
@@ -4496,6 +4550,9 @@ private:
         const bool shared_verify = (slots >= 2 && active_drafting >= 2);
         std::array<bool, max_lanes> finished{};
         std::array<std::exception_ptr, max_lanes> errors{};
+        std::array<int, max_lanes> accepted_arr{};
+        std::array<int, max_lanes> bonus_arr{};
+        std::array<int, max_lanes> n_commit_arr{};
         std::array<xe2::Qwen4Engine::CommitSlot, max_lanes> pending_commits{};
         int n_pending_commits = 0;
         bool commit_defer = true;
@@ -4525,6 +4582,15 @@ private:
                         if (!sp.needs_cpu_selection()) {
                             bonus = next[row];
                             match = bonus == candidate;
+                        } else if (draft.is_suffix || accepted >= draft.k_df) {
+                            if (j.full_vocab) {
+                                match = j.sampler.verify_draft_token(logits + (size_t)row * vocab, vocab,
+                                                                     candidate, sp, bonus);
+                            } else {
+                                match = j.sampler.verify_draft_token_topk(topk_vals.data() + (size_t)row * 64,
+                                                                          topk_ids.data() + (size_t)row * 64, 64,
+                                                                          candidate, sp, bonus);
+                            }
                         } else if (j.full_vocab) {
                             match = j.sampler.verify_draft_token_dist(logits + (size_t)row * vocab,
                                 vocab, candidate, draft.ids.data() + q, draft.probs.data() + q, draft.selector_k, sp, bonus);
@@ -4568,6 +4634,9 @@ private:
             if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
             auto& live = slot_live_[j.slot_id];
             const int n_commit = 1 + accepted;
+            accepted_arr[(size_t)i] = accepted;
+            bonus_arr[(size_t)i] = bonus;
+            n_commit_arr[(size_t)i] = n_commit;
             const bool defer = j.dflash && j.dflash->async_commit();
             pending_commits[(size_t)n_pending_commits++] = xe2::Qwen4Engine::CommitSlot{
                 j.slot_id, tokens.data() + draft.row, j.cur_pos, n_commit, draft.row};
@@ -4577,12 +4646,21 @@ private:
                     j.dflash, j.cur_pos, n_commit, draft.row, j.slot_id};
                 ingest_defer = ingest_defer && defer;
                 j.dflash->commit_xedraft_history(j.cur_pos, tokens.data() + draft.row, n_commit);
-                j.dflash_policy.observe(draft.k, raw_accepted);
+                if (draft.is_suffix) {
+                    j.suffix_cascade.observe_bypass(draft.k, raw_accepted);
+                } else {
+                    j.suffix_cascade.observe_gpu_step();
+                    j.dflash_policy.observe(draft.k, raw_accepted);
+                }
                 if (draft.k > 0) {
                     const double beta = swarm_tuning.allocator_config.ema_beta;
                     const double sample = (double)raw_accepted / (double)draft.k;
                     j.swarm_acceptance_ema = beta * j.swarm_acceptance_ema + (1.0 - beta) * sample;
                 }
+            }
+            if (j.suffix != nullptr) {
+                if (accepted > 0) j.suffix->ingest(tokens.data() + draft.row + 1, (size_t)accepted);
+                j.suffix->ingest(&bonus, 1);
             }
             if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
                                                tokens.data() + draft.row + n_commit);
@@ -4592,24 +4670,8 @@ private:
             j.spec_accepted += accepted;
             j.spec_batched_steps += shared_verify;
             if (draft.k > 0) j.spec_rounds += 1;
-            for (int d = 0; d <= accepted; ++d) {
-                const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
-                j.record_generated_token();
-                const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
-                const bool keep = !eos && j.enqueue_token(token);
-                const bool length = j.completion_tokens >= j.req.max_tokens ||
-                                    (d == accepted && j.cur_pos >= engine_.max_seq_);
-                if (eos || !keep || length) {
-                    // A client may stop in the middle of a verified span. Never reuse its undelivered suffix.
-                    // Committed (fed) tokens are the emitted ones before index n_commit - 1; reuse is safe when
-                    // nothing past the final emitted token was fed.
-                    if (n_commit > d + 1 || (!keep && !eos)) live.invalidate();
-                    j.finish_reason = !j.guard_stop.empty() ? j.guard_stop : (!eos && length ? "length" : "stop");
-                    finished[i] = true;
-                    break;
-                }
-            }
         }
+        // Submit commit_verify + ingest_context BEFORE SSE enqueue_token so GPU work overlaps host token streaming.
         if (n_pending_commits > 0) {
             if (n_pending_commits >= 2) {
                 engine_.commit_verify_batch(pending_commits.data(), n_pending_commits, commit_defer);
@@ -4631,6 +4693,32 @@ private:
                 }
             }
         }
+        for (int i = 0; i < slots; ++i) {
+            if (finished[i]) continue;
+            auto& j = *active[round_indices[i]];
+            const auto& draft = drafts[i];
+            auto& live = slot_live_[j.slot_id];
+            const int accepted = accepted_arr[(size_t)i];
+            const int bonus = bonus_arr[(size_t)i];
+            const int n_commit = n_commit_arr[(size_t)i];
+            for (int d = 0; d <= accepted; ++d) {
+                const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
+                j.record_generated_token();
+                const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
+                const bool keep = !eos && j.enqueue_token(token);
+                const bool length = j.completion_tokens >= j.req.max_tokens ||
+                                    (d == accepted && j.cur_pos >= engine_.max_seq_);
+                if (eos || !keep || length) {
+                    // A client may stop in the middle of a verified span. Never reuse its undelivered suffix.
+                    // Committed (fed) tokens are the emitted ones before index n_commit - 1; reuse is safe when
+                    // nothing past the final emitted token was fed.
+                    if (n_commit > d + 1 || (!keep && !eos)) live.invalidate();
+                    j.finish_reason = !j.guard_stop.empty() ? j.guard_stop : (!eos && length ? "length" : "stop");
+                    finished[i] = true;
+                    break;
+                }
+            }
+        }
         const auto t_round1 = std::chrono::steady_clock::now();
         static const bool dflash_prof = [] {
             const char* e = std::getenv("XE_DFLASH_PROF");
@@ -4648,7 +4736,9 @@ private:
         }
         if (slots == 1 && drafts[0].k > 0 && active[round_indices[0]]->dflash && !finished[0]) {
             const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
-            const double fixed_ms = std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
+            const double fixed_ms = drafts[0].is_suffix
+                                        ? -1.0
+                                        : std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
             // A step that recorded a command list is not a timing sample.
             if (engine_.graph_records() == rec0) active[round_indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
         }
@@ -5109,6 +5199,7 @@ private:
         auto park_decoder = [&](std::shared_ptr<Job>& j) {
             j->mtp_ready = false;
             j->dflash = nullptr;
+            j->suffix.reset();
             j->mtp_last_toks.clear();
             j->mtp_last_pos.clear();
             try {
@@ -5760,6 +5851,22 @@ private:
                     j->cur_tok = first_tok;
                     j->cur_pos = n_prompt;
                     j->prefilling = false;
+                    if (j->dflash != nullptr && !j->req.structured && !j->req.sampling.reports_logprobs()) {
+                        static const bool sched_suffix_ext = xe2::suffix_ext_enabled();
+                        static const bool sched_no_suffix_first = xe2::env_bool("XE_DFLASH_NO_SUFFIX_FIRST");
+                        static const bool sched_suffix_lookup =
+                            sched_suffix_ext && !sched_no_suffix_first && xe2::suffix_lookup_enabled();
+                        static const xe2::SuffixCascadeConfig sched_suffix_cfg =
+                            xe2::suffix_cascade_config(0, false, sched_no_suffix_first, sched_suffix_lookup);
+                        if (sched_suffix_ext || sched_suffix_cfg.enabled) {
+                            const int suf_min_n = sched_suffix_cfg.enabled ? std::min(3, sched_suffix_cfg.min_match_n) : 3;
+                            j->suffix = std::make_unique<xe2::SuffixDrafter>(suf_min_n, 8);
+                            j->suffix_cascade = xe2::SuffixCascade(sched_suffix_cfg);
+                            const int idx_start = std::max(0, n_prompt - xe2::kSuffixLookupPromptCap);
+                            j->suffix->ingest(j->req.prompt_ids.data() + idx_start, (size_t)(n_prompt - idx_start));
+                            j->suffix->ingest(&first_tok, 1);
+                        }
+                    }
                     j->publish_progress(j->prefill_pos, (int64_t)std::llround(j->prefill_ms));
                     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                         if (!engine_.test_prefill_paths_.empty()) {
@@ -7440,14 +7547,17 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     xe2::Sampler sampler(sp, prompt);
     const int sel_k = df.cfg().selector_top_k;
     const int k_blk = df.max_draft();
-    const bool env_suffix_off = (std::getenv("XE_DFLASH_SUFFIX") != nullptr &&
-                                 std::string(std::getenv("XE_DFLASH_SUFFIX")) == "0");
+    const bool env_suffix_ext = xe2::suffix_ext_enabled();
+    const bool env_suffix_off = !env_suffix_ext;
     const bool env_suffix_on  = (std::getenv("XE_DFLASH_SUFFIX") != nullptr &&
                                  std::string(std::getenv("XE_DFLASH_SUFFIX")) == "1");
     // dflash_k_full > dflash_k: the C = 1 locality ceiling (plan_locality_k) may lift the per-step draft count from
     // dflash_k up to dflash_k_full while the request's experts repeat and drafts keep being accepted.
     const int dflash_k_req = std::max(dflash_k, dflash_k_full);
-    const int req_k_total = (dflash_k_req > k_blk) ? std::max(dflash_k_req, suffix_k) : (dflash_k_req + suffix_k);
+    // Default-ON zero-GPU suffix extension (K=7 -> up to K=15) when full-block DFlash is active and not disabled.
+    const int auto_suffix_ext = (env_suffix_ext && suffix_k == 0 && dflash_k_req == k_blk) ? xe2::kSuffixExtDefault : 0;
+    const int eff_suffix_ext = (suffix_k > 0) ? suffix_k : auto_suffix_ext;
+    const int req_k_total = (dflash_k_req > k_blk) ? std::max(dflash_k_req, suffix_k) : (dflash_k_req + eff_suffix_ext);
     const int k_max = std::clamp(std::min({req_k_total, engine.max_decode_batch_ - 1,
                                            xe2::Qwen4Engine::kMaxSingleVerifyM - 1,
                                            xe2::Qwen4AdaptiveK::kMaxK}),
@@ -7459,17 +7569,18 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                  std::string(std::getenv("XE_DFLASH_NO_SUFFIX_FIRST")) == "1";
     const bool env_suffix_lookup = xe2::suffix_lookup_enabled();
     const bool suffix_lookup = !env_suffix_off && !no_suffix_first && env_suffix_lookup;
-    const bool use_suffix = !env_suffix_off && (suffix_k > 0 || env_suffix_on || suffix_lookup || k_max > k_blk);
+    const bool use_suffix = !env_suffix_off && (eff_suffix_ext > 0 || env_suffix_on || suffix_lookup || k_max > k_blk);
     const int suffix_ext_cap = use_suffix
-        ? (suffix_k > 0 ? std::min(suffix_k, k_max) : k_max)
+        ? (eff_suffix_ext > 0 ? std::min(eff_suffix_ext, k_max) : k_max)
         : 0;
-    const bool use_chain = df.chain_enabled() && (k_max > k_blk);
+    const bool explicit_k_above_blk = (dflash_k_req > k_blk) || (suffix_k > 0 && k_max > k_blk);
+    const bool use_chain = df.chain_enabled() && explicit_k_above_blk;
     const bool force_chain = (std::getenv("XE_DFLASH_CHAIN_FORCE") != nullptr &&
                               std::string(std::getenv("XE_DFLASH_CHAIN_FORCE")) == "1");
     // Suffix-first steps verify a suffix match instead of a GPU draft: the 6-gram / 8-token fast path when K runs
-    // past the drafter block, the --suffix-draft cascade (K_skip = XE_DFLASH_SUFFIX_SKIP, with backoff), or the
-    // opt-in XE_DFLASH_SUFFIX_LOOKUP=1 cascade (>=2-token match, with backoff).
-    xe2::SuffixCascade cascade(xe2::suffix_cascade_config(use_suffix ? suffix_k : 0, use_suffix && (k_max > k_blk),
+    // explicitly past the drafter block, the --suffix-draft cascade (K_skip = XE_DFLASH_SUFFIX_SKIP, with backoff), or
+    // the opt-in XE_DFLASH_SUFFIX_LOOKUP=1 cascade (with backoff). Default auto_suffix_ext runs Stage-A extension only.
+    xe2::SuffixCascade cascade(xe2::suffix_cascade_config(use_suffix ? suffix_k : 0, use_suffix && explicit_k_above_blk,
                                                           no_suffix_first, suffix_lookup));
 
     xe2::host_profile_reset();
@@ -7653,9 +7764,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         } catch (...) {}
     }
 
-    xe2::SuffixDrafter suffix(suffix_lookup ? xe2::kSuffixLookupMinMatch : 3, 8);
+    const int suf_min_n = cascade.config().enabled ? std::min(3, cascade.config().min_match_n) : 3;
+    xe2::SuffixDrafter suffix(suf_min_n, 8);
     if (use_suffix) {
-        const int idx_start = std::max(0, n_prompt - 32768);
+        const int idx_start = std::max(0, n_prompt - xe2::kSuffixLookupPromptCap);
         suffix.ingest(prompt.data() + idx_start, (size_t)(n_prompt - idx_start));
         suffix.ingest(&first_tok, 1);
     }
@@ -7776,8 +7888,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         bool used_suffix_first_step = false;
         bool used_chain_step = false;
         if (prefetched_suffix_first.num_draft > 0) {
-            // Zero-GPU-draft Suffix-First fast path: exact >=6-gram match directly supplies 8..15 draft tokens!
-            k = std::min(prefetched_suffix_first.num_draft, k_cap);
+            // Zero-GPU-draft Suffix-First fast path: cap weak 3-gram hits to <=4 tokens, full k_cap on >=4-gram copies!
+            k = xe2::cap_suffix_draft_len(prefetched_suffix_first, k_cap);
             for (int d = 0; d < k; ++d) {
                 draft_toks[(size_t)d] = prefetched_suffix_first.tokens[(size_t)d];
                 draft_is_suffix[(size_t)d] = 1;
@@ -7788,18 +7900,29 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             suffix_first_toks  += k;
         } else {
             const bool need_conf = adaptive || use_chain || use_suffix;
+            const bool use_early_k = adaptive && !rate_k;
+            int k1 = k_df_cap;
             if (prefetched_propose) {
                 if (!prefetched_eager) df.sync_propose();
+                const bool early_ok = use_early_k && (prefetched_k == k_df_cap);
                 df.propose_finish(prefetched_k, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
-                                  need_conf ? conf.data() : nullptr);
+                                  need_conf ? conf.data() : nullptr, /*record_finish=*/true,
+                                  early_ok ? &policy : nullptr, early_ok ? &k1 : nullptr);
                 prefetched_propose = false;
+                if (adaptive && !early_ok) {
+                    const xe2::Qwen4DraftRanks prefix{q_ids.data(), q_probs.data(), draft_toks.data()};
+                    k1 = policy.choose(conf.data(), k_df_cap, cost, rate_k ? &prefix : nullptr);
+                }
             } else {
                 // Always the k_df_cap-draft graph; adaptive K then verifies a prefix of the drafts.
                 df.propose(cur_tok, pos, k_df_cap, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
-                           need_conf ? conf.data() : nullptr);
+                           need_conf ? conf.data() : nullptr,
+                           use_early_k ? &policy : nullptr, use_early_k ? &k1 : nullptr);
+                if (adaptive && rate_k) {
+                    const xe2::Qwen4DraftRanks prefix{q_ids.data(), q_probs.data(), draft_toks.data()};
+                    k1 = policy.choose(conf.data(), k_df_cap, cost, &prefix);
+                }
             }
-            const xe2::Qwen4DraftRanks prefix{q_ids.data(), q_probs.data(), draft_toks.data()};
-            const int k1 = adaptive ? policy.choose(conf.data(), k_df_cap, cost, rate_k ? &prefix : nullptr) : k_df_cap;
             for (int d = 0; d < k1; ++d) draft_is_suffix[(size_t)d] = 0;
             k = k1;
 
@@ -8408,6 +8531,60 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         },
         [&](int row0, int rows, float* dst) { engine.read_prefill_logits_rows(row0, rows, dst); },
         [] {});
+}
+
+static int run_muse_glimmer_eval_prefill_logits(xe2::MuseGlimmerPipeline& pipe,
+                                                const std::string& in_path,
+                                                const std::string& out_path,
+                                                int prefill_chunk) {
+    std::ifstream ifs(in_path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open --eval-prefill-logits input: " + in_path);
+    int32_t hdr[2] = {0, 0};
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    const int S = hdr[0], L = hdr[1];
+    if (S <= 0 || L <= 0) throw std::runtime_error("--eval-prefill-logits invalid shape");
+    if (L > pipe.max_seq_len()) {
+        throw std::runtime_error("--eval-prefill-logits sequence length " + std::to_string(L) +
+                                 " exceeds max_seq " + std::to_string(pipe.max_seq_len()));
+    }
+    std::vector<int32_t> ids((size_t)S * (size_t)L);
+    ifs.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(ids.size() * sizeof(int32_t)));
+    if (!ifs) throw std::runtime_error("--eval-prefill-logits truncated input");
+    const int V = pipe.config().vocab_size;
+    const int max_ch = xe2::MuseGlimmerModel::kMaxVerify;
+    const int req_ch = (prefill_chunk > 0) ? prefill_chunk : max_ch;
+    const int eff_chunk = std::min(req_ch, max_ch);
+    if (req_ch > max_ch) {
+        std::printf("[eval-prefill-logits] muse_glimmer clamping chunk %d -> %d (MuseGlimmerModel::kMaxVerify)\n",
+                    req_ch, eff_chunk);
+    }
+    std::ofstream ofs(out_path, std::ios::binary);
+    if (!ofs) throw std::runtime_error("Cannot open --eval-prefill-logits output: " + out_path);
+    int32_t ohdr[3] = {S, L, V};
+    ofs.write(reinterpret_cast<const char*>(ohdr), sizeof(ohdr));
+
+    std::vector<int32_t> chunk_toks;
+    chunk_toks.reserve((size_t)eff_chunk);
+    std::vector<float> lg_f32;
+    std::vector<uint16_t> lg_f16((size_t)eff_chunk * (size_t)V);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < S; ++s) {
+        pipe.reset_kv();
+        const int* seq = ids.data() + (size_t)s * (size_t)L;
+        for (int p0 = 0; p0 < L; p0 += eff_chunk) {
+            const int ch = std::min(eff_chunk, L - p0);
+            chunk_toks.assign(seq + p0, seq + p0 + ch);
+            (void)pipe.forward(chunk_toks, p0, &lg_f32, /*all_logits=*/true, /*skip_logits=*/false);
+            eval_write_f16_rows(ofs, lg_f32.data(), lg_f16, (size_t)ch * (size_t)V);
+            if (!ofs) throw std::runtime_error("--eval-prefill-logits write failed: " + out_path);
+        }
+    }
+    ofs.flush();
+    if (!ofs) throw std::runtime_error("--eval-prefill-logits flush failed: " + out_path);
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[eval-prefill-logits] S=%d L=%d V=%d chunk=%d -> %s in %.2fs\n",
+                S, L, V, eff_chunk, out_path.c_str(), dt);
+    return 0;
 }
 
 using Glm5LineageCache = xe2::LineagePrefixCache<xe2::Glm5NextPipeline::PrefixSnap>;
@@ -10732,7 +10909,7 @@ static void print_usage() {
         "                                Requires --dflash for tap geometry; incompatible with serve/TP/PP/structured output.\n"
         "  --eval-seq-logits IN OUT     Write teacher-forced decode/verify row logits as [S,L,V] FP16.\n"
         "  --eval-prefill-logits IN OUT Write row logits scored after the real chunked prefill path as [S,L,V] FP16\n"
-        "                                (single-GPU Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense; unsupported shapes fail closed).\n"
+        "                                (single-GPU Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense, Muse Glimmer; unsupported shapes fail closed).\n"
         "  --eval-prefill-split P       With --eval-seq-logits: prefill [0,P), score [P,L) as [S,L-P,V] FP16.\n"
         "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
         "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
@@ -12660,12 +12837,12 @@ static int run_main(int argc, char** original_argv) {
     }
     const bool gemma4_type = (model_type == "gemma4" || model_type == "gemma4_text");
     const bool eval_seq_supported = qwen4_moe_type || qwen3_hybrid_type || gemma4_type;
-    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type;
+    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type || muse_glimmer_type;
     if (!eval_seq_in.empty() && !eval_seq_supported) {
         throw std::runtime_error("Fail-closed: --eval-seq-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, and Gemma-4 only (got model_type=" + model_type + ")");
     }
     if (!eval_prefill_in.empty() && !eval_prefill_supported) {
-        throw std::runtime_error("Fail-closed: --eval-prefill-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, and Llama/Qwen3 dense only (got model_type=" + model_type + ")");
+        throw std::runtime_error("Fail-closed: --eval-prefill-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense, and Muse Glimmer only (got model_type=" + model_type + ")");
     }
     if (want_dflash && qwen3_hybrid_type) {
         if (!dflash2_dir.empty()) {
@@ -12903,8 +13080,11 @@ static int run_main(int argc, char** original_argv) {
         return 1;
     }
     const int df_block = (qwen4_moe_type && !dflash_dir.empty()) ? xe2::peek_dflash2_block_size(dflash_dir) : 0;
+    const int q4_auto_suf_ext = (df_block > 0 && suffix_k == 0 && dflash_k == df_block - 1 && xe2::suffix_ext_enabled())
+        ? xe2::kSuffixExtDefault : 0;
+    const int q4_eff_suf_k = (suffix_k > 0) ? suffix_k : q4_auto_suf_ext;
     const int q4_ext_k = df_block > 0
-        ? std::min(15, (dflash_k >= df_block) ? std::max(dflash_k, suffix_k) : (dflash_k + suffix_k))
+        ? std::min(15, (dflash_k >= df_block) ? std::max(dflash_k, suffix_k) : (dflash_k + q4_eff_suf_k))
         : 0;
     const auto q4_chain_default = [&](int verify_rows) {
         return !(serve_mode && max_concurrent > 1) &&
@@ -13232,8 +13412,46 @@ static int run_main(int argc, char** original_argv) {
         selected = std::move(glm_selected);
     }
 
+    auto log_pp_auto_plan = [&](const std::vector<int>& candidate_ids, const xe2::PPPlan& plan,
+                                xe2::PPCacheMode mode, const char* fmt_tag, const char* cache_note) {
+        auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
+        std::string gpus, stages;
+        for (size_t i = 0; i < candidate_ids.size(); ++i) {
+            const auto& d = topology_devices[(size_t)candidate_ids[i]];
+            gpus += (i ? ", " : "") + std::to_string(candidate_ids[i]) + ":" + g(stage_fit_vram(d.topo.vram_bytes)) + " GiB " + d.arch_tag;
+        }
+        for (int k = 0; k < plan.pp(); ++k)
+            stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
+                      std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
+        const char* experts = cache_note ? cache_note
+                            : plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
+                                                                             : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
+                                             : "experts: resident in VRAM";
+        std::fprintf(stderr, "[xe-serve] topology (--pp auto%s): %zu GPU%s [%s] -> pp=%d | %s | %s\n",
+                     fmt_tag ? fmt_tag : "", candidate_ids.size(), candidate_ids.size() == 1 ? "" : "s",
+                     gpus.c_str(), plan.pp(), stages.c_str(), experts);
+    };
+
+    const bool dir_is_kroq = xe2::hwpolicy::dir_has_kroq_safetensors_header(model_dir);
     if (pp_auto && !qwen4_moe_type && !moe_pp_family && !muse_glimmer_type) {
-        std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+        if (dir_is_kroq) {
+            try {
+                bool is_kroq = false;
+                const xe2::PPCensus kc = xe2::kroq_pp_census_dir(model_dir, &is_kroq);
+                if (is_kroq && !kc.layer_bytes.empty()) {
+                    std::fprintf(stderr,
+                                 "[xe-serve] --pp auto (format=kroq, exact census=%.2f GiB): model_type=%s runs on one GPU "
+                                 "(pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n",
+                                 (double)kc.resident_total() / 1073741824.0, model_type.c_str());
+                } else {
+                    std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+                }
+            } catch (...) {
+                std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+        }
         pp_auto = false;
         pp_size = 1;
         selected = explicit_topology_ids.empty() ? choose_topology(1, false) : std::vector<int>{explicit_topology_ids.front()};
@@ -13255,20 +13473,28 @@ static int run_main(int argc, char** original_argv) {
         if (pp_size > 1 && !hy41_type) {
             pp_split_arg = xe2::topology_ids(std::vector<int>(plan.bounds.begin() + 1, plan.bounds.end() - 1));
         }
-        auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
-        std::string gpus, stages;
-        for (size_t i = 0; i < candidate_ids.size(); ++i) {
-            const auto& d = topology_devices[(size_t)candidate_ids[i]];
-            gpus += (i ? ", " : "") + std::to_string(candidate_ids[i]) + ":" + g(stage_fit_vram(d.topo.vram_bytes)) + " GiB " + d.arch_tag;
+        log_pp_auto_plan(candidate_ids, plan, mode, dir_is_kroq ? ", format=kroq" : "", nullptr);
+    } else if (pp_auto && dir_is_kroq && (muse_glimmer_type || nemochonk_type)) {
+        bool is_kroq = false;
+        const xe2::PPCensus kc = xe2::kroq_pp_census_dir(model_dir, &is_kroq);
+        if (is_kroq && !kc.layer_bytes.empty()) {
+            std::vector<xe2::PPDevice> cand;
+            cand.reserve(selected.size());
+            for (int id : selected) {
+                const auto& d = topology_devices[(size_t)id];
+                cand.push_back({id, stage_fit_vram(d.topo.vram_bytes), d.topo.bandwidth_gbps});
+            }
+            const std::vector<int> candidate_ids = selected;
+            const xe2::PPCacheMode mode = muse_glimmer_type ? xe2::PPCacheMode::Off : xe2::PPCacheMode::Auto;
+            const xe2::PPPlan plan = xe2::pp_auto_plan(kc, cand, mode);
+            pp_size = plan.pp();
+            pp_auto = false;
+            pp_set = true;
+            selected = plan.devices;
+            const char* note = muse_glimmer_type ? "dense: resident in VRAM"
+                             : plan.moe_cache ? "experts: streamed via engine tiering" : "experts: resident in VRAM";
+            log_pp_auto_plan(candidate_ids, plan, mode, ", format=kroq", note);
         }
-        for (int k = 0; k < plan.pp(); ++k)
-            stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
-                      std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
-        const char* experts = plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
-                                                                             : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
-                                             : "experts: resident in VRAM";
-        std::fprintf(stderr, "[xe-serve] topology (--pp auto): %zu GPU%s [%s] -> pp=%d | %s | %s\n", candidate_ids.size(), candidate_ids.size() == 1 ? "" : "s",
-                     gpus.c_str(), pp_size, stages.c_str(), experts);
     }
     if (selected.empty()) throw std::runtime_error("Fail-closed: GPU topology selection produced no device");
     device_idx = selected.front();
@@ -13788,7 +14014,7 @@ static int run_main(int argc, char** original_argv) {
         if (tp_size > 1 || ep_size > 1) {
             po.pp = 1;
         } else {
-            if (pp_auto || implicit_moe_pp) po.pp = 0;
+            if ((pp_auto || implicit_moe_pp) && !pp_set) po.pp = 0;
             else po.pp = pp_size;
         }
         po.devices = selected;
@@ -13988,6 +14214,12 @@ static int run_main(int argc, char** original_argv) {
         xe2::MuseGlimmerPipeline pipe(model_dir, po);
         const int eff_dflash_k = pipe.has_dflash() ? std::min(dflash_k, pipe.dflash_max_k()) : 0;
         std::printf("[muse_glimmer] %s | dflash_k=%d\n", pipe.describe().c_str(), eff_dflash_k);
+        if (!eval_prefill_in.empty()) {
+            if (!vision_path.empty() || want_vision || !cli_image_paths.empty()) {
+                throw std::runtime_error("Fail-closed: --eval-prefill-logits on muse_glimmer is text-only (omit --vision/--image)");
+            }
+            return run_muse_glimmer_eval_prefill_logits(pipe, eval_prefill_in, eval_prefill_out, prefill_chunk);
+        }
         if (!vision_path.empty()) {
             throw std::runtime_error("Fail-closed: muse_glimmer loads embedded vision weights from --model; separate --vision <path> is not supported");
         }

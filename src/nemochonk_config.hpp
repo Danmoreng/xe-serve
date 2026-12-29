@@ -49,10 +49,62 @@ struct NemoChonkSchemaReport {
     size_t mxfp4_expert_tensors = 0;
     size_t bf16_linear_tensors = 0;
     size_t fp8_qscale_tensors = 0;
+    size_t kroq_linear_tensors = 0;
+    size_t kroq_expert_tensors = 0;
     uint64_t text_bytes = 0;
     uint64_t mtp_bytes = 0;
     bool has_mtp = false;
 };
+
+struct NemoChonkKroqGeometry {
+    int num_blocks = 40;
+    int num_gdp_layers = 32;
+    int num_dsa_layers = 8;
+    int num_moe_layers = 28;
+    int num_dense_ffn_layers = 4;
+    int dim = 3072;
+    int hidden_dim = 12288;
+    int expert_latent_dim = 768;
+    int expert_hidden_dim = 4096;
+    int num_experts = 512;
+    int num_experts_per_tok = 10;
+    int n_heads = 16;
+    int n_kv_heads = 1;
+    int head_dim = 256;
+    int vocab_size = 262144;
+    int gdp_n_qk_heads = 24;
+    int gdp_n_v_heads = 24;
+    int gdp_qk_head_dim = 128;
+    int gdp_v_head_dim = 64;
+    int gdp_num_householder = 3;
+};
+
+inline constexpr NemoChonkKroqGeometry nc_kroq_nano_95b_geometry() noexcept {
+    return NemoChonkKroqGeometry{};
+}
+
+struct NcKroqColSlice {
+    int col_begin = 0;
+    int col_count = 0;
+};
+
+// Tile-aligned (256-col) ColK sharding for KroQ linear projections under TP=1/2.
+// Splits full_K / 256 tiles across ranks (e.g. K=768 -> rank 0 gets [0, 512), rank 1 gets [512, 768)).
+inline NcKroqColSlice nc_kroq_tp_col_k_slice(int full_K, int rank, int tp_size) {
+    if (tp_size <= 1) return {0, full_K};
+    if (rank < 0 || rank >= tp_size)
+        throw std::runtime_error("NemoChonk KroQ ColK shard: rank out of range");
+    if (full_K <= 0 || (full_K % 256) != 0)
+        throw std::runtime_error("NemoChonk KroQ ColK shard: full_K must be a positive multiple of 256");
+    const int total_tiles = full_K / 256;
+    if (total_tiles < tp_size)
+        throw std::runtime_error("NemoChonk KroQ ColK shard: fewer 256-col tiles than tp_size");
+    const int base = total_tiles / tp_size;
+    const int rem = total_tiles % tp_size;
+    const int begin_tiles = rank * base + std::min(rank, rem);
+    const int count_tiles = base + (rank < rem ? 1 : 0);
+    return {begin_tiles * 256, count_tiles * 256};
+}
 
 struct NemoChonkConfig {
     // Core dimensions
@@ -122,6 +174,7 @@ struct NemoChonkConfig {
     std::string experts_fake_quant;
     bool packed_mxfp4_routed_experts = false;
     bool exl3_mul1 = false; // EXL3 mul1 checkpoint in the Hugging Face layout (nemochonk_exl3.hpp)
+    bool kroq_v1 = false;   // KroQ / XeFITQ v4.1 checkpoint (canonical KRQ1/KRZ1 or legacy XEV4/XEZ4)
 
     // Optional FP8 quantization metadata (present on Nano, absent on Flash)
     bool has_fp8_qscales_config = false;
@@ -409,13 +462,27 @@ struct NemoChonkConfig {
         if (j.has("converted") && j.at("converted").type == JsonVal::Object) {
             c.packed_mxfp4_routed_experts = opt_bool(j.at("converted"), "PackMxfp4RoutedExperts", false);
         }
+        if (j.has("kroq_v1") && j.at("kroq_v1").type == JsonVal::Object) {
+            c.kroq_v1 = true;
+        }
+        if (c.experts_fake_quant == "kroq_v1" || c.experts_fake_quant == "xefitq_v4" ||
+            c.experts_fake_quant == "kroq") {
+            c.kroq_v1 = true;
+        }
         if (j.has("quantization") && j.at("quantization").type == JsonVal::Object) {
             const auto& q = j.at("quantization");
-            c.has_fp8_qscales_config = true;
-            if (q.has("block_size_out") && q.at("block_size_out").type == JsonVal::Number)
-                c.fp8_block_out = (int)q.at("block_size_out").as_int();
-            if (q.has("block_size_in") && q.at("block_size_in").type == JsonVal::Number)
-                c.fp8_block_in = (int)q.at("block_size_in").as_int();
+            const std::string qfmt = (q.has("format") && q.at("format").type == JsonVal::String) ? q.at("format").str
+                                   : (q.has("method") && q.at("method").type == JsonVal::String) ? q.at("method").str
+                                   : std::string();
+            if (qfmt == "kroq_v1" || qfmt == "kroq" || qfmt == "xefitq_v4" || qfmt == "xefitq_v4.1") {
+                c.kroq_v1 = true;
+            } else {
+                c.has_fp8_qscales_config = true;
+                if (q.has("block_size_out") && q.at("block_size_out").type == JsonVal::Number)
+                    c.fp8_block_out = (int)q.at("block_size_out").as_int();
+                if (q.has("block_size_in") && q.at("block_size_in").type == JsonVal::Number)
+                    c.fp8_block_in = (int)q.at("block_size_in").as_int();
+            }
         }
 
         if (j.has("mtp") && j.at("mtp").type == JsonVal::Object) {
@@ -522,9 +589,13 @@ struct NemoChonkConfig {
             throw std::runtime_error("NemoChonk: MoE latent/hidden dims must be multiples of 32");
         if (!expert_latent_rms_norm || renorm_strategy != "NORMALIZED_SIGMOID")
             throw std::runtime_error("NemoChonk: MoE requires expert_latent_rms_norm=true and NORMALIZED_SIGMOID");
+        if (exl3_mul1 && kroq_v1)
+            throw std::runtime_error("NemoChonk: exl3_mul1 and kroq_v1 cannot both be enabled");
         if (exl3_mul1 && ((expert_latent_dim % 128) != 0 || (expert_hidden_dim % 128) != 0))
             throw std::runtime_error("NemoChonk: EXL3 experts need latent/hidden dims that are multiples of 128");
-        if (!exl3_mul1 && (experts_fake_quant != "mxfp4" || !packed_mxfp4_routed_experts))
+        if (kroq_v1 && ((expert_latent_dim % 256) != 0 || (expert_hidden_dim % 256) != 0))
+            throw std::runtime_error("NemoChonk: KroQ experts need latent/hidden dims that are multiples of 256");
+        if (!exl3_mul1 && !kroq_v1 && (experts_fake_quant != "mxfp4" || !packed_mxfp4_routed_experts))
             throw std::runtime_error("NemoChonk: routed experts must be packed MXFP4 (PackMxfp4RoutedExperts=true)");
         if (has_mtp) {
             if (mtp_n_layers != 1 || mtp_depth < 1 || !mtp_is_moe || mtp_norm_strategy != "megatron")
@@ -560,6 +631,70 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
         if (is_mtp) rep.mtp_bytes += t.nbytes;
         else rep.text_bytes += t.nbytes;
     };
+    auto find_kroq_stem = [&](const std::string& base_name) -> std::string {
+        static constexpr const char* kSuffixes[] = {
+            ".kroq_v1", ".kroq", ".xefitq_v4p1", ".xefitq_v4", ".xefitq",
+        };
+        for (const char* suf : kSuffixes) {
+            const std::string stem = base_name + suf;
+            if (by_name.count(stem + ".header")) return stem;
+        }
+        return {};
+    };
+    auto check_kroq_proj = [&](const std::string& base_name, int64_t rows, int64_t cols,
+                               bool is_mtp, bool is_expert) {
+        const std::string stem = find_kroq_stem(base_name);
+        if (stem.empty())
+            throw std::runtime_error("NemoChonk KroQ schema: missing header tensor for '" + base_name + "'");
+        const auto& hdr = *by_name.at(stem + ".header");
+        if (hdr.nbytes != 48u)
+            throw std::runtime_error("NemoChonk KroQ schema: header '" + stem + ".header' nbytes != 48");
+        const NemoChonkTensorInfo* payload = nullptr;
+        for (const char* psuf : {".stream", ".packed", ".payload", ".trellis"}) {
+            auto pit = by_name.find(stem + psuf);
+            if (pit != by_name.end()) { payload = pit->second; break; }
+        }
+        if (!payload || payload->nbytes == 0)
+            throw std::runtime_error("NemoChonk KroQ schema: missing payload tensor for '" + base_name + "'");
+        auto svh_it = by_name.find(stem + ".svh");
+        if (svh_it == by_name.end())
+            throw std::runtime_error("NemoChonk KroQ schema: missing svh tensor '" + stem + ".svh'");
+        const uint64_t min_svh_b = (uint64_t)rows * 2ULL;
+        const uint64_t max_svh_b = (uint64_t)((rows + 15) & ~15LL) * 2ULL;
+        if (svh_it->second->nbytes < min_svh_b || svh_it->second->nbytes > max_svh_b)
+            throw std::runtime_error("NemoChonk KroQ schema: svh byte size mismatch for '" + stem + ".svh'");
+        const NemoChonkTensorInfo* suh = nullptr;
+        for (const char* ssuf : {".suh_f16", ".suh_bit1", ".suh"}) {
+            auto sit = by_name.find(stem + ssuf);
+            if (sit != by_name.end()) { suh = sit->second; break; }
+        }
+        if (!suh)
+            throw std::runtime_error("NemoChonk KroQ schema: missing suh tensor for '" + base_name + "'");
+        const uint64_t k_pad = (uint64_t)((cols + 255) & ~255LL);
+        const uint64_t exp_bit1_b = k_pad / 8ULL;
+        const uint64_t exp_fp16_b = k_pad * 2ULL;
+        if (suh->nbytes != exp_bit1_b && suh->nbytes != exp_fp16_b)
+            throw std::runtime_error("NemoChonk KroQ schema: suh byte size mismatch for '" + suh->name + "'");
+        uint64_t bytes = hdr.nbytes + payload->nbytes + svh_it->second->nbytes + suh->nbytes;
+        auto sr_it = by_name.find(stem + ".s_row");
+        if (sr_it != by_name.end()) {
+            if (sr_it->second->nbytes != (uint64_t)rows * sizeof(float))
+                throw std::runtime_error("NemoChonk KroQ schema: s_row byte size mismatch for '" + stem + ".s_row'");
+            bytes += sr_it->second->nbytes;
+        }
+        rep.required_tensors += 4;
+        if (is_expert) ++rep.kroq_expert_tensors;
+        else ++rep.kroq_linear_tensors;
+        if (is_mtp) rep.mtp_bytes += bytes;
+        else rep.text_bytes += bytes;
+    };
+    auto check_lin = [&](const std::string& base_name, int64_t rows, int64_t cols, bool is_mtp = false) {
+        if (cfg.kroq_v1 && !find_kroq_stem(base_name).empty()) {
+            check_kroq_proj(base_name, rows, cols, is_mtp, false);
+        } else {
+            check_t(base_name + ".weight", "BF16", {rows, cols}, is_mtp, false, true);
+        }
+    };
     auto check_opt_qscale = [&](const std::string& base_name, int64_t rows, int64_t cols) {
         std::string qname = base_name + ".qscale_weight";
         auto it = by_name.find(qname);
@@ -573,7 +708,7 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
     };
 
     check_t("tok_embeddings.weight", "BF16", {cfg.vocab_size, cfg.dim});
-    check_t("output.weight", "BF16", {cfg.vocab_size, cfg.dim}, false, false, true);
+    check_lin("output", cfg.vocab_size, cfg.dim);
     check_t("norm.weight", "BF16", {cfg.dim});
     check_t("wide_residual_readout.read_logit", "BF16", {cfg.num_residuals});
 
@@ -584,11 +719,11 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
         check_t(mp + "attention_connection.writer.write_logit", "BF16", {cfg.num_residuals});
         check_t(mp + "attention_connection.writer.discount.retention_logit", "BF16", {cfg.num_residuals});
         if (b.is_gdp) {
-            check_t(mp + "attention.wq.weight", "BF16", {cfg.gdp_q_dim(), cfg.dim}, false, false, true);
-            check_t(mp + "attention.wk.weight", "BF16", {cfg.gdp_k_dim(), cfg.dim}, false, false, true);
-            check_t(mp + "attention.wv.weight", "BF16", {cfg.gdp_v_dim(), cfg.dim}, false, false, true);
-            check_t(mp + "attention.wo_gate.weight", "BF16", {cfg.gdp_out_dim(), cfg.dim}, false, false, true);
-            check_t(mp + "attention.wo.weight", "BF16", {cfg.dim, cfg.gdp_out_dim()}, false, false, true);
+            check_lin(mp + "attention.wq", cfg.gdp_q_dim(), cfg.dim);
+            check_lin(mp + "attention.wk", cfg.gdp_k_dim(), cfg.dim);
+            check_lin(mp + "attention.wv", cfg.gdp_v_dim(), cfg.dim);
+            check_lin(mp + "attention.wo_gate", cfg.gdp_out_dim(), cfg.dim);
+            check_lin(mp + "attention.wo", cfg.dim, cfg.gdp_out_dim());
             check_t(mp + "attention.w_decay.weight", "BF16", {cfg.gdp_n_v_heads, cfg.dim}, false, false, true);
             check_t(mp + "attention.w_beta.weight", "BF16", {cfg.gdp_n_v_heads * cfg.gdp_num_householder, cfg.dim}, false, false, true);
             check_t(mp + "attention.q_conv1d.weight", "BF16", {cfg.gdp_q_dim(), cfg.gdp_conv_kernel});
@@ -598,10 +733,10 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
             check_t(mp + "attention.decay.dt_bias", "BF16", {cfg.gdp_n_v_heads});
             check_t(mp + "attention.o_norm.weight", "BF16", {cfg.gdp_out_dim()});
         } else {
-            check_t(mp + "attention.wq.weight", "BF16", {cfg.n_heads * cfg.head_dim, cfg.dim}, false, false, true);
-            check_t(mp + "attention.wk.weight", "BF16", {cfg.head_dim, cfg.dim}, false, false, true);
-            check_t(mp + "attention.wv.weight", "BF16", {cfg.head_dim, cfg.dim}, false, false, true);
-            check_t(mp + "attention.wo.weight", "BF16", {cfg.dim, cfg.n_heads * cfg.head_dim}, false, false, true);
+            check_lin(mp + "attention.wq", cfg.n_heads * cfg.head_dim, cfg.dim);
+            check_lin(mp + "attention.wk", cfg.head_dim, cfg.dim);
+            check_lin(mp + "attention.wv", cfg.head_dim, cfg.dim);
+            check_lin(mp + "attention.wo", cfg.dim, cfg.n_heads * cfg.head_dim);
             check_opt_qscale(mp + "attention.wq", cfg.n_heads * cfg.head_dim, cfg.dim);
             check_opt_qscale(mp + "attention.wk", cfg.head_dim, cfg.dim);
             check_opt_qscale(mp + "attention.wv", cfg.head_dim, cfg.dim);
@@ -609,7 +744,7 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
             if (b.has_indexer) {
                 check_t(mp + "attention.indexer.q_input_norm.weight", "BF16", {cfg.dim});
                 check_t(mp + "attention.indexer.q_input_norm.bias", "BF16", {cfg.dim});
-                check_t(mp + "attention.indexer.wq_b.weight", "BF16", {cfg.dsa_n_heads * cfg.dsa_head_dim, cfg.dim}, false, false, true);
+                check_lin(mp + "attention.indexer.wq_b", cfg.dsa_n_heads * cfg.dsa_head_dim, cfg.dim);
                 check_opt_qscale(mp + "attention.indexer.wq_b", cfg.dsa_n_heads * cfg.dsa_head_dim, cfg.dim);
                 check_t(mp + "attention.indexer.wk.weight", "BF16", {cfg.dsa_head_dim, cfg.dim}, false, false, true);
                 check_t(mp + "attention.indexer.k_norm.weight", "BF16", {cfg.dsa_head_dim});
@@ -624,8 +759,8 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
             check_t(fp + "ffn_connection.writer.write_logit", "BF16", {cfg.num_residuals});
             check_t(fp + "ffn_connection.writer.discount.retention_logit", "BF16", {cfg.num_residuals});
             if (b.ffn == NemoChonkFfnKind::Dense) {
-                check_t(fp + "ffn.ffn.w1.weight", "BF16", {cfg.hidden_dim, cfg.dim}, false, false, true);
-                check_t(fp + "ffn.ffn.w2.weight", "BF16", {cfg.dim, cfg.hidden_dim}, false, false, true);
+                check_lin(fp + "ffn.ffn.w1", cfg.hidden_dim, cfg.dim);
+                check_lin(fp + "ffn.ffn.w2", cfg.dim, cfg.hidden_dim);
                 check_opt_qscale(fp + "ffn.ffn.w1", cfg.hidden_dim, cfg.dim);
                 check_opt_qscale(fp + "ffn.ffn.w2", cfg.dim, cfg.hidden_dim);
             } else {
@@ -633,40 +768,48 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
                 check_t(fp + "shortcut_moe_pre_norm.weight", "BF16", {cfg.dim});
                 check_t(fp + "gate.weight", "BF16", {cfg.num_experts, cfg.dim}, false, false, true);
                 if (cfg.use_load_balancing_bias) check_t(fp + "router_biases", "F32", {cfg.num_experts});
-                check_t(fp + "routed_expert_down_proj.weight", "BF16", {cfg.expert_latent_dim, cfg.dim}, false, false, true);
+                check_lin(fp + "routed_expert_down_proj", cfg.expert_latent_dim, cfg.dim);
                 check_t(fp + "routed_expert_norm.weight", "BF16", {cfg.expert_latent_dim});
-                check_t(fp + "routed_expert_up_proj.weight", "BF16", {cfg.dim, cfg.expert_latent_dim}, false, false, true);
-                check_t(fp + "shared_experts.w1.weight", "BF16", {cfg.expert_hidden_dim, cfg.dim}, false, false, true);
-                check_t(fp + "shared_experts.w2.weight", "BF16", {cfg.dim, cfg.expert_hidden_dim}, false, false, true);
+                check_lin(fp + "routed_expert_up_proj", cfg.dim, cfg.expert_latent_dim);
+                check_lin(fp + "shared_experts.w1", cfg.expert_hidden_dim, cfg.dim);
+                check_lin(fp + "shared_experts.w2", cfg.dim, cfg.expert_hidden_dim);
                 check_opt_qscale(fp + "shared_experts.w1", cfg.expert_hidden_dim, cfg.dim);
                 check_opt_qscale(fp + "shared_experts.w2", cfg.dim, cfg.expert_hidden_dim);
                 for (int e = 0; e < (cfg.exl3_mul1 ? 0 : cfg.num_experts); ++e) {  // EXL3: nemochonk_exl3.hpp
                     const std::string ep = fp + "experts." + std::to_string(e) + ".";
-                    check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, false, true);
-                    check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, false, true);
-                    check_t(ep + "w2.weight", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 2}, false, true);
-                    check_t(ep + "w2.weight_scale", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 32}, false, true);
+                    if (cfg.kroq_v1) {
+                        if (by_name.count(ep + "w1.weight_scale") || by_name.count(ep + "w2.weight_scale")) {
+                            throw std::runtime_error("NemoChonk KroQ schema: unexpected MXFP4 weight_scale on '" + ep + "'");
+                        }
+                        check_kroq_proj(ep + "w1", cfg.expert_hidden_dim, cfg.expert_latent_dim, false, true);
+                        check_kroq_proj(ep + "w2", cfg.expert_latent_dim, cfg.expert_hidden_dim, false, true);
+                    } else {
+                        check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, false, true);
+                        check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, false, true);
+                        check_t(ep + "w2.weight", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 2}, false, true);
+                        check_t(ep + "w2.weight_scale", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 32}, false, true);
+                    }
                 }
             }
         }
     }
 
-    if (cfg.has_mtp && by_name.count("mtp_linear.weight")) {
+    if (cfg.has_mtp && (by_name.count("mtp_linear.weight") || (cfg.kroq_v1 && !find_kroq_stem("mtp_linear").empty()))) {
         rep.has_mtp = true;
-        check_t("mtp_linear.weight", "BF16", {cfg.dim, cfg.dim * 2}, true, false, true);
+        check_lin("mtp_linear", cfg.dim, cfg.dim * 2, true);
         check_t("mtp_norm.weight", "BF16", {cfg.dim}, true);
         check_t("mtp_norm_e.weight", "BF16", {cfg.dim}, true);
         check_t("mtp_norm_h.weight", "BF16", {cfg.dim}, true);
         const std::string mp = "mtp_layers.0.";
         check_t(mp + "attention_norm.weight", "BF16", {cfg.dim}, true);
         check_t(mp + "ffn_norm.weight", "BF16", {cfg.dim}, true);
-        check_t(mp + "attention.wq.weight", "BF16", {cfg.n_heads * cfg.head_dim, cfg.dim}, true, false, true);
-        check_t(mp + "attention.wk.weight", "BF16", {cfg.head_dim, cfg.dim}, true, false, true);
-        check_t(mp + "attention.wv.weight", "BF16", {cfg.head_dim, cfg.dim}, true, false, true);
-        check_t(mp + "attention.wo.weight", "BF16", {cfg.dim, cfg.n_heads * cfg.head_dim}, true, false, true);
+        check_lin(mp + "attention.wq", cfg.n_heads * cfg.head_dim, cfg.dim, true);
+        check_lin(mp + "attention.wk", cfg.head_dim, cfg.dim, true);
+        check_lin(mp + "attention.wv", cfg.head_dim, cfg.dim, true);
+        check_lin(mp + "attention.wo", cfg.dim, cfg.n_heads * cfg.head_dim, true);
         check_t(mp + "attention.indexer.q_input_norm.weight", "BF16", {cfg.dim}, true);
         check_t(mp + "attention.indexer.q_input_norm.bias", "BF16", {cfg.dim}, true);
-        check_t(mp + "attention.indexer.wq_b.weight", "BF16", {cfg.mtp_dsa_n_heads * cfg.mtp_dsa_head_dim, cfg.dim}, true, false, true);
+        check_lin(mp + "attention.indexer.wq_b", cfg.mtp_dsa_n_heads * cfg.mtp_dsa_head_dim, cfg.dim, true);
         check_t(mp + "attention.indexer.wk.weight", "BF16", {cfg.mtp_dsa_head_dim, cfg.dim}, true, false, true);
         check_t(mp + "attention.indexer.k_norm.weight", "BF16", {cfg.mtp_dsa_head_dim}, true);
         check_t(mp + "attention.indexer.k_norm.bias", "BF16", {cfg.mtp_dsa_head_dim}, true);
@@ -674,17 +817,25 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
         if (cfg.mtp_shortcut_moe) check_t(mp + "shortcut_moe_pre_norm.weight", "BF16", {cfg.dim}, true);
         check_t(mp + "gate.weight", "BF16", {cfg.num_experts, cfg.dim}, true, false, true);
         if (cfg.use_load_balancing_bias) check_t(mp + "router_biases", "F32", {cfg.num_experts}, true);
-        check_t(mp + "routed_expert_down_proj.weight", "BF16", {cfg.expert_latent_dim, cfg.dim}, true, false, true);
+        check_lin(mp + "routed_expert_down_proj", cfg.expert_latent_dim, cfg.dim, true);
         check_t(mp + "routed_expert_norm.weight", "BF16", {cfg.expert_latent_dim}, true);
-        check_t(mp + "routed_expert_up_proj.weight", "BF16", {cfg.dim, cfg.expert_latent_dim}, true, false, true);
-        check_t(mp + "shared_experts.w1.weight", "BF16", {cfg.expert_hidden_dim, cfg.dim}, true, false, true);
-        check_t(mp + "shared_experts.w2.weight", "BF16", {cfg.dim, cfg.expert_hidden_dim}, true, false, true);
+        check_lin(mp + "routed_expert_up_proj", cfg.dim, cfg.expert_latent_dim, true);
+        check_lin(mp + "shared_experts.w1", cfg.expert_hidden_dim, cfg.dim, true);
+        check_lin(mp + "shared_experts.w2", cfg.dim, cfg.expert_hidden_dim, true);
         for (int e = 0; e < (cfg.exl3_mul1 ? 0 : cfg.num_experts); ++e) {  // EXL3: nemochonk_exl3.hpp
             const std::string ep = mp + "experts." + std::to_string(e) + ".";
-            check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, true, true);
-            check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, true, true);
-            check_t(ep + "w2.weight", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 2}, true, true);
-            check_t(ep + "w2.weight_scale", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 32}, true, true);
+            if (cfg.kroq_v1) {
+                if (by_name.count(ep + "w1.weight_scale") || by_name.count(ep + "w2.weight_scale")) {
+                    throw std::runtime_error("NemoChonk KroQ schema: unexpected MXFP4 weight_scale on '" + ep + "'");
+                }
+                check_kroq_proj(ep + "w1", cfg.expert_hidden_dim, cfg.expert_latent_dim, true, true);
+                check_kroq_proj(ep + "w2", cfg.expert_latent_dim, cfg.expert_hidden_dim, true, true);
+            } else {
+                check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, true, true);
+                check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, true, true);
+                check_t(ep + "w2.weight", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 2}, true, true);
+                check_t(ep + "w2.weight_scale", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 32}, true, true);
+            }
         }
     }
     return rep;
