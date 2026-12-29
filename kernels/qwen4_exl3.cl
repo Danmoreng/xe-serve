@@ -5794,18 +5794,20 @@ kernel void KNAME( \
 }
 
 #ifdef EXL3_DECODE128_ONLY
-// The two half-subgroups need windows 12 bits apart. For the first
-// two windows both shifts are in 1..31. Select the shift amounts once
-// instead of building and selecting both windows every time.
+// Each subgroup half needs four 25-bit windows 12 bits apart.
+// Keep the lowest decoder state at bit zero to avoid a shift per window.
 inline void exl3_nc_b6_v4(const uint w0, const uint w1, const uint w2, const int ch,
                           uint* v0, uint* v1, uint* v2, uint* v3) {
     const uint wp = intel_sub_group_shuffle_up(w2, w2, 1);
     const uint m0 = (uint)(-(ch == 0)), t = 12u * ch;
-    *v0 = (wp << (16u + t)) | (w0 >> (16u - t));
-    *v1 = (w0 << ( 8u + t)) | (w1 >> (24u - t));
-    *v2 = select((w1 << 12) | (w2 >> 20), w1, m0);
-    *v3 = select((w2 << 4), (w1 << 24) | (w2 >> 8), m0);
+    *v0 = (wp << (12u + t)) | (w0 >> (20u - t));
+    *v1 = (w0 << ( 4u + t)) | (w1 >> (28u - t));
+    *v2 = select((w1 << 8) | (w2 >> 24), w1 >> 4, m0);
+    *v3 = select(w2, (w1 << 20) | (w2 >> 12), m0);
 }
+
+#define EXL3_NC_B6_TILE(V0, V1, V2, V3, S0, S1, S2, S3) \
+    exl3_tile_f16_raw_from_v4(V0, V1, V2, V3, (S0)-4u, (S1)-4u, (S2)-4u, (S3)-4u)
 
 // EXL3 b6, one projection and at most four input rows per expert. Keep the
 // four K partitions (including the order of every partial sum) independent
@@ -5857,7 +5859,7 @@ inline __attribute__((always_inline)) void exl3_nc_b6(
             for (int blk = p; blk < n_blk; blk += 4) {
                 const ushort8 xraw = intel_sub_group_block_read_us8((global const ushort*)(a0 + blk * 128));
                 sum = exl3_nc_add8(sum, xraw);
-                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, exl3_tile_f16_raw_from_v4, EXL3_DEC_M1_STEP);
+                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_DEC_M1_STEP);
             }
             const float dot = fma(acc, EXL3_C_MUL1_F32, sub_group_reduce_add(sum) * EXL3_D_MUL1_F32);
             part[p][0][n_sg][lane] = exl3_fwht16_lane(dot, lane);
@@ -5869,7 +5871,7 @@ inline __attribute__((always_inline)) void exl3_nc_b6(
                 const ushort8 x1 = intel_sub_group_block_read_us8((global const ushort*)(a1 + blk * 128));
                 sum.s0 = exl3_nc_add8(sum.s0, x0);
                 sum.s1 = exl3_nc_add8(sum.s1, x1);
-                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, exl3_tile_f16_raw_from_v4, EXL3_MOE_GRP2_STEP);
+                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_MOE_GRP2_STEP);
             }
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
@@ -5888,7 +5890,7 @@ inline __attribute__((always_inline)) void exl3_nc_b6(
                 sum.s1 = exl3_nc_add8(sum.s1, x1);
                 sum.s2 = exl3_nc_add8(sum.s2, x2);
                 sum.s3 = exl3_nc_add8(sum.s3, x3);
-                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, exl3_tile_f16_raw_from_v4, EXL3_MOE_GRP4_STEP);
+                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_MOE_GRP4_STEP);
             }
             for (int r = 0; r < rows; ++r) {
                 const float dot = fma(acc4[r], EXL3_C_MUL1_F32, sub_group_reduce_add(sum[r]) * EXL3_D_MUL1_F32);
@@ -5921,6 +5923,7 @@ EXL3_NC_B6(exl3_mul1_moe_dec_b6_nc_up, 4096, 768, 2)
 EXL3_NC_B6(exl3_mul1_moe_dec_b6_nc_down, 768, 4096, 2)
 EXL3_NC_B6(exl3_mul1_moe_dec_b6_nc_down_s1, 768, 4096, 1)
 EXL3_NC_B6(exl3_mul1_moe_dec_b6_nc_down_s4, 768, 4096, 4)
+#undef EXL3_NC_B6_TILE
 #undef EXL3_NC_B6
 #endif
 #undef EXL3_BLK_STEP_b6_M8M4

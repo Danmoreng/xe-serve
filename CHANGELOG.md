@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Performance
+- NemoChonk Nano aligns three-bit EXL3 expert windows at bit zero on the B70 small-row decode path.
 - NemoChonk Nano batches GDP and sparse attention across two speculative streams. Small FP8 projections and three-bit EXL3 expert kernels reduce decode time on Arc Pro B70. Older kernel packs retain the existing paths and report missing variants at load time.
 
 ---
