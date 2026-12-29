@@ -51,6 +51,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -606,6 +607,9 @@ std::string make_tool_call_id() {
 
 struct ToolParamSchema {
     std::unordered_map<std::string, std::string> param_types;
+    // Keep legacy coercion for unions. Only a single explicit container
+    // type can justify recovering a duplicated delimiter.
+    std::unordered_set<std::string> ambiguous_types{};
 };
 
 struct ParsedToolCall {
@@ -722,7 +726,7 @@ JsonVal coerce_tool_param_value(const std::string& raw, const std::string& decla
 // Qwen4 XML. Consume the entire body so a truncated parameter cannot turn into a zero-argument call.
 bool parse_xml_tool_call(std::string_view body,
                          const std::unordered_map<std::string, ToolParamSchema>& schemas,
-                         ParsedToolCall& out) {
+                         ParsedToolCall& out, bool framed = true) {
     constexpr std::string_view fn_open = "<function=", fn_close = "</function>";
     constexpr std::string_view param_open = "<parameter=", param_close = "</parameter>";
     if (!body.starts_with(fn_open) || !body.ends_with(fn_close)) return false;
@@ -740,7 +744,18 @@ bool parse_xml_tool_call(std::string_view body,
     // remaining list parses: candidates are tried left to right and the first structurally valid one
     // wins, keeping embedded tags inside the value. Inline (not newline-delimited) values stay strict:
     // an embedded parameter tag never survives.
-    struct RawParam { std::string key; std::string_view value; };
+    const auto& types = schema->second.param_types;
+    const auto container_type = [&](const std::string& key) {
+        const auto it = types.find(key);
+        if (it == types.end()) return JsonVal::Null;
+        return it->second == "array" ? JsonVal::Array : it->second == "object" ? JsonVal::Object : JsonVal::Null;
+    };
+    struct RawParam {
+        std::string key;
+        std::string_view value;
+        bool explicit_close;
+        bool own_line;
+    };
     std::vector<RawParam> raw;
     const auto parse_params = [&](auto&& self, std::string_view rest) -> bool {
         while (true) {
@@ -780,14 +795,26 @@ bool parse_xml_tool_call(std::string_view body,
                                 !schema->second.param_types.contains(ekey) ||
                                 std::any_of(raw.begin(), raw.end(),
                                             [&](const RawParam& p) { return p.key == ekey; })) continue;
-                            raw.push_back({key, value.substr(0, occ)});
+                            // Keep the existing missing-close recovery after a complete
+                            // container. An opener inside a JSON string cannot start a
+                            // new argument: the prefix would be incomplete.
+                            if (const auto expected = container_type(key); expected != JsonVal::Null) {
+                                if (occ == 0 || value[occ - 1] != '\n') continue;
+                                JsonVal prefix;
+                                if (!JsonParser::try_parse_strict(std::string(value.substr(0, occ)), prefix,
+                                                                  /*unique_fields=*/true) ||
+                                    prefix.type != expected) continue;
+                            }
+                            raw.push_back({key, value.substr(0, occ), false, false});
                             // value is a prefix of rest, so the continuation from the embedded opener
                             // carries the embedded parameter plus everything after the candidate closer.
                             if (self(self, rest.substr(occ))) { recovered = true; break; }
-                            raw.pop_back();
+                            raw.resize(mark);
                         }
-                        if (!recovered) continue;
-                        return true;
+                        if (recovered) return true;
+                        // A literal opener in a container survives only if the
+                        // entire value parses as that type below.
+                        if (container_type(key) == JsonVal::Null) continue;
                     }
                 } else if (value.find(param_close) != std::string_view::npos ||
                            value.find(param_open) != std::string_view::npos) {
@@ -795,7 +822,14 @@ bool parse_xml_tool_call(std::string_view body,
                 }
                 const size_t rem_start = rem.find_first_not_of(" \t\r\n");
                 if (rem_start != std::string_view::npos && !rem.substr(rem_start).starts_with(param_open)) continue;
-                raw.push_back({key, value});
+                // A quoted "</parameter><parameter=...>" inside JSON can
+                // otherwise look like the start of another real argument.
+                if (rem_start != rem.npos && !value.ends_with('\n') && container_type(key) != JsonVal::Null) {
+                    JsonVal prefix;
+                    if (!JsonParser::try_parse_strict(std::string(value), prefix) ||
+                        prefix.type != container_type(key)) continue;
+                }
+                raw.push_back({key, value, true, rem.starts_with('\n') || rem.starts_with("\r\n")});
                 if (rem_start != std::string_view::npos && !self(self, rem)) { raw.resize(mark); continue; }
                 return true;
             }
@@ -806,11 +840,38 @@ bool parse_xml_tool_call(std::string_view body,
     if (!parse_params(parse_params, body)) return false;
     JsonVal args;
     args.type = JsonVal::Object;
-    const auto& types = schema->second.param_types;
+    bool repaired = false;
     for (const auto& p : raw) {
         args.key_order.push_back(p.key);
         const auto type = types.find(p.key);
-        args.obj[p.key] = coerce_tool_param_value(strip_one_outer_newline(p.value), type == types.end() ? "" : type->second);
+        const auto expected = container_type(p.key);
+        const auto value = strip_one_outer_newline(p.value);
+        if (expected != JsonVal::Null && (p.value.find(param_close) != p.value.npos ||
+                                         p.value.find(param_open) != p.value.npos)) {
+            JsonVal parsed;
+            if (!JsonParser::try_parse_strict(value, parsed, /*unique_fields=*/true) || parsed.type != expected) {
+                // A complete, independently framed call may contain one extra
+                // closing line after a typed JSON value. Never combine this
+                // recovery with a missing delimiter or a second call.
+                if (!framed || repaired || !p.own_line || schema->second.ambiguous_types.contains(p.key) ||
+                    !(p.value.starts_with('\n') || p.value.starts_with("\r\n")) ||
+                    !p.value.ends_with('\n') || !value.ends_with(param_close) ||
+                    body.find("<tool_call>") != body.npos || body.find("</tool_call>") != body.npos ||
+                    body.find(fn_open) != body.npos || body.find(fn_close) != body.npos ||
+                    std::any_of(raw.begin(), raw.end(), [](const RawParam& r) { return !r.explicit_close; })) return false;
+                const auto json = value.substr(0, value.size() - param_close.size());
+                if (!json.ends_with('\n') ||
+                    !JsonParser::try_parse_strict(json, parsed, /*unique_fields=*/true) || parsed.type != expected)
+                    return false;
+                repaired = true;
+            }
+            args.obj[p.key] = std::move(parsed);
+        } else {
+            args.obj[p.key] = coerce_tool_param_value(value, type == types.end() ? "" : type->second);
+            // A partial JSON string can contain both delimiter spellings.
+            // Never stream a coerced string that a later chunk can turn into a container.
+            if (!framed && expected != JsonVal::Null && args.obj[p.key].type != expected) return false;
+        }
     }
     out.name = name;
     out.arguments_json = json_stringify_ordered(args);
@@ -819,7 +880,7 @@ bool parse_xml_tool_call(std::string_view body,
 
 bool parse_tool_call_body(const std::string& body,
                           const std::unordered_map<std::string, ToolParamSchema>& schemas,
-                          ParsedToolCall& out) {
+                          ParsedToolCall& out, bool framed = true) {
     // Qwen3 / Hermes JSON arguments may contain literal Qwen4 markup.
     const std::string trimmed = ascii_trim(body);
     if (!trimmed.empty() && trimmed[0] == '{') {
@@ -849,7 +910,7 @@ bool parse_tool_call_body(const std::string& body,
         }
         return true;
     }
-    return parse_xml_tool_call(trimmed, schemas, out);
+    return parse_xml_tool_call(trimmed, schemas, out, framed);
 }
 
 // GLM-5.3 XML body: the function name as bare text, then alternating <arg_key>/<arg_value> pairs.
@@ -1274,8 +1335,8 @@ public:
                 if (!hold_.empty() && !(next_index_ > 0 && is_all_ascii_ws(hold_))) add_text(out, hold_);
             } else if (started_) {
                 // The client already has this call open: it ends here, whole if its body parses, else cut.
-                end_stream(hold_, out);
-            } else if (format_ == ToolFormat::Qwen && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc)) {
+                end_stream(hold_, out, /*framed=*/false);
+            } else if (format_ == ToolFormat::Qwen && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc, /*framed=*/false)) {
                 // Recover only a complete XML function when the model omitted the outer closing tag.
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
@@ -1317,7 +1378,7 @@ private:
     bool parse_stream_prefix(std::string_view body, size_t end, ParsedToolCall& tc) const {
         std::string head = ascii_trim(body.substr(0, end));
         if (!head.ends_with("</function>")) head += "</function>";
-        return parse_xml_tool_call(head, schemas_, tc);
+        return parse_xml_tool_call(head, schemas_, tc, /*framed=*/false);
     }
 
     // The next Args piece: TC's arguments JSON less its closing brace, past what was sent, if it extends it.
@@ -1368,9 +1429,9 @@ private:
     // The streamed call ends, at </tool_call> (BODY is its body) or at the end of the output (BODY is what arrived).
     // Whole when BODY parses as this call. Else cut: it keeps the parameters up to the last </parameter> when they
     // parse and extend what was sent, otherwise exactly what was sent.
-    void end_stream(const std::string& body, ToolParseOut& out) {
+    void end_stream(const std::string& body, ToolParseOut& out, bool framed = true) {
         ParsedToolCall tc;
-        const bool whole = parse_tool_call_body(body, schemas_, tc) && tc.name == stream_call_.name &&
+        const bool whole = parse_tool_call_body(body, schemas_, tc, framed) && tc.name == stream_call_.name &&
                            std::string_view(tc.arguments_json).starts_with(sent_);
         if (!whole) {
             const size_t pe = body.rfind("</parameter>");
@@ -1723,7 +1784,13 @@ bool parse_tools_and_choice(const JsonVal& jbody,
                 if (params.has("properties") && params.at("properties").type == JsonVal::Object) {
                     for (const auto& kv : params.at("properties").obj) {
                         std::string ty = schema_type_of_prop(kv.second);
-                        if (!ty.empty()) schema.param_types[kv.first] = std::move(ty);
+                        if (!ty.empty()) {
+                            const auto& prop = kv.second;
+                            if (prop.at("type").type != JsonVal::String || prop.has("anyOf") ||
+                                prop.has("oneOf") || prop.has("allOf") || prop.has("$ref"))
+                                schema.ambiguous_types.insert(kv.first);
+                            schema.param_types[kv.first] = std::move(ty);
+                        }
                     }
                 }
             }
