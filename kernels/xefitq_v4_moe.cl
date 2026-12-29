@@ -199,14 +199,18 @@ inline uint xm_bsum_b16_fp32_bias(const ushort s) {
     return dot_acc_sat(as_uchar4((uint)s * XM_MUL1_MULT), (uchar4)(1, 1, 1, 1), 0x4B000000u);
 }
 
-inline float xm_cubic02_f32_from_bias(const uint b_bias) {
-    const float bf = as_float(b_bias);
-    const float t  = fma(bf, XM_C_MUL1_F32, XM_BIAS_D_MUL1_F32);
-    return t * fma(XM_CUBIC_C1_F32, t * t, XM_CUBIC_C0_F32);
-}
+// 3-op algebraically folded cubic_warp(0.02) matching xefitq_v4_decode.cl Wave 8:
+//   t_tilde = fma(bf, ct, dt) = sqrt(c1/c0) * t,  w = alpha * fma(t_tilde, t_tilde * t_tilde, t_tilde)
+// Global minimax float32 constants across all 1021 bsum values [0..1020]:
+//   max_abs_err = 1.92e-4, rms_err = 7.58e-5 (10x tighter than normative cubic02_f16: max 1.91e-3).
+#define XM_FOLD3_C_F32   0.0009569108951836824f
+#define XM_FOLD3_D_F32   (-8027.638671875f)
+#define XM_FOLD3_ALPHA   6.701884746551514f
 
 inline float xm_cubic02_f32_from_s16(const ushort s) {
-    return xm_cubic02_f32_from_bias(xm_bsum_b16_fp32_bias(s));
+    const float bf = as_float(xm_bsum_b16_fp32_bias(s));
+    const float t  = fma(bf, XM_FOLD3_C_F32, XM_FOLD3_D_F32);
+    return fma(t, t * t, t);
 }
 
 #if !defined(XEFITQ_PORTABLE_CPU) && !defined(XE_TARGET_DG2)
@@ -925,8 +929,8 @@ __kernel void xefitq_v4_moe_grouped_m1_gateup_silu(
                     const float s = slm_red_u[0][c128];
                     u_val = (u_hout == 1) ? (s * XM_INV_SQRT16) : s;
                 }
-                g_val = (g_val * (float)svh_base[gn]) * meta.gate_g;
-                u_val = (u_val * (float)svh_base[I_local + gn]) * meta.up_g;
+                g_val = (g_val * (float)svh_base[gn]) * (meta.gate_g * XM_FOLD3_ALPHA);
+                u_val = (u_val * (float)svh_base[I_local + gn]) * (meta.up_g * XM_FOLD3_ALPHA);
                 const float gf = xm_bf16_to_f32(xm_f32_to_bf16_rne(g_val));
                 const float uf = xm_bf16_to_f32(xm_f32_to_bf16_rne(u_val));
                 const float out_f = (gf / (1.0f + exp(-gf))) * uf;
@@ -950,7 +954,7 @@ __kernel void xefitq_v4_moe_grouped_m1_gateup_silu(
         const uint p_n16   = (pj == 0) ? meta.gate_n16    : meta.up_n16;
         const uint p_mask  = (pj == 0) ? meta.gate_mask16 : meta.up_mask16;
         const uint p_flags = (pj == 0) ? meta.gate_flags  : meta.up_flags;
-        const float p_g    = (pj == 0) ? meta.gate_g      : meta.up_g;
+        const float p_g_raw = (pj == 0) ? meta.gate_g     : meta.up_g;
         __global const uchar  *w_p   = slot_base + (ulong)p_off;
         __global const ushort *suh_p = suh_base + (size_t)(pj * H);
         __global const half   *svh_p = svh_base + (size_t)(pj * I_local);
@@ -959,6 +963,7 @@ __kernel void xefitq_v4_moe_grouped_m1_gateup_silu(
         const int p_hin  = (int)((p_flags >> XF_MOE_FLAG_H_IN_SHIFT) & 3u);
         const int p_hout = (int)((p_flags >> XF_MOE_FLAG_H_OUT_SHIFT) & 3u);
         const int p_usuh = (int)((p_flags >> XF_MOE_FLAG_USE_SUH_SHIFT) & 3u);
+        const float p_g  = p_g_raw * ((p_b18 == 0 && p_n16 >= 24u && p_n16 <= 80u && (p_n16 & 1u) == 0u) ? XM_FOLD3_ALPHA : 1.0f);
 
         float acc0 = 0.0f, acc1 = 0.0f;
         __attribute__((opencl_unroll_hint(1)))
@@ -1146,7 +1151,7 @@ __kernel void xefitq_v4_moe_grouped_m1_down(
             } else if (d_hout == 1) {
                 out_f = xm_fwht16_lane(out_f, lane) * XM_INV_SQRT16;
             }
-            d_exp_out[(size_t)p * (size_t)H + (size_t)gn] = xm_f32_to_bf16_rne(out_f * (float)svh_d[gn] * meta.down_g);
+            d_exp_out[(size_t)p * (size_t)H + (size_t)gn] = xm_f32_to_bf16_rne(out_f * (float)svh_d[gn] * (meta.down_g * XM_FOLD3_ALPHA));
         }
         return;
     }
@@ -1236,7 +1241,8 @@ __kernel void xefitq_v4_moe_grouped_m1_down(
         } else if (d_hout == 1) {
             val = xm_fwht16_lane(val, lane) * XM_INV_SQRT16;
         }
-        d_exp_out[(size_t)p * (size_t)H + (size_t)gn] = xm_f32_to_bf16_rne(val * (float)svh_d[gn] * meta.down_g);
+        const float d_g = meta.down_g * ((d_b18 == 0 && meta.down_n16 >= 24u && meta.down_n16 <= 80u && (meta.down_n16 & 1u) == 0u) ? XM_FOLD3_ALPHA : 1.0f);
+        d_exp_out[(size_t)p * (size_t)H + (size_t)gn] = xm_f32_to_bf16_rne(val * (float)svh_d[gn] * d_g);
     }
 }
 

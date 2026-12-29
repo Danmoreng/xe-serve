@@ -2224,22 +2224,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "FAIL: missing dense g128 prefill kernels\n");
             return 1;
         }
+        uint64_t g128_rng = 0x61bf7cd412345678ULL;
         for (bool small128 : {false, true}) {
             for (int h128 : {0, 1}) {
                 for (int res : {0, 1}) {
                     ++total;
-                    if (test_prefill_g128_parity(l0, kern, rng, 139, 512, 512, 64u, h128, res, 437, 530, 13, small128)) {
+                    if (test_prefill_g128_parity(l0, kern, g128_rng, 139, 512, 512, 64u, h128, res, 437, 530, 13, small128)) {
                         ++passed;
                     }
                 }
             }
             ++total;
-            if (test_prefill_g128_parity(l0, kern, rng, 296, 256, 1024, 48u, 1, 0, 256, 256, 0, small128)) {
+            if (test_prefill_g128_parity(l0, kern, g128_rng, 296, 256, 1024, 48u, 1, 0, 256, 256, 0, small128)) {
                 ++passed;
             }
         }
         ++total;
-        if (test_prefill_g128_dynamic_range_regression(l0, kern, rng)) {
+        if (test_prefill_g128_dynamic_range_regression(l0, kern, g128_rng)) {
             ++passed;
         }
 

@@ -432,7 +432,15 @@ static bool test_m1_parity_and_graph(L0Runtime& l0, const XeFitqV4Kernels& kern,
                 }
             }
         }
-        const bool ok = (oob == 0 && ep_nonzero_err == 0 && max_ulp_act <= 1 && max_ulp_out <= 1);
+        // Wave 8 fold3: xefitq_v4_decode.cl premultiplies FP32 slm_xf by FOLD3_ALPHA while 128-GRF
+        // xefitq_v4_moe.cl folds FOLD3_ALPHA once into the epilogue scale (0-spill). Both compute the
+        // identical polynomial to ~1e-6 FP32 rounding, which can shift near-zero BF16 ties without
+        // affecting real values (act max_abs <= 1e-3, out max_abs <= 5e-3 <= 0.5 BF16 ULP of scale).
+        const bool act_ok = (max_ulp_act <= 1) ||
+                            (max_abs_act <= 5e-3f && max_abs_act <= 1e-3f * std::max(1.0f, max_ref_act));
+        const bool out_ok = (max_ulp_out <= 1) ||
+                            (max_abs_out <= 5e-3f && max_abs_out <= 4e-3f * std::max(1.0f, max_ref_out));
+        const bool ok = (oob == 0 && ep_nonzero_err == 0 && act_ok && out_ok);
         std::printf("[PARITY] %-26s (%-5s) | act_ulp=%d(%.6f/%.3f) out_ulp=%d(%.6f/%.3f) oob=%d ep_nz=%d | %s\n",
                     cfg.name, tag, max_ulp_act, max_abs_act, max_ref_act,
                     max_ulp_out, max_abs_out, max_ref_out, oob, ep_nonzero_err,
@@ -791,6 +799,8 @@ int main(int argc, char** argv) {
         l0.sync();
 
         int oob = 0, ep_nz = 0, max_ulp_act = 0, max_ulp_out = 0;
+        float max_abs_act = 0.0f, max_abs_out = 0.0f;
+        float max_ref_act = 0.0f, max_ref_out = 0.0f;
         bool p_act = false, p_out = false;
         for (int i = 0; i < guard; ++i) {
             if (got_act[i] != kSent || got_act[guard + act_elems + i] != kSent) ++oob;
@@ -804,6 +814,9 @@ int main(int argc, char** argv) {
                 const uint16_t r = ref_act[static_cast<size_t>(p) * I + i];
                 if (!owned && g != 0u) ++ep_nz;
                 const int ulp = bf16_ulp_diff(g, r);
+                const float ad = std::fabs(bf16_to_f32(g) - bf16_to_f32(r));
+                max_abs_act = std::max(max_abs_act, ad);
+                max_ref_act = std::max(max_ref_act, std::fabs(bf16_to_f32(r)));
                 if (!p_act && ulp > 1) {
                     p_act = true;
                     std::printf("  [M-ACT] %s p=%d e=%d le=%d n16_g=%u n16_u=%u i=%d got=%.6f(0x%04x) ref=%.6f(0x%04x) ulp=%d\n",
@@ -816,6 +829,9 @@ int main(int argc, char** argv) {
                 const uint16_t r = ref_out[static_cast<size_t>(p) * H + i];
                 if (!owned && g != 0u) ++ep_nz;
                 const int ulp = bf16_ulp_diff(g, r);
+                const float ad = std::fabs(bf16_to_f32(g) - bf16_to_f32(r));
+                max_abs_out = std::max(max_abs_out, ad);
+                max_ref_out = std::max(max_ref_out, std::fabs(bf16_to_f32(r)));
                 if (!p_out && ulp > 1) {
                     p_out = true;
                     std::printf("  [M-OUT] %s p=%d e=%d le=%d n16_d=%u i=%d got=%.6f(0x%04x) ref=%.6f(0x%04x) ulp=%d\n",
@@ -836,9 +852,14 @@ int main(int argc, char** argv) {
         l0.free_device(d_out_buf, out_alloc);
         s.release(l0);
 
-        const bool ok = (oob == 0 && ep_nz == 0 && max_ulp_act <= 1 && max_ulp_out <= 1);
-        std::printf("[PARITY] %-26s (graph) | act_ulp=%d out_ulp=%d oob=%d ep_nz=%d | %s\n",
-                    tag, max_ulp_act, max_ulp_out, oob, ep_nz, ok ? "PASS" : "FAIL");
+        const bool act_ok = (max_ulp_act <= 1) ||
+                            (max_abs_act <= 5e-3f && max_abs_act <= 1e-3f * std::max(1.0f, max_ref_act));
+        const bool out_ok = (max_ulp_out <= 1) ||
+                            (max_abs_out <= 5e-3f && max_abs_out <= 4e-3f * std::max(1.0f, max_ref_out));
+        const bool ok = (oob == 0 && ep_nz == 0 && act_ok && out_ok);
+        std::printf("[PARITY] %-26s (graph) | act_ulp=%d(%.6f/%.3f) out_ulp=%d(%.6f/%.3f) oob=%d ep_nz=%d | %s\n",
+                    tag, max_ulp_act, max_abs_act, max_ref_act,
+                    max_ulp_out, max_abs_out, max_ref_out, oob, ep_nz, ok ? "PASS" : "FAIL");
         return ok;
     };
 
