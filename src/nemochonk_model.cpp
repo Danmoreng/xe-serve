@@ -1661,6 +1661,17 @@ struct NemoChonkModel::Impl {
         rt->launch(k_x3_pre[1], (uint32_t)(n_tiles * (L / 128)), 1, 1, 128, 1, 1, s_moe_h, tier.w2_slab, x3_svh(1), perm,
                    s_moe_tiles, nt, output, P, L, I, E, 1);
     }
+    // Decode specializations share the general kernels' numerical contract.
+    // Older packs are usable, but a missing specialization must be visible at load time.
+    ze_kernel_handle_t decode_variant(ze_module_handle_t mod, const char* name) const {
+        auto kernel = rt->try_get_kernel(mod, name);
+        if (!kernel) {
+            std::fprintf(stderr, "[nemochonk] missing %s, using general decode for affected shapes. "
+                                 "Rebuild the kernel pack to enable this variant.\n", name);
+        }
+        return kernel;
+    }
+
     void x3_load_kernels();
     ze_kernel_handle_t k_x3_head_rot = nullptr, k_x3_head_dec = nullptr;
     ze_kernel_handle_t k_x3_proj_rot = nullptr, k_x3_proj_dec = nullptr;
@@ -7526,11 +7537,11 @@ void NemoChonkModel::Impl::x3_load_kernels() {
     const int bits[2] = {x3_lay.bits1, x3_lay.bits2};
     if (rt->arch_tag_ == "bmg_g31" && cfg.expert_latent_dim == 768 && cfg.expert_hidden_dim == 4096 &&
         !env_flag_on("XE_NC_NO_X3_SMALL")) {
-        if (bits[0] == 6) k_x3_nc_up = rt->try_get_kernel(m128, "exl3_mul1_moe_dec_b6_nc_up");
+        if (bits[0] == 6) k_x3_nc_up = decode_variant(m128, "exl3_mul1_moe_dec_b6_nc_up");
         if (bits[1] == 6) {
-            k_x3_nc_down_s1 = rt->try_get_kernel(m128, "exl3_mul1_moe_dec_b6_nc_down_s1");
-            k_x3_nc_down = rt->try_get_kernel(m128, "exl3_mul1_moe_dec_b6_nc_down");
-            k_x3_nc_down_s4 = rt->try_get_kernel(m128, "exl3_mul1_moe_dec_b6_nc_down_s4");
+            k_x3_nc_down_s1 = decode_variant(m128, "exl3_mul1_moe_dec_b6_nc_down_s1");
+            k_x3_nc_down = decode_variant(m128, "exl3_mul1_moe_dec_b6_nc_down");
+            k_x3_nc_down_s4 = decode_variant(m128, "exl3_mul1_moe_dec_b6_nc_down_s4");
         }
     }
     for (int p = 0; p < 2; ++p) {
@@ -7822,10 +7833,10 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_q4_0_gemv = rt.get_kernel(d.mod128, "nc_q4_0_gemv_f32");
     d.k_fp8_gemv = rt.get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16");
     if (!env_flag_on("XE_NC_NO_FP8_FULL")) {
-        d.k_fp8_full[1] = rt.try_get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16_full_m1");
-        d.k_fp8_full[2] = rt.try_get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16_full_m2");
-        d.k_fp8_full[3] = rt.try_get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16_full_m3");
-        d.k_fp8_full[4] = rt.try_get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16_full_m4");
+        d.k_fp8_full[1] = d.decode_variant(d.mod128, "nc_fp8_u8_gemv_bf16_full_m1");
+        d.k_fp8_full[2] = d.decode_variant(d.mod128, "nc_fp8_u8_gemv_bf16_full_m2");
+        d.k_fp8_full[3] = d.decode_variant(d.mod128, "nc_fp8_u8_gemv_bf16_full_m3");
+        d.k_fp8_full[4] = d.decode_variant(d.mod128, "nc_fp8_u8_gemv_bf16_full_m4");
     }
     d.k_fp8_narrow_gemv = rt.get_kernel(d.mod128, "nc_fp8_narrow_gemv_bf16");
     d.k_fp8_smallk_gemv = rt.get_kernel(d.mod128, "nc_fp8_smallk_gemv_bf16");
@@ -7872,11 +7883,11 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_dsa_idx_k_store_fp8 = rt.get_kernel(d.mod128, "nc_dsa_idx_k_store_fp8");
     d.k_dsa_idx_q_quant_fp8 = rt.get_kernel(d.mod128, "nc_dsa_idx_q_quant_fp8");
     d.k_dsa_idx_score_fp8 = rt.get_kernel(d.mod128, "nc_dsa_idx_score_fp8");
-    d.k_dsa_idx_score_fp8_bm = rt.try_get_kernel(d.mod128, "nc_dsa_idx_score_fp8_bm");
+    d.k_dsa_idx_score_fp8_bm = d.decode_variant(d.mod128, "nc_dsa_idx_score_fp8_bm");
     if (!env_flag_on("XE_NC_NO_IDX_REUSE")) {
-        d.k_dsa_idx_score_pair = rt.try_get_kernel(d.mod128, "nc_dsa_idx_score_fp8_rows2");
-        d.k_dsa_idx_score_triple = rt.try_get_kernel(d.mod128, "nc_dsa_idx_score_fp8_rows3");
-        if (opt.slots > 1) d.k_dsa_idx_score_pair_slots = rt.try_get_kernel(d.mod128, "nc_dsa_idx_score_fp8_rows2_slots");
+        d.k_dsa_idx_score_pair = d.decode_variant(d.mod128, "nc_dsa_idx_score_fp8_rows2");
+        d.k_dsa_idx_score_triple = d.decode_variant(d.mod128, "nc_dsa_idx_score_fp8_rows3");
+        if (opt.slots > 1) d.k_dsa_idx_score_pair_slots = d.decode_variant(d.mod128, "nc_dsa_idx_score_fp8_rows2_slots");
     }
     d.k_dsa_idx_score_fp8_xmx = rt.get_kernel(d.mod256, "nc_dsa_idx_score_fp8_xmx");
     d.k_dsa_idx_score_fp8_xmx_bm = rt.try_get_kernel(d.mod256, "nc_dsa_idx_score_fp8_xmx_bm");
@@ -7886,8 +7897,8 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     if (opt.slots > 1) {
         d.k_gdp_conv_silu_slots = rt.try_get_kernel(d.mod128, "nc_gdp_conv_silu_slots_bf16");
         d.k_gdp_recur_h3_slots = rt.try_get_kernel(d.mod128, "nc_gdp_recur_h3_slots_bf16");
-        d.k_gdp_conv_pair = rt.try_get_kernel(d.mod128, "nc_gdp_conv_pair_bf16");
-        d.k_gdp_recur_pair = rt.try_get_kernel(d.mod128, "nc_gdp_recur_h3_pair_bf16");
+        d.k_gdp_conv_pair = d.decode_variant(d.mod128, "nc_gdp_conv_pair_bf16");
+        d.k_gdp_recur_pair = d.decode_variant(d.mod128, "nc_gdp_recur_h3_pair_bf16");
         d.k_dsa_kv_store_fp8_slots = rt.try_get_kernel(d.mod128, "nc_dsa_kv_store_fp8_slots");
         d.k_dsa_idx_k_store_fp8_slots = rt.try_get_kernel(d.mod128, "nc_dsa_idx_k_store_fp8_slots");
         d.k_dsa_idx_score_fp8_slots = rt.try_get_kernel(d.mod128, "nc_dsa_idx_score_fp8_slots");
