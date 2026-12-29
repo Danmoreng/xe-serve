@@ -3,6 +3,7 @@
 
 #include "qwen4_dflash2.hpp"
 #include "draft_head_blocks.hpp"
+#include "env_num.hpp"
 #include "json_mini.hpp"
 #include "qwen4_dflash_w4.hpp"
 
@@ -616,6 +617,13 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
             // writes at [pos .. pos + K1 - 1] never collide with live sliding-window positions [pos - W + 1 .. pos - 1].
             ring_cap_ = std::max(ring_cap_, 2 * cfg_.sliding_window);
         }
+    }
+    proposal_temp_scale_ = shared_weights ? shared_weights->proposal_temp_scale_
+        : static_cast<float>(env_double("XE_DFLASH_PROPOSAL_TEMP_SCALE", 1.0, 0.25, 2.0, EmptyIs::Error));
+    if (proposal_temp_scale_ != 1.0f) {
+        if (is_xedraft_) df_fail("XE_DFLASH_PROPOSAL_TEMP_SCALE requires DFlash-2");
+        std::fprintf(stderr, "[dflash2-q4] proposal temperature scale=%.6g for top-k sampling\n",
+                     static_cast<double>(proposal_temp_scale_));
     }
     const bool xedraft_auto_w4 = is_xedraft_v2() && xedraft_cfg_.default_proj == "w4a16";
     use_w4_ = env_switch_default("XE_DFLASH_W4", xedraft_auto_w4);
@@ -4480,6 +4488,9 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
     const float* cand_vals = sharded ? merged_val : root.h_cand_val_;
 
     // Greedy (T=0) or sampled chain over the selector's edge scores; q = the distribution each draft was drawn from.
+    // Keep the target filters, the adaptive policy's pre-draw confidence and
+    // greedy selection unchanged. Export the exact q used for each draw.
+    const float proposal_temp = sp.uses_gpu_topk() ? sp.temperature * proposal_temp_scale_ : sp.temperature;
     int prev_idx = 0;
     float local_probs[64];
     float host_scores[64];
@@ -4497,7 +4508,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         // (the drawn candidate's own q may not; see qwen4_adaptive_k.hpp).
         if (conf_out) conf_out[step] = top_prob_t1(row, top_k);
         float* p_dst = q_probs_out ? (q_probs_out + (size_t)step * top_k) : local_probs;
-        const int chosen = sampler.sample_small_logits(row, top_k, sp.temperature, p_dst);
+        const int chosen = sampler.sample_small_logits(row, top_k, proposal_temp, p_dst);
         if (step == 0) {
             tree_d0_r2_ = -1;
             tree_d1_cond_ = -1;

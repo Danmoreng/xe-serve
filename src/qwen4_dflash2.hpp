@@ -514,6 +514,7 @@ private:
     L0Runtime& l0_;                     // rank 0
     Q4DFlash2Config cfg_;
     bool is_xedraft_ = false;
+    float proposal_temp_scale_ = 1.0f;
     XeDraftConfig xedraft_cfg_;
     bool xe_hints_ = false;
     bool xe_host_copy_bonus_ = false; // v3+: apply copy_bonus in propose_finish() instead of open_k attention hints
