@@ -246,6 +246,24 @@ private:
     MedianEma fixed_;
 };
 
+// Non-owning view of the top-16 sampler rows for this call to choose().
+// Never read the rank of a draft to decide whether to include that draft.
+// Only a token already included in the verification prefix can supply a rank.
+struct Qwen4DraftRanks {
+    const int* ids;
+    const float* probabilities;
+    const int* tokens;
+
+    int rank(int d) const {
+        const int* row = ids + 16 * d;
+        const float* q = probabilities + 16 * d;
+        const int* picked = std::find(row, row + 16, tokens[d]);
+        if (picked == row + 16) throw std::logic_error("DFlash-2 proposal outside selector row");
+        const float chosen = q[picked - row];
+        return (int)std::count_if(q, q + 16, [chosen](float p) { return p > chosen; });
+    }
+};
+
 // XE_DFLASH_ADAPTIVE_K=1: how many of the k_cap drafts of a step the target verifies.
 //
 //   E_tok(k) = 1 + sum_{j<k} prod_{d<=j} p_hat[d]       expected tokens a step emits when it verifies k drafts
@@ -311,13 +329,22 @@ public:
     double rho() const { return rho_; }
     int rho_samples() const { return rho_n_; }
 
+    // XE_DFLASH_RATE_K prices extra rows at the recent rate of accepted + bonus
+    // tokens per ms. Keep both averages in the policy for the current request.
+    void observe_rate(int k, int accepted, const Qwen4VerifyCost& cost) {
+        constexpr double alpha = 0.08;
+        units_ = (1 - alpha) * units_ + alpha * (1 + accepted);
+        ms_ = (1 - alpha) * ms_ + alpha * (cost.fixed_ms() + ver(cost, k + 1));
+    }
+
     // conf[0..k_cap-1]: top_prob_t1 of each step's selector row (propose's conf_out). Returns k in [1, k_cap].
-    int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost) {
+    int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost,
+               const Qwen4DraftRanks* prefix = nullptr) {
         k_cap = std::clamp(k_cap, 1, kMaxK);
         const int step = steps_++;
         if (step < kWarmupSteps || cost.drafting_slots() > 1) return k_cap;
 
-        const unsigned cand = (kCandidates & upto(k_cap)) | (1u << k_cap);
+        const unsigned cand = prefix ? upto(k_cap) : ((kCandidates & upto(k_cap)) | (1u << k_cap));
         const unsigned ready = cand & cost.recorded();
         unsigned avail = ready ? ready : cand;
         for (unsigned m = cand & ~avail; m; m &= m - 1) {
@@ -333,13 +360,31 @@ public:
         } else {
             double p[kMaxK];
             for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], ema_acc_[d]); // not reached yet: history only
-            p[0] = blend(ema_acc_[0], conf[0]);
-            int seen = 0; // p[0..seen] include this step's confidence
+            // The common fixed cost cancels from the incremental decision. A
+            // 20% margin hedges against optimistic forecasts for unseen rows.
+            const double price = ms_ > 0.0 ? 1.2 * units_ / ms_ : 0.0;
+            const auto value = [&](int n) {
+                if (!prefix) return score(p, n, cost);
+                return expected_tokens(p, n) - price * ver(cost, n + 1);
+            };
+            const auto prior = [&](int d) {
+                if (!prefix) return blend(ema_acc_[d], conf[d]);
+                const double c = confidence(conf[d]);
+                return 0.12 * ema_acc_[d] + 0.88 * (0.28 + 0.69 * c * c);
+            };
+            p[0] = prior(0);
+            int seen = 0;
             for (unsigned m = avail & (avail - 1); m; m &= m - 1) {
-                while (seen < k) { ++seen; p[seen] = blend(ema_acc_[seen], conf[seen]); }
-                const double stop = score(p, k, cost);
-                double cont = 0.0;
-                for (unsigned a = m; a; a &= a - 1) cont = std::max(cont, score(p, std::countr_zero(a), cost));
+                // At a stop after k drafts, ranks [0,k) and confidence [0,k]
+                // are known before drawing draft k. Everything else is history.
+                while (seen < k) {
+                    if (prefix) p[seen] = posterior(p[seen], conf[seen], seen, prefix->rank(seen));
+                    ++seen;
+                    p[seen] = prior(seen);
+                }
+                const double stop = value(k);
+                double cont = -std::numeric_limits<double>::infinity();
+                for (unsigned a = m; a; a &= a - 1) cont = std::max(cont, value(std::countr_zero(a)));
                 if (!(cont > stop)) break; // ties stop: the shorter verify
                 k = std::countr_zero(m);
             }
@@ -486,6 +531,25 @@ private:
     double score(const double* p, int k, const Qwen4VerifyCost& cost) const {
         return expected_tokens(p, k) / (cost.fixed_ms() + ver(cost, k + 1));
     }
+
+    static double confidence(double c) {
+        return std::clamp(std::isfinite(c) ? c : 0.0, 0.0, 1.0);
+    }
+
+    // Approximate conditional acceptance fitted to Qwen4 top-16 traces.
+    // These estimates only predict work. The verifier still uses the original
+    // probabilities, including on a low-ranked draw or a tie.
+    static double posterior(double prior, double conf, int d, int rank) {
+        const double c = confidence(conf);
+        double estimate;
+        if (rank == 0) estimate = 0.31 + 0.66 * c * c;
+        else if (rank == 1) estimate = std::min(0.48, 0.25 + 0.33 * c);
+        else estimate = rank == 2 ? 0.34 : 0.24;
+        if (d == 0) estimate += rank == 0 ? 0.02 : 0.06;
+        return 0.10 * prior + 0.90 * estimate;
+    }
+
+    double units_ = 0.0, ms_ = 0.0;
 
     static double blend(double acc, double conf) {
         if (!(conf >= 0.0)) conf = 0.0; // NaN

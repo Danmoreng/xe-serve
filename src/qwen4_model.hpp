@@ -1895,7 +1895,8 @@ private:
                          bool grp_ready = false, int grp_mode = 0, int grp_stride = 0,
                          const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr,
                          bool* skip_moe_red_out = nullptr);
-    void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols = 0);
+    void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols = 0,
+                                    bool pack_prefix = true);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,

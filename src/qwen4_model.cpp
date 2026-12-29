@@ -8308,11 +8308,15 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     }
 }
 
-void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols) {
+void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols, bool pack_prefix) {
     if (!exl3_loaded_ || !lm_head_exl3_.is_exl3 || lm_head_exl3_.exl3_parts.size() != 1) {
         throw std::runtime_error("Fail-closed: launch_exl3_lm_head_logits without loaded EXL3 lm_head");
     }
     const Q4Exl3Part& part = lm_head_exl3_.exl3_parts[0];
+    if (draft_cols < 0 || draft_cols > part.N || draft_cols % 128 ||
+        (pack_prefix && draft_cols > part.N / 2)) {
+        throw std::invalid_argument("EXL3 draft projection requires complete tiles and non-overlapping copies");
+    }
     const int cols = draft_cols ? draft_cols : part.N;
     const int slot = exl3_bits2_index(part.bits2);
     if (slot < 0 || k_exl3_lmhead_dec_[(size_t)slot] == nullptr) {
@@ -8348,7 +8352,9 @@ void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M,
     // The grid shrinks, but the kernel still addresses weights and outputs
     // with part.N. Pack only the initialized prefixes for top-k and readback.
     // Copies are ordered by increasing row on the same in-order list.
-    if (draft_cols && M > 1) {
+    // DFlash top-16 can consume whole chunks at the physical pitch. It
+    // must not read the uninitialized suffix of any row.
+    if (draft_cols && pack_prefix && M > 1) {
         auto* logits = static_cast<float*>(out_f32);
         for (int r = 1; r < M; ++r)
             l0_.d2d(logits + (size_t)r * cols, logits + (size_t)r * part.N, (size_t)cols * sizeof(float));
