@@ -3398,6 +3398,298 @@ kernel void qwen4_hc_down_w8g32_a8_pre_m16_n256(
         }
     }
 }
+
+// 2c-v8. Wave 11A: Fused HC Part 1 (comb + RMSNorm + INT8 actq + inject dot) + Part 2 (W8G32 x A8 Down GEMM).
+//        16M x 256N, 32 SGs (512 threads), 36.3 KiB SLM. Loops stream-by-stream s=0..3:
+//        Phase A computes stream s comb_norm for all 16 tokens (2 halves x 2 batches of 4 tokens), writes global
+//        hc_norm_i8/hc_norm_sx (L2-hot for hc_up at hc_m_sub=512) AND keeps stream s INT8 in x_slm[16][1024]
+//        plus inj_tot[16][4] in SLM (eliminating partial_inj DRAM + 2.56 GB/prefill of hc_norm_i8 DRAM reads!).
+//        Phase B runs 261-TOPS DPAS reading x_slm directly (0 DRAM reads of Xi8!) with exact (s0+s1)+(s2+s3)
+//        FP32 accumulation order (no SLM reduction needed -> 100% bit-exact with comb_norm_i8only + down_m16_n256).
+//        Grid: (1, ceil(M/16), 1), Local: (512, 1, 1). Requires H == 2048 and N == 256.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256(
+    global ushort*       restrict hc_state,    // [M, 4*H] BF16 (in-place updated if has_prev!=0)
+    global const ushort* restrict prev_blk,    // [M, H] BF16
+    global const float*  restrict prev_inj,    // [M, 4] FP32
+    global const ushort* restrict norm_w,      // [4*H] BF16 (1+w)
+    global const ushort* restrict w_inj,       // [4, 4*H] BF16
+    global char*         restrict hc_norm_i8,  // [M, 4*H] INT8
+    global float*        restrict hc_norm_sx,  // [M, 4] FP32
+    global const uint*   restrict W_vnni,      // [N/16, 4*H/32, 8, 16] uint32
+    global const ushort* restrict S_g32,       // [N/16, 4*H/32, 16] BF16 group-32 scales
+    global char*         restrict Y_lr_i8,     // [M, N] INT8
+    global float*        restrict Y_lr_sx,     // [M] FP32
+    global float*        restrict inj_out,     // [M, 4] FP32
+    const int M,
+    const int H,
+    const int N,
+    const int has_prev,
+    const int has_inj,
+    const float eps
+) {
+    const int m0      = (int)get_group_id(1) * 16;
+    const int lid     = (int)get_local_id(0);
+    const int sg      = lid >> 4;       // 0..31
+    const int lane    = lid & 15;       // 0..15
+    const int half_id = lid >> 8;       // 0..1 (Phase A: 2 halves x 256 threads)
+    const int loc_id  = lid & 255;      // 0..255 (Phase A: 1 uint4 = 8 BF16 per thread -> 2048 = H)
+    const int sub_sg  = loc_id >> 4;    // 0..15  (Phase A: 16 subgroups per half)
+    const int sm      = sg >> 4;        // 0..1   (Phase B: rows 0..7 vs 8..15)
+    const int sn      = sg & 15;        // 0..15  (Phase B: 16 x 16 = 256 cols)
+
+    local ushort x_slm[16][1024]      __attribute__((aligned(64))); // 32 KiB (stream s INT8 as ushort)
+    local float  sg_sq[2][4][16]      __attribute__((aligned(64))); // 512 B
+    local float  sg_max[2][4][16]     __attribute__((aligned(64))); // 512 B
+    local float  sg_inj[2][4][4][16]  __attribute__((aligned(64))); // 2 KiB
+    local float  hn_sx_slm[16]        __attribute__((aligned(64))); // 64 B
+    local float  inj_tot[16][4]       __attribute__((aligned(64))); // 256 B
+    local float  s_rmax[2][8][16]     __attribute__((aligned(64))); // 1 KiB
+
+    const int hs_stride = H >> 1;       // uint4 per [4*H] row (1024)
+    const int pb_stride = H >> 3;       // uint4 per [H] row (256)
+    const int k32_s     = H >> 5;       // 64
+    const int k32_tot   = H >> 3;       // 256
+    const int nb        = sn;
+    const int r0        = sm * 8;
+    global const uint*   w_nb = W_vnni + (long)nb * k32_tot * 128;
+    global const ushort* s_nb = S_g32  + (long)nb * k32_tot * 16;
+
+    #define Q4O_CNDN_PFW(KB) \
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w_nb, 64, k32_tot * 8, 64, (int2)(0, (KB) * 8))
+
+    float8 a01 = (float8)(0.0f);
+    float8 a23 = (float8)(0.0f);
+
+    for (int s = 0; s < 4; ++s) {
+        if (s > 0) barrier(CLK_LOCAL_MEM_FENCE);
+
+        // ---- Phase A: comb + RMSNorm + INT8 quant + inject dot for stream s across 16 tokens ----
+        global const ushort* wr = norm_w + (long)s * H;
+        global const ushort* wj = w_inj  + (long)s * H;
+        const uint4 wv = ((global const uint4*)wr)[loc_id];
+        float w[8];
+        q4_hc_unpack8(wv, w);
+
+        uint4 iv[4];
+        if (has_inj) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                iv[k] = ((global const uint4*)(wj + (long)k * (4L * H)))[loc_id];
+            }
+        }
+
+        for (int tb = 0; tb < 2; ++tb) {
+            const int r_base = half_id * 8 + tb * 4;
+            uint4 hv[4], pv[4];
+            float inj_s[4];
+
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int gm = m0 + r_base + t;
+                if (gm < M) {
+                    global ushort* hr = hc_state + (long)gm * (4 * H) + (long)s * H;
+                    hv[t] = ((global const uint4*)hr)[loc_id];
+                    if (has_prev) {
+                        pv[t] = ((global const uint4*)(prev_blk + (long)gm * H))[loc_id];
+                        inj_s[t] = prev_inj[(long)gm * 4 + s];
+                    }
+                } else {
+                    hv[t] = (uint4)(0);
+                    pv[t] = (uint4)(0);
+                    inj_s[t] = 0.0f;
+                }
+            }
+
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int gm = m0 + r_base + t;
+                float sum_sq = 0.0f;
+                if (gm < M) {
+                    float x[8];
+                    q4_hc_unpack8(hv[t], x);
+                    if (has_prev) {
+                        float p[8];
+                        q4_hc_unpack8(pv[t], p);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) x[j] = fma(p[j], inj_s[t], x[j]);
+                        hv[t] = q4_hc_pack8(x);
+                        global ushort* hr = hc_state + (long)gm * (4 * H) + (long)s * H;
+                        ((global uint4*)hr)[loc_id] = hv[t];
+                        q4_hc_unpack8(hv[t], x);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) sum_sq = fma(x[j], x[j], sum_sq);
+                }
+                sum_sq = sub_group_reduce_add(sum_sq);
+                if (lane == 0) sg_sq[half_id][t][sub_sg] = sum_sq;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int gm = m0 + r_base + t;
+                const float rsum = sub_group_reduce_add(sg_sq[half_id][t][lane]);
+                const float inv_r = rsqrt(rsum / (float)H + eps);
+                float nv[8];
+                float lm = 0.0f;
+                if (gm < M) {
+                    float x[8];
+                    q4_hc_unpack8(hv[t], x);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) nv[j] = x[j] * inv_r * (1.0f + w[j]);
+                    const uint4 pk = q4_hc_pack8(nv);
+                    hv[t] = pk;
+                    float nb_f[8];
+                    q4_hc_unpack8(pk, nb_f);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) lm = fmax(lm, fabs(nb_f[j]));
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) nv[j] = 0.0f;
+                }
+                lm = sub_group_reduce_max(lm);
+                if (lane == 0) sg_max[half_id][t][sub_sg] = lm;
+
+                if (has_inj) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        float a = 0.0f;
+                        if (gm < M) {
+                            float q[8];
+                            q4_hc_unpack8(iv[k], q);
+                            a = fma(nv[0], q[0], 0.0f);
+                            #pragma unroll
+                            for (int j = 1; j < 8; ++j) a = fma(nv[j], q[j], a);
+                        }
+                        a = sub_group_reduce_add(a);
+                        if (lane == 0) sg_inj[half_id][t][k][sub_sg] = a;
+                    }
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            if (has_inj) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (sub_sg < 4) {
+                        const float ps = sub_group_reduce_add(sg_inj[half_id][t][sub_sg][lane]);
+                        if (lane == 0) {
+                            const int r = r_base + t;
+                            if (s == 0) inj_tot[r][sub_sg] = ps;
+                            else        inj_tot[r][sub_sg] += ps;
+                        }
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int r  = r_base + t;
+                const int gm = m0 + r;
+                float amax = sub_group_reduce_max(sg_max[half_id][t][lane]);
+                amax = fmax(amax, 1e-12f);
+                if (loc_id == 0) {
+                    const float sc = amax / 127.0f;
+                    hn_sx_slm[r] = (gm < M) ? sc : 0.0f;
+                    if (gm < M) hc_norm_sx[(long)gm * 4 + s] = sc;
+                }
+                if (gm < M) {
+                    const float inv_s = 127.0f / amax;
+                    float nb_f[8];
+                    q4_hc_unpack8(hv[t], nb_f);
+                    uchar o[8];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(nb_f[j] * inv_s, -127.0f, 127.0f));
+                    const uint2 q2 = as_uint2(vload8(0, o));
+                    ((global uint2*)(hc_norm_i8 + (long)gm * (4 * H) + (long)s * H))[loc_id] = q2;
+                    vstore4(as_ushort4(q2), loc_id, &x_slm[r][0]);
+                } else {
+                    vstore4((ushort4)(0), loc_id, &x_slm[r][0]);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        // ---- Phase B: W8G32 x A8 Down GEMM for stream s (reads x_slm directly, 0 DRAM reads of Xi8!) ----
+        const int kb0 = s * k32_s;
+        float8 f = (float8)(0.0f);
+        if (sm == 0) {
+            Q4O_CNDN_PFW(kb0);
+            Q4O_CNDN_PFW(kb0 + 2);
+        }
+        for (int kl = 0; kl < k32_s; kl += 2) {
+            const int kb = kb0 + kl;
+            if (sm == 0 && kl + 4 < k32_s) Q4O_CNDN_PFW(kb + 4);
+
+            const int8  b0  = as_int8(intel_sub_group_block_read8(w_nb + (long)kb * 128));
+            const int8  b1  = as_int8(intel_sub_group_block_read8(w_nb + (long)(kb + 1) * 128));
+            const float sc0 = bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)kb * 16));
+            const float sc1 = bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)(kb + 1) * 16));
+
+            const int kslm0 = kl * 16 + lane;
+            const short8 ax0 = (short8)(
+                (short)x_slm[r0 + 0][kslm0], (short)x_slm[r0 + 1][kslm0],
+                (short)x_slm[r0 + 2][kslm0], (short)x_slm[r0 + 3][kslm0],
+                (short)x_slm[r0 + 4][kslm0], (short)x_slm[r0 + 5][kslm0],
+                (short)x_slm[r0 + 6][kslm0], (short)x_slm[r0 + 7][kslm0]);
+            int8 t0 = intel_sub_group_i8_i8_matrix_mad_k32(ax0, b0, (int8)(0));
+            f = fma(convert_float8(t0), (float8)(sc0), f);
+
+            const int kslm1 = kslm0 + 16;
+            const short8 ax1 = (short8)(
+                (short)x_slm[r0 + 0][kslm1], (short)x_slm[r0 + 1][kslm1],
+                (short)x_slm[r0 + 2][kslm1], (short)x_slm[r0 + 3][kslm1],
+                (short)x_slm[r0 + 4][kslm1], (short)x_slm[r0 + 5][kslm1],
+                (short)x_slm[r0 + 6][kslm1], (short)x_slm[r0 + 7][kslm1]);
+            int8 t1 = intel_sub_group_i8_i8_matrix_mad_k32(ax1, b1, (int8)(0));
+            f = fma(convert_float8(t1), (float8)(sc1), f);
+        }
+
+        const float sxa = (lane < 8) ? hn_sx_slm[r0 + lane] : 0.0f;
+        const float8 sxb = Q4O_G32A8_BCAST8(sxa, 0);
+        if (s < 2) a01 = fma(f, sxb, a01);
+        else       a23 = fma(f, sxb, a23);
+    }
+    #undef Q4O_CNDN_PFW
+    (void)hs_stride;
+    (void)pb_stride;
+
+    // ---- Epilogue: SiLU + row-wise INT8 quant of Y_lr + final sigmoid inj_out ----
+    if (has_inj && lid < 16) {
+        const int gm = m0 + lid;
+        if (gm < M) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(inj_tot[lid][r] * 0.25f)));
+            }
+        }
+    }
+
+    const float8 xh = (a01 + a23) * 0.25f;
+    const float8 yh = xh * native_recip((float8)(1.0f) + native_exp(-xh));
+
+    float yv[8];
+    vstore8(yh, 0, yv);
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float mv = sub_group_reduce_max(fabs(yv[r]));
+        if (lane == 0) s_rmax[sm][r][sn] = mv;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int gm = m0 + r0 + r;
+        if (gm < M) {
+            const float amax = fmax(sub_group_reduce_max(s_rmax[sm][r][lane]), 1e-12f);
+            if (sn == 0 && lane == 0) Y_lr_sx[gm] = amax / 127.0f;
+            const uchar q = (uchar)(char)(int)rint(clamp(yv[r] * (127.0f / amax), -127.0f, 127.0f));
+            intel_sub_group_block_write_uc((global uchar*)Y_lr_i8 + (long)gm * N + nb * 16, q);
+        }
+    }
+}
 #undef Q4O_G32A8_MM
 #undef Q4O_G32A8_BCAST8
 #endif // QWEN4_OPS_DECODE128_ONLY

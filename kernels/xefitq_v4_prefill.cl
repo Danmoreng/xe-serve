@@ -926,6 +926,443 @@ __kernel void xefitq_v4_prefill_had128_actq_g128_s8(
     xf_actq_g128_core(X_bf16, Suh, Out_s8, Sx, M, K, use_suh, 1);
 }
 
+inline void xf_load_suh_f8(
+    __global const ushort *__restrict Suh,
+    const int k0,
+    const int use_suh,
+    const int lane,
+    float sv[8]
+) {
+    if (use_suh == 2) {
+        const ushort8 sr = xf_sg_load_us8(Suh + k0, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sv[j] = (float)as_half(sr[j]);
+    } else if (use_suh != 0) {
+        const ushort8 sr = xf_sg_load_us8(Suh + k0, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sv[j] = xf_bf16_to_f32(sr[j]);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sv[j] = 1.0f;
+    }
+}
+
+inline float xf_actq_g128_h128_branch_row(
+    const float xf[8],
+    const float sv[8],
+    __global char *__restrict op_row,
+    const int lane
+) {
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = xf[j] * sv[j];
+    xf_fwht128_sg16(v, lane);
+    float mx = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) mx = fmax(mx, fabs(v[j]));
+    const float gmax  = sub_group_reduce_max(mx);
+    const bool  valid = isfinite(gmax) && (gmax > 1e-12f);
+    const float scale = valid ? fmax(gmax * (1.0f / 127.0f), 1e-12f) : 1e-12f;
+    const float inv_s = valid ? (127.0f / gmax) : 0.0f;
+    uchar8 ob;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float vj = valid ? v[j] : 0.0f;
+        ob[j] = (uchar)(as_uint(fma(vj, inv_s, FP32_MAGIC_BIAS)) & 0xFFu);
+    }
+    xf_sg_store_uc8((__global uchar *)op_row, ob, lane);
+    return scale;
+}
+
+// (A4d) Wave 11A: 2-way Multi-Suh single-read g128 H_128 ActQ (qkv+z 30x, gate+up 40x).
+//       Reads X_bf16 ONCE per 16x128 tile, applies per-branch Suh + H_128 + g128 RNE quant in registers.
+//       100% bit-identical (0.0 max error) to two calls to xefitq_v4_prefill_had128_actq_g128_s8.
+//       Grid: (ceil(ceil(M/16) * (K/128) / 8), 1, 1), Local: (128, 1, 1), 0 B SLM, 0 barriers.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_had128_actq_g128_s8_multi2(
+    __global const ushort *__restrict X_bf16,
+    __global const ushort *__restrict Suh0,
+    __global const ushort *__restrict Suh1,
+    __global char         *__restrict Out0_s8,
+    __global float        *__restrict Sx0,
+    __global char         *__restrict Out1_s8,
+    __global float        *__restrict Sx1,
+    const int M,
+    const int K,
+    const int use_suh0,
+    const int use_suh1
+) {
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int n128    = K >> 7;
+    const int m_tiles = (M + 15) >> 4;
+    const int tid_sg  = (int)get_group_id(0) * 8 + sg;
+    const int mt      = tid_sg / n128;
+    if (mt >= m_tiles) return;
+    const int blk = tid_sg - mt * n128;
+    const int m0  = mt << 4;
+    const int k0  = blk << 7;
+
+    float sv0[8], sv1[8];
+    xf_load_suh_f8(Suh0, k0, use_suh0, lane, sv0);
+    xf_load_suh_f8(Suh1, k0, use_suh1, lane, sv1);
+
+    __global const ushort *xp  = X_bf16  + (long)m0 * (long)K + k0;
+    __global char         *op0 = Out0_s8 + (long)m0 * (long)K + k0;
+    __global char         *op1 = Out1_s8 + (long)m0 * (long)K + k0;
+    const int rem = min(16, M - m0);
+    float my_scale0 = 1e-12f;
+    float my_scale1 = 1e-12f;
+
+    if (rem == 16) {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int r = 0; r < 16; ++r) {
+            const ushort8 xr = xf_sg_load_us8(xp + (long)r * (long)K, lane);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) xf[j] = xf_bf16_to_f32(xr[j]);
+            const float sc0 = xf_actq_g128_h128_branch_row(xf, sv0, op0 + (long)r * (long)K, lane);
+            const float sc1 = xf_actq_g128_h128_branch_row(xf, sv1, op1 + (long)r * (long)K, lane);
+            my_scale0 = (lane == r) ? sc0 : my_scale0;
+            my_scale1 = (lane == r) ? sc1 : my_scale1;
+        }
+        const long sx_idx = (long)blk * (long)M + (long)(m0 + lane);
+        Sx0[sx_idx] = my_scale0;
+        Sx1[sx_idx] = my_scale1;
+    } else {
+        for (int r = 0; r < rem; ++r) {
+            const ushort8 xr = xf_sg_load_us8(xp + (long)r * (long)K, lane);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) xf[j] = xf_bf16_to_f32(xr[j]);
+            const float sc0 = xf_actq_g128_h128_branch_row(xf, sv0, op0 + (long)r * (long)K, lane);
+            const float sc1 = xf_actq_g128_h128_branch_row(xf, sv1, op1 + (long)r * (long)K, lane);
+            my_scale0 = (lane == r) ? sc0 : my_scale0;
+            my_scale1 = (lane == r) ? sc1 : my_scale1;
+        }
+        if (lane < rem) {
+            const long sx_idx = (long)blk * (long)M + (long)(m0 + lane);
+            Sx0[sx_idx] = my_scale0;
+            Sx1[sx_idx] = my_scale1;
+        }
+    }
+}
+
+// (A4e) Wave 11A: 3-way Multi-Suh single-read g128 H_128 ActQ (QSA q+k+v 10x).
+//       Reads X_bf16 ONCE per 16x128 tile, applies 3 per-branch Suh + H_128 + g128 RNE quant in registers.
+//       100% bit-identical (0.0 max error) to three calls to xefitq_v4_prefill_had128_actq_g128_s8.
+//       Grid: (ceil(ceil(M/16) * (K/128) / 8), 1, 1), Local: (128, 1, 1), 0 B SLM, 0 barriers.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_had128_actq_g128_s8_multi3(
+    __global const ushort *__restrict X_bf16,
+    __global const ushort *__restrict Suh0,
+    __global const ushort *__restrict Suh1,
+    __global const ushort *__restrict Suh2,
+    __global char         *__restrict Out0_s8,
+    __global float        *__restrict Sx0,
+    __global char         *__restrict Out1_s8,
+    __global float        *__restrict Sx1,
+    __global char         *__restrict Out2_s8,
+    __global float        *__restrict Sx2,
+    const int M,
+    const int K,
+    const int use_suh0,
+    const int use_suh1,
+    const int use_suh2
+) {
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int n128    = K >> 7;
+    const int m_tiles = (M + 15) >> 4;
+    const int tid_sg  = (int)get_group_id(0) * 8 + sg;
+    const int mt      = tid_sg / n128;
+    if (mt >= m_tiles) return;
+    const int blk = tid_sg - mt * n128;
+    const int m0  = mt << 4;
+    const int k0  = blk << 7;
+
+    float sv0[8], sv1[8], sv2[8];
+    xf_load_suh_f8(Suh0, k0, use_suh0, lane, sv0);
+    xf_load_suh_f8(Suh1, k0, use_suh1, lane, sv1);
+    xf_load_suh_f8(Suh2, k0, use_suh2, lane, sv2);
+
+    __global const ushort *xp  = X_bf16  + (long)m0 * (long)K + k0;
+    __global char         *op0 = Out0_s8 + (long)m0 * (long)K + k0;
+    __global char         *op1 = Out1_s8 + (long)m0 * (long)K + k0;
+    __global char         *op2 = Out2_s8 + (long)m0 * (long)K + k0;
+    const int rem = min(16, M - m0);
+    float my_scale0 = 1e-12f;
+    float my_scale1 = 1e-12f;
+    float my_scale2 = 1e-12f;
+
+    if (rem == 16) {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int r = 0; r < 16; ++r) {
+            const ushort8 xr = xf_sg_load_us8(xp + (long)r * (long)K, lane);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) xf[j] = xf_bf16_to_f32(xr[j]);
+            const float sc0 = xf_actq_g128_h128_branch_row(xf, sv0, op0 + (long)r * (long)K, lane);
+            const float sc1 = xf_actq_g128_h128_branch_row(xf, sv1, op1 + (long)r * (long)K, lane);
+            const float sc2 = xf_actq_g128_h128_branch_row(xf, sv2, op2 + (long)r * (long)K, lane);
+            my_scale0 = (lane == r) ? sc0 : my_scale0;
+            my_scale1 = (lane == r) ? sc1 : my_scale1;
+            my_scale2 = (lane == r) ? sc2 : my_scale2;
+        }
+        const long sx_idx = (long)blk * (long)M + (long)(m0 + lane);
+        Sx0[sx_idx] = my_scale0;
+        Sx1[sx_idx] = my_scale1;
+        Sx2[sx_idx] = my_scale2;
+    } else {
+        for (int r = 0; r < rem; ++r) {
+            const ushort8 xr = xf_sg_load_us8(xp + (long)r * (long)K, lane);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) xf[j] = xf_bf16_to_f32(xr[j]);
+            const float sc0 = xf_actq_g128_h128_branch_row(xf, sv0, op0 + (long)r * (long)K, lane);
+            const float sc1 = xf_actq_g128_h128_branch_row(xf, sv1, op1 + (long)r * (long)K, lane);
+            const float sc2 = xf_actq_g128_h128_branch_row(xf, sv2, op2 + (long)r * (long)K, lane);
+            my_scale0 = (lane == r) ? sc0 : my_scale0;
+            my_scale1 = (lane == r) ? sc1 : my_scale1;
+            my_scale2 = (lane == r) ? sc2 : my_scale2;
+        }
+        if (lane < rem) {
+            const long sx_idx = (long)blk * (long)M + (long)(m0 + lane);
+            Sx0[sx_idx] = my_scale0;
+            Sx1[sx_idx] = my_scale1;
+            Sx2[sx_idx] = my_scale2;
+        }
+    }
+}
+
+// (A4f) Wave 11A: Fused GDN Gated RMSNorm + Sigmoid Gate + KroQ Suh + H_128 + g128 INT8 ActQ.
+//       Bit-identical to qwen4_gdn_norm_sigmoid_gate_bf16 -> xefitq_v4_prefill_had128_actq_g128_s8.
+//       Supports L2-hot WY sub-chunk pipelining via (m_off, M_total): eliminates 1.92 GB d_gdn_y_ DRAM!
+//       Grid: (ceil(ceil(ms/16) * Hv / 8), 1, 1), Local: (128, 1, 1), 0 B SLM, 0 barriers.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_gdn_norm_sig_had128_actq_g128_s8(
+    __global const ushort *__restrict O_bf16,     // [ms, Hv*128] BF16 (L2-hot sub-chunk)
+    __global const ushort *__restrict Z_bf16,     // [ms, z_stride] BF16 (offset by t0*z_stride)
+    __global const ushort *__restrict NormW_bf16, // [128] BF16 (plain w)
+    __global const ushort *__restrict Suh,        // [Hv*128] BF16/FP16
+    __global char         *__restrict Out_s8,     // [M_total, Hv*128] INT8
+    __global float        *__restrict Sx,         // [Hv, M_total] FP32
+    const int   z_offset,
+    const int   z_stride,
+    const int   Hv,
+    const int   ms,
+    const int   m_off,
+    const int   M_total,
+    const float eps,
+    const int   use_suh
+) {
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int m_tiles = (ms + 15) >> 4;
+    const int tid_sg  = (int)get_group_id(0) * 8 + sg;
+    const int mt      = tid_sg / Hv;
+    if (mt >= m_tiles) return;
+    const int hv = tid_sg - mt * Hv;
+    const int m0 = mt << 4;
+    const int k0 = hv << 7;
+    const int K  = Hv << 7;
+
+    float nw[8], sv[8];
+    const ushort8 nw_u = xf_sg_load_us8(NormW_bf16, lane);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) nw[j] = xf_bf16_to_f32(nw_u[j]);
+    xf_load_suh_f8(Suh, k0, use_suh, lane, sv);
+
+    __global const ushort *op_in = O_bf16 + (long)m0 * (long)K + k0;
+    __global const ushort *zp_in = Z_bf16 + (long)m0 * (long)z_stride + z_offset + k0;
+    __global char         *op    = Out_s8 + (long)(m_off + m0) * (long)K + k0;
+    const int rem = min(16, ms - m0);
+    float my_scale = 1e-12f;
+
+    if (rem == 16) {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int r = 0; r < 16; ++r) {
+            const ushort8 ov_u = xf_sg_load_us8(op_in + (long)r * (long)K, lane);
+            const ushort8 zv_u = xf_sg_load_us8(zp_in + (long)r * (long)z_stride, lane);
+            float ov[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) ov[j] = xf_bf16_to_f32(ov_u[j]);
+            const float sq_sum =
+                fma(ov[0], ov[0], fma(ov[1], ov[1], fma(ov[2], ov[2], fma(ov[3], ov[3],
+                fma(ov[4], ov[4], fma(ov[5], ov[5], fma(ov[6], ov[6], ov[7] * ov[7])))))));
+            const float inv_r = rsqrt(sub_group_reduce_add(sq_sum) / 128.0f + eps);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float nb  = xf_bf16_to_f32(xf_f32_to_bf16(ov[j] * inv_r));
+                const float sig = 1.0f / (1.0f + exp(-xf_bf16_to_f32(zv_u[j])));
+                xf[j] = xf_bf16_to_f32(xf_f32_to_bf16((nb * nw[j]) * sig));
+            }
+            const float sc = xf_actq_g128_h128_branch_row(xf, sv, op + (long)r * (long)K, lane);
+            my_scale = (lane == r) ? sc : my_scale;
+        }
+        Sx[(long)hv * (long)M_total + (long)(m_off + m0 + lane)] = my_scale;
+    } else {
+        for (int r = 0; r < rem; ++r) {
+            const ushort8 ov_u = xf_sg_load_us8(op_in + (long)r * (long)K, lane);
+            const ushort8 zv_u = xf_sg_load_us8(zp_in + (long)r * (long)z_stride, lane);
+            float ov[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) ov[j] = xf_bf16_to_f32(ov_u[j]);
+            const float sq_sum =
+                fma(ov[0], ov[0], fma(ov[1], ov[1], fma(ov[2], ov[2], fma(ov[3], ov[3],
+                fma(ov[4], ov[4], fma(ov[5], ov[5], fma(ov[6], ov[6], ov[7] * ov[7])))))));
+            const float inv_r = rsqrt(sub_group_reduce_add(sq_sum) / 128.0f + eps);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float nb  = xf_bf16_to_f32(xf_f32_to_bf16(ov[j] * inv_r));
+                const float sig = 1.0f / (1.0f + exp(-xf_bf16_to_f32(zv_u[j])));
+                xf[j] = xf_bf16_to_f32(xf_f32_to_bf16((nb * nw[j]) * sig));
+            }
+            const float sc = xf_actq_g128_h128_branch_row(xf, sv, op + (long)r * (long)K, lane);
+            my_scale = (lane == r) ? sc : my_scale;
+        }
+        if (lane < rem) Sx[(long)hv * (long)M_total + (long)(m_off + m0 + lane)] = my_scale;
+    }
+}
+
+// (A4g) Wave 11A: Fused QSA Attention Sigmoid Gate + KroQ Suh + H_128 + g128 INT8 ActQ (o_proj 10x).
+//       Bit-identical to qwen3_attn_gate_mul_bf16 -> xefitq_v4_prefill_had128_actq_g128_s8.
+//       Grid: (ceil(ceil(M/16) * (K/128) / 8), 1, 1), Local: (128, 1, 1), 0 B SLM, 0 barriers.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_attn_gate_had128_actq_g128_s8(
+    __global const ushort *__restrict Attn_bf16,
+    __global const ushort *__restrict Gate_bf16,
+    __global const ushort *__restrict Suh,
+    __global char         *__restrict Out_s8,
+    __global float        *__restrict Sx,
+    const int M,
+    const int K,
+    const int use_suh
+) {
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int n128    = K >> 7;
+    const int m_tiles = (M + 15) >> 4;
+    const int tid_sg  = (int)get_group_id(0) * 8 + sg;
+    const int mt      = tid_sg / n128;
+    if (mt >= m_tiles) return;
+    const int blk = tid_sg - mt * n128;
+    const int m0  = mt << 4;
+    const int k0  = blk << 7;
+
+    float sv[8];
+    xf_load_suh_f8(Suh, k0, use_suh, lane, sv);
+
+    __global const ushort *ap = Attn_bf16 + (long)m0 * (long)K + k0;
+    __global const ushort *gp = Gate_bf16 + (long)m0 * (long)K + k0;
+    __global char         *op = Out_s8    + (long)m0 * (long)K + k0;
+    const int rem = min(16, M - m0);
+    float my_scale = 1e-12f;
+
+    if (rem == 16) {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int r = 0; r < 16; ++r) {
+            const ushort8 av = xf_sg_load_us8(ap + (long)r * (long)K, lane);
+            const ushort8 gv = xf_sg_load_us8(gp + (long)r * (long)K, lane);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float a = xf_bf16_to_f32(av[j]);
+                const float g = xf_bf16_to_f32(gv[j]);
+                xf[j] = xf_bf16_to_f32(xf_f32_to_bf16(a * (1.0f / (1.0f + exp(-g)))));
+            }
+            const float sc = xf_actq_g128_h128_branch_row(xf, sv, op + (long)r * (long)K, lane);
+            my_scale = (lane == r) ? sc : my_scale;
+        }
+        Sx[(long)blk * (long)M + (long)(m0 + lane)] = my_scale;
+    } else {
+        for (int r = 0; r < rem; ++r) {
+            const ushort8 av = xf_sg_load_us8(ap + (long)r * (long)K, lane);
+            const ushort8 gv = xf_sg_load_us8(gp + (long)r * (long)K, lane);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float a = xf_bf16_to_f32(av[j]);
+                const float g = xf_bf16_to_f32(gv[j]);
+                xf[j] = xf_bf16_to_f32(xf_f32_to_bf16(a * (1.0f / (1.0f + exp(-g)))));
+            }
+            const float sc = xf_actq_g128_h128_branch_row(xf, sv, op + (long)r * (long)K, lane);
+            my_scale = (lane == r) ? sc : my_scale;
+        }
+        if (lane < rem) Sx[(long)blk * (long)M + (long)(m0 + lane)] = my_scale;
+    }
+}
+
+// (A4h) Wave 11A: Fused SwiGLU SiLU(gate)*up + KroQ Suh + H_128 + g128 INT8 ActQ (sh_down 40x).
+//       Bit-identical to silu_mul_bf16 -> xefitq_v4_prefill_had128_actq_g128_s8.
+//       Grid: (ceil(ceil(M/16) * (K/128) / 8), 1, 1), Local: (128, 1, 1), 0 B SLM, 0 barriers.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_silu_mul_had128_actq_g128_s8(
+    __global const ushort *__restrict GateUp_bf16, // [M, row_stride] BF16 (gate at +0, up at +K)
+    __global const ushort *__restrict Suh,
+    __global char         *__restrict Out_s8,
+    __global float        *__restrict Sx,
+    const int M,
+    const int K,
+    const int row_stride,
+    const int use_suh
+) {
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int n128    = K >> 7;
+    const int m_tiles = (M + 15) >> 4;
+    const int tid_sg  = (int)get_group_id(0) * 8 + sg;
+    const int mt      = tid_sg / n128;
+    if (mt >= m_tiles) return;
+    const int blk = tid_sg - mt * n128;
+    const int m0  = mt << 4;
+    const int k0  = blk << 7;
+
+    float sv[8];
+    xf_load_suh_f8(Suh, k0, use_suh, lane, sv);
+
+    __global const ushort *gp = GateUp_bf16 + (long)m0 * (long)row_stride + k0;
+    __global const ushort *up = gp + K;
+    __global char         *op = Out_s8 + (long)m0 * (long)K + k0;
+    const int rem = min(16, M - m0);
+    float my_scale = 1e-12f;
+
+    if (rem == 16) {
+        __attribute__((opencl_unroll_hint(1)))
+        for (int r = 0; r < 16; ++r) {
+            const ushort8 gv = xf_sg_load_us8(gp + (long)r * (long)row_stride, lane);
+            const ushort8 uv = xf_sg_load_us8(up + (long)r * (long)row_stride, lane);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float g = xf_bf16_to_f32(gv[j]);
+                const float u = xf_bf16_to_f32(uv[j]);
+                xf[j] = xf_bf16_to_f32(xf_f32_to_bf16((g / (1.0f + exp(-g))) * u));
+            }
+            const float sc = xf_actq_g128_h128_branch_row(xf, sv, op + (long)r * (long)K, lane);
+            my_scale = (lane == r) ? sc : my_scale;
+        }
+        Sx[(long)blk * (long)M + (long)(m0 + lane)] = my_scale;
+    } else {
+        for (int r = 0; r < rem; ++r) {
+            const ushort8 gv = xf_sg_load_us8(gp + (long)r * (long)row_stride, lane);
+            const ushort8 uv = xf_sg_load_us8(up + (long)r * (long)row_stride, lane);
+            float xf[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float g = xf_bf16_to_f32(gv[j]);
+                const float u = xf_bf16_to_f32(uv[j]);
+                xf[j] = xf_bf16_to_f32(xf_f32_to_bf16((g / (1.0f + exp(-g))) * u));
+            }
+            const float sc = xf_actq_g128_h128_branch_row(xf, sv, op + (long)r * (long)K, lane);
+            my_scale = (lane == r) ? sc : my_scale;
+        }
+        if (lane < rem) Sx[(long)blk * (long)M + (long)(m0 + lane)] = my_scale;
+    }
+}
+
 // (A5) Exact FP16 activation rotation for zero-A8-loss fallback (Gemma-4 / sensitive layers)
 //      h_mode: 0 = no Hadamard, 1 = H_16, 2 = H_128. Single-pass, 0 B SLM.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))

@@ -4235,7 +4235,15 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
     const size_t h16_need = (size_t)max_batch_ * (size_t)max_k * sizeof(uint16_t);
     const size_t a8_need  = (size_t)max_batch_ * (size_t)max_k;
     const size_t sx_need  = (size_t)max_batch_ * (size_t)std::max(1, max_k / 128) * sizeof(float);
-    const size_t strip_need = (size_t)1024 * (size_t)max_k * sizeof(uint16_t);
+    size_t strip_need = (size_t)1024 * (size_t)max_k * sizeof(uint16_t);
+    // Wave 11A: Raise dense s8 strip arena from 8 MiB to 16 MiB on >=32 Xe-core, >=20 GiB VRAM GPUs
+    // (B70/B65) so 40x N=8192, K=2048 projections (qkv/q_proj) unpack in 1 strip instead of 2.
+    // Guarded so 12-16 GiB GPUs (B580/B50/--vram-cap 16G) keep the 8 MiB budget with 0 extra VRAM.
+    if (!env_flag_on("XE_KROQ_NO_STRIP_16M") &&
+        xf->kernels.xe_cores >= 32 &&
+        l0_.total_vram_bytes_ >= (20ULL << 30)) {
+        strip_need = std::max<size_t>(strip_need, 16u << 20);
+    }
     xf->d_h16 = l0_.alloc_device(h16_need, 64);
     xf->d_h16_bytes = h16_need;
     xf->d_a8 = l0_.alloc_device(a8_need, 64);
@@ -4497,6 +4505,35 @@ static const XeFitqV4Linear* qwen4_xefitq_single_prefill_linear(
     return w;
 }
 
+static const XeFitqV4Linear* qwen4_xefitq_single_prefill_linear_g128(
+    const Qwen4Engine::XeFitqState* xf, const Q4Linear& lin, int M, int expected_k, int* out_col_offset) {
+    static const bool no_w11a_fuse = env_flag_on("XE_NO_W11A_FUSE");
+    static const bool no_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
+    static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
+    if (no_w11a_fuse || no_fused_actq || no_dense_g128 ||
+        !xf || !xf->active || xf->engine.env.no_fuse || M <= 1 ||
+        lin.bits != 0 || lin.is_exl3 || lin.q_pack == nullptr ||
+        expected_k <= 0 || (expected_k & 127) != 0 ||
+        !xf->kernels.has_prefill_g128()) {
+        return nullptr;
+    }
+    auto it = xf->linears.find(lin.q_pack);
+    if (it == xf->linears.end() || it->second.size() != 1) return nullptr;
+    const auto& part = it->second[0];
+    const XeFitqV4Linear* w = part.lin.get();
+    if (!w || (int)w->hdr.k_pad != expected_k || w->h_in != XeFitqV4HMode::H128) return nullptr;
+    const XeFitqV4Route route = select_xefitq_v4_route(
+        M, w->hdr, xf->prefill_dtype, /*is_gemma4_12b=*/false, xf->engine.env);
+    if (route != XeFitqV4Route::L2StripS8S8) return nullptr;
+    if (xf->d_a8 == nullptr || xf->d_sx == nullptr ||
+        xf->d_a8_bytes < (size_t)M * (size_t)expected_k ||
+        xf->d_sx_bytes < (size_t)M * (size_t)(expected_k >> 7) * sizeof(float)) {
+        return nullptr;
+    }
+    if (out_col_offset) *out_col_offset = part.col_offset;
+    return w;
+}
+
 bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, int M) {
     if (lin.bits != 0 || lin.is_exl3 || !xefitq_ || !xefitq_->active || lin.q_pack == nullptr) {
         return false;
@@ -4590,6 +4627,77 @@ bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, 
         }
     }
     static const bool no_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
+    static const bool no_multi_suh_actq = env_flag_on("XE_NO_MULTI_SUH_ACTQ");
+    static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
+    if (M > 1 && !no_multi_suh_actq && !no_fused_actq && !xefitq_->engine.env.no_fuse &&
+        !no_dense_g128 && k.has_prefill_g128() &&
+        (parts.size() == 2 || parts.size() == 3) &&
+        xefitq_->d_a8 != nullptr && xefitq_->d_sx != nullptr &&
+        xefitq_->d_moe_a8 != nullptr && xefitq_->d_moe_sx != nullptr) {
+        const XeFitqV4Linear& w0 = *parts[0].lin;
+        const int k_dim = (int)w0.hdr.k_pad;
+        const size_t a8_b = (size_t)M * (size_t)k_dim;
+        const size_t sx_floats = (k_dim > 0) ? ((size_t)M * (size_t)(k_dim >> 7)) : 0u;
+        const size_t sx_b = sx_floats * sizeof(float);
+        bool g128_ok = (w0.h_in == XeFitqV4HMode::H128) && k_dim > 0 && (k_dim & 127) == 0 &&
+                       xefitq_->d_a8_bytes >= a8_b && xefitq_->d_sx_bytes >= sx_b;
+        for (size_t pi = 0; g128_ok && pi < parts.size(); ++pi) {
+            const XeFitqV4Linear& wi = *parts[pi].lin;
+            const XeFitqV4Route ri = select_xefitq_v4_route(
+                M, wi.hdr, xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env);
+            if ((int)wi.hdr.k_pad != k_dim || wi.h_in != XeFitqV4HMode::H128 ||
+                ri != XeFitqV4Route::L2StripS8S8) {
+                g128_ok = false;
+            }
+        }
+        if (g128_ok && parts.size() == 2 && k.k_actq_had128_g128_multi2 != nullptr &&
+            xefitq_->d_moe_a8_bytes >= a8_b && xefitq_->d_moe_sx_bytes >= sx_b) {
+            const XeFitqV4Linear& w1 = *parts[1].lin;
+            void* a8_p[2] = {xefitq_->d_a8, xefitq_->d_moe_a8};
+            void* sx_p[2] = {xefitq_->d_sx, xefitq_->d_moe_sx};
+            int suh_m0 = 0, suh_m1 = 0;
+            const void* suh_p0 = xefitq_v4_suh_ptr(w0, suh_m0);
+            const void* suh_p1 = xefitq_v4_suh_ptr(w1, suh_m1);
+            xefitq_v4_launch_prefill_actq_g128_multi2(
+                l0_, k, x, suh_p0, suh_p1,
+                a8_p[0], sx_p[0], a8_p[1], sx_p[1], M, k_dim, suh_m0, suh_m1);
+            for (size_t pi = 0; pi < 2; ++pi) {
+                xefitq_v4_launch_prefill_linear_g128(
+                    l0_, k, *parts[pi].lin, a8_p[pi], sx_p[pi], xefitq_->d_strip, xefitq_->d_strip_bytes,
+                    /*d_res_bf16=*/nullptr, out, M, lin.N, parts[pi].col_offset);
+            }
+            return true;
+        }
+        if (g128_ok && parts.size() == 3 && k.k_actq_had128_g128_multi3 != nullptr &&
+            xefitq_->d_moe_a8_bytes >= 2u * a8_b && xefitq_->d_moe_sx_bytes >= 2u * sx_b) {
+            const XeFitqV4Linear& w1 = *parts[1].lin;
+            const XeFitqV4Linear& w2 = *parts[2].lin;
+            void* a8_p[3] = {
+                xefitq_->d_a8,
+                xefitq_->d_moe_a8,
+                static_cast<uint8_t*>(xefitq_->d_moe_a8) + a8_b
+            };
+            void* sx_p[3] = {
+                xefitq_->d_sx,
+                xefitq_->d_moe_sx,
+                static_cast<float*>(xefitq_->d_moe_sx) + sx_floats
+            };
+            int suh_m0 = 0, suh_m1 = 0, suh_m2 = 0;
+            const void* suh_p0 = xefitq_v4_suh_ptr(w0, suh_m0);
+            const void* suh_p1 = xefitq_v4_suh_ptr(w1, suh_m1);
+            const void* suh_p2 = xefitq_v4_suh_ptr(w2, suh_m2);
+            xefitq_v4_launch_prefill_actq_g128_multi3(
+                l0_, k, x, suh_p0, suh_p1, suh_p2,
+                a8_p[0], sx_p[0], a8_p[1], sx_p[1], a8_p[2], sx_p[2],
+                M, k_dim, suh_m0, suh_m1, suh_m2);
+            for (size_t pi = 0; pi < 3; ++pi) {
+                xefitq_v4_launch_prefill_linear_g128(
+                    l0_, k, *parts[pi].lin, a8_p[pi], sx_p[pi], xefitq_->d_strip, xefitq_->d_strip_bytes,
+                    /*d_res_bf16=*/nullptr, out, M, lin.N, parts[pi].col_offset);
+            }
+            return true;
+        }
+    }
     if (M > 1 && !no_fused_actq && !xefitq_->engine.env.no_fuse &&
         (parts.size() == 2 || parts.size() == 3) &&
         xefitq_->d_a8 != nullptr && xefitq_->d_sx != nullptr &&
@@ -4600,7 +4708,6 @@ bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, 
         bool all_ok = h_ok && k_dim > 0 && (k_dim & 127) == 0 &&
                       xefitq_->d_a8_bytes >= (size_t)M * (size_t)k_dim &&
                       xefitq_->d_sx_bytes >= (size_t)M * sizeof(float);
-        static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
         for (size_t pi = 0; all_ok && pi < parts.size(); ++pi) {
             const XeFitqV4Linear& wi = *parts[pi].lin;
             const XeFitqV4Route ri = select_xefitq_v4_route(
@@ -5597,6 +5704,7 @@ int q4_sparse_verify_xmx_min_m() {
 struct Q4W10bKernels {
     ze_kernel_handle_t k_hc_comb_norm_i8only          = nullptr;
     ze_kernel_handle_t k_hc_down_w8g32_a8_m16_n256     = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_down_m16_n256    = nullptr;
     ze_kernel_handle_t k_hc_up_w8g32_a8_i8hn_m64      = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_qkab            = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_kbf16            = nullptr;
@@ -5992,6 +6100,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         Q4W10bKernels wk;
         wk.k_hc_comb_norm_i8only          = l0_.try_get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_i8only_pre_bf16");
         wk.k_hc_down_w8g32_a8_m16_n256    = l0_.try_get_kernel(mod_q4_,     "qwen4_hc_down_w8g32_a8_pre_m16_n256");
+        wk.k_hc_comb_norm_down_m16_n256   = l0_.try_get_kernel(mod_q4_,     "qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256");
         wk.k_hc_up_w8g32_a8_i8hn_m64      = l0_.try_get_kernel(mod_q4_,     "qwen4_hc_up_w8g32_a8_i8hn_pre_m64");
         wk.k_gdn_conv_pre_qkab            = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_prefill_qkab");
         wk.k_gdn_wy_prep_kbf16            = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_prep_c64_kbf16");
@@ -11328,6 +11437,8 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             static const bool no_hc_g32_fast  = env_flag_on("XE_HC_G32_NO_FAST");
             static const bool want_hc_g32_a8  = env_flag_on("XE_HC_G32_A8");
             static const bool no_hc_w10b_i8hn = env_flag_on("XE_NO_HC_W10B_I8HN");
+            static const bool no_w11a_fuse    = env_flag_on("XE_NO_W11A_FUSE");
+            static const bool no_hc_comb_down = env_flag_on("XE_NO_HC_COMB_DOWN_FUSE");
             const Q4W10bKernels w10b_hc = q4_get_w10b_kernels(this);
             const bool allow_g32_a8 = want_hc_g32_a8 || (hc.down_proj.N == 320);
             const bool g32_a8_sub = g32_hc && !no_hc_g32_fast && allow_g32_a8 &&
@@ -11340,8 +11451,12 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                                       w10b_hc.k_hc_up_w8g32_a8_i8hn_m64 != nullptr &&
                                       ((hc.down_proj.N == 256 && k_hc_down_w8g32_a8_pre_m32_n256_ != nullptr) ||
                                        (hc.down_proj.N == 320 && k_hc_down_w8g32_a8_pre_m32_n320_ != nullptr));
+            const bool g32_comb_down_sub = g32_i8hn_sub && !no_w11a_fuse && !no_hc_comb_down &&
+                                           H == 2048 && hc.down_proj.N == 256 && hc.down_proj.K == 4 * H &&
+                                           w10b_hc.k_hc_comb_norm_down_m16_n256 != nullptr;
             const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env
-                                                    : (g32_i8hn_sub ? 2048 : ((w8a8 || g32_a8_sub) ? 512 : 1024));
+                                                    : (g32_comb_down_sub ? 512
+                                                       : (g32_i8hn_sub ? 2048 : ((w8a8 || g32_a8_sub) ? 512 : 1024)));
             const int m_sub = (M > hc_m_sub) ? hc_m_sub : M;
             const bool w8a8_fused = w8a8 && (k_hc_comb_norm_actq8_inj_ != nullptr) && H <= 4096 && (H & 127) == 0 && (int)hc_thr == H / 8;
             if (w8a8 && ((!w8a8_fused && k_hc_norm_q8_pre_ == nullptr) || k_hc_down_w8a8_pre_ == nullptr || k_hc_up_w8a8_pre_ == nullptr)) {
@@ -11366,21 +11481,29 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                     static const bool no_hc_pre_opt  = env_flag_on("XE_NO_HC_PREFILL_OPT");
                     static const bool no_hc_down_m16 = env_flag_on("XE_NO_HC_DOWN_M16");
                     if (g32_i8hn_sub && ms > hc_s16_max_m_g32) {
-                        l0_.launch(w10b_hc.k_hc_comb_norm_i8only, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
-                                   hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
-                                   d_hc_norm_i8_, d_hc_norm_sx_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
-                        if (hc.down_proj.N == 256) {
-                            const bool use_m16 = !no_hc_down_m16 && ms <= 512 && w10b_hc.k_hc_down_w8g32_a8_m16_n256 != nullptr;
-                            l0_.launch(use_m16 ? w10b_hc.k_hc_down_w8g32_a8_m16_n256 : k_hc_down_w8g32_a8_pre_m32_n256_,
-                                       1u, (uint32_t)(use_m16 ? ((ms + 15) / 16) : ((ms + 31) / 32)), 1, 512, 1, 1,
+                        if (g32_comb_down_sub) {
+                            l0_.launch(w10b_hc.k_hc_comb_norm_down_m16_n256, 1u, (uint32_t)((ms + 15) / 16), 1, 512, 1, 1,
+                                       hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                                        d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
-                                       d_hc_partial_inj_, d_hc_lr_i8_, d_hc_lr_sx_, io_s,
-                                       ms, hc.down_proj.N, hc.down_proj.K, hi);
+                                       d_hc_lr_i8_, d_hc_lr_sx_, io_s,
+                                       ms, H, hc.down_proj.N, hp, hi, cfg_.rms_norm_eps);
                         } else {
-                            l0_.launch(k_hc_down_w8g32_a8_pre_m32_n320_, 1u, (uint32_t)((ms + 31) / 32), 1, 320, 1, 1,
-                                       d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
-                                       d_hc_partial_inj_, d_hc_lr_i8_, d_hc_lr_sx_, io_s,
-                                       ms, hc.down_proj.N, hc.down_proj.K, hi);
+                            l0_.launch(w10b_hc.k_hc_comb_norm_i8only, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
+                                       hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
+                                       d_hc_norm_i8_, d_hc_norm_sx_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
+                            if (hc.down_proj.N == 256) {
+                                const bool use_m16 = !no_hc_down_m16 && ms <= 512 && w10b_hc.k_hc_down_w8g32_a8_m16_n256 != nullptr;
+                                l0_.launch(use_m16 ? w10b_hc.k_hc_down_w8g32_a8_m16_n256 : k_hc_down_w8g32_a8_pre_m32_n256_,
+                                           1u, (uint32_t)(use_m16 ? ((ms + 15) / 16) : ((ms + 31) / 32)), 1, 512, 1, 1,
+                                           d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                           d_hc_partial_inj_, d_hc_lr_i8_, d_hc_lr_sx_, io_s,
+                                           ms, hc.down_proj.N, hc.down_proj.K, hi);
+                            } else {
+                                l0_.launch(k_hc_down_w8g32_a8_pre_m32_n320_, 1u, (uint32_t)((ms + 31) / 32), 1, 320, 1, 1,
+                                           d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                           d_hc_partial_inj_, d_hc_lr_i8_, d_hc_lr_sx_, io_s,
+                                           ms, hc.down_proj.N, hc.down_proj.K, hi);
+                            }
                         }
                         l0_.launch(w10b_hc.k_hc_up_w8g32_a8_i8hn_m64, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 63) / 64), 1, 256, 1, 1,
                                    d_hc_lr_i8_, d_hc_lr_sx_, hc.up_proj.q_pack, hc.up_proj.s_g32,
@@ -11667,8 +11790,16 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     ze_kernel_handle_t k_gdn_out_actq = fuse_out_i8_actq ? k_gdn_norm_had_actq8_ : k_gdn_norm_sig_fwht128_actq_;
     void* gsigns = fuse_out_actq8 ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
     int kroq_gdn_col_off = 0;
+    int kroq_gdn_g128_col_off = 0;
     static const bool no_kroq_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
-    const XeFitqV4Linear* kroq_gdn_w = (!has_gdn_out_lora && !fuse_out_actq8 && !no_kroq_fused_actq &&
+    const XeFitqV4Linear* kroq_gdn_g128_w = (!has_gdn_out_lora && !fuse_out_actq8 &&
+                                             cfg_.gdn_v_head_dim == 128 &&
+                                             (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
+                                             xefitq_ && xefitq_->kernels.k_gdn_norm_sig_actq_g128 != nullptr)
+        ? qwen4_xefitq_single_prefill_linear_g128(xefitq_.get(), lw.gdn_out_proj, M, Hv * 128, &kroq_gdn_g128_col_off)
+        : nullptr;
+    const bool fuse_out_kroq_g128 = (kroq_gdn_g128_w != nullptr);
+    const XeFitqV4Linear* kroq_gdn_w = (!fuse_out_kroq_g128 && !has_gdn_out_lora && !fuse_out_actq8 && !no_kroq_fused_actq &&
                                         cfg_.gdn_v_head_dim == 128 &&
                                         (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
                                         xefitq_ && xefitq_->kernels.k_moe_gdn_norm_sig_actq != nullptr)
@@ -11718,7 +11849,7 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
         (gdn_out_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
         (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
     const bool pipe_norm_bf16 = (!no_gdn_norm_pipe && !has_gdn_out_lora &&
-                                 !fuse_out_actq8 && !fuse_out_exl3_actq && !fuse_out_kroq_actq &&
+                                 !fuse_out_actq8 && !fuse_out_exl3_actq && !fuse_out_kroq_actq && !fuse_out_kroq_g128 &&
                                  !gdn_out_uses_bf16_had && k_gdn_norm_sig_ != nullptr &&
                                  cfg_.gdn_v_head_dim == 128);
     ze_kernel_handle_t k_recur_4v = (gdn_state_dtype_ == GdnStateDtype::BF16)
@@ -11763,7 +11894,7 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                        d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                        ms, Hk, Hv, n_chunks);
         }
-        void* o_dst = (fuse_out_actq8 || fuse_out_kroq_actq || pipe_norm_bf16)
+        void* o_dst = (fuse_out_actq8 || fuse_out_kroq_actq || fuse_out_kroq_g128 || pipe_norm_bf16)
             ? d_gdn_o_
             : static_cast<void*>(static_cast<uint16_t*>(d_gdn_o_) + (size_t)t0 * o_row);
         if (use_recur_4v) {
@@ -11782,6 +11913,15 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                        static_cast<int8_t*>(d_xi8_) + (size_t)t0 * o_row,
                        static_cast<float*>(d_sx_) + t0,
                        z_off, in_stride, Hv, ms, cfg_.rms_norm_eps);
+        } else if (fuse_out_kroq_g128) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_gdn_g128_w, suh_mode);
+            xefitq_v4_launch_prefill_gdn_norm_sig_actq_g128(
+                l0_, xefitq_->kernels,
+                d_gdn_o_, static_cast<uint16_t*>(d_qkvz_) + (size_t)t0 * in_stride,
+                lw.gdn_norm_w, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx,
+                z_off, in_stride, Hv, ms, t0, M, cfg_.rms_norm_eps, suh_mode);
         } else if (fuse_out_kroq_actq) {
             int suh_mode = 0;
             const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_gdn_w, suh_mode);
@@ -11820,6 +11960,11 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
         dpp.prep_done = true;
         dpp.row_prep_done = true;
         exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, Exl3DpPath::StripInt8, dpp);
+    } else if (fuse_out_kroq_g128) {
+        xefitq_v4_launch_prefill_linear_g128(
+            l0_, xefitq_->kernels, *kroq_gdn_g128_w, xefitq_->d_a8, xefitq_->d_sx,
+            xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out_buf ? out_buf : d_blk_out_,
+            M, lw.gdn_out_proj.N, kroq_gdn_g128_col_off);
     } else if (fuse_out_kroq_actq) {
         xefitq_v4_launch_prefill_linear(
             l0_, xefitq_->kernels, *kroq_gdn_w, xefitq_->d_a8, xefitq_->d_sx,
@@ -12713,13 +12858,29 @@ void Qwen4Engine::launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, 
         }
     } else {
         int kroq_o_col_off = 0;
+        int kroq_o_g128_col_off = 0;
         static const bool no_kroq_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
-        const XeFitqV4Linear* kroq_o_w = (fuse_had && !has_o_lora && !no_kroq_fused_actq &&
+        const XeFitqV4Linear* kroq_o_g128_w = (fuse_had && !has_o_lora &&
+                                               width == lw.attn_o_proj.K &&
+                                               xefitq_ && xefitq_->kernels.k_attn_gate_actq_g128 != nullptr)
+            ? qwen4_xefitq_single_prefill_linear_g128(xefitq_.get(), lw.attn_o_proj, M, width, &kroq_o_g128_col_off)
+            : nullptr;
+        const XeFitqV4Linear* kroq_o_w = (kroq_o_g128_w == nullptr && fuse_had && !has_o_lora && !no_kroq_fused_actq &&
                                           width == lw.attn_o_proj.K &&
                                           xefitq_ && xefitq_->kernels.k_moe_attn_gate_mul_actq != nullptr)
             ? qwen4_xefitq_single_prefill_linear(xefitq_.get(), lw.attn_o_proj, M, width, &kroq_o_col_off)
             : nullptr;
-        if (kroq_o_w != nullptr) {
+        if (kroq_o_g128_w != nullptr) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_o_g128_w, suh_mode);
+            xefitq_v4_launch_prefill_attn_gate_actq_g128(
+                l0_, xefitq_->kernels, d_attn_out_, d_gate_, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx, M, width, suh_mode);
+            xefitq_v4_launch_prefill_linear_g128(
+                l0_, xefitq_->kernels, *kroq_o_g128_w, xefitq_->d_a8, xefitq_->d_sx,
+                xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out,
+                M, lw.attn_o_proj.N, kroq_o_g128_col_off);
+        } else if (kroq_o_w != nullptr) {
             int suh_mode = 0;
             const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_o_w, suh_mode);
             xefitq_v4_launch_moe_attn_gate_mul_actq(
@@ -12773,14 +12934,31 @@ void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, 
         launch_linear(lw.gdn_out_proj, d_gdn_y_, dst, M, nullptr, exact_m1, d_xi8_, d_sx_);
     } else {
         int kroq_g_col_off = 0;
+        int kroq_g_g128_col_off = 0;
         static const bool no_kroq_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
-        const XeFitqV4Linear* kroq_g_w = (fuse_had && !has_out_lora && !no_kroq_fused_actq &&
+        const XeFitqV4Linear* kroq_g_g128_w = (fuse_had && !has_out_lora &&
+                                               cfg_.gdn_v_head_dim == 128 &&
+                                               (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
+                                               xefitq_ && xefitq_->kernels.k_gdn_norm_sig_actq_g128 != nullptr)
+            ? qwen4_xefitq_single_prefill_linear_g128(xefitq_.get(), lw.gdn_out_proj, M, Hv * 128, &kroq_g_g128_col_off)
+            : nullptr;
+        const XeFitqV4Linear* kroq_g_w = (kroq_g_g128_w == nullptr && fuse_had && !has_out_lora && !no_kroq_fused_actq &&
                                           cfg_.gdn_v_head_dim == 128 &&
                                           (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
                                           xefitq_ && xefitq_->kernels.k_moe_gdn_norm_sig_actq != nullptr)
             ? qwen4_xefitq_single_prefill_linear(xefitq_.get(), lw.gdn_out_proj, M, Hv * 128, &kroq_g_col_off)
             : nullptr;
-        if (kroq_g_w != nullptr) {
+        if (kroq_g_g128_w != nullptr) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_g_g128_w, suh_mode);
+            xefitq_v4_launch_prefill_gdn_norm_sig_actq_g128(
+                l0_, xefitq_->kernels, d_gdn_o_, d_qkvz_, lw.gdn_norm_w, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx, z_off, in_stride, Hv, M, 0, M, cfg_.rms_norm_eps, suh_mode);
+            xefitq_v4_launch_prefill_linear_g128(
+                l0_, xefitq_->kernels, *kroq_g_g128_w, xefitq_->d_a8, xefitq_->d_sx,
+                xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, dst,
+                M, lw.gdn_out_proj.N, kroq_g_g128_col_off);
+        } else if (kroq_g_w != nullptr) {
             int suh_mode = 0;
             const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_g_w, suh_mode);
             xefitq_v4_launch_moe_gdn_norm_sig_actq(
@@ -13481,7 +13659,24 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         bool kroq_sh_fused = false;
         static const bool no_kroq_sh_fuse = env_flag_on("XE_KROQ_NO_SH_FUSE");
         static const bool no_kroq_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
-        if (!has_sh_down_lora && !no_kroq_sh_fuse && M > 1 && is_xefitq() && xefitq_ && xefitq_->active &&
+        int kroq_sh_g128_col_off = 0;
+        const XeFitqV4Linear* kroq_sh_g128_w = (!has_sh_down_lora && !no_kroq_sh_fuse &&
+                                                xefitq_ && xefitq_->kernels.k_silu_mul_actq_g128 != nullptr)
+            ? qwen4_xefitq_single_prefill_linear_g128(xefitq_.get(), lw.sh_down, M, I_shared, &kroq_sh_g128_col_off)
+            : nullptr;
+        if (kroq_sh_g128_w != nullptr) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_sh_g128_w, suh_mode);
+            xefitq_v4_launch_prefill_silu_mul_actq_g128(
+                l0_, xefitq_->kernels, d_sh_gu_, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx, M, I_shared, 2 * I_shared, suh_mode);
+            xefitq_v4_launch_prefill_linear_g128(
+                l0_, xefitq_->kernels, *kroq_sh_g128_w, xefitq_->d_a8, xefitq_->d_sx,
+                xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, d_sh_out_,
+                M, lw.sh_down.N, kroq_sh_g128_col_off);
+            kroq_sh_fused = true;
+        }
+        if (!kroq_sh_fused && !has_sh_down_lora && !no_kroq_sh_fuse && M > 1 && is_xefitq() && xefitq_ && xefitq_->active &&
             !xefitq_->engine.env.no_fuse && lw.sh_down.bits == 0 && !lw.sh_down.is_exl3 &&
             lw.sh_down.q_pack != nullptr && (I_shared & 127) == 0 &&
             (xefitq_->kernels.k_moe_silu_mul_actq != nullptr || xefitq_->kernels.k_silu_mul_actq != nullptr)) {
