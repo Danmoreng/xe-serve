@@ -1616,6 +1616,12 @@ void L0Runtime::ccs_wait(ze_event_handle_t ev) {
     ze_check(zeCommandListAppendWaitOnEvents(active_cl_, 1, &ev), "ccs_wait");
 }
 
+void L0Runtime::ccs_wait_many(const ze_event_handle_t* evs, uint32_t count) {
+    if (count == 0u) return;
+    drain_before_imm_append();
+    ze_check(zeCommandListAppendWaitOnEvents(active_cl_, count, const_cast<ze_event_handle_t*>(evs)), "ccs_wait_many");
+}
+
 void L0Runtime::ccs_barrier_signal(ze_event_handle_t ev) {
     drain_before_imm_append();
     ++rt_barriers_;

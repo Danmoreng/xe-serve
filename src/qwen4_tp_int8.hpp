@@ -86,4 +86,29 @@ inline constexpr Q4TpInt8P2pLayout q4_tp_int8_p2p_layout(size_t tp_slot_stride) 
     return lay;
 }
 
+// Generalized N-rank (tp_size = 2..8) non-overlap P2P INT8 staging layout inside d_tp_recv_.
+// Allocates `tp_size` receive slots plus 1 local send staging slot, each 64-byte aligned.
+struct Q4TpInt8P2pLayoutN {
+    int tp_size = 0;
+    size_t slot_bytes = 0;
+    size_t recv_off[8]{};
+    size_t send_off = 0;
+    size_t total_bytes = 0;
+};
+
+inline constexpr Q4TpInt8P2pLayoutN q4_tp_int8_p2p_layout_n(size_t tp_slot_stride, int tp_size) {
+    Q4TpInt8P2pLayoutN lay{};
+    if (tp_size < 2 || tp_size > 8) return lay;
+    lay.tp_size = tp_size;
+    // Per-rank slice of 4H is (4 / tp_size) * tp_slot_stride BF16 elems -> INT8+scale wire <= (4.125 / tp_size).
+    // Round up with margin to fit both full all-reduce (1.03125 * stride) and 4H SP flush ((4.125 / tp_size) * stride).
+    const size_t sp_flush_num = (tp_size == 2) ? 5u : ((tp_size == 4) ? 3u : 3u);
+    const size_t slot = ((tp_slot_stride * sp_flush_num) / 2u) & ~size_t(63u);
+    lay.slot_bytes = slot;
+    for (int r = 0; r < tp_size; ++r) lay.recv_off[r] = static_cast<size_t>(r) * slot;
+    lay.send_off = static_cast<size_t>(tp_size) * slot;
+    lay.total_bytes = static_cast<size_t>(tp_size + 1) * slot;
+    return lay;
+}
+
 } // namespace xe2
