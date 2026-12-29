@@ -8,8 +8,10 @@
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
+#include "xefitq_v4_dispatch.hpp"
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +46,7 @@ struct Inkling2Config {
     int gate_rank = 64;
     int eos_token_id = 200006;
     bool is_exl3 = false;
+    bool is_xefitq_v4 = false;
     Exl3PrefillDtype exl3_prefill_dtype = Exl3PrefillDtype::Auto;
     std::vector<bool> is_local;
 };
@@ -81,6 +84,7 @@ struct Inkling2LayerWeights {
     bool is_mxfp8 = false;
     bool is_core = false;
     bool attn_is_exl3 = false;
+    bool attn_is_xefitq = false;
 
     void* attn_norm_w = nullptr;   // BF16 [1 or 3, 2304]
     void* mlp_norm_w = nullptr;    // BF16 [2304]
@@ -93,6 +97,13 @@ struct Inkling2LayerWeights {
     Ink2Exl3Linear wk_exl3;        // N=1024, K=2304
     Ink2Exl3Linear wv_exl3;        // N=1024, K=2304
     Ink2Exl3Linear wo_exl3;        // N=2304, K=3072
+    // Native XeFITQ v4.1 attention projections (0 B SLM)
+    XeFitqV4Linear wq_xefitq;
+    XeFitqV4Linear wr_xefitq;
+    XeFitqV4Linear wgate_attn_xefitq;
+    XeFitqV4Linear wk_xefitq;
+    XeFitqV4Linear wv_xefitq;
+    XeFitqV4Linear wo_xefitq;
     void* w_sink_bf16 = nullptr;   // BF16 [24, 2304]
     void* w_dk_bf16 = nullptr;     // BF16 [32, 2304] (global layers)
     void* w_dv_bf16 = nullptr;     // BF16 [32, 2304] (global layers)
@@ -459,7 +470,19 @@ private:
     void alloc_state_and_scratch();
     void pre_record_m1_graph();
     ze_command_list_handle_t get_or_record_m1_mass_graph(bool capture_taps, float temperature);
+    // XeFITQ v4.1 runtime state, kernels & scratch (non-XeFITQ NVFP4/MXFP8 path untouched)
+    std::unique_ptr<XeFitqV4EngineState> xefitq_state_;
+    XeFitqV4Kernels xefitq_kernels_{};
+    void* xefitq_x_h16_ = nullptr;
+    void* xefitq_a_i8_ = nullptr;
+    void* xefitq_sx_ = nullptr;
+    void* xefitq_strip_ = nullptr;
+    size_t xefitq_strip_bytes_ = 0;
+    void* xefitq_part_out_ = nullptr;
+
     void launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void* out, int M, int out_stride = 0);
+    void launch_xefitq_linear(const XeFitqV4Linear& lin, const void* x, void* out, int M,
+                              int out_stride = 0, int col_off = 0);
     void launch_exl3_moe(const Inkling2LayerWeights& lw, int M, bool prefill = true);
     void encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot = 0,
                         int out_mode = 0, float mass_temp = 0.0f);

@@ -128,11 +128,12 @@ constexpr int q4_mtp_round_k(int configured_k, int slots, int dense_drafters, bo
 inline constexpr int kQ4SerialDecodeRows = 8;
 
 // Largest M that one step runs with the decode/verify kernels; a larger M runs the prefill kernels. Decode and
-// verify steps may use the whole decode batch. A prompt chunk keeps the serial threshold, so the kernels that
-// prefill a prompt (and with them the greedy output) do not depend on --max-concurrent or the draft depth, which
-// only size max_decode_batch.
+// verify steps always cover at least the 16-row exact verify budget so M=9..16 verify (including suffix-extended
+// K=15 drafts) never falls into the 4-WG union prefill path. A prompt chunk keeps the serial threshold, so the
+// kernels that prefill a prompt (and with them the greedy output) do not depend on --max-concurrent or the draft
+// depth, which only size max_decode_batch.
 constexpr int q4_step_decode_rows(bool decode_step, int max_decode_batch) {
-    if (decode_step) return max_decode_batch;
+    if (decode_step) return max_decode_batch < kQ4ExactVerifyRows ? kQ4ExactVerifyRows : max_decode_batch;
     return max_decode_batch < kQ4SerialDecodeRows ? max_decode_batch : kQ4SerialDecodeRows;
 }
 

@@ -562,6 +562,42 @@ inline uint64_t scan_safetensors_expert_bytes(const std::string& dir) {
     return total;
 }
 
+inline bool is_kroq_quant_metadata(const std::string& quant, const std::string& quant_fmt) noexcept {
+    return quant == "kroq" || quant == "kroq_v1" || quant == "kroq_v1.0" ||
+           quant == "xefitq" || quant == "xefitq_v4" || quant == "xefitq_v4p1" ||
+           quant_fmt.find("kroq") != std::string::npos ||
+           quant_fmt.find("xefitq") != std::string::npos;
+}
+
+// Header-only safetensors probe for canonical KRQ1/KRZ1 and legacy XEV4/XEZ4 checkpoints.
+inline bool dir_has_kroq_safetensors_header(const std::string& dir) {
+    std::error_code ec;
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+        if (ent.path().extension() != ".safetensors") continue;
+        std::ifstream sf(ent.path(), std::ios::binary);
+        unsigned char le[8]{};
+        if (!sf.read(reinterpret_cast<char*>(le), 8)) continue;
+        uint64_t hn = 0;
+        for (int i = 0; i < 8; ++i) hn |= uint64_t(le[i]) << (i * 8);
+        if (hn == 0 || hn > (256ULL << 20)) continue;
+        std::string hdr(hn, '\0');
+        if (!sf.read(hdr.data(), static_cast<std::streamsize>(hn))) continue;
+        if (hdr.find(".kroq_v1.header\"") != std::string::npos ||
+            hdr.find(".kroq.header\"") != std::string::npos ||
+            hdr.find(".kroq_v1_zipf.header\"") != std::string::npos ||
+            hdr.find(".kroq_zipf.header\"") != std::string::npos ||
+            hdr.find(".kroq.zipf.header\"") != std::string::npos ||
+            hdr.find(".krz1.header\"") != std::string::npos ||
+            hdr.find(".xefitq_v4p1.header\"") != std::string::npos ||
+            hdr.find(".xefitq_v4.header\"") != std::string::npos ||
+            hdr.find(".xefitq.header\"") != std::string::npos ||
+            hdr.find(".xefitq_v4p1_zipf.header\"") != std::string::npos ||
+            hdr.find(".xefitq_zipf.header\"") != std::string::npos ||
+            hdr.find(".xez4.header\"") != std::string::npos) return true;
+    }
+    return false;
+}
+
 inline uint64_t ngram_sidecar_file_bytes(const std::string& dir) {
     static const char* names[] = {"ngram_embedding.safetensors", "ngram_lm4_row160.bin", "ngram_int8_row160.bin",
                                   "ngram_lm4.bin", "ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ngram_bf16.bin",

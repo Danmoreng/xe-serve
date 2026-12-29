@@ -19,17 +19,20 @@ inline constexpr int kQsaTopkCandPerRegion = 2048;
 inline constexpr int kQsaTopkWholeRowGroups = 4096;
 
 // qwen4_qsa_topk512_hist / _collect workgroups per row (0 = the select kernel alone, one workgroup per row).
-//   score_stride <= 4096: every row has comp_g <= score_stride groups and fits SLM whole.
-//   fewer than 16 rows at score_stride <= 8192 (decode and verify below a 32K context): the two extra launches cost
+//   max_comp_g <= 4096 (when known) or score_stride <= 4096: every row fits in the select kernel's SLM whole, so
+//   _hist and _collect would return immediately as dead launches.
+//   fewer than 16 rows at eff_g <= 8192 (decode and verify below a 32K context): the two extra launches cost
 //   more than one workgroup walking a row of at most 8192 groups.
 //   more than kQsaTopkHistRows rows: no buffer room.
 // Otherwise up to 32 slices so a single decode row spreads over the Xe-cores, about 128 workgroups per launch, and
 // one slice per row for prefill tiles of more than 128 rows. rows * slices <= kQsaTopkCandRegions.
 // Every width gives the same histogram and the same ascending candidate order, so the selection does not depend on
 // the row count or the stride.
-inline int qwen4_qsa_topk_hist_groups(int rows, int score_stride) {
+inline int qwen4_qsa_topk_hist_groups(int rows, int score_stride, int max_comp_g = -1) {
     if (rows <= 0 || rows > kQsaTopkHistRows || score_stride <= kQsaTopkWholeRowGroups) return 0;
-    if (rows < 16 && score_stride <= 8192) return 0;
+    if (max_comp_g >= 0 && max_comp_g <= kQsaTopkWholeRowGroups) return 0;
+    const int eff_g = (max_comp_g >= 0) ? std::min(score_stride, max_comp_g) : score_stride;
+    if (rows < 16 && eff_g <= 8192) return 0;
     return std::clamp(128 / rows, 1, 32);
 }
 

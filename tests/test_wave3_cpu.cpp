@@ -606,10 +606,53 @@ static void test_exactness() {
     }
 }
 
+static void test_adaptive_k_stepper_parity() {
+    std::mt19937_64 rng(777);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    std::uniform_int_distribution<int> cap_dist(1, 15);
+    std::uniform_int_distribution<unsigned> rec_dist(0, 0xFFFFu);
+    int total_steps_full = 0;
+    int total_steps_early = 0;
+    bool exact = true;
+    for (int mode = 0; mode < 2; ++mode) {
+        Qwen4AdaptiveK p_ref, p_inc;
+        Qwen4VerifyCost c_ref(1), c_inc(1);
+        for (int t = 0; t < 5000; ++t) {
+            const int k_cap = cap_dist(rng);
+            const unsigned rec = (mode == 0) ? ~0u : (rec_dist(rng) & ~1u);
+            c_ref.note_submit(); c_ref.note_finish(rec);
+            c_inc.note_submit(); c_inc.note_finish(rec);
+            float conf[15];
+            for (int d = 0; d < k_cap; ++d) conf[d] = u(rng);
+            const int k_ref = p_ref.choose(conf, k_cap, c_ref);
+            auto st = p_inc.begin_choose(k_cap, c_inc);
+            int ran = 0;
+            for (int s = 0; s < k_cap; ++s) {
+                if (st.done_before_step(s)) break;
+                ++ran;
+                if (st.stop_after_conf(s, conf[s])) break;
+            }
+            const int k_inc = p_inc.finish_choose(st);
+            if (k_inc != k_ref) exact = false;
+            if (mode == 0) {
+                total_steps_full += k_cap;
+                total_steps_early += ran;
+            }
+            const int n_acc = std::min(k_ref, (int)(u(rng) * (k_ref + 1)));
+            p_ref.observe(k_ref, n_acc);
+            p_inc.observe(k_inc, n_acc);
+        }
+    }
+    check(exact, "AdaptiveK::Stepper matches choose() bit-for-bit across 10000 warm+cold steps");
+    check(total_steps_early < total_steps_full, "AdaptiveK::Stepper skips unused AR32 steps (" +
+          std::to_string(total_steps_early) + "/" + std::to_string(total_steps_full) + ")");
+}
+
 int main() {
     test_sample_small_logits();
     test_verify_cost();
     test_adaptive_k();
+    test_adaptive_k_stepper_parity();
     test_recorded_lists();
     test_merge_topk64();
     test_ranked_stopping_rule();

@@ -15,6 +15,10 @@
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_exl3_bcs_coalesce.hpp"
 #include "qwen4_exl3_mtp.hpp"
+#include "xefitq_v4_moe_dispatch.hpp"
+#include "xefitq_v4_loader.hpp"
+#include "xefitq_v4_moe_slab.hpp"
+#include "xefitq_v4_multigpu_plan.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1816,7 +1820,7 @@ static Q4MoE load_exl3_moe_proj(L0Runtime& l0, const SafetensorsStore& st, const
 static Q4MoE load_exl3_moe_proj_ep(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                    const std::string& layer_prefix, const char* proj_name, int E,
                                    int full_K, int full_N, int ep_rank, int ep_size) {
-    if (ep_size != 2 || ep_rank < 0 || ep_rank >= ep_size) {
+    if ((ep_size != 2 && ep_size != 4) || ep_rank < 0 || ep_rank >= ep_size) {
         throw std::runtime_error("Fail-closed: EXL3 MoE EP invalid rank/size");
     }
     const int bits2 = ecfg.validate_uniform_moe_layer(layer_prefix, proj_name, E);
@@ -2884,7 +2888,7 @@ Q4MoE load_q4_moe_tp(L0Runtime& l0, const SafetensorsStore& st, const std::strin
 static Q4MoE load_q4_moe_ep(L0Runtime& l0, const SafetensorsStore& st, const std::string& prefix,
                             int E, int full_K, int full_N, int ep_rank, int ep_size,
                             const i8tiers::I8TierTable& i8) {
-    if (ep_size != 2 || ep_rank < 0 || ep_rank >= ep_size) {
+    if ((ep_size != 2 && ep_size != 4) || ep_rank < 0 || ep_rank >= ep_size) {
         throw std::runtime_error("Fail-closed: Qwen4 MoE EP invalid rank/size");
     }
     const int E_loc = q4_ep_local_count(E, ep_rank, ep_size);
@@ -3149,6 +3153,108 @@ Q4Linear upload_bf16_rows_as_int8_g32_vnni(L0Runtime& l0, const uint16_t* rows, 
     return lin;
 }
 
+namespace {
+
+struct Q4TpSpMoeState {
+    bool active = false;
+    bool slot_shard_m1 = false;
+    void* d_zero_sh_out = nullptr; // [max_decode_batch_, H] BF16 zeroed once (rank > 0 at M=1)
+    void* d_sp_moe_x    = nullptr; // [max_batch_ / tp_size_, H] BF16 contiguous SP-MoE input
+    void* d_sp_moe_y    = nullptr; // [max_batch_ / tp_size_, H] BF16 contiguous SP-MoE output
+};
+
+std::mutex& q4_tp_sp_moe_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<const Qwen4Engine*, Q4TpSpMoeState>& q4_tp_sp_moe_map() {
+    static std::unordered_map<const Qwen4Engine*, Q4TpSpMoeState> mp;
+    return mp;
+}
+
+Q4TpSpMoeState* q4_tp_sp_moe_get(const Qwen4Engine* e) {
+    std::lock_guard<std::mutex> lk(q4_tp_sp_moe_mutex());
+    auto it = q4_tp_sp_moe_map().find(e);
+    return (it != q4_tp_sp_moe_map().end() && it->second.active) ? &it->second : nullptr;
+}
+
+bool q4_tp_sp_moe_active(const Qwen4Engine* e) {
+    return q4_tp_sp_moe_get(e) != nullptr;
+}
+
+bool q4_tp_sp_moe_slot_m1_active(const Qwen4Engine* e) {
+    const Q4TpSpMoeState* s = q4_tp_sp_moe_get(e);
+    return s != nullptr && s->slot_shard_m1;
+}
+
+Q4TpSpMoeState& q4_tp_sp_moe_enable(const Qwen4Engine* e) {
+    std::lock_guard<std::mutex> lk(q4_tp_sp_moe_mutex());
+    auto& st = q4_tp_sp_moe_map()[e];
+    st.active = true;
+    return st;
+}
+
+void q4_tp_sp_moe_destroy(const Qwen4Engine* e, L0Runtime& l0) noexcept {
+    Q4TpSpMoeState st{};
+    {
+        std::lock_guard<std::mutex> lk(q4_tp_sp_moe_mutex());
+        auto it = q4_tp_sp_moe_map().find(e);
+        if (it == q4_tp_sp_moe_map().end()) return;
+        st = it->second;
+        q4_tp_sp_moe_map().erase(it);
+    }
+    if (l0.dma_fault_poisoned_) return;
+    try {
+        if (st.d_zero_sh_out) l0.free_device(st.d_zero_sh_out);
+        if (st.d_sp_moe_x)    l0.free_device(st.d_sp_moe_x);
+        if (st.d_sp_moe_y)    l0.free_device(st.d_sp_moe_y);
+    } catch (...) {}
+}
+
+struct ScopedSpMoeSlotM1 {
+    Q4TpSpMoeState* st = nullptr;
+    bool prev = false;
+    ScopedSpMoeSlotM1(Q4TpSpMoeState* s, bool on) : st(s) {
+        if (st) { prev = st->slot_shard_m1; st->slot_shard_m1 = on; }
+    }
+    ~ScopedSpMoeSlotM1() {
+        if (st) st->slot_shard_m1 = prev;
+    }
+};
+
+// VRAM-gated eligibility check for Sequence-Parallel MoE (full unsharded MoE resident per TP rank).
+// Eliminates MoE All-Gather + Reduce-Scatter on prefill (halving total collectives 80 -> 40) and
+// scales Router/Bucket/ActQ/GEMM/Shared/Reduce linearly 1/N across tp_size = 2, 4, 8, while M=1
+// decode uses top_k/N slot-sharding (100% balanced 1/N expert bandwidth). Auto-disables on large
+// models (e.g. 180B) or small-VRAM GPUs where full MoE + KV headroom would not fit.
+bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg,
+                           int tp_size, int ep_size, int layer_begin, int layer_end,
+                           bool moe_cache_on, bool is_exl3, bool has_kroq_moe, bool has_exl3_moe,
+                           uint64_t* est_full_moe_bytes_out = nullptr) {
+    if (tp_size < 2 || ep_size > 1 || moe_cache_on) return false;
+    if (layer_begin != 0 || layer_end != cfg.num_layers) return false;
+    if (cfg.num_experts <= 0 || cfg.top_k <= 0 || (cfg.top_k % tp_size) != 0) return false;
+    if (env_flag_on("XE_NO_TP_SP_MOE") || env_flag_on("XE_NO_TP_SP")) return false;
+    if (!env_bool_default("XE_TP_SP_MOE", true)) return false;
+    if (!(is_exl3 && has_exl3_moe) && !has_kroq_moe) return false;
+    const uint64_t moe_params =
+        (uint64_t)cfg.num_layers *
+        ((uint64_t)cfg.num_experts * 3ULL * (uint64_t)cfg.hidden_size * (uint64_t)cfg.moe_intermediate_size +
+         3ULL * (uint64_t)cfg.hidden_size * (uint64_t)cfg.shared_expert_intermediate_size);
+    // Conservative 5.0 bpw upper bound (covers 4.0-4.5 bpw EXL3/KroQ + scales/headers/padding).
+    const uint64_t est_moe_bytes = (moe_params * 5ULL) / 8ULL;
+    if (est_full_moe_bytes_out) *est_full_moe_bytes_out = est_moe_bytes;
+    // Require >= 6 GiB remaining for TP-sharded attention/embed/lm_head + scratch + KV cache + driver reserve.
+    constexpr uint64_t kHeadroomBytes = 6ULL << 30;
+    if (l0.total_vram_bytes_ <= kHeadroomBytes || est_moe_bytes > (l0.total_vram_bytes_ - kHeadroomBytes)) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                          const std::string& ngram_path, int max_seq, int max_batch,
                          int tp_rank, int tp_size, const SafetensorsStore* shared_st,
@@ -3165,21 +3271,21 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     ep_size_ = ep_size;
     ep_peer_ = ep_peer;
     defer_tp_moe_ = defer_tp_moe;
-    if (ep_size_ != 1 && ep_size_ != 2) {
-        throw std::runtime_error("Fail-closed: --ep must be 1 or 2 (got " + std::to_string(ep_size_) + ")");
+    if (!q4_ep_size_supported(ep_size_)) {
+        throw std::runtime_error("Fail-closed: --ep must be 1, 2, or 4 (got " + std::to_string(ep_size_) + ")");
     }
     if (ep_size_ > 1) {
         if (ep_rank_ < 0 || ep_rank_ >= ep_size_) {
             throw std::runtime_error("Fail-closed: invalid EP rank " + std::to_string(ep_rank_));
         }
         if (tp_size_ != 1 || layer_begin != 0 || layer_end >= 0) {
-            throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --tp or --pp");
+            throw std::runtime_error("Fail-closed: --ep cannot combine with --tp or --pp");
         }
         if (moe_opt_.enabled) {
-            throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --moe-cache-slots");
+            throw std::runtime_error("Fail-closed: --ep cannot combine with --moe-cache-slots");
         }
         if (!ep_peer_) {
-            throw std::runtime_error("Fail-closed: --ep 2 requires the peer coordinator");
+            throw std::runtime_error("Fail-closed: --ep requires the peer coordinator");
         }
     }
     if (tp_size_ != 1 && (layer_begin != 0 || layer_end >= 0)) {
@@ -3275,10 +3381,2345 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     reset_state();
 }
 
+struct Qwen4Engine::XeFitqState {
+    struct FusedPart {
+        int col_offset = 0;
+        std::shared_ptr<XeFitqV4Linear> lin;
+    };
+    bool active = false;
+    XeFitqV4EngineState engine;
+    XeFitqV4Kernels kernels;
+    XeFitqV4MoeW10bKernels moe_w10b;
+    Exl3PrefillDtype prefill_dtype = Exl3PrefillDtype::Auto;
+    void*  d_h16 = nullptr;
+    size_t d_h16_bytes = 0;
+    void*  d_a8 = nullptr;
+    size_t d_a8_bytes = 0;
+    void*  d_sx = nullptr;
+    size_t d_sx_bytes = 0;
+    void*  d_strip = nullptr;
+    size_t d_strip_bytes = 0;
+    std::vector<XeFitqMoeSlabLayout> moe_slabs;
+    std::vector<XeFitqMoeMetaArena>  moe_meta;
+    std::vector<size_t>              moe_row_regions;
+    std::vector<std::vector<uint8_t>> moe_host_payloads;
+    std::vector<std::vector<XeFitqV4SlabExpertMeta>> moe_final;
+    std::vector<std::vector<uint16_t>> moe_h_suh_bf16;
+    std::vector<std::vector<uint16_t>> moe_h_svh;
+    std::vector<uint32_t> moe_suh_stride;
+    std::vector<uint32_t> moe_svh_stride;
+    std::vector<uint32_t> moe_inter_begin;
+    std::vector<uint32_t> moe_inter_local;
+    std::vector<uint32_t> moe_local_experts;
+    std::vector<void*> moe_d_payloads;
+    std::vector<size_t> moe_d_payload_bytes;
+    std::vector<void*> moe_d_suh_bf16;
+    std::vector<size_t> moe_d_suh_bytes;
+    std::vector<void*> moe_d_svh;
+    std::vector<size_t> moe_d_svh_bytes;
+    std::vector<void*> moe_d_dev_meta;
+    std::vector<size_t> moe_d_dev_meta_bytes;
+    std::vector<uint8_t> moe_layer_all_k4, moe_layer_all_k3, moe_layer_all_b16, moe_layer_all_share_gu, moe_layer_all_hout_h128;
+    void* moe_stage = nullptr;
+    size_t moe_stage_bytes = 0;
+    void* d_moe_h16 = nullptr;
+    size_t d_moe_h16_bytes = 0;
+    void* d_moe_a8 = nullptr;
+    size_t d_moe_a8_bytes = 0;
+    void* d_moe_sx = nullptr;
+    size_t d_moe_sx_bytes = 0;
+    size_t d_moe_sx_half_floats = 0;
+    void* d_moe_x = nullptr;
+    size_t d_moe_x_bytes = 0;
+    void* d_moe_y = nullptr;
+    size_t d_moe_y_bytes = 0;
+    void* d_moe_perm = nullptr;
+    size_t d_moe_perm_bytes = 0;
+    int* h_moe_perm = nullptr;
+    int* h_moe_topk = nullptr;
+    bool moe_resident = false;
+    bool moe_all_resident = true;
+    bool moe_has_slabs = false;
+    bool moe_acc_f32_zeroed = false;
+    void* moe_atomic_out_bf16 = nullptr;
+    bool moe_atomic_done = false;
+    ze_kernel_handle_t k_pair_m1_k4 = nullptr;
+    ze_kernel_handle_t k_pair_m1_k3 = nullptr;
+    ze_kernel_handle_t k_triple_m1_k4 = nullptr;
+    ze_kernel_handle_t k_triple_m1_k3 = nullptr;
+    std::unordered_map<const void*, std::vector<FusedPart>> linears;
+
+    void release(L0Runtime& l0) noexcept {
+        linears.clear();
+        moe_slabs.clear();
+        moe_meta.clear();
+        moe_row_regions.clear();
+        moe_host_payloads.clear();
+        moe_final.clear();
+        moe_h_suh_bf16.clear();
+        moe_h_svh.clear();
+        moe_suh_stride.clear();
+        moe_svh_stride.clear();
+        moe_inter_begin.clear();
+        moe_inter_local.clear();
+        moe_local_experts.clear();
+        moe_layer_all_k4.clear(); moe_layer_all_k3.clear(); moe_layer_all_b16.clear(); moe_layer_all_share_gu.clear(); moe_layer_all_hout_h128.clear();
+        moe_acc_f32_zeroed = false;
+        moe_atomic_out_bf16 = nullptr;
+        moe_atomic_done = false;
+        try {
+            if (d_h16)   { l0.free_device(d_h16, d_h16_bytes); d_h16 = nullptr; d_h16_bytes = 0; }
+            if (d_a8)    { l0.free_device(d_a8, d_a8_bytes); d_a8 = nullptr; d_a8_bytes = 0; }
+            if (d_sx)    { l0.free_device(d_sx, d_sx_bytes); d_sx = nullptr; d_sx_bytes = 0; }
+            if (d_strip) { l0.free_device(d_strip, d_strip_bytes); d_strip = nullptr; d_strip_bytes = 0; }
+            if (d_moe_h16) { l0.free_device(d_moe_h16, d_moe_h16_bytes); d_moe_h16 = nullptr; d_moe_h16_bytes = 0; }
+            if (d_moe_a8)  { l0.free_device(d_moe_a8, d_moe_a8_bytes); d_moe_a8 = nullptr; d_moe_a8_bytes = 0; }
+            if (d_moe_sx)  { l0.free_device(d_moe_sx, d_moe_sx_bytes); d_moe_sx = nullptr; d_moe_sx_bytes = 0; }
+            if (d_moe_x)   { l0.free_device(d_moe_x, d_moe_x_bytes); d_moe_x = nullptr; d_moe_x_bytes = 0; }
+            if (d_moe_y)   { l0.free_device(d_moe_y, d_moe_y_bytes); d_moe_y = nullptr; d_moe_y_bytes = 0; }
+            if (d_moe_perm){ l0.free_device(d_moe_perm, d_moe_perm_bytes); d_moe_perm = nullptr; d_moe_perm_bytes = 0; }
+            if (moe_stage) { l0.free_device(moe_stage, moe_stage_bytes); moe_stage = nullptr; moe_stage_bytes = 0; }
+            for (size_t i = 0; i < moe_d_payloads.size(); ++i) {
+                if (moe_d_payloads[i]) l0.free_device(moe_d_payloads[i], moe_d_payload_bytes[i]);
+            }
+            for (size_t i = 0; i < moe_d_suh_bf16.size(); ++i) {
+                if (moe_d_suh_bf16[i]) l0.free_device(moe_d_suh_bf16[i], moe_d_suh_bytes[i]);
+            }
+            for (size_t i = 0; i < moe_d_svh.size(); ++i) {
+                if (moe_d_svh[i]) l0.free_device(moe_d_svh[i], moe_d_svh_bytes[i]);
+            }
+            for (size_t i = 0; i < moe_d_dev_meta.size(); ++i) {
+                if (moe_d_dev_meta[i]) l0.free_device(moe_d_dev_meta[i], moe_d_dev_meta_bytes[i]);
+            }
+            if (h_moe_perm) { l0.free_host(h_moe_perm); h_moe_perm = nullptr; }
+            if (h_moe_topk) { l0.free_host(h_moe_topk); h_moe_topk = nullptr; }
+        } catch (...) {}
+        moe_d_payloads.clear(); moe_d_payload_bytes.clear();
+        moe_d_suh_bf16.clear(); moe_d_suh_bytes.clear();
+        moe_d_svh.clear(); moe_d_svh_bytes.clear();
+        moe_d_dev_meta.clear(); moe_d_dev_meta_bytes.clear();
+        moe_resident = false;
+        moe_all_resident = true;
+        moe_has_slabs = false;
+        active = false;
+    }
+};
+
+bool Qwen4Engine::is_xefitq() const noexcept {
+    return xefitq_ && xefitq_->active;
+}
+
+static void qwen4_init_xefitq_moe_slab_slot(
+    const SafetensorsStore& st, XeFitqMoeSlabLayout& slab, XeFitqMoeMetaArena& meta,
+    size_t& row_region, uint32_t& inter_begin, uint32_t& inter_local, uint32_t& local_experts,
+    const std::string& experts_prefix, int E, int H, int I_moe,
+    int tp_rank, int tp_size, int ep_rank, int ep_size) {
+    if (tp_size > 1 && ep_size > 1) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE does not combine --tp > 1 and --ep > 1");
+    }
+    if (!q4_ep_size_supported(ep_size)) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE --ep supports only 1, 2, or 4");
+    }
+    if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size || ep_rank < 0 || ep_rank >= ep_size) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE rank/world out of range");
+    }
+    std::string hkey = XeFitqV4Linear::find_header_key(st, experts_prefix + ".0.gate_proj");
+    if (hkey.empty()) hkey = XeFitqV4Linear::find_header_key(st, experts_prefix + ".gate_up_proj");
+    if (hkey.empty()) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE header missing at " + experts_prefix);
+    }
+    const TensorView& hv = st.get(hkey);
+    if (hv.nbytes != kXeFitqV4HeaderBytes) {
+        throw std::runtime_error("Fail-closed: Qwen4 XeFITQ MoE header size mismatch at " + hkey);
+    }
+    uint32_t hbuf[kXeFitqV4HeaderWords]{};
+    st.read_tensor(hv, hbuf);
+    XeFitqV4Header hdr{};
+    std::string herr;
+    if (!parse_xefitq_v4_header(std::span<const uint32_t>{hbuf, kXeFitqV4HeaderWords}, hdr, &herr)) {
+        throw std::runtime_error("Fail-closed: Qwen4 XeFITQ MoE header invalid at " + hkey + ": " + herr);
+    }
+    XeFitqMoeExpertShape shape;
+    shape.hidden_size = (uint32_t)H;
+    shape.moe_inter   = (uint32_t)I_moe;
+    shape.bpw_n16     = hdr.n16;
+    shape.bit1_suh    = !hdr.suh_is_fp16();
+    shape.share_gu_suh = true;
+    shape.n_proj = 3;
+
+    XeFitqMoeExpertShape local_shape = shape;
+    inter_begin = 0u;
+    inter_local = (uint32_t)I_moe;
+    if (tp_size > 1) {
+        const XeFitqMoeTpProjPlan tp_plan =
+            plan_xefitq_moe_tp_3proj(shape, 1u, tp_rank, tp_size, 0u, 0u, false);
+        inter_begin = tp_plan.inter_begin;
+        inter_local = tp_plan.local_inter;
+        local_shape = tp_plan.local_shape;
+    }
+
+    const uint64_t min_aligned = moe_align_up(local_shape.raw_payload_bytes());
+    if (ep_size > 1) {
+        const XeFitqMoeEpPlan ep_plan =
+            plan_xefitq_moe_ep(local_shape, (uint32_t)E, ep_rank, ep_size,
+                               /*file_base_offset=*/0u, min_aligned, /*require_zero_pad=*/false);
+        slab = ep_plan.layout;
+        local_experts = ep_plan.local_experts;
+    } else {
+        slab = validate_odirect_slab(local_shape, (uint32_t)E, /*file_base_offset=*/0u, min_aligned,
+                                     /*require_zero_pad=*/false);
+        local_experts = (uint32_t)E;
+    }
+    meta.init(local_shape, local_experts);
+    row_region = moe_row_region_bytes((size_t)slab.expert_stride_bytes);
+}
+
+static void qwen4_finalize_xefitq_moe_proj(
+    XeFitqV4SlabProjMeta& meta, const XeFitqV4SlabProjHostPrep& prep,
+    const uint8_t* raw_suh, uint16_t* dst_suh_bf16, uint16_t* io_svh) {
+    finalize_xefitq_v4_slab_proj_host(meta, prep.s_row, raw_suh, dst_suh_bf16, io_svh, /*preserve_fp16_suh=*/true);
+}
+
+static inline void qwen4_xefitq_repack_w2d_inplace_scratch(
+    uint8_t* payload, int K, int N, int fixed_k, std::vector<uint32_t>& tmp) {
+    if (!payload || K <= 0 || N <= 0 || (K & 31) != 0 || (N & 15) != 0) return;
+    auto* u32 = reinterpret_cast<uint32_t*>(payload);
+    const int k_tiles = K >> 4;
+    const int n_tiles = N >> 4;
+    if (fixed_k == 4) {
+        tmp.resize(static_cast<size_t>(2) * N);
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            uint32_t* blk = u32 + static_cast<size_t>(kt) * n_tiles * 32u;
+            uint32_t* r0 = tmp.data();
+            uint32_t* r1 = tmp.data() + N;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw = blk + static_cast<size_t>(nt) * 32u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int j = ((lane & 7) << 1) | (lane >> 3);
+                    d0[lane] = tw[2 * j + 0];
+                    d1[lane] = tw[2 * j + 1];
+                }
+            }
+            std::memcpy(blk, tmp.data(), tmp.size() * sizeof(uint32_t));
+        }
+    } else if (fixed_k == 3) {
+        tmp.resize(static_cast<size_t>(3) * N);
+        for (int p = 0; p < (k_tiles >> 1); ++p) {
+            uint32_t* blk = u32 + static_cast<size_t>(p) * 2u * n_tiles * 24u;
+            uint32_t* r0 = tmp.data();
+            uint32_t* r1 = tmp.data() + N;
+            uint32_t* r2 = tmp.data() + 2 * N;
+            const uint32_t* kt0_base = blk;
+            const uint32_t* kt1_base = blk + static_cast<size_t>(n_tiles) * 24u;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw0 = kt0_base + static_cast<size_t>(nt) * 24u;
+                const uint32_t* tw1 = kt1_base + static_cast<size_t>(nt) * 24u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                uint32_t* d2 = r2 + nt * 16;
+                for (int k = 0; k < 8; ++k) {
+                    d0[k]     = tw0[3 * k + 0];
+                    d0[k + 8] = tw0[3 * k + 2];
+                    d1[k]     = tw0[3 * k + 1];
+                    d1[k + 8] = tw1[3 * k + 1];
+                    d2[k]     = tw1[3 * k + 0];
+                    d2[k + 8] = tw1[3 * k + 2];
+                }
+            }
+            std::memcpy(blk, tmp.data(), tmp.size() * sizeof(uint32_t));
+        }
+    }
+}
+
+static inline bool qwen4_xefitq_repack_w2d_copy(
+    const uint8_t* src_bytes, uint8_t* dst_bytes, int K, int N, int fixed_k) {
+    if (!src_bytes || !dst_bytes || K <= 0 || N <= 0 || (K & 31) != 0 || (N & 15) != 0) return false;
+    const auto* src = reinterpret_cast<const uint32_t*>(src_bytes);
+    auto* dst = reinterpret_cast<uint32_t*>(dst_bytes);
+    const int k_tiles = K >> 4;
+    const int n_tiles = N >> 4;
+    if (fixed_k == 4) {
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            const uint32_t* sblk = src + static_cast<size_t>(kt) * n_tiles * 32u;
+            uint32_t* dblk = dst + static_cast<size_t>(kt) * n_tiles * 32u;
+            uint32_t* r0 = dblk;
+            uint32_t* r1 = dblk + N;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw = sblk + static_cast<size_t>(nt) * 32u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int j = ((lane & 7) << 1) | (lane >> 3);
+                    d0[lane] = tw[2 * j + 0];
+                    d1[lane] = tw[2 * j + 1];
+                }
+            }
+        }
+        return true;
+    }
+    if (fixed_k == 3) {
+        for (int p = 0; p < (k_tiles >> 1); ++p) {
+            const uint32_t* sblk = src + static_cast<size_t>(p) * 2u * n_tiles * 24u;
+            uint32_t* dblk = dst + static_cast<size_t>(p) * 2u * n_tiles * 24u;
+            uint32_t* r0 = dblk;
+            uint32_t* r1 = dblk + N;
+            uint32_t* r2 = dblk + 2 * N;
+            const uint32_t* kt0_base = sblk;
+            const uint32_t* kt1_base = sblk + static_cast<size_t>(n_tiles) * 24u;
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tw0 = kt0_base + static_cast<size_t>(nt) * 24u;
+                const uint32_t* tw1 = kt1_base + static_cast<size_t>(nt) * 24u;
+                uint32_t* d0 = r0 + nt * 16;
+                uint32_t* d1 = r1 + nt * 16;
+                uint32_t* d2 = r2 + nt * 16;
+                for (int k = 0; k < 8; ++k) {
+                    d0[k]     = tw0[3 * k + 0];
+                    d0[k + 8] = tw0[3 * k + 2];
+                    d1[k]     = tw0[3 * k + 1];
+                    d1[k + 8] = tw1[3 * k + 1];
+                    d2[k]     = tw1[3 * k + 0];
+                    d2[k + 8] = tw1[3 * k + 2];
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static inline size_t kroq_align64(size_t x) noexcept { return (x + 63u) & ~size_t(63u); }
+
+struct KroqMoeLoadPipe {
+    struct Bank {
+        uint8_t* ptr = nullptr;
+        size_t cap = 0;
+        size_t suh_off = 0, svh_off = 0, meta_off = 0;
+        bool pinned = false;
+        ze_event_handle_t ev = nullptr;
+        bool in_flight = false;
+    };
+    L0Runtime& l0;
+    Exl3LoadWorkerPool* workers = nullptr;
+    L0Runtime::EventPoolHandle ev_pool;
+    bool use_bcs = false;
+    Bank banks[2];
+    int cur = 0;
+    int layers_loaded = 0;
+    double alloc_ms = 0.0;
+    double meta_ms = 0.0;
+    double io_repack_ms = 0.0;
+    double wait_ms = 0.0;
+    double h2d_ms = 0.0;
+
+    KroqMoeLoadPipe(L0Runtime& rt, Exl3LoadWorkerPool* wp, bool allow_bcs = false)
+        : l0(rt), workers(wp) {
+        try {
+            ev_pool = l0.create_event_pool(2, L0Runtime::EventScope::HostVisible);
+            if (ev_pool.events.size() >= 2) {
+                banks[0].ev = ev_pool.events[0];
+                banks[1].ev = ev_pool.events[1];
+            }
+        } catch (...) {
+            l0.destroy_event_pool(ev_pool);
+        }
+        if (allow_bcs && banks[0].ev && banks[1].ev) {
+            use_bcs = l0.has_copy_engine() || l0.init_copy_engine(1);
+        }
+    }
+    void wait_bank(int idx) {
+        Bank& b = banks[idx];
+        if (!b.in_flight) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (b.ev) {
+            l0.event_host_sync(b.ev);
+            l0.event_host_reset(b.ev);
+        } else {
+            l0.sync();
+        }
+        wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        b.in_flight = false;
+    }
+    void drain() {
+        wait_bank(0);
+        wait_bank(1);
+    }
+    void free_bank(Bank& b) noexcept {
+        if (!b.ptr) return;
+        try {
+            if (b.pinned) l0.free_host(b.ptr);
+            else delete[] b.ptr;
+        } catch (...) {}
+        b.ptr = nullptr;
+        b.cap = 0;
+        b.pinned = false;
+    }
+    Bank& next_bank(size_t pay_b, size_t suh_b, size_t svh_b, size_t meta_b) {
+        Bank& b = banks[cur];
+        wait_bank(cur);
+        b.suh_off = kroq_align64(pay_b);
+        b.svh_off = b.suh_off + kroq_align64(suh_b);
+        b.meta_off = b.svh_off + kroq_align64(svh_b);
+        const size_t need_bytes = b.meta_off + kroq_align64(meta_b);
+        if (need_bytes > b.cap) {
+            free_bank(b);
+            const size_t alloc_sz = (need_bytes + 4095u) & ~size_t(4095u);
+            try {
+                b.ptr = static_cast<uint8_t*>(l0.alloc_host(alloc_sz, 4096));
+                b.pinned = true;
+            } catch (...) {
+                b.ptr = new uint8_t[alloc_sz];
+                b.pinned = false;
+            }
+            b.cap = alloc_sz;
+        }
+        return b;
+    }
+    void submit_all(void* d_suh, size_t suh_b, void* d_svh, size_t svh_b,
+                    void* d_meta, size_t meta_b, void* d_pay, size_t pay_b,
+                    const void* h_suh, const void* h_svh) {
+        Bank& b = banks[cur];
+        std::memcpy(b.ptr + b.suh_off, h_suh, suh_b);
+        std::memcpy(b.ptr + b.svh_off, h_svh, svh_b);
+        if (use_bcs && b.ev && b.pinned && pay_b > 0) {
+            l0.h2d_bcs(d_suh,  b.ptr + b.suh_off,  suh_b,  nullptr);
+            l0.h2d_bcs(d_svh,  b.ptr + b.svh_off,  svh_b,  nullptr);
+            l0.h2d_bcs(d_meta, b.ptr + b.meta_off, meta_b, nullptr);
+            l0.h2d_bcs(d_pay,  b.ptr,              pay_b,  b.ev);
+            b.in_flight = true;
+        } else {
+            l0.h2d(d_suh,  b.ptr + b.suh_off,  suh_b);
+            l0.h2d(d_svh,  b.ptr + b.svh_off,  svh_b);
+            l0.h2d(d_meta, b.ptr + b.meta_off, meta_b);
+            l0.h2d(d_pay,  b.ptr,              pay_b);
+            if (b.ev) {
+                l0.ccs_barrier_signal(b.ev);
+                b.in_flight = true;
+            } else {
+                l0.sync();
+                b.in_flight = false;
+            }
+        }
+        cur ^= 1;
+    }
+    ~KroqMoeLoadPipe() noexcept {
+        bool drained = true;
+        try { drain(); } catch (...) { drained = false; }
+        if (drained) { free_bank(banks[0]); free_bank(banks[1]); }
+        l0.destroy_event_pool(ev_pool);
+        banks[0].ev = nullptr;
+        banks[1].ev = nullptr;
+    }
+};
+
+static void qwen4_load_xefitq_moe_layer(
+    L0Runtime& l0,
+    const SafetensorsStore& st,
+    Qwen4Engine::XeFitqState& xf,
+    int layer, const std::string& experts_prefix, int E, int H, int I_moe,
+    int tp_rank, int tp_size, int ep_rank, int ep_size,
+    KroqMoeLoadPipe* pipe = nullptr) {
+    const bool prof = env_bool("XE_LOAD_PROFILE");
+    const auto tl0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (layer < 0 || (size_t)layer >= xf.moe_slabs.size() || (size_t)layer >= xf.moe_host_payloads.size() ||
+        (size_t)layer >= xf.moe_local_experts.size() || (size_t)layer >= xf.moe_inter_local.size() ||
+        (size_t)layer >= xf.moe_inter_begin.size()) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab index out of range");
+    }
+    if (tp_size > 1 && ep_size > 1) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE does not combine --tp > 1 and --ep > 1");
+    }
+    if (!q4_ep_size_supported(ep_size)) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE --ep supports only 1, 2, or 4");
+    }
+    const uint32_t E_loc_u = xf.moe_local_experts[(size_t)layer];
+    const uint32_t I_begin_u = xf.moe_inter_begin[(size_t)layer];
+    const uint32_t I_loc_u = xf.moe_inter_local[(size_t)layer];
+    const int E_loc = (int)E_loc_u;
+    const int I_loc = (int)I_loc_u;
+    const XeFitqMoeSlabLayout& lay = xf.moe_slabs[(size_t)layer];
+    if (lay.expert_stride_bytes == 0 || E_loc <= 0 || lay.num_experts != E_loc_u || I_loc <= 0) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab layout missing for layer " + std::to_string(layer));
+    }
+    if ((lay.expert_stride_bytes % 4096ULL) != 0) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE expert stride is not 4 KiB aligned");
+    }
+    if (ep_size > 1 && E_loc != q4_ep_local_count(E, ep_rank, ep_size)) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE local expert count mismatch");
+    }
+    const XeFitqV4ShardSpec gate_shard =
+        (tp_size > 1) ? XeFitqV4ShardSpec{XeFitqV4ShardAxis::RowN, tp_rank, tp_size, 256u}
+                      : XeFitqV4ShardSpec{};
+    const XeFitqV4ShardSpec up_shard = gate_shard;
+    const XeFitqV4ShardSpec down_shard =
+        (tp_size > 1) ? XeFitqV4ShardSpec{XeFitqV4ShardAxis::ColK, tp_rank, tp_size, 256u}
+                      : XeFitqV4ShardSpec{};
+    const std::string lp = experts_prefix + ".";
+    const uint64_t max_w = std::max(lay.up_off - lay.gate_off, lay.expert_raw_bytes - lay.down_off);
+    const uint64_t max_aux = (uint64_t)std::max(H, I_loc) * 2ULL;
+    const uint32_t suh_stride = (uint32_t)(2 * H + I_loc); // gate, up, down BF16 suh
+    const uint32_t svh_stride = (uint32_t)(2 * I_loc + H);
+    const size_t pay_b = (size_t)lay.total_slab_bytes();
+
+    xf.moe_final[(size_t)layer].assign((size_t)E_loc, XeFitqV4SlabExpertMeta{});
+    xf.moe_h_suh_bf16[(size_t)layer].resize((size_t)E_loc * suh_stride);
+    xf.moe_h_svh[(size_t)layer].resize((size_t)E_loc * svh_stride);
+    xf.moe_suh_stride[(size_t)layer] = suh_stride;
+    xf.moe_svh_stride[(size_t)layer] = svh_stride;
+
+    // Pass 1: fast metadata scan (single hash lookup + suffix hints + mmap memcpy) so we know can_w2d
+    // and physical shard read order before touching a single payload byte.
+    std::vector<XeFitqV4SlabProjHostPrep> preps((size_t)E_loc * 3u);
+    std::vector<int> ord((size_t)E_loc);
+    XeFitqV4SuffixHint hint_g{}, hint_u{}, hint_d{};
+    std::string key_buf, ep;
+    key_buf.reserve(lp.size() + 64u);
+    ep.reserve(lp.size() + 16u);
+    bool all_k4 = true, all_k3 = true, all_b16 = true, all_hout_h128 = true;
+    for (int le = 0; le < E_loc; ++le) {
+        ord[(size_t)le] = le;
+        const int ge = (ep_size > 1) ? (le * ep_size + ep_rank) : le;
+        if (ge < 0 || ge >= E) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE global expert id out of range");
+        }
+        ep.assign(lp).append(std::to_string(ge)).push_back('.');
+        auto& g = preps[(size_t)le * 3u + 0u];
+        auto& u = preps[(size_t)le * 3u + 1u];
+        auto& d = preps[(size_t)le * 3u + 2u];
+        g = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "gate_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H128, gate_shard, &hint_g, &key_buf);
+        u = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "up_proj", I_loc_u, (uint32_t)H, max_w, max_aux, XeFitqV4HMode::H128, up_shard, &hint_u, &key_buf);
+        d = prepare_xefitq_v4_slab_proj_meta(
+            st, ep + "down_proj", (uint32_t)H, I_loc_u, max_w, max_aux, XeFitqV4HMode::H128, down_shard, &hint_d, &key_buf);
+        if (tp_size > 1 &&
+            (g.meta.slice.row_begin != I_begin_u || g.meta.slice.row_count != I_loc_u ||
+             u.meta.slice.row_begin != I_begin_u || u.meta.slice.row_count != I_loc_u ||
+             d.meta.slice.col_begin != I_begin_u || d.meta.slice.col_count != I_loc_u)) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE TP 3-proj slice mismatch at layer " +
+                                     std::to_string(layer) + " (I_moe=" + std::to_string(I_moe) + ")");
+        }
+        bool all_k3_exp = true;
+        for (int pj = 0; pj < 3; ++pj) {
+            const auto& pm = preps[(size_t)le * 3u + (size_t)pj].meta;
+            const auto& hd = pm.hdr;
+            all_b16 = all_b16 && (hd.state_bits == 16u && hd.n16 >= 16u && hd.n16 <= 96u);
+            all_k4 = all_k4 && (hd.state_bits == 16u && hd.n16 == 64u && hd.mask16 == 0u);
+            all_k3_exp = all_k3_exp && (hd.state_bits == 16u && hd.n16 == 48u && hd.mask16 == 0u);
+            all_hout_h128 = all_hout_h128 && (pm.h_in == XeFitqV4HMode::H128) && (pm.h_out == XeFitqV4HMode::H128);
+        }
+        all_k3 = all_k3 && all_k3_exp;
+    }
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+        const TensorView& ta = *preps[(size_t)a * 3u].tv_payload;
+        const TensorView& tb = *preps[(size_t)b * 3u].tv_payload;
+        if (ta.file_idx != tb.file_idx) return ta.file_idx < tb.file_idx;
+        return ta.file_off < tb.file_off;
+    });
+    const auto tl1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    // Reserve resident VRAM up front so we skip allocating/zeroing host_payloads and W2D-repack in one pass.
+    void* resident = nullptr;
+    bool resident_committed = false;
+    try {
+        resident = l0.alloc_device(pay_b, 4096);
+    } catch (...) {
+        resident = nullptr;
+        xf.moe_d_payloads[(size_t)layer] = nullptr;
+        xf.moe_d_payload_bytes[(size_t)layer] = 0;
+        xf.moe_resident = false;
+        xf.moe_all_resident = false;
+        if (!xf.moe_stage || xf.moe_stage_bytes < (size_t)lay.expert_stride_bytes) {
+            if (xf.moe_stage) {
+                try { l0.free_device(xf.moe_stage, xf.moe_stage_bytes); } catch (...) {}
+                xf.moe_stage = nullptr;
+                xf.moe_stage_bytes = 0;
+            }
+            xf.moe_stage_bytes = (size_t)lay.expert_stride_bytes;
+            xf.moe_stage = l0.alloc_device(xf.moe_stage_bytes, 4096);
+        }
+    }
+    struct ResidentRollback {
+        L0Runtime& rt; void*& ptr; size_t bytes; bool& committed;
+        ~ResidentRollback() noexcept {
+            if (ptr && !committed) {
+                try { rt.free_device(ptr, bytes); } catch (...) {}
+                ptr = nullptr;
+            }
+        }
+    } res_guard{l0, resident, pay_b, resident_committed};
+
+    const bool can_resident = (resident != nullptr);
+    static const int w2d_forced_tile = []() -> int {
+        const int t = static_cast<int>(env_int("XE_KROQ_BUCKET_TILE", 0, 0, 192));
+        return (t == 32 || t == 64 || t == 128 || t == 192) ? t : 0;
+    }();
+    const int w2d_eff_k = all_k4 ? 4 : (all_k3 ? 3 : 0);
+    const bool w2d_pre_g128 =
+        !env_flag_on("XE_KROQ_NO_PRE_M128") &&
+        !env_flag_on("XE_KROQ_NO_MOE_G128") &&
+        ((!env_flag_on("XE_KROQ_NO_W10B_MOE") &&
+          (w2d_forced_tile == 0 || w2d_forced_tile == 192) &&
+          xf.moe_w10b.has_m192_g128(w2d_eff_k)) ||
+         ((w2d_forced_tile == 0 || w2d_forced_tile == 64) &&
+          xf.kernels.has_moe_pre_m64_g128(w2d_eff_k, I_loc)));
+    const bool w2d_pre_m64 =
+        !env_flag_on("XE_KROQ_NO_PRE_M64") &&
+        (w2d_forced_tile == 0 || w2d_forced_tile == 64) &&
+        xf.kernels.has_moe_pre_m64(w2d_eff_k, I_loc);
+    const bool w2d_pre_m128 =
+        !env_flag_on("XE_KROQ_NO_PRE_M128") &&
+        (w2d_forced_tile == 0 || w2d_forced_tile == 128) &&
+        xf.kernels.has_moe_pre_m128(w2d_eff_k, I_loc);
+    const bool do_w2d =
+        can_resident &&
+        !env_flag_on("XE_KROQ_NO_W2D") &&
+        !env_flag_on("XE_KROQ_NO_GROUPED_MOE") &&
+        !env_flag_on("XE_KROQ_NO_BUCKET_XMX") &&
+        (w2d_eff_k == 4 || w2d_eff_k == 3) && all_hout_h128 &&
+        E + 1 <= 513 && H > 0 && I_loc > 0 && I_loc <= H &&
+        (H & 255) == 0 && (I_loc == 512 || I_loc == 256) &&
+        !xf.engine.env.prefill_fp16 && xefitq_prefill_uses_int8(xf.prefill_dtype, false) &&
+        xf.kernels.has_moe_grouped() && xf.kernels.has_moe_bucket_xmx() &&
+        (w2d_pre_g128 || w2d_pre_m64 || w2d_pre_m128);
+
+    const auto tl_alloc1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const size_t suh_b = xf.moe_h_suh_bf16[(size_t)layer].size() * sizeof(uint16_t);
+    const size_t svh_b = xf.moe_h_svh[(size_t)layer].size() * sizeof(uint16_t);
+    const size_t meta_b = (size_t)E_loc * sizeof(XeFitqV4MoeExpertDevMeta);
+    uint8_t* stage_ptr = nullptr;
+    XeFitqV4MoeExpertDevMeta* dev_meta_ptr = nullptr;
+    std::vector<XeFitqV4MoeExpertDevMeta> local_dev_meta;
+    KroqMoeLoadPipe::Bank* pipe_bank = nullptr;
+    if (can_resident && pipe != nullptr) {
+        pipe_bank = &pipe->next_bank(pay_b, suh_b, svh_b, meta_b);
+        stage_ptr = pipe_bank->ptr;
+        dev_meta_ptr = reinterpret_cast<XeFitqV4MoeExpertDevMeta*>(pipe_bank->ptr + pipe_bank->meta_off);
+    } else {
+        auto& host = xf.moe_host_payloads[(size_t)layer];
+        host.resize(pay_b); // no redundant full-slab zero-fill; trailing pad zeroed per expert below
+        stage_ptr = host.data();
+        local_dev_meta.resize((size_t)E_loc);
+        dev_meta_ptr = local_dev_meta.data();
+    }
+    const auto tl2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    const size_t pad_bytes = (lay.expert_stride_bytes > lay.expert_raw_bytes)
+        ? (size_t)(lay.expert_stride_bytes - lay.expert_raw_bytes) : 0u;
+    const int nthr = (pipe && pipe->workers) ? pipe->workers->nthr : 1;
+    std::vector<uint8_t> thr_share_gu((size_t)nthr, 1u);
+    static const bool evict_weights = env_bool("XE_EVICT_WEIGHTS");
+
+    auto read_proj_host = [&](const XeFitqV4SlabProjHostPrep& prep, uint8_t* dst_pay,
+                              int w2d_K, int w2d_N,
+                              std::vector<uint8_t>& out_suh, uint16_t* dst_svh,
+                              std::vector<uint16_t>& tmp_u16, std::vector<uint8_t>& tmp_b1,
+                              std::vector<uint32_t>& w2d_tmp) {
+        const XeFitqV4SlicePlan& plan = prep.meta.slice;
+        if (!plan.sharded) {
+            if (dst_pay != nullptr) {
+                const bool direct_mmap = !evict_weights &&
+                    !SafetensorsStore::is_virtual(*prep.tv_payload) && prep.tv_payload->data != nullptr;
+                const size_t expect_w2d = (w2d_eff_k == 4)
+                    ? ((size_t)w2d_K * (size_t)w2d_N / 2u)
+                    : ((w2d_eff_k == 3) ? ((size_t)w2d_K * (size_t)w2d_N * 3u / 8u) : 0u);
+                if (do_w2d && direct_mmap && expect_w2d > 0u && prep.tv_payload->nbytes == expect_w2d &&
+                    qwen4_xefitq_repack_w2d_copy(static_cast<const uint8_t*>(prep.tv_payload->data),
+                                                 dst_pay, w2d_K, w2d_N, w2d_eff_k)) {
+                    // Repacked in one streaming pass straight from mmap into pinned bank.
+                } else {
+                    read_xefitq_tensor_fast(st, *prep.tv_payload, dst_pay);
+                    if (do_w2d) qwen4_xefitq_repack_w2d_inplace_scratch(dst_pay, w2d_K, w2d_N, w2d_eff_k, w2d_tmp);
+                }
+            }
+            out_suh.resize(prep.tv_suh->nbytes);
+            read_xefitq_tensor_fast(st, *prep.tv_suh, out_suh.data());
+            read_xefitq_tensor_fast(st, *prep.tv_svh, dst_svh);
+            return;
+        }
+        tmp_u16.resize(prep.tv_payload->nbytes / 2u);
+        read_xefitq_tensor_fast(st, *prep.tv_payload, tmp_u16.data());
+        if (!slice_xefitq_v4_payload_host(
+                tmp_u16, plan,
+                std::span<uint16_t>(reinterpret_cast<uint16_t*>(dst_pay), plan.local_payload_bytes / 2u))) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE payload tile slice failed");
+        }
+        if (prep.meta.hdr.suh_is_fp16()) {
+            tmp_u16.resize(plan.full_k_pad);
+            if (prep.tv_suh->nbytes != tmp_u16.size() * sizeof(uint16_t)) {
+                throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE FP16 suh size mismatch");
+            }
+            read_xefitq_tensor_fast(st, *prep.tv_suh, tmp_u16.data());
+            out_suh.resize(static_cast<size_t>(plan.col_count) * sizeof(uint16_t));
+            std::memcpy(out_suh.data(), tmp_u16.data() + plan.col_begin, out_suh.size());
+        } else {
+            tmp_b1.resize(plan.full_k_pad / 8u);
+            if (prep.tv_suh->nbytes != tmp_b1.size()) {
+                throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE 1-bit suh size mismatch");
+            }
+            read_xefitq_tensor_fast(st, *prep.tv_suh, tmp_b1.data());
+            const size_t b0 = plan.col_begin / 8u, bc = plan.col_count / 8u;
+            out_suh.assign(tmp_b1.begin() + static_cast<ptrdiff_t>(b0),
+                           tmp_b1.begin() + static_cast<ptrdiff_t>(b0 + bc));
+        }
+        tmp_u16.resize(plan.full_n_pad);
+        if (prep.tv_svh->nbytes != tmp_u16.size() * sizeof(uint16_t)) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE svh size mismatch");
+        }
+        read_xefitq_tensor_fast(st, *prep.tv_svh, tmp_u16.data());
+        std::memcpy(dst_svh, tmp_u16.data() + plan.row_begin,
+                    static_cast<size_t>(plan.row_count) * sizeof(uint16_t));
+        if (do_w2d && dst_pay != nullptr) {
+            qwen4_xefitq_repack_w2d_inplace_scratch(dst_pay, w2d_K, w2d_N, w2d_eff_k, w2d_tmp);
+        }
+    };
+
+    // Pass 2: parallel direct-into-bank fused W2D copy-repack + zero-alloc suh/svh finalize.
+    auto do_range = [&](int t, int n_threads) {
+        const int i0 = (int)((int64_t)t * E_loc / n_threads);
+        const int i1 = (int)((int64_t)(t + 1) * E_loc / n_threads);
+        std::vector<uint8_t> suh_g, suh_u, suh_d, tmp_b1;
+        std::vector<uint16_t> tmp_u16;
+        std::vector<uint32_t> w2d_tmp;
+        bool local_share_gu = true;
+        for (int oi = i0; oi < i1; ++oi) {
+            const int le = ord[(size_t)oi];
+            auto& gate = preps[(size_t)le * 3u + 0u];
+            auto& up   = preps[(size_t)le * 3u + 1u];
+            auto& down = preps[(size_t)le * 3u + 2u];
+            uint8_t* slot = stage_ptr + (size_t)le * (size_t)lay.expert_stride_bytes;
+            uint16_t* suh_base = xf.moe_h_suh_bf16[(size_t)layer].data() + (size_t)le * suh_stride;
+            uint16_t* svh_base = xf.moe_h_svh[(size_t)layer].data() + (size_t)le * svh_stride;
+            uint16_t* svh_g = svh_base;
+            uint16_t* svh_u = svh_base + I_loc;
+            uint16_t* svh_d = svh_base + 2 * I_loc;
+
+            read_proj_host(gate, slot + lay.gate_off, H,     I_loc, suh_g, svh_g, tmp_u16, tmp_b1, w2d_tmp);
+            read_proj_host(up,   slot + lay.up_off,   H,     I_loc, suh_u, svh_u, tmp_u16, tmp_b1, w2d_tmp);
+            read_proj_host(down, slot + lay.down_off, I_loc, H,     suh_d, svh_d, tmp_u16, tmp_b1, w2d_tmp);
+            if (pad_bytes > 0u) {
+                std::memset(slot + lay.expert_raw_bytes, 0, pad_bytes);
+            }
+
+            xf.moe_meta[(size_t)layer].set_expert_meta(
+                (uint32_t)le, gate.meta.hdr, up.meta.hdr, down.meta.hdr,
+                suh_g, suh_d,
+                std::span<const uint16_t>(svh_g, (size_t)I_loc),
+                std::span<const uint16_t>(svh_u, (size_t)I_loc),
+                std::span<const uint16_t>(svh_d, (size_t)H));
+
+            auto& fin = xf.moe_final[(size_t)layer][(size_t)le];
+            fin.proj[0] = gate.meta;
+            fin.proj[1] = up.meta;
+            fin.proj[2] = down.meta;
+            qwen4_finalize_xefitq_moe_proj(fin.proj[0], gate, suh_g.data(), suh_base, svh_g);
+            qwen4_finalize_xefitq_moe_proj(fin.proj[1], up, suh_u.data(), suh_base + H, svh_u);
+            qwen4_finalize_xefitq_moe_proj(fin.proj[2], down, suh_d.data(), suh_base + 2 * H, svh_d);
+            const bool share_gu = (std::memcmp(suh_base, suh_base + H, (size_t)H * sizeof(uint16_t)) == 0);
+            auto dm = make_xefitq_v4_moe_dev_meta(
+                lay.gate_off, lay.up_off, lay.down_off,
+                fin.proj[0].hdr, fin.proj[1].hdr, fin.proj[2].hdr,
+                fin.proj[0].h_in, fin.proj[0].h_out, fin.proj[0].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[0].scales_folded_into_svh ? 1.0f : fin.proj[0].g_scale,
+                fin.proj[1].h_in, fin.proj[1].h_out, fin.proj[1].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[1].scales_folded_into_svh ? 1.0f : fin.proj[1].g_scale,
+                fin.proj[2].h_in, fin.proj[2].h_out, fin.proj[2].hdr.suh_is_fp16() ? 2u : 1u, fin.proj[2].scales_folded_into_svh ? 1.0f : fin.proj[2].g_scale,
+                share_gu);
+            if (do_w2d) {
+                dm.gate_flags |= kXeFitqMoeFlagW2dLayout;
+                dm.up_flags   |= kXeFitqMoeFlagW2dLayout;
+                dm.down_flags |= kXeFitqMoeFlagW2dLayout;
+            }
+            dev_meta_ptr[(size_t)le] = dm;
+            local_share_gu = local_share_gu && ((dm.gate_flags & kXeFitqMoeFlagShareGuSuh) != 0u);
+            fin.populated = true;
+        }
+        thr_share_gu[(size_t)t] = local_share_gu ? 1u : 0u;
+    };
+    if (pipe && pipe->workers) pipe->workers->run(do_range);
+    else do_range(0, 1);
+
+    bool all_share_gu = true;
+    for (uint8_t f : thr_share_gu) all_share_gu = all_share_gu && (f != 0u);
+    if ((size_t)layer < xf.moe_layer_all_k4.size()) {
+        xf.moe_layer_all_k4[(size_t)layer] = all_k4 ? 1u : 0u;
+        xf.moe_layer_all_k3[(size_t)layer] = all_k3 ? 1u : 0u;
+        xf.moe_layer_all_b16[(size_t)layer] = all_b16 ? 1u : 0u;
+        xf.moe_layer_all_share_gu[(size_t)layer] = all_share_gu ? 1u : 0u;
+        if ((size_t)layer < xf.moe_layer_all_hout_h128.size()) xf.moe_layer_all_hout_h128[(size_t)layer] = all_hout_h128 ? 1u : 0u;
+    }
+    const auto tl3 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    // Pass 3: single batched H2D upload (async on decoupled BCS0 when pipe_bank is active).
+    xf.moe_d_suh_bf16[(size_t)layer] = l0.alloc_device(suh_b, 64);
+    xf.moe_d_suh_bytes[(size_t)layer] = suh_b;
+    xf.moe_d_svh[(size_t)layer] = l0.alloc_device(svh_b, 64);
+    xf.moe_d_svh_bytes[(size_t)layer] = svh_b;
+    xf.moe_d_dev_meta[(size_t)layer] = l0.alloc_device(meta_b, 64);
+    xf.moe_d_dev_meta_bytes[(size_t)layer] = meta_b;
+
+    const uint16_t* suh_hptr = xf.moe_h_suh_bf16[(size_t)layer].data();
+    const uint16_t* svh_hptr = xf.moe_h_svh[(size_t)layer].data();
+    if (can_resident && pipe_bank != nullptr) {
+        pipe->submit_all(xf.moe_d_suh_bf16[(size_t)layer], suh_b,
+                         xf.moe_d_svh[(size_t)layer], svh_b,
+                         xf.moe_d_dev_meta[(size_t)layer], meta_b,
+                         resident, pay_b, suh_hptr, svh_hptr);
+        xf.moe_d_payloads[(size_t)layer] = resident;
+        xf.moe_d_payload_bytes[(size_t)layer] = pay_b;
+        xf.moe_resident = true;
+        resident_committed = true;
+    } else {
+        L0Runtime::DmaUnwindGuard guard(l0);
+        l0.h2d(xf.moe_d_suh_bf16[(size_t)layer], suh_hptr, suh_b);
+        l0.h2d(xf.moe_d_svh[(size_t)layer], svh_hptr, svh_b);
+        l0.h2d(xf.moe_d_dev_meta[(size_t)layer], dev_meta_ptr, meta_b);
+        if (can_resident) {
+            l0.h2d(resident, stage_ptr, pay_b);
+            l0.sync();
+            xf.moe_d_payloads[(size_t)layer] = resident;
+            xf.moe_d_payload_bytes[(size_t)layer] = pay_b;
+            xf.moe_resident = true;
+            resident_committed = true;
+            xf.moe_host_payloads[(size_t)layer].clear();
+            xf.moe_host_payloads[(size_t)layer].shrink_to_fit();
+        } else {
+            l0.sync();
+        }
+    }
+    if (prof && pipe) {
+        const auto tl4 = std::chrono::steady_clock::now();
+        pipe->meta_ms += std::chrono::duration<double, std::milli>(tl1 - tl0).count();
+        pipe->alloc_ms += std::chrono::duration<double, std::milli>(tl_alloc1 - tl1).count();
+        pipe->io_repack_ms += std::chrono::duration<double, std::milli>(tl3 - tl2).count();
+        pipe->h2d_ms += std::chrono::duration<double, std::milli>(tl4 - tl3).count();
+        ++pipe->layers_loaded;
+    }
+}
+
+void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& kernel_dir) {
+    const XeFitqDetectResult det = detect_xefitq_format_or_throw(st);
+    if (!is_kroq_format_tag(det.tag)) {
+        if (xefitq_) { xefitq_->release(l0_); xefitq_.reset(); }
+        return;
+    }
+    auto xf = std::make_unique<XeFitqState>();
+    xf->active = true;
+    xf->engine.info.detect = det;
+    xf->engine.info.num_layers = cfg_.num_layers;
+    xf->engine.info.layer_start = layer_begin_;
+    xf->engine.info.layer_end = layer_end_;
+    xf->engine.info.tp_rank = tp_rank_;
+    xf->engine.info.tp_world = tp_size_;
+    xf->engine.env = read_xefitq_v4_env_flags();
+    xf->prefill_dtype = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
+    xf->kernels.try_load(l0_, kernel_dir);
+    xf->kernels.require_loaded("Qwen4Engine::init_xefitq");
+    xf->moe_w10b.load(l0_, xf->kernels);
+    if (xf->kernels.mod_decode != nullptr) {
+        xf->k_pair_m1_k4 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
+        xf->k_pair_m1_k3 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
+        xf->k_triple_m1_k4 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
+        xf->k_triple_m1_k3 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
+    }
+
+    const int max_k = std::max({cfg_.hidden_size, cfg_.qsa_q_dim(), cfg_.gdn_v_dim(),
+                                cfg_.shared_expert_intermediate_size, cfg_.moe_intermediate_size, 128});
+    const size_t h16_need = (size_t)max_batch_ * (size_t)max_k * sizeof(uint16_t);
+    const size_t a8_need  = (size_t)max_batch_ * (size_t)max_k;
+    const size_t sx_need  = (size_t)max_batch_ * (size_t)std::max(1, max_k / 128) * sizeof(float);
+    size_t strip_need = (size_t)1024 * (size_t)max_k * sizeof(uint16_t);
+    // Wave 11A: Raise dense s8 strip arena from 8 MiB to 16 MiB on >=32 Xe-core, >=20 GiB VRAM GPUs
+    // (B70/B65) so 40x N=8192, K=2048 projections (qkv/q_proj) unpack in 1 strip instead of 2.
+    // Guarded so 12-16 GiB GPUs (B580/B50/--vram-cap 16G) keep the 8 MiB budget with 0 extra VRAM.
+    if (!env_flag_on("XE_KROQ_NO_STRIP_16M") &&
+        xf->kernels.xe_cores >= 32 &&
+        l0_.total_vram_bytes_ >= (20ULL << 30)) {
+        strip_need = std::max<size_t>(strip_need, 16u << 20);
+    }
+    xf->d_h16 = l0_.alloc_device(h16_need, 64);
+    xf->d_h16_bytes = h16_need;
+    xf->d_a8 = l0_.alloc_device(a8_need, 64);
+    xf->d_a8_bytes = a8_need;
+    xf->d_sx = l0_.alloc_device(sx_need, 64);
+    xf->d_sx_bytes = sx_need;
+    xf->d_strip = l0_.alloc_device(strip_need, 64);
+    xf->d_strip_bytes = strip_need;
+
+    if (cfg_.num_experts > 0) {
+        xf->moe_slabs.resize((size_t)cfg_.num_layers);
+        xf->moe_meta.resize((size_t)cfg_.num_layers);
+        xf->moe_row_regions.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_inter_begin.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_inter_local.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_local_experts.assign((size_t)cfg_.num_layers, 0u);
+        for (int l = layer_begin_; l < layer_end_; ++l) {
+            const std::string lp = "model.language_model.layers." + std::to_string(l) + ".mlp.experts";
+            std::string hkey = XeFitqV4Linear::find_header_key(st, lp + ".0.gate_proj");
+            if (hkey.empty()) hkey = XeFitqV4Linear::find_header_key(st, lp + ".gate_up_proj");
+            if (hkey.empty()) continue;
+            const bool sp_moe = q4_tp_sp_moe_active(this);
+            qwen4_init_xefitq_moe_slab_slot(
+                st, xf->moe_slabs[(size_t)l], xf->moe_meta[(size_t)l], xf->moe_row_regions[(size_t)l],
+                xf->moe_inter_begin[(size_t)l], xf->moe_inter_local[(size_t)l],
+                xf->moe_local_experts[(size_t)l],
+                lp, cfg_.num_experts, cfg_.hidden_size, cfg_.moe_intermediate_size,
+                sp_moe ? 0 : tp_rank_, sp_moe ? 1 : tp_size_, ep_rank_, ep_size_);
+        }
+        xf->moe_host_payloads.resize((size_t)cfg_.num_layers);
+        xf->moe_final.resize((size_t)cfg_.num_layers);
+        xf->moe_h_suh_bf16.resize((size_t)cfg_.num_layers);
+        xf->moe_h_svh.resize((size_t)cfg_.num_layers);
+        xf->moe_suh_stride.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_svh_stride.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_d_payloads.assign((size_t)cfg_.num_layers, nullptr);
+        xf->moe_d_payload_bytes.assign((size_t)cfg_.num_layers, 0);
+        xf->moe_d_suh_bf16.assign((size_t)cfg_.num_layers, nullptr);
+        xf->moe_d_suh_bytes.assign((size_t)cfg_.num_layers, 0);
+        xf->moe_d_svh.assign((size_t)cfg_.num_layers, nullptr);
+        xf->moe_d_svh_bytes.assign((size_t)cfg_.num_layers, 0);
+        xf->moe_d_dev_meta.assign((size_t)cfg_.num_layers, nullptr);
+        xf->moe_d_dev_meta_bytes.assign((size_t)cfg_.num_layers, 0);
+        xf->moe_layer_all_k4.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_layer_all_k3.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_layer_all_b16.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_layer_all_share_gu.assign((size_t)cfg_.num_layers, 0u);
+        xf->moe_layer_all_hout_h128.assign((size_t)cfg_.num_layers, 0u);
+        const int P_max = std::max(1, max_batch_ * std::max(1, cfg_.top_k));
+        const int moe_k = std::max(cfg_.hidden_size, cfg_.moe_intermediate_size);
+        const size_t moe_sx_half = (size_t)P_max * (size_t)std::max(1, moe_k / 128);
+        xf->d_moe_h16_bytes = (size_t)P_max * (size_t)moe_k * sizeof(uint16_t);
+        xf->d_moe_a8_bytes = (size_t)P_max * (size_t)moe_k;
+        xf->d_moe_sx_half_floats = moe_sx_half;
+        xf->d_moe_sx_bytes = moe_sx_half * 2u * sizeof(float);
+        xf->d_moe_x_bytes = (size_t)P_max * (size_t)cfg_.hidden_size * 2u;
+        xf->d_moe_y_bytes = (size_t)P_max * (size_t)std::max(cfg_.hidden_size, 2 * cfg_.moe_intermediate_size) * 2u;
+        // [0..P_max-1]: gather perm indices; [P_max..2*P_max-1]: scatter dst_p indices (single batched h2d/layer).
+        xf->d_moe_perm_bytes = (size_t)P_max * 2u * sizeof(int);
+        xf->d_moe_h16 = l0_.alloc_device(xf->d_moe_h16_bytes, 64);
+        xf->d_moe_a8 = l0_.alloc_device(xf->d_moe_a8_bytes, 64);
+        xf->d_moe_sx = l0_.alloc_device(xf->d_moe_sx_bytes, 64);
+        xf->d_moe_x = l0_.alloc_device(xf->d_moe_x_bytes, 64);
+        xf->d_moe_y = l0_.alloc_device(xf->d_moe_y_bytes, 64);
+        xf->d_moe_perm = l0_.alloc_device(xf->d_moe_perm_bytes, 64);
+        xf->h_moe_perm = static_cast<int*>(l0_.alloc_host(xf->d_moe_perm_bytes, 64));
+        xf->h_moe_topk = static_cast<int*>(l0_.alloc_host((size_t)P_max * sizeof(int), 64));
+    }
+    bool has_moe_slabs = false;
+    for (const auto& s : xf->moe_slabs) {
+        if (s.expert_stride_bytes > 0) { has_moe_slabs = true; break; }
+    }
+    xf->moe_has_slabs = has_moe_slabs;
+    xf->moe_all_resident = true;
+    xefitq_ = std::move(xf);
+    if (has_moe_slabs && (!xefitq_->kernels.has_moe_grouped() || env_flag_on("XE_KROQ_NO_GROUPED_MOE"))) {
+        use_graph_replay_ = false; // Fallback host-dependent KroQ MoE routing cannot be captured in a replay graph.
+    }
+    if (tp_rank_ == 0 && layer_begin_ == 0) {
+        std::fprintf(stderr, "[Qwen4-KroQ] %s active (zipf=%d, zeroslm=%d, prefill-dtype=%s, grouped-moe=%d, bucket-xmx-moe=%d)\n",
+                     quant_format_display_name(det), det.has_zipf_lmhead ? 1 : 0,
+                     det.zeroslm_3600 ? 1 : 0, exl3_prefill_dtype_name(xefitq_->prefill_dtype),
+                     (xefitq_->kernels.has_moe_grouped() && !env_flag_on("XE_KROQ_NO_GROUPED_MOE")) ? 1 : 0,
+                     (xefitq_->kernels.has_moe_bucket_xmx() && !env_flag_on("XE_KROQ_NO_BUCKET_XMX")) ? 1 : 0);
+    }
+}
+
+static int qwen4_xefitq_moe_grouped_max_m() {
+    static const int cap = static_cast<int>(env_int("XE_KROQ_GROUPED_MAX_M", 32, 1, 4096));
+    return cap;
+}
+
+static bool qwen4_xefitq_moe_grouped_m1_ok(const Qwen4Engine::XeFitqState* xf, int layer, int M) {
+    static const bool disabled = env_flag_on("XE_KROQ_NO_GROUPED_MOE");
+    if (disabled || M < 1 || M > qwen4_xefitq_moe_grouped_max_m() || !xf || layer < 0 || !xf->kernels.has_moe_grouped()) return false;
+    if ((size_t)layer >= xf->moe_d_payloads.size() || (size_t)layer >= xf->moe_d_dev_meta.size()) return false;
+    return xf->moe_d_payloads[(size_t)layer] != nullptr && xf->moe_d_dev_meta[(size_t)layer] != nullptr;
+}
+
+static bool qwen4_xefitq_moe_bucket_xmx_ok(
+    const Qwen4Engine::XeFitqState* xf, int layer, int H, int I, int E) {
+    static const bool disabled = env_flag_on("XE_KROQ_NO_BUCKET_XMX");
+    if (disabled || !xf || layer < 0 || !xf->kernels.has_moe_bucket_xmx()) return false;
+    if (xf->engine.env.prefill_fp16 || !xefitq_prefill_uses_int8(xf->prefill_dtype, false)) return false;
+    if (E + 1 > 513 || I <= 0 || H <= 0 || I > H || (H & 127) != 0 || (I & 127) != 0) return false;
+    if ((size_t)layer >= xf->moe_d_payloads.size() || (size_t)layer >= xf->moe_d_dev_meta.size() ||
+        (size_t)layer >= xf->moe_layer_all_b16.size()) return false;
+    return xf->moe_d_payloads[(size_t)layer] != nullptr &&
+           xf->moe_d_dev_meta[(size_t)layer] != nullptr &&
+           xf->moe_layer_all_b16[(size_t)layer] != 0u;
+}
+
+static bool qwen4_xefitq_moe_grouped_xmx_m32_ok(
+    const Qwen4Engine::XeFitqState* xf, int layer, int M, int H, int I, int E) {
+    static const bool disabled = env_flag_on("XE_KROQ_NO_GROUPED_XMX_M32");
+    static const int min_m = static_cast<int>(env_int("XE_KROQ_GROUPED_XMX_MIN_M", 2, 1, 32));
+    if (disabled || M < min_m || M > 32) return false;
+    if (!qwen4_xefitq_moe_bucket_xmx_ok(xf, layer, H, I, E)) return false;
+    const bool all_k4 = (size_t)layer < xf->moe_layer_all_k4.size() && xf->moe_layer_all_k4[(size_t)layer] != 0u;
+    const bool all_k3 = (size_t)layer < xf->moe_layer_all_k3.size() && xf->moe_layer_all_k3[(size_t)layer] != 0u;
+    const int eff_k = all_k4 ? 4 : (all_k3 ? 3 : 0);
+    return (eff_k == 4 || eff_k == 3) && xf->kernels.has_moe_grp_xmx_m32(eff_k);
+}
+
+static bool qwen4_xefitq_moe_bucket_xmx_graph_ok(const Qwen4Engine::XeFitqState* xf) noexcept {
+    static const bool disabled = env_flag_on("XE_KROQ_NO_BUCKET_XMX");
+    if (disabled || !xf || !xf->moe_all_resident || !xf->kernels.has_moe_bucket_xmx()) return false;
+    if (xf->engine.env.prefill_fp16 || !xefitq_prefill_uses_int8(xf->prefill_dtype, false)) return false;
+    if (xf->moe_d_payloads.empty() || xf->moe_d_payloads.size() != xf->moe_d_dev_meta.size() ||
+        xf->moe_d_payloads.size() != xf->moe_layer_all_b16.size() ||
+        xf->moe_d_payloads.size() != xf->moe_inter_local.size()) return false;
+    for (size_t l = 0; l < xf->moe_d_payloads.size(); ++l) {
+        if (!xf->moe_d_payloads[l] || !xf->moe_d_dev_meta[l] || xf->moe_layer_all_b16[l] == 0u) return false;
+        const int I = (int)xf->moe_inter_local[l];
+        if (I <= 0 || (I & 127) != 0) return false;
+    }
+    return true;
+}
+
+static bool qwen4_xefitq_moe_graph_ok(const Qwen4Engine::XeFitqState* xf, int M) noexcept {
+    static const bool disabled = env_flag_on("XE_KROQ_NO_GROUPED_MOE");
+    if (!xf || !xf->moe_has_slabs) return true;
+    if (M > qwen4_xefitq_moe_grouped_max_m()) {
+        return qwen4_xefitq_moe_bucket_xmx_graph_ok(xf);
+    }
+    return !disabled && M >= 1 && xf->moe_all_resident && xf->kernels.has_moe_grouped();
+}
+
+static bool qwen4_xefitq_m1_part_fuse_ok(const XeFitqV4Linear& w) noexcept {
+    return w.valid() && w.hdr.state_bits == 16u &&
+           (w.hdr.n16 == 64u || w.hdr.n16 == 48u) &&
+           (w.hdr.n_pad & 127u) == 0u && (w.hdr.k_pad & 127u) == 0u &&
+           w.hdr.n_out == w.hdr.n_pad;
+}
+
+static ze_kernel_handle_t qwen4_xefitq_m1_pair_kernel(const Qwen4Engine::XeFitqState& xf,
+                                                     const XeFitqV4Linear& a,
+                                                     const XeFitqV4Linear& b) noexcept {
+    if (!qwen4_xefitq_m1_part_fuse_ok(a) || !qwen4_xefitq_m1_part_fuse_ok(b)) return nullptr;
+    if (a.hdr.n16 != b.hdr.n16 || a.hdr.k_pad != b.hdr.k_pad || a.h_in != b.h_in || a.h_out != b.h_out) {
+        return nullptr;
+    }
+    return (a.hdr.n16 == 64u) ? xf.k_pair_m1_k4 : xf.k_pair_m1_k3;
+}
+
+static ze_kernel_handle_t qwen4_xefitq_m1_triple_kernel(const Qwen4Engine::XeFitqState& xf,
+                                                       const XeFitqV4Linear& a,
+                                                       const XeFitqV4Linear& b,
+                                                       const XeFitqV4Linear& c) noexcept {
+    if (!qwen4_xefitq_m1_part_fuse_ok(a) || !qwen4_xefitq_m1_part_fuse_ok(b) ||
+        !qwen4_xefitq_m1_part_fuse_ok(c)) {
+        return nullptr;
+    }
+    if (a.hdr.n16 != b.hdr.n16 || a.hdr.n16 != c.hdr.n16 ||
+        a.hdr.k_pad != b.hdr.k_pad || a.hdr.k_pad != c.hdr.k_pad ||
+        a.h_in != b.h_in || a.h_in != c.h_in ||
+        a.h_out != b.h_out || a.h_out != c.h_out) {
+        return nullptr;
+    }
+    return (a.hdr.n16 == 64u) ? xf.k_triple_m1_k4 : xf.k_triple_m1_k3;
+}
+
+static int qwen4_xefitq_h_in_mode(const XeFitqV4Linear& w) noexcept {
+    return (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+}
+
+static int qwen4_xefitq_h_out_mode(const XeFitqV4Linear& w) noexcept {
+    return (w.h_out == XeFitqV4HMode::H16) ? 1 : (w.h_out == XeFitqV4HMode::H128 ? 2 : 0);
+}
+
+static int qwen4_xefitq_m1_part_ksplits(const Qwen4Engine::XeFitqState& xf, const XeFitqV4Linear& w) noexcept {
+    return xefitq_v4_choose_m1_ksplits(xf.kernels, w, (int)w.hdr.n_pad, (int)w.hdr.k_pad,
+                                       xf.d_strip, xf.d_strip_bytes);
+}
+
+static float* qwen4_xefitq_m1_partial_slice(void* base, size_t cap, size_t& off,
+                                            int n_pad, int k_splits) noexcept {
+    if (k_splits <= 1) return nullptr;
+    const size_t need = (size_t)n_pad * (size_t)k_splits * sizeof(float);
+    if (base == nullptr || off + need > cap) return reinterpret_cast<float*>(static_cast<uintptr_t>(1));
+    float* p = reinterpret_cast<float*>(static_cast<char*>(base) + off);
+    off += need;
+    return p;
+}
+
+static bool qwen4_xefitq_m1_partial_ok(const float* p) noexcept {
+    return p != reinterpret_cast<float*>(static_cast<uintptr_t>(1));
+}
+
+static void qwen4_xefitq_m1_splitk_epilogue(L0Runtime& l0, const XeFitqV4Kernels& k,
+                                            const XeFitqV4Linear& w, float* partial, void* out,
+                                            int col_offset, int k_splits) {
+    if (k_splits <= 1 || partial == nullptr || k.k_splitk_epilogue == nullptr) return;
+    const uint32_t gx = (w.hdr.n_pad + 127u) / 128u;
+    auto* dst = static_cast<uint16_t*>(out) + col_offset;
+    l0.launch(k.k_splitk_epilogue, gx, 1u, 1u, 128u, 1u, 1u,
+              partial, w.d_svh_f16, dst, (int)w.hdr.n_pad, (int)w.hdr.n_out,
+              k_splits, qwen4_xefitq_h_out_mode(w));
+}
+
+static const XeFitqV4Linear* qwen4_xefitq_single_prefill_linear(
+    const Qwen4Engine::XeFitqState* xf, const Q4Linear& lin, int M, int expected_k, int* out_col_offset) {
+    if (!xf || !xf->active || xf->engine.env.no_fuse || M <= 1 ||
+        lin.bits != 0 || lin.is_exl3 || lin.q_pack == nullptr ||
+        expected_k <= 0 || (expected_k & 127) != 0) {
+        return nullptr;
+    }
+    auto it = xf->linears.find(lin.q_pack);
+    if (it == xf->linears.end() || it->second.size() != 1) return nullptr;
+    const auto& part = it->second[0];
+    const XeFitqV4Linear* w = part.lin.get();
+    if (!w || (int)w->hdr.k_pad != expected_k) return nullptr;
+    if (w->h_in != XeFitqV4HMode::H128 && w->h_in != XeFitqV4HMode::Identity) return nullptr;
+    static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
+    const XeFitqV4Route route = select_xefitq_v4_route(
+        M, w->hdr, xf->prefill_dtype, /*is_gemma4_12b=*/false, xf->engine.env);
+    if (route == XeFitqV4Route::ExactFp16) {
+        return nullptr;
+    }
+    if (route == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 && xf->kernels.has_prefill_g128()) {
+        return nullptr; // preserve R141 P0 dense g128 + exact FP16 suh prefill accuracy
+    }
+    if (xf->d_a8 == nullptr || xf->d_sx == nullptr ||
+        xf->d_a8_bytes < (size_t)M * (size_t)expected_k ||
+        xf->d_sx_bytes < (size_t)M * sizeof(float)) {
+        return nullptr;
+    }
+    if (out_col_offset) *out_col_offset = part.col_offset;
+    return w;
+}
+
+static const XeFitqV4Linear* qwen4_xefitq_single_prefill_linear_g128(
+    const Qwen4Engine::XeFitqState* xf, const Q4Linear& lin, int M, int expected_k, int* out_col_offset) {
+    // Measured on 1x B70 Qwen4-35B KroQ-v1 4.0bpw (pp4188): fusing gdn_norm_sig/attn_gate/silu_mul
+    // into g128 ActQ regressed 433.07 -> 437.72 ms (+4.65 ms, ndiff=0). Keep opt-in via XE_W11A_FUSE=1.
+    static const bool want_w11a_fuse = env_flag_on("XE_W11A_FUSE");
+    static const bool no_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
+    static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
+    if (!want_w11a_fuse || no_fused_actq || no_dense_g128 ||
+        !xf || !xf->active || xf->engine.env.no_fuse || M <= 1 ||
+        lin.bits != 0 || lin.is_exl3 || lin.q_pack == nullptr ||
+        expected_k <= 0 || (expected_k & 127) != 0 ||
+        !xf->kernels.has_prefill_g128()) {
+        return nullptr;
+    }
+    auto it = xf->linears.find(lin.q_pack);
+    if (it == xf->linears.end() || it->second.size() != 1) return nullptr;
+    const auto& part = it->second[0];
+    const XeFitqV4Linear* w = part.lin.get();
+    if (!w || (int)w->hdr.k_pad != expected_k || w->h_in != XeFitqV4HMode::H128) return nullptr;
+    const XeFitqV4Route route = select_xefitq_v4_route(
+        M, w->hdr, xf->prefill_dtype, /*is_gemma4_12b=*/false, xf->engine.env);
+    if (route != XeFitqV4Route::L2StripS8S8) return nullptr;
+    if (xf->d_a8 == nullptr || xf->d_sx == nullptr ||
+        xf->d_a8_bytes < (size_t)M * (size_t)expected_k ||
+        xf->d_sx_bytes < (size_t)M * (size_t)(expected_k >> 7) * sizeof(float)) {
+        return nullptr;
+    }
+    if (out_col_offset) *out_col_offset = part.col_offset;
+    return w;
+}
+
+bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, int M) {
+    if (lin.bits != 0 || lin.is_exl3 || !xefitq_ || !xefitq_->active || lin.q_pack == nullptr) {
+        return false;
+    }
+    auto it = xefitq_->linears.find(lin.q_pack);
+    if (it == xefitq_->linears.end() || it->second.empty()) {
+        throw std::runtime_error("Fail-closed: Qwen4 XeFITQ linear handle not registered");
+    }
+    if (M <= 0) return true;
+    const XeFitqV4Kernels& k = xefitq_->kernels;
+    auto& parts = it->second;
+    if (M == 1 && !xefitq_->engine.env.no_fuse && parts.size() == 2) {
+        const XeFitqV4Linear& a = *parts[0].lin;
+        const XeFitqV4Linear& b = *parts[1].lin;
+        ze_kernel_handle_t pk = qwen4_xefitq_m1_pair_kernel(*xefitq_, a, b);
+        if (pk != nullptr && parts[0].col_offset == 0 &&
+            parts[1].col_offset == (int)a.hdr.n_out) {
+            int use_suh_a = 0, use_suh_b = 0;
+            const void* suh_a = xefitq_v4_suh_ptr(a, use_suh_a);
+            const void* suh_b = xefitq_v4_suh_ptr(b, use_suh_b);
+            auto* out_a = static_cast<uint16_t*>(out) + parts[0].col_offset;
+            auto* out_b = static_cast<uint16_t*>(out) + parts[1].col_offset;
+            const int ks_a = qwen4_xefitq_m1_part_ksplits(*xefitq_, a);
+            const int ks_b = qwen4_xefitq_m1_part_ksplits(*xefitq_, b);
+            size_t poff = 0;
+            float* partial_a = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)a.hdr.n_pad, ks_a);
+            float* partial_b = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)b.hdr.n_pad, ks_b);
+            if (qwen4_xefitq_m1_partial_ok(partial_a) && qwen4_xefitq_m1_partial_ok(partial_b) &&
+                ((ks_a <= 1 && ks_b <= 1) || k.k_splitk_epilogue != nullptr)) {
+                const uint32_t gx = (a.hdr.n_pad + b.hdr.n_pad) >> 7;
+                const uint32_t gy = (uint32_t)std::max(ks_a, ks_b);
+                l0_.launch(pk, gx, gy, 1u, 512u, 1u, 1u,
+                           a.d_payload, b.d_payload, x, suh_a, suh_b,
+                           a.d_svh_f16, b.d_svh_f16, out_a, out_b, partial_a, partial_b,
+                           (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                           (int)a.hdr.k_pad, use_suh_a, use_suh_b,
+                           qwen4_xefitq_h_in_mode(a), qwen4_xefitq_h_out_mode(a),
+                           ks_a, ks_b);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, a, partial_a, out, parts[0].col_offset, ks_a);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, b, partial_b, out, parts[1].col_offset, ks_b);
+                return true;
+            }
+        }
+    }
+    if (M == 1 && !xefitq_->engine.env.no_fuse && parts.size() == 3) {
+        const XeFitqV4Linear& a = *parts[0].lin;
+        const XeFitqV4Linear& b = *parts[1].lin;
+        const XeFitqV4Linear& c = *parts[2].lin;
+        ze_kernel_handle_t tk = qwen4_xefitq_m1_triple_kernel(*xefitq_, a, b, c);
+        if (tk != nullptr && parts[0].col_offset == 0 &&
+            parts[1].col_offset == (int)a.hdr.n_out &&
+            parts[2].col_offset == (int)a.hdr.n_out + (int)b.hdr.n_out) {
+            int use_suh_a = 0, use_suh_b = 0, use_suh_c = 0;
+            const void* suh_a = xefitq_v4_suh_ptr(a, use_suh_a);
+            const void* suh_b = xefitq_v4_suh_ptr(b, use_suh_b);
+            const void* suh_c = xefitq_v4_suh_ptr(c, use_suh_c);
+            auto* out_a = static_cast<uint16_t*>(out) + parts[0].col_offset;
+            auto* out_b = static_cast<uint16_t*>(out) + parts[1].col_offset;
+            auto* out_c = static_cast<uint16_t*>(out) + parts[2].col_offset;
+            const int ks_a = qwen4_xefitq_m1_part_ksplits(*xefitq_, a);
+            const int ks_b = qwen4_xefitq_m1_part_ksplits(*xefitq_, b);
+            const int ks_c = qwen4_xefitq_m1_part_ksplits(*xefitq_, c);
+            size_t poff = 0;
+            float* partial_a = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)a.hdr.n_pad, ks_a);
+            float* partial_b = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)b.hdr.n_pad, ks_b);
+            float* partial_c = qwen4_xefitq_m1_partial_slice(xefitq_->d_strip, xefitq_->d_strip_bytes, poff,
+                                                             (int)c.hdr.n_pad, ks_c);
+            if (qwen4_xefitq_m1_partial_ok(partial_a) && qwen4_xefitq_m1_partial_ok(partial_b) &&
+                qwen4_xefitq_m1_partial_ok(partial_c) &&
+                ((ks_a <= 1 && ks_b <= 1 && ks_c <= 1) || k.k_splitk_epilogue != nullptr)) {
+                const uint32_t gx = (a.hdr.n_pad + b.hdr.n_pad + c.hdr.n_pad) >> 7;
+                const uint32_t gy = (uint32_t)std::max(ks_a, std::max(ks_b, ks_c));
+                l0_.launch(tk, gx, gy, 1u, 512u, 1u, 1u,
+                           a.d_payload, b.d_payload, c.d_payload, x, suh_a, suh_b, suh_c,
+                           a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, out_a, out_b, out_c,
+                           partial_a, partial_b, partial_c,
+                           (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                           (int)c.hdr.n_pad, (int)c.hdr.n_out, (int)a.hdr.k_pad,
+                           use_suh_a, use_suh_b, use_suh_c,
+                           qwen4_xefitq_h_in_mode(a), qwen4_xefitq_h_out_mode(a),
+                           ks_a, ks_b, ks_c);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, a, partial_a, out, parts[0].col_offset, ks_a);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, b, partial_b, out, parts[1].col_offset, ks_b);
+                qwen4_xefitq_m1_splitk_epilogue(l0_, k, c, partial_c, out, parts[2].col_offset, ks_c);
+                return true;
+            }
+        }
+    }
+    static const bool no_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
+    static const bool no_multi_suh_actq = env_flag_on("XE_NO_MULTI_SUH_ACTQ");
+    static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
+    if (M > 1 && !no_multi_suh_actq && !no_fused_actq && !xefitq_->engine.env.no_fuse &&
+        !no_dense_g128 && k.has_prefill_g128() &&
+        (parts.size() == 2 || parts.size() == 3) &&
+        xefitq_->d_a8 != nullptr && xefitq_->d_sx != nullptr &&
+        xefitq_->d_moe_a8 != nullptr && xefitq_->d_moe_sx != nullptr) {
+        const XeFitqV4Linear& w0 = *parts[0].lin;
+        const int k_dim = (int)w0.hdr.k_pad;
+        const size_t a8_b = (size_t)M * (size_t)k_dim;
+        const size_t sx_floats = (k_dim > 0) ? ((size_t)M * (size_t)(k_dim >> 7)) : 0u;
+        const size_t sx_b = sx_floats * sizeof(float);
+        bool g128_ok = (w0.h_in == XeFitqV4HMode::H128) && k_dim > 0 && (k_dim & 127) == 0 &&
+                       xefitq_->d_a8_bytes >= a8_b && xefitq_->d_sx_bytes >= sx_b;
+        for (size_t pi = 0; g128_ok && pi < parts.size(); ++pi) {
+            const XeFitqV4Linear& wi = *parts[pi].lin;
+            const XeFitqV4Route ri = select_xefitq_v4_route(
+                M, wi.hdr, xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env);
+            if ((int)wi.hdr.k_pad != k_dim || wi.h_in != XeFitqV4HMode::H128 ||
+                ri != XeFitqV4Route::L2StripS8S8) {
+                g128_ok = false;
+            }
+        }
+        if (g128_ok && parts.size() == 2 && k.k_actq_had128_g128_multi2 != nullptr &&
+            xefitq_->d_moe_a8_bytes >= a8_b && xefitq_->d_moe_sx_bytes >= sx_b) {
+            const XeFitqV4Linear& w1 = *parts[1].lin;
+            void* a8_p[2] = {xefitq_->d_a8, xefitq_->d_moe_a8};
+            void* sx_p[2] = {xefitq_->d_sx, xefitq_->d_moe_sx};
+            int suh_m0 = 0, suh_m1 = 0;
+            const void* suh_p0 = xefitq_v4_suh_ptr(w0, suh_m0);
+            const void* suh_p1 = xefitq_v4_suh_ptr(w1, suh_m1);
+            xefitq_v4_launch_prefill_actq_g128_multi2(
+                l0_, k, x, suh_p0, suh_p1,
+                a8_p[0], sx_p[0], a8_p[1], sx_p[1], M, k_dim, suh_m0, suh_m1);
+            for (size_t pi = 0; pi < 2; ++pi) {
+                xefitq_v4_launch_prefill_linear_g128(
+                    l0_, k, *parts[pi].lin, a8_p[pi], sx_p[pi], xefitq_->d_strip, xefitq_->d_strip_bytes,
+                    /*d_res_bf16=*/nullptr, out, M, lin.N, parts[pi].col_offset);
+            }
+            return true;
+        }
+        if (g128_ok && parts.size() == 3 && k.k_actq_had128_g128_multi3 != nullptr &&
+            xefitq_->d_moe_a8_bytes >= 2u * a8_b && xefitq_->d_moe_sx_bytes >= 2u * sx_b) {
+            const XeFitqV4Linear& w1 = *parts[1].lin;
+            const XeFitqV4Linear& w2 = *parts[2].lin;
+            void* a8_p[3] = {
+                xefitq_->d_a8,
+                xefitq_->d_moe_a8,
+                static_cast<uint8_t*>(xefitq_->d_moe_a8) + a8_b
+            };
+            void* sx_p[3] = {
+                xefitq_->d_sx,
+                xefitq_->d_moe_sx,
+                static_cast<float*>(xefitq_->d_moe_sx) + sx_floats
+            };
+            int suh_m0 = 0, suh_m1 = 0, suh_m2 = 0;
+            const void* suh_p0 = xefitq_v4_suh_ptr(w0, suh_m0);
+            const void* suh_p1 = xefitq_v4_suh_ptr(w1, suh_m1);
+            const void* suh_p2 = xefitq_v4_suh_ptr(w2, suh_m2);
+            xefitq_v4_launch_prefill_actq_g128_multi3(
+                l0_, k, x, suh_p0, suh_p1, suh_p2,
+                a8_p[0], sx_p[0], a8_p[1], sx_p[1], a8_p[2], sx_p[2],
+                M, k_dim, suh_m0, suh_m1, suh_m2);
+            for (size_t pi = 0; pi < 3; ++pi) {
+                xefitq_v4_launch_prefill_linear_g128(
+                    l0_, k, *parts[pi].lin, a8_p[pi], sx_p[pi], xefitq_->d_strip, xefitq_->d_strip_bytes,
+                    /*d_res_bf16=*/nullptr, out, M, lin.N, parts[pi].col_offset);
+            }
+            return true;
+        }
+    }
+    if (M > 1 && !no_fused_actq && !xefitq_->engine.env.no_fuse &&
+        (parts.size() == 2 || parts.size() == 3) &&
+        xefitq_->d_a8 != nullptr && xefitq_->d_sx != nullptr &&
+        xefitq_->d_moe_a8 != nullptr && xefitq_->d_moe_sx != nullptr) {
+        const XeFitqV4Linear& w0 = *parts[0].lin;
+        const int k_dim = (int)w0.hdr.k_pad;
+        const bool h_ok = (w0.h_in == XeFitqV4HMode::H128 || w0.h_in == XeFitqV4HMode::Identity);
+        bool all_ok = h_ok && k_dim > 0 && (k_dim & 127) == 0 &&
+                      xefitq_->d_a8_bytes >= (size_t)M * (size_t)k_dim &&
+                      xefitq_->d_sx_bytes >= (size_t)M * sizeof(float);
+        for (size_t pi = 0; all_ok && pi < parts.size(); ++pi) {
+            const XeFitqV4Linear& wi = *parts[pi].lin;
+            const XeFitqV4Route ri = select_xefitq_v4_route(
+                M, wi.hdr, xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env);
+            if ((int)wi.hdr.k_pad != k_dim || wi.h_in != w0.h_in ||
+                ri == XeFitqV4Route::ExactFp16 ||
+                (ri == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 && k.has_prefill_g128())) {
+                all_ok = false;
+            }
+        }
+        const int use_h128 = (w0.h_in == XeFitqV4HMode::H128) ? 1 : 0;
+        if (all_ok && parts.size() == 2 && k.k_moe_actq_pair != nullptr &&
+            xefitq_->d_moe_a8_bytes >= (size_t)M * (size_t)k_dim &&
+            xefitq_->d_moe_sx_bytes >= (size_t)M * sizeof(float)) {
+            const XeFitqV4Linear& w1 = *parts[1].lin;
+            void* a8_p[2] = {xefitq_->d_a8, xefitq_->d_moe_a8};
+            void* sx_p[2] = {xefitq_->d_sx, xefitq_->d_moe_sx};
+            int suh_m0 = 0, suh_m1 = 0;
+            const void* suh_p0 = xefitq_v4_suh_ptr(w0, suh_m0);
+            const void* suh_p1 = xefitq_v4_suh_ptr(w1, suh_m1);
+            xefitq_v4_launch_moe_actq_pair(
+                l0_, k, x, suh_p0, suh_p1,
+                a8_p[0], sx_p[0], a8_p[1], sx_p[1], M, k_dim,
+                suh_m0, suh_m1, use_h128);
+            for (size_t pi = 0; pi < 2; ++pi) {
+                xefitq_v4_launch_prefill_linear(
+                    l0_, k, *parts[pi].lin, a8_p[pi], sx_p[pi], xefitq_->d_strip, xefitq_->d_strip_bytes,
+                    /*d_res_bf16=*/nullptr, out, M, lin.N, parts[pi].col_offset,
+                    xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env, []() {});
+            }
+            return true;
+        }
+        if (all_ok && parts.size() == 3 && k.k_moe_actq_triple != nullptr &&
+            xefitq_->d_moe_a8_bytes >= (size_t)2 * (size_t)M * (size_t)k_dim &&
+            xefitq_->d_moe_sx_bytes >= (size_t)2 * (size_t)M * sizeof(float)) {
+            const XeFitqV4Linear& w1 = *parts[1].lin;
+            const XeFitqV4Linear& w2 = *parts[2].lin;
+            void* a8_p[3] = {
+                xefitq_->d_a8,
+                xefitq_->d_moe_a8,
+                static_cast<uint8_t*>(xefitq_->d_moe_a8) + (size_t)M * (size_t)k_dim
+            };
+            void* sx_p[3] = {
+                xefitq_->d_sx,
+                xefitq_->d_moe_sx,
+                static_cast<float*>(xefitq_->d_moe_sx) + (size_t)M
+            };
+            int suh_m0 = 0, suh_m1 = 0, suh_m2 = 0;
+            const void* suh_p0 = xefitq_v4_suh_ptr(w0, suh_m0);
+            const void* suh_p1 = xefitq_v4_suh_ptr(w1, suh_m1);
+            const void* suh_p2 = xefitq_v4_suh_ptr(w2, suh_m2);
+            xefitq_v4_launch_moe_actq_triple(
+                l0_, k, x, suh_p0, suh_p1, suh_p2,
+                a8_p[0], sx_p[0], a8_p[1], sx_p[1], a8_p[2], sx_p[2], M, k_dim,
+                suh_m0, suh_m1, suh_m2, use_h128);
+            for (size_t pi = 0; pi < 3; ++pi) {
+                xefitq_v4_launch_prefill_linear(
+                    l0_, k, *parts[pi].lin, a8_p[pi], sx_p[pi], xefitq_->d_strip, xefitq_->d_strip_bytes,
+                    /*d_res_bf16=*/nullptr, out, M, lin.N, parts[pi].col_offset,
+                    xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env, []() {});
+            }
+            return true;
+        }
+    }
+    for (const auto& part : parts) {
+        const XeFitqV4Linear& w = *part.lin;
+        const int k_dim = (int)w.hdr.k_pad;
+        int use_suh = 0;
+        const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
+        const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
+        if (M == 1) {
+            void* dst_slice = static_cast<uint16_t*>(out) + (size_t)part.col_offset;
+            xefitq_v4_launch_decode_m1_fused(l0_, k, w, x, d_suh, use_suh,
+                                             dst_slice, xefitq_->d_strip, xefitq_->d_strip_bytes);
+        } else {
+            static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
+            const XeFitqV4Route route = select_xefitq_v4_route(
+                M, w.hdr, xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env);
+            if (route == XeFitqV4Route::ExactFp16) {
+                xefitq_v4_launch_prefill_fp16_exact(
+                    l0_, k, w, x, d_suh, xefitq_->d_h16, xefitq_->d_strip,
+                    xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out, M,
+                    lin.N, part.col_offset, use_suh);
+            } else if (route == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 &&
+                       (k_dim & 127) == 0 && k.has_prefill_g128()) {
+                xefitq_v4_launch_prefill_actq_g128(
+                    l0_, k, x, d_suh, xefitq_->d_a8, xefitq_->d_sx, M, k_dim, use_h128, use_suh);
+                xefitq_v4_launch_prefill_linear_g128(
+                    l0_, k, w, xefitq_->d_a8, xefitq_->d_sx, xefitq_->d_strip, xefitq_->d_strip_bytes,
+                    /*d_res_bf16=*/nullptr, out, M, lin.N, part.col_offset);
+            } else {
+                xefitq_v4_launch_prefill_actq(l0_, k, x, d_suh, xefitq_->d_a8, xefitq_->d_sx,
+                                              M, k_dim, use_h128, use_suh);
+                xefitq_v4_launch_prefill_linear(
+                    l0_, k, w, xefitq_->d_a8, xefitq_->d_sx, xefitq_->d_strip, xefitq_->d_strip_bytes,
+                    /*d_res_bf16=*/nullptr, out, M, lin.N, part.col_offset,
+                    xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env,
+                    [&]() {
+                        xefitq_v4_launch_prefill_fp16_exact(
+                            l0_, k, w, x, d_suh, xefitq_->d_h16, xefitq_->d_strip,
+                            xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out, M,
+                            lin.N, part.col_offset, use_suh);
+                    });
+            }
+        }
+    }
+    return true;
+}
+
+bool Qwen4Engine::qwen4_xefitq_moe_ready(int layer) const {
+    if (!is_xefitq() || !xefitq_ || layer < 0) return false;
+    const bool has_dev = (size_t)layer < xefitq_->moe_d_payloads.size() &&
+                         xefitq_->moe_d_payloads[(size_t)layer] != nullptr;
+    const bool has_host = (size_t)layer < xefitq_->moe_host_payloads.size() &&
+                          !xefitq_->moe_host_payloads[(size_t)layer].empty();
+    return (has_dev || has_host) &&
+           (size_t)layer < xefitq_->moe_final.size() &&
+           !xefitq_->moe_final[(size_t)layer].empty();
+}
+
+bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
+    const int layer = lw.moe_layer;
+    if (!qwen4_xefitq_moe_ready(layer)) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE layer is not loaded");
+    }
+    auto& xf = *xefitq_;
+    if ((size_t)layer >= xf.moe_local_experts.size() || (size_t)layer >= xf.moe_inter_local.size()) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab metadata missing");
+    }
+    const XeFitqMoeSlabLayout& lay = xf.moe_slabs[(size_t)layer];
+    const int E_loc = (int)xf.moe_local_experts[(size_t)layer];
+    const int I = (int)xf.moe_inter_local[(size_t)layer];
+    if (E_loc <= 0 || lay.num_experts != (uint32_t)E_loc || (lay.expert_stride_bytes % 4096ULL) != 0 ||
+        I <= 0 || I > cfg_.moe_intermediate_size) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab layout mismatch");
+    }
+    if (ep_active() && E_loc != q4_ep_local_count(cfg_.num_experts, ep_rank_, ep_size_)) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE EP local expert count mismatch");
+    }
+    const int H = cfg_.hidden_size;
+    const int P = M * cfg_.top_k;
+    if (P <= 0) return false;
+
+    const bool use_grp_xmx_m32 =
+        qwen4_xefitq_moe_grouped_xmx_m32_ok(&xf, layer, M, H, I, cfg_.num_experts) &&
+        d_moe_xi8_ != nullptr && d_moe_sx_ != nullptr;
+    const bool use_grouped_m1 = !use_grp_xmx_m32 && qwen4_xefitq_moe_grouped_m1_ok(&xf, layer, M);
+    const bool use_bucket_xmx = !use_grp_xmx_m32 && !use_grouped_m1 &&
+        qwen4_xefitq_moe_bucket_xmx_ok(&xf, layer, H, I, cfg_.num_experts);
+    if (l0_.active_cl_ != l0_.cmdlist_ && !use_grouped_m1 && !use_grp_xmx_m32 && !use_bucket_xmx) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE routing is host-dependent and cannot record a graph");
+    }
+
+    const uint32_t suh_stride = xf.moe_suh_stride[(size_t)layer];
+    const uint32_t svh_stride = xf.moe_svh_stride[(size_t)layer];
+
+    // Wave 7 Rocket A: Zero-sync L0-Graph-safe grouped XMX M=2..32 batched decode path.
+    // Shares expert weight reads across all tokens routed to the same expert using 128-GRF DPAS XMX.
+    if (use_grp_xmx_m32) {
+        const int ep_r = ep_active() ? ep_rank_ : 0;
+        const int ep_s = ep_active() ? ep_size_ : 1;
+        const bool all_k4 = xf.moe_layer_all_k4[(size_t)layer] != 0u;
+        const int eff_k = all_k4 ? 4 : 3;
+        const bool share_gu = xf.moe_layer_all_share_gu[(size_t)layer] != 0u;
+        static const bool no_gu_tile = env_flag_on("XE_KROQ_NO_GU_TILE");
+        static const bool no_gu_tok  = env_flag_on("XE_KROQ_NO_GU_TOK");
+        static const bool no_inv_perm = env_flag_on("XE_KROQ_NO_INV_PERM");
+        const int tile_sz = 32;
+        const int max_tiles = std::min(P, P / tile_sz + cfg_.num_experts + 1);
+        const bool use_inv_perm_down = !no_inv_perm && d_moe_inv_perm_ != nullptr &&
+            (ep_active() ? (!q4_ep_use_row_exch(M, cfg_.top_k) && k_ep_red_inv_f32_ != nullptr)
+                         : (k_moe_red_sh_inv_w_ != nullptr || k_moe_red_sh_inv_ != nullptr));
+        const bool use_gu_tile = !share_gu && !no_gu_tile && H == 2048 &&
+                                 xf.kernels.k_moe_bucket_actq_gu_tile_s8 != nullptr;
+        const bool use_gu_tok = !share_gu && !use_gu_tile && !no_gu_tok && d_moe_inv_perm_ != nullptr &&
+                                H == 2048 && cfg_.top_k <= 8 && xf.kernels.k_moe_bucket_actq_gu_tok_s8 != nullptr;
+        launch_moe_bucket(P, tile_sz, use_inv_perm_down || use_gu_tok, d_topk_ids_, cfg_.num_experts);
+
+        void *a8_g = xf.d_moe_a8, *sx_g = xf.d_moe_sx;
+        void *a8_u = nullptr, *sx_u = nullptr;
+        void *a8_dn = nullptr, *sx_dn = nullptr;
+        if (share_gu) {
+            xefitq_v4_launch_moe_bucket_actq_s8(
+                l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, P, cfg_.top_k, 0,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            a8_u = xf.d_moe_a8; sx_u = xf.d_moe_sx;
+            a8_dn = d_moe_xi8_; sx_dn = d_moe_sx_;
+        } else if (use_gu_tile) {
+            xefitq_v4_launch_moe_bucket_actq_gu_tile_s8(
+                l0_, xf.kernels, x, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_,
+                xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                xf.d_moe_a8, d_moe_xi8_, xf.d_moe_sx, d_moe_sx_,
+                suh_stride, max_tiles, tile_sz, /*rows_per_wg=*/32, H, cfg_.top_k,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+            a8_dn = xf.d_moe_a8; sx_dn = xf.d_moe_sx;
+        } else if (use_gu_tok) {
+            xefitq_v4_launch_moe_bucket_actq_gu_tok_s8(
+                l0_, xf.kernels, x, d_moe_inv_perm_, d_topk_ids_,
+                xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                xf.d_moe_a8, d_moe_xi8_, xf.d_moe_sx, d_moe_sx_,
+                suh_stride, M, H, cfg_.top_k, cfg_.num_experts, E_loc, ep_r, ep_s);
+            a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+            a8_dn = xf.d_moe_a8; sx_dn = xf.d_moe_sx;
+        } else {
+            xefitq_v4_launch_moe_bucket_actq_s8(
+                l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, P, cfg_.top_k, 0,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            xefitq_v4_launch_moe_bucket_actq_s8(
+                l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                d_moe_xi8_, d_moe_sx_, suh_stride, H, P, cfg_.top_k, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+            a8_dn = xf.d_moe_a8; sx_dn = xf.d_moe_sx;
+        }
+
+        uint16_t* d_up_buf = static_cast<uint16_t*>(d_exp_gu_) + (size_t)P * (size_t)I;
+        // 1) Gate + Up in a single launch (gz=0 Gate -> d_exp_gu_, gz=1 Up -> d_up_buf)
+        xefitq_v4_launch_moe_grp_xmx_m32(
+            l0_, xf.kernels, eff_k,
+            xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+            d_moe_tiles_, d_moe_ntiles_, nullptr, a8_g, sx_g, a8_u, sx_u, d_exp_gu_,
+            lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 0, 2,
+            cfg_.num_experts, E_loc, ep_r, ep_s);
+        // 2) SiLU(gate) * up * suh_down + FWHT128 + A8 row-quant
+        xefitq_v4_launch_moe_bucket_silu_actq_s8(
+            l0_, xf.kernels, d_exp_gu_, d_up_buf,
+            d_moe_perm_, d_topk_ids_, xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+            a8_dn, sx_dn, suh_stride, H, I, P, cfg_.num_experts, E_loc, ep_r, ep_s);
+        // 3) Down: [P, I] -> [P, H] BF16 (contiguous if use_inv_perm_down)
+        xefitq_v4_launch_moe_grp_xmx_m32(
+            l0_, xf.kernels, eff_k,
+            xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+            d_moe_tiles_, d_moe_ntiles_, use_inv_perm_down ? nullptr : d_moe_perm_,
+            a8_dn, sx_dn, a8_dn, sx_dn, d_exp_out_,
+            lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, 2, 1,
+            cfg_.num_experts, E_loc, ep_r, ep_s);
+        return use_inv_perm_down;
+    }
+
+    // Zero-sync GPU-driven grouped M=1 fast path (2 launches instead of 32, 0 host stalls, L0 Graph safe).
+    if (use_grouped_m1) {
+        const bool sp_m1 = (M == 1) && !ep_active() && q4_tp_sp_moe_slot_m1_active(this);
+        const int k_loc = sp_m1 ? (cfg_.top_k / tp_size_) : cfg_.top_k;
+        const int k_off = sp_m1 ? (tp_rank_ * k_loc) : 0;
+        const int P_loc = sp_m1 ? k_loc : P;
+        const void* ids_m1 = static_cast<const int*>(d_topk_ids_) + k_off;
+        xefitq_v4_launch_moe_grouped_m1_gateup_silu(
+            l0_, xf.kernels,
+            xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer],
+            xf.moe_d_suh_bf16[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+            ids_m1, x, d_exp_act_,
+            lay.expert_stride_bytes, suh_stride, svh_stride,
+            H, I, P_loc, cfg_.num_experts, E_loc,
+            ep_active() ? ep_rank_ : 0, ep_active() ? ep_size_ : 1, k_loc);
+        xefitq_v4_launch_moe_grouped_m1_down(
+            l0_, xf.kernels,
+            xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer],
+            xf.moe_d_suh_bf16[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+            ids_m1, d_exp_act_, d_exp_out_,
+            lay.expert_stride_bytes, suh_stride, svh_stride,
+            H, I, P_loc, cfg_.num_experts, E_loc,
+            ep_active() ? ep_rank_ : 0, ep_active() ? ep_size_ : 1);
+        return false;
+    }
+
+    // Zero-sync GPU-driven bucketed INT8 XMX prefill fast path (0 host stalls).
+    if (qwen4_xefitq_moe_bucket_xmx_ok(&xf, layer, H, I, cfg_.num_experts)) {
+        const int ep_r = ep_active() ? ep_rank_ : 0;
+        const int ep_s = ep_active() ? ep_size_ : 1;
+        const bool all_k4 = xf.moe_layer_all_k4[(size_t)layer] != 0u;
+        const bool all_k3 = (layer < (int)xf.moe_layer_all_k3.size()) && (xf.moe_layer_all_k3[(size_t)layer] != 0u);
+        const int eff_k = all_k4 ? 4 : (all_k3 ? 3 : 0);
+        const bool share_gu = xf.moe_layer_all_share_gu[(size_t)layer] != 0u;
+        const bool all_hout_h128 = (layer < (int)xf.moe_layer_all_hout_h128.size()) && (xf.moe_layer_all_hout_h128[(size_t)layer] != 0u);
+        static const int forced_tile = []() -> int {
+            const int t = static_cast<int>(env_int("XE_KROQ_BUCKET_TILE", 0, 0, 192));
+            return (t == 32 || t == 64 || t == 128 || t == 192) ? t : 0;
+        }();
+        static const bool no_w10b_moe        = env_flag_on("XE_KROQ_NO_W10B_MOE");
+        static const bool no_w10b_tile_actq  = env_flag_on("XE_KROQ_NO_W10B_TILE_ACTQ");
+        static const bool no_down_atomic     = env_flag_on("XE_KROQ_NO_DOWN_ATOMIC");
+        static const int w10b_tile_rpw       = static_cast<int>(env_int("XE_KROQ_W10B_TILE_RPW", 16, 8, 64));
+        static const int w10b_tile_min_m     = static_cast<int>(env_int("XE_KROQ_W10B_TILE_MIN_M", 1024, 0, 1 << 20));
+        static const int w10b_gate_width     = []() -> int {
+            const int w = static_cast<int>(env_int("XE_KROQ_W10B_GATE_WIDTH", 0, 0, 512));
+            return (w == 256 || w == 512) ? w : 0;
+        }();
+        static const int w10b_silu_width     = []() -> int {
+            const int w = static_cast<int>(env_int("XE_KROQ_W10B_SILU_WIDTH", 0, 0, 512));
+            return (w == 256 || w == 512) ? w : 0;
+        }();
+        static const int w10b_dn_width       = []() -> int {
+            const int w = static_cast<int>(env_int("XE_KROQ_W10B_DN_WIDTH", 0, 0, 512));
+            return (w == 256 || w == 512) ? w : 0;
+        }();
+        static const bool no_pre_m64     = env_flag_on("XE_KROQ_NO_PRE_M64");
+        static const bool force_m64      = env_flag_on("XE_KROQ_FORCE_M64");
+        static const int m64_max_avg     = static_cast<int>(env_int("XE_KROQ_PRE_M64_MAX_AVG", 24, 0, 4096));
+        static const int gu_tile_rpw     = static_cast<int>(env_int("XE_KROQ_GU_TILE_RPW", 32, 8, 128));
+        static const bool no_pre_m128    = env_flag_on("XE_KROQ_NO_PRE_M128");
+        static const bool no_moe_g128    = env_flag_on("XE_KROQ_NO_MOE_G128");
+        static const bool use_gu_tile_pre = env_flag_on("XE_KROQ_USE_GU_TILE_PRE");
+        static const bool no_gu_tok      = env_flag_on("XE_KROQ_NO_GU_TOK");
+        static const bool no_inv_perm    = env_flag_on("XE_KROQ_NO_INV_PERM");
+        static const bool dn_t512        = env_flag_on("XE_KROQ_DN_T512");
+        static const bool gate_t256      = env_flag_on("XE_KROQ_GATE_T256");
+        static const bool en_down_atomic = env_flag_on("XE_KROQ_DOWN_ATOMIC") && !no_down_atomic;
+        const int avg_exp = P / std::max(1, cfg_.num_experts);
+
+        // Wave 10B Rocket 1 (default): Zero-barrier 256-GRF M=192 per-128-group (g128) T512/T256
+        //   + tile-driven single-pass GU g128 ActQ + bit-exact deterministic contiguous T256 Down
+        //   (0-ULP ndiff=0 vs M64 g128, ~2x fewer tiles, opt-in DownAtomic via XE_KROQ_DOWN_ATOMIC=1).
+        const bool use_pre_m192_g128 = !no_w10b_moe && !no_pre_m128 && !no_moe_g128 && all_hout_h128 &&
+                                       (eff_k == 4 || eff_k == 3) &&
+                                       (H & 255) == 0 && (I == 512 || I == 256) &&
+                                       (forced_tile == 0 || forced_tile == 192) &&
+                                       xf.moe_w10b.has_m192_g128(eff_k) &&
+                                       d_moe_xi8_ != nullptr && xf.d_moe_sx != nullptr && xf.d_moe_sx_half_floats > 0;
+        if (use_pre_m192_g128) {
+            const int tile_sz = 192;
+            const int max_tiles = P / tile_sz + cfg_.num_experts + 1;
+            const bool use_down_atomic = en_down_atomic && !ep_active() &&
+                                         xf.moe_atomic_out_bf16 != nullptr &&
+                                         d_sh_out_ != nullptr && d_sh_gate_ != nullptr &&
+                                         xf.kernels.k_moe_atomic_finish_sh != nullptr &&
+                                         xf.moe_w10b.has_m192_g128_down_atomic(eff_k) &&
+                                         xf.d_moe_y != nullptr &&
+                                         xf.d_moe_y_bytes >= (size_t)max_batch_ * (size_t)H * sizeof(float);
+            const bool use_inv_perm_down = !use_down_atomic && !no_inv_perm && d_moe_inv_perm_ != nullptr &&
+                (ep_active() ? (!q4_ep_use_row_exch(M, cfg_.top_k) && k_ep_red_inv_f32_ != nullptr)
+                             : (k_moe_red_sh_inv_w_ != nullptr || k_moe_red_sh_inv_ != nullptr));
+            const bool use_gu_tile_g128 = !share_gu && !no_w10b_tile_actq &&
+                                          H == 2048 && M >= w10b_tile_min_m &&
+                                          xf.moe_w10b.k_actq_gu_tile_g128 != nullptr;
+            const bool use_gu_tok = !share_gu && !use_gu_tile_g128 && !no_gu_tok && d_moe_inv_perm_ != nullptr &&
+                                    H == 2048 && cfg_.top_k <= 8 && xf.kernels.k_moe_bucket_actq_gu_tok_g128_s8 != nullptr;
+            launch_moe_bucket(P, tile_sz, use_inv_perm_down || use_gu_tok, d_topk_ids_, cfg_.num_experts);
+
+            void* sx_half0 = xf.d_moe_sx;
+            void* sx_half1 = static_cast<float*>(xf.d_moe_sx) + xf.d_moe_sx_half_floats;
+            void *a8_g = xf.d_moe_a8, *sx_g = sx_half0;
+            void *a8_u = nullptr, *sx_u = nullptr;
+            void *a8_dn = nullptr, *sx_dn = nullptr;
+            if (share_gu) {
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, sx_half0, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = xf.d_moe_a8; sx_u = sx_half0;
+                a8_dn = d_moe_xi8_; sx_dn = sx_half1;
+            } else if (use_gu_tile_g128) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tile_g128_s8(
+                    l0_, xf.moe_w10b, x, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, sx_half0, sx_half1,
+                    suh_stride, max_tiles, tile_sz, w10b_tile_rpw, P, H, cfg_.top_k,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = sx_half1;
+                a8_dn = xf.d_moe_a8; sx_dn = sx_half0;
+            } else if (use_gu_tok) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tok_g128_s8(
+                    l0_, xf.kernels, x, d_moe_inv_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, sx_half0, sx_half1,
+                    suh_stride, M, H, cfg_.top_k, cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = sx_half1;
+                a8_dn = xf.d_moe_a8; sx_dn = sx_half0;
+            } else {
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, sx_half0, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    d_moe_xi8_, sx_half1, suh_stride, H, P, cfg_.top_k, 1,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = sx_half1;
+                a8_dn = xf.d_moe_a8; sx_dn = sx_half0;
+            }
+
+            const int gate_w = (w10b_gate_width != 0) ? w10b_gate_width : ((I == 512 && !gate_t256) ? 512 : 256);
+            const int silu_w = (w10b_silu_width != 0) ? w10b_silu_width : ((I == 512 && !gate_t256) ? 512 : 256);
+            const int dn_w   = (w10b_dn_width != 0)   ? w10b_dn_width   : (dn_t512 ? 512 : 256);
+            // 1) Gate: [P, H] -> [P, I] BF16 (d_exp_gu_)
+            xefitq_v4_launch_moe_pre_m192_g128_pure(
+                l0_, xf.moe_w10b, eff_k, gate_w,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, nullptr, a8_g, sx_g, d_exp_gu_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 0, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 2) Fused Up + SiLU(gate)*up*suh_d + FWHT128 + g128 A8 quant -> (a8_dn, sx_dn)
+            xefitq_v4_launch_moe_pre_m192_g128_silu(
+                l0_, xf.moe_w10b, eff_k, silu_w,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer],
+                xf.moe_d_svh[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, a8_u, sx_u, d_exp_gu_, a8_dn, sx_dn,
+                lay.expert_stride_bytes, svh_stride, suh_stride, P, max_tiles, H, I,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 3) Down: opt-in FP32 atomic reduce + in-place-zeroing shared finish
+            if (use_down_atomic) {
+                if (!xf.moe_acc_f32_zeroed) {
+                    l0_.memset_zero(xf.d_moe_y, (size_t)max_batch_ * (size_t)H * sizeof(float));
+                    l0_.barrier();
+                    xf.moe_acc_f32_zeroed = true;
+                }
+                xefitq_v4_launch_moe_pre_m192_g128_down_atomic(
+                    l0_, xf.moe_w10b, eff_k, dn_w,
+                    xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                    d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, d_topk_w_, a8_dn, sx_dn, xf.d_moe_y,
+                    lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, cfg_.top_k,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                xefitq_v4_launch_moe_atomic_finish_sh(
+                    l0_, xf.kernels, xf.d_moe_y, d_sh_out_, d_sh_gate_, xf.moe_atomic_out_bf16, M, H);
+                xf.moe_atomic_done = true;
+                return false;
+            }
+            // Default Down: bit-exact deterministic [P, I] -> [P, H] BF16 (d_exp_out_, contiguous if use_inv_perm_down)
+            xefitq_v4_launch_moe_pre_m192_g128_pure(
+                l0_, xf.moe_w10b, eff_k, dn_w,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, use_inv_perm_down ? nullptr : d_moe_perm_, a8_dn, sx_dn, d_exp_out_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, 2, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            return use_inv_perm_down;
+        }
+
+        // Wave 6b (fallback): 256-GRF M=64 per-128-group (g128) T512/T256 + Fused Up+SiLU+g128 ActQ + single-pass g128 GU ActQ + contiguous Down (4 launches, 0 dynamic-range crush!).
+        const bool use_pre_m64_g128 = !no_pre_m128 && !no_moe_g128 && all_hout_h128 && (eff_k == 4 || eff_k == 3) &&
+                                      (H & 255) == 0 && (I == 512 || I == 256) &&
+                                      (forced_tile == 0 || forced_tile == 64) &&
+                                      xf.kernels.has_moe_pre_m64_g128(eff_k, I) &&
+                                      d_moe_xi8_ != nullptr && xf.d_moe_sx != nullptr && xf.d_moe_sx_half_floats > 0;
+        if (use_pre_m64_g128) {
+            const int tile_sz = 64;
+            const int max_tiles = P / tile_sz + cfg_.num_experts + 1;
+            const bool use_inv_perm_down = !no_inv_perm && d_moe_inv_perm_ != nullptr &&
+                (ep_active() ? (!q4_ep_use_row_exch(M, cfg_.top_k) && k_ep_red_inv_f32_ != nullptr)
+                             : (k_moe_red_sh_inv_w_ != nullptr || k_moe_red_sh_inv_ != nullptr));
+            const bool use_gu_tok = !share_gu && !no_gu_tok && d_moe_inv_perm_ != nullptr &&
+                                    H == 2048 && cfg_.top_k <= 8 && xf.kernels.k_moe_bucket_actq_gu_tok_g128_s8 != nullptr;
+            launch_moe_bucket(P, tile_sz, use_inv_perm_down || use_gu_tok, d_topk_ids_, cfg_.num_experts);
+
+            void* sx_half0 = xf.d_moe_sx;
+            void* sx_half1 = static_cast<float*>(xf.d_moe_sx) + xf.d_moe_sx_half_floats;
+            void *a8_g = xf.d_moe_a8, *sx_g = sx_half0;
+            void *a8_u = nullptr, *sx_u = nullptr;
+            void *a8_dn = nullptr, *sx_dn = nullptr;
+            if (share_gu) {
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, sx_half0, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = xf.d_moe_a8; sx_u = sx_half0;
+                a8_dn = d_moe_xi8_; sx_dn = sx_half1; // disjoint from a8_u / sx_u
+            } else if (use_gu_tok) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tok_g128_s8(
+                    l0_, xf.kernels, x, d_moe_inv_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, sx_half0, sx_half1,
+                    suh_stride, M, H, cfg_.top_k, cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = sx_half1;
+                a8_dn = xf.d_moe_a8; sx_dn = sx_half0; // disjoint from a8_u / sx_u
+            } else {
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, sx_half0, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                xefitq_v4_launch_moe_bucket_actq_g128_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    d_moe_xi8_, sx_half1, suh_stride, H, P, cfg_.top_k, 1,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = sx_half1;
+                a8_dn = xf.d_moe_a8; sx_dn = sx_half0; // disjoint from a8_u / sx_u
+            }
+
+            // 1) Gate: [P, H] -> [P, I] BF16 (d_exp_gu_)
+            xefitq_v4_launch_moe_pre_m64_g128_pure(
+                l0_, xf.kernels, eff_k, /*prefer_t512=*/(I == 512),
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, nullptr, a8_g, sx_g, d_exp_gu_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 0, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 2) Fused Up + SiLU(gate)*up*suh_d + FWHT128 + g128 A8 quant -> (a8_dn, sx_dn)
+            xefitq_v4_launch_moe_pre_m64_g128_silu(
+                l0_, xf.kernels, eff_k,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer],
+                xf.moe_d_svh[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, a8_u, sx_u, d_exp_gu_, a8_dn, sx_dn,
+                lay.expert_stride_bytes, svh_stride, suh_stride, P, max_tiles, H, I,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 3) Down: [P, I] -> [P, H] BF16 (d_exp_out_, contiguous if use_inv_perm_down)
+            xefitq_v4_launch_moe_pre_m64_g128_pure(
+                l0_, xf.kernels, eff_k, /*prefer_t512=*/dn_t512,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, use_inv_perm_down ? nullptr : d_moe_perm_, a8_dn, sx_dn, d_exp_out_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, 2, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            return use_inv_perm_down;
+        }
+
+        // Wave 7 Rocket A: 256-GRF M=64 Fused Gate+Up+SiLU+ActQ + M=64 Down (3 launches, zero d_exp_gu_ DRAM roundtrip!).
+        const bool use_pre_m64 = !no_pre_m64 && all_hout_h128 && (eff_k == 4 || eff_k == 3) &&
+                                 (H & 255) == 0 && (I == 512 || I == 256) &&
+                                 (forced_tile == 64 || (forced_tile == 0 && (force_m64 || avg_exp <= m64_max_avg))) &&
+                                 xf.kernels.has_moe_pre_m64(eff_k, I) &&
+                                 d_moe_xi8_ != nullptr && d_moe_sx_ != nullptr &&
+                                 d_exp_gu_ != nullptr && d_exp_act_ != nullptr;
+        if (use_pre_m64) {
+            const int tile_sz = 64;
+            const int max_tiles = P / tile_sz + cfg_.num_experts + 1;
+            const bool use_inv_perm_down = !no_inv_perm && d_moe_inv_perm_ != nullptr &&
+                (ep_active() ? (!q4_ep_use_row_exch(M, cfg_.top_k) && k_ep_red_inv_f32_ != nullptr)
+                             : (k_moe_red_sh_inv_w_ != nullptr || k_moe_red_sh_inv_ != nullptr));
+            const bool use_gu_tile = !share_gu && use_gu_tile_pre && H == 2048 &&
+                                     xf.kernels.k_moe_bucket_actq_gu_tile_s8 != nullptr;
+            const bool use_gu_tok = !share_gu && !use_gu_tile && !no_gu_tok && d_moe_inv_perm_ != nullptr &&
+                                    H == 2048 && cfg_.top_k <= 8 && xf.kernels.k_moe_bucket_actq_gu_tok_s8 != nullptr;
+            launch_moe_bucket(P, tile_sz, use_inv_perm_down || use_gu_tok, d_topk_ids_, cfg_.num_experts);
+
+            void *a8_g = xf.d_moe_a8, *sx_g = xf.d_moe_sx;
+            void *a8_u = nullptr, *sx_u = nullptr;
+            // Disjoint from both a8_g (xf.d_moe_a8) and a8_u (d_moe_xi8_): d_exp_gu_ holds [P, I] INT8 (1/4 cap),
+            // d_exp_act_ holds [P] FP32 (tiny fraction of [P+M, I] BF16). Zero extra VRAM!
+            void *a8_dn = d_exp_gu_, *sx_dn = d_exp_act_;
+            if (share_gu) {
+                xefitq_v4_launch_moe_bucket_actq_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = xf.d_moe_a8; sx_u = xf.d_moe_sx;
+            } else if (use_gu_tile) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tile_s8(
+                    l0_, xf.kernels, x, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, xf.d_moe_sx, d_moe_sx_,
+                    suh_stride, max_tiles, tile_sz, gu_tile_rpw, H, cfg_.top_k,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+            } else if (use_gu_tok) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tok_s8(
+                    l0_, xf.kernels, x, d_moe_inv_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, xf.d_moe_sx, d_moe_sx_,
+                    suh_stride, M, H, cfg_.top_k, cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+            } else {
+                xefitq_v4_launch_moe_bucket_actq_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                xefitq_v4_launch_moe_bucket_actq_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    d_moe_xi8_, d_moe_sx_, suh_stride, H, P, cfg_.top_k, 1,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+            }
+
+            // 1) Fused Gate + Up + SiLU*suh_d + FWHT128 + A8 row-quant -> (a8_dn, sx_dn)
+            xefitq_v4_launch_moe_pre_m64_gusu(
+                l0_, xf.kernels, eff_k,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer],
+                xf.moe_d_svh[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, a8_g, sx_g, a8_u, sx_u, a8_dn, sx_dn,
+                lay.expert_stride_bytes, svh_stride, suh_stride, P, max_tiles, H, I,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 2) Down: [P, I] -> [P, H] BF16 (d_exp_out_, contiguous if use_inv_perm_down)
+            xefitq_v4_launch_moe_pre_m64_pure(
+                l0_, xf.kernels, eff_k,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, use_inv_perm_down ? nullptr : d_moe_perm_, a8_dn, sx_dn, d_exp_out_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, 2, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            return use_inv_perm_down;
+        }
+
+        // Wave 6 + Wave 7: 256-GRF M=128 T512/T256 + Fused Up+SiLU+ActQ + single-pass GU ActQ (+ opt-in Atomic Down)
+        const bool use_pre_m128 = !no_pre_m128 && all_hout_h128 && (eff_k == 4 || eff_k == 3) &&
+                                  (H & 255) == 0 && (I == 512 || I == 256) &&
+                                  (forced_tile == 0 || forced_tile == 128) &&
+                                  xf.kernels.has_moe_pre_m128(eff_k, I) &&
+                                  d_moe_xi8_ != nullptr && d_moe_sx_ != nullptr;
+        if (use_pre_m128) {
+            const int tile_sz = 128;
+            const int max_tiles = P / tile_sz + cfg_.num_experts + 1;
+            const bool use_down_atomic = en_down_atomic && !ep_active() &&
+                                         xf.moe_atomic_out_bf16 != nullptr &&
+                                         d_sh_out_ != nullptr && d_sh_gate_ != nullptr &&
+                                         xf.kernels.has_moe_pre_m128_down_atomic(eff_k) &&
+                                         xf.d_moe_y != nullptr &&
+                                         xf.d_moe_y_bytes >= (size_t)max_batch_ * (size_t)H * sizeof(float);
+            const bool use_inv_perm_down = !use_down_atomic && !no_inv_perm && d_moe_inv_perm_ != nullptr &&
+                (ep_active() ? (!q4_ep_use_row_exch(M, cfg_.top_k) && k_ep_red_inv_f32_ != nullptr)
+                             : (k_moe_red_sh_inv_w_ != nullptr || k_moe_red_sh_inv_ != nullptr));
+            const bool use_gu_tile = !share_gu && use_gu_tile_pre && H == 2048 &&
+                                     xf.kernels.k_moe_bucket_actq_gu_tile_s8 != nullptr;
+            const bool use_gu_tok = !share_gu && !use_gu_tile && !no_gu_tok && d_moe_inv_perm_ != nullptr &&
+                                    H == 2048 && cfg_.top_k <= 8 && xf.kernels.k_moe_bucket_actq_gu_tok_s8 != nullptr;
+            launch_moe_bucket(P, tile_sz, use_inv_perm_down || use_gu_tok, d_topk_ids_, cfg_.num_experts);
+
+            void *a8_g = xf.d_moe_a8, *sx_g = xf.d_moe_sx;
+            void *a8_u = nullptr, *sx_u = nullptr;
+            void *a8_dn = nullptr, *sx_dn = nullptr;
+            if (share_gu) {
+                xefitq_v4_launch_moe_bucket_actq_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = xf.d_moe_a8; sx_u = xf.d_moe_sx;
+                a8_dn = d_moe_xi8_; sx_dn = d_moe_sx_; // disjoint from a8_u
+            } else if (use_gu_tile) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tile_s8(
+                    l0_, xf.kernels, x, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, xf.d_moe_sx, d_moe_sx_,
+                    suh_stride, max_tiles, tile_sz, gu_tile_rpw, H, cfg_.top_k,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+                a8_dn = xf.d_moe_a8; sx_dn = xf.d_moe_sx; // disjoint from a8_u
+            } else if (use_gu_tok) {
+                xefitq_v4_launch_moe_bucket_actq_gu_tok_s8(
+                    l0_, xf.kernels, x, d_moe_inv_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, d_moe_xi8_, xf.d_moe_sx, d_moe_sx_,
+                    suh_stride, M, H, cfg_.top_k, cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+                a8_dn = xf.d_moe_a8; sx_dn = xf.d_moe_sx; // disjoint from a8_u
+            } else {
+                xefitq_v4_launch_moe_bucket_actq_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, P, cfg_.top_k, 0,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                xefitq_v4_launch_moe_bucket_actq_s8(
+                    l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                    xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                    d_moe_xi8_, d_moe_sx_, suh_stride, H, P, cfg_.top_k, 1,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                a8_u = d_moe_xi8_; sx_u = d_moe_sx_;
+                a8_dn = xf.d_moe_a8; sx_dn = xf.d_moe_sx; // disjoint from a8_u
+            }
+
+            // 1) Gate: [P, H] -> [P, I] BF16 (d_exp_gu_)
+            xefitq_v4_launch_moe_pre_m128_pure(
+                l0_, xf.kernels, eff_k, /*prefer_t512=*/(!gate_t256 && I == 512),
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, nullptr, a8_g, sx_g, d_exp_gu_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 0, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 2) Fused Up + SiLU(gate)*up*suh_d + FWHT128 + A8 row-quant -> (a8_dn, sx_dn)
+            xefitq_v4_launch_moe_pre_m128_silu(
+                l0_, xf.kernels, eff_k,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer],
+                xf.moe_d_svh[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, a8_u, sx_u, d_exp_gu_, a8_dn, sx_dn,
+                lay.expert_stride_bytes, svh_stride, suh_stride, P, max_tiles, H, I,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            // 3) Down: fused FP32 atomic reduce + in-place-zeroing shared finish (eliminates [P, H] DRAM roundtrip!)
+            if (use_down_atomic) {
+                if (!xf.moe_acc_f32_zeroed) {
+                    l0_.memset_zero(xf.d_moe_y, (size_t)max_batch_ * (size_t)H * sizeof(float));
+                    l0_.barrier();
+                    xf.moe_acc_f32_zeroed = true;
+                }
+                xefitq_v4_launch_moe_pre_m128_down_atomic(
+                    l0_, xf.kernels, eff_k,
+                    xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                    d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, d_topk_w_, a8_dn, sx_dn, xf.d_moe_y,
+                    lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, cfg_.top_k,
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
+                xefitq_v4_launch_moe_atomic_finish_sh(
+                    l0_, xf.kernels, xf.d_moe_y, d_sh_out_, d_sh_gate_, xf.moe_atomic_out_bf16, M, H);
+                xf.moe_atomic_done = true;
+                return false;
+            }
+            // Fallback Down: [P, I] -> [P, H] BF16 (d_exp_out_, contiguous if use_inv_perm_down)
+            xefitq_v4_launch_moe_pre_m128_pure(
+                l0_, xf.kernels, eff_k, /*prefer_t512=*/dn_t512,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, use_inv_perm_down ? nullptr : d_moe_perm_, a8_dn, sx_dn, d_exp_out_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, 2, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            return use_inv_perm_down;
+        }
+
+        int tile_sz = 32;
+        if (all_k4) {
+            const int avg_exp = P / std::max(1, cfg_.num_experts);
+            if (forced_tile > 0) tile_sz = forced_tile;
+            else if (avg_exp >= 96 && (H & 511) == 0 && (I & 511) == 0 && xf.kernels.k_moe_bucket_xmx_m128_n512_k4) tile_sz = 128;
+            else if (xf.kernels.k_moe_bucket_xmx_m64_k4 || xf.kernels.k_moe_bucket_xmx_m64_n512_k4) tile_sz = 64;
+        } else if (all_k3) {
+            const int avg_exp = P / std::max(1, cfg_.num_experts);
+            if (forced_tile > 0) tile_sz = forced_tile;
+            else if (avg_exp >= 96 && (H & 511) == 0 && (I & 511) == 0 && xf.kernels.k_moe_bucket_xmx_m128_n512_k3) tile_sz = 128;
+            else if (xf.kernels.k_moe_bucket_xmx_m64_k3 || ((H & 511) == 0 && (I & 511) == 0 && xf.kernels.k_moe_bucket_xmx_m64_n512_k3)) tile_sz = 64;
+        }
+        const int max_tiles = P / tile_sz + cfg_.num_experts + 1;
+        uint16_t* d_up_buf = static_cast<uint16_t*>(d_exp_gu_) + (size_t)P * (size_t)I;
+        launch_moe_bucket(P, tile_sz, false, d_topk_ids_, cfg_.num_experts);
+        xefitq_v4_launch_moe_bucket_actq_s8(
+            l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+            xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+            xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, P, cfg_.top_k, 0,
+            cfg_.num_experts, E_loc, ep_r, ep_s);
+        if (share_gu) {
+            xefitq_v4_launch_moe_bucket_xmx_m32(
+                l0_, xf.kernels, all_k4,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, nullptr, xf.d_moe_a8, xf.d_moe_sx, d_exp_gu_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 0, 2,
+                cfg_.num_experts, E_loc, ep_r, ep_s, tile_sz, eff_k);
+        } else {
+            xefitq_v4_launch_moe_bucket_xmx_m32(
+                l0_, xf.kernels, all_k4,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, nullptr, xf.d_moe_a8, xf.d_moe_sx, d_exp_gu_,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 0, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s, tile_sz, eff_k);
+            xefitq_v4_launch_moe_bucket_actq_s8(
+                l0_, xf.kernels, x, d_moe_perm_, d_topk_ids_,
+                xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+                xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, P, cfg_.top_k, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s);
+            xefitq_v4_launch_moe_bucket_xmx_m32(
+                l0_, xf.kernels, all_k4,
+                xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+                d_moe_tiles_, d_moe_ntiles_, nullptr, xf.d_moe_a8, xf.d_moe_sx, d_up_buf,
+                lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 1, 1,
+                cfg_.num_experts, E_loc, ep_r, ep_s, tile_sz, eff_k);
+        }
+        xefitq_v4_launch_moe_bucket_silu_actq_s8(
+            l0_, xf.kernels, d_exp_gu_, d_up_buf,
+            d_moe_perm_, d_topk_ids_, xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
+            xf.d_moe_a8, xf.d_moe_sx, suh_stride, H, I, P, cfg_.num_experts, E_loc, ep_r, ep_s);
+        xefitq_v4_launch_moe_bucket_xmx_m32(
+            l0_, xf.kernels, all_k4,
+            xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
+            d_moe_tiles_, d_moe_ntiles_, d_moe_perm_, xf.d_moe_a8, xf.d_moe_sx, d_exp_out_,
+            lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, 2, 1,
+            cfg_.num_experts, E_loc, ep_r, ep_s, tile_sz, eff_k);
+        return false;
+    }
+
+    int* h_topk = h_topk_ids_ ? h_topk_ids_ : xf.h_moe_topk;
+    if (!h_topk || !xf.h_moe_perm) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE host routing buffers missing");
+    }
+    if ((size_t)P * 2u * sizeof(int) > xf.d_moe_perm_bytes) {
+        throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE routing pair count exceeds pinned buffer");
+    }
+    {
+        L0Runtime::DmaUnwindGuard guard(l0_);
+        l0_.d2h(h_topk, d_topk_ids_, (size_t)P * sizeof(int));
+        l0_.sync();
+    }
+    const XeFitqV4RowScratch sc{
+        xf.d_moe_h16, xf.d_moe_a8, xf.d_moe_sx, xf.d_strip, xf.d_strip_bytes};
+    auto local_slot = [&](int e) -> int {
+        if (e < 0 || e >= cfg_.num_experts) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ router expert id outside [0, E)");
+        }
+        if (!ep_active()) return e;
+        return q4_ep_owns(e, ep_rank_, ep_size_) ? (e / ep_size_) : -1;
+    };
+    auto expert_payload = [&](int slot_e) -> uint8_t* {
+        if (slot_e < 0 || slot_e >= E_loc) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ local expert slot outside [0, E_loc)");
+        }
+        if (xf.moe_d_payloads[(size_t)layer]) {
+            return static_cast<uint8_t*>(xf.moe_d_payloads[(size_t)layer]) +
+                   (size_t)slot_e * (size_t)lay.expert_stride_bytes;
+        }
+        if (!xf.moe_stage) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE host-staged expert has no device slot");
+        }
+        const uint8_t* src = xefitq_moe_expert_slot_ptr(
+            std::span<const uint8_t>(xf.moe_host_payloads[(size_t)layer].data(),
+                                     xf.moe_host_payloads[(size_t)layer].size()),
+            lay, (uint32_t)slot_e);
+        L0Runtime::DmaUnwindGuard guard(l0_);
+        l0_.h2d(xf.moe_stage, src, (size_t)lay.expert_stride_bytes);
+        l0_.sync();
+        return static_cast<uint8_t*>(xf.moe_stage);
+    };
+    auto bind_proj = [&](XeFitqV4Linear& w, uint8_t* slot, int slot_e, int pj, uint64_t off) {
+        const auto& meta = xf.moe_final[(size_t)layer][(size_t)slot_e];
+        if (!meta.populated) throw std::runtime_error("Fail-closed: Qwen4 KroQ expert metadata missing");
+        uint16_t* suh = static_cast<uint16_t*>(xf.moe_d_suh_bf16[(size_t)layer]) + (size_t)slot_e * suh_stride;
+        uint16_t* svh = static_cast<uint16_t*>(xf.moe_d_svh[(size_t)layer]) + (size_t)slot_e * svh_stride;
+        void* d_suh = (pj == 0) ? suh : (pj == 1) ? (suh + H) : (suh + 2 * H);
+        void* d_svh = (pj == 0) ? svh : (pj == 1) ? (svh + I) : (svh + 2 * I);
+        bind_xefitq_v4_moe_proj_ptrs(w, slot + off, d_suh, d_svh, meta.proj[pj], /*preserve_fp16_suh=*/true);
+    };
+
+    if (M == 1) {
+        for (int p = 0; p < P; ++p) {
+            const int slot_e = local_slot(h_topk[p]);
+            if (slot_e < 0) continue;
+            uint8_t* slot = expert_payload(slot_e);
+            XeFitqV4Linear gate, up, down;
+            bind_proj(gate, slot, slot_e, 0, lay.gate_off);
+            bind_proj(up, slot, slot_e, 1, lay.up_off);
+            bind_proj(down, slot, slot_e, 2, lay.down_off);
+            void* gu = static_cast<uint16_t*>(d_exp_gu_) + (size_t)p * (size_t)(2 * I);
+            void* act = static_cast<uint16_t*>(d_exp_act_) + (size_t)p * (size_t)I;
+            void* outp = static_cast<uint16_t*>(d_exp_out_) + (size_t)p * (size_t)H;
+            xefitq_v4_launch_linear_rows(l0_, xf.kernels, gate, x, gu, 1, sc, xf.prefill_dtype, xf.engine.env);
+            xefitq_v4_launch_linear_rows(l0_, xf.kernels, up, x,
+                                         static_cast<uint16_t*>(gu) + I, 1, sc, xf.prefill_dtype, xf.engine.env);
+            l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), 1, 1, 256, 1, 1, gu, act, I);
+            xefitq_v4_launch_linear_rows(l0_, xf.kernels, down, act, outp, 1, sc, xf.prefill_dtype, xf.engine.env);
+        }
+        return false;
+    }
+
+    // M > 1: hoist ALL active experts' gather perm + scatter dst_p indices into a SINGLE batched h2d/layer!
+    std::vector<int> counts((size_t)cfg_.num_experts, 0);
+    for (int p = 0; p < P; ++p) {
+        const int e = h_topk[p];
+        if (e < 0 || e >= cfg_.num_experts) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ router expert id outside [0, E)");
+        }
+        ++counts[(size_t)e];
+    }
+    std::vector<int> exp_off((size_t)cfg_.num_experts, 0);
+    std::vector<int> exp_cursor((size_t)cfg_.num_experts, 0);
+    int total_local = 0;
+    for (int e = 0; e < cfg_.num_experts; ++e) {
+        if (counts[(size_t)e] <= 0 || local_slot(e) < 0) continue;
+        exp_off[(size_t)e] = total_local;
+        exp_cursor[(size_t)e] = total_local;
+        total_local += counts[(size_t)e];
+    }
+    if (total_local <= 0) return false;
+
+    int* h_perm = xf.h_moe_perm;
+    int* h_dst  = xf.h_moe_perm + P;
+    for (int p = 0; p < P; ++p) {
+        const int e = h_topk[p];
+        if (local_slot(e) < 0) continue;
+        const int idx = exp_cursor[(size_t)e]++;
+        h_perm[idx] = (p / cfg_.top_k) * cfg_.top_k; // gather uses Perm/top_k
+        h_dst[idx]  = p;
+    }
+    {
+        L0Runtime::DmaUnwindGuard guard(l0_);
+        l0_.h2d(xf.d_moe_perm, xf.h_moe_perm, (size_t)P * 2u * sizeof(int));
+        l0_.sync();
+    }
+    const bool use_batch_helpers = xf.kernels.has_moe_batch_helpers();
+    int* d_perm_base = static_cast<int*>(xf.d_moe_perm);
+    int* d_dst_base  = d_perm_base + P;
+
+    for (int e = 0; e < cfg_.num_experts; ++e) {
+        const int n = counts[(size_t)e];
+        if (n <= 0) continue;
+        const int slot_e = local_slot(e);
+        if (slot_e < 0) continue;
+        const int off_e = exp_off[(size_t)e];
+        l0_.launch(k_moe_gather_bf16_, (uint32_t)n, 1, 1, 128, 1, 1,
+                   x, d_perm_base + off_e, xf.d_moe_x, H, cfg_.top_k);
+        uint8_t* slot = expert_payload(slot_e);
+        XeFitqV4Linear gate, up, down;
+        bind_proj(gate, slot, slot_e, 0, lay.gate_off);
+        bind_proj(up, slot, slot_e, 1, lay.up_off);
+        bind_proj(down, slot, slot_e, 2, lay.down_off);
+        void* d_gate_flat = d_exp_gu_;
+        void* d_up_flat   = static_cast<uint16_t*>(d_exp_gu_) + (size_t)n * (size_t)I;
+        xefitq_v4_launch_linear_rows(l0_, xf.kernels, gate, xf.d_moe_x, d_gate_flat, n, sc,
+                                     xf.prefill_dtype, xf.engine.env);
+        xefitq_v4_launch_linear_rows(l0_, xf.kernels, up, xf.d_moe_x, d_up_flat, n, sc,
+                                     xf.prefill_dtype, xf.engine.env);
+        if (use_batch_helpers) {
+            xefitq_v4_launch_moe_repack_silu_mul(l0_, xf.kernels, d_gate_flat, d_up_flat, d_exp_act_, n, I);
+        } else {
+            xf.moe_acc_f32_zeroed = false;
+            for (int r = 0; r < n; ++r) {
+                l0_.d2d(static_cast<uint16_t*>(xf.d_moe_y) + (size_t)r * (size_t)(2 * I),
+                        static_cast<uint16_t*>(d_gate_flat) + (size_t)r * (size_t)I, (size_t)I * 2u);
+                l0_.d2d(static_cast<uint16_t*>(xf.d_moe_y) + (size_t)r * (size_t)(2 * I) + (size_t)I,
+                        static_cast<uint16_t*>(d_up_flat) + (size_t)r * (size_t)I, (size_t)I * 2u);
+            }
+            l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)n, 1, 256, 1, 1,
+                       xf.d_moe_y, d_exp_act_, I);
+        }
+        xefitq_v4_launch_linear_rows(l0_, xf.kernels, down, d_exp_act_, xf.d_moe_x, n, sc,
+                                     xf.prefill_dtype, xf.engine.env);
+        if (use_batch_helpers) {
+            xefitq_v4_launch_moe_scatter_rows(l0_, xf.kernels, xf.d_moe_x, d_exp_out_, d_dst_base + off_e, n, H);
+        } else {
+            for (int r = 0; r < n; ++r) {
+                const int dst_p = h_dst[off_e + r];
+                l0_.d2d(static_cast<uint16_t*>(d_exp_out_) + (size_t)dst_p * (size_t)H,
+                        static_cast<uint16_t*>(xf.d_moe_x) + (size_t)r * (size_t)H, (size_t)H * 2u);
+            }
+        }
+    }
+    return false;
+}
+
+namespace {
+struct Q4SparseVerifyEntry {
+    const Qwen4Engine* engine = nullptr;
+    ze_kernel_handle_t kernel = nullptr;
+};
+std::mutex g_q4_sparse_verify_mu;
+std::vector<Q4SparseVerifyEntry> g_q4_sparse_verify_entries;
+
+void q4_set_sparse_verify_xmx_kernel(const Qwen4Engine* eng, ze_kernel_handle_t k) {
+    std::lock_guard<std::mutex> lk(g_q4_sparse_verify_mu);
+    for (auto& e : g_q4_sparse_verify_entries) {
+        if (e.engine == eng) {
+            e.kernel = k;
+            return;
+        }
+    }
+    if (k != nullptr) g_q4_sparse_verify_entries.push_back({eng, k});
+}
+
+void q4_clear_sparse_verify_xmx_kernel(const Qwen4Engine* eng) {
+    std::lock_guard<std::mutex> lk(g_q4_sparse_verify_mu);
+    for (size_t i = 0; i < g_q4_sparse_verify_entries.size(); ++i) {
+        if (g_q4_sparse_verify_entries[i].engine == eng) {
+            g_q4_sparse_verify_entries[i] = g_q4_sparse_verify_entries.back();
+            g_q4_sparse_verify_entries.pop_back();
+            return;
+        }
+    }
+}
+
+ze_kernel_handle_t q4_get_sparse_verify_xmx_kernel(const Qwen4Engine* eng) {
+    std::lock_guard<std::mutex> lk(g_q4_sparse_verify_mu);
+    for (const auto& e : g_q4_sparse_verify_entries) {
+        if (e.engine == eng) return e.kernel;
+    }
+    return nullptr;
+}
+
+int q4_sparse_verify_xmx_splits(int num_splits) {
+    if (const int v = static_cast<int>(env_int("XE_QSA_SP_SPLITS", 0, 1, 64)); v >= 1) {
+        return std::min(num_splits, v);
+    }
+    // Keep sp_splits constant across M=1..16 so the split-K reduction tree is invariant between
+    // M=1 serial decode and M=2..16 verify (ndiff=0): 32 WGs for M=1..8, 64 WGs for M=9..16.
+    return std::min(num_splits, 16);
+}
+
+int q4_sparse_verify_xmx_min_m() {
+    return static_cast<int>(env_int("XE_QSA_SPARSE_XMX_MIN_M", 1, 1, 64));
+}
+
+struct Q4W10bKernels {
+    ze_kernel_handle_t k_hc_comb_norm_i8only          = nullptr;
+    ze_kernel_handle_t k_hc_down_w8g32_a8_m16_n256     = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_down_m16_n256    = nullptr;
+    ze_kernel_handle_t k_hc_up_w8g32_a8_i8hn_m64      = nullptr;
+    ze_kernel_handle_t k_gdn_conv_pre_qkab            = nullptr;
+    ze_kernel_handle_t k_gdn_wy_prep_kbf16            = nullptr;
+    ze_kernel_handle_t k_gdn_wy_recur_v2_4v           = nullptr;
+    ze_kernel_handle_t k_gdn_wy_recur_bf16s_v2_4v     = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_dense_2d         = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_sparse_2d        = nullptr;
+};
+struct Q4W10bEntry {
+    const Qwen4Engine* engine = nullptr;
+    Q4W10bKernels kernels;
+};
+std::mutex g_q4_w10b_mu;
+std::vector<Q4W10bEntry> g_q4_w10b_entries;
+
+void q4_set_w10b_kernels(const Qwen4Engine* eng, const Q4W10bKernels& k) {
+    std::lock_guard<std::mutex> lk(g_q4_w10b_mu);
+    for (auto& e : g_q4_w10b_entries) {
+        if (e.engine == eng) {
+            e.kernels = k;
+            return;
+        }
+    }
+    g_q4_w10b_entries.push_back({eng, k});
+}
+
+void q4_clear_w10b_kernels(const Qwen4Engine* eng) {
+    std::lock_guard<std::mutex> lk(g_q4_w10b_mu);
+    for (size_t i = 0; i < g_q4_w10b_entries.size(); ++i) {
+        if (g_q4_w10b_entries[i].engine == eng) {
+            g_q4_w10b_entries[i] = g_q4_w10b_entries.back();
+            g_q4_w10b_entries.pop_back();
+            return;
+        }
+    }
+}
+
+Q4W10bKernels q4_get_w10b_kernels(const Qwen4Engine* eng) {
+    std::lock_guard<std::mutex> lk(g_q4_w10b_mu);
+    for (const auto& e : g_q4_w10b_entries) {
+        if (e.engine == eng) return e.kernels;
+    }
+    return {};
+}
+}  // namespace
+
 Qwen4Engine::~Qwen4Engine() {
+    q4_clear_sparse_verify_xmx_kernel(this);
+    q4_tp_sp_moe_destroy(this, l0_);
+    q4_clear_w10b_kernels(this);
     stop_snapshot_worker();
     stop_upload_worker();
     if (l0_.dma_fault_poisoned_) return;
+    if (xefitq_) {
+        xefitq_->release(l0_);
+        xefitq_.reset();
+    }
     destroy_offload_replay_graphs();
     if (h_route_ts_) { l0_.free_host(h_route_ts_); h_route_ts_ = nullptr; }
     if (offload_ev_pool_) {
@@ -3562,9 +6003,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");
     k_router_group_m16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m16");
     k_router_gemv_m1_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_m1");
-    if (env_switch("XE_MOE_ROUTER_M4", false)) {
+    if (env_switch("XE_MOE_ROUTER_M4", true)) {
         k_router_gemv_grp_m4_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m4");
-        if (!k_router_gemv_grp_m4_)
+        if (!k_router_gemv_grp_m4_ && env_flag_on("XE_MOE_ROUTER_M4"))
             throw std::runtime_error("XE_MOE_ROUTER_M4 needs the four-row router. Rebuild with kernels/build_all.sh or unset XE_MOE_ROUTER_M4");
     }
     k_router_gemv_grp_m8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m8");
@@ -3600,7 +6041,12 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_idx_topk512_  = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_select");
     k_idx_topk_hist_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_hist");
     k_idx_topk_collect_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_collect");
-    k_qsa_sparse_s1_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
+    k_qsa_sparse_s1_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
+    q4_set_sparse_verify_xmx_kernel(
+        this,
+        (attn_xmx_ && !env_flag_on("XE_NO_QSA_SPARSE_XMX"))
+            ? l0_.get_kernel(mod_q4_, "qwen4_qsa_sparse_verify_xmx_s1")
+            : nullptr);
     k_qsa_sparse_s1_g12_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_g12");
     k_qsa_sparse_s1_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8");
     k_qsa_sparse_s1_i8_fast_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8_fast");
@@ -3608,6 +6054,20 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     use_fast_qsa_i8_ = !env_flag_on("XE_NO_FAST_QSA_I8");
     use_g12_sparse_dec_ = !env_flag_on("XE_NO_G12_SPARSE_DEC");
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
+    {
+        Q4W10bKernels wk;
+        wk.k_hc_comb_norm_i8only          = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_i8only_pre_bf16");
+        wk.k_hc_down_w8g32_a8_m16_n256    = l0_.get_kernel(mod_q4_,     "qwen4_hc_down_w8g32_a8_pre_m16_n256");
+        wk.k_hc_comb_norm_down_m16_n256   = l0_.get_kernel(mod_q4_,     "qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256");
+        wk.k_hc_up_w8g32_a8_i8hn_m64      = l0_.get_kernel(mod_q4_,     "qwen4_hc_up_w8g32_a8_i8hn_pre_m64");
+        wk.k_gdn_conv_pre_qkab            = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_prefill_qkab");
+        wk.k_gdn_wy_prep_kbf16            = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_prep_c64_kbf16");
+        wk.k_gdn_wy_recur_v2_4v           = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_v2_4v");
+        wk.k_gdn_wy_recur_bf16s_v2_4v     = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_bf16s_v2_4v");
+        wk.k_qsa_xmx_pre_dense_2d         = l0_.get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_dense_2d_bf16");
+        wk.k_qsa_xmx_pre_sparse_2d        = l0_.get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_sparse_2d_bf16");
+        q4_set_w10b_kernels(this, wk);
+    }
     k_moe_red_sh_   = l0_.get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_bf16");
     k_moe_red_sh_inv_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_inv_bf16");
     k_moe_red_sh_inv_w_ = env_flag_on("XE_MOE_RED_256")
@@ -4313,6 +6773,27 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
     const SafetensorsStore& st = shared_st ? *shared_st : (moe_owned_store_ ? *moe_owned_store_ : local_st);
     if (moe_opt_.enabled) moe_store_ = &st;
+    {
+        const bool has_kroq_moe = cfg_.num_experts > 0 &&
+                                  XeFitqV4Linear::has_layer(st, "model.language_model.layers.0.mlp.experts.0.gate_proj");
+        const bool has_exl3_moe = cfg_.num_experts > 0 && is_exl3_ &&
+                                  st.has("model.language_model.layers.0.mlp.experts.0.gate_proj.trellis");
+        uint64_t est_moe_bytes = 0;
+        if (q4_tp_sp_moe_eligible(l0_, cfg_, tp_size_, ep_size_, layer_begin_, layer_end_,
+                                  moe_opt_.enabled, is_exl3_, has_kroq_moe, has_exl3_moe, &est_moe_bytes)) {
+            q4_tp_sp_moe_enable(this);
+            if (tp_rank_ == 0) {
+                std::fprintf(stderr,
+                             "[Qwen4-TP%d] Sequence-Parallel MoE (tp_sp_moe) enabled: full MoE resident per GPU "
+                             "(est %.1f GiB / %.1f GiB VRAM), M/%d token-sharded prefill + %d-slot M=1 decode "
+                             "(rollback: XE_NO_TP_SP_MOE=1)\n",
+                             tp_size_, est_moe_bytes / (1024.0 * 1024.0 * 1024.0),
+                             l0_.total_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
+                             tp_size_, cfg_.top_k / tp_size_);
+            }
+        }
+    }
+    init_xefitq(st, kernel_dir_);
     SafetensorsStore::H2DStream weight_stream(l0_);
 
     // Load the host N-gram PLE table. Flat XE4NGR1 files remain the lowest-latency path;
@@ -4570,6 +7051,37 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     layers_.resize(cfg_.num_layers);
     const int H = cfg_.hidden_size;
     auto load_linear_auto = [&](const std::vector<std::string>& prefixes, int expected_K, int expected_N) -> Q4Linear {
+        if (is_xefitq()) {
+            int n_xf = 0;
+            for (const auto& p : prefixes) n_xf += XeFitqV4Linear::has_layer(st, p) ? 1 : 0;
+            if (n_xf > 0) {
+                if (n_xf != (int)prefixes.size()) {
+                    throw std::runtime_error("Fail-closed: fused projection mixes XeFITQ v4.1 with non-XeFITQ at " + prefixes[0]);
+                }
+                std::vector<XeFitqState::FusedPart> parts;
+                parts.reserve(prefixes.size());
+                int col_off = 0;
+                for (const auto& p : prefixes) {
+                    auto lin_ptr = std::make_shared<XeFitqV4Linear>();
+                    lin_ptr->load(l0_, st, &weight_stream, p);
+                    const int part_n = (int)lin_ptr->hdr.n_out;
+                    parts.push_back(XeFitqState::FusedPart{col_off, std::move(lin_ptr)});
+                    col_off += part_n;
+                }
+                if (col_off != expected_N) {
+                    throw std::runtime_error("Fail-closed: Qwen4 XeFITQ fused N mismatch at " + prefixes[0] +
+                                             " (got " + std::to_string(col_off) + ", expected " + std::to_string(expected_N) + ")");
+                }
+                Q4Linear out{};
+                out.bits = 0;
+                out.is_exl3 = false;
+                out.K = expected_K;
+                out.N = expected_N;
+                out.q_pack = parts[0].lin->d_payload;
+                xefitq_->linears[out.q_pack] = std::move(parts);
+                return out;
+            }
+        }
         if (is_exl3_) {
             int n_exl3 = 0;
             for (const auto& p : prefixes) n_exl3 += st.has(p + ".trellis") ? 1 : 0;
@@ -4598,6 +7110,44 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         return load_q4_linear(l0_, st, prefixes, expected_K, expected_N, i8tab, &weight_stream);
     };
     auto load_linear_col_slices_auto = [&](const std::vector<ColSliceSpec>& specs, int expected_K) -> Q4Linear {
+        if (is_xefitq()) {
+            int n_xf = 0;
+            for (const auto& sp : specs) n_xf += XeFitqV4Linear::has_layer(st, sp.prefix) ? 1 : 0;
+            if (n_xf > 0) {
+                if (n_xf != (int)specs.size()) {
+                    throw std::runtime_error("Fail-closed: fused TP column-slice mixes XeFITQ v4.1 with non-XeFITQ at " + specs[0].prefix);
+                }
+                std::vector<XeFitqState::FusedPart> parts;
+                parts.reserve(specs.size());
+                int col_off = 0;
+                for (const auto& sp : specs) {
+                    if (sp.col_start < 0 || sp.col_len <= 0) {
+                        throw std::runtime_error("Fail-closed: invalid TP column-slice bounds at " + sp.prefix);
+                    }
+                    const XeFitqV4ShardSpec shard{
+                        XeFitqV4ShardAxis::RowN, tp_rank_, tp_size_, 0u,
+                        static_cast<uint32_t>(sp.col_start), static_cast<uint32_t>(sp.col_len)};
+                    auto lin_ptr = std::make_shared<XeFitqV4Linear>();
+                    lin_ptr->load(l0_, st, &weight_stream, sp.prefix, shard);
+                    if ((int)lin_ptr->hdr.n_out != sp.col_len || (int)lin_ptr->hdr.k_in != expected_K) {
+                        throw std::runtime_error("Fail-closed: KroQ TP column-slice shape mismatch at " + sp.prefix +
+                                                 " (got " + std::to_string(lin_ptr->hdr.n_out) + "x" +
+                                                 std::to_string(lin_ptr->hdr.k_in) + ", expected " +
+                                                 std::to_string(sp.col_len) + "x" + std::to_string(expected_K) + ")");
+                    }
+                    parts.push_back(XeFitqState::FusedPart{col_off, std::move(lin_ptr)});
+                    col_off += sp.col_len;
+                }
+                Q4Linear out{};
+                out.bits = 0;
+                out.is_exl3 = false;
+                out.K = expected_K;
+                out.N = col_off;
+                out.q_pack = parts[0].lin->d_payload;
+                xefitq_->linears[out.q_pack] = std::move(parts);
+                return out;
+            }
+        }
         if (is_exl3_) {
             int n_exl3 = 0;
             for (const auto& sp : specs) n_exl3 += st.has(sp.prefix + ".trellis") ? 1 : 0;
@@ -4624,6 +7174,32 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         return load_q4_linear_col_slices(l0_, st, specs, expected_K, i8tab);
     };
     auto load_linear_row_slice_auto = [&](const std::string& prefix, int full_K, int k_start, int k_len, int expected_N) -> Q4Linear {
+        if (is_xefitq() && XeFitqV4Linear::has_layer(st, prefix)) {
+            if (k_start < 0 || k_len <= 0 || k_start + k_len > full_K) {
+                throw std::runtime_error("Fail-closed: invalid TP row-slice bounds at " + prefix);
+            }
+            const XeFitqV4ShardSpec shard{
+                XeFitqV4ShardAxis::ColK, tp_rank_, tp_size_, 0u,
+                static_cast<uint32_t>(k_start), static_cast<uint32_t>(k_len)};
+            auto lin_ptr = std::make_shared<XeFitqV4Linear>();
+            lin_ptr->load(l0_, st, &weight_stream, prefix, shard);
+            if ((int)lin_ptr->hdr.k_in != k_len || (int)lin_ptr->hdr.n_out != expected_N) {
+                throw std::runtime_error("Fail-closed: KroQ TP row-slice shape mismatch at " + prefix +
+                                         " (got " + std::to_string(lin_ptr->hdr.n_out) + "x" +
+                                         std::to_string(lin_ptr->hdr.k_in) + ", expected " +
+                                         std::to_string(expected_N) + "x" + std::to_string(k_len) + ")");
+            }
+            Q4Linear out{};
+            out.bits = 0;
+            out.is_exl3 = false;
+            out.K = k_len;
+            out.N = expected_N;
+            out.q_pack = lin_ptr->d_payload;
+            std::vector<XeFitqState::FusedPart> parts;
+            parts.push_back(XeFitqState::FusedPart{0, std::move(lin_ptr)});
+            xefitq_->linears[out.q_pack] = std::move(parts);
+            return out;
+        }
         if (is_exl3_ && st.has(prefix + ".trellis")) {
             const Exl3TensorMeta* meta = exl3_cfg.find_matrix(prefix);
             const bool i8_eligible = exl3_dense_i8_ && meta != nullptr &&
@@ -4646,6 +7222,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     };
     Exl3LayerPrefetcher exl3_prefetch;
     Exl3MoeLoadPipe exl3_moe_pipe(l0_);
+    KroqMoeLoadPipe kroq_moe_pipe(l0_, &exl3_moe_pipe.workers,
+                                  /*allow_bcs=*/(tp_size_ == 1 && ep_size_ == 1 && layer_begin_ == 0 && layer_end_ == cfg_.num_layers));
     HcPinnedStage hc_stage(l0_);
     const bool prof_load = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
     const auto tl_layers0 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4662,6 +7240,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".mlp.experts.");
             }
             if (l + 1 < layer_end_) exl3_prefetch.start(st, l + 1);
+        } else if (is_xefitq()) {
+            if (exl3_drop_pages && tp_size_ == 1 && l > layer_begin_) {
+                st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".mlp.experts.");
+            }
         } else if (!is_exl3_ && l > layer_begin_ && tp_size_ == 1) {
             st.drop_pages();
         }
@@ -4769,7 +7351,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             lw.sh_gate_w = lw.router_w; // shared-expert gate is fused as row E
         }
         const auto t_p4 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        if (tp_size_ == 1) {
+        const bool sp_moe = q4_tp_sp_moe_active(this);
+        if (tp_size_ == 1 || sp_moe) {
             lw.sh_gate_up  = load_linear_auto({sh + ".gate_proj", sh + ".up_proj"}, H, 2 * I_sh);
             lw.sh_down     = load_linear_auto({sh + ".down_proj"}, I_sh, H);
         } else {
@@ -4791,6 +7374,25 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
         if (E == 0) {
             // nothing routed
+        } else if (is_xefitq() && XeFitqV4Linear::has_layer(st, lp + ".mlp.experts.0.gate_proj")) {
+            qwen4_load_xefitq_moe_layer(l0_, st, *xefitq_, l,
+                                        lp + ".mlp.experts", E, H, I_moe,
+                                        sp_moe ? 0 : tp_rank_, sp_moe ? 1 : tp_size_, ep_rank_, ep_size_,
+                                        &kroq_moe_pipe);
+            if (!xefitq_->moe_all_resident) use_graph_replay_ = false;
+            const int E_loc = (int)xefitq_->moe_local_experts[(size_t)l];
+            const int I_loc = (int)xefitq_->moe_inter_local[(size_t)l];
+            lw.moe_layer = l;
+            lw.exp_gate_up = {};
+            lw.exp_gate_up.bits = 0;
+            lw.exp_gate_up.E = E_loc;
+            lw.exp_gate_up.K = H;
+            lw.exp_gate_up.N = 2 * I_loc;
+            lw.exp_down = {};
+            lw.exp_down.bits = 0;
+            lw.exp_down.E = E_loc;
+            lw.exp_down.K = I_loc;
+            lw.exp_down.N = H;
         } else if (is_exl3_ && st.has(lp + ".mlp.experts.0.gate_proj.trellis")) {
             if (moe_opt_.enabled) {
                 lw.exp_gate_up = peek_exl3_moe_for_cache(st, exl3_cfg, lp, "gate_proj", E, H, I_moe);
@@ -4805,9 +7407,11 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 lw.exp_exl3_up.is_exl3 = true; lw.exp_exl3_up.E = E; lw.exp_exl3_up.K = H;
                 lw.exp_down.is_exl3    = true; lw.exp_down.E    = E; lw.exp_down.N    = H;
             } else {
-                lw.exp_gate_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "gate_proj", E, H, I_moe, tp_rank_, tp_size_, true, l, &exl3_moe_pipe);
-                lw.exp_exl3_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "up_proj",   E, H, I_moe, tp_rank_, tp_size_, true, l, &exl3_moe_pipe);
-                lw.exp_down    = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "down_proj", E, I_moe, H, tp_rank_, tp_size_, false, l, &exl3_moe_pipe);
+                const int m_r = sp_moe ? 0 : tp_rank_;
+                const int m_s = sp_moe ? 1 : tp_size_;
+                lw.exp_gate_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "gate_proj", E, H, I_moe, m_r, m_s, true, l, &exl3_moe_pipe);
+                lw.exp_exl3_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "up_proj",   E, H, I_moe, m_r, m_s, true, l, &exl3_moe_pipe);
+                lw.exp_down    = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "down_proj", E, I_moe, H, m_r, m_s, false, l, &exl3_moe_pipe);
             }
         } else if (moe_opt_.enabled) {
             lw.exp_gate_up = peek_q4_moe_for_cache(st, lp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe);
@@ -4822,12 +7426,18 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
     }
     exl3_moe_pipe.drain();
+    kroq_moe_pipe.drain();
     if (prof_load) {
         std::fprintf(stderr, "[load-prof] rank=%d layers=[%d,%d) total=%.1fms | pref=%.1fms hc=%.1fms attn+ple=%.1fms router=%.1fms sh=%.1fms | moe_meta=%.1fms moe_repack=%.1fms moe_wait=%.1fms moe_h2d_submit=%.1fms\n",
                      tp_rank_, layer_begin_, layer_end_,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl_layers0).count(),
                      prof_pref_ms, prof_hc_ms, prof_attn_ms, prof_router_ms, prof_sh_ms,
                      exl3_moe_pipe.meta_ms, exl3_moe_pipe.repack_ms, exl3_moe_pipe.wait_ms, exl3_moe_pipe.h2d_ms);
+        if (kroq_moe_pipe.layers_loaded > 0) {
+            std::fprintf(stderr, "[load-prof] kroq-moe layers=%d meta=%.1fms alloc=%.1fms io+repack=%.1fms wait=%.1fms h2d_submit=%.1fms\n",
+                         kroq_moe_pipe.layers_loaded, kroq_moe_pipe.meta_ms, kroq_moe_pipe.alloc_ms,
+                         kroq_moe_pipe.io_repack_ms, kroq_moe_pipe.wait_ms, kroq_moe_pipe.h2d_ms);
+        }
     }
     if (exl3_stream_experts && tp_rank_ == 0 && layer_begin_ < layer_end_) {
         exl3_prefetch.join();
@@ -5065,7 +7675,62 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (E > 0) {
             mtp_layer_.router_w    = upload_fused_bf16_rows(l0_, mst, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1, &weight_stream);
             mtp_layer_.sh_gate_w   = mtp_layer_.router_w; // shared-expert gate is fused as row E
-            if (is_exl3_ && mtp_src == &st && mst.has(mp + ".mlp.experts.0.gate_proj.trellis")) {
+            if (is_xefitq() && XeFitqV4Linear::has_layer(mst, mp + ".mlp.experts.0.gate_proj")) {
+                const int mtp_slot = cfg_.num_layers;
+                if ((int)xefitq_->moe_slabs.size() <= mtp_slot) {
+                    const size_t n = (size_t)mtp_slot + 1u;
+                    xefitq_->moe_slabs.resize(n);
+                    xefitq_->moe_meta.resize(n);
+                    xefitq_->moe_row_regions.resize(n, 0u);
+                    xefitq_->moe_host_payloads.resize(n);
+                    xefitq_->moe_final.resize(n);
+                    xefitq_->moe_h_suh_bf16.resize(n);
+                    xefitq_->moe_h_svh.resize(n);
+                    xefitq_->moe_suh_stride.resize(n, 0u);
+                    xefitq_->moe_svh_stride.resize(n, 0u);
+                    xefitq_->moe_inter_begin.resize(n, 0u);
+                    xefitq_->moe_inter_local.resize(n, 0u);
+                    xefitq_->moe_local_experts.resize(n, 0u);
+                    xefitq_->moe_d_payloads.resize(n, nullptr);
+                    xefitq_->moe_d_payload_bytes.resize(n, 0);
+                    xefitq_->moe_d_suh_bf16.resize(n, nullptr);
+                    xefitq_->moe_d_suh_bytes.resize(n, 0);
+                    xefitq_->moe_d_svh.resize(n, nullptr);
+                    xefitq_->moe_d_svh_bytes.resize(n, 0);
+                    xefitq_->moe_d_dev_meta.resize(n, nullptr);
+                    xefitq_->moe_d_dev_meta_bytes.resize(n, 0);
+                    xefitq_->moe_layer_all_k4.resize(n, 0u);
+                    xefitq_->moe_layer_all_k3.resize(n, 0u);
+                    xefitq_->moe_layer_all_b16.resize(n, 0u);
+                    xefitq_->moe_layer_all_share_gu.resize(n, 0u);
+                    xefitq_->moe_layer_all_hout_h128.resize(n, 0u);
+                }
+                qwen4_init_xefitq_moe_slab_slot(
+                    mst, xefitq_->moe_slabs[(size_t)mtp_slot], xefitq_->moe_meta[(size_t)mtp_slot],
+                    xefitq_->moe_row_regions[(size_t)mtp_slot],
+                    xefitq_->moe_inter_begin[(size_t)mtp_slot],
+                    xefitq_->moe_inter_local[(size_t)mtp_slot],
+                    xefitq_->moe_local_experts[(size_t)mtp_slot],
+                    mp + ".mlp.experts", E, H, I_moe,
+                    tp_rank_, tp_size_, ep_rank_, ep_size_);
+                qwen4_load_xefitq_moe_layer(l0_, mst, *xefitq_, mtp_slot,
+                                            mp + ".mlp.experts", E, H, I_moe,
+                                            tp_rank_, tp_size_, ep_rank_, ep_size_);
+                if (!xefitq_->moe_all_resident) use_graph_replay_ = false;
+                const int E_loc = (int)xefitq_->moe_local_experts[(size_t)mtp_slot];
+                const int I_loc = (int)xefitq_->moe_inter_local[(size_t)mtp_slot];
+                mtp_layer_.moe_layer = mtp_slot;
+                mtp_layer_.exp_gate_up = {};
+                mtp_layer_.exp_gate_up.bits = 0;
+                mtp_layer_.exp_gate_up.E = E_loc;
+                mtp_layer_.exp_gate_up.K = H;
+                mtp_layer_.exp_gate_up.N = 2 * I_loc;
+                mtp_layer_.exp_down = {};
+                mtp_layer_.exp_down.bits = 0;
+                mtp_layer_.exp_down.E = E_loc;
+                mtp_layer_.exp_down.K = I_loc;
+                mtp_layer_.exp_down.N = H;
+            } else if (is_exl3_ && mtp_src == &st && mst.has(mp + ".mlp.experts.0.gate_proj.trellis")) {
                 if (ep_active()) {
                     mtp_layer_.exp_gate_up = load_exl3_moe_proj_ep(l0_, mst, exl3_cfg, mp, "gate_proj", E, H, I_moe, ep_rank_, ep_size_);
                     mtp_layer_.exp_exl3_up = load_exl3_moe_proj_ep(l0_, mst, exl3_cfg, mp, "up_proj",   E, H, I_moe, ep_rank_, ep_size_);
@@ -5226,6 +7891,15 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         l0_.memset_zero(d_tp_flags_, (size_t)tp_lay.device_flag_words * sizeof(uint32_t));
         l0_.memset_zero(d_tp_epoch_, kTpEpochBytes);
         std::memset(d_tp_err_, 0, 64);
+        if (Q4TpSpMoeState* sp_st = q4_tp_sp_moe_get(this)) {
+            const size_t zero_sh_bytes = (size_t)max_decode_batch_ * (size_t)H * sizeof(uint16_t);
+            const size_t sp_rows_max = (size_t)((M + tp_size_ - 1) / tp_size_);
+            const size_t sp_bytes = sp_rows_max * (size_t)H * sizeof(uint16_t);
+            sp_st->d_zero_sh_out = l0_.alloc_device(zero_sh_bytes, 64);
+            sp_st->d_sp_moe_x    = l0_.alloc_device(sp_bytes, 64);
+            sp_st->d_sp_moe_y    = l0_.alloc_device(sp_bytes, 64);
+            l0_.memset_zero(sp_st->d_zero_sh_out, zero_sh_bytes);
+        }
     }
     if (ep_active()) {
         if (!ep_peer_) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 alloc without peer coordinator");
@@ -5367,8 +8041,9 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_qsa.add(&d_gate_,     (size_t)M * qsa_q_dim * 2);
     ph_qsa.add(&d_attn_out_, (size_t)M * qsa_q_dim * 2);
 
-    // Mid_o sized to cover max(8*16*128, M*16*1) * 256 * 4 = 16 MiB!
-    mid_slots_ = std::max((size_t)max_decode_batch_ * cfg_.num_heads * max_splits_, (size_t)M * cfg_.num_heads);
+    // Mid_o sized to cover max(max(16, max_decode_batch) * Hq * max_splits, M * Hq) slots.
+    mid_slots_ = std::max((size_t)std::max(max_decode_batch_, kQ4ExactVerifyRows) * cfg_.num_heads * max_splits_,
+                          (size_t)M * cfg_.num_heads);
     d_mid_o_       = l0_.alloc_device(mid_slots_ * cfg_.head_dim * sizeof(float), 64);
     d_mid_ml_      = l0_.alloc_device(mid_slots_ * 2 * sizeof(float), 64);
 
@@ -7288,6 +9963,12 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
         if (lin.is_exl3) {
             bytes = exl3_parts_bytes(lin.exl3_parts);
             name += ".exl3";
+        } else if (lin.bits == 0 && !lin.is_exl3 && xefitq_ && xefitq_->active && lin.q_pack != nullptr) {
+            auto it = xefitq_->linears.find(lin.q_pack);
+            if (it != xefitq_->linears.end()) {
+                for (const auto& p : it->second) bytes += p.lin->payload_bytes;
+            }
+            name += ".xefitq";
         } else if (q4_is_i8_tier(lin)) {
             const bool had = lin.had_block != 0;
             bytes = size_t(lin.N) * (size_t(lin.K) + sizeof(float) * (had ? 1 : lin.K / 128)) +
@@ -7302,6 +9983,9 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
     auto body = [&]() {
     if (lin.is_exl3) {
         launch_exl3_linear(lin, x, out, M, exact_m1, /*a_f16_ready=*/(x_prerot != nullptr && x_prerot == d_exl3_a_f16_));
+        return;
+    }
+    if (launch_xefitq_linear(lin, x, out, M)) {
         return;
     }
     if (M > sx_rows_) {
@@ -7645,6 +10329,45 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
     const bool use_dec = (M <= kMaxSingleVerifyM || exact_m1);
     const bool multi_part = (lin.exl3_parts.size() > 1);
     const int apply_h128 = 1;
+    static const bool no_b10_ha = env_flag_on("XE_EXL3_NO_B10_HA");
+    if (use_dec && !a_f16_ready && !no_b10_ha) {
+        const size_t np = lin.exl3_parts.size();
+        const int b0 = lin.exl3_parts[0].bits2;
+        if (b0 == 10 || b0 == 12) {
+            auto try_ha = [&](const Q4Exl3Part& a, const Q4Exl3Part* b, void* out_b,
+                              const Q4Exl3Part* c, void* out_c, bool cat_out) -> bool {
+                if (b0 == 10) {
+                    return exl3_b10_ha_launch(l0_, exl3_sk_, a, b, x,
+                                              d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
+                                              out, out_b, M, apply_h128, c, out_c, 0, cat_out);
+                }
+                return exl3_b12_ha_launch(l0_, exl3_sk_, a, b, x,
+                                          d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
+                                          out, out_b, M, apply_h128, c, out_c, 0, cat_out);
+            };
+            if (np == 3 &&
+                lin.exl3_parts[1].bits2 == b0 && lin.exl3_parts[2].bits2 == b0 &&
+                lin.exl3_parts[0].col_offset == 0 &&
+                lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+                lin.exl3_parts[2].col_offset == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+                lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N + lin.exl3_parts[2].N &&
+                try_ha(lin.exl3_parts[0], &lin.exl3_parts[1],
+                       static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                       &lin.exl3_parts[2],
+                       static_cast<uint16_t*>(out) + lin.exl3_parts[0].N + lin.exl3_parts[1].N,
+                       /*cat_out=*/true)) return;
+            if (np == 2 &&
+                lin.exl3_parts[1].bits2 == b0 &&
+                lin.exl3_parts[0].col_offset == 0 &&
+                lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+                lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+                try_ha(lin.exl3_parts[0], &lin.exl3_parts[1],
+                       static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                       nullptr, nullptr, /*cat_out=*/true)) return;
+            if (np == 1 &&
+                try_ha(lin.exl3_parts[0], nullptr, nullptr, nullptr, nullptr, /*cat_out=*/false)) return;
+        }
+    }
     if (M == 1 && lin.exl3_parts.size() == 2 &&
         exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
     if (use_dec && lin.exl3_parts.size() == 3 &&
@@ -7806,22 +10529,33 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     const bool use_dec = (M <= std::max(kMaxSingleVerifyM, step_decode_rows_) || exact_m1);
 
     if (use_dec) {
+        const Q4TpSpMoeState* sp_st = (M == 1 && !ep_active() && !moe_cpu_cold_active_ &&
+                                       (ids_override == nullptr || ids_override == d_topk_ids_))
+                                          ? q4_tp_sp_moe_get(this) : nullptr;
+        const bool sp_m1 = (sp_st != nullptr && sp_st->slot_shard_m1);
+        const int k_dec = sp_m1 ? (cfg_.top_k / tp_size_) : cfg_.top_k;
+        const int k_off = sp_m1 ? (tp_rank_ * k_dec) : 0;
+        const int P_dec = sp_m1 ? k_dec : P;
+        const void* ids_dec = sp_m1 ? static_cast<const void*>(static_cast<const int*>(d_topk_ids_) + k_off) : ids_p;
+        const void* w_dec = static_cast<const void*>(static_cast<const float*>(d_topk_w_) + k_off);
+        void* sh_out_dec = (sp_m1 && tp_rank_ > 0) ? sp_st->d_zero_sh_out : d_sh_out_;
+        void* up_buf_dec = static_cast<uint16_t*>(d_exp_gu_) + (size_t)P_dec * (size_t)I;
         void* null_perm = nullptr;
         const bool use_grp = grp_ready && M >= 2 && (M <= kMaxSingleVerifyM || grp_mode == 2) && grp_stride > 0;
         void* grp_ptr = use_grp ? d_moe_grp_ : nullptr;
-        const uint32_t gz = use_grp ? (uint32_t)std::min(P, grp_stride) : (uint32_t)P;
+        const uint32_t gz = use_grp ? (uint32_t)std::min(P_dec, grp_stride) : (uint32_t)P_dec;
         const int gs_arg  = use_grp ? grp_stride : 0;
         const int is_m16  = use_grp ? grp_mode : 0;
         const bool fuse_gu = (sg_slot == su_slot && eg.K == eu.K && eg.N == eu.N &&
-                              (size_t)2 * (size_t)P * (size_t)eg.K <= exl3_a_f16_elems_);
+                              (size_t)2 * (size_t)P_dec * (size_t)eg.K <= exl3_a_f16_elems_);
 
         const size_t gu_begin = l0_.ts_cursor_;
         if (fuse_gu) {
             void* a_gate = d_exl3_a_f16_;
-            void* a_up   = static_cast<uint16_t*>(d_exl3_a_f16_) + (size_t)P * (size_t)eg.K;
+            void* a_up   = static_cast<uint16_t*>(d_exl3_a_f16_) + (size_t)P_dec * (size_t)eg.K;
             // Fused Gate+Up input Hadamard (reads X once!) + single-launch dual Gate+Up grouped decode
-            l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
-                       x, eg.suh, eu.suh, ids_p, null_perm, a_gate, a_up, P, eg.K, E, cfg_.top_k);
+            l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(eg.K / 128), (uint32_t)P_dec, 1u, 16u, 1u, 1u,
+                       x, eg.suh, eu.suh, ids_dec, null_perm, a_gate, a_up, P_dec, eg.K, E, k_dec);
             // 2-K-slice b6 kernel (Local=256) cuts tail-wave & barrier overhead on n_blk=20 gate_up (e.g. 180B H=2560, I=640|384|256).
             // Strictly M-invariant across M=1..16 (ndiff=0). Rollback: XE_NO_EXL3_MOE_NK2=1.
             const bool use_nk2_gu = use_exl3_moe_nk2_ && eg.exl3_bits2 == 6 && eg.K == 2560 &&
@@ -7830,31 +10564,31 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
             l0_.launch(use_nk2_gu ? k_exl3_moe_dec_nk2_b6_ : k_exl3_moe_dec_[(size_t)sg_slot],
                        (uint32_t)((eg.N + 127) / 128), 2u, gz, use_nk2_gu ? 256u : 512u, 1u, 1u,
                        a_gate, eg.q_pack, eg.svh, gate_buf,
-                       a_up,   eu.q_pack, eu.svh, up_buf,
-                       ids_p, grp_ptr, P, eg.N, eg.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
+                       a_up,   eu.q_pack, eu.svh, up_buf_dec,
+                       ids_dec, grp_ptr, P_dec, eg.N, eg.K, E, k_dec, gs_arg, is_m16, apply_h128);
         } else {
             // Gate
-            launch_exl3_moe_input_f16(x, eg.suh, ids_p, null_perm, d_exl3_a_f16_,
-                                      P, eg.K, E, cfg_.top_k);
+            launch_exl3_moe_input_f16(x, eg.suh, ids_dec, null_perm, d_exl3_a_f16_,
+                                      P_dec, eg.K, E, k_dec);
             l0_.launch(k_exl3_moe_dec_[(size_t)sg_slot], (uint32_t)((eg.N + 127) / 128), 1u, gz, 512u, 1u, 1u,
                        d_exl3_a_f16_, eg.q_pack, eg.svh, gate_buf,
                        d_exl3_a_f16_, eg.q_pack, eg.svh, gate_buf,
-                       ids_p, grp_ptr, P, eg.N, eg.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
+                       ids_dec, grp_ptr, P_dec, eg.N, eg.K, E, k_dec, gs_arg, is_m16, apply_h128);
             // Up
-            launch_exl3_moe_input_f16(x, eu.suh, ids_p, null_perm, d_exl3_a_f16_,
-                                      P, eu.K, E, cfg_.top_k);
+            launch_exl3_moe_input_f16(x, eu.suh, ids_dec, null_perm, d_exl3_a_f16_,
+                                      P_dec, eu.K, E, k_dec);
             l0_.launch(k_exl3_moe_dec_[(size_t)su_slot], (uint32_t)((eu.N + 127) / 128), 1u, gz, 512u, 1u, 1u,
-                       d_exl3_a_f16_, eu.q_pack, eu.svh, up_buf,
-                       d_exl3_a_f16_, eu.q_pack, eu.svh, up_buf,
-                       ids_p, grp_ptr, P, eu.N, eu.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
+                       d_exl3_a_f16_, eu.q_pack, eu.svh, up_buf_dec,
+                       d_exl3_a_f16_, eu.q_pack, eu.svh, up_buf_dec,
+                       ids_dec, grp_ptr, P_dec, eu.N, eu.K, E, k_dec, gs_arg, is_m16, apply_h128);
         }
         const size_t down_begin = l0_.ts_cursor_;
         // Fused SwiGLU + down suh + H128 -> FP16
-        l0_.launch(k_exl3_moe_silu_f16_, (uint32_t)(I / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
-                   gate_buf, up_buf, ed.suh, ids_p, null_perm, d_exl3_a_f16_, P, I, E);
+        l0_.launch(k_exl3_moe_silu_f16_, (uint32_t)(I / 128), (uint32_t)P_dec, 1u, 16u, 1u, 1u,
+                   gate_buf, up_buf_dec, ed.suh, ids_dec, null_perm, d_exl3_a_f16_, P_dec, I, E);
         // When XE_MOE_CPU_COLD offloaded pairs (slot_id == -1) under grouped dispatch, zero d_exp_out_ so skipped pairs read 0.
         if (moe_cpu_cold_active_ && use_grp) {
-            l0_.memset_zero(d_exp_out_, (size_t)P * (size_t)H * sizeof(uint16_t));
+            l0_.memset_zero(d_exp_out_, (size_t)P_dec * (size_t)H * sizeof(uint16_t));
         }
         // Down (grouped across unique experts when M >= 2).
         // Use 1-K-slice kernel (Local=128) for n_blk in {2..7} (e.g. Flash-Next I_moe=640 or TP=2 384/256)
@@ -7866,16 +10600,16 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
             l0_.launch(k_exl3_moe_dec_nk1_[(size_t)sd_slot], (uint32_t)((ed.N + 127) / 128), 1u, gz, 128u, 1u, 1u,
                        d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
                        d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
-                       ids_p, grp_ptr, P, ed.N, ed.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
+                       ids_dec, grp_ptr, P_dec, ed.N, ed.K, E, k_dec, gs_arg, is_m16, apply_h128);
         } else {
             l0_.launch(k_exl3_moe_dec_[(size_t)sd_slot], (uint32_t)((ed.N + 127) / 128), 1u, gz, 512u, 1u, 1u,
                        d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
                        d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
-                       ids_p, grp_ptr, P, ed.N, ed.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
+                       ids_dec, grp_ptr, P_dec, ed.N, ed.K, E, k_dec, gs_arg, is_m16, apply_h128);
         }
         // Only one row has a known unique expert count without a device readback.
         if (M == 1 && l0_.ts_mbu_active() && !moe_cpu_cold_active_) {
-            const auto payload = [P](const Q4MoE& e) { return P * exl3_weight_bytes(e.K, e.N, e.exl3_bits2); };
+            const auto payload = [P_dec](const Q4MoE& e) { return P_dec * exl3_weight_bytes(e.K, e.N, e.exl3_bits2); };
             const auto prefix = q4_ts_layer(layers_, lw) + ".moe.";
             l0_.ts_mbu_.push_back({gu_begin, down_begin, prefix + "gate_up", payload(eg) + payload(eu)});
             l0_.ts_mbu_.push_back({down_begin, l0_.ts_cursor_, prefix + "down", payload(ed)});
@@ -7893,17 +10627,17 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                 return;
             }
         }
-        if (skip_moe_red_out != nullptr && !ep_active() && cfg_.top_k == 10 && M == 1 && (H & 127) == 0 &&
+        if (skip_moe_red_out != nullptr && !ep_active() && !sp_m1 && cfg_.top_k == 10 && M == 1 && (H & 127) == 0 &&
             !moe_cpu_cold_active_) {
             *skip_moe_red_out = true;
             return;
         }
         if ((H & 7) == 0 && k_moe_red_sh_ != nullptr) {
             l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
-                       d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+                       d_exp_out_, w_dec, sh_out_dec, d_sh_gate_, out, H, k_dec);
         } else {
             l0_.launch(k_exl3_moe_red_, (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
-                       d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, M, H, cfg_.top_k);
+                       d_exp_out_, w_dec, sh_out_dec, d_sh_gate_, out, M, H, k_dec);
         }
         if (moe_cpu_cold_active_) moe_cpu_cold_finish(out, M, H);
         return;
@@ -7952,6 +10686,7 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
         layer_idx = (int)(&lw - layers_.data());
     }
     const bool force_layer_fp16 = (layer_idx >= 0 && layer_idx < 64 && ((fp16_layer_mask >> (unsigned)layer_idx) & 1ull) != 0);
+
 
     ze_kernel_handle_t k_g_fast     = k_exl3_moe_pre_raw_t256_[(size_t)sg_slot];
     ze_kernel_handle_t k_u_fast     = k_exl3_moe_pre_raw_t256_silu_[(size_t)su_slot];
@@ -8382,7 +11117,8 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
         }
         return all_rot ? rot_out : nullptr;
     }
-    const bool m16_sp = exact_m1 && M > 8 && M <= kMaxSingleVerifyM && hc_m16_single_pass_ok(hc);
+    static const bool no_hc_batch_m16 = env_flag_on("XE_HC_NO_BATCH_M16");
+    const bool m16_sp = (exact_m1 || !no_hc_batch_m16) && M > 8 && M <= kMaxSingleVerifyM && hc_m16_single_pass_ok(hc);
     if (exact_m1 && M > 8 && M <= kMaxSingleVerifyM && !ar_in && !m16_sp) {
         // Fallback when M=9..16 single-pass HC is disabled (XE_NO_M16_SINGLE_PASS=1) or ineligible:
         // two <=8-row slices keep M=9..16 single-slot verify 0-ULP bit-exact with M=1 decode HC.
@@ -8663,12 +11399,31 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 const char* v = std::getenv("XE_HC_PRE_M_SUB");
                 return v ? std::max(64, std::atoi(v) & ~63) : 0;
             }();
-            static const bool no_hc_g32_fast = env_flag_on("XE_HC_G32_NO_FAST");
-            static const bool want_hc_g32_a8 = env_flag_on("XE_HC_G32_A8");
+            static const bool no_hc_g32_fast  = env_flag_on("XE_HC_G32_NO_FAST");
+            static const bool want_hc_g32_a8  = env_flag_on("XE_HC_G32_A8");
+            static const bool no_hc_w10b_i8hn = env_flag_on("XE_NO_HC_W10B_I8HN");
+            // Measured on 1x B70 pp4188: qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256 (37 KiB SLM)
+            // regressed EXL3 350.48 -> 380.95 ms (+30.5 ms) and KroQ 437.72 -> 470.70 ms (+33 ms).
+            // Keep opt-in via XE_HC_COMB_DOWN_FUSE=1.
+            static const bool want_hc_comb_down = env_flag_on("XE_HC_COMB_DOWN_FUSE");
+            const Q4W10bKernels w10b_hc = q4_get_w10b_kernels(this);
             const bool allow_g32_a8 = want_hc_g32_a8 || (hc.down_proj.N == 320);
             const bool g32_a8_sub = g32_hc && !no_hc_g32_fast && allow_g32_a8 &&
                                     (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 || use_hc_w8a8_pre_);
-            const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env : ((w8a8 || g32_a8_sub) ? 512 : 1024);
+            const bool g32_i8hn_sub = g32_hc && !no_hc_g32_fast && !no_hc_w10b_i8hn &&
+                                      (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 || use_hc_w8a8_pre_) &&
+                                      H <= 4096 && (H & 127) == 0 && (int)hc_thr == H / 8 &&
+                                      (hc.down_proj.K & 255) == 0 && (cfg_.hc_lowrank & 63) == 0 &&
+                                      w10b_hc.k_hc_comb_norm_i8only != nullptr &&
+                                      w10b_hc.k_hc_up_w8g32_a8_i8hn_m64 != nullptr &&
+                                      ((hc.down_proj.N == 256 && k_hc_down_w8g32_a8_pre_m32_n256_ != nullptr) ||
+                                       (hc.down_proj.N == 320 && k_hc_down_w8g32_a8_pre_m32_n320_ != nullptr));
+            const bool g32_comb_down_sub = g32_i8hn_sub && want_hc_comb_down &&
+                                           H == 2048 && hc.down_proj.N == 256 && hc.down_proj.K == 4 * H &&
+                                           w10b_hc.k_hc_comb_norm_down_m16_n256 != nullptr;
+            const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env
+                                                    : (g32_comb_down_sub ? 512
+                                                       : (g32_i8hn_sub ? 2048 : ((w8a8 || g32_a8_sub) ? 512 : 1024)));
             const int m_sub = (M > hc_m_sub) ? hc_m_sub : M;
             const bool w8a8_fused = w8a8 && (k_hc_comb_norm_actq8_inj_ != nullptr) && H <= 4096 && (H & 127) == 0 && (int)hc_thr == H / 8;
             if (w8a8 && ((!w8a8_fused && k_hc_norm_q8_pre_ == nullptr) || k_hc_down_w8a8_pre_ == nullptr || k_hc_up_w8a8_pre_ == nullptr)) {
@@ -8691,6 +11446,37 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                     static const bool no_hc_m32_n256 = env_flag_on("XE_HC_NO_M32_N256");
                     static const bool no_hc_m32_n320 = env_flag_on("XE_HC_NO_M32_N320");
                     static const bool no_hc_pre_opt  = env_flag_on("XE_NO_HC_PREFILL_OPT");
+                    static const bool no_hc_down_m16 = env_flag_on("XE_NO_HC_DOWN_M16");
+                    if (g32_i8hn_sub && ms > hc_s16_max_m_g32) {
+                        if (g32_comb_down_sub) {
+                            l0_.launch(w10b_hc.k_hc_comb_norm_down_m16_n256, 1u, (uint32_t)((ms + 15) / 16), 1, 512, 1, 1,
+                                       hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
+                                       d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                       d_hc_lr_i8_, d_hc_lr_sx_, io_s,
+                                       ms, H, hc.down_proj.N, hp, hi, cfg_.rms_norm_eps);
+                        } else {
+                            l0_.launch(w10b_hc.k_hc_comb_norm_i8only, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
+                                       hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
+                                       d_hc_norm_i8_, d_hc_norm_sx_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
+                            if (hc.down_proj.N == 256) {
+                                const bool use_m16 = !no_hc_down_m16 && ms <= 512 && w10b_hc.k_hc_down_w8g32_a8_m16_n256 != nullptr;
+                                l0_.launch(use_m16 ? w10b_hc.k_hc_down_w8g32_a8_m16_n256 : k_hc_down_w8g32_a8_pre_m32_n256_,
+                                           1u, (uint32_t)(use_m16 ? ((ms + 15) / 16) : ((ms + 31) / 32)), 1, 512, 1, 1,
+                                           d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                           d_hc_partial_inj_, d_hc_lr_i8_, d_hc_lr_sx_, io_s,
+                                           ms, hc.down_proj.N, hc.down_proj.K, hi);
+                            } else {
+                                l0_.launch(k_hc_down_w8g32_a8_pre_m32_n320_, 1u, (uint32_t)((ms + 31) / 32), 1, 320, 1, 1,
+                                           d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                           d_hc_partial_inj_, d_hc_lr_i8_, d_hc_lr_sx_, io_s,
+                                           ms, hc.down_proj.N, hc.down_proj.K, hi);
+                            }
+                        }
+                        l0_.launch(w10b_hc.k_hc_up_w8g32_a8_i8hn_m64, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 63) / 64), 1, 256, 1, 1,
+                                   d_hc_lr_i8_, d_hc_lr_sx_, hc.up_proj.q_pack, hc.up_proj.s_g32,
+                                   d_hc_norm_i8_, d_hc_norm_sx_, mo_s, ms, H, cfg_.hc_lowrank);
+                        continue;
+                    }
                     const bool g32_a8_want =
                         allow_g32_a8 && !no_hc_g32_fast && ms > hc_s16_max_m_g32 &&
                         (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 || use_hc_w8a8_pre_) &&
@@ -8970,16 +11756,73 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     const bool fuse_out_actq8 = fuse_out_i8_actq || fuse_out_w4_actq;
     ze_kernel_handle_t k_gdn_out_actq = fuse_out_i8_actq ? k_gdn_norm_had_actq8_ : k_gdn_norm_sig_fwht128_actq_;
     void* gsigns = fuse_out_actq8 ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
+    int kroq_gdn_col_off = 0;
+    int kroq_gdn_g128_col_off = 0;
+    static const bool no_kroq_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
+    const XeFitqV4Linear* kroq_gdn_g128_w = (!has_gdn_out_lora && !fuse_out_actq8 &&
+                                             cfg_.gdn_v_head_dim == 128 &&
+                                             (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
+                                             xefitq_ && xefitq_->kernels.k_gdn_norm_sig_actq_g128 != nullptr)
+        ? qwen4_xefitq_single_prefill_linear_g128(xefitq_.get(), lw.gdn_out_proj, M, Hv * 128, &kroq_gdn_g128_col_off)
+        : nullptr;
+    const bool fuse_out_kroq_g128 = (kroq_gdn_g128_w != nullptr);
+    const XeFitqV4Linear* kroq_gdn_w = (!fuse_out_kroq_g128 && !has_gdn_out_lora && !fuse_out_actq8 && !no_kroq_fused_actq &&
+                                        cfg_.gdn_v_head_dim == 128 &&
+                                        (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
+                                        xefitq_ && xefitq_->kernels.k_moe_gdn_norm_sig_actq != nullptr)
+        ? qwen4_xefitq_single_prefill_linear(xefitq_.get(), lw.gdn_out_proj, M, Hv * 128, &kroq_gdn_col_off)
+        : nullptr;
+    const bool fuse_out_kroq_actq = (kroq_gdn_w != nullptr);
+
+    // Fused GDN RMSNorm + sigmoid gate + EXL3 H128 + per-row INT8 quant (runs once per GDN layer outside the
+    // sub-chunk loop: avoids +450 launches / L2 thrashing of d_wy_* while eliminating d_gdn_y_ DRAM round-trip
+    // and 30 exl3_input_had128_actq_row launches, 0-ULP bit-exact).
+    static const bool no_gdn_exl3_actq = env_flag_on("XE_NO_GDN_EXL3_ACTQ");
+    static const bool dense_auto_i8    = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
+    const bool fuse_out_exl3_actq = (!has_gdn_out_lora && !fuse_out_actq8 && !no_gdn_exl3_actq &&
+                                     lw.gdn_out_proj.is_exl3 && lw.gdn_out_proj.exl3_parts.size() == 1 &&
+                                     cfg_.gdn_v_head_dim == 128 && Hv <= 32 &&
+                                     (Hv * 128) == lw.gdn_out_proj.K && M > kMaxSingleVerifyM &&
+                                     exl3_loaded_ && exl3_sk_.prefill.ready() && exl3_sk_.prefill.row_i8_enabled &&
+                                     exl3_sk_.prefill.prep_gdn_i8_row != nullptr &&
+                                     d_xi8_ != nullptr && d_exl3_sx_ != nullptr && d_exl3_xhat_ != nullptr &&
+                                     (size_t)M * (size_t)lw.gdn_out_proj.K <= d_xi8_bytes_ &&
+                                     exl3_dp_choose(exl3_prefill_dtype_, dense_auto_i8,
+                                                    lw.gdn_out_proj.exl3_parts[0].bits2, M,
+                                                    lw.gdn_out_proj.exl3_parts[0].N,
+                                                    lw.gdn_out_proj.exl3_parts[0].K) == Exl3DpPath::StripInt8);
 
     // Opt-in only: live B70 ablation showed the 3 bit-exact upgrades (WY recur v2 + MoE FGU v3 +
     // HC pre v2/v3) are both faster (+6.23% @ 4K, +2.05% @ 32K, +1.64% @ 128K) and ndiff=0,
     // whereas strided L2-norm inside conv_wy_prep_c64 adds minor rounding drift and slightly lower tok/s.
     static const bool enable_gdn_conv_wy_fuse = env_flag_on("XE_GDN_CONV_WY_FUSE") && !env_flag_on("XE_NO_GDN_CONV_WY_FUSE");
     static const bool no_wy_recur_v2          = env_flag_on("XE_NO_GDN_WY_RECUR_V2");
+    static const bool no_wy_recur_4v          = env_flag_on("XE_NO_GDN_WY_RECUR_4V");
+    static const bool no_gdn_conv_qkab_fuse   = env_flag_on("XE_NO_GDN_CONV_QKAB_FUSE");
+    static const bool no_gdn_norm_pipe        = env_flag_on("XE_NO_GDN_NORM_PIPE");
+    const Q4W10bKernels w10b_gdn = q4_get_w10b_kernels(this);
     const bool use_conv_wy_fuse = (enable_gdn_conv_wy_fuse && k_gdn_conv_wy_prep_ != nullptr &&
                                    cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128 &&
                                    Hk > 0 && Hv > 0 && (Hv % Hk) == 0 &&
                                    (in_stride & 31) == 0 && (c_qkv & 31) == 0);
+    const bool use_conv_qkab_fuse = (!use_conv_wy_fuse && !no_gdn_conv_qkab_fuse &&
+                                     w10b_gdn.k_gdn_conv_pre_qkab != nullptr &&
+                                     w10b_gdn.k_gdn_wy_prep_kbf16 != nullptr &&
+                                     cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128 &&
+                                     Hk > 0 && Hv > 0 && (Hv % Hk) == 0 && (Hv / Hk) <= 16 &&
+                                     (in_stride & 7) == 0);
+    const bool gdn_out_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
+    const bool gdn_out_uses_bf16_had =
+        (gdn_out_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
+        (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
+    const bool pipe_norm_bf16 = (!no_gdn_norm_pipe && !has_gdn_out_lora &&
+                                 !fuse_out_actq8 && !fuse_out_exl3_actq && !fuse_out_kroq_actq && !fuse_out_kroq_g128 &&
+                                 !gdn_out_uses_bf16_had && k_gdn_norm_sig_ != nullptr &&
+                                 cfg_.gdn_v_head_dim == 128);
+    ze_kernel_handle_t k_recur_4v = (gdn_state_dtype_ == GdnStateDtype::BF16)
+                                    ? w10b_gdn.k_gdn_wy_recur_bf16s_v2_4v
+                                    : w10b_gdn.k_gdn_wy_recur_v2_4v;
+    const bool use_recur_4v = !no_wy_recur_v2 && !no_wy_recur_4v && Hv >= 24 && k_recur_4v != nullptr;
     ze_kernel_handle_t k_recur = (!no_wy_recur_v2 && k_gdn_wy_recur_v2_ != nullptr)
                                  ? k_gdn_wy_recur_v2_ : k_gdn_wy_recur_;
 
@@ -8993,6 +11836,18 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                        lw.A_log, lw.dt_bias,
                        d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                        ms, Hk, Hv, n_chunks, in_stride, ab_stride, t0);
+        } else if (use_conv_qkab_fuse) {
+            l0_.launch(w10b_gdn.k_gdn_conv_pre_qkab,
+                       (uint32_t)((2 * Hk + Hv + 3) / 4), (uint32_t)((ms + 7) / 8), 1, 64, 1, 1,
+                       d_qkvz_, lw.conv1d_w, lw.conv_ring,
+                       static_cast<uint16_t*>(d_ab_) + (size_t)t0 * ab_stride,
+                       lw.A_log, lw.dt_bias,
+                       d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, positions,
+                       ms, Hk, Hv, in_stride, ab_stride, t0);
+            l0_.launch(w10b_gdn.k_gdn_wy_prep_kbf16, (uint32_t)n_chunks, (uint32_t)Hv, 1, 128, 1, 1,
+                       d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
+                       d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                       ms, Hk, Hv, n_chunks);
         } else {
             l0_.launch(k_gdn_conv_pre_, (uint32_t)((c_qkv + 1023) / 1024), (uint32_t)((ms + 15) / 16), 1, 128, 1, 1,
                        d_qkvz_, lw.conv1d_w, lw.conv_ring, d_qkv_conv_, positions,
@@ -9006,12 +11861,18 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                        d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                        ms, Hk, Hv, n_chunks);
         }
-        void* o_dst = fuse_out_actq8
+        void* o_dst = (fuse_out_actq8 || fuse_out_kroq_actq || fuse_out_kroq_g128 || pipe_norm_bf16)
             ? d_gdn_o_
             : static_cast<void*>(static_cast<uint16_t*>(d_gdn_o_) + (size_t)t0 * o_row);
-        l0_.launch(k_recur, 4u, (uint32_t)Hv, 1, 128, 1, 1,
-                   d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
-                   lw.S_state, o_dst, ms, Hv, n_chunks, commit_flag, write_out);
+        if (use_recur_4v) {
+            l0_.launch(k_recur_4v, 1u, (uint32_t)Hv, 1, 512, 1, 1,
+                       d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                       lw.S_state, o_dst, ms, Hv, n_chunks, commit_flag, write_out);
+        } else {
+            l0_.launch(k_recur, 4u, (uint32_t)Hv, 1, 128, 1, 1,
+                       d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
+                       lw.S_state, o_dst, ms, Hv, n_chunks, commit_flag, write_out);
+        }
         if (fuse_out_actq8) {
             l0_.launch(k_gdn_out_actq, (uint32_t)ms, 1, 1, 256, 1, 1,
                        d_gdn_o_, static_cast<uint16_t*>(d_qkvz_) + (size_t)t0 * in_stride,
@@ -9019,6 +11880,32 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                        static_cast<int8_t*>(d_xi8_) + (size_t)t0 * o_row,
                        static_cast<float*>(d_sx_) + t0,
                        z_off, in_stride, Hv, ms, cfg_.rms_norm_eps);
+        } else if (fuse_out_kroq_g128) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_gdn_g128_w, suh_mode);
+            xefitq_v4_launch_prefill_gdn_norm_sig_actq_g128(
+                l0_, xefitq_->kernels,
+                d_gdn_o_, static_cast<uint16_t*>(d_qkvz_) + (size_t)t0 * in_stride,
+                lw.gdn_norm_w, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx,
+                z_off, in_stride, Hv, ms, t0, M, cfg_.rms_norm_eps, suh_mode);
+        } else if (fuse_out_kroq_actq) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_gdn_w, suh_mode);
+            xefitq_v4_launch_moe_gdn_norm_sig_actq(
+                l0_, xefitq_->kernels,
+                d_gdn_o_, static_cast<uint16_t*>(d_qkvz_) + (size_t)t0 * in_stride,
+                lw.gdn_norm_w, suh_ptr,
+                static_cast<int8_t*>(xefitq_->d_a8) + (size_t)t0 * o_row,
+                static_cast<float*>(xefitq_->d_sx) + t0,
+                z_off, in_stride, Hv, ms, cfg_.rms_norm_eps,
+                suh_mode,
+                (kroq_gdn_w->h_in == XeFitqV4HMode::H128) ? 1 : 0);
+        } else if (pipe_norm_bf16) {
+            l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)ms, 1, 128, 1, 1,
+                       d_gdn_o_, static_cast<uint16_t*>(d_qkvz_) + (size_t)t0 * in_stride,
+                       lw.gdn_norm_w, static_cast<uint16_t*>(d_gdn_y_) + (size_t)t0 * o_row,
+                       z_off, in_stride, Hv, cfg_.rms_norm_eps);
         }
     }
     if (commit_flag) {
@@ -9027,6 +11914,32 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     }
     if (fuse_out_actq8) {
         launch_linear(lw.gdn_out_proj, d_gdn_y_, out_buf, M, fuse_out_i8_actq ? d_xi8_ : nullptr, false, d_xi8_, d_sx_);
+    } else if (fuse_out_exl3_actq) {
+        void* dst = out_buf ? out_buf : d_blk_out_;
+        const auto& part = lw.gdn_out_proj.exl3_parts[0];
+        l0_.launch(exl3_sk_.prefill.prep_gdn_i8_row, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                   d_gdn_o_, d_qkvz_, lw.gdn_norm_w, part.suh,
+                   d_xi8_, d_exl3_sx_, d_exl3_xhat_,
+                   z_off, in_stride, Hv, M, cfg_.rms_norm_eps);
+        const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        Exl3DpPart dpp{d_gdn_y_, part.suh, part.w_pack, part.svh, dst, M, part.N, part.K, part.bits2,
+                       lw.gdn_out_proj.N, part.col_offset};
+        dpp.prep_done = true;
+        dpp.row_prep_done = true;
+        exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, Exl3DpPath::StripInt8, dpp);
+    } else if (fuse_out_kroq_g128) {
+        xefitq_v4_launch_prefill_linear_g128(
+            l0_, xefitq_->kernels, *kroq_gdn_g128_w, xefitq_->d_a8, xefitq_->d_sx,
+            xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out_buf ? out_buf : d_blk_out_,
+            M, lw.gdn_out_proj.N, kroq_gdn_g128_col_off);
+    } else if (fuse_out_kroq_actq) {
+        xefitq_v4_launch_prefill_linear(
+            l0_, xefitq_->kernels, *kroq_gdn_w, xefitq_->d_a8, xefitq_->d_sx,
+            xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out_buf ? out_buf : d_blk_out_,
+            M, lw.gdn_out_proj.N, kroq_gdn_col_off, xefitq_->prefill_dtype,
+            /*is_gemma4_12b=*/false, xefitq_->engine.env, []() {});
+    } else if (pipe_norm_bf16) {
+        launch_linear(lw.gdn_out_proj, d_gdn_y_, out_buf ? out_buf : d_blk_out_, M, nullptr, false);
     } else {
         launch_gdn_output(lw, M, z_off, in_stride, Hv, true, out_buf);
     }
@@ -9135,8 +12048,29 @@ void Qwen4Engine::launch_lora_moe_out(const Q4LayerWeights& lw, void* out, int M
     launch_lora_apply(mo, out, out, M, cfg_.hidden_size, 0, lw.lora_scale);
 }
 
+namespace {
+// Scoped per-step QSA indexer stride and max compressed-group count overrides for sub-bucket
+// decode/verify graphs and eager/TS-profile steps.
+thread_local int g_q4_qsa_override_stride = 0;
+thread_local int g_q4_qsa_override_max_comp_g = -1;
+
+struct Q4QsaStepScope {
+    int prev_stride;
+    int prev_comp_g;
+    Q4QsaStepScope(int stride, int max_comp_g)
+        : prev_stride(g_q4_qsa_override_stride), prev_comp_g(g_q4_qsa_override_max_comp_g) {
+        g_q4_qsa_override_stride = stride;
+        g_q4_qsa_override_max_comp_g = max_comp_g;
+    }
+    ~Q4QsaStepScope() {
+        g_q4_qsa_override_stride = prev_stride;
+        g_q4_qsa_override_max_comp_g = prev_comp_g;
+    }
+};
+}  // namespace
+
 void Qwen4Engine::launch_qsa_topk512(void* scores, void* positions, void* sel, int rows, int score_stride) {
-    const int hist_groups = qwen4_qsa_topk_hist_groups(rows, score_stride);
+    const int hist_groups = qwen4_qsa_topk_hist_groups(rows, score_stride, g_q4_qsa_override_max_comp_g);
     if (hist_groups > 0) {
         l0_.launch(k_idx_topk_hist_, (uint32_t)hist_groups, (uint32_t)rows, 1, 256, 1, 1,
                    scores, positions, d_idx_topk_hist_, score_stride);
@@ -9275,6 +12209,30 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, pos, o, rows, Hq, Hkv, scale, sparse);
         }
     };
+    const Q4W10bKernels w10b_qsa = q4_get_w10b_kernels(this);
+    static const bool no_qsa_2d        = env_flag_on("XE_NO_QSA_2D");
+    static const bool no_qsa_sparse_2d = env_flag_on("XE_NO_QSA_SPARSE_2D");
+    const bool kv_is_plain_bf16 = !kv_asym() && !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
+    const bool want_qsa_2d_dense = !no_qsa_2d && !any_g12 && D == 256 && kv_is_plain_bf16 &&
+        w10b_qsa.k_qsa_xmx_pre_dense_2d != nullptr;
+    const bool want_qsa_2d_sparse = !no_qsa_sparse_2d && !any_g12 && D == 256 && kv_is_plain_bf16 &&
+        w10b_qsa.k_qsa_xmx_pre_sparse_2d != nullptr;
+    auto launch_qsa_2d_dense = [&](void* q, int* pos, void* o, int rows) {
+        const uint32_t t8 = (uint32_t)((rows + 7) / 8);
+        const uint32_t n_hb = (uint32_t)((gqa + 3) / 4);
+        const int hb0 = 0;
+        l0_.launch(w10b_qsa.k_qsa_xmx_pre_dense_2d, t8 * n_hb, (uint32_t)Hkv, 1, 128, 1, 1,
+                   q, lw.k_cache, lw.v_cache, pos, o, rows, Hq, Hkv, scale, hb0);
+    };
+    auto launch_qsa_2d_sparse = [&](void* q, int* pos, void* o, int rows) {
+        const uint32_t t8 = (uint32_t)((rows + 7) / 8);
+        for (int hb = 0; hb < gqa; hb += 8) {
+            l0_.launch(w10b_qsa.k_qsa_xmx_pre_sparse_2d, t8, (uint32_t)Hkv, 1, 256, 1, 1,
+                       q, lw.k_cache, lw.v_cache,
+                       d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_,
+                       pos, o, rows, Hq, Hkv, scale, hb);
+        }
+    };
 
     // 1. QKV+Gate projection + (1+w) QK-norm + partial RoPE + KV store
     if (kv_zc_enabled_ && zc_ && zc_->pool && &lw != &mtp_layer_) {
@@ -9384,7 +12342,9 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 }
             }
         } else if (sparse_m > 0) {
-            const int score_stride = chunk.score_stride > 0 ? chunk.score_stride : bucket_score_stride(bucket);
+            const int score_stride = chunk.score_stride > 0
+                                         ? chunk.score_stride
+                                         : (g_q4_qsa_override_stride > 0 ? g_q4_qsa_override_stride : bucket_score_stride(bucket));
             const int q_end = sparse_q_off + sparse_m;
             const int q_tile = qwen4_idx_q_tile(M, M > step_decode_rows_, score_stride);
             for (int q0 = sparse_q_off; q0 < q_end; q0 += q_tile) {
@@ -9578,7 +12538,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     } else if (m_dense > 0) {
         const uint32_t dense_tiles = (uint32_t)((m_dense + 7) / 8);
         if (any_g12) launch_xmx_g12(dense_tiles, d_q_, positions, d_attn_out_, m_dense, 0);
-        for (int hb = 0; hb < gqa && !any_g12; hb += 8) {
+        else if (want_qsa_2d_dense) launch_qsa_2d_dense(d_q_, positions, d_attn_out_, m_dense);
+        for (int hb = 0; hb < gqa && !any_g12 && !want_qsa_2d_dense; hb += 8) {
             if (kv_asym()) {
                 l0_.launch(k_qsa_xmx_pre_v2_asym_, dense_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
@@ -9612,7 +12573,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         } else if (M > step_decode_rows_) {
             int sp0 = 0;
             if (any_g12) launch_xmx_g12((uint32_t)((M + 7) / 8), d_q_, positions, d_attn_out_, M, sp0);
-            for (int hb = 0; hb < gqa && !any_g12; hb += 8) {
+            else if (want_qsa_2d_dense) launch_qsa_2d_dense(d_q_, positions, d_attn_out_, M);
+            for (int hb = 0; hb < gqa && !any_g12 && !want_qsa_2d_dense; hb += 8) {
                 if (kv_asym()) {
                     l0_.launch(k_qsa_xmx_pre_v2_asym_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
@@ -9688,7 +12650,9 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             }
         }
     } else {
-        const int score_stride = chunk.score_stride > 0 ? chunk.score_stride : bucket_score_stride(bucket);
+        const int score_stride = chunk.score_stride > 0
+                                     ? chunk.score_stride
+                                     : (g_q4_qsa_override_stride > 0 ? g_q4_qsa_override_stride : bucket_score_stride(bucket));
         const int q_end = sparse_q_off + sparse_m;
         // Keep [q_tile, score_stride] FP32 inside B70's 24 MiB L2 (<= 12 MiB) so topk512 hits L2. At an 8K context a
         // prefill launch covers 1536 rows (was 128): 12x fewer launches, each row computed exactly as before.
@@ -9736,7 +12700,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             }
             int sp1 = 1;
             if (any_g12) launch_xmx_g12(n_tiles, q_sparse, positions_sparse, attn_sparse, sparse_m, sp1);
-            for (int hb = 0; hb < gqa && !any_g12; hb += 8) {
+            else if (want_qsa_2d_sparse) launch_qsa_2d_sparse(q_sparse, positions_sparse, attn_sparse, sparse_m);
+            for (int hb = 0; hb < gqa && !any_g12 && !want_qsa_2d_sparse; hb += 8) {
                 if (kv_asym()) {
                     l0_.launch(k_qsa_xmx_pre_v2_asym_, n_tiles, (uint32_t)Hkv, 1, 256, 1, 1,
                                q_sparse, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
@@ -9764,10 +12729,30 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 }
             }
         } else {
-            int sp_splits = std::min(num_splits, 64);
             const bool bf16_kv_s1 = !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
-            if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
-                k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
+            const bool bf16_g12_s1 = bf16_kv_s1 && gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr;
+            const bool bf16_default_s1 = bf16_kv_s1 && !bf16_g12_s1;
+            ze_kernel_handle_t k_sparse_verify_xmx =
+                bf16_default_s1 ? q4_get_sparse_verify_xmx_kernel(this) : nullptr;
+            const bool use_sparse_verify_xmx =
+                k_sparse_verify_xmx != nullptr && k_qsa_tile8_union_ != nullptr &&
+                d_qsa_union_g_ != nullptr && d_qsa_union_mask_ != nullptr && d_qsa_union_cnt_ != nullptr &&
+                M >= q4_sparse_verify_xmx_min_m();
+            const uint32_t n_tiles_q = (uint32_t)((M + 7) / 8);
+            int sp_splits = use_sparse_verify_xmx
+                                ? q4_sparse_verify_xmx_splits(num_splits)
+                                : std::min(num_splits, 64);
+            if (use_sparse_verify_xmx) {
+                l0_.launch(k_qsa_tile8_union_, n_tiles_q, 1, 1, 256, 1, 1,
+                           d_idx_sel_, positions, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, M);
+                for (int hb = 0; hb < gqa; hb += 8) {
+                    l0_.launch(k_sparse_verify_xmx, n_tiles_q, (uint32_t)Hkv, (uint32_t)sp_splits, 256, 1, 1,
+                               d_q_, lw.k_cache, lw.v_cache,
+                               d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, positions,
+                               d_mid_o_, d_mid_ml_, M, Hq, Hkv, sp_splits, scale, hb);
+                }
+            } else if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
+                       k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
                 l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M,
                            192u, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, positions,
@@ -9778,7 +12763,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                            (uint32_t)(gqa * 16), 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, positions,
                            d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-            } else if (bf16_kv_s1 && gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
+            } else if (bf16_g12_s1) {
                 l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M,
                            192u, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, d_idx_sel_, positions,
@@ -9839,9 +12824,47 @@ void Qwen4Engine::launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, 
             launch_linear(lw.attn_o_proj, d_attn_out_, out, M, orot_dst, exact_m1);
         }
     } else {
-        l0_.launch(k_attn_gate_mul_, (uint32_t)((width + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                   d_attn_out_, d_gate_, width);
-        launch_linear(lw.attn_o_proj, d_attn_out_, out, M, nullptr, exact_m1);
+        int kroq_o_col_off = 0;
+        int kroq_o_g128_col_off = 0;
+        static const bool no_kroq_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
+        const XeFitqV4Linear* kroq_o_g128_w = (fuse_had && !has_o_lora &&
+                                               width == lw.attn_o_proj.K &&
+                                               xefitq_ && xefitq_->kernels.k_attn_gate_actq_g128 != nullptr)
+            ? qwen4_xefitq_single_prefill_linear_g128(xefitq_.get(), lw.attn_o_proj, M, width, &kroq_o_g128_col_off)
+            : nullptr;
+        const XeFitqV4Linear* kroq_o_w = (kroq_o_g128_w == nullptr && fuse_had && !has_o_lora && !no_kroq_fused_actq &&
+                                          width == lw.attn_o_proj.K &&
+                                          xefitq_ && xefitq_->kernels.k_moe_attn_gate_mul_actq != nullptr)
+            ? qwen4_xefitq_single_prefill_linear(xefitq_.get(), lw.attn_o_proj, M, width, &kroq_o_col_off)
+            : nullptr;
+        if (kroq_o_g128_w != nullptr) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_o_g128_w, suh_mode);
+            xefitq_v4_launch_prefill_attn_gate_actq_g128(
+                l0_, xefitq_->kernels, d_attn_out_, d_gate_, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx, M, width, suh_mode);
+            xefitq_v4_launch_prefill_linear_g128(
+                l0_, xefitq_->kernels, *kroq_o_g128_w, xefitq_->d_a8, xefitq_->d_sx,
+                xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out,
+                M, lw.attn_o_proj.N, kroq_o_g128_col_off);
+        } else if (kroq_o_w != nullptr) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_o_w, suh_mode);
+            xefitq_v4_launch_moe_attn_gate_mul_actq(
+                l0_, xefitq_->kernels, d_attn_out_, d_gate_, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx, M, width,
+                suh_mode,
+                (kroq_o_w->h_in == XeFitqV4HMode::H128) ? 1 : 0);
+            xefitq_v4_launch_prefill_linear(
+                l0_, xefitq_->kernels, *kroq_o_w, xefitq_->d_a8, xefitq_->d_sx,
+                xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, out,
+                M, lw.attn_o_proj.N, kroq_o_col_off, xefitq_->prefill_dtype,
+                /*is_gemma4_12b=*/false, xefitq_->engine.env, []() {});
+        } else {
+            l0_.launch(k_attn_gate_mul_, (uint32_t)((width + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
+                       d_attn_out_, d_gate_, width);
+            launch_linear(lw.attn_o_proj, d_attn_out_, out, M, nullptr, exact_m1);
+        }
     }
     launch_lora_attn_out(lw, out, M);
 }
@@ -9877,9 +12900,49 @@ void Qwen4Engine::launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, 
                    d_gdn_o_, d_qkvz_, lw.gdn_norm_w, gsigns, d_xi8_, d_sx_, z_off, in_stride, Hv, M, cfg_.rms_norm_eps);
         launch_linear(lw.gdn_out_proj, d_gdn_y_, dst, M, nullptr, exact_m1, d_xi8_, d_sx_);
     } else {
-        l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
-                   d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
-        launch_linear(lw.gdn_out_proj, d_gdn_y_, dst, M, nullptr, exact_m1);
+        int kroq_g_col_off = 0;
+        int kroq_g_g128_col_off = 0;
+        static const bool no_kroq_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
+        const XeFitqV4Linear* kroq_g_g128_w = (fuse_had && !has_out_lora &&
+                                               cfg_.gdn_v_head_dim == 128 &&
+                                               (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
+                                               xefitq_ && xefitq_->kernels.k_gdn_norm_sig_actq_g128 != nullptr)
+            ? qwen4_xefitq_single_prefill_linear_g128(xefitq_.get(), lw.gdn_out_proj, M, Hv * 128, &kroq_g_g128_col_off)
+            : nullptr;
+        const XeFitqV4Linear* kroq_g_w = (kroq_g_g128_w == nullptr && fuse_had && !has_out_lora && !no_kroq_fused_actq &&
+                                          cfg_.gdn_v_head_dim == 128 &&
+                                          (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K &&
+                                          xefitq_ && xefitq_->kernels.k_moe_gdn_norm_sig_actq != nullptr)
+            ? qwen4_xefitq_single_prefill_linear(xefitq_.get(), lw.gdn_out_proj, M, Hv * 128, &kroq_g_col_off)
+            : nullptr;
+        if (kroq_g_g128_w != nullptr) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_g_g128_w, suh_mode);
+            xefitq_v4_launch_prefill_gdn_norm_sig_actq_g128(
+                l0_, xefitq_->kernels, d_gdn_o_, d_qkvz_, lw.gdn_norm_w, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx, z_off, in_stride, Hv, M, 0, M, cfg_.rms_norm_eps, suh_mode);
+            xefitq_v4_launch_prefill_linear_g128(
+                l0_, xefitq_->kernels, *kroq_g_g128_w, xefitq_->d_a8, xefitq_->d_sx,
+                xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, dst,
+                M, lw.gdn_out_proj.N, kroq_g_g128_col_off);
+        } else if (kroq_g_w != nullptr) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_g_w, suh_mode);
+            xefitq_v4_launch_moe_gdn_norm_sig_actq(
+                l0_, xefitq_->kernels, d_gdn_o_, d_qkvz_, lw.gdn_norm_w, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx, z_off, in_stride, Hv, M, cfg_.rms_norm_eps,
+                suh_mode,
+                (kroq_g_w->h_in == XeFitqV4HMode::H128) ? 1 : 0);
+            xefitq_v4_launch_prefill_linear(
+                l0_, xefitq_->kernels, *kroq_g_w, xefitq_->d_a8, xefitq_->d_sx,
+                xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, dst,
+                M, lw.gdn_out_proj.N, kroq_g_col_off, xefitq_->prefill_dtype,
+                /*is_gemma4_12b=*/false, xefitq_->engine.env, []() {});
+        } else {
+            l0_.launch(k_gdn_norm_sig_, (uint32_t)((Hv + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
+                       d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, z_off, in_stride, Hv, cfg_.rms_norm_eps);
+            launch_linear(lw.gdn_out_proj, d_gdn_y_, dst, M, nullptr, exact_m1);
+        }
     }
     launch_lora_gdn_out(lw, dst, M);
 }
@@ -9890,8 +12953,38 @@ void Qwen4Engine::launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out,
     const int I = lw.sh_down.K;
     launch_linear(lw.sh_gate_up, x, d_sh_gu_, M, nullptr, exact_m1);
     launch_lora_shared_gu(lw, x, M);
-    l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
-    launch_linear(lw.sh_down, d_sh_act_, out, M, nullptr, exact_m1);
+    const bool has_sh_down_lora = (lw.lora_scale != 0.0f &&
+                                   lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedDownProj)].active());
+    static const bool no_sh_exl3_actq = env_flag_on("XE_NO_SH_EXL3_ACTQ");
+    static const bool dense_auto_i8   = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
+    const bool use_sh_128 = (I <= 2048 && exl3_sk_.prefill.prep_silu_gu_i8_row_128 != nullptr);
+    const bool use_sh_256 = (I > 2048 && I <= 18432 && exl3_sk_.prefill.prep_silu_gu_i8_row != nullptr);
+    if (!exact_m1 && M > kMaxSingleVerifyM && !has_sh_down_lora && !no_sh_exl3_actq &&
+        lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 && (I & 127) == 0 && (use_sh_128 || use_sh_256) &&
+        exl3_loaded_ && exl3_sk_.prefill.ready() && exl3_sk_.prefill.row_i8_enabled &&
+        d_xi8_ != nullptr && d_exl3_sx_ != nullptr && d_exl3_xhat_ != nullptr &&
+        (size_t)M * (size_t)I <= d_xi8_bytes_ &&
+        exl3_dp_choose(exl3_prefill_dtype_, dense_auto_i8,
+                       lw.sh_down.exl3_parts[0].bits2, M,
+                       lw.sh_down.exl3_parts[0].N, lw.sh_down.exl3_parts[0].K) == Exl3DpPath::StripInt8) {
+        const auto& part = lw.sh_down.exl3_parts[0];
+        if (use_sh_128) {
+            l0_.launch(exl3_sk_.prefill.prep_silu_gu_i8_row_128, (uint32_t)M, 1u, 1u, 64u, 1u, 1u,
+                       d_sh_gu_, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, I);
+        } else {
+            l0_.launch(exl3_sk_.prefill.prep_silu_gu_i8_row, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                       d_sh_gu_, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, I);
+        }
+        const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        Exl3DpPart dpp{d_sh_act_, part.suh, part.w_pack, part.svh, out, M, part.N, part.K, part.bits2,
+                       lw.sh_down.N, part.col_offset};
+        dpp.prep_done = true;
+        dpp.row_prep_done = true;
+        exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, Exl3DpPath::StripInt8, dpp);
+    } else {
+        l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I);
+        launch_linear(lw.sh_down, d_sh_act_, out, M, nullptr, exact_m1);
+    }
     launch_lora_shared_down(lw, out, M);
 }
 
@@ -9941,10 +13034,36 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         launch_dense_mlp(lw, x, out, M, exact_m1);
         return;
     }
+    bool kroq_grp_xmx_m32 = false;
+    if (is_xefitq() && xefitq_ && qwen4_xefitq_moe_ready(lw.moe_layer)) {
+        if (tp_size_ > 1 && ep_active()) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab dispatch does not combine --tp > 1 and --ep > 1");
+        }
+        if (ep_active() && !q4_ep_size_supported(ep_size_)) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slab --ep supports only 1, 2, or 4");
+        }
+        if (offload_phase != 0) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE slabs do not use the EXL3/XeBit offload phases");
+        }
+        const int I_kroq = ((size_t)lw.moe_layer < xefitq_->moe_inter_local.size())
+                               ? (int)xefitq_->moe_inter_local[(size_t)lw.moe_layer]
+                               : cfg_.moe_intermediate_size;
+        kroq_grp_xmx_m32 = qwen4_xefitq_moe_grouped_xmx_m32_ok(
+                               xefitq_.get(), lw.moe_layer, M, cfg_.hidden_size, I_kroq, cfg_.num_experts) &&
+                           d_moe_xi8_ != nullptr && d_moe_sx_ != nullptr;
+        const bool kroq_bucket_xmx = !kroq_grp_xmx_m32 &&
+            qwen4_xefitq_moe_bucket_xmx_ok(xefitq_.get(), lw.moe_layer, cfg_.hidden_size, I_kroq, cfg_.num_experts);
+        if (l0_.active_cl_ != l0_.cmdlist_ &&
+            !kroq_grp_xmx_m32 &&
+            !kroq_bucket_xmx &&
+            !qwen4_xefitq_moe_grouped_m1_ok(xefitq_.get(), lw.moe_layer, M)) {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE routing is host-dependent and cannot record a graph");
+        }
+    }
     static const bool disable_exl3_m32_grp = env_flag_on("XE_NO_EXL3_M32_GRP");
     const bool exl3_global_m32 = (!disable_exl3_m32_grp && lw.exp_gate_up.is_exl3 && lw.moe_cache_idx < 0 &&
                                   M > kMaxSingleVerifyM && M <= 32 && cfg_.top_k <= 8 && k_moe_group_m32_ != nullptr);
-    if (exact_m1 && M > kMaxSingleVerifyM && !exl3_global_m32) {
+    if (exact_m1 && M > kMaxSingleVerifyM && !exl3_global_m32 && !kroq_grp_xmx_m32) {
         // Wider than one exact pass: <= 16-row slices, each on the exact path of its width. A rotation the HC
         // fused for all M rows is not reused: every slice rotates its own rows (same FWHT, same bits).
         const int H = cfg_.hidden_size;
@@ -9956,7 +13075,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         return;
     }
     const bool m16_sp = exact_m1 && M > 8 && M <= kMaxSingleVerifyM && moe_m16_single_pass_ok(lw);
-    if (exact_m1 && M > 8 && M <= kMaxSingleVerifyM && !m16_sp && (!lw.exp_gate_up.is_exl3 || lw.moe_cache_idx >= 0)) {
+    if (exact_m1 && M > 8 && M <= kMaxSingleVerifyM && !m16_sp && !kroq_grp_xmx_m32 &&
+        (!lw.exp_gate_up.is_exl3 || lw.moe_cache_idx >= 0)) {
         // Fallback when M=9..16 single-pass MoE is disabled (XE_NO_M16_SINGLE_PASS=1) or ineligible:
         // two <=8-row slices keep M=9..16 single-slot verify 0-ULP bit-exact with M=1 serial greedy.
         const int H = cfg_.hidden_size;
@@ -10071,7 +13191,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                  lw.exp_gate_up.K == H);
         void* rsigns = fuse_x_rot ? (lw.exp_gate_up.signs ? lw.exp_gate_up.signs : signs_by_k_.at(H)) : nullptr;
         void* rx_dst = fuse_x_rot ? d_moe_x_rot_ : nullptr;
-        l0_.launch(k_router_gemv_grp_m16_, 65u, 1u, 1u, 256u, 1u, 1u,
+        l0_.launch(k_router_gemv_grp_m16_, 64u, 1u, 1u, 256u, 1u, 1u,
                    x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
                    d_router_cnt_, rsigns, rx_dst, M, H);
         if (moe_debug_env && l0_.active_cl_ == l0_.cmdlist_) {
@@ -10090,11 +13210,11 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         void* rx_dst = fuse_x_rot ? d_moe_x_rot_ : nullptr;
         // Keep both handles visible to the static kernel ABI check.
         if (M == 4 && k_router_gemv_grp_m4_) {
-            l0_.launch(k_router_gemv_grp_m4_, 65u, 1u, 1u, 256u, 1u, 1u,
+            l0_.launch(k_router_gemv_grp_m4_, 64u, 1u, 1u, 256u, 1u, 1u,
                        x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
                        d_router_cnt_, rsigns, rx_dst, M, H);
         } else {
-            l0_.launch(k_router_gemv_grp_m8_, 65u, 1u, 1u, 256u, 1u, 1u,
+            l0_.launch(k_router_gemv_grp_m8_, 64u, 1u, 1u, 256u, 1u, 1u,
                        x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
                        d_router_cnt_, rsigns, rx_dst, M, H);
         }
@@ -10356,7 +13476,9 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     const bool use_inv_perm = (allow_inv_perm && !mc && use_t128_pre && (cfg_.num_experts + 1) <= 513 &&
                                (!ed_i8 || sorted_inter_pre) && k_moe_red_sh_inv_ != nullptr);
     bool pre_gathered_i8 = false;
-    if (offload_phase != 2) {
+    const Q4TpSpMoeState* sp_moe_st = (M == 1 && !ep_active()) ? q4_tp_sp_moe_get(this) : nullptr;
+    const bool sp_moe_slot_m1 = (sp_moe_st != nullptr && sp_moe_st->slot_shard_m1);
+    if (offload_phase != 2 && !(sp_moe_slot_m1 && tp_rank_ > 0)) {
     // 2. Shared expert (Wave 3B: pre-rotate X ONCE for BOTH sh_gate_up AND routed MoE when M <= moe_dec_max!)
     //    An int8_had128 shared expert reuses that rotation (same signs, same K); int8_g128 never takes one.
     const int I_shared = lw.sh_down.K;
@@ -10366,13 +13488,50 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                 (lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedGateProj)].active() ||
                                  lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedUpProj)].active());
     const size_t sh_fused_begin = l0_.ts_cursor_;
-    const bool sh_fused_ok = !has_sh_gu_lora && !has_sh_down_lora &&
-                             M <= kMaxSingleVerifyM &&
-                             lw.sh_gate_up.is_exl3 && lw.sh_gate_up.exl3_parts.size() == 2 &&
-                             lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 &&
-                             exl3_sh_fused_b8_launch(l0_, exl3_sk_,
-                                                     lw.sh_gate_up.exl3_parts[0], lw.sh_gate_up.exl3_parts[1],
-                                                     lw.sh_down.exl3_parts[0], x, d_sh_out_, M, /*apply_h128=*/1);
+    bool sh_fused_ok = !has_sh_gu_lora && !has_sh_down_lora &&
+                       M <= kMaxSingleVerifyM &&
+                       lw.sh_gate_up.is_exl3 && lw.sh_gate_up.exl3_parts.size() == 2 &&
+                       lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 &&
+                       exl3_sh_fused_b8_launch(l0_, exl3_sk_,
+                                               lw.sh_gate_up.exl3_parts[0], lw.sh_gate_up.exl3_parts[1],
+                                               lw.sh_down.exl3_parts[0], x, d_sh_out_, M, /*apply_h128=*/1);
+    if (!sh_fused_ok && !has_sh_gu_lora && !has_sh_down_lora &&
+        M <= kMaxSingleVerifyM && !env_flag_on("XE_EXL3_NO_B10_HA") &&
+        lw.sh_gate_up.is_exl3 && lw.sh_gate_up.exl3_parts.size() == 2 &&
+        lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 &&
+        exl3_sk_.pair_b8_enabled && exl3_sk_.silu_rot_asum_mwg != nullptr && exl3_sk_.pair_asum != nullptr &&
+        lw.sh_gate_up.exl3_parts[0].col_offset == 0 &&
+        lw.sh_gate_up.exl3_parts[1].col_offset == I_shared &&
+        lw.sh_gate_up.exl3_parts[0].N == I_shared &&
+        lw.sh_gate_up.exl3_parts[1].N == I_shared &&
+        lw.sh_down.exl3_parts[0].K == I_shared &&
+        (size_t)M * (size_t)I_shared <= exl3_a_f16_elems_) {
+        const auto& p0 = lw.sh_gate_up.exl3_parts[0];
+        const auto& p1 = lw.sh_gate_up.exl3_parts[1];
+        const auto& pd = lw.sh_down.exl3_parts[0];
+        const size_t a_bytes = exl3_a_f16_elems_ * sizeof(uint16_t);
+        void* g_plane = d_sh_gu_;
+        void* u_plane = static_cast<uint16_t*>(d_sh_gu_) + (size_t)M * (size_t)I_shared;
+        if (p0.bits2 == 10 && p1.bits2 == 10 && pd.bits2 == 10 &&
+            exl3_sk_.pair_dec_b10_m16 != nullptr &&
+            exl3_b10_ha_launch(l0_, exl3_sk_, p0, &p1, x, d_exl3_a_f16_, a_bytes,
+                               g_plane, u_plane, M, /*apply_h128=*/1, nullptr, nullptr, 0, /*cat_out=*/false)) {
+            if (!exl3_silu_down_b10_launch(l0_, exl3_sk_, pd, g_plane, u_plane,
+                                           d_exl3_a_f16_, a_bytes, d_sh_out_, M, /*apply_h128=*/1)) {
+                throw std::runtime_error("Fail-closed: exl3_silu_down_b10_launch failed after split sh_gate_up");
+            }
+            sh_fused_ok = true;
+        } else if (p0.bits2 == 12 && p1.bits2 == 12 && pd.bits2 == 12 &&
+                   exl3_sk_.pair_dec_b12_m16 != nullptr &&
+                   exl3_b12_ha_launch(l0_, exl3_sk_, p0, &p1, x, d_exl3_a_f16_, a_bytes,
+                                      g_plane, u_plane, M, /*apply_h128=*/1, nullptr, nullptr, 0, /*cat_out=*/false)) {
+            if (!exl3_silu_down_b12_launch(l0_, exl3_sk_, pd, g_plane, u_plane,
+                                           d_exl3_a_f16_, a_bytes, d_sh_out_, M, /*apply_h128=*/1)) {
+                throw std::runtime_error("Fail-closed: exl3_silu_down_b12_launch failed after split sh_gate_up");
+            }
+            sh_fused_ok = true;
+        }
+    }
     if (sh_fused_ok) {
         if (M == 1 && l0_.ts_mbu_active()) {
             const auto& p0 = lw.sh_gate_up.exl3_parts[0];
@@ -10439,9 +13598,93 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.launch(k_silu_mul_fwht128_actq_, (uint32_t)M, 1, 1, (uint32_t)((I_shared / 128) * 16), 1, 1,
                    d_sh_gu_, shd_signs, d_xi8_, d_sx_, I_shared);
         launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, nullptr, exact_m1, d_xi8_, d_sx_);
+    } else if (!exact_m1 && M > kMaxSingleVerifyM && !has_sh_down_lora && !env_flag_on("XE_NO_SH_EXL3_ACTQ") &&
+               lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 && (I_shared & 127) == 0 &&
+               ((I_shared <= 2048 && exl3_sk_.prefill.prep_silu_gu_i8_row_128 != nullptr) ||
+                (I_shared > 2048 && I_shared <= 18432 && exl3_sk_.prefill.prep_silu_gu_i8_row != nullptr)) &&
+               exl3_loaded_ && exl3_sk_.prefill.ready() && exl3_sk_.prefill.row_i8_enabled &&
+               d_xi8_ != nullptr && d_exl3_sx_ != nullptr && d_exl3_xhat_ != nullptr &&
+               (size_t)M * (size_t)I_shared <= d_xi8_bytes_ &&
+               exl3_dp_choose(exl3_prefill_dtype_, !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8"),
+                              lw.sh_down.exl3_parts[0].bits2, M,
+                              lw.sh_down.exl3_parts[0].N, lw.sh_down.exl3_parts[0].K) == Exl3DpPath::StripInt8) {
+        const auto& part = lw.sh_down.exl3_parts[0];
+        if (I_shared <= 2048 && exl3_sk_.prefill.prep_silu_gu_i8_row_128 != nullptr) {
+            l0_.launch(exl3_sk_.prefill.prep_silu_gu_i8_row_128, (uint32_t)M, 1u, 1u, 64u, 1u, 1u,
+                       d_sh_gu_, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, I_shared);
+        } else {
+            l0_.launch(exl3_sk_.prefill.prep_silu_gu_i8_row, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                       d_sh_gu_, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, I_shared);
+        }
+        const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        Exl3DpPart dpp{d_sh_act_, part.suh, part.w_pack, part.svh, d_sh_out_, M, part.N, part.K, part.bits2,
+                       lw.sh_down.N, part.col_offset};
+        dpp.prep_done = true;
+        dpp.row_prep_done = true;
+        exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, Exl3DpPath::StripInt8, dpp);
     } else {
-        l0_.launch(k_silu_mul_, (uint32_t)((I_shared + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I_shared);
-        launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, nullptr, exact_m1);
+        bool kroq_sh_fused = false;
+        static const bool no_kroq_sh_fuse = env_flag_on("XE_KROQ_NO_SH_FUSE");
+        static const bool no_kroq_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
+        int kroq_sh_g128_col_off = 0;
+        const XeFitqV4Linear* kroq_sh_g128_w = (!has_sh_down_lora && !no_kroq_sh_fuse &&
+                                                xefitq_ && xefitq_->kernels.k_silu_mul_actq_g128 != nullptr)
+            ? qwen4_xefitq_single_prefill_linear_g128(xefitq_.get(), lw.sh_down, M, I_shared, &kroq_sh_g128_col_off)
+            : nullptr;
+        if (kroq_sh_g128_w != nullptr) {
+            int suh_mode = 0;
+            const void* suh_ptr = xefitq_v4_suh_ptr(*kroq_sh_g128_w, suh_mode);
+            xefitq_v4_launch_prefill_silu_mul_actq_g128(
+                l0_, xefitq_->kernels, d_sh_gu_, suh_ptr,
+                xefitq_->d_a8, xefitq_->d_sx, M, I_shared, 2 * I_shared, suh_mode);
+            xefitq_v4_launch_prefill_linear_g128(
+                l0_, xefitq_->kernels, *kroq_sh_g128_w, xefitq_->d_a8, xefitq_->d_sx,
+                xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, d_sh_out_,
+                M, lw.sh_down.N, kroq_sh_g128_col_off);
+            kroq_sh_fused = true;
+        }
+        if (!kroq_sh_fused && !has_sh_down_lora && !no_kroq_sh_fuse && M > 1 && is_xefitq() && xefitq_ && xefitq_->active &&
+            !xefitq_->engine.env.no_fuse && lw.sh_down.bits == 0 && !lw.sh_down.is_exl3 &&
+            lw.sh_down.q_pack != nullptr && (I_shared & 127) == 0 &&
+            (xefitq_->kernels.k_moe_silu_mul_actq != nullptr || xefitq_->kernels.k_silu_mul_actq != nullptr)) {
+            auto it = xefitq_->linears.find(lw.sh_down.q_pack);
+            if (it != xefitq_->linears.end() && it->second.size() == 1) {
+                const auto& part = it->second[0];
+                const XeFitqV4Linear& w = *part.lin;
+                static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
+                const XeFitqV4Route sh_route = select_xefitq_v4_route(
+                    M, w.hdr, xefitq_->prefill_dtype, /*is_gemma4_12b=*/false, xefitq_->engine.env);
+                if ((int)w.hdr.k_pad == I_shared &&
+                    (w.h_in == XeFitqV4HMode::H128 || w.h_in == XeFitqV4HMode::Identity) &&
+                    sh_route != XeFitqV4Route::ExactFp16 &&
+                    !(sh_route == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 &&
+                      xefitq_->kernels.has_prefill_g128())) {
+                    int suh_mode = 0;
+                    const void* suh_ptr = xefitq_v4_suh_ptr(w, suh_mode);
+                    if (!no_kroq_fused_actq && xefitq_->kernels.k_moe_silu_mul_actq != nullptr) {
+                        xefitq_v4_launch_moe_silu_mul_actq(
+                            l0_, xefitq_->kernels, d_sh_gu_, static_cast<uint16_t*>(d_sh_gu_) + I_shared,
+                            suh_ptr, xefitq_->d_a8, xefitq_->d_sx, M, I_shared, 2 * I_shared,
+                            suh_mode, (w.h_in == XeFitqV4HMode::H128) ? 1 : 0);
+                    } else {
+                        xefitq_v4_launch_prefill_silu_mul_actq(
+                            l0_, xefitq_->kernels, d_sh_gu_, static_cast<uint16_t*>(d_sh_gu_) + I_shared,
+                            suh_ptr, xefitq_->d_a8, xefitq_->d_sx, M, I_shared, 2 * I_shared,
+                            suh_mode, (w.h_in == XeFitqV4HMode::H128) ? 1 : 0);
+                    }
+                    xefitq_v4_launch_prefill_linear(
+                        l0_, xefitq_->kernels, w, xefitq_->d_a8, xefitq_->d_sx,
+                        xefitq_->d_strip, xefitq_->d_strip_bytes, /*d_res_bf16=*/nullptr, d_sh_out_,
+                        M, lw.sh_down.N, part.col_offset, xefitq_->prefill_dtype,
+                        /*is_gemma4_12b=*/false, xefitq_->engine.env, []() {});
+                    kroq_sh_fused = true;
+                }
+            }
+        }
+        if (!kroq_sh_fused) {
+            l0_.launch(k_silu_mul_, (uint32_t)((I_shared + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1, d_sh_gu_, d_sh_act_, I_shared);
+            launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, nullptr, exact_m1);
+        }
     }
     launch_lora_shared_down(lw, d_sh_out_, M);
     } // !sh_fused_ok
@@ -10450,6 +13693,69 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         return;
     }
     } // offload_phase != 2
+
+    if (qwen4_xefitq_moe_ready(lw.moe_layer)) {
+        xefitq_->moe_atomic_out_bf16 = (!ep_active() && out != nullptr) ? out : nullptr;
+        xefitq_->moe_atomic_done = false;
+        const bool bucketed_out = launch_xefitq_moe(lw, x, M);
+        const bool atomic_done = xefitq_->moe_atomic_done;
+        xefitq_->moe_atomic_out_bf16 = nullptr;
+        xefitq_->moe_atomic_done = false;
+        if (atomic_done) return;
+        if (ep_active()) {
+            if (!bucketed_out && q4_ep_use_row_exch(M, cfg_.top_k)) {
+                if ((H & 7) != 0 || k_moe_red_sh_ == nullptr) {
+                    throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE EP reduce requires H multiple of 8");
+                }
+                ep_exch_rows_bf16(d_exp_out_, d_topk_ids_, M, cfg_.top_k);
+                l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                           d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+            } else {
+                if (!k_ep_red_f32_ || !k_ep_finish_sh_ || !d_ep_acc_f32_ || (bucketed_out && !k_ep_red_inv_f32_)) {
+                    throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE EP FP32 reduce buffers/kernels missing");
+                }
+                if (bucketed_out) {
+                    l0_.launch(k_ep_red_inv_f32_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                               d_exp_out_, d_moe_inv_perm_, d_topk_ids_, d_topk_w_, d_ep_acc_f32_, H, cfg_.top_k, ep_rank_, ep_size_);
+                } else {
+                    l0_.launch(k_ep_red_f32_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                               d_exp_out_, d_topk_ids_, d_topk_w_, d_ep_acc_f32_, H, cfg_.top_k, ep_rank_, ep_size_);
+                }
+                ep_allreduce_routed_f32(d_ep_acc_f32_, M);
+                l0_.launch(k_ep_finish_sh_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                           d_ep_acc_f32_, d_sh_out_, d_sh_gate_, out, M, H);
+            }
+            return;
+        }
+        if (bucketed_out) {
+            if (rs && rs->dst && rs->rows > 0 && cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_rs_i8_ != nullptr) {
+                l0_.launch(k_moe_red_sh_inv_rs_i8_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256u, 1u, 1u,
+                           d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
+                           rs->dst, rs->err_flag, H, cfg_.top_k, M, rs->row0, rs->rows);
+                if (rs->fused) *rs->fused = true;
+            } else if ((cfg_.top_k == 8 || (cfg_.top_k == 10 && !env_flag_on("XE_NO_MOE_RED_PRE_OPT"))) && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
+                l0_.launch(k_moe_red_sh_inv_w_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256u, 1u, 1u,
+                           d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k, M);
+            } else if ((H & 7) == 0 && k_moe_red_sh_inv_ != nullptr) {
+                l0_.launch(k_moe_red_sh_inv_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                           d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+            } else {
+                throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE inv_perm reduce kernel missing");
+            }
+            return;
+        }
+        if ((H & 7) == 0 && k_moe_red_sh_ != nullptr) {
+            const int k_loc = sp_moe_slot_m1 ? (cfg_.top_k / tp_size_) : cfg_.top_k;
+            const int k_off = sp_moe_slot_m1 ? (tp_rank_ * k_loc) : 0;
+            const void* w_ptr = static_cast<const float*>(d_topk_w_) + k_off;
+            void* sh_ptr = (sp_moe_slot_m1 && tp_rank_ > 0) ? sp_moe_st->d_zero_sh_out : d_sh_out_;
+            l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                       d_exp_out_, w_ptr, sh_ptr, d_sh_gate_, out, H, k_loc);
+        } else {
+            throw std::runtime_error("Fail-closed: Qwen4 KroQ MoE reduce requires H multiple of 8");
+        }
+        return;
+    }
 
     if (offload_phase == 2) {
         ze_event_handle_t waits[2] = {offload_ev_sh_[lw.moe_layer & 1], moe_ev_load(l0_, 0)};
@@ -15649,6 +18955,8 @@ struct Q4TPOverlap {
     bool p2p = false;
     bool serial = false;
     bool full = false;
+    bool split_moe = true;
+    bool split_attn = true;
     bool use_int8 = false;
     size_t stride_bytes = 0;
     size_t rs_wire = 0;
@@ -15656,8 +18964,20 @@ struct Q4TPOverlap {
     size_t ag_q_stride = 0;
     RankPlan rp[2];
 
+    static bool resolve_split_moe(int M_) {
+        return env_bool_default("XE_TP_SPLIT_MOE", M_ > 4096);
+    }
+
+    static bool resolve_split_attn(int M_, bool sp_moe_) {
+        (void)M_;
+        (void)sp_moe_;
+        return env_bool_default("XE_TP_SPLIT_ATTN", true);
+    }
+
     Q4TPOverlap(Qwen4Engine* a, Qwen4Engine* b, int M_, bool serial_, bool full_ = false)
         : M(M_), rows(M_ / 4), H(a->cfg_.hidden_size), p2p(a->tp_peer_p2p_), serial(serial_), full(full_),
+          split_moe(resolve_split_moe(M_)),
+          split_attn(resolve_split_attn(M_, q4_tp_sp_moe_active(a))),
           use_int8(q4_tp_use_int8(a->tp_prefill_int8_, M_)),
           stride_bytes((size_t)a->tp_slot_stride_),
           rs_wire(q4_tp_int8_wire_bytes((size_t)(M_ / 4) * (size_t)a->cfg_.hidden_size)),
@@ -15844,7 +19164,7 @@ struct Q4TPOverlap {
     // 4H flush used before PLE and at the layer-stack tail. Event slots are absolute because
     // q4_tp_pipe_phase already includes the phase index in them.
     template<class F>
-    int phase(Qwen4Engine& e, const Q4HyperConn* hc, int prev, F block) {
+    int phase(Qwen4Engine& e, const Q4HyperConn* hc, int prev, F block, bool split_block = true) {
         const bool flush = !hc;
         const int r = e.tp_rank_, p = 1 - r;
         if (r < 0 || r > 1 || rp[(size_t)r].e != &e) {
@@ -15868,13 +19188,19 @@ struct Q4TPOverlap {
                 ze_event_handle_t sig = resolve(s_e);
                 ze_event_handle_t wa = resolve(a_e);
                 ze_event_handle_t wb = resolve(b_e);
-                const int own_row = q4_pipe_row(M, r, t);
-                const int peer_row = q4_pipe_row(M, p, t);
-                const int half_base = t * (M / 2);
+                const int own_row = (t >= 0) ? q4_pipe_row(M, r, t) : 0;
+                const int peer_row = (t >= 0) ? q4_pipe_row(M, p, t) : 0;
+                const int half_base = (t >= 0) ? (t * (M / 2)) : 0;
                 const size_t bytes = (size_t)rows * (size_t)width * sizeof(uint16_t);
                 auto wait_ab = [&]() {
-                    if (wa) e.l0_.ccs_wait(wa);
-                    if (wb) e.l0_.ccs_wait(wb);
+                    if (wa && wb) {
+                        const ze_event_handle_t evs[2] = {wa, wb};
+                        e.l0_.ccs_wait_many(evs, 2u);
+                    } else if (wa) {
+                        e.l0_.ccs_wait(wa);
+                    } else if (wb) {
+                        e.l0_.ccs_wait(wb);
+                    }
                 };
                 switch (op) {
                 case Q4PipeOp::HC: {
@@ -15945,6 +19271,40 @@ struct Q4TPOverlap {
                     break;
                 }
                 case Q4PipeOp::Block: {
+                    if (t < 0) {
+                        // Unsplit full-M block: overlap tile-0 AG dequant with tile-1 AG BCS transfer,
+                        // run full-M block once, then overlap tile-0 RS BCS transfer with tile-1 RS quantize.
+                        if (use_int8) {
+                            const int ag_elems = rows * H;
+                            const uint32_t gx_d = (uint32_t)(((size_t)(ag_elems >> 3) + 255u) / 256u);
+                            if (wa) e.l0_.ccs_wait(wa);
+                            e.l0_.launch(e.k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
+                                         bf16_row(e.d_mixed_, q4_pipe_row(M, p, 0), H), ag_recv(e, 0), e.d_tp_epoch_, ag_elems, 0);
+                            if (wb) e.l0_.ccs_wait(wb);
+                            e.l0_.launch(e.k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
+                                         bf16_row(e.d_mixed_, q4_pipe_row(M, p, 1), H), ag_recv(e, 1), e.d_tp_epoch_, ag_elems, 0);
+                        } else {
+                            wait_ab();
+                        }
+                        block(0, e.d_mixed_, e.d_blk_out_, nullptr);
+                        ze_event_handle_t sig1 = resolve(Q4TPEvent{s_e.rank, s_e.slot + 6});
+                        if (use_int8) {
+                            const int rs_elems = rows * H;
+                            const uint32_t gx_q = (uint32_t)(((size_t)(rs_elems / kQ4TpInt8Block) * 16u + 255u) / 256u);
+                            e.l0_.launch(e.k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                                         bf16_row(e.d_blk_out_, q4_pipe_row(M, p, 0), H), rs_send(e, 0),
+                                         e.d_tp_epoch_, e.d_tp_err_, rs_elems, 0, 0);
+                            e.l0_.ccs_barrier_signal(sig);
+                            e.l0_.launch(e.k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                                         bf16_row(e.d_blk_out_, q4_pipe_row(M, p, 1), H), rs_send(e, 1),
+                                         e.d_tp_epoch_, e.d_tp_err_, rs_elems, 0, 0);
+                            e.l0_.ccs_barrier_signal(sig1);
+                        } else {
+                            e.l0_.ccs_barrier_signal(sig);
+                            e.l0_.ccs_barrier_signal(sig1);
+                        }
+                        break;
+                    }
                     wait_ab();
                     if (use_int8) {
                         const int ag_elems = rows * H;
@@ -16006,7 +19366,222 @@ struct Q4TPOverlap {
                     }
                     break;
                 }
-            });
+            },
+            split_block);
+        return i;
+    }
+
+    // Sequence-Parallel MoE fused phase: consumes prev Attention RS into mlp_hc (t=0,1 -> contiguous
+    // d_sp_moe_x[M/2, H]), runs full-weight MoE ONCE on M/2 local tokens (0 collective!), then runs
+    // next Attention HC (or 4H comb_only flush) + overlapped AG/Attention/RS. Halves total collectives
+    // (80 -> 40) and scales Router/Bucket/ActQ/MoE/Shared/Reduce linearly 1/N.
+    template<class FMoe, class FAttn>
+    int phase_sp_moe(Qwen4Engine& e, const Q4HyperConn* mlp_hc, const Q4HyperConn* attn_hc, int prev,
+                     FMoe moe_block, FAttn attn_block, bool split_block = true) {
+        const bool flush = !attn_hc;
+        const int r = e.tp_rank_, p = 1 - r;
+        if (r < 0 || r > 1 || rp[(size_t)r].e != &e) {
+            throw std::runtime_error("Fail-closed: TP SP-MoE overlap rank is not part of the active plan");
+        }
+        Q4TpSpMoeState* sp_st = q4_tp_sp_moe_get(&e);
+        if (!sp_st || !sp_st->d_sp_moe_x || !sp_st->d_sp_moe_y || !mlp_hc || prev < 0) {
+            throw std::runtime_error("Fail-closed: TP SP-MoE phase invoked without active SP-MoE buffers or prev phase");
+        }
+        const int i = rp[(size_t)r].hc_calls++;
+        const int width = flush ? 4 * H : H;
+        if ((i + 1) * q4_pipe_events > (int)e.l0_.copy_events_.size() ||
+            (i + 1) * q4_pipe_events > (int)rp[(size_t)p].e->l0_.copy_events_.size()) {
+            throw std::runtime_error("Fail-closed: TP SP-MoE overlap copy-event pool exhausted");
+        }
+        auto resolve = [&](Q4TPEvent ev) -> ze_event_handle_t {
+            if (ev.rank < 0) return nullptr;
+            if (ev.rank > 1 || ev.slot < 0 || ev.slot >= (int)rp[(size_t)ev.rank].e->l0_.copy_events_.size()) {
+                throw std::runtime_error("Fail-closed: TP SP-MoE overlap event reference out of range");
+            }
+            return rp[(size_t)ev.rank].e->l0_.copy_event((uint32_t)ev.slot);
+        };
+        q4_tp_pipe_phase_sp_moe(r, i, prev, p2p, serial, flush,
+            [&](Q4SpMoePipeOp op, int t, Q4TPEvent s_e, Q4TPEvent a_e, Q4TPEvent b_e) {
+                ze_event_handle_t sig = resolve(s_e);
+                ze_event_handle_t wa = resolve(a_e);
+                ze_event_handle_t wb = resolve(b_e);
+                const int own_row = (t >= 0) ? q4_pipe_row(M, r, t) : 0;
+                const int peer_row = (t >= 0) ? q4_pipe_row(M, p, t) : 0;
+                const int half_base = (t >= 0) ? (t * (M / 2)) : 0;
+                const size_t bytes = (size_t)rows * (size_t)width * sizeof(uint16_t);
+                auto wait_ab = [&]() {
+                    if (wa && wb) {
+                        const ze_event_handle_t evs[2] = {wa, wb};
+                        e.l0_.ccs_wait_many(evs, 2u);
+                    } else if (wa) {
+                        e.l0_.ccs_wait(wa);
+                    } else if (wb) {
+                        e.l0_.ccs_wait(wb);
+                    }
+                };
+                switch (op) {
+                case Q4SpMoePipeOp::PreHC: {
+                    wait_ab();
+                    void* part = bf16_row(e.d_blk_out_, own_row, H);
+                    void* inj = f32_row(e.d_hc_inj_, own_row, 4);
+                    void* state = bf16_row(e.d_hc_state_, own_row, 4 * H);
+                    const int n_elems = rows * H;
+                    const uint32_t gx = (uint32_t)(((size_t)(n_elems >> 3) + 255u) / 256u);
+                    if (use_int8) {
+                        e.l0_.launch(e.k_tp_rs_dequant_sum2_i8_, gx, 1u, 1u, 256u, 1u, 1u,
+                                     part, rs_recv(e, t), e.d_tp_epoch_, e.d_tp_err_, r, n_elems, 0);
+                    } else {
+                        void* sum_peer = bf16_row(e.d_tp_recv_, own_row, H);
+                        e.l0_.launch(e.k_tp_sum2_, gx, 1u, 1u, 256u, 1u, 1u, part, sum_peer, r, n_elems);
+                    }
+                    e.launch_hc(*mlp_hc, state, part, inj, /*has_prev=*/true,
+                                bf16_row(sp_st->d_sp_moe_x, t * rows, H), inj, rows);
+                    break;
+                }
+                case Q4SpMoePipeOp::SpMoE: {
+                    moe_block(sp_st->d_sp_moe_x, sp_st->d_sp_moe_y, 2 * rows);
+                    break;
+                }
+                case Q4SpMoePipeOp::HC: {
+                    void* moe_part = bf16_row(sp_st->d_sp_moe_y, t * rows, H);
+                    void* inj = f32_row(e.d_hc_inj_, own_row, 4);
+                    void* state = bf16_row(e.d_hc_state_, own_row, 4 * H);
+                    if (flush) {
+                        e.l0_.launch(e.k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)rows, 1, 256, 1, 1,
+                                     state, moe_part, inj, H);
+                    } else {
+                        e.launch_hc(*attn_hc, state, moe_part, inj, /*has_prev=*/true,
+                                    bf16_row(e.d_mixed_, own_row, H), inj, rows);
+                    }
+                    if (use_int8) {
+                        void* src_out = flush ? e.d_hc_state_ : e.d_mixed_;
+                        const int ag_elems = rows * width;
+                        const uint32_t gx_q = (uint32_t)(((size_t)(ag_elems / kQ4TpInt8Block) * 16u + 255u) / 256u);
+                        e.l0_.launch(e.k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                                     bf16_row(src_out, own_row, width), ag_send(e, t),
+                                     e.d_tp_epoch_, e.d_tp_err_, ag_elems, 0, 1);
+                    }
+                    e.l0_.ccs_barrier_signal(sig);
+                    break;
+                }
+                case Q4SpMoePipeOp::SendAG: {
+                    if (use_int8) {
+                        const size_t wbytes = q4_tp_int8_wire_bytes((size_t)rows * (size_t)width);
+                        void* dst = p2p ? ag_recv(*rp[(size_t)p].e, t) : h_ag(e, r, t);
+                        add_copy(r, dst, ag_send(e, t), wbytes, sig, wa, wb);
+                    } else {
+                        void* src_out = flush ? e.d_hc_state_ : e.d_mixed_;
+                        void* dst_out = flush ? rp[(size_t)p].e->d_hc_state_ : rp[(size_t)p].e->d_mixed_;
+                        void* dst = nullptr;
+                        if (p2p) {
+                            dst = bf16_row(dst_out, own_row, width);
+                        } else {
+                            auto* ag_bank = static_cast<uint16_t*>(e.h_tp_ag_) + e.tp_ag_stride_;
+                            dst = bf16_row(ag_bank, own_row, width);
+                        }
+                        const void* src = bf16_row_const(src_out, own_row, width);
+                        add_copy(r, dst, src, bytes, sig, wa, wb);
+                    }
+                    break;
+                }
+                case Q4SpMoePipeOp::PullAG: {
+                    if (use_int8) {
+                        const size_t wbytes = q4_tp_int8_wire_bytes((size_t)rows * (size_t)width);
+                        add_copy(r, ag_recv(e, t), h_ag(e, p, t), wbytes, sig, wa, wb);
+                    } else {
+                        auto* ag_bank = static_cast<uint16_t*>(e.h_tp_ag_) + e.tp_ag_stride_;
+                        void* dst_out = flush ? e.d_hc_state_ : e.d_mixed_;
+                        void* dst = bf16_row(dst_out, peer_row, width);
+                        const void* src = bf16_row_const(ag_bank, peer_row, width);
+                        add_copy(r, dst, src, bytes, sig, wa, wb);
+                    }
+                    break;
+                }
+                case Q4SpMoePipeOp::Block: {
+                    if (t < 0) {
+                        if (use_int8) {
+                            const int ag_elems = rows * H;
+                            const uint32_t gx_d = (uint32_t)(((size_t)(ag_elems >> 3) + 255u) / 256u);
+                            if (wa) e.l0_.ccs_wait(wa);
+                            e.l0_.launch(e.k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
+                                         bf16_row(e.d_mixed_, q4_pipe_row(M, p, 0), H), ag_recv(e, 0), e.d_tp_epoch_, ag_elems, 0);
+                            if (wb) e.l0_.ccs_wait(wb);
+                            e.l0_.launch(e.k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
+                                         bf16_row(e.d_mixed_, q4_pipe_row(M, p, 1), H), ag_recv(e, 1), e.d_tp_epoch_, ag_elems, 0);
+                        } else {
+                            wait_ab();
+                        }
+                        attn_block(0, e.d_mixed_, e.d_blk_out_, nullptr);
+                        ze_event_handle_t sig1 = resolve(Q4TPEvent{s_e.rank, s_e.slot + 6});
+                        if (use_int8) {
+                            const int rs_elems = rows * H;
+                            const uint32_t gx_q = (uint32_t)(((size_t)(rs_elems / kQ4TpInt8Block) * 16u + 255u) / 256u);
+                            e.l0_.launch(e.k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                                         bf16_row(e.d_blk_out_, q4_pipe_row(M, p, 0), H), rs_send(e, 0),
+                                         e.d_tp_epoch_, e.d_tp_err_, rs_elems, 0, 0);
+                            e.l0_.ccs_barrier_signal(sig);
+                            e.l0_.launch(e.k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                                         bf16_row(e.d_blk_out_, q4_pipe_row(M, p, 1), H), rs_send(e, 1),
+                                         e.d_tp_epoch_, e.d_tp_err_, rs_elems, 0, 0);
+                            e.l0_.ccs_barrier_signal(sig1);
+                        } else {
+                            e.l0_.ccs_barrier_signal(sig);
+                            e.l0_.ccs_barrier_signal(sig1);
+                        }
+                        break;
+                    }
+                    wait_ab();
+                    if (use_int8) {
+                        const int ag_elems = rows * H;
+                        const uint32_t gx_d = (uint32_t)(((size_t)(ag_elems >> 3) + 255u) / 256u);
+                        e.l0_.launch(e.k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
+                                     bf16_row(e.d_mixed_, peer_row, H), ag_recv(e, t), e.d_tp_epoch_, ag_elems, 0);
+                    }
+                    attn_block(half_base, bf16_row(e.d_mixed_, half_base, H), bf16_row(e.d_blk_out_, half_base, H), nullptr);
+                    if (use_int8) {
+                        const int rs_elems = rows * H;
+                        const uint32_t gx_q = (uint32_t)(((size_t)(rs_elems / kQ4TpInt8Block) * 16u + 255u) / 256u);
+                        e.l0_.launch(e.k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
+                                     bf16_row(e.d_blk_out_, peer_row, H), rs_send(e, t),
+                                     e.d_tp_epoch_, e.d_tp_err_, rs_elems, 0, 0);
+                    }
+                    e.l0_.ccs_barrier_signal(sig);
+                    break;
+                }
+                case Q4SpMoePipeOp::SendRS: {
+                    if (use_int8) {
+                        void* dst = p2p ? rs_recv(*rp[(size_t)p].e, t) : h_rs(e, p, t);
+                        add_copy(r, dst, rs_send(e, t), rs_wire, sig, wa, wb);
+                    } else {
+                        void* dst = p2p ? bf16_row(rp[(size_t)p].e->d_tp_recv_, peer_row, H)
+                                        : bf16_row(e.h_tp_ag_, peer_row, H);
+                        const void* src = bf16_row_const(e.d_blk_out_, peer_row, H);
+                        add_copy(r, dst, src, (size_t)rows * (size_t)H * sizeof(uint16_t), sig, wa, wb);
+                    }
+                    break;
+                }
+                case Q4SpMoePipeOp::PullRS: {
+                    if (use_int8) {
+                        add_copy(r, rs_recv(e, t), h_rs(e, r, t), rs_wire, sig, wa, wb);
+                    } else {
+                        void* dst = bf16_row(e.d_tp_recv_, own_row, H);
+                        const void* src = bf16_row_const(e.h_tp_ag_, own_row, H);
+                        add_copy(r, dst, src, (size_t)rows * (size_t)H * sizeof(uint16_t), sig, wa, wb);
+                    }
+                    break;
+                }
+                case Q4SpMoePipeOp::Wait:
+                    wait_ab();
+                    if (use_int8 && flush) {
+                        const int ag_elems = rows * width;
+                        const uint32_t gx_d = (uint32_t)(((size_t)(ag_elems >> 3) + 255u) / 256u);
+                        e.l0_.launch(e.k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
+                                     bf16_row(e.d_hc_state_, peer_row, width), ag_recv(e, t), e.d_tp_epoch_, ag_elems, 0);
+                    }
+                    break;
+                }
+            },
+            split_block);
         return i;
     }
 
@@ -16234,32 +19809,39 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     const int  sp_r0    = (M * tp_rank_) / tp_size_;
     const int  sp_rows  = (M * (tp_rank_ + 1)) / tp_size_ - sp_r0;
     const int  sp_start = std::max(cfg_.ple_layer_idx, 0);
+    Q4TpSpMoeState* sp_moe_st = q4_tp_sp_moe_get(this);
+    const bool sp_moe   = (sp_moe_st != nullptr);
+    const bool full     = tp_overlap_ && tp_overlap_->full;
+    const bool sp_m1_on = sp_moe && M == 1 && !sp && !full && !oh && !ep_active() && !moe_cpu_cold_active_ &&
+                          !env_flag_on("XE_NO_TP_SP_MOE_M1_SLOT_SHARD") &&
+                          (!is_xefitq() || qwen4_xefitq_moe_grouped_m1_ok(xefitq_.get(), layers_[(size_t)layer_begin_].moe_layer, 1));
+    ScopedSpMoeSlotM1 sp_m1_guard(sp_moe_st, sp_m1_on);
     auto row_bf16 = [&](void* base, int row_elems) {
         return static_cast<void*>(static_cast<uint16_t*>(base) + (size_t)sp_r0 * row_elems); };
     auto row_f32 = [&](void* base, int row_elems) {
         return static_cast<void*>(static_cast<float*>(base) + (size_t)sp_r0 * row_elems); };
-    auto sp_hc = [&](const Q4HyperConn& hc, bool hp) {
-        if (tp_overlap_ && hp && q4tp_overlap_hc_eligible(*this, hc)) {
+    auto sp_hc = [&](const Q4HyperConn& hc, bool hp, bool do_rs = true, bool do_ag = true) {
+        if (tp_overlap_ && !sp_moe && hp && do_rs && do_ag && q4tp_overlap_hc_eligible(*this, hc)) {
             tp_overlap_->hc(*this, hc, M);
             return;
         }
-        if (hp) tp_reduce_scatter_rows(d_blk_out_, M);
+        if (hp && do_rs) tp_reduce_scatter_rows(d_blk_out_, M);
         launch_hc(hc, row_bf16(d_hc_state_, 4 * H), row_bf16(d_blk_out_, H), row_f32(d_hc_inj_, 4), hp,
                   row_bf16(d_mixed_, H), row_f32(d_hc_inj_, 4), sp_rows);
-        tp_all_gather_rows(d_mixed_, d_tp_peer_mixed_, M, H);
+        if (do_ag) tp_all_gather_rows(d_mixed_, d_tp_peer_mixed_, M, H);
     };
     bool pending_ar = false;
     bool pending_moe_red = false;
     static const bool no_hc_moered_fuse = env_flag_on("XE_NO_HC_MOERED_FUSE");
-    const bool hc_moered_base = !no_hc_moered_fuse && fuse_ar && tp_peer_p2p_ && !sp && !oh &&
-                                !(tp_overlap_ && tp_overlap_->full) &&
+    const bool hc_moered_base = !no_hc_moered_fuse && fuse_ar && tp_peer_p2p_ && !sp && !sp_moe && !oh &&
+                                !full &&
                                 M == 1 && cfg_.top_k == 10 && (H & 127) == 0 && H <= 4096 &&
                                 (cfg_.hc_lowrank == 256 || cfg_.hc_lowrank == 320) &&
                                 use_w8a16_hc_ && k_hc_comb_norm_inj_moered10_ar_ != nullptr;
 
     auto flush_hc = [&](bool sp_cur) {
         if (sp_cur) {
-            tp_reduce_scatter_rows(d_blk_out_, M);
+            if (!sp_moe) tp_reduce_scatter_rows(d_blk_out_, M);
             l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)sp_rows, 1, 256, 1, 1,
                        row_bf16(d_hc_state_, 4 * H), row_bf16(d_blk_out_, H), row_f32(d_hc_inj_, 4), H);
         } else {
@@ -16465,7 +20047,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         // Attention HC (fuses previous layer MLP combine when l != 0 and l != ple_layer_idx).
         // attn_xr: d_mixed_ already FWHT-rotated for the block's first XeBit4 linear (XE_HC_FAST), or nullptr.
         void* attn_xr = nullptr;
-        if (sp_l) sp_hc(lw.attn_hc, has_prev);
+        if (sp_l) sp_hc(lw.attn_hc, has_prev, /*do_rs=*/!sp_moe, /*do_ag=*/true);
         else {
             void* rs = attn_hc_rot_signs(lw, M, exact_m1);
             attn_xr = launch_hc(lw.attn_hc, d_hc_state_, d_blk_out_, d_hc_inj_, has_prev, d_mixed_, d_hc_inj_, M,
@@ -16488,7 +20070,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
 
         // MLP HC (fuses attention residual combine!) + MoE. mlp_xr: d_mixed_ rotated for the MoE (XE_HC_FAST).
         void* mlp_xr = nullptr;
-        if (sp_l) sp_hc(lw.mlp_hc, true);
+        if (sp_l) sp_hc(lw.mlp_hc, true, /*do_rs=*/true, /*do_ag=*/!sp_moe);
         else {
             void* rs = mlp_hc_rot_signs(lw, M, exact_m1);
             mlp_xr = launch_hc(lw.mlp_hc, d_hc_state_, d_blk_out_, d_hc_inj_, true, d_mixed_, d_hc_inj_, M, pending_ar,
@@ -16496,7 +20078,9 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         }
         pending_ar = false;
         prof_mark(t_hc_ms, tp);
-        if (oh) {
+        if (sp_l && sp_moe) {
+            launch_moe(lw, row_bf16(d_mixed_, H), row_bf16(d_blk_out_, H), sp_rows, false, exact_m1);
+        } else if (oh) {
             launch_moe(lw, d_mixed_, d_blk_out_, M, mlp_xr != nullptr, exact_m1, 0, nullptr, /*offload_phase=*/1);
             oh->switch_routed(l);
             launch_moe(lw, d_mixed_, d_blk_out_, M, mlp_xr != nullptr, exact_m1, 0, nullptr, /*offload_phase=*/2);
@@ -16517,37 +20101,87 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             pending_moe_red = skipped_moered;
         }
         const bool next_comb_norm = !next_will_flush;
-        if (fuse_ar && next_comb_norm) pending_ar = true;
-        else if (sp && (next_will_flush ? (l >= sp_start) : (l + 1 >= sp_start))) { /* reduce-scatter runs at flush or consumer */ }
-        else enqueue_tp_allreduce(d_blk_out_, M);
+        const bool moe_needs_ar = !sp_moe || sp_m1_on;
+        if (moe_needs_ar) {
+            if (fuse_ar && next_comb_norm) pending_ar = true;
+            else if (sp && (next_will_flush ? (l >= sp_start) : (l + 1 >= sp_start))) { /* reduce-scatter runs at flush or consumer */ }
+            else enqueue_tp_allreduce(d_blk_out_, M);
+        }
         prof_mark(t_moe_ms, tp);
     };
 
-    const bool full = tp_overlap_ && tp_overlap_->full;
     if (full) {
-        int prev = -1;
-        auto flush_full = [&]() {
-            tp_overlap_->phase(*this, nullptr, prev, [](int, void*, void*, const Q4RsFuse*) {});
-            prev = -1;
-        };
-        for (int l = layer_begin_; l < layer_end_; ++l) {
-            const auto& lw = layers_[(size_t)l];
-            if (l == cfg_.ple_layer_idx) {
-                if (prev >= 0) flush_full();
-                run_ple(lw);
-            }
-            prev = tp_overlap_->phase(*this, &lw.attn_hc, prev, [&](int off, void* x, void* y, const Q4RsFuse*) {
-                if (!dflash_tap_slot_.empty() && dflash_tap_slot_[(size_t)l] >= 0) {
-                    l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + ((size_t)dflash_tap_slot_[(size_t)l] * max_batch_ + off) * H,
-                            x, (size_t)(M / 2) * H * 2);
+        if (sp_moe) {
+            int prev = -1;
+            int pending_mlp_l = -1;
+            const bool split_attn = tp_overlap_->split_attn;
+            const int attn_rows = split_attn ? (M / 2) : M;
+            auto run_sp_moe = [&](int ml, void* x, void* y, int rows) {
+                launch_moe(layers_[(size_t)ml], x, y, rows, false, false, 0, nullptr);
+            };
+            for (int l = layer_begin_; l < layer_end_; ++l) {
+                const auto& lw = layers_[(size_t)l];
+                auto attn_fn = [&](int off, void* x, void* y, const Q4RsFuse*) {
+                    if (!dflash_tap_slot_.empty() && dflash_tap_slot_[(size_t)l] >= 0) {
+                        l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + ((size_t)dflash_tap_slot_[(size_t)l] * max_batch_ + off) * H,
+                                x, (size_t)attn_rows * H * 2);
+                    }
+                    run_attention(lw, attn_rows, x, y, nullptr, off);
+                };
+                if (l == cfg_.ple_layer_idx) {
+                    if (pending_mlp_l >= 0) {
+                        const int ml = pending_mlp_l;
+                        tp_overlap_->phase_sp_moe(*this, &layers_[(size_t)ml].mlp_hc, nullptr, prev,
+                            [&](void* x, void* y, int rows) { run_sp_moe(ml, x, y, rows); },
+                            [](int, void*, void*, const Q4RsFuse*) {}, split_attn);
+                        prev = -1;
+                        pending_mlp_l = -1;
+                    }
+                    run_ple(lw);
                 }
-                run_attention(lw, M / 2, x, y, nullptr, off);
-            });
-            prev = tp_overlap_->phase(*this, &lw.mlp_hc, prev, [&](int, void* x, void* y, const Q4RsFuse* rs) {
-                launch_moe(lw, x, y, M / 2, false, false, 0, rs);
-            });
+                if (pending_mlp_l >= 0) {
+                    const int ml = pending_mlp_l;
+                    prev = tp_overlap_->phase_sp_moe(*this, &layers_[(size_t)ml].mlp_hc, &lw.attn_hc, prev,
+                        [&](void* x, void* y, int rows) { run_sp_moe(ml, x, y, rows); },
+                        attn_fn, split_attn);
+                } else {
+                    prev = tp_overlap_->phase(*this, &lw.attn_hc, prev, attn_fn, split_attn);
+                }
+                pending_mlp_l = l;
+            }
+            if (pending_mlp_l >= 0) {
+                const int ml = pending_mlp_l;
+                tp_overlap_->phase_sp_moe(*this, &layers_[(size_t)ml].mlp_hc, nullptr, prev,
+                    [&](void* x, void* y, int rows) { run_sp_moe(ml, x, y, rows); },
+                    [](int, void*, void*, const Q4RsFuse*) {}, split_attn);
+            }
+        } else {
+            int prev = -1;
+            auto flush_full = [&]() {
+                tp_overlap_->phase(*this, nullptr, prev, [](int, void*, void*, const Q4RsFuse*) {});
+                prev = -1;
+            };
+            for (int l = layer_begin_; l < layer_end_; ++l) {
+                const auto& lw = layers_[(size_t)l];
+                if (l == cfg_.ple_layer_idx) {
+                    if (prev >= 0) flush_full();
+                    run_ple(lw);
+                }
+                prev = tp_overlap_->phase(*this, &lw.attn_hc, prev, [&](int off, void* x, void* y, const Q4RsFuse*) {
+                    if (!dflash_tap_slot_.empty() && dflash_tap_slot_[(size_t)l] >= 0) {
+                        l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + ((size_t)dflash_tap_slot_[(size_t)l] * max_batch_ + off) * H,
+                                x, (size_t)(M / 2) * H * 2);
+                    }
+                    run_attention(lw, M / 2, x, y, nullptr, off);
+                });
+                const bool split_moe = tp_overlap_->split_moe;
+                const int moe_rows = split_moe ? (M / 2) : M;
+                prev = tp_overlap_->phase(*this, &lw.mlp_hc, prev, [&](int, void* x, void* y, const Q4RsFuse* rs) {
+                    launch_moe(lw, x, y, moe_rows, false, false, 0, rs);
+                }, split_moe);
+            }
+            flush_full();
         }
-        flush_full();
     } else if (!loop_.enabled) {
         for (int l = run_begin; l < run_end; ++l) {
             bool next_flush = (l + 1 == run_end) || (l + 1 == cfg_.ple_layer_idx);
@@ -16613,7 +20247,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     if (oh) oh->begin_tail(run_end - 1);
     if (!full) {
         if (sp) {
-            tp_reduce_scatter_rows(d_blk_out_, M);
+            if (!sp_moe) tp_reduce_scatter_rows(d_blk_out_, M);
             l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)sp_rows, 1, 256, 1, 1,
                        row_bf16(d_hc_state_, 4 * H), row_bf16(d_blk_out_, H), row_f32(d_hc_inj_, 4), H);
             tp_all_gather_rows(d_hc_state_, d_tp_peer_state_, M, 4 * H);
@@ -16941,11 +20575,12 @@ bool Qwen4Engine::execute_offload_replay_step(int M, int bucket, bool is_verify,
 
 void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
     if (!use_graph_replay_ || l0_.ts_enabled_) return;
+    if (!qwen4_xefitq_moe_graph_ok(xefitq_.get(), 1)) return;
     if (env_flag_on("XE_NO_WARMUP_GRAPHS")) return;
     auto t0 = std::chrono::steady_clock::now();
     const bool topk_greedy = (tp_size_ > 1);
     const int max_m = std::clamp(max_verify_m, 1, std::min(max_decode_batch_, kMaxSingleVerifyM));
-    const int max_b = (max_seq_ > cfg_.qsa_index().first_sparse_pos()) ? 2 : ((max_seq_ > 512) ? 1 : 0);
+    const int max_b = depth_bucket(std::max(0, max_seq_ - 1));
     int n_rec = 0;
     for (int b = 0; b <= max_b; ++b) {
         get_or_record_m1_graph(b, topk_greedy);
@@ -16955,6 +20590,7 @@ void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
             ++n_rec;
         }
         for (int m = 2; m <= max_m; ++m) {
+            if (!qwen4_xefitq_moe_graph_ok(xefitq_.get(), m)) continue;
             get_or_record_verify_graph(m, b, topk_greedy);
             ++n_rec;
             if (include_topk && !topk_greedy) {
@@ -17090,10 +20726,36 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         }
     }
 
-    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && M == 1 && !is_verify) {
+    const auto sub_bucket_graph = [&](int rows, bool verify_flag) -> CachedGraph* {
+        static const bool no_subbucket = env_flag_on("XE_NO_QSA_SUBBUCKET");
+        if (no_subbucket || bucket < 2 || tree_verify_active_) return nullptr;
+        const int sub_stride = qwen4_qsa_pos_score_stride(pos_max, max_seq_, cfg_.indexer_compress_ratio, /*replayable=*/true);
+        if (sub_stride >= bucket_score_stride(bucket)) return nullptr;
+        const Q4StepGraphKey key{rows, active_slot_, bucket, /*lm_head=*/true, verify_flag,
+                                 Q4QsaChunkShape{0, sub_stride}, topk ? 1 : 0,
+                                 static_cast<uint8_t>(gdn_state_dtype_)};
+        auto it = graph_step_.find(key);
+        if (it == graph_step_.end()) {
+            make_room_for_graph(graph_step_, kStepGraphCacheSize);
+            const Q4QsaStepScope qsa_ov(sub_stride, sub_stride);
+            ze_command_list_handle_t cl = l0_.begin_record();
+            enqueue_step_body(rows, bucket, /*compute_lm_head=*/true, verify_flag, topk, /*replayable=*/true);
+            l0_.end_record(cl);
+            it = graph_step_.emplace(key, CachedGraph{cl, 0}).first;
+        }
+        return &it->second;
+    };
+
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && M == 1 && !is_verify &&
+        qwen4_xefitq_moe_graph_ok(xefitq_.get(), 1)) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            l0_.execute_recorded(get_or_record_m1_graph(bucket, topk));
+            if (CachedGraph* cg = sub_bucket_graph(1, /*verify_flag=*/false)) {
+                l0_.execute_recorded(cg->commands);
+                cg->last_submission = l0_.submit_seq_;
+            } else {
+                l0_.execute_recorded(get_or_record_m1_graph(bucket, topk));
+            }
             ue_finish_forward(M, is_verify);
             topk_ready_ = topk;
             if (out_next_tokens) out_next_tokens[0] = h_out_tok_[0];
@@ -17108,10 +20770,16 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             throw;
         }
     }
-    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && is_verify && M >= 1 && M <= std::min(max_decode_batch_, kMaxSingleVerifyM)) {
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && is_verify && M >= 1 && M <= std::min(max_decode_batch_, kMaxSingleVerifyM) &&
+        qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            l0_.execute_recorded(get_or_record_verify_graph(M, bucket, topk));
+            if (CachedGraph* cg = sub_bucket_graph(M, /*verify_flag=*/true)) {
+                l0_.execute_recorded(cg->commands);
+                cg->last_submission = l0_.submit_seq_;
+            } else {
+                l0_.execute_recorded(get_or_record_verify_graph(M, bucket, topk));
+            }
             ue_finish_forward(M, is_verify);
             topk_ready_ = topk;
             if (out_next_tokens) {
@@ -17135,6 +20803,13 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     try {
         {
             const HostScope prof(HostPhase::Submit);
+            static const bool no_subbucket = env_flag_on("XE_NO_QSA_SUBBUCKET");
+            const int decode_lim = q4_step_decode_rows(is_verify, max_decode_batch_);
+            const int eager_stride = (!no_subbucket && bucket >= 2 && M <= decode_lim)
+                                         ? qwen4_qsa_pos_score_stride(pos_max, max_seq_, cfg_.indexer_compress_ratio, /*replayable=*/false)
+                                         : 0;
+            const int eager_comp_g = (bucket >= 2) ? cfg_.qsa_index().groups_at(pos_max) : -1;
+            const Q4QsaStepScope qsa_ov(eager_stride, eager_comp_g);
             enqueue_step_body(M, bucket, compute_lm_head, is_verify, topk);
         }
         if (compute_lm_head && dump_last_logits != nullptr) {
@@ -17600,7 +21275,8 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(mtp_pos[0] & ~3);
     ensure_slot_kv_capacity(active_slot_, mtp_pos[M - 1] + 1);
     int bucket = depth_bucket(mtp_pos[M - 1]);
-    if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
+    if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head &&
+        qwen4_xefitq_moe_graph_ok(xefitq_.get(), 1)) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
             l0_.execute_recorded(get_or_record_mtp1_graph(bucket, compute_topk));
@@ -17612,7 +21288,8 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
             throw;
         }
     }
-    if (use_graph_replay_ && !mrope_step_active_ && from_target_h && M >= 1 && M <= std::min(max_decode_batch_, 8) && compute_lm_head) {
+    if (use_graph_replay_ && !mrope_step_active_ && from_target_h && M >= 1 && M <= std::min(max_decode_batch_, 8) && compute_lm_head &&
+        qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
             l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket, compute_topk));
@@ -17875,7 +21552,6 @@ void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slo
             }
             launch_qsa_topk512(d_idx_scores_, pos_m, d_idx_sel_, n, score_stride);
             const int sp_splits = std::min(num_splits, 64);
-            const bool bf16_kv_s1 = !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
             if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
                 k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
                 l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
@@ -17887,7 +21563,8 @@ void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slo
                            (uint32_t)(gqa * 16), 1, 1,
                            q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
                            d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-            } else if (bf16_kv_s1 && gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
+            } else if (!kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8) &&
+                       gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
                 l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
                            q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
                            d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
@@ -18059,7 +21736,8 @@ void Qwen4Engine::mtp_forward_slots(const MtpSlotRequest* reqs, int num_slots, b
                                       (contiguous_lanes ? 4u : 0u) |
                                       (direct_lmh ? 8u : 0u));
 
-    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_) {
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ &&
+        qwen4_xefitq_moe_graph_ok(xefitq_.get(), M_tot)) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
             auto it = graph_mtp_multi_slot_.find(gkey);
@@ -18507,21 +22185,54 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
     pending_cl_ = nullptr;
     pending_graph_ = nullptr;
     last_used_recorded_ = false;
-    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && !is_verify && M == 1) {
+    const auto sub_bucket_graph = [&](int rows, bool verify_flag) -> CachedGraph* {
+        static const bool no_subbucket = env_flag_on("XE_NO_QSA_SUBBUCKET");
+        if (no_subbucket || bucket < 2 || tree_verify_active_) return nullptr;
+        const int pos_max = h_pos_stage_[rows - 1];
+        const int sub_stride = qwen4_qsa_pos_score_stride(pos_max, max_seq_, cfg_.indexer_compress_ratio, /*replayable=*/true);
+        if (sub_stride >= bucket_score_stride(bucket)) return nullptr;
+        const Q4StepGraphKey key{rows, active_slot_, bucket, /*lm_head=*/true, verify_flag,
+                                 Q4QsaChunkShape{0, sub_stride}, /*stage_bank=*/1,
+                                 static_cast<uint8_t>(gdn_state_dtype_)};
+        auto it = graph_step_.find(key);
+        if (it == graph_step_.end()) {
+            make_room_for_graph(graph_step_, kStepGraphCacheSize);
+            const Q4QsaStepScope qsa_ov(sub_stride, sub_stride);
+            ze_command_list_handle_t cl = l0_.begin_record();
+            enqueue_step_body(rows, bucket, /*compute_lm_head=*/true, verify_flag, /*compute_topk=*/true, /*replayable=*/true);
+            l0_.end_record(cl);
+            it = graph_step_.emplace(key, CachedGraph{cl, 0}).first;
+        }
+        return &it->second;
+    };
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && !is_verify && M == 1 &&
+        qwen4_xefitq_moe_graph_ok(xefitq_.get(), 1)) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        pending_cl_ = get_or_record_m1_graph(bucket, /*compute_topk=*/true);
+        if (CachedGraph* cg = sub_bucket_graph(1, /*verify_flag=*/false)) {
+            pending_cl_ = cg->commands;
+            pending_graph_ = cg;
+        } else {
+            pending_cl_ = get_or_record_m1_graph(bucket, /*compute_topk=*/true);
+        }
         last_used_recorded_ = true;
         return;
     }
-    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && is_verify && M >= 1 && M <= std::min(max_decode_batch_, kMaxSingleVerifyM)) {
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && is_verify && M >= 1 && M <= std::min(max_decode_batch_, kMaxSingleVerifyM) &&
+        qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        pending_cl_ = get_or_record_verify_graph(M, bucket, /*compute_topk=*/true);
+        if (CachedGraph* cg = sub_bucket_graph(M, /*verify_flag=*/true)) {
+            pending_cl_ = cg->commands;
+            pending_graph_ = cg;
+        } else {
+            pending_cl_ = get_or_record_verify_graph(M, bucket, /*compute_topk=*/true);
+        }
         last_used_recorded_ = true;
         return;
     }
     if (tp_size_ > 1) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        if (!tp_overlap_ && !l0_.ts_enabled_ && !mrope_step_active_ && (!ue_collect_ || ue_device_count_)) {
+        if (!tp_overlap_ && !l0_.ts_enabled_ && !mrope_step_active_ && (!ue_collect_ || ue_device_count_) &&
+            qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
             const int stage_bank = (active_stage_bank_ && M > max_decode_batch_) ? 1 : 0;
             const Q4StepGraphKey key{M, active_slot_, bucket, compute_lm_head, is_verify,
                                      step_qsa_shape(M, bucket, /*replayable=*/true, is_verify), stage_bank,
@@ -18551,6 +22262,11 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
             transient_cl_ = nullptr;
             pending_cl_ = cl;
             last_used_recorded_ = true;
+            return;
+        }
+        if (!qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
+            enqueue_step_body(M, bucket, compute_lm_head, is_verify, /*compute_topk=*/true);
+            imm_dirty_ = true;
             return;
         }
         transient_cl_ = l0_.begin_record();
@@ -18723,11 +22439,21 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 0, 1, nullptr, want_tp2_dual);
         }
 
+        if (tp_size_ > 1) {
+            const bool r0_sp = q4_tp_sp_moe_active(ranks_[0].get());
+            for (int r = 1; r < tp_size_; ++r) {
+                if (q4_tp_sp_moe_active(ranks_[r].get()) != r0_sp) {
+                    throw std::runtime_error("Fail-closed: TP ranks disagreed on Sequence-Parallel MoE (heterogeneous VRAM)");
+                }
+            }
+        }
+
         if (want_tp2_dual && ranks_[0]->is_exl3_ && ranks_[0]->cfg_.num_experts > 0) {
             const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
             const auto td0 = std::chrono::steady_clock::now();
             Qwen4Engine& r0 = *ranks_[0];
             Qwen4Engine& r1 = *ranks_[1];
+            const bool sp_moe_dual = q4_tp_sp_moe_active(&r0);
             const Exl3Config& ecfg = r0.exl3_cfg_;
             const int L = r0.cfg_.num_layers;
             const int E = r0.cfg_.num_experts;
@@ -18859,8 +22585,9 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                     if ((full_K & 127) != 0 || (full_N & 127) != 0) {
                         throw std::runtime_error("Fail-closed: EXL3 MoE requires K%128==0 and N%128==0");
                     }
-                    const auto s0 = q4_mlp_slice(col ? full_N : full_K, 0, 2, l);
-                    const auto s1 = q4_mlp_slice(col ? full_N : full_K, 1, 2, l);
+                    const auto s0 = sp_moe_dual ? Q4MlpSlice{0, col ? full_N : full_K}
+                                                : q4_mlp_slice(col ? full_N : full_K, 0, 2, l);
+                    const auto s1 = sp_moe_dual ? s0 : q4_mlp_slice(col ? full_N : full_K, 1, 2, l);
                     const int k0s = col ? 0 : s0.begin, k0l = col ? full_K : s0.width;
                     const int n0s = col ? s0.begin : 0, n0l = col ? s0.width : full_N;
                     const int k1s = col ? 0 : s1.begin, k1l = col ? full_K : s1.width;
@@ -18889,29 +22616,6 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                     const size_t suh0_e = (size_t)E * (size_t)k0l, svh0_e = (size_t)E * (size_t)n0l, st0_w = (size_t)E * wpe0;
                     const size_t suh1_e = (size_t)E * (size_t)k1l, svh1_e = (size_t)E * (size_t)n1l, st1_w = (size_t)E * wpe1;
 
-                    auto& b0 = pipe0.next_bank(suh0_e, svh0_e, st0_w);
-                    auto& b1 = bp1.next(suh1_e, svh1_e, st1_w);
-
-                    const auto tr0 = std::chrono::steady_clock::now();
-                    pipe0.workers.run([&](int t, int nthr) {
-                        const int e0 = (int)((int64_t)t * E / nthr);
-                        const int e1 = (int)((int64_t)(t + 1) * E / nthr);
-                        uint16_t *su0 = b0.suh_ptr(), *sv0 = b0.svh_ptr(); uint32_t* st0 = b0.st_ptr();
-                        uint16_t *su1 = b1.suh_ptr(), *sv1 = b1.svh_ptr(); uint32_t* st1 = b1.st_ptr();
-                        for (int oi = e0; oi < e1; ++oi) {
-                            const int e = ord[(size_t)oi];
-                            const uint16_t* raw = reinterpret_cast<const uint16_t*>(tr_v[(size_t)e]->data);
-                            exl3_copy_f16_scale_slice(*su_v[(size_t)e], (size_t)k0s, su0 + (size_t)e * (size_t)k0l, (size_t)k0l);
-                            exl3_copy_f16_scale_slice(*sv_v[(size_t)e], (size_t)n0s, sv0 + (size_t)e * (size_t)n0l, (size_t)n0l);
-                            exl3_pack_supertile_slice_fast_1t(raw, full_K, full_N, bits2, k0s, k0l, n0s, n0l, st0 + (size_t)e * wpe0);
-                            exl3_copy_f16_scale_slice(*su_v[(size_t)e], (size_t)k1s, su1 + (size_t)e * (size_t)k1l, (size_t)k1l);
-                            exl3_copy_f16_scale_slice(*sv_v[(size_t)e], (size_t)n1s, sv1 + (size_t)e * (size_t)n1l, (size_t)n1l);
-                            exl3_pack_supertile_slice_fast_1t(raw, full_K, full_N, bits2, k1s, k1l, n1s, n1l, st1 + (size_t)e * wpe1);
-                        }
-                    });
-                    const auto tr1 = std::chrono::steady_clock::now();
-                    repack_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
-
                     auto make_moe = [&](L0Runtime& rt, Exl3MoeLoadPipe::Bank& bk, int kl, int nl,
                                         size_t suh_e, size_t svh_e, size_t st_w) -> Q4MoE {
                         Q4MoE m; m.bits = 0; m.is_exl3 = true; m.exl3_bits2 = bits2; m.E = E; m.K = kl; m.N = nl;
@@ -18923,11 +22627,62 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                         rt.h2d(m.svh, bk.svh_ptr(), svh_e * sizeof(uint16_t));
                         return m;
                     };
-                    Q4MoE m0 = make_moe(*l0s_[0], b0, k0l, n0l, suh0_e, svh0_e, st0_w);
-                    Q4MoE m1 = make_moe(*l0s_[1], b1, k1l, n1l, suh1_e, svh1_e, st1_w);
-                    pipe0.mark_submitted();
-                    bp1.submit();
-                    h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr1).count();
+                    Q4MoE m0{}, m1{};
+                    if (sp_moe_dual) {
+                        // SP-MoE: pack full unsharded MoE ONCE into shared-context b0, wait both GPUs before reuse.
+                        bp1.wait_bank(pipe0.cur);
+                        auto& b0 = pipe0.next_bank(suh0_e, svh0_e, st0_w);
+                        const auto tr0 = std::chrono::steady_clock::now();
+                        pipe0.workers.run([&](int t, int nthr) {
+                            const int e0 = (int)((int64_t)t * E / nthr);
+                            const int e1 = (int)((int64_t)(t + 1) * E / nthr);
+                            uint16_t *su0 = b0.suh_ptr(), *sv0 = b0.svh_ptr(); uint32_t* st0 = b0.st_ptr();
+                            for (int oi = e0; oi < e1; ++oi) {
+                                const int e = ord[(size_t)oi];
+                                const uint16_t* raw = reinterpret_cast<const uint16_t*>(tr_v[(size_t)e]->data);
+                                exl3_copy_f16_scale_slice(*su_v[(size_t)e], 0, su0 + (size_t)e * (size_t)k0l, (size_t)k0l);
+                                exl3_copy_f16_scale_slice(*sv_v[(size_t)e], 0, sv0 + (size_t)e * (size_t)n0l, (size_t)n0l);
+                                exl3_pack_supertile_slice_fast_1t(raw, full_K, full_N, bits2, 0, k0l, 0, n0l, st0 + (size_t)e * wpe0);
+                            }
+                        });
+                        const auto tr1 = std::chrono::steady_clock::now();
+                        repack_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+                        m0 = make_moe(*l0s_[0], b0, k0l, n0l, suh0_e, svh0_e, st0_w);
+                        m1 = make_moe(*l0s_[1], b0, k0l, n0l, suh0_e, svh0_e, st0_w);
+                        bp1.cur = pipe0.cur;
+                        pipe0.mark_submitted();
+                        bp1.submit();
+                        h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr1).count();
+                    } else {
+                        auto& b0 = pipe0.next_bank(suh0_e, svh0_e, st0_w);
+                        auto& b1 = bp1.next(suh1_e, svh1_e, st1_w);
+
+                        const auto tr0 = std::chrono::steady_clock::now();
+                        pipe0.workers.run([&](int t, int nthr) {
+                            const int e0 = (int)((int64_t)t * E / nthr);
+                            const int e1 = (int)((int64_t)(t + 1) * E / nthr);
+                            uint16_t *su0 = b0.suh_ptr(), *sv0 = b0.svh_ptr(); uint32_t* st0 = b0.st_ptr();
+                            uint16_t *su1 = b1.suh_ptr(), *sv1 = b1.svh_ptr(); uint32_t* st1 = b1.st_ptr();
+                            for (int oi = e0; oi < e1; ++oi) {
+                                const int e = ord[(size_t)oi];
+                                const uint16_t* raw = reinterpret_cast<const uint16_t*>(tr_v[(size_t)e]->data);
+                                exl3_copy_f16_scale_slice(*su_v[(size_t)e], (size_t)k0s, su0 + (size_t)e * (size_t)k0l, (size_t)k0l);
+                                exl3_copy_f16_scale_slice(*sv_v[(size_t)e], (size_t)n0s, sv0 + (size_t)e * (size_t)n0l, (size_t)n0l);
+                                exl3_pack_supertile_slice_fast_1t(raw, full_K, full_N, bits2, k0s, k0l, n0s, n0l, st0 + (size_t)e * wpe0);
+                                exl3_copy_f16_scale_slice(*su_v[(size_t)e], (size_t)k1s, su1 + (size_t)e * (size_t)k1l, (size_t)k1l);
+                                exl3_copy_f16_scale_slice(*sv_v[(size_t)e], (size_t)n1s, sv1 + (size_t)e * (size_t)n1l, (size_t)n1l);
+                                exl3_pack_supertile_slice_fast_1t(raw, full_K, full_N, bits2, k1s, k1l, n1s, n1l, st1 + (size_t)e * wpe1);
+                            }
+                        });
+                        const auto tr1 = std::chrono::steady_clock::now();
+                        repack_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+
+                        m0 = make_moe(*l0s_[0], b0, k0l, n0l, suh0_e, svh0_e, st0_w);
+                        m1 = make_moe(*l0s_[1], b1, k1l, n1l, suh1_e, svh1_e, st1_w);
+                        pipe0.mark_submitted();
+                        bp1.submit();
+                        h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr1).count();
+                    }
 
                     auto& lw0 = r0.layers_[(size_t)l];
                     auto& lw1 = r1.layers_[(size_t)l];
@@ -18948,8 +22703,9 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
             r1.vram_weights_bytes_ += (b1_after >= b1_before) ? (b1_after - b1_before) : 0ULL;
             r0.exl3_cfg_.tensors.clear();
             const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-            std::fprintf(stderr, "[Qwen4-TP2] Dual-rank 1-pass EXL3 MoE load (%dL, pinned=%d/%d, prefetch=%d) in %.2fs%s\n",
-                         L, pipe0.banks[0].pinned ? 1 : 0, bp1.banks[0].pinned ? 1 : 0, use_prefetch ? 1 : 0,
+            std::fprintf(stderr, "[Qwen4-TP2] Dual-rank 1-pass EXL3 MoE load (%dL%s, pinned=%d/%d, prefetch=%d) in %.2fs%s\n",
+                         L, sp_moe_dual ? ", SP-MoE" : "",
+                         pipe0.banks[0].pinned ? 1 : 0, bp1.banks[0].pinned ? 1 : 0, use_prefetch ? 1 : 0,
                          tot_ms / 1000.0, prof ? "" : "");
             if (prof) {
                 std::fprintf(stderr, "[load-prof] tp2_dual: total=%.1fms pref_wait=%.1fms meta=%.1fms repack=%.1fms h2d_submit=%.1fms wait0=%.1fms wait1=%.1fms\n",
@@ -19027,9 +22783,9 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 }
                 want_overlap = false;
                 want_full_overlap = false;
-            } else if (tp_size_ != 2 || ranks_[0]->max_batch_ < 4096) {
+            } else if (tp_size_ != 2 || ranks_[0]->max_batch_ < 1024) {
                 if (explicit_overlap) {
-                    throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 requires --tp 2 and --prefill-chunk >= 4096");
+                    throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 requires --tp 2 and --prefill-chunk >= 1024");
                 }
                 want_overlap = false;
                 want_full_overlap = false;
@@ -19079,8 +22835,9 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 tp_full_overlap_ = want_full_overlap;
                 if (want_full_overlap) {
                     std::fprintf(stderr,
-                                 "[Qwen4-TP2] full-layer %s BCS/CCS pipeline enabled (%u cross-device events/rank; M=4096..8192 step 1024, half=M/2, quarter=M/4)\n",
-                                 tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
+                                 "[Qwen4-TP2] full-layer %s%s BCS/CCS pipeline enabled (%u cross-device events/rank; M=1024..8192 step 512, half=M/2, quarter=M/4)\n",
+                                 tp_overlap_serial_ ? "serialized" : "overlapped",
+                                 q4_tp_sp_moe_active(ranks_[0].get()) ? " SP-MoE" : "", n_events);
                 } else {
                     std::fprintf(stderr, "[Qwen4-TP2] HC microbatch RS/AG %s BCS plan enabled (%u cross-device events/rank)\n",
                                  tp_overlap_serial_ ? "serialized" : "overlapped", n_events);
@@ -19159,9 +22916,18 @@ void Qwen4TPGroup::set_tp_prefill_int8(bool on) {
 }
 
 void Qwen4TPGroup::set_use_graph_replay(bool v) {
-    use_graph_replay_ = v;
-    if (!v) clear_overlap_graphs(true);
-    for (auto& rk : ranks_) rk->use_graph_replay_ = v;
+    bool eff = v;
+    if (eff) {
+        for (const auto& rk : ranks_) {
+            if (!qwen4_xefitq_moe_graph_ok(rk->xefitq_.get(), 1)) {
+                eff = false;
+                break;
+            }
+        }
+    }
+    use_graph_replay_ = eff;
+    if (!eff) clear_overlap_graphs(true);
+    for (auto& rk : ranks_) rk->use_graph_replay_ = eff;
 }
 
 void Qwen4TPGroup::warmup_graphs(int max_verify_m, bool include_topk) {
@@ -19461,15 +23227,20 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     if (ranks_[0]->l0_.ts_enabled_) ranks_[0]->l0_.ts_begin();
     std::unique_ptr<Q4TPOverlap> overlap_plan;
     Q4TPOverlap* active_plan = nullptr;
+    const bool sp_moe_grp = q4_tp_sp_moe_active(ranks_[0].get());
     const bool overlap_base = tp_overlap_enabled_ && tp_size_ == 2 &&
-                              M >= 4096 && !is_verify &&
-                              !ranks_[0]->loop_.enabled && !env_flag_on("XE_NO_TP_SP");
-    const bool full_shape = M <= 8192 && (M % 1024) == 0 && !ranks_[0]->mrope_step_active_;
+                              M >= 1024 && !is_verify &&
+                              !ranks_[0]->loop_.enabled && !env_flag_on("XE_NO_TP_SP") &&
+                              qwen4_xefitq_moe_graph_ok(ranks_[0]->xefitq_.get(), M) &&
+                              qwen4_xefitq_moe_graph_ok(ranks_[1]->xefitq_.get(), M);
+    const bool full_shape = M <= 8192 && (M % 512) == 0 && !ranks_[0]->mrope_step_active_;
     const bool use_full_overlap = overlap_base && tp_full_overlap_ && full_shape;
-    const bool use_overlap = overlap_base && (tp_full_overlap_ ? use_full_overlap : (M % 4096) == 0);
+    const bool use_overlap = overlap_base && ((tp_full_overlap_ || sp_moe_grp) ? use_full_overlap : (M >= 4096 && (M % 4096) == 0));
     const bool can_cache_overlap = use_overlap && use_graph_replay_ && !env_flag_on("XE_NO_TP_OVERLAP_CACHE") &&
                                    !ranks_[0]->l0_.ts_enabled_ && !ranks_[1]->l0_.ts_enabled_ &&
                                    !ranks_[0]->mrope_step_active_ &&
+                                   qwen4_xefitq_moe_graph_ok(ranks_[0]->xefitq_.get(), M) &&
+                                   qwen4_xefitq_moe_graph_ok(ranks_[1]->xefitq_.get(), M) &&
                                    (!ranks_[0]->ue_collect_ || ranks_[0]->ue_device_count_) &&
                                    (!ranks_[1]->ue_collect_ || ranks_[1]->ue_device_count_);
     OverlapGraphKey ov_key{};
@@ -19487,7 +23258,7 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
         ov_key.use_int8 = q4_tp_use_int8(ranks_[0]->tp_prefill_int8_, M);
         ov_key.dflash_taps = (ranks_[0]->dflash_taps_ != nullptr);
         ov_key.gdn_state_dtype = static_cast<uint8_t>(ranks_[0]->gdn_state_dtype_);
-        if (use_full_overlap) {
+        if (use_full_overlap && Q4TPOverlap::resolve_split_attn(M, sp_moe_grp)) {
             const int half = M / 2;
             const int end0 = positions[half - 1];
             const int end1 = positions[M - 1];
@@ -19534,8 +23305,8 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
 #ifdef XE_SERVE_FAULT_INJECT
             tp_fault_inject_overlap(/*after_drain=*/false);
 #endif
+            overlap_submitting = true;
             for (int r = 0; r < 2; ++r) {
-                overlap_submitting = true;
                 ranks_[r]->l0_.submit_recorded(cached_ov->cl[r]);
             }
             active_plan->issue(cached_ov->bcs_cl);
@@ -19635,20 +23406,51 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
 #ifdef XE_SERVE_FAULT_INJECT
             tp_fault_inject_overlap(/*after_drain=*/false);
 #endif
+            overlap_submitting = true;
             for (int r = 0; r < 2; ++r) {
-                overlap_submitting = true;
                 ranks_[r]->l0_.submit_recorded(cl[r]);
             }
             active_plan->issue(cached_ov ? cached_ov->bcs_cl : nullptr);
         } else {
             run_deferred_gather_sync();
-            // 2. Phase 1: record/prepare CLs on ALL ranks BEFORE submitting any rank (P1-2: zero barrier spin during recording!)
+            bool need_imm_parallel = false;
             for (int r = 0; r < tp_size_; ++r) {
-                ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+                if (!qwen4_xefitq_moe_graph_ok(ranks_[r]->xefitq_.get(), M)) {
+                    need_imm_parallel = true;
+                    break;
+                }
             }
-            // Phase 2: submit ALL ranks back-to-back asynchronously!
-            for (int r = 0; r < tp_size_; ++r) {
-                ranks_[r]->submit_prepared_forward_cl();
+            if (need_imm_parallel) {
+                std::vector<std::exception_ptr> rank_err((size_t)tp_size_);
+                std::vector<std::jthread> workers;
+                workers.reserve((size_t)std::max(0, tp_size_ - 1));
+                for (int r = 1; r < tp_size_; ++r) {
+                    workers.emplace_back([&, r]() {
+                        try {
+                            ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+                        } catch (...) {
+                            rank_err[(size_t)r] = std::current_exception();
+                        }
+                    });
+                }
+                try {
+                    ranks_[0]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+                } catch (...) {
+                    rank_err[0] = std::current_exception();
+                }
+                workers.clear();
+                for (auto& ep : rank_err) {
+                    if (ep) std::rethrow_exception(ep);
+                }
+            } else {
+                // 2. Phase 1: record/prepare CLs on ALL ranks BEFORE submitting any rank (P1-2: zero barrier spin during recording!)
+                for (int r = 0; r < tp_size_; ++r) {
+                    ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
+                }
+                // Phase 2: submit ALL ranks back-to-back asynchronously!
+                for (int r = 0; r < tp_size_; ++r) {
+                    ranks_[r]->submit_prepared_forward_cl();
+                }
             }
         }
         ranks_[0]->prefetch_next_chunk(hint, M, is_verify, compute_lm_head);
@@ -21090,7 +24892,6 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                         }
                         launch_qsa_topk512(d_idx_scores_, pos_m, d_idx_sel_, n, score_stride);
                         int sp_splits = std::min(num_splits, 64);
-                        const bool bf16_kv_s1 = !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
                         if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
                             k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
                             l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
@@ -21102,7 +24903,8 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                        (uint32_t)(gqa * 16), 1, 1,
                                        q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
                                        d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-                        } else if (bf16_kv_s1 && gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
+                        } else if (!kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8) &&
+                                   gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
                             l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
                                        q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
                                        d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
@@ -21264,7 +25066,8 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
             m += n;
         }
     }
-    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && M >= 1 && M <= 32) {
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && M >= 1 && M <= 32 &&
+        qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         // Graphs embed slot buffers, position-depth kernels and the vision/commit choice.
         MultiSlotGraphKey key{};
@@ -21296,7 +25099,7 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
         pending_graph_ = &graph->second;
         return;
     }
-    if (tp_size_ > 1) {
+    if (tp_size_ > 1 && qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t cl = nullptr;
         try {
@@ -21441,9 +25244,40 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
             ranks_[r]->mrope_step_active_ = ranks_[0]->mrope_step_active_;
             ranks_[r]->mrope_pool_prev_ = ranks_[0]->mrope_pool_prev_;
         }
-        // 2-phase prepare -> submit across all ranks: zero TP barrier spin during cold CL recording!
-        for (int r = 0; r < tp_size_; ++r) ranks_[r]->prepare_multi_slot_cl(slot_ids, positions, M, true, verify);
-        for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_prepared_multi_slot_cl();
+        bool need_imm_parallel = false;
+        for (int r = 0; r < tp_size_; ++r) {
+            if (!qwen4_xefitq_moe_graph_ok(ranks_[r]->xefitq_.get(), M)) {
+                need_imm_parallel = true;
+                break;
+            }
+        }
+        if (need_imm_parallel) {
+            std::vector<std::exception_ptr> rank_err((size_t)tp_size_);
+            std::vector<std::jthread> workers;
+            workers.reserve((size_t)std::max(0, tp_size_ - 1));
+            for (int r = 1; r < tp_size_; ++r) {
+                workers.emplace_back([&, r]() {
+                    try {
+                        ranks_[r]->prepare_multi_slot_cl(slot_ids, positions, M, true, verify);
+                    } catch (...) {
+                        rank_err[(size_t)r] = std::current_exception();
+                    }
+                });
+            }
+            try {
+                ranks_[0]->prepare_multi_slot_cl(slot_ids, positions, M, true, verify);
+            } catch (...) {
+                rank_err[0] = std::current_exception();
+            }
+            workers.clear();
+            for (auto& ep : rank_err) {
+                if (ep) std::rethrow_exception(ep);
+            }
+        } else {
+            // 2-phase prepare -> submit across all ranks: zero TP barrier spin during cold CL recording!
+            for (int r = 0; r < tp_size_; ++r) ranks_[r]->prepare_multi_slot_cl(slot_ids, positions, M, true, verify);
+            for (int r = 0; r < tp_size_; ++r) ranks_[r]->submit_prepared_multi_slot_cl();
+        }
         for (int r = 0; r < tp_size_; ++r) ranks_[r]->finish_multi_slot_sync(M, nullptr);
         check_tp_errors();
     } catch (...) {
@@ -21706,6 +25540,7 @@ bool Qwen4PPGroup::pp_replay_step_eligible(int stage, int M, bool is_verify, boo
         in.M = M;
         in.slot = e.active_slot_;
         in.slot_capacity = Qwen4Engine::kGraphSlots;
+        if (!qwen4_xefitq_moe_graph_ok(e.xefitq_.get(), M)) return false;
         if (!q4_pp_replay_eligible(in)) return false;
     }
     return true;
@@ -21763,7 +25598,7 @@ void Qwen4PPGroup::warmup_graphs(int /*max_verify_m*/, bool include_topk) {
     if (!use_graph_replay_ || env_flag_on("XE_NO_WARMUP_GRAPHS") || env_flag_on("XE_NO_PP_REPLAY")) return;
     if (!pp_replay_step_eligible(0, 1, false, false)) return;
     const auto t0 = std::chrono::steady_clock::now();
-    const int max_b = (max_seq_ > cfg_.qsa_index().first_sparse_pos()) ? 2 : ((max_seq_ > 512) ? 1 : 0);
+    const int max_b = ranks_[0]->depth_bucket(std::max(0, max_seq_ - 1));
     for (int b = 0; b <= max_b; ++b) {
         for (int s = 0; s < pp_size_; ++s) {
             const bool lm = (s + 1 == pp_size_);
@@ -22356,6 +26191,115 @@ void Qwen4PPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
     for (auto& rk : ranks_) {
         for (int m = 0; m < M; ++m) rk->ensure_slot_kv_capacity(slot_ids[m], positions[m] + 1);
     }
+    const bool no_pp_mb = env_flag_on("XE_NO_PP_MICROBATCH");
+    bool ts_on = false;
+    for (const auto& rk : ranks_) ts_on = ts_on || rk->l0_.ts_enabled_;
+    if (!no_pp_mb && !verify && !front.mrope_step_active_ && !ts_on && pp_size_ >= 2 && M >= 2) {
+        for (auto& rk : ranks_) {
+            if (rk->imm_dirty_) { rk->l0_.sync(); rk->imm_dirty_ = false; }
+        }
+        const size_t hc_bytes_per_row = (size_t)cfg_.hc_dim() * 2u;
+        const int max_mb = 1;
+        ensure_pp_pipe_hops((size_t)max_mb * hc_bytes_per_row);
+        std::vector<std::vector<int>> slot_saved((size_t)pp_size_, std::vector<int>((size_t)max_mb));
+        std::vector<std::vector<int>> pos_saved((size_t)pp_size_, std::vector<int>((size_t)max_mb));
+        bool need_ple_relay = false;
+        for (size_t s = 1; s < ranks_.size(); ++s) {
+            if (ranks_[s]->owns_layer(cfg_.ple_layer_idx)) need_ple_relay = true;
+        }
+        std::vector<std::vector<uint16_t>> ple_saved;
+        if (need_ple_relay) {
+            const size_t ple_elems = (size_t)max_mb * (size_t)cfg_.ple_embed_dim;
+            ple_saved.assign((size_t)pp_size_, std::vector<uint16_t>(ple_elems));
+        }
+        std::vector<int> mb_toks((size_t)max_mb);
+        const PPMicroBatchSchedule sch_ref = plan_pp_microbatches(pp_size_, M, max_mb);
+        try {
+            (void)q4_pp_run_microbatch_slots(
+                pp_size_, M, max_mb,
+                [&](int wave) -> bool {
+                    const auto wtasks = q4_pp_wave_tasks(pp_size_, sch_ref.num_microbatches, wave);
+                    // Update stages in reverse order so stage s reads stage s-1's previous wave buffer before overwrite.
+                    for (int ti = (int)wtasks.size() - 1; ti >= 0; --ti) {
+                        const auto& t = wtasks[(size_t)ti];
+                        if (t.stage == 0) continue;
+                        const auto& mb = sch_ref.microbatches[(size_t)t.chunk];
+                        const int mb_m = (int)mb.slot_ids.size();
+                        for (int j = 0; j < mb_m; ++j) {
+                            const int idx = mb.slot_ids[(size_t)j];
+                            slot_saved[(size_t)t.stage][(size_t)j] = slot_ids[idx];
+                            pos_saved[(size_t)t.stage][(size_t)j] = positions[idx];
+                        }
+                        std::memcpy(ranks_[(size_t)t.stage]->h_pos_stage_, pos_saved[(size_t)t.stage].data(),
+                                    (size_t)mb_m * sizeof(int));
+                        if (need_ple_relay) {
+                            std::memcpy(ple_saved[(size_t)t.stage].data(), ple_saved[(size_t)(t.stage - 1)].data(),
+                                        (size_t)mb_m * (size_t)cfg_.ple_embed_dim * 2u);
+                            if (ranks_[(size_t)t.stage]->owns_layer(cfg_.ple_layer_idx)) {
+                                std::memcpy(ranks_[(size_t)t.stage]->h_ple_stage_, ple_saved[(size_t)t.stage].data(),
+                                            (size_t)mb_m * (size_t)cfg_.ple_embed_dim * 2u);
+                            }
+                        }
+                    }
+                    if (wave < sch_ref.num_microbatches) {
+                        const auto& mb = sch_ref.microbatches[(size_t)wave];
+                        const int mb_m = (int)mb.slot_ids.size();
+                        for (int j = 0; j < mb_m; ++j) {
+                            const int idx = mb.slot_ids[(size_t)j];
+                            slot_saved[0][(size_t)j] = slot_ids[idx];
+                            pos_saved[0][(size_t)j] = positions[idx];
+                            mb_toks[(size_t)j] = tok_ids[idx];
+                        }
+                        front.gather_multi_slot_host_inputs(slot_saved[0].data(),
+                                                            mb_toks.data(),
+                                                            pos_saved[0].data(),
+                                                            mb_m, /*verify=*/false);
+                        if (need_ple_relay) {
+                            std::memcpy(ple_saved[0].data(), front.h_ple_stage_,
+                                        (size_t)mb_m * (size_t)cfg_.ple_embed_dim * 2u);
+                        }
+                    }
+                    return true;
+                },
+                [&](const Q4PPPipeTask& t, const PPMicroBatchSlot& mb) {
+                    Qwen4Engine& e = *ranks_[(size_t)t.stage];
+                    const int mb_m = (int)mb.slot_ids.size();
+                    const size_t bytes = (size_t)mb_m * hc_bytes_per_row;
+                    if (t.stage > 0) {
+                        const size_t idx = (size_t)(t.stage - 1) * 2u + (size_t)t.hop_read_slot;
+                        if (peer_p2p_) e.l0_.d2d(e.d_hc_state_, d_pp_hop_[idx], bytes);
+                        else           e.l0_.h2d(e.d_hc_state_, h_pp_hop_[idx], bytes);
+                    }
+                    e.enqueue_multi_slot_step_body(slot_saved[(size_t)t.stage].data(),
+                                                   pos_saved[(size_t)t.stage].data(),
+                                                   mb_m, compute_topk, /*verify=*/false);
+                    if (t.stage + 1 < pp_size_) {
+                        const size_t idx = (size_t)t.stage * 2u + (size_t)t.hop_write_slot;
+                        if (peer_p2p_) e.l0_.d2d(d_pp_hop_[idx], e.d_hc_state_, bytes);
+                        else           e.l0_.d2h(h_pp_hop_[idx], e.d_hc_state_, bytes);
+                    }
+                    e.l0_.sync();
+                    if (t.is_last_stage && out_next_tokens) {
+                        for (int j = 0; j < mb_m; ++j) {
+                            out_next_tokens[mb.slot_ids[(size_t)j]] = back.h_out_tok_[j];
+                        }
+                    }
+                });
+        } catch (...) {
+            for (auto& rk : ranks_) {
+                try { rk->l0_.sync(); } catch (...) {}
+                try {
+                    if (rk->d_router_cnt_) rk->l0_.memset_zero(rk->d_router_cnt_, 64);
+                    if (rk->d_moe_gu_cnt_) rk->l0_.memset_zero(rk->d_moe_gu_cnt_, rk->d_moe_gu_cnt_bytes_);
+                    if (rk->d_router_cnt_ || rk->d_moe_gu_cnt_) rk->l0_.sync();
+                } catch (...) {}
+            }
+            throw;
+        }
+        for (auto& rk : ranks_) rk->imm_dirty_ = false;
+        back.topk_ready_ = true;
+        return;
+    }
     front.gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M, verify);
     for (size_t s = 1; s < ranks_.size(); ++s) ranks_[s]->copy_host_stage_from(front, M);
     try {
@@ -22385,6 +26329,10 @@ void Qwen4PPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
 // =========================================================================
 void Qwen4Engine::link_ep_peers() {
     if (!ep_active()) return;
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: Qwen4 runtime P2P EP link currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + ")");
+    }
     if (!ep_peer_) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 link without peer coordinator");
     if (!ep_peer_->p2p) {
         if (!h_ep_host_ || !ep_peer_->rank_host[1 - ep_rank_]) {
@@ -22438,6 +26386,10 @@ void Qwen4Engine::check_ep_errors() {
 
 void Qwen4Engine::ep_exch_rows_bf16(void* exp_out, const void* orig_ids, int M, int top_k) {
     if (!ep_active() || M <= 0) return;
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: Qwen4 runtime P2P row exchange currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + ")");
+    }
     if (!ep_peer_) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 row exchange without peer coordinator");
     if (!q4_ep_use_row_exch(M, top_k)) {
         throw std::runtime_error("Fail-closed: qwen4_ep_exch_rows_bf16 called outside M<=16, top_k<=16");
@@ -22483,6 +26435,10 @@ void Qwen4Engine::ep_exch_rows_bf16(void* exp_out, const void* orig_ids, int M, 
 
 void Qwen4Engine::ep_allreduce_routed_f32(void* acc, int M) {
     if (!ep_active() || M <= 0) return;
+    if (ep_size_ != 2) {
+        throw std::runtime_error("Fail-closed: Qwen4 runtime P2P routed AllReduce currently supports ep_size=2 only (got " +
+                                 std::to_string(ep_size_) + ")");
+    }
     if (!ep_peer_) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 AllReduce without peer coordinator");
     const int H = cfg_.hidden_size;
     if (!ep_peer_->p2p) {
@@ -22550,7 +26506,7 @@ Qwen4EPGroup::Qwen4EPGroup(const std::vector<int>& device_indices, bool force_sp
                            const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch,
                            Q4KvLayout kv_layout, bool kv_unified, size_t kv_pool_bytes, int max_decode_batch)
     : ep_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
-    if (ep_size_ != 2) throw std::runtime_error("Fail-closed: Qwen4EPGroup requires exactly 2 devices (--ep 2)");
+    if (ep_size_ != 2) throw std::runtime_error("Fail-closed: Qwen4EPGroup runtime P2P currently supports 2 devices (--ep 2); 4-rank sharding/planning is CPU-validated");
     if (device_indices[0] == device_indices[1]) {
         throw std::runtime_error("Fail-closed: --ep 2 ranks need distinct devices (--devices)");
     }
@@ -22780,6 +26736,8 @@ void Qwen4EPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     const int bucket = r0.depth_bucket(positions[M - 1]);
     const bool replay_ok = use_graph_replay_ && peer_p2p_ && !r0.l0_.ts_enabled_ && !r0.mrope_step_active_ &&
                            !r0.profile_enabled_ && compute_lm_head && dump_last_logits == nullptr &&
+                           qwen4_xefitq_moe_graph_ok(r0.xefitq_.get(), M) &&
+                           qwen4_xefitq_moe_graph_ok(ranks_[1]->xefitq_.get(), M) &&
                            ((M == 1 && !is_verify) ||
                             (is_verify && M >= 1 && M <= std::min(max_decode_batch_, Qwen4Engine::kMaxSingleVerifyM)));
     if (replay_ok) {

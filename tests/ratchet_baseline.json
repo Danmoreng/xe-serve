@@ -2,9 +2,9 @@
   "schema": 2,
   "note": "Monotonic debt ratchet for src/ and kernels/. Counts are comment-stripped and may only decrease (or stay equal). Lower values in the same PR that removes debt.",
   "max_counts": {
-    "try_get_kernel_calls": 547,
-    "raw_getenv_calls": 502,
-    "explicit_barrier_calls": 57,
+    "try_get_kernel_calls": 535,
+    "raw_getenv_calls": 495,
+    "explicit_barrier_calls": 52,
     "host_visible_event_flags": 14,
     "ze_event_host_reset_calls": 4,
     "ze_queue_sync_calls": 7,
