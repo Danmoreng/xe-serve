@@ -94,6 +94,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **EXL3 `exl3_ngram_trellis` shard stub parsing (`#560`, `src/qwen4_exl3.hpp`, `tests/test_qwen38_180b_exl3_loader_cpu.cpp`):** `Exl3Config::parse_json` now skips `.ple_embedding.ngram_embedding` shard metadata stubs (e.g., `bits_per_weight=2.0625` in Mia-AiLab EXL3 v3 checkpoints) validated directly by the `exl3_ngram_trellis` sidecar loader, while keeping real matrix tensors and lookalike names fail-closed.
+- **Unified HTTP server defaults across engine serve branches (`#547`, `src/http_server.hpp`, `src/main.cpp`, `tests/test_http_server_defaults_cpu.cpp`):** extracts `HttpServerCliDefaults` / `build_http_server_config()` and routes all seven `HttpServerConfig` construction sites (including MiniCPM-o 5.5) through one builder, preserving `default_thinking_budget_message` on NemoChonk while fixing omitted `default_effort_explicit`/`default_effort_medium` on GLM-5/Qwen4 groups/DeepSeek/NemoChonk and omitted `max_body_bytes` on the generic builder (Llama/Gemma-4/Inkling-2/LFM3/Nemotron-H/Hy4.1).
 
 ---
 

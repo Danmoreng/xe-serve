@@ -14636,6 +14636,36 @@ static int run_main(int argc, char** original_argv) {
         out_num_tokens = (out_grid_h / vision_cfg.spatial_merge_size) * (out_grid_w / vision_cfg.spatial_merge_size);
         return true;
     };
+    // Single HTTP server default builder shared across all engine serve branches (#547).
+    auto make_http_cfg_for = [&](const std::string& device_name, uint64_t alloc_bytes,
+                                 int engine_max_seq) -> HttpServerConfig {
+        HttpServerCliDefaults d;
+        d.host = host;
+        d.port = port;
+        d.cors_origin = cors_origin;
+        d.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
+        d.model_family = model_type;
+        d.repo_grounding_root = repo_grounding_root;
+        d.default_max_tokens = default_max_tokens;
+        d.compact_threshold = compact_threshold;
+        d.max_body_mb = max_body_mb;
+        d.sse_keep_alive_interval = sse_keep_alive_interval;
+        d.header_timeout_seconds = header_timeout_s;
+        d.keep_alive_idle_seconds = keep_alive_timeout_s;
+        d.request_timeout_seconds = request_timeout_s;
+        d.default_sampling = sp;
+        d.model_card_top_k = model_card_top_k;
+        d.enable_thinking = enable_thinking;
+        d.default_reasoning_effort = default_reasoning_effort;
+        d.cli_effort_explicit = cli_effort_explicit;
+        d.cli_effort_medium = cli_effort_medium;
+        d.thinking_token_budget = thinking_token_budget;
+        d.thinking_budget_message = thinking_budget_message;
+        d.api_key = api_key;
+        d.idle_exit_seconds = idle_exit_seconds;
+        return build_http_server_config(d, device_name, alloc_bytes, engine_max_seq);
+    };
+
     // Serving body shared by the tensor-parallel and pipeline-parallel groups: both expose the surface the Qwen4
     // serving templates use (forward_batch, slots, prefix snapshots, logits readback).
     auto serve_qwen4_group = [&](auto& tp_engine, int chunk, const char* par_label, int par_size) -> int {
@@ -14770,15 +14800,11 @@ static int run_main(int argc, char** original_argv) {
         if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(tp_engine, eval_seq_in, eval_seq_out, eval_prefill_split, chunk);
         if (!eval_prefill_in.empty()) throw std::runtime_error("Fail-closed: --eval-prefill-logits is not supported with --tp/--pp");
         if (serve_mode) {
-            HttpServerConfig hcfg;
-            hcfg.host = host; hcfg.port = port; hcfg.cors_origin = cors_origin;
-            hcfg.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
-            hcfg.model_family = model_type;
-            hcfg.repo_grounding_root = repo_grounding_root;
-            hcfg.device_name = tp_engine.l0s_[0]->device_name_ + " x" + std::to_string(par_size) + " (" + par_label + "=" + std::to_string(par_size) + ")";
-            double vram_tot = 0.0;
-            for (const auto& l : tp_engine.l0s_) vram_tot += (double)l->alloc_device_bytes_ / 1073741824.0;
-            hcfg.vram_gib = vram_tot;
+            uint64_t vram_bytes_tot = 0;
+            for (const auto& l : tp_engine.l0s_) vram_bytes_tot += l->alloc_device_bytes_;
+            HttpServerConfig hcfg = make_http_cfg_for(
+                tp_engine.l0s_[0]->device_name_ + " x" + std::to_string(par_size) + " (" + par_label + "=" + std::to_string(par_size) + ")",
+                vram_bytes_tot, tp_engine.max_seq_);
             hcfg.vram_bytes = [&tp_engine] {
                 uint64_t total = 0;
                 for (const auto& l : tp_engine.l0s_) total += l->alloc_device_bytes_.load(std::memory_order_relaxed);
@@ -14789,25 +14815,8 @@ static int run_main(int argc, char** original_argv) {
                 for (const auto& l : tp_engine.l0s_) total += l->vmem_physical_bytes();
                 return total;
             };
-            hcfg.max_seq = tp_engine.max_seq_;
-            hcfg.default_max_tokens = default_max_tokens;
-            hcfg.compact_threshold = compact_threshold;
             hcfg.max_concurrent = max_concurrent;
-            hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
-            hcfg.sse_keep_alive_interval = sse_keep_alive_interval;
-            hcfg.header_timeout_seconds = header_timeout_s;
-            hcfg.keep_alive_idle_seconds = keep_alive_timeout_s;
-            hcfg.request_timeout_seconds = request_timeout_s;
-            hcfg.default_sampling = sp;
-            hcfg.model_card_top_k = model_card_top_k;
-            hcfg.default_thinking = enable_thinking;
-            hcfg.default_reasoning_effort = default_reasoning_effort;
-            hcfg.default_thinking_token_budget = thinking_token_budget;
-            hcfg.default_thinking_budget_message = thinking_budget_message;
             hcfg.thinking_budget_enforced = true;
-            hcfg.api_key = api_key;
-            hcfg.idle_exit_seconds = idle_exit_seconds;
-            hcfg.version = XE_SERVE_VERSION;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             if (prefix_cache_system_map > 0) prefix_cache.set_system_map_limit(prefix_cache_system_map);
             std::shared_ptr<xe2::NvmePrefixStore> nvme_store;
@@ -14957,36 +14966,10 @@ static int run_main(int argc, char** original_argv) {
             const uint64_t mcpo_pc_budget =
                 (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
             MiniCPMO55PrefixCache mcpo_pc(prefix_cache_enabled, mcpo_pc_budget, mcpo_im_end);
-            HttpServerConfig hc;
-            hc.host = host;
-            hc.port = port;
-            hc.cors_origin = cors_origin;
-            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
-            hc.model_family = model_type;
-            hc.repo_grounding_root = repo_grounding_root;
-            hc.device_name = engine.runtime().device_name_;
-            hc.vram_gib = (double)engine.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+            HttpServerConfig hc = make_http_cfg_for(
+                engine.runtime().device_name_, engine.vram_bytes(), engine.max_seq());
             hc.vram_bytes = [&engine] { return engine.vram_bytes(); };
-            hc.max_seq = engine.max_seq();
-            hc.default_max_tokens = default_max_tokens;
-            hc.compact_threshold = compact_threshold;
-            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
-            hc.sse_keep_alive_interval = sse_keep_alive_interval;
-            hc.header_timeout_seconds = header_timeout_s;
-            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
-            hc.request_timeout_seconds = request_timeout_s;
-            hc.default_sampling = sp;
-            hc.model_card_top_k = model_card_top_k;
-            hc.default_thinking = enable_thinking;
-            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-            hc.default_effort_explicit = hc.default_thinking && cli_effort_explicit;
-            hc.default_effort_medium = hc.default_thinking && cli_effort_medium;
-            hc.default_thinking_token_budget = thinking_token_budget;
-            hc.default_thinking_budget_message = thinking_budget_message;
             hc.thinking_budget_enforced = false;
-            hc.api_key = api_key;
-            hc.idle_exit_seconds = idle_exit_seconds;
-            hc.version = XE_SERVE_VERSION;
             hc.drafter = "none";
             hc.prefix_cache = prefix_cache_enabled;
             hc.vision = engine.has_vision();
@@ -15142,32 +15125,8 @@ static int run_main(int argc, char** original_argv) {
         std::printf("[deepseek_v41] %s%s\n", pipe.describe().c_str(),
                     eff_dspark_k > 0 ? (" | --dspark " + std::to_string(eff_dspark_k)).c_str() : "");
         if (serve_mode) {
-            HttpServerConfig hc;
-            hc.host = host;
-            hc.port = port;
-            hc.cors_origin = cors_origin;
-            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
-            hc.model_family = model_type;
-            hc.repo_grounding_root = repo_grounding_root;
-            hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
-            hc.max_seq = pipe.max_seq_len();
-            hc.default_max_tokens = default_max_tokens;
-            hc.compact_threshold = compact_threshold;
-            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
-            hc.sse_keep_alive_interval = sse_keep_alive_interval;
-            hc.header_timeout_seconds = header_timeout_s;
-            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
-            hc.request_timeout_seconds = request_timeout_s;
-            hc.default_sampling = sp;
-            hc.model_card_top_k = model_card_top_k;
-            hc.default_thinking = enable_thinking;
-            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-            hc.default_thinking_token_budget = thinking_token_budget;
-            hc.default_thinking_budget_message = thinking_budget_message;
+            HttpServerConfig hc = make_http_cfg_for("pipeline x" + std::to_string(pipe.num_stages()), 0ULL, pipe.max_seq_len());
             hc.thinking_budget_enforced = true;
-            hc.api_key = api_key;
-            hc.idle_exit_seconds = idle_exit_seconds;
-            hc.version = XE_SERVE_VERSION;
             hc.drafter = eff_dspark_k > 0 ? "dspark" : "none";
             const bool ds_pc_on = prefix_cache_enabled && !pipe.yoco_compact();
             const uint64_t ds_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (512ULL << 20);
@@ -15312,32 +15271,10 @@ static int run_main(int argc, char** original_argv) {
         }
         xe2::ncv::ImagePrefixIds nc_image_ids; // shared by all slots of this encoder
         if (serve_mode) {
-            HttpServerConfig hc;
-            hc.host = host;
-            hc.port = port;
-            hc.cors_origin = cors_origin;
-            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
-            hc.model_family = model_type;
-            hc.repo_grounding_root = repo_grounding_root;
-            hc.device_name = (pipe.tp2() ? "tp2 x" : (pipe.ep2() ? "ep2 x" : "pipeline x")) + std::to_string(pipe.num_stages());
-            hc.max_seq = pipe.max_seq_len();
-            hc.default_max_tokens = default_max_tokens;
-            hc.compact_threshold = compact_threshold;
-            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
-            hc.sse_keep_alive_interval = sse_keep_alive_interval;
-            hc.header_timeout_seconds = header_timeout_s;
-            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
-            hc.request_timeout_seconds = request_timeout_s;
-            hc.default_sampling = sp;
-            hc.model_card_top_k = model_card_top_k;
-            hc.default_thinking = enable_thinking;
-            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-            hc.default_thinking_token_budget = thinking_token_budget;
-            hc.default_thinking_budget_message = thinking_budget_message;
+            HttpServerConfig hc = make_http_cfg_for(
+                (pipe.tp2() ? "tp2 x" : (pipe.ep2() ? "ep2 x" : "pipeline x")) + std::to_string(pipe.num_stages()),
+                0ULL, pipe.max_seq_len());
             hc.thinking_budget_enforced = true;
-            hc.api_key = api_key;
-            hc.idle_exit_seconds = idle_exit_seconds;
-            hc.version = XE_SERVE_VERSION;
             hc.drafter = nc_df ? "dflash2" : (eff_mtp_k > 0 ? "mtp" : "none");
             hc.constrain_mistral_tools = xe2::mistral_tool_grammar_enabled();
             if (nc_vision) {
@@ -15462,36 +15399,11 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("Fail-closed: --image on muse_glimmer requires the vision encoder (remove --no-vision)");
         }
         if (serve_mode) {
-            HttpServerConfig hc;
-            hc.host = host;
-            hc.port = port;
-            hc.cors_origin = cors_origin;
-            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
-            hc.model_family = model_type;
-            hc.repo_grounding_root = repo_grounding_root;
-            hc.device_name = (pipe.tp2() ? "tp2 x" : "pipeline x") + std::to_string(pipe.num_stages());
-            hc.vram_gib = (double)pipe.allocated_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+            HttpServerConfig hc = make_http_cfg_for(
+                (pipe.tp2() ? "tp2 x" : "pipeline x") + std::to_string(pipe.num_stages()),
+                pipe.allocated_vram_bytes(), pipe.max_seq_len());
             hc.vram_bytes = [&pipe] { return pipe.allocated_vram_bytes(); };
-            hc.max_seq = pipe.max_seq_len();
-            hc.default_max_tokens = default_max_tokens;
-            hc.compact_threshold = compact_threshold;
-            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
-            hc.sse_keep_alive_interval = sse_keep_alive_interval;
-            hc.header_timeout_seconds = header_timeout_s;
-            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
-            hc.request_timeout_seconds = request_timeout_s;
-            hc.default_sampling = sp;
-            hc.model_card_top_k = model_card_top_k;
-            hc.default_thinking = enable_thinking;
-            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-            hc.default_effort_explicit = hc.default_thinking && cli_effort_explicit;
-            hc.default_effort_medium = hc.default_thinking && cli_effort_medium;
-            hc.default_thinking_token_budget = thinking_token_budget;
-            hc.default_thinking_budget_message = thinking_budget_message;
             hc.thinking_budget_enforced = true;
-            hc.api_key = api_key;
-            hc.idle_exit_seconds = idle_exit_seconds;
-            hc.version = XE_SERVE_VERSION;
             hc.drafter = eff_dflash_k > 0
                 ? "dflash2"
                 : ((!muse_batch_mode && pipe.can_sam_tree() && xe2::MuseSpecPolicy::sam_tree_enabled())
@@ -15757,32 +15669,8 @@ static int run_main(int argc, char** original_argv) {
         }
         std::printf("[glm5_next] %s | %s\n", pipe.describe().c_str(), glm5_plan.describe().c_str());
         if (serve_mode) {
-            HttpServerConfig hc;
-            hc.host = host;
-            hc.port = port;
-            hc.cors_origin = cors_origin;
-            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
-            hc.model_family = model_type;
-            hc.repo_grounding_root = repo_grounding_root;
-            hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
-            hc.max_seq = pipe.max_seq_len();
-            hc.default_max_tokens = default_max_tokens;
-            hc.compact_threshold = compact_threshold;
-            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
-            hc.sse_keep_alive_interval = sse_keep_alive_interval;
-            hc.header_timeout_seconds = header_timeout_s;
-            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
-            hc.request_timeout_seconds = request_timeout_s;
-            hc.default_sampling = sp;
-            hc.model_card_top_k = model_card_top_k;
-            hc.default_thinking = enable_thinking;
-            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
-            hc.default_thinking_token_budget = thinking_token_budget;
-            hc.default_thinking_budget_message = thinking_budget_message;
+            HttpServerConfig hc = make_http_cfg_for("pipeline x" + std::to_string(pipe.num_stages()), 0ULL, pipe.max_seq_len());
             hc.thinking_budget_enforced = true;
-            hc.api_key = api_key;
-            hc.idle_exit_seconds = idle_exit_seconds;
-            hc.version = XE_SERVE_VERSION;
             hc.drafter = glm5_plan.mtp_k > 0 ? "mtp" : (glm5_plan.solo_k > 0 ? "solospec" : "none");
             const uint64_t glm5_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (512ULL << 20);
             Glm5LineageCache glm5_pc(prefix_cache_enabled, glm5_pc_budget);
@@ -15826,38 +15714,6 @@ static int run_main(int argc, char** original_argv) {
         xe2::q4_kv_layout_check_serve(kv_layout, {qwen4_moe_type, tp_size, pp_size, max_concurrent,
                                                   !no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()});
     }
-
-    auto make_http_cfg_for = [&](const std::string& device_name, uint64_t alloc_bytes,
-                                 int engine_max_seq) -> HttpServerConfig {
-        HttpServerConfig hc;
-        hc.host = host;
-        hc.port = port;
-        hc.cors_origin = cors_origin;
-        hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
-        hc.model_family = model_type;
-        hc.repo_grounding_root = repo_grounding_root;
-        hc.device_name = device_name;
-        hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
-        hc.max_seq = engine_max_seq;
-        hc.default_max_tokens = default_max_tokens;
-        hc.compact_threshold = compact_threshold;
-        hc.sse_keep_alive_interval = sse_keep_alive_interval;
-        hc.header_timeout_seconds = header_timeout_s;
-        hc.keep_alive_idle_seconds = keep_alive_timeout_s;
-        hc.request_timeout_seconds = request_timeout_s;
-        hc.default_sampling = sp;
-        hc.model_card_top_k = model_card_top_k;
-        hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
-        hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;
-        hc.default_effort_explicit = hc.default_thinking && cli_effort_explicit;
-        hc.default_effort_medium = hc.default_thinking && cli_effort_medium;
-        hc.default_thinking_token_budget = thinking_token_budget;
-        hc.default_thinking_budget_message = thinking_budget_message;
-        hc.api_key = api_key;
-        hc.idle_exit_seconds = idle_exit_seconds;
-        hc.version = XE_SERVE_VERSION;
-        return hc;
-    };
 
     // Qwen3 hybrid sessions, shared by the single-GPU path and --tp 2 (rank 0 of the group drives its peer).
     auto run_qwen3 = [&](xe2::Qwen3HybridEngine& engine, const auto& http_cfg) -> int {
