@@ -33,7 +33,8 @@ inline constexpr int kNemoChonkSlotRowsMax = 16;
 // K15 needs 17 slots. A shared graph reads its slot indices from device
 // tables instead, so it only needs a distinct mode bit.
 inline constexpr uint64_t nc_forward_replay_key(int rows, int ring, bool verify, bool sparse, bool radix,
-                                                 bool shared, uint64_t mode, uint64_t splits, uint64_t score_bucket) {
+                                                 bool shared, uint64_t mode, uint64_t splits, uint64_t score_bucket,
+                                                 bool tree = false) {
     return (uint64_t(rows) & 31ULL)
          | ((uint64_t(shared ? 0 : ring) & 31ULL) << 5)
          | (uint64_t(verify) << 10)
@@ -42,7 +43,8 @@ inline constexpr uint64_t nc_forward_replay_key(int rows, int ring, bool verify,
          | (uint64_t(shared) << 13)
          | ((mode & 7ULL) << 14)
          | ((splits & 255ULL) << 17)
-         | ((score_bucket & 65535ULL) << 25);
+         | ((score_bucket & 65535ULL) << 25)
+         | (uint64_t(tree) << 41);
 }
 
 // A validated topological tree is a chain iff every row is an ancestor

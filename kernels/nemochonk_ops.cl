@@ -2509,6 +2509,26 @@ kernel void nc_gdp_conv_tree_bf16(
         1, 0, first + 1, capacity, ancestors);
 }
 
+// Device-slot ring Conv1D+SiLU for L0 graph replay (reads cur_slot = pos_dev[4]).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_conv_ring_dev_bf16(
+    global const ushort* restrict qkv_in,         // [M, in_stride] BF16
+    global const ushort* restrict conv_w,         // [C, 4] BF16
+    global ushort*       restrict conv_ring_base, // [capacity, 3, C] BF16
+    global ushort*       restrict qkv_out,        // [M, C] BF16
+    const int M, const int C, const int in_stride,
+    const int capacity, const int do_snap,
+    global const int*    restrict pos_dev,        // pos_dev[4] = gdp_cur_slot
+    global const uint*   restrict ancestors       // NULL for chain/M=1, else tree masks
+) {
+    const int cur_slot = pos_dev[4];
+    global ushort* live_c = conv_ring_base + (long)cur_slot * 3L * (long)C;
+    const int write_snap = do_snap ? (((cur_slot + 1) % capacity) + 1) : 0;
+    nc_gdp_conv_silu_bf16_impl(qkv_in, conv_w, live_c, conv_ring_base, qkv_out, M, C, in_stride,
+        1, do_snap ? 0 : 1, write_snap, capacity, ancestors);
+}
+
 // ---- Shared decode step of several sequence slots: row m of the batch belongs to slot row_slot[m] ----
 // Each *_slots kernel repeats, for one row, exactly the arithmetic of its single-sequence kernel with M = 1, so a
 // batched row has the bytes of that sequence decoded alone (tests/test_nemochonk_slots_ocl_cpu.cpp).
@@ -2801,6 +2821,29 @@ kernel void nc_gdp_recur_tree_bf16(
         0, first + 1, capacity, ancestors);
 }
 
+// Device-slot ring Gated DeltaProduct recurrence (dk=128, dv=64, H=3) for L0 graph replay (reads cur_slot = pos_dev[4]).
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_recur_ring_dev_bf16(
+    global const ushort* restrict qkv_conv,  // [M, Q_dim + K_dim + V_dim] BF16
+    global const ushort* restrict db_raw,    // [M, db_stride] BF16 (decay(H) | beta(3*H) at col db_off)
+    global const ushort* restrict a_log,     // [n_heads] BF16
+    global const ushort* restrict dt_bias,   // [n_heads] BF16
+    global float*        restrict S_base,    // [capacity, n_heads, 64, 128] FP32
+    global ushort*       restrict out_bf16,  // [M, n_heads, 64] BF16
+    const int M, const int n_heads, const int db_stride, const int db_off,
+    const int has_lb, const float lb, const int capacity, const int do_snap,
+    global const int*    restrict pos_dev,   // pos_dev[4] = gdp_cur_slot
+    global const uint*   restrict ancestors  // NULL for chain/M=1, else tree masks
+) {
+    const int cur_slot = pos_dev[4];
+    global float* live_s = S_base + (long)cur_slot * (long)n_heads * 64L * 128L;
+    const int write_snap = do_snap ? (((cur_slot + 1) % capacity) + 1) : 0;
+    nc_gdp_recur_h3_bf16_impl(qkv_conv, db_raw, a_log, dt_bias, live_s, S_base, out_bf16,
+        M, n_heads, db_stride, db_off, has_lb, lb,
+        do_snap ? 0 : 1, write_snap, capacity, ancestors);
+}
+
 // Multi-slot register-resident Gated DeltaProduct recurrence (dk=128, dv=64, H=3) for ONE token per row.
 // Same arithmetic as nc_gdp_recur_h3_bf16 with M = 1, write_state = 1, write_snap = 0.
 // Grid: (n_heads * 8, M, 1), Local: (32, 1, 1)
@@ -2919,6 +2962,51 @@ kernel void nc_gdp_recur_h3_slots_bf16(
     vstore8(s1, 0, sh + (long)(v_blk + 1) * 128L + k_base);
     vstore8(s2, 0, sh + (long)(v_blk + 2) * 128L + k_base);
     vstore8(s3, 0, sh + (long)(v_blk + 3) * 128L + k_base);
+}
+
+// Replay-safe device-position DFlash2 tree mask for sparse DSA indexer scores.
+// Reads (prefix = start_pos, stride = seq_len) from pos_ptr so branched DFlash2 verify graphs replay in 1 L0 submit!
+// Grid: (1, nm, 1), Local: (16, 1, 1)
+__attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void nc_tree_mask_scores_dev(
+    global float* restrict scores,
+    global const uint* restrict ancestors,
+    global const int* restrict pos_ptr,
+    const int first_row
+) {
+    const int prefix = pos_ptr[0];
+    const int stride = pos_ptr[1];
+    const int col = (int)get_local_id(0);
+    const int row = (int)get_group_id(1);
+    if (prefix + col < stride && !(ancestors[first_row + row] & (1u << col)))
+        scores[(size_t)row * (size_t)stride + (size_t)(prefix + col)] = -INFINITY;
+}
+
+// Replay-safe device-position DFlash2 dense tree index table builder (bit-exact with dflash2_tree_dense_indices).
+// Writes [0..prefix-1], compacted ancestor positions [prefix..prefix+popcount-1], and -1 up to constant stride.
+// Grid: (ceil(stride / 128), M, 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void nc_tree_dense_indices_dev(
+    global int* restrict indices,
+    global const uint* restrict ancestors,
+    global const int* restrict pos_ptr,
+    const int stride
+) {
+    const int row = (int)get_group_id(1);
+    const int col = (int)get_global_id(0);
+    if (col >= stride) return;
+    const int prefix = pos_ptr[0];
+    const int seq_len = pos_ptr[1];
+    uint mask = ancestors[row];
+    if (prefix + (int)popcount(mask) > stride) return;
+    int pos = -1;
+    if (col < prefix) {
+        pos = col;
+    } else if (col < seq_len) {
+        for (int j = prefix; j < col && mask; ++j) mask &= mask - 1u;
+        pos = mask ? prefix + (int)ctz(mask) : -1;
+    }
+    indices[(size_t)row * (size_t)stride + (size_t)col] = pos;
 }
 
 #ifndef NC_DECODE128_ONLY
