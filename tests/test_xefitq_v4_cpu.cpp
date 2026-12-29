@@ -1871,6 +1871,11 @@ void test_kroq_multigpu_slab_sharding_and_allreduce_parity() {
                       svh_h, {}, H, 1.0f, true, out),
                   "NemoChonk EP=2 w2 dequant");
         };
+        auto mul_ieee = [](float a, float b) noexcept -> float {
+            // Prevent asymmetric FMA contraction of `ref[d] += w1 * tmp[d]` vs separate `p0[d] + p1[d]`.
+            volatile float prod = a * b;
+            return prod;
+        };
         // Two tokens: tok0 hits mixed {0, 3}, tok1 hits even-only {2, 4} (rank 1 owns 0 experts for tok1).
         const int tok_e[2][2] = {{0, 3}, {2, 4}};
         const float tok_w[2][2] = {{0.65f, 0.35f}, {0.4f, 0.6f}};
@@ -1880,13 +1885,13 @@ void test_kroq_multigpu_slab_sharding_and_allreduce_parity() {
             for (int j = 0; j < 2; ++j) {
                 const int ge = tok_e[t][j];
                 eval_2proj(slab1, lay1, (uint32_t)ge, x, tmp);
-                for (size_t d = 0; d < H; ++d) ref[d] += tok_w[t][j] * tmp[d];
+                for (size_t d = 0; d < H; ++d) ref[d] += mul_ieee(tok_w[t][j], tmp[d]);
                 if (ep0.owns(ge)) {
                     eval_2proj(slab_r0, ep0.layout, (uint32_t)ep0.local_expert_id(ge), x, tmp);
-                    for (size_t d = 0; d < H; ++d) p0[d] += tok_w[t][j] * tmp[d];
+                    for (size_t d = 0; d < H; ++d) p0[d] += mul_ieee(tok_w[t][j], tmp[d]);
                 } else {
                     eval_2proj(slab_r1, ep1.layout, (uint32_t)ep1.local_expert_id(ge), x, tmp);
-                    for (size_t d = 0; d < H; ++d) p1[d] += tok_w[t][j] * tmp[d];
+                    for (size_t d = 0; d < H; ++d) p1[d] += mul_ieee(tok_w[t][j], tmp[d]);
                 }
             }
             float max_abs = 0.0f;
@@ -1946,6 +1951,10 @@ void test_kroq_multigpu_slab_sharding_and_allreduce_parity() {
                       hdr_d, act, wi, {}, suh_i, XeFitqV4HMode::H16, XeFitqV4HMode::H16,
                       svh_h, {}, H, 1.0f, true, out), "Qwen4 EP=2 down dequant");
         };
+        auto mul_ieee = [](float a, float b) noexcept -> float {
+            volatile float prod = a * b;
+            return prod;
+        };
         std::vector<float> x(H), ref(H, 0.0f), p0(H, 0.0f), p1(H, 0.0f), tmp(H);
         for (size_t k = 0; k < H; ++k) x[k] = 0.01f * float((k % 15) - 7);
         const int picked[2] = {1, 4};
@@ -1953,13 +1962,13 @@ void test_kroq_multigpu_slab_sharding_and_allreduce_parity() {
         for (int j = 0; j < 2; ++j) {
             const int ge = picked[j];
             eval_3proj(slab1, lay1, (uint32_t)ge, x, tmp);
-            for (size_t d = 0; d < H; ++d) ref[d] += wts[j] * tmp[d];
+            for (size_t d = 0; d < H; ++d) ref[d] += mul_ieee(wts[j], tmp[d]);
             if (ep0.owns(ge)) {
                 eval_3proj(slab_r0, ep0.layout, (uint32_t)ep0.local_expert_id(ge), x, tmp);
-                for (size_t d = 0; d < H; ++d) p0[d] += wts[j] * tmp[d];
+                for (size_t d = 0; d < H; ++d) p0[d] += mul_ieee(wts[j], tmp[d]);
             } else {
                 eval_3proj(slab_r1, ep1.layout, (uint32_t)ep1.local_expert_id(ge), x, tmp);
-                for (size_t d = 0; d < H; ++d) p1[d] += wts[j] * tmp[d];
+                for (size_t d = 0; d < H; ++d) p1[d] += mul_ieee(wts[j], tmp[d]);
             }
         }
         float max_abs = 0.0f;
