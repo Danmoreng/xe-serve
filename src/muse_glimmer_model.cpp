@@ -896,10 +896,10 @@ MuseGlimmerTopKRow merge_tp2_topk_row(const MuseGlimmerTopKRow& r0, const MuseGl
 }
 
 Exl3PrefillDtype resolve_muse_xefitq_policy() {
-    if (const char* e = std::getenv("XE_PREFILL_PRECISION"); e != nullptr && e[0] != '\0') {
+    if (const char* e = env_str("XE_PREFILL_PRECISION")) {
         return prefill_precision_to_exl3_dtype(parse_prefill_precision(e));
     }
-    if (const char* e = std::getenv("XE_EXL3_PREFILL_DTYPE"); e != nullptr && e[0] != '\0') {
+    if (const char* e = env_str("XE_EXL3_PREFILL_DTYPE")) {
         return parse_exl3_prefill_dtype(e);
     }
     return Exl3PrefillDtype::Auto;
@@ -1194,31 +1194,31 @@ struct MuseXeFitqState {
         no_kroq_fusion = env_flag_on("XE_MUSE_NO_KROQ_FUSION");
         no_pair_triple = env_flag_on("XE_MUSE_NO_PAIR_TRIPLE");
         if (kernels.mod_prefill != nullptr) {
-            k_attn_sigmoid_gate_actq = rt.try_get_kernel(
+            k_attn_sigmoid_gate_actq = rt.get_kernel(
                 kernels.mod_prefill, "xefitq_v4_prefill_attn_sigmoid_gate_had128_actq_s8");
-            k_post_pre_norm_actq2 = rt.try_get_kernel(
+            k_post_pre_norm_actq2 = rt.get_kernel(
                 kernels.mod_prefill, "xefitq_v4_prefill_post_add_pre_norm_actq2_s8");
-            k_post_pre_norm_actq4 = rt.try_get_kernel(
+            k_post_pre_norm_actq4 = rt.get_kernel(
                 kernels.mod_prefill, "xefitq_v4_prefill_post_add_pre_norm_actq4_s8");
-            k_tp2_unpack_post_pre_norm_actq2 = rt.try_get_kernel(
+            k_tp2_unpack_post_pre_norm_actq2 = rt.get_kernel(
                 kernels.mod_prefill, "xefitq_v4_prefill_tp2_unpack_add_i8_post_pre_norm_actq2_s8");
-            k_tp2_unpack_post_pre_norm_actq4 = rt.try_get_kernel(
+            k_tp2_unpack_post_pre_norm_actq4 = rt.get_kernel(
                 kernels.mod_prefill, "xefitq_v4_prefill_tp2_unpack_add_i8_post_pre_norm_actq4_s8");
         }
         if (kernels.mod_decode != nullptr) {
-            k_pair_m1_k4       = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
-            k_pair_m1_k3       = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
-            k_triple_m1_k4     = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
-            k_triple_m1_k3     = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
-            k_quad_m1_k4       = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_k4");
-            k_quad_m1_k3       = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_k3");
-            k_pair_m1_s32_k4   = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_s32_k4");
-            k_pair_m1_s32_k3   = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_s32_k3");
-            k_triple_m1_s32_k4 = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_s32_k4");
-            k_triple_m1_s32_k3 = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_s32_k3");
-            k_quad_m1_s32_k4   = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_s32_k4");
-            k_quad_m1_s32_k3   = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_s32_k3");
-            k_quad_splitk_epi  = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
+            k_pair_m1_k4       = rt.get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
+            k_pair_m1_k3       = rt.get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
+            k_triple_m1_k4     = rt.get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
+            k_triple_m1_k3     = rt.get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
+            k_quad_m1_k4       = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_k4");
+            k_quad_m1_k3       = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_k3");
+            k_pair_m1_s32_k4   = rt.get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_s32_k4");
+            k_pair_m1_s32_k3   = rt.get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_s32_k3");
+            k_triple_m1_s32_k4 = rt.get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_s32_k4");
+            k_triple_m1_s32_k3 = rt.get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_s32_k3");
+            k_quad_m1_s32_k4   = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_s32_k4");
+            k_quad_m1_s32_k3   = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_s32_k3");
+            k_quad_splitk_epi  = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
         }
     }
 
@@ -2401,7 +2401,7 @@ struct MuseGlimmerModel::Impl {
                 mod_xe2 = rt->load_module(
                     opt.kernel_dir, "xe2_ops",
                     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
-                k_lm_head_bf16_xmx_f32 = rt->try_get_kernel(mod_xe2, "lm_head_bf16_xmx_f32");
+                k_lm_head_bf16_xmx_f32 = rt->get_kernel(mod_xe2, "lm_head_bf16_xmx_f32");
             } catch (...) {
                 mod_xe2 = nullptr;
                 k_lm_head_bf16_xmx_f32 = nullptr;
@@ -3152,11 +3152,9 @@ struct MuseGlimmerModel::Impl {
 
     static int muse_tp_overlap_req_slices() {
         static const int req = []() -> int {
-            if (const char* no_ov = std::getenv("XE_NO_MUSE_TP_OVERLAP")) {
-                if (no_ov[0] == '1' && no_ov[1] == '\0') return -1; // explicit rollback
-            }
-            const char* e = std::getenv("XE_MUSE_TP_OVERLAP");
-            if (e == nullptr || e[0] == '\0' || (e[0] == '1' && e[1] == '\0')) return 0; // auto (S=4 on M>=1024)
+            if (env_bool("XE_NO_MUSE_TP_OVERLAP")) return -1; // explicit rollback
+            const char* e = env_str("XE_MUSE_TP_OVERLAP");
+            if (e == nullptr || (e[0] == '1' && e[1] == '\0')) return 0; // auto (S=4 on M>=1024)
             if (e[0] == '0' && e[1] == '\0') return -1; // disabled rollback
             if (e[0] == '2' && e[1] == '\0') return 2;
             if (e[0] == '4' && e[1] == '\0') return 4;
@@ -3295,9 +3293,8 @@ struct MuseGlimmerModel::Impl {
         if (!lin.is_xefitq() || !xefitq) return 0;
 
         int kroq_req = req;
-        if (const char* es = std::getenv("XE_MUSE_TP2_SLICES")) {
-            const int v = std::atoi(es);
-            if (v >= 2 && v <= 8) kroq_req = v;
+        if (const int v = static_cast<int>(env_int("XE_MUSE_TP2_SLICES", 0, 2, 8)); v >= 2) {
+            kroq_req = v;
         } else if (kroq_req == 0 && M <= 4096) {
             // S=2 halves CCS<->BCS barrier/pack overhead (416 -> 208/chunk) while keeping full BCS overlap.
             kroq_req = 2;
@@ -3338,10 +3335,7 @@ struct MuseGlimmerModel::Impl {
         // Pre-quantized input or fused SiLU+ActQ requires the L2StripS8S8 full-M activation path.
         if (input_a8_prepped && (i8_strip_n <= 0 || !all_a8_once)) return 0;
         if (want_fused_silu) {
-            static const bool tp2_fused_silu_off = []() {
-                const char* e = std::getenv("XE_MUSE_TP2_FUSED_SILU");
-                return e && std::strcmp(e, "0") == 0;
-            }();
+            static const bool tp2_fused_silu_off = !env_bool_default("XE_MUSE_TP2_FUSED_SILU", true);
             if (tp2_fused_silu_off || i8_strip_n <= 0 || !all_a8_once ||
                 xk.k_silu_mul_actq == nullptr || (k_dim & 127) != 0 ||
                 (w.h_in != XeFitqV4HMode::H128 && w.h_in != XeFitqV4HMode::H16)) {
@@ -4972,7 +4966,7 @@ struct MuseGlimmerModel::Impl {
             pfx = "model.language_model.";
         }
 
-        const bool keep_lora_signs = (std::getenv("XE_LORA") != nullptr && std::getenv("XE_LORA")[0] != '\0');
+        const bool keep_lora_signs = (env_str("XE_LORA") != nullptr);
         auto load_lin = [&](const std::string& base, int full_n, int full_k,
                             int row_off, int loc_n, int col_off, int loc_k,
                             XeFitqV4ShardAxis axis,

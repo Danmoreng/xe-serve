@@ -12,6 +12,7 @@
 // Any engine with EXL3 mul1 dense projections can use it (Qwen3 hybrid, Muse Glimmer, Gemma-4, Llama, Inkling-2):
 // it only needs the canonical 128-K super-tile weight pack, suh / svh vectors and BF16 activations.
 
+#include "env_num.hpp"
 #include "exl3_dense_prefill_plan.hpp"
 #include "l0_runtime.hpp"
 
@@ -97,14 +98,7 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
     }
     // XE_EXL3_DP_STRIP_MB=<1..40> overrides the strip byte budget
     // (same-binary A/B rollback: XE_EXL3_DP_STRIP_MB=12 reproduces the legacy 12 MiB launch geometry exactly).
-    if (const char* raw = std::getenv("XE_EXL3_DP_STRIP_MB")) {
-        if (raw[0] == '\0') throw std::runtime_error("Fail-closed: XE_EXL3_DP_STRIP_MB is empty");
-        long mb = 0;
-        for (const char* c = raw; *c; ++c) {
-            if (*c < '0' || *c > '9') throw std::runtime_error("Fail-closed: XE_EXL3_DP_STRIP_MB must be an integer MiB (got '" + std::string(raw) + "')");
-            mb = mb * 10 + (*c - '0');
-        }
-        if (mb < 1 || mb > 40) throw std::runtime_error("Fail-closed: XE_EXL3_DP_STRIP_MB out of range 1..40 (got '" + std::string(raw) + "')");
+    if (const long long mb = env_int("XE_EXL3_DP_STRIP_MB", 0, 1, 40, EmptyIs::Error); mb > 0) {
         k.max_strip_bytes = static_cast<size_t>(mb) << 20;
     }
     k.module = l0.load_module(kernel_dir, "exl3_dense_prefill_l2", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
@@ -132,38 +126,26 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
         }
         k.gemm_i8 = zero_spill(l0.get_kernel(k.module, "exl3_dp_gemm_i8"), "exl3_dp_gemm_i8");
         k.prep_i8 = prep_i8;
-        const char* no_row = std::getenv("XE_NO_EXL3_ROW_I8");
-        const bool disable_row = (no_row != nullptr && no_row[0] == '1' && no_row[1] == '\0');
-        if (!disable_row) {
-            ze_kernel_handle_t pr = l0.try_get_kernel(k.module, "exl3_dp_actq_i8_row");
-            ze_kernel_handle_t gr = l0.try_get_kernel(k.module, "exl3_dp_gemm_i8_row");
-            if (pr && gr) {
-                k.prep_i8_row = zero_spill(pr, "exl3_dp_actq_i8_row");
-                k.gemm_i8_row = zero_spill(gr, "exl3_dp_gemm_i8_row");
-                k.row_i8_enabled = true;
-                if (ze_kernel_handle_t sr = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row")) {
-                    k.prep_silu_i8_row = zero_spill(sr, "exl3_dp_silu_mul_actq_i8_row");
-                }
-                if (ze_kernel_handle_t sg = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row_gu_reg")) {
-                    k.prep_silu_gu_i8_row = zero_spill(sg, "exl3_dp_silu_mul_actq_i8_row_gu_reg");
-                }
-                const char* no_sk = std::getenv("XE_NO_EXL3_SPLITK");
-                const bool disable_sk = (no_sk != nullptr && no_sk[0] == '1' && no_sk[1] == '\0');
-                if (!disable_sk) {
-                    ze_kernel_handle_t sk0 = l0.try_get_kernel(k.module, "exl3_dp_gemm_i8_row_sk_p0");
-                    ze_kernel_handle_t sk1 = l0.try_get_kernel(k.module, "exl3_dp_gemm_i8_row_sk_p1");
-                    if (sk0 && sk1) {
-                        k.gemm_i8_row_sk_p0 = zero_spill(sk0, "exl3_dp_gemm_i8_row_sk_p0");
-                        k.gemm_i8_row_sk_p1 = zero_spill(sk1, "exl3_dp_gemm_i8_row_sk_p1");
-                    }
-                }
+        if (!env_bool("XE_NO_EXL3_ROW_I8")) {
+            k.prep_i8_row = zero_spill(l0.get_kernel(k.module, "exl3_dp_actq_i8_row"), "exl3_dp_actq_i8_row");
+            k.gemm_i8_row = zero_spill(l0.get_kernel(k.module, "exl3_dp_gemm_i8_row"), "exl3_dp_gemm_i8_row");
+            k.row_i8_enabled = true;
+            k.prep_silu_i8_row = zero_spill(
+                l0.get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row"), "exl3_dp_silu_mul_actq_i8_row");
+            k.prep_silu_gu_i8_row = zero_spill(
+                l0.get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row_gu_reg"), "exl3_dp_silu_mul_actq_i8_row_gu_reg");
+            if (!env_bool("XE_NO_EXL3_SPLITK")) {
+                k.gemm_i8_row_sk_p0 = zero_spill(
+                    l0.get_kernel(k.module, "exl3_dp_gemm_i8_row_sk_p0"), "exl3_dp_gemm_i8_row_sk_p0");
+                k.gemm_i8_row_sk_p1 = zero_spill(
+                    l0.get_kernel(k.module, "exl3_dp_gemm_i8_row_sk_p1"), "exl3_dp_gemm_i8_row_sk_p1");
             }
         }
     }
     return k;
 }
 
-// Optionally upgrade row/SwiGLU prep kernels to 128-GRF twins from qwen4_exl3_decode128 (2x occupancy, 0 B spill).
+// Upgrade row/SwiGLU prep kernels to 128-GRF twins from qwen4_exl3_decode128 (2x occupancy, 0 B spill).
 inline void exl3_dp_attach_decode128_prep(L0Runtime& l0, Exl3DpKernels& k, ze_module_handle_t mod_exl3_dec128) {
     if (mod_exl3_dec128 == nullptr) return;
     auto check0 = [](ze_kernel_handle_t h, const char* name) -> ze_kernel_handle_t {
@@ -176,24 +158,21 @@ inline void exl3_dp_attach_decode128_prep(L0Runtime& l0, Exl3DpKernels& k, ze_mo
         return h;
     };
     if (k.row_i8_enabled) {
-        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row")) {
-            k.prep_i8_row = check0(h, "exl3_input_had128_actq_row");
-        }
-        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row_reg")) {
-            k.prep_i8_row_reg = check0(h, "exl3_input_had128_actq_row_reg");
-        }
-        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_gdn_norm_sig_actq_row")) {
-            k.prep_gdn_i8_row = check0(h, "exl3_input_had128_gdn_norm_sig_actq_row");
-        }
-        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_gu_actq_row_reg")) {
-            k.prep_silu_gu_i8_row_128 = check0(h, "exl3_input_had128_silu_gu_actq_row_reg");
-        }
-        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row")) {
-            k.prep_silu_i8_row_128 = check0(h, "exl3_input_had128_silu_mul_actq_row");
-        }
-        if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row_reg")) {
-            k.prep_silu_i8_row_128_reg = check0(h, "exl3_input_had128_silu_mul_actq_row_reg");
-        }
+        k.prep_i8_row = check0(l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row"), "exl3_input_had128_actq_row");
+        k.prep_i8_row_reg = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row_reg"), "exl3_input_had128_actq_row_reg");
+        k.prep_gdn_i8_row = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_gdn_norm_sig_actq_row"),
+            "exl3_input_had128_gdn_norm_sig_actq_row");
+        k.prep_silu_gu_i8_row_128 = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_gu_actq_row_reg"),
+            "exl3_input_had128_silu_gu_actq_row_reg");
+        k.prep_silu_i8_row_128 = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row"),
+            "exl3_input_had128_silu_mul_actq_row");
+        k.prep_silu_i8_row_128_reg = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row_reg"),
+            "exl3_input_had128_silu_mul_actq_row_reg");
     }
 }
 
@@ -217,10 +196,7 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part strip does not fit the scratch");
     }
 
-    static const bool no_actq_reg = []() {
-        const char* v = std::getenv("XE_NO_EXL3_ACTQ_REG");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
+    static const bool no_actq_reg = env_bool("XE_NO_EXL3_ACTQ_REG");
     const bool use_row_i8 = i8 && k.row_i8_enabled && (!p.prep_done || p.row_prep_done) && p.K <= 65536;
     if (p.prep_done || p.row_prep_done) {
     } else if (use_row_i8) {

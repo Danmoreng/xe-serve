@@ -48,9 +48,7 @@ inline bool suffix_lookup_enabled() {
 // Default-ON zero-GPU suffix extension beyond the drafter block (K=7 -> up to K=15 when Block-1 reaches k_df_cap).
 // Disabled by XE_DFLASH_SUFFIX=0.
 inline bool suffix_ext_enabled() {
-    const char* v = std::getenv("XE_DFLASH_SUFFIX");
-    if (v == nullptr || v[0] == '\0') return true;
-    return env_bool("XE_DFLASH_SUFFIX");
+    return env_bool_default("XE_DFLASH_SUFFIX", true);
 }
 
 // Cap weak 3-gram (or shorter) suffix matches to <= 4 draft tokens so speculative verify stays in the

@@ -124,10 +124,7 @@ inline void xefitq_v4_launch_prefill_linear(
     // Exact INT32 tile-major K-slicing for tall-K projections (e.g. Muse MLP_D K=19968):
     // When 32 concurrent 256x128 WGs exceed the Xe2 L2 working-set cliff (2048*K > L2),
     // splitting K into slices <= k_l2_max keeps W+A hot in L2 for +27%..+53% speedup with ndiff=0.
-    static const bool no_kslice = []() {
-        const char* e = std::getenv("XE_XF_NO_KSLICE");
-        return e != nullptr && e[0] == '1';
-    }();
+    static const bool no_kslice = env_bool("XE_XF_NO_KSLICE");
     const int k_l2_max = (k.xe_cores >= 32) ? 13312 : ((k.xe_cores >= 20) ? 8192 : 4096);
     if (!no_kslice && k.k_gemm_s8s8_kslice != nullptr && d_kslice_i32 != nullptr &&
         m_rows >= 256 && k_dim > k_l2_max && (k_dim & 127) == 0 && w.hdr.words_per_tile > 0u) {
@@ -304,10 +301,8 @@ inline void xefitq_v4_launch_linear_rows_ext(
         return;
     }
 
-    const bool no_bigm_hoist = (m_rows > chunk_rows) && []() {
-        const char* e = std::getenv("XE_XF_NO_BIGM_HOIST");
-        return e != nullptr && e[0] == '1';
-    }();
+    static const bool no_bigm_hoist_env = env_bool("XE_XF_NO_BIGM_HOIST");
+    const bool no_bigm_hoist = (m_rows > chunk_rows) && no_bigm_hoist_env;
     const int eff_i8_cap = no_bigm_hoist ? chunk_rows : a8_chunk_rows;
 
     if (m_rows <= eff_i8_cap) {

@@ -319,8 +319,8 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
             k_tp2_ar_p2p_ = l0_.get_kernel(mod_mg_, "mg_tp2_ar_p2p_bf16");
             k_tp2_barrier_ = l0_.get_kernel(mod_mg_, "mg_tp2_barrier_peer");
         }
-        tp_state_.k_pack_i8_g128_ = l0_.try_get_kernel(mod_hy41_, "hy41_tp_ar_pack_i8_g128_p2p");
-        tp_state_.k_unpack_add_i8_g128_ = l0_.try_get_kernel(mod_hy41_, "hy41_tp_ar_unpack_add_i8_g128");
+        tp_state_.k_pack_i8_g128_ = l0_.get_kernel(mod_hy41_, "hy41_tp_ar_pack_i8_g128_p2p");
+        tp_state_.k_unpack_add_i8_g128_ = l0_.get_kernel(mod_hy41_, "hy41_tp_ar_unpack_add_i8_g128");
     }
 
     // 128-GRF lean module for decode-hot kernels

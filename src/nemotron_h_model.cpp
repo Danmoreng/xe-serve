@@ -68,7 +68,7 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
                 "' has no GPU path; xebit4_mixed (tools/quantize_nemotron_h_xebit4.py), exl3 mul1, and xefitq_v4 load");
     }
     if (xefitq_v4_) {
-        xefitq_prefill_policy_ = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+        xefitq_prefill_policy_ = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
         xefitq_state_ = std::make_unique<XeFitqV4EngineState>();
         xefitq_state_->info.detect = xf_det;
         xefitq_state_->info.num_layers = cfg_.num_layers;

@@ -3236,7 +3236,7 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg,
     if (layer_begin != 0 || layer_end != cfg.num_layers) return false;
     if (cfg.num_experts <= 0 || cfg.top_k <= 0 || (cfg.top_k % tp_size) != 0) return false;
     if (env_flag_on("XE_NO_TP_SP_MOE") || env_flag_on("XE_NO_TP_SP")) return false;
-    if (const char* v = std::getenv("XE_TP_SP_MOE"); v && v[0] && std::strcmp(v, "0") == 0) return false;
+    if (!env_bool_default("XE_TP_SP_MOE", true)) return false;
     if (!(is_exl3 && has_exl3_moe) && !has_kroq_moe) return false;
     const uint64_t moe_params =
         (uint64_t)cfg.num_layers *
@@ -3702,7 +3702,7 @@ struct KroqMoeLoadPipe {
     };
     L0Runtime& l0;
     Exl3LoadWorkerPool* workers = nullptr;
-    ze_event_pool_handle_t pool = nullptr;
+    L0Runtime::EventPoolHandle ev_pool;
     bool use_bcs = false;
     Bank banks[2];
     int cur = 0;
@@ -3715,19 +3715,14 @@ struct KroqMoeLoadPipe {
 
     KroqMoeLoadPipe(L0Runtime& rt, Exl3LoadWorkerPool* wp, bool allow_bcs = false)
         : l0(rt), workers(wp) {
-        ze_event_pool_desc_t pd{};
-        pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-        pd.count = 2;
-        if (zeEventPoolCreate(l0.context_, &pd, 1, &l0.device_, &pool) == ZE_RESULT_SUCCESS) {
-            for (int i = 0; i < 2; ++i) {
-                ze_event_desc_t ed{};
-                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-                ed.index = (uint32_t)i;
-                ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
-                ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
-                zeEventCreate(pool, &ed, &banks[i].ev);
+        try {
+            ev_pool = l0.create_event_pool(2, L0Runtime::EventScope::HostVisible);
+            if (ev_pool.events.size() >= 2) {
+                banks[0].ev = ev_pool.events[0];
+                banks[1].ev = ev_pool.events[1];
             }
+        } catch (...) {
+            l0.destroy_event_pool(ev_pool);
         }
         if (allow_bcs && banks[0].ev && banks[1].ev) {
             use_bcs = l0.has_copy_engine() || l0.init_copy_engine(1);
@@ -3738,8 +3733,8 @@ struct KroqMoeLoadPipe {
         if (!b.in_flight) return;
         const auto t0 = std::chrono::steady_clock::now();
         if (b.ev) {
-            ze_check(zeEventHostSynchronize(b.ev, UINT64_MAX), "KroqMoeLoadPipe wait");
-            ze_check(zeEventHostReset(b.ev), "KroqMoeLoadPipe reset");
+            l0.event_host_sync(b.ev);
+            l0.event_host_reset(b.ev);
         } else {
             l0.sync();
         }
@@ -3812,10 +3807,9 @@ struct KroqMoeLoadPipe {
         bool drained = true;
         try { drain(); } catch (...) { drained = false; }
         if (drained) { free_bank(banks[0]); free_bank(banks[1]); }
-        for (int i = 0; i < 2; ++i) {
-            if (banks[i].ev) zeEventDestroy(banks[i].ev);
-        }
-        if (pool) zeEventPoolDestroy(pool);
+        l0.destroy_event_pool(ev_pool);
+        banks[0].ev = nullptr;
+        banks[1].ev = nullptr;
     }
 };
 
@@ -3826,7 +3820,7 @@ static void qwen4_load_xefitq_moe_layer(
     int layer, const std::string& experts_prefix, int E, int H, int I_moe,
     int tp_rank, int tp_size, int ep_rank, int ep_size,
     KroqMoeLoadPipe* pipe = nullptr) {
-    const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const bool prof = env_bool("XE_LOAD_PROFILE");
     const auto tl0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (layer < 0 || (size_t)layer >= xf.moe_slabs.size() || (size_t)layer >= xf.moe_host_payloads.size() ||
         (size_t)layer >= xf.moe_local_experts.size() || (size_t)layer >= xf.moe_inter_local.size() ||
@@ -3958,9 +3952,7 @@ static void qwen4_load_xefitq_moe_layer(
 
     const bool can_resident = (resident != nullptr);
     static const int w2d_forced_tile = []() -> int {
-        const char* v = std::getenv("XE_KROQ_BUCKET_TILE");
-        if (!v || !v[0]) return 0;
-        const int t = std::atoi(v);
+        const int t = static_cast<int>(env_int("XE_KROQ_BUCKET_TILE", 0, 0, 192));
         return (t == 32 || t == 64 || t == 128 || t == 192) ? t : 0;
     }();
     const int w2d_eff_k = all_k4 ? 4 : (all_k3 ? 3 : 0);
@@ -4017,7 +4009,7 @@ static void qwen4_load_xefitq_moe_layer(
         ? (size_t)(lay.expert_stride_bytes - lay.expert_raw_bytes) : 0u;
     const int nthr = (pipe && pipe->workers) ? pipe->workers->nthr : 1;
     std::vector<uint8_t> thr_share_gu((size_t)nthr, 1u);
-    static const bool evict_weights = (std::getenv("XE_EVICT_WEIGHTS") != nullptr);
+    static const bool evict_weights = env_bool("XE_EVICT_WEIGHTS");
 
     auto read_proj_host = [&](const XeFitqV4SlabProjHostPrep& prep, uint8_t* dst_pay,
                               int w2d_K, int w2d_N,
@@ -4219,15 +4211,15 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
     xf->engine.info.tp_rank = tp_rank_;
     xf->engine.info.tp_world = tp_size_;
     xf->engine.env = read_xefitq_v4_env_flags();
-    xf->prefill_dtype = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    xf->prefill_dtype = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
     xf->kernels.try_load(l0_, kernel_dir);
     xf->kernels.require_loaded("Qwen4Engine::init_xefitq");
     xf->moe_w10b.load(l0_, xf->kernels);
     if (xf->kernels.mod_decode != nullptr) {
-        xf->k_pair_m1_k4 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
-        xf->k_pair_m1_k3 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
-        xf->k_triple_m1_k4 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
-        xf->k_triple_m1_k3 = l0_.try_get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
+        xf->k_pair_m1_k4 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
+        xf->k_pair_m1_k3 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
+        xf->k_triple_m1_k4 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
+        xf->k_triple_m1_k3 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
     }
 
     const int max_k = std::max({cfg_.hidden_size, cfg_.qsa_q_dim(), cfg_.gdn_v_dim(),
@@ -4331,17 +4323,12 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
     }
 }
 
-static int qwen4_xefitq_moe_grouped_max_m() noexcept {
-    static const int cap = []() -> int {
-        const char* v = std::getenv("XE_KROQ_GROUPED_MAX_M");
-        if (!v || !v[0]) return 32;
-        const int n = std::atoi(v);
-        return n > 0 ? n : 32;
-    }();
+static int qwen4_xefitq_moe_grouped_max_m() {
+    static const int cap = static_cast<int>(env_int("XE_KROQ_GROUPED_MAX_M", 32, 1, 4096));
     return cap;
 }
 
-static bool qwen4_xefitq_moe_grouped_m1_ok(const Qwen4Engine::XeFitqState* xf, int layer, int M) noexcept {
+static bool qwen4_xefitq_moe_grouped_m1_ok(const Qwen4Engine::XeFitqState* xf, int layer, int M) {
     static const bool disabled = env_flag_on("XE_KROQ_NO_GROUPED_MOE");
     if (disabled || M < 1 || M > qwen4_xefitq_moe_grouped_max_m() || !xf || layer < 0 || !xf->kernels.has_moe_grouped()) return false;
     if ((size_t)layer >= xf->moe_d_payloads.size() || (size_t)layer >= xf->moe_d_dev_meta.size()) return false;
@@ -4349,7 +4336,7 @@ static bool qwen4_xefitq_moe_grouped_m1_ok(const Qwen4Engine::XeFitqState* xf, i
 }
 
 static bool qwen4_xefitq_moe_bucket_xmx_ok(
-    const Qwen4Engine::XeFitqState* xf, int layer, int H, int I, int E) noexcept {
+    const Qwen4Engine::XeFitqState* xf, int layer, int H, int I, int E) {
     static const bool disabled = env_flag_on("XE_KROQ_NO_BUCKET_XMX");
     if (disabled || !xf || layer < 0 || !xf->kernels.has_moe_bucket_xmx()) return false;
     if (xf->engine.env.prefill_fp16 || !xefitq_prefill_uses_int8(xf->prefill_dtype, false)) return false;
@@ -4362,14 +4349,9 @@ static bool qwen4_xefitq_moe_bucket_xmx_ok(
 }
 
 static bool qwen4_xefitq_moe_grouped_xmx_m32_ok(
-    const Qwen4Engine::XeFitqState* xf, int layer, int M, int H, int I, int E) noexcept {
+    const Qwen4Engine::XeFitqState* xf, int layer, int M, int H, int I, int E) {
     static const bool disabled = env_flag_on("XE_KROQ_NO_GROUPED_XMX_M32");
-    static const int min_m = []() -> int {
-        const char* v = std::getenv("XE_KROQ_GROUPED_XMX_MIN_M");
-        if (!v || !v[0]) return 2;
-        const int n = std::atoi(v);
-        return (n >= 1 && n <= 32) ? n : 2;
-    }();
+    static const int min_m = static_cast<int>(env_int("XE_KROQ_GROUPED_XMX_MIN_M", 2, 1, 32));
     if (disabled || M < min_m || M > 32) return false;
     if (!qwen4_xefitq_moe_bucket_xmx_ok(xf, layer, H, I, E)) return false;
     const bool all_k4 = (size_t)layer < xf->moe_layer_all_k4.size() && xf->moe_layer_all_k4[(size_t)layer] != 0u;
@@ -4989,9 +4971,7 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
         const bool share_gu = xf.moe_layer_all_share_gu[(size_t)layer] != 0u;
         const bool all_hout_h128 = (layer < (int)xf.moe_layer_all_hout_h128.size()) && (xf.moe_layer_all_hout_h128[(size_t)layer] != 0u);
         static const int forced_tile = []() -> int {
-            const char* v = std::getenv("XE_KROQ_BUCKET_TILE");
-            if (!v || !v[0]) return 0;
-            const int t = std::atoi(v);
+            const int t = static_cast<int>(env_int("XE_KROQ_BUCKET_TILE", 0, 0, 192));
             return (t == 32 || t == 64 || t == 128 || t == 192) ? t : 0;
         }();
         static const bool no_w10b_moe        = env_flag_on("XE_KROQ_NO_W10B_MOE");
@@ -4999,41 +4979,24 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
         static const bool no_w2d_layout      = env_flag_on("XE_KROQ_NO_W2D");
         static const bool no_w10b_tile_actq  = env_flag_on("XE_KROQ_NO_W10B_TILE_ACTQ");
         static const bool no_down_atomic     = env_flag_on("XE_KROQ_NO_DOWN_ATOMIC");
-        static const int w10b_tile_rpw       = []() -> int {
-            const char* v = std::getenv("XE_KROQ_W10B_TILE_RPW");
-            const int r = (v && v[0]) ? std::atoi(v) : 16;
-            return (r >= 8 && r <= 64) ? r : 16;
-        }();
-        static const int w10b_tile_min_m     = []() -> int {
-            const char* v = std::getenv("XE_KROQ_W10B_TILE_MIN_M");
-            return (v && v[0]) ? std::atoi(v) : 1024;
-        }();
+        static const int w10b_tile_rpw       = static_cast<int>(env_int("XE_KROQ_W10B_TILE_RPW", 16, 8, 64));
+        static const int w10b_tile_min_m     = static_cast<int>(env_int("XE_KROQ_W10B_TILE_MIN_M", 1024, 0, 1 << 20));
         static const int w10b_gate_width     = []() -> int {
-            const char* v = std::getenv("XE_KROQ_W10B_GATE_WIDTH");
-            const int w = (v && v[0]) ? std::atoi(v) : 0;
+            const int w = static_cast<int>(env_int("XE_KROQ_W10B_GATE_WIDTH", 0, 0, 512));
             return (w == 256 || w == 512) ? w : 0;
         }();
         static const int w10b_silu_width     = []() -> int {
-            const char* v = std::getenv("XE_KROQ_W10B_SILU_WIDTH");
-            const int w = (v && v[0]) ? std::atoi(v) : 0;
+            const int w = static_cast<int>(env_int("XE_KROQ_W10B_SILU_WIDTH", 0, 0, 512));
             return (w == 256 || w == 512) ? w : 0;
         }();
         static const int w10b_dn_width       = []() -> int {
-            const char* v = std::getenv("XE_KROQ_W10B_DN_WIDTH");
-            const int w = (v && v[0]) ? std::atoi(v) : 0;
+            const int w = static_cast<int>(env_int("XE_KROQ_W10B_DN_WIDTH", 0, 0, 512));
             return (w == 256 || w == 512) ? w : 0;
         }();
         static const bool no_pre_m64     = env_flag_on("XE_KROQ_NO_PRE_M64");
         static const bool force_m64      = env_flag_on("XE_KROQ_FORCE_M64");
-        static const int m64_max_avg     = []() -> int {
-            const char* v = std::getenv("XE_KROQ_PRE_M64_MAX_AVG");
-            return (v && v[0]) ? std::atoi(v) : 24;
-        }();
-        static const int gu_tile_rpw     = []() -> int {
-            const char* v = std::getenv("XE_KROQ_GU_TILE_RPW");
-            const int r = (v && v[0]) ? std::atoi(v) : 32;
-            return (r >= 8 && r <= 128) ? r : 32;
-        }();
+        static const int m64_max_avg     = static_cast<int>(env_int("XE_KROQ_PRE_M64_MAX_AVG", 24, 0, 4096));
+        static const int gu_tile_rpw     = static_cast<int>(env_int("XE_KROQ_GU_TILE_RPW", 32, 8, 128));
         static const bool no_pre_m128    = env_flag_on("XE_KROQ_NO_PRE_M128");
         static const bool no_moe_g128    = env_flag_on("XE_KROQ_NO_MOE_G128");
         static const bool use_gu_tile_pre = env_flag_on("XE_KROQ_USE_GU_TILE_PRE");
@@ -5690,10 +5653,8 @@ ze_kernel_handle_t q4_get_sparse_verify_xmx_kernel(const Qwen4Engine* eng) {
 }
 
 int q4_sparse_verify_xmx_splits(int num_splits) {
-    const char* env = std::getenv("XE_QSA_SP_SPLITS");
-    if (env != nullptr && env[0] != '\0') {
-        const int v = std::atoi(env);
-        if (v >= 1 && v <= 64) return std::min(num_splits, v);
+    if (const int v = static_cast<int>(env_int("XE_QSA_SP_SPLITS", 0, 1, 64)); v >= 1) {
+        return std::min(num_splits, v);
     }
     // Keep sp_splits constant across M=1..16 so the split-K reduction tree is invariant between
     // M=1 serial decode and M=2..16 verify (ndiff=0): 32 WGs for M=1..8, 64 WGs for M=9..16.
@@ -5701,12 +5662,7 @@ int q4_sparse_verify_xmx_splits(int num_splits) {
 }
 
 int q4_sparse_verify_xmx_min_m() {
-    const char* env = std::getenv("XE_QSA_SPARSE_XMX_MIN_M");
-    if (env != nullptr && env[0] != '\0') {
-        const int v = std::atoi(env);
-        if (v >= 1 && v <= 64) return v;
-    }
-    return 1;
+    return static_cast<int>(env_int("XE_QSA_SPARSE_XMX_MIN_M", 1, 1, 64));
 }
 
 struct Q4W10bKernels {
@@ -6095,7 +6051,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     q4_set_sparse_verify_xmx_kernel(
         this,
         (attn_xmx_ && !env_flag_on("XE_NO_QSA_SPARSE_XMX"))
-            ? l0_.try_get_kernel(mod_q4_, "qwen4_qsa_sparse_verify_xmx_s1")
+            ? l0_.get_kernel(mod_q4_, "qwen4_qsa_sparse_verify_xmx_s1")
             : nullptr);
     k_qsa_sparse_s1_g12_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_g12");
     k_qsa_sparse_s1_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8");
@@ -6106,16 +6062,16 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
     {
         Q4W10bKernels wk;
-        wk.k_hc_comb_norm_i8only          = l0_.try_get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_i8only_pre_bf16");
-        wk.k_hc_down_w8g32_a8_m16_n256    = l0_.try_get_kernel(mod_q4_,     "qwen4_hc_down_w8g32_a8_pre_m16_n256");
-        wk.k_hc_comb_norm_down_m16_n256   = l0_.try_get_kernel(mod_q4_,     "qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256");
-        wk.k_hc_up_w8g32_a8_i8hn_m64      = l0_.try_get_kernel(mod_q4_,     "qwen4_hc_up_w8g32_a8_i8hn_pre_m64");
-        wk.k_gdn_conv_pre_qkab            = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_prefill_qkab");
-        wk.k_gdn_wy_prep_kbf16            = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_prep_c64_kbf16");
-        wk.k_gdn_wy_recur_v2_4v           = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_v2_4v");
-        wk.k_gdn_wy_recur_bf16s_v2_4v     = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_bf16s_v2_4v");
-        wk.k_qsa_xmx_pre_dense_2d         = l0_.try_get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_dense_2d_bf16");
-        wk.k_qsa_xmx_pre_sparse_2d        = l0_.try_get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_sparse_2d_bf16");
+        wk.k_hc_comb_norm_i8only          = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_i8only_pre_bf16");
+        wk.k_hc_down_w8g32_a8_m16_n256    = l0_.get_kernel(mod_q4_,     "qwen4_hc_down_w8g32_a8_pre_m16_n256");
+        wk.k_hc_comb_norm_down_m16_n256   = l0_.get_kernel(mod_q4_,     "qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256");
+        wk.k_hc_up_w8g32_a8_i8hn_m64      = l0_.get_kernel(mod_q4_,     "qwen4_hc_up_w8g32_a8_i8hn_pre_m64");
+        wk.k_gdn_conv_pre_qkab            = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_prefill_qkab");
+        wk.k_gdn_wy_prep_kbf16            = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_prep_c64_kbf16");
+        wk.k_gdn_wy_recur_v2_4v           = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_v2_4v");
+        wk.k_gdn_wy_recur_bf16s_v2_4v     = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_bf16s_v2_4v");
+        wk.k_qsa_xmx_pre_dense_2d         = l0_.get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_dense_2d_bf16");
+        wk.k_qsa_xmx_pre_sparse_2d        = l0_.get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_sparse_2d_bf16");
         q4_set_w10b_kernels(this, wk);
     }
     k_moe_red_sh_   = l0_.get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_bf16");
@@ -10762,10 +10718,8 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
         ent.m256 = mod_exl3_;
         ent.m128 = mod_exl3_128_;
         ent.tag  = tag;
-        if (mod_exl3_128_) {
-            ent.k.k_in_gu_tile_i8 = l0_.try_get_kernel(mod_exl3_128_, "exl3_moe_input_had128_gu_tile_i8");
-        } else if (mod_exl3_) {
-            ent.k.k_in_gu_tile_i8 = l0_.try_get_kernel(mod_exl3_, "exl3_moe_input_had128_gu_tile_i8");
+        if (ze_module_handle_t m_gu = mod_exl3_128_ ? mod_exl3_128_ : mod_exl3_) {
+            ent.k.k_in_gu_tile_i8 = l0_.get_kernel(m_gu, "exl3_moe_input_had128_gu_tile_i8");
         }
         if (mod_exl3_) {
             static constexpr const char* kBits[6] = {"b4", "b5", "b6", "b7", "b8", "b10"};
@@ -10776,12 +10730,12 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                 const std::string n256sr = std::string("exl3_mul1_moe_pre_i8u8_m160_t256_silu_row_") + kBits[s];
                 const std::string n384sr = std::string("exl3_mul1_moe_pre_i8u8_m160_t384_silu_row_") + kBits[s];
                 const std::string n512sr = std::string("exl3_mul1_moe_pre_i8u8_m160_t512_silu_row_") + kBits[s];
-                ent.k.k_m160_t256[(size_t)s]          = l0_.try_get_kernel(mod_exl3_, n256.c_str());
-                ent.k.k_m160_t384[(size_t)s]          = l0_.try_get_kernel(mod_exl3_, n384.c_str());
-                ent.k.k_m160_t512[(size_t)s]          = l0_.try_get_kernel(mod_exl3_, n512.c_str());
-                ent.k.k_m160_t256_silu_row[(size_t)s] = l0_.try_get_kernel(mod_exl3_, n256sr.c_str());
-                ent.k.k_m160_t384_silu_row[(size_t)s] = l0_.try_get_kernel(mod_exl3_, n384sr.c_str());
-                ent.k.k_m160_t512_silu_row[(size_t)s] = l0_.try_get_kernel(mod_exl3_, n512sr.c_str());
+                ent.k.k_m160_t256[(size_t)s]          = l0_.get_kernel(mod_exl3_, n256.c_str());
+                ent.k.k_m160_t384[(size_t)s]          = l0_.get_kernel(mod_exl3_, n384.c_str());
+                ent.k.k_m160_t512[(size_t)s]          = l0_.get_kernel(mod_exl3_, n512.c_str());
+                ent.k.k_m160_t256_silu_row[(size_t)s] = l0_.get_kernel(mod_exl3_, n256sr.c_str());
+                ent.k.k_m160_t384_silu_row[(size_t)s] = l0_.get_kernel(mod_exl3_, n384sr.c_str());
+                ent.k.k_m160_t512_silu_row[(size_t)s] = l0_.get_kernel(mod_exl3_, n512sr.c_str());
             }
         }
         cache.push_back(ent);
@@ -19152,24 +19106,14 @@ struct Q4TPOverlap {
     size_t ag_q_stride = 0;
     RankPlan rp[2];
 
-    static bool resolve_split_moe(int M_) noexcept {
-        const char* v = std::getenv("XE_TP_SPLIT_MOE");
-        if (v && v[0]) {
-            if (v[0] == '0') return false;
-            if (v[0] == '1') return true;
-        }
-        return M_ > 4096;
+    static bool resolve_split_moe(int M_) {
+        return env_bool_default("XE_TP_SPLIT_MOE", M_ > 4096);
     }
 
-    static bool resolve_split_attn(int M_, bool sp_moe_) noexcept {
+    static bool resolve_split_attn(int M_, bool sp_moe_) {
         (void)M_;
         (void)sp_moe_;
-        const char* v = std::getenv("XE_TP_SPLIT_ATTN");
-        if (v && v[0]) {
-            if (v[0] == '0') return false;
-            if (v[0] == '1') return true;
-        }
-        return true;
+        return env_bool_default("XE_TP_SPLIT_ATTN", true);
     }
 
     Q4TPOverlap(Qwen4Engine* a, Qwen4Engine* b, int M_, bool serial_, bool full_ = false)

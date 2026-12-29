@@ -423,11 +423,7 @@ inline int xefitq_v4_choose_m1_ksplits(
     const int cap = static_cast<int>(std::min<size_t>(std::min<size_t>(8u, max_by_buf), static_cast<size_t>(n_waves)));
     if (cap <= 1) return 1;
 
-    static const int env_ks = [] {
-        const char* v = std::getenv("XE_XEFITQ_M1_KSPLITS");
-        if (v == nullptr || v[0] == '\0') return 0;
-        return std::atoi(v);
-    }();
+    static const int env_ks = static_cast<int>(env_int("XE_XEFITQ_M1_KSPLITS", 0, 0, 64));
     if (env_ks > 0) {
         return std::clamp(env_ks, 1, cap);
     }
@@ -503,11 +499,8 @@ inline void xefitq_v4_launch_decode_m1_core(
     }
 }
 
-inline bool xefitq_v4_s32_m1_enabled() noexcept {
-    static const bool disabled = [] {
-        const char* v = std::getenv("XE_XEFITQ_NO_S32_M1");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
+inline bool xefitq_v4_s32_m1_enabled() {
+    static const bool disabled = env_bool("XE_XEFITQ_NO_S32_M1");
     return !disabled;
 }
 

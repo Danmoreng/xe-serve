@@ -42,10 +42,9 @@ inline uint64_t lfm3_fnv1a64(const void* data, size_t nbytes) noexcept {
 }
 
 inline Exl3PrefillDtype lfm3_read_xefitq_prefill_policy() {
-    const PrefillPrecision pp = parse_prefill_precision(std::getenv("XE_PREFILL_PRECISION"));
+    const PrefillPrecision pp = parse_prefill_precision(env_str("XE_PREFILL_PRECISION"));
     if (pp != PrefillPrecision::Auto) return prefill_precision_to_exl3_dtype(pp);
-    const char* ex = std::getenv("XE_EXL3_PREFILL_DTYPE");
-    if (ex && ex[0] != '\0') return parse_exl3_prefill_dtype(ex);
+    if (const char* ex = env_str("XE_EXL3_PREFILL_DTYPE")) return parse_exl3_prefill_dtype(ex);
     return Exl3PrefillDtype::Auto;
 }
 
@@ -507,22 +506,22 @@ void Lfm3Engine::load_kernels(const std::string& kernel_dir) {
 
     k_conv_prefill_       = l0_.get_kernel(mod_lfm_, "lfm_conv_prefill_bf16");
     k_conv_state_update_  = l0_.get_kernel(mod_lfm_, "lfm_conv_state_update_bf16");
-    k_conv_fused_small_l7_= l0_.try_get_kernel(mod_lfm_, "lfm_conv_fused_small_l7_bf16");
-    k_conv_prefill_tiled_l7_ = l0_.try_get_kernel(mod_lfm_, "lfm_conv_prefill_tiled_l7_bf16");
+    k_conv_fused_small_l7_= l0_.get_kernel(mod_lfm_, "lfm_conv_fused_small_l7_bf16");
+    k_conv_prefill_tiled_l7_ = l0_.get_kernel(mod_lfm_, "lfm_conv_prefill_tiled_l7_bf16");
     k_attn_gate_mul_      = l0_.get_kernel(mod_lfm_, "lfm_attn_gate_mul_bf16");
-    k_attn_gate_mul_vec_  = l0_.try_get_kernel(mod_lfm_, "lfm_attn_gate_mul_vec_bf16");
-    k_attn_pre_gqa4_xmx_  = l0_.try_get_kernel(mod_lfm_, "lfm_attn_prefill_gqa4_xmx_d128");
+    k_attn_gate_mul_vec_  = l0_.get_kernel(mod_lfm_, "lfm_attn_gate_mul_vec_bf16");
+    k_attn_pre_gqa4_xmx_  = l0_.get_kernel(mod_lfm_, "lfm_attn_prefill_gqa4_xmx_d128");
     k_sandwich_fused_     = l0_.get_kernel(mod_lfm_, "lfm_rmsnorm_residual_rmsnorm_bf16");
     k_copy_taps_          = l0_.get_kernel(mod_lfm_, "lfm3_copy_taps_bf16");
-    k_zipf_lmh_k4_m16_    = l0_.try_get_kernel(mod_lfm_, "lfm_zipf_lmhead_k4_m16");
-    k_zipf_lmh_k3p5_m16_  = l0_.try_get_kernel(mod_lfm_, "lfm_zipf_lmhead_k3p5_m16");
-    k_zipf_lmh_k6_m16_    = l0_.try_get_kernel(mod_lfm_, "lfm_zipf_lmhead_k6_m16");
+    k_zipf_lmh_k4_m16_    = l0_.get_kernel(mod_lfm_, "lfm_zipf_lmhead_k4_m16");
+    k_zipf_lmh_k3p5_m16_  = l0_.get_kernel(mod_lfm_, "lfm_zipf_lmhead_k3p5_m16");
+    k_zipf_lmh_k6_m16_    = l0_.get_kernel(mod_lfm_, "lfm_zipf_lmhead_k6_m16");
     k_bf16_gemm_fast_     = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_fast");
-    k_bf16_gemm_v2_       = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_v2");
-    k_bf16_actq_i8_       = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_actq_i8_row");
-    k_bf16_w_strip_i8_    = l0_.try_get_kernel(mod_q4_, "qwen4_bf16_w_strip_to_i8");
-    k_i8_gemm_s8s8_       = l0_.try_get_kernel(mod_q4_, "qwen4_i8_gemm_s8s8_32x32");
-    const PrefillPrecision pp = parse_prefill_precision(std::getenv("XE_PREFILL_PRECISION"));
+    k_bf16_gemm_v2_       = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_xmx_v2");
+    k_bf16_actq_i8_       = l0_.get_kernel(mod_q4_, "qwen4_bf16_actq_i8_row");
+    k_bf16_w_strip_i8_    = l0_.get_kernel(mod_q4_, "qwen4_bf16_w_strip_to_i8");
+    k_i8_gemm_s8s8_       = l0_.get_kernel(mod_q4_, "qwen4_i8_gemm_s8s8_32x32");
+    const PrefillPrecision pp = parse_prefill_precision(env_str("XE_PREFILL_PRECISION"));
     use_int8_prefill_ = (pp == PrefillPrecision::Int8) &&
                         k_bf16_actq_i8_ != nullptr && k_bf16_w_strip_i8_ != nullptr && k_i8_gemm_s8s8_ != nullptr;
 }
@@ -569,10 +568,7 @@ void Lfm3Engine::load_config_and_weights(const std::string& model_dir, const std
         xefitq_->layers.resize((size_t)cfg_.num_layers);
     }
 
-    static const bool force_zipf_bf16 = [] {
-        const char* v = std::getenv("XE_XEFITQ_ZIPF_LMHEAD_BF16");
-        return v != nullptr && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y');
-    }();
+    static const bool force_zipf_bf16 = env_bool("XE_XEFITQ_ZIPF_LMHEAD_BF16");
     std::vector<uint16_t> zipf_lmh_bf16;
     if (xefitq_ && !Lfm3XeFitqZipfRuntime::find_zipf_header(st, "model.embed_tokens").empty()) {
         const bool want_zipf_lmh = !int8_lm_head && !force_zipf_bf16 &&

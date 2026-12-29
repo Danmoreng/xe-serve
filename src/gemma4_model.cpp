@@ -1436,8 +1436,7 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         xs->is_v4p1 = is_xefitq_v4p1;
         xs->is_gemma4_12b = gemma4_is_12b_sensitive_prefill(cfg_);
         xs->env = read_xefitq_v4_env_flags();
-        const char* pre_env = std::getenv("XE_PREFILL_PRECISION");
-        if (pre_env != nullptr && pre_env[0] != '\0') {
+        if (const char* pre_env = env_str("XE_PREFILL_PRECISION")) {
             xs->policy = prefill_precision_to_exl3_dtype(parse_prefill_precision(pre_env));
         } else {
             xs->policy = exl3_prefill_dtype_;

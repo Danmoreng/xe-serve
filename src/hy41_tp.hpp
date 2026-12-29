@@ -5,6 +5,7 @@
 // Hy4.1-flash (hy_v4_flash) 2-GPU Tensor Parallelism (--tp 2) sharding plan and P2P AllReduce communicator.
 // Header-only and device-free by default; L0 methods are templated on L0Runtime so pure CPU tests compile without L0.
 
+#include "env_num.hpp"
 #include "hy41_config.hpp"
 #include "sampler_topk.hpp"
 #include "spin_wait.hpp"
@@ -120,7 +121,7 @@ inline Hy41TpPrefillConfig hy41_tp_prefill_config_from_env(const char* no_overla
 
 inline Hy41TpPrefillConfig hy41_tp_prefill_config() noexcept {
     static const Hy41TpPrefillConfig cfg =
-        hy41_tp_prefill_config_from_env(std::getenv("XE_NO_HY41_TP_OVERLAP"), std::getenv("XE_HY41_TP_BF16"));
+        hy41_tp_prefill_config_from_env(env_str("XE_NO_HY41_TP_OVERLAP"), env_str("XE_HY41_TP_BF16"));
     return cfg;
 }
 

@@ -5853,9 +5853,7 @@ private:
                     j->prefilling = false;
                     if (j->dflash != nullptr && !j->req.structured && !j->req.sampling.reports_logprobs()) {
                         static const bool sched_suffix_ext = xe2::suffix_ext_enabled();
-                        static const bool sched_no_suffix_first =
-                            (std::getenv("XE_DFLASH_NO_SUFFIX_FIRST") != nullptr &&
-                             std::string(std::getenv("XE_DFLASH_NO_SUFFIX_FIRST")) == "1");
+                        static const bool sched_no_suffix_first = xe2::env_bool("XE_DFLASH_NO_SUFFIX_FIRST");
                         static const bool sched_suffix_lookup =
                             sched_suffix_ext && !sched_no_suffix_first && xe2::suffix_lookup_enabled();
                         static const xe2::SuffixCascadeConfig sched_suffix_cfg =

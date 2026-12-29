@@ -90,11 +90,12 @@ inline double env_double(const char* name, double dflt, double lo, double hi,
     return parsed;
 }
 
-// Boolean switch. Unset/"" -> off. Accepted spellings are 0/1, true/false, yes/no, on/off in any case;
-// anything else (including " 1", "01", "enabled", "2") stops startup so a typo cannot be read as "on".
-inline bool env_bool(const char* name) {
+// Boolean switch with explicit default. Unset/"" -> dflt. Accepted spellings are 0/1, true/false, yes/no,
+// on/off in any case; anything else (including " 1", "01", "enabled", "2") stops startup so a typo cannot
+// silently flip a feature flag.
+inline bool env_bool_default(const char* name, bool dflt) {
     const char* v = std::getenv(name);
-    if (v == nullptr || v[0] == '\0') return false;
+    if (v == nullptr || v[0] == '\0') return dflt;
     const auto eq = [v](const char* lit) { return std::strcmp(v, lit) == 0; };
     if (eq("1") || eq("true") || eq("TRUE") || eq("True") || eq("yes") || eq("YES") || eq("Yes") ||
         eq("on") || eq("ON") || eq("On")) {
@@ -106,6 +107,18 @@ inline bool env_bool(const char* name) {
     }
     throw std::runtime_error("Fail-closed: " + std::string(name) +
                              " must be 0/1, true/false, yes/no or on/off (got " + env_detail::quote(v) + ")");
+}
+
+// Boolean switch defaulting to off (false).
+inline bool env_bool(const char* name) {
+    return env_bool_default(name, false);
+}
+
+// Non-empty string env reader for enum/path parsers that perform their own strict validation.
+// Returns nullptr when unset or empty.
+inline const char* env_str(const char* name) {
+    const char* v = std::getenv(name);
+    return (v != nullptr && v[0] != '\0') ? v : nullptr;
 }
 
 } // namespace xe2

@@ -8442,7 +8442,7 @@ void NemoChonkModel::Impl::x3_load_kernels() {
     k_x3_plan_m16 = rt->try_get_kernel(glue, "nc_exl3_plan_m16");
     k_x3_pair_slots = rt->try_get_kernel(glue, "nc_exl3_pair_slots");
     k_x3_expert_rot = rt->try_get_kernel(glue, "nc_exl3_expert_rot_f16");
-    k_x3_expert_rot_wg = rt->try_get_kernel(glue, "nc_exl3_expert_rot_f16_wg");
+    k_x3_expert_rot_wg = rt->get_kernel(glue, "nc_exl3_expert_rot_f16_wg");
     k_x3_expert_rot_asum = rt->try_get_kernel(glue, "nc_exl3_expert_rot_f16_asum");
     k_x3_expert_rot_i8 = rt->try_get_kernel(glue, "nc_exl3_expert_rot_i8_g128");
     x3_wide_verify = !opt.dflash2_dir.empty() && opt.verify_rows > kNemoChonkRowChunk &&
@@ -8776,8 +8776,8 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_gdp_conv_silu_prefill = rt.get_kernel(d.mod128, "nc_gdp_conv_silu_prefill_bf16");
     d.k_gdp_conv_commit_ring = rt.get_kernel(d.mod128, "nc_gdp_conv_commit_ring_bf16");
     d.k_gdp_recur_h3 = rt.get_kernel(d.mod128, "nc_gdp_recur_h3_bf16");
-    d.k_gdp_conv_ring_dev = rt.try_get_kernel(d.mod128, "nc_gdp_conv_ring_dev_bf16");
-    d.k_gdp_recur_ring_dev = rt.try_get_kernel(d.mod128, "nc_gdp_recur_ring_dev_bf16");
+    d.k_gdp_conv_ring_dev = rt.get_kernel(d.mod128, "nc_gdp_conv_ring_dev_bf16");
+    d.k_gdp_recur_ring_dev = rt.get_kernel(d.mod128, "nc_gdp_recur_ring_dev_bf16");
     d.k_gdp_wy_prep_c16 = rt.get_kernel(d.mod256, "nc_gdp_wy_prep_c16");
     d.k_gdp_wy_recur_c16 = rt.get_kernel(d.mod256, "nc_gdp_wy_recur_c16");
     d.k_gdp_gated_rmsnorm = rt.get_kernel(d.mod128, "nc_gdp_gated_rmsnorm_bf16");
@@ -9334,8 +9334,8 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             d.k_tree_dense = rt.try_get_kernel(mod, "dflash2_tree_dense_indices");
             if (!d.k_tree_mask || !d.k_tree_dense)
                 throw std::runtime_error("XE_NC_DFLASH_TREE requires a rebuilt qwen3_dflash2 module");
-            d.k_tree_mask_dev = rt.try_get_kernel(d.mod128, "nc_tree_mask_scores_dev");
-            d.k_tree_dense_dev = rt.try_get_kernel(d.mod128, "nc_tree_dense_indices_dev");
+            d.k_tree_mask_dev = rt.get_kernel(d.mod128, "nc_tree_mask_scores_dev");
+            d.k_tree_dense_dev = rt.get_kernel(d.mod128, "nc_tree_dense_indices_dev");
         }
         if (d.k_tree_mask || d.k_tree_conv) {
             constexpr int rows = NcDFlashTree::capacity + 1;

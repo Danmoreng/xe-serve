@@ -1022,11 +1022,10 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
             auto xs = std::make_unique<XeFitqState>();
             xs->is_v4p1 = (xefitq_fmt.tag == QuantFormatTag::XeFitqV4p1);
             xs->env = read_xefitq_v4_env_flags();
-            const char* pre_env = std::getenv("XE_PREFILL_PRECISION");
-            if (pre_env != nullptr && pre_env[0] != '\0') {
+            if (const char* pre_env = env_str("XE_PREFILL_PRECISION")) {
                 xs->policy = prefill_precision_to_exl3_dtype(parse_prefill_precision(pre_env));
             } else {
-                xs->policy = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+                xs->policy = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
             }
             if (!xs->kernels.try_load(l0_, kernel_dir)) {
                 xs->kernels.require_loaded("LlamaDenseEngine(XeFITQ)");

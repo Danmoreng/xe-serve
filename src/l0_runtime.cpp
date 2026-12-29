@@ -1654,13 +1654,8 @@ void L0Runtime::wait_bcs_submission(uint64_t seq) {
         }
     }
     if (copy_queue_) {
-        const HostScope prof(HostPhase::Sync);
-        ++rt_syncs_;
-        if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_bcs0();
-        ze_check(host_wait([this](uint64_t ns) { return zeCommandQueueSynchronize(copy_queue_, ns); }),
-                 "sync_bcs(queue)");
-        copy_synced_seq_ = copy_submit_seq_;
-        bcs_replay_submitted_ = false;
+        bcs_replay_submitted_ = true;
+        sync_bcs();
     }
 }
 

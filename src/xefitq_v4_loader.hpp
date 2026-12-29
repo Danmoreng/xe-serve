@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "env_num.hpp"
 #include "safetensors.hpp"
 #include "xefitq_v4_format.hpp"
 #ifndef XE_SAFETENSORS_CPU_ONLY
@@ -157,7 +158,7 @@ inline const TensorView* find_xefitq_tensor(const SafetensorsStore& st, const st
 
 inline void read_xefitq_tensor_fast(const SafetensorsStore& st, const TensorView& tv, void* dst) {
     if (tv.nbytes == 0) return;
-    static const bool evict = (std::getenv("XE_EVICT_WEIGHTS") != nullptr);
+    static const bool evict = env_bool("XE_EVICT_WEIGHTS");
     if (!evict && !SafetensorsStore::is_virtual(tv) && tv.data != nullptr) {
         std::memcpy(dst, tv.data, tv.nbytes);
         return;

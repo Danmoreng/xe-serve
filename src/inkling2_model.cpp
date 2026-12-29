@@ -312,7 +312,7 @@ Inkling2Engine::Inkling2Engine(L0Runtime& l0,
 
     std::unique_ptr<Exl3Config> ecfg;
     if (cfg_.is_xefitq_v4) {
-        cfg_.exl3_prefill_dtype = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+        cfg_.exl3_prefill_dtype = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
         xefitq_state_ = std::make_unique<XeFitqV4EngineState>();
         xefitq_state_->info.detect = xf_det;
         xefitq_state_->info.num_layers = cfg_.num_layers;
@@ -321,7 +321,7 @@ Inkling2Engine::Inkling2Engine(L0Runtime& l0,
         xefitq_kernels_.try_load(l0_, kernel_dir);
         xefitq_kernels_.require_loaded("Inkling2Engine");
     } else if (cfg_.is_exl3) {
-        cfg_.exl3_prefill_dtype = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+        cfg_.exl3_prefill_dtype = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
         ecfg = std::make_unique<Exl3Config>(Exl3Config::load_dir(model_dir));
         load_exl3_kernels(kernel_dir);
     }

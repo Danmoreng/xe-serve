@@ -589,10 +589,10 @@ uint64_t q3_fnv1a64(const void* data, size_t nbytes) noexcept {
 }
 
 Exl3PrefillDtype resolve_q3_xefitq_policy() {
-    if (const char* env = std::getenv("XE_PREFILL_PRECISION"); env && env[0] != '\0') {
+    if (const char* env = env_str("XE_PREFILL_PRECISION")) {
         return prefill_precision_to_exl3_dtype(parse_prefill_precision(env));
     }
-    return parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    return parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
 }
 
 struct Q3XeFitqSlot {
