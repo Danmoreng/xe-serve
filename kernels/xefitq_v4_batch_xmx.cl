@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
+// @parity-family: kroq_decode_verify
 //
 // KroQ / XeFITQ v4.1 Single-Pass Direct-Register INT8 XMX Batch & Spec-Verify Kernels
 // Targets: Intel Arc Pro B70 / B65 (bmg_g31, 32 Xe-cores) &
