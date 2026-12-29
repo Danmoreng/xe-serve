@@ -13247,7 +13247,8 @@ __attribute__((always_inline)) inline void q4o_router_gemv_topk8_group(
     local float slm0[2][8][8], local float slm1[2][8][8],
     local int* s_e, local int* s_lead, local int* is_last_slm
 ) {
-    const int wg    = (int)get_group_id(0);      // 0..64
+    const uint nwg  = (uint)get_num_groups(0);   // 64 (2-wave optimal) or legacy 65
+    const int wg    = (int)get_group_id(0);      // 0..63 (or 0..64)
     const int lid   = (int)get_local_id(0);
     const int sg    = (int)get_sub_group_id();   // 0..15
     const int lane  = (int)get_sub_group_local_id();
@@ -13282,30 +13283,36 @@ __attribute__((always_inline)) inline void q4o_router_gemv_topk8_group(
             const float w15 = intel_convert_as_bfloat16_float(wv1.s5);
             const float w16 = intel_convert_as_bfloat16_float(wv1.s6);
             const float w17 = intel_convert_as_bfloat16_float(wv1.s7);
-            for (int m = 0; m < M; ++m) {
-                const ushort8 xv = intel_sub_group_block_read_us8(X + (long)m * K + k);
-                const float x0 = intel_convert_as_bfloat16_float(xv.s0);
-                const float x1 = intel_convert_as_bfloat16_float(xv.s1);
-                const float x2 = intel_convert_as_bfloat16_float(xv.s2);
-                const float x3 = intel_convert_as_bfloat16_float(xv.s3);
-                const float x4 = intel_convert_as_bfloat16_float(xv.s4);
-                const float x5 = intel_convert_as_bfloat16_float(xv.s5);
-                const float x6 = intel_convert_as_bfloat16_float(xv.s6);
-                const float x7 = intel_convert_as_bfloat16_float(xv.s7);
-                float t0 = a0[m], t1 = a1[m];
-                t0 = fma(x0, w00, t0); t0 = fma(x1, w01, t0); t0 = fma(x2, w02, t0); t0 = fma(x3, w03, t0);
-                t0 = fma(x4, w04, t0); t0 = fma(x5, w05, t0); t0 = fma(x6, w06, t0); t0 = fma(x7, w07, t0);
-                t1 = fma(x0, w10, t1); t1 = fma(x1, w11, t1); t1 = fma(x2, w12, t1); t1 = fma(x3, w13, t1);
-                t1 = fma(x4, w14, t1); t1 = fma(x5, w15, t1); t1 = fma(x6, w16, t1); t1 = fma(x7, w17, t1);
-                a0[m] = t0; a1[m] = t1;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
+                    const ushort8 xv = intel_sub_group_block_read_us8(X + (long)m * K + k);
+                    const float x0 = intel_convert_as_bfloat16_float(xv.s0);
+                    const float x1 = intel_convert_as_bfloat16_float(xv.s1);
+                    const float x2 = intel_convert_as_bfloat16_float(xv.s2);
+                    const float x3 = intel_convert_as_bfloat16_float(xv.s3);
+                    const float x4 = intel_convert_as_bfloat16_float(xv.s4);
+                    const float x5 = intel_convert_as_bfloat16_float(xv.s5);
+                    const float x6 = intel_convert_as_bfloat16_float(xv.s6);
+                    const float x7 = intel_convert_as_bfloat16_float(xv.s7);
+                    float t0 = a0[m], t1 = a1[m];
+                    t0 = fma(x0, w00, t0); t0 = fma(x1, w01, t0); t0 = fma(x2, w02, t0); t0 = fma(x3, w03, t0);
+                    t0 = fma(x4, w04, t0); t0 = fma(x5, w05, t0); t0 = fma(x6, w06, t0); t0 = fma(x7, w07, t0);
+                    t1 = fma(x0, w10, t1); t1 = fma(x1, w11, t1); t1 = fma(x2, w12, t1); t1 = fma(x3, w13, t1);
+                    t1 = fma(x4, w14, t1); t1 = fma(x5, w15, t1); t1 = fma(x6, w16, t1); t1 = fma(x7, w17, t1);
+                    a0[m] = t0; a1[m] = t1;
+                }
             }
         }
-        for (int m = 0; m < M; ++m) {
-            const float r0 = sub_group_reduce_add(a0[m]);
-            const float r1 = sub_group_reduce_add(a1[m]);
-            if (lane == 0) {
-                slm0[r_loc][ksg][m] = r0;
-                slm1[r_loc][ksg][m] = r1;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) {
+                const float r0 = sub_group_reduce_add(a0[m]);
+                const float r1 = sub_group_reduce_add(a1[m]);
+                if (lane == 0) {
+                    slm0[r_loc][ksg][m] = r0;
+                    slm1[r_loc][ksg][m] = r1;
+                }
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -13318,24 +13325,31 @@ __attribute__((always_inline)) inline void q4o_router_gemv_topk8_group(
             router_logits[(long)lane * 257 + col1] = intel_convert_bfloat16_as_ushort(s1);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid == 0) atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
-    } else {
-        if (r_loc == 0) {
-            global const ushort* wrs = W + 256L * K;
-            float ash[8];
+    }
+
+    // Shared-expert scalar gate row 256 + optional Sign x FWHT-128 of X:
+    //   - 64-WG mode (nwg == 64): folded into WG 0 (row 256) and r_loc == 1, ksg == 0 across WGs 0..63.
+    //   - Legacy 65-WG mode (nwg == 65): runs on WG 64 identically to before.
+    const int is_64 = (nwg == 64u);
+    const int do_sh_row = is_64 ? (wg == 0) : (wg == 64);
+    if (do_sh_row && r_loc == 0) {
+        global const ushort* wrs = W + 256L * K;
+        float ash[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) ash[m] = 0.0f;
+        for (int k = ksg * 128; k < K; k += (8 * 128)) {
+            const ushort8 wvs = intel_sub_group_block_read_us8(wrs + k);
+            const float w0 = intel_convert_as_bfloat16_float(wvs.s0);
+            const float w1 = intel_convert_as_bfloat16_float(wvs.s1);
+            const float w2 = intel_convert_as_bfloat16_float(wvs.s2);
+            const float w3 = intel_convert_as_bfloat16_float(wvs.s3);
+            const float w4 = intel_convert_as_bfloat16_float(wvs.s4);
+            const float w5 = intel_convert_as_bfloat16_float(wvs.s5);
+            const float w6 = intel_convert_as_bfloat16_float(wvs.s6);
+            const float w7 = intel_convert_as_bfloat16_float(wvs.s7);
             #pragma unroll
-            for (int m = 0; m < 8; ++m) ash[m] = 0.0f;
-            for (int k = ksg * 128; k < K; k += (8 * 128)) {
-                const ushort8 wvs = intel_sub_group_block_read_us8(wrs + k);
-                const float w0 = intel_convert_as_bfloat16_float(wvs.s0);
-                const float w1 = intel_convert_as_bfloat16_float(wvs.s1);
-                const float w2 = intel_convert_as_bfloat16_float(wvs.s2);
-                const float w3 = intel_convert_as_bfloat16_float(wvs.s3);
-                const float w4 = intel_convert_as_bfloat16_float(wvs.s4);
-                const float w5 = intel_convert_as_bfloat16_float(wvs.s5);
-                const float w6 = intel_convert_as_bfloat16_float(wvs.s6);
-                const float w7 = intel_convert_as_bfloat16_float(wvs.s7);
-                for (int m = 0; m < M; ++m) {
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
                     const ushort8 xv = intel_sub_group_block_read_us8(X + (long)m * K + k);
                     float a = ash[m];
                     a = fma(intel_convert_as_bfloat16_float(xv.s0), w0, a);
@@ -13349,14 +13363,22 @@ __attribute__((always_inline)) inline void q4o_router_gemv_topk8_group(
                     ash[m] = a;
                 }
             }
-            for (int m = 0; m < M; ++m) {
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) {
                 const float rs = sub_group_reduce_add(ash[m]);
                 if (lane == 0) slm0[0][ksg][m] = rs;
             }
-        } else if (x_rot_out != 0) {
+        }
+    } else if (x_rot_out != 0 && r_loc == 1) {
+        const int do_rot = is_64 ? (ksg == 0) : (wg == 64);
+        if (do_rot) {
             const int n_blks = K >> 7;
+            const int blk0   = is_64 ? wg : ksg;
+            const int bstep  = is_64 ? 64 : 8;
             for (int m = 0; m < M; ++m) {
-                for (int blk = ksg; blk < n_blks; blk += 8) {
+                for (int blk = blk0; blk < n_blks; blk += bstep) {
                     const int rbase = blk << 7;
                     const ushort8 xraw = intel_sub_group_block_read_us8(X + (long)m * K + rbase);
                     float rv[8];
@@ -13371,21 +13393,21 @@ __attribute__((always_inline)) inline void q4o_router_gemv_topk8_group(
                 }
             }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0 && lane < M) {
-            const float ssh = slm0[0][0][lane] + slm0[0][1][lane] + slm0[0][2][lane] + slm0[0][3][lane]
-                            + slm0[0][4][lane] + slm0[0][5][lane] + slm0[0][6][lane] + slm0[0][7][lane];
-            router_logits[(long)lane * 257 + 256] = intel_convert_bfloat16_as_ushort(ssh);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid == 0) atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
     }
+    if (do_sh_row || x_rot_out != 0) barrier(CLK_LOCAL_MEM_FENCE);
+    if (do_sh_row && sg == 0 && lane < M) {
+        const float ssh = slm0[0][0][lane] + slm0[0][1][lane] + slm0[0][2][lane] + slm0[0][3][lane]
+                        + slm0[0][4][lane] + slm0[0][5][lane] + slm0[0][6][lane] + slm0[0][7][lane];
+        router_logits[(long)lane * 257 + 256] = intel_convert_bfloat16_as_ushort(ssh);
+    }
+    if (do_sh_row) barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0) atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
 
     if (lid == 0) {
         uint old = atomic_fetch_add_explicit((volatile global atomic_uint*)cnt, 1u,
                                              memory_order_acq_rel, memory_scope_device);
         int is_last = 0;
-        if (old == 64u) {
+        if (old == nwg - 1u) {
             atomic_store_explicit((volatile global atomic_uint*)cnt, 0u,
                                   memory_order_relaxed, memory_scope_device);
             is_last = 1;
@@ -13633,55 +13655,62 @@ kernel void qwen4_router_gemv_topk8_group_m16(
             router_logits[(long)lane * 257 + col1] = intel_convert_bfloat16_as_ushort(s1);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid == 0) atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
-    } else {
-        if (r_loc == 0) {
-            global const ushort* wrs = W + 256L * K;
-            for (int m0 = 0; m0 < M; m0 += 8) {
-                float ash[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) ash[j] = 0.0f;
-                for (int k = ksg * 128; k < K; k += (8 * 128)) {
-                    const ushort8 wvs = intel_sub_group_block_read_us8(wrs + k);
-                    const float w0 = intel_convert_as_bfloat16_float(wvs.s0);
-                    const float w1 = intel_convert_as_bfloat16_float(wvs.s1);
-                    const float w2 = intel_convert_as_bfloat16_float(wvs.s2);
-                    const float w3 = intel_convert_as_bfloat16_float(wvs.s3);
-                    const float w4 = intel_convert_as_bfloat16_float(wvs.s4);
-                    const float w5 = intel_convert_as_bfloat16_float(wvs.s5);
-                    const float w6 = intel_convert_as_bfloat16_float(wvs.s6);
-                    const float w7 = intel_convert_as_bfloat16_float(wvs.s7);
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int m = m0 + j;
-                        if (m < M) {
-                            const ushort8 xv = intel_sub_group_block_read_us8(X + (long)m * K + k);
-                            float a = ash[j];
-                            a = fma(intel_convert_as_bfloat16_float(xv.s0), w0, a);
-                            a = fma(intel_convert_as_bfloat16_float(xv.s1), w1, a);
-                            a = fma(intel_convert_as_bfloat16_float(xv.s2), w2, a);
-                            a = fma(intel_convert_as_bfloat16_float(xv.s3), w3, a);
-                            a = fma(intel_convert_as_bfloat16_float(xv.s4), w4, a);
-                            a = fma(intel_convert_as_bfloat16_float(xv.s5), w5, a);
-                            a = fma(intel_convert_as_bfloat16_float(xv.s6), w6, a);
-                            a = fma(intel_convert_as_bfloat16_float(xv.s7), w7, a);
-                            ash[j] = a;
-                        }
-                    }
-                }
+    }
+
+    const uint nwg = (uint)get_num_groups(0);
+    const int is_64 = (nwg == 64u);
+    const int do_sh_row = is_64 ? (wg == 0) : (wg == 64);
+    if (do_sh_row && r_loc == 0) {
+        global const ushort* wrs = W + 256L * K;
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            float ash[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) ash[j] = 0.0f;
+            for (int k = ksg * 128; k < K; k += (8 * 128)) {
+                const ushort8 wvs = intel_sub_group_block_read_us8(wrs + k);
+                const float w0 = intel_convert_as_bfloat16_float(wvs.s0);
+                const float w1 = intel_convert_as_bfloat16_float(wvs.s1);
+                const float w2 = intel_convert_as_bfloat16_float(wvs.s2);
+                const float w3 = intel_convert_as_bfloat16_float(wvs.s3);
+                const float w4 = intel_convert_as_bfloat16_float(wvs.s4);
+                const float w5 = intel_convert_as_bfloat16_float(wvs.s5);
+                const float w6 = intel_convert_as_bfloat16_float(wvs.s6);
+                const float w7 = intel_convert_as_bfloat16_float(wvs.s7);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int m = m0 + j;
                     if (m < M) {
-                        const float rs = sub_group_reduce_add(ash[j]);
-                        if (lane == 0) slm0[0][ksg][m] = rs;
+                        const ushort8 xv = intel_sub_group_block_read_us8(X + (long)m * K + k);
+                        float a = ash[j];
+                        a = fma(intel_convert_as_bfloat16_float(xv.s0), w0, a);
+                        a = fma(intel_convert_as_bfloat16_float(xv.s1), w1, a);
+                        a = fma(intel_convert_as_bfloat16_float(xv.s2), w2, a);
+                        a = fma(intel_convert_as_bfloat16_float(xv.s3), w3, a);
+                        a = fma(intel_convert_as_bfloat16_float(xv.s4), w4, a);
+                        a = fma(intel_convert_as_bfloat16_float(xv.s5), w5, a);
+                        a = fma(intel_convert_as_bfloat16_float(xv.s6), w6, a);
+                        a = fma(intel_convert_as_bfloat16_float(xv.s7), w7, a);
+                        ash[j] = a;
                     }
                 }
             }
-        } else if (x_rot_out != 0) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int m = m0 + j;
+                if (m < M) {
+                    const float rs = sub_group_reduce_add(ash[j]);
+                    if (lane == 0) slm0[0][ksg][m] = rs;
+                }
+            }
+        }
+    } else if (x_rot_out != 0 && r_loc == 1) {
+        const int do_rot = is_64 ? (ksg == 0) : (wg == 64);
+        if (do_rot) {
             const int n_blks = K >> 7;
+            const int blk0   = is_64 ? wg : ksg;
+            const int bstep  = is_64 ? 64 : 8;
             for (int m = 0; m < M; ++m) {
-                for (int blk = ksg; blk < n_blks; blk += 8) {
+                for (int blk = blk0; blk < n_blks; blk += bstep) {
                     const int rbase = blk << 7;
                     const ushort8 xraw = intel_sub_group_block_read_us8(X + (long)m * K + rbase);
                     float rv[8];
@@ -13696,21 +13725,21 @@ kernel void qwen4_router_gemv_topk8_group_m16(
                 }
             }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0 && lane < M) {
-            const float ssh = slm0[0][0][lane] + slm0[0][1][lane] + slm0[0][2][lane] + slm0[0][3][lane]
-                            + slm0[0][4][lane] + slm0[0][5][lane] + slm0[0][6][lane] + slm0[0][7][lane];
-            router_logits[(long)lane * 257 + 256] = intel_convert_bfloat16_as_ushort(ssh);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid == 0) atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
     }
+    if (do_sh_row || x_rot_out != 0) barrier(CLK_LOCAL_MEM_FENCE);
+    if (do_sh_row && sg == 0 && lane < M) {
+        const float ssh = slm0[0][0][lane] + slm0[0][1][lane] + slm0[0][2][lane] + slm0[0][3][lane]
+                        + slm0[0][4][lane] + slm0[0][5][lane] + slm0[0][6][lane] + slm0[0][7][lane];
+        router_logits[(long)lane * 257 + 256] = intel_convert_bfloat16_as_ushort(ssh);
+    }
+    if (do_sh_row) barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0) atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
 
     if (lid == 0) {
         uint old = atomic_fetch_add_explicit((volatile global atomic_uint*)cnt, 1u,
                                              memory_order_acq_rel, memory_scope_device);
         int is_last = 0;
-        if (old == 64u) {
+        if (old == nwg - 1u) {
             atomic_store_explicit((volatile global atomic_uint*)cnt, 0u,
                                   memory_order_relaxed, memory_scope_device);
             is_last = 1;

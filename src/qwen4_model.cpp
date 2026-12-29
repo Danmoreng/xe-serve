@@ -4729,9 +4729,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");
     k_router_group_m16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m16");
     k_router_gemv_m1_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_m1");
-    if (env_switch("XE_MOE_ROUTER_M4", false)) {
+    if (env_switch("XE_MOE_ROUTER_M4", true)) {
         k_router_gemv_grp_m4_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m4");
-        if (!k_router_gemv_grp_m4_)
+        if (!k_router_gemv_grp_m4_ && env_flag_on("XE_MOE_ROUTER_M4"))
             throw std::runtime_error("XE_MOE_ROUTER_M4 needs the four-row router. Rebuild with kernels/build_all.sh or unset XE_MOE_ROUTER_M4");
     }
     k_router_gemv_grp_m8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m8");
@@ -8990,6 +8990,45 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
     const bool use_dec = (M <= kMaxSingleVerifyM || exact_m1);
     const bool multi_part = (lin.exl3_parts.size() > 1);
     const int apply_h128 = 1;
+    static const bool no_b10_ha = env_flag_on("XE_EXL3_NO_B10_HA");
+    if (use_dec && !a_f16_ready && !no_b10_ha) {
+        const size_t np = lin.exl3_parts.size();
+        const int b0 = lin.exl3_parts[0].bits2;
+        if (b0 == 10 || b0 == 12) {
+            auto try_ha = [&](const Q4Exl3Part& a, const Q4Exl3Part* b, void* out_b,
+                              const Q4Exl3Part* c, void* out_c, bool cat_out) -> bool {
+                if (b0 == 10) {
+                    return exl3_b10_ha_launch(l0_, exl3_sk_, a, b, x,
+                                              d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
+                                              out, out_b, M, apply_h128, c, out_c, 0, cat_out);
+                }
+                return exl3_b12_ha_launch(l0_, exl3_sk_, a, b, x,
+                                          d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
+                                          out, out_b, M, apply_h128, c, out_c, 0, cat_out);
+            };
+            if (np == 3 &&
+                lin.exl3_parts[1].bits2 == b0 && lin.exl3_parts[2].bits2 == b0 &&
+                lin.exl3_parts[0].col_offset == 0 &&
+                lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+                lin.exl3_parts[2].col_offset == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+                lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N + lin.exl3_parts[2].N &&
+                try_ha(lin.exl3_parts[0], &lin.exl3_parts[1],
+                       static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                       &lin.exl3_parts[2],
+                       static_cast<uint16_t*>(out) + lin.exl3_parts[0].N + lin.exl3_parts[1].N,
+                       /*cat_out=*/true)) return;
+            if (np == 2 &&
+                lin.exl3_parts[1].bits2 == b0 &&
+                lin.exl3_parts[0].col_offset == 0 &&
+                lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+                lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+                try_ha(lin.exl3_parts[0], &lin.exl3_parts[1],
+                       static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                       nullptr, nullptr, /*cat_out=*/true)) return;
+            if (np == 1 &&
+                try_ha(lin.exl3_parts[0], nullptr, nullptr, nullptr, nullptr, /*cat_out=*/false)) return;
+        }
+    }
     if (M == 1 && lin.exl3_parts.size() == 2 &&
         exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
     if (use_dec && lin.exl3_parts.size() == 3 &&
@@ -11425,7 +11464,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                  lw.exp_gate_up.K == H);
         void* rsigns = fuse_x_rot ? (lw.exp_gate_up.signs ? lw.exp_gate_up.signs : signs_by_k_.at(H)) : nullptr;
         void* rx_dst = fuse_x_rot ? d_moe_x_rot_ : nullptr;
-        l0_.launch(k_router_gemv_grp_m16_, 65u, 1u, 1u, 256u, 1u, 1u,
+        l0_.launch(k_router_gemv_grp_m16_, 64u, 1u, 1u, 256u, 1u, 1u,
                    x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
                    d_router_cnt_, rsigns, rx_dst, M, H);
         if (moe_debug_env && l0_.active_cl_ == l0_.cmdlist_) {
@@ -11444,11 +11483,11 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         void* rx_dst = fuse_x_rot ? d_moe_x_rot_ : nullptr;
         // Keep both handles visible to the static kernel ABI check.
         if (M == 4 && k_router_gemv_grp_m4_) {
-            l0_.launch(k_router_gemv_grp_m4_, 65u, 1u, 1u, 256u, 1u, 1u,
+            l0_.launch(k_router_gemv_grp_m4_, 64u, 1u, 1u, 256u, 1u, 1u,
                        x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
                        d_router_cnt_, rsigns, rx_dst, M, H);
         } else {
-            l0_.launch(k_router_gemv_grp_m8_, 65u, 1u, 1u, 256u, 1u, 1u,
+            l0_.launch(k_router_gemv_grp_m8_, 64u, 1u, 1u, 256u, 1u, 1u,
                        x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
                        d_router_cnt_, rsigns, rx_dst, M, H);
         }
@@ -11720,13 +11759,50 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                 (lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedGateProj)].active() ||
                                  lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedUpProj)].active());
     const size_t sh_fused_begin = l0_.ts_cursor_;
-    const bool sh_fused_ok = !has_sh_gu_lora && !has_sh_down_lora &&
-                             M <= kMaxSingleVerifyM &&
-                             lw.sh_gate_up.is_exl3 && lw.sh_gate_up.exl3_parts.size() == 2 &&
-                             lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 &&
-                             exl3_sh_fused_b8_launch(l0_, exl3_sk_,
-                                                     lw.sh_gate_up.exl3_parts[0], lw.sh_gate_up.exl3_parts[1],
-                                                     lw.sh_down.exl3_parts[0], x, d_sh_out_, M, /*apply_h128=*/1);
+    bool sh_fused_ok = !has_sh_gu_lora && !has_sh_down_lora &&
+                       M <= kMaxSingleVerifyM &&
+                       lw.sh_gate_up.is_exl3 && lw.sh_gate_up.exl3_parts.size() == 2 &&
+                       lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 &&
+                       exl3_sh_fused_b8_launch(l0_, exl3_sk_,
+                                               lw.sh_gate_up.exl3_parts[0], lw.sh_gate_up.exl3_parts[1],
+                                               lw.sh_down.exl3_parts[0], x, d_sh_out_, M, /*apply_h128=*/1);
+    if (!sh_fused_ok && !has_sh_gu_lora && !has_sh_down_lora &&
+        M <= kMaxSingleVerifyM && !env_flag_on("XE_EXL3_NO_B10_HA") &&
+        lw.sh_gate_up.is_exl3 && lw.sh_gate_up.exl3_parts.size() == 2 &&
+        lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 &&
+        exl3_sk_.pair_b8_enabled && exl3_sk_.silu_rot_asum_mwg != nullptr && exl3_sk_.pair_asum != nullptr &&
+        lw.sh_gate_up.exl3_parts[0].col_offset == 0 &&
+        lw.sh_gate_up.exl3_parts[1].col_offset == I_shared &&
+        lw.sh_gate_up.exl3_parts[0].N == I_shared &&
+        lw.sh_gate_up.exl3_parts[1].N == I_shared &&
+        lw.sh_down.exl3_parts[0].K == I_shared &&
+        (size_t)M * (size_t)I_shared <= exl3_a_f16_elems_) {
+        const auto& p0 = lw.sh_gate_up.exl3_parts[0];
+        const auto& p1 = lw.sh_gate_up.exl3_parts[1];
+        const auto& pd = lw.sh_down.exl3_parts[0];
+        const size_t a_bytes = exl3_a_f16_elems_ * sizeof(uint16_t);
+        void* g_plane = d_sh_gu_;
+        void* u_plane = static_cast<uint16_t*>(d_sh_gu_) + (size_t)M * (size_t)I_shared;
+        if (p0.bits2 == 10 && p1.bits2 == 10 && pd.bits2 == 10 &&
+            exl3_sk_.pair_dec_b10_m16 != nullptr &&
+            exl3_b10_ha_launch(l0_, exl3_sk_, p0, &p1, x, d_exl3_a_f16_, a_bytes,
+                               g_plane, u_plane, M, /*apply_h128=*/1, nullptr, nullptr, 0, /*cat_out=*/false)) {
+            if (!exl3_silu_down_b10_launch(l0_, exl3_sk_, pd, g_plane, u_plane,
+                                           d_exl3_a_f16_, a_bytes, d_sh_out_, M, /*apply_h128=*/1)) {
+                throw std::runtime_error("Fail-closed: exl3_silu_down_b10_launch failed after split sh_gate_up");
+            }
+            sh_fused_ok = true;
+        } else if (p0.bits2 == 12 && p1.bits2 == 12 && pd.bits2 == 12 &&
+                   exl3_sk_.pair_dec_b12_m16 != nullptr &&
+                   exl3_b12_ha_launch(l0_, exl3_sk_, p0, &p1, x, d_exl3_a_f16_, a_bytes,
+                                      g_plane, u_plane, M, /*apply_h128=*/1, nullptr, nullptr, 0, /*cat_out=*/false)) {
+            if (!exl3_silu_down_b12_launch(l0_, exl3_sk_, pd, g_plane, u_plane,
+                                           d_exl3_a_f16_, a_bytes, d_sh_out_, M, /*apply_h128=*/1)) {
+                throw std::runtime_error("Fail-closed: exl3_silu_down_b12_launch failed after split sh_gate_up");
+            }
+            sh_fused_ok = true;
+        }
+    }
     if (sh_fused_ok) {
         if (M == 1 && l0_.ts_mbu_active()) {
             const auto& p0 = lw.sh_gate_up.exl3_parts[0];
@@ -18348,7 +18424,7 @@ void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
     auto t0 = std::chrono::steady_clock::now();
     const bool topk_greedy = (tp_size_ > 1);
     const int max_m = std::clamp(max_verify_m, 1, std::min(max_decode_batch_, kMaxSingleVerifyM));
-    const int max_b = (max_seq_ > cfg_.qsa_index().first_sparse_pos()) ? 2 : ((max_seq_ > 512) ? 1 : 0);
+    const int max_b = depth_bucket(std::max(0, max_seq_ - 1));
     int n_rec = 0;
     for (int b = 0; b <= max_b; ++b) {
         get_or_record_m1_graph(b, topk_greedy);
@@ -23257,7 +23333,7 @@ void Qwen4PPGroup::warmup_graphs(int /*max_verify_m*/, bool include_topk) {
     if (!use_graph_replay_ || env_flag_on("XE_NO_WARMUP_GRAPHS") || env_flag_on("XE_NO_PP_REPLAY")) return;
     if (!pp_replay_step_eligible(0, 1, false, false)) return;
     const auto t0 = std::chrono::steady_clock::now();
-    const int max_b = (max_seq_ > cfg_.qsa_index().first_sparse_pos()) ? 2 : ((max_seq_ > 512) ? 1 : 0);
+    const int max_b = ranks_[0]->depth_bucket(std::max(0, max_seq_ - 1));
     for (int b = 0; b <= max_b; ++b) {
         for (int s = 0; s < pp_size_; ++s) {
             const bool lm = (s + 1 == pp_size_);
