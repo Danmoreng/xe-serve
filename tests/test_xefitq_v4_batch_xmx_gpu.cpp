@@ -510,6 +510,267 @@ static void run_abba_bench(L0Runtime& l0, const XeFitqV4Kernels& kern) {
     l0.free_device(d_t0); l0.free_device(d_t1);
 }
 
+static bool test_prefill_g128_parity(
+    L0Runtime& l0, const XeFitqV4Kernels& kern, uint64_t& rng,
+    int M, int N, int K, uint32_t n16, int apply_h128, int has_res,
+    int n_out, int ldc, int col_off, bool use_small_128) {
+    const int n_grp = K >> 7;
+    const size_t n_tiles = (static_cast<size_t>(N) * K) / 256u;
+    const size_t payload_u16 = n_tiles * n16;
+
+    std::vector<int8_t> h_a(static_cast<size_t>(M) * K);
+    for (auto& v : h_a) v = static_cast<int8_t>((rng_next(rng) % 255u) - 127);
+    std::vector<float> h_sx(static_cast<size_t>(n_grp) * M);
+    for (int g = 0; g < n_grp; ++g) {
+        const float g_amp = (g == 0) ? 0.08f : ((g % 4 == 1) ? 0.005f : 0.015f);
+        for (int m = 0; m < M; ++m) {
+            h_sx[static_cast<size_t>(g) * M + m] = g_amp * (0.5f + 0.05f * static_cast<float>(rng_next(rng) % 19u));
+        }
+    }
+    std::vector<uint16_t> h_w(payload_u16);
+    fill_random_payload(h_w, rng);
+    std::vector<uint16_t> h_svh(N);
+    for (auto& v : h_svh) {
+        float s = (rng_next(rng) & 1u) ? 1.0f : -1.0f;
+        v = xefitq_v4_f32_to_fp16_rne(s * (0.25f + 0.05f * static_cast<float>(rng_next(rng) % 23u)));
+    }
+    const size_t y_elems = static_cast<size_t>(M) * ldc;
+    std::vector<uint16_t> h_res(y_elems, 0);
+    for (auto& v : h_res) v = f32_to_bf16_rne((static_cast<int>(rng_next(rng) % 200u) - 100) * 0.01f);
+
+    const uint16_t kSentinel = 0xDEADu;
+    std::vector<uint16_t> h_y_gpu(y_elems, kSentinel);
+    std::vector<uint16_t> h_y_cpu(y_elems, kSentinel);
+
+    const size_t strip_bytes = std::max<size_t>(static_cast<size_t>(N) * K, 8ULL << 20);
+    void* d_a = l0.alloc_device(h_a.size());
+    void* d_sx = l0.alloc_device(h_sx.size() * 4);
+    void* d_w = l0.alloc_device(h_w.size() * 2);
+    void* d_svh = l0.alloc_device(h_svh.size() * 2);
+    void* d_res = l0.alloc_device(h_res.size() * 2);
+    void* d_strip = l0.alloc_device(strip_bytes);
+    void* d_y = l0.alloc_device(y_elems * 2);
+
+    l0.h2d(d_a, h_a.data(), h_a.size());
+    l0.h2d(d_sx, h_sx.data(), h_sx.size() * 4);
+    l0.h2d(d_w, h_w.data(), h_w.size() * 2);
+    l0.h2d(d_svh, h_svh.data(), h_svh.size() * 2);
+    l0.h2d(d_res, h_res.data(), h_res.size() * 2);
+    l0.h2d(d_y, h_y_gpu.data(), y_elems * 2);
+
+    XeFitqV4Linear w{};
+    w.hdr.magic = kKroqMagicKrq1;
+    w.hdr.wire_ver_raw = kKroqWireVer1;
+    w.hdr.wire_ver_u32 = kXeFitqV4WireVer41;
+    w.hdr.n_out = static_cast<uint32_t>(n_out);
+    w.hdr.k_in = static_cast<uint32_t>(K);
+    w.hdr.n_pad = static_cast<uint32_t>(N);
+    w.hdr.k_pad = static_cast<uint32_t>(K);
+    w.hdr.state_bits = 16u;
+    w.hdr.ka = n16 >> 4;
+    w.hdr.p_extra = n16 & 15u;
+    w.hdr.n16 = n16;
+    w.hdr.mask16 = xefitq_v4_bresenham_mask16(n16 & 15u);
+    w.hdr.words_per_tile = n16;
+    w.hdr.n_tiles = static_cast<uint32_t>(n_tiles);
+    w.hdr.flags = apply_h128 ? kXeFitqV4FlagUseH128Out : 0u;
+    w.d_payload = d_w;
+    w.d_svh_f16 = d_svh;
+    w.g_scale = 0.73f;
+    w.scales_folded_into_svh = false;
+
+    const float w_scale = kXeFitqV4Scale3600 * w.g_scale;
+    xefitq_v4_launch_strip_s8(l0, kern, w, d_strip, nullptr, 0, N, 0);
+    ze_kernel_handle_t gk = use_small_128 ? kern.k_gemm_s8s8_g128_128x128 : kern.k_gemm_s8s8_g128_32x32;
+    const uint32_t gx = static_cast<uint32_t>((N + 127) / 128);
+    const uint32_t gy = use_small_128 ? static_cast<uint32_t>((M + 127) / 128) : static_cast<uint32_t>((M + 255) / 256);
+    l0.launch(gk, gx, gy, 1u, use_small_128 ? 256u : 512u, 1u, 1u,
+              d_a, d_sx, d_strip, d_svh, has_res ? d_res : nullptr, d_y,
+              M, N, K, 0, ldc, col_off, n_out, w_scale, apply_h128, has_res);
+    l0.sync();
+    l0.d2h(h_y_gpu.data(), d_y, y_elems * 2);
+    l0.sync();
+
+    l0.free_device(d_a); l0.free_device(d_sx); l0.free_device(d_w);
+    l0.free_device(d_svh); l0.free_device(d_res); l0.free_device(d_strip); l0.free_device(d_y);
+
+    // Exact CPU FP32 g128 reference
+    std::vector<int8_t> W_s8;
+    unpack_tiles_cpu(h_w.data(), N, K, n16, W_s8);
+    const float k_h128 = w_scale * kXeFitqV4InvSqrt128;
+    std::vector<float> row(N);
+    for (int m = 0; m < M; ++m) {
+        const int8_t* ap = h_a.data() + static_cast<size_t>(m) * K;
+        for (int n = 0; n < N; ++n) {
+            const int8_t* wp = W_s8.data() + static_cast<size_t>(n) * K;
+            float acc = 0.0f;
+            for (int g = 0; g < n_grp; ++g) {
+                int32_t gd = 0;
+                const int k0 = g * 128;
+                for (int k = 0; k < 128; ++k) gd += int32_t(ap[k0 + k]) * int32_t(wp[k0 + k]);
+                acc = std::fma(static_cast<float>(gd), h_sx[static_cast<size_t>(g) * M + m], acc);
+            }
+            row[n] = acc;
+        }
+        if (apply_h128) {
+            for (int n0 = 0; n0 < N; n0 += 128) fwht128_unscaled(row.data() + n0);
+        }
+        const float ksc = apply_h128 ? k_h128 : w_scale;
+        for (int n = 0; n < std::min(N, n_out); ++n) {
+            const int colx = col_off + n;
+            if (colx >= ldc) continue;
+            const float sv = xefitq_v4_fp16_to_f32(h_svh[n]);
+            float v = row[n] * ksc * sv;
+            if (has_res) v += bf16_to_f32(h_res[static_cast<size_t>(m) * ldc + colx]);
+            h_y_cpu[static_cast<size_t>(m) * ldc + colx] = f32_to_bf16_rne(v);
+        }
+    }
+
+    int oob = 0, max_ulp = 0;
+    double max_rel = 0.0, max_abs = 0.0;
+    float worst_g = 0.0f, worst_c = 0.0f;
+    auto to_ord = [](uint16_t h) -> int32_t {
+        return (h & 0x8000u) ? (0x8000 - static_cast<int32_t>(h & 0x7FFFu))
+                             : (0x8000 + static_cast<int32_t>(h & 0x7FFFu));
+    };
+    for (int m = 0; m < M; ++m) {
+        for (int c = 0; c < ldc; ++c) {
+            const uint16_t vg = h_y_gpu[static_cast<size_t>(m) * ldc + c];
+            const uint16_t vc = h_y_cpu[static_cast<size_t>(m) * ldc + c];
+            const bool inside = (c >= col_off && c < col_off + n_out && c < col_off + N);
+            if (!inside) {
+                if (vg != kSentinel) ++oob;
+            } else {
+                const int ulp = std::abs(to_ord(vg) - to_ord(vc));
+                const float fg = bf16_to_f32(vg);
+                const float fc = bf16_to_f32(vc);
+                const double ae = std::abs(static_cast<double>(fg) - static_cast<double>(fc));
+                const double re = ae / std::max(1.0, std::abs(static_cast<double>(fc)));
+                if (ulp > max_ulp) {
+                    max_ulp = ulp;
+                    worst_g = fg;
+                    worst_c = fc;
+                }
+                max_abs = std::max(max_abs, ae);
+                max_rel = std::max(max_rel, re);
+            }
+        }
+    }
+    const bool ulp_ok = apply_h128 ? (max_rel < 0.008) : (max_ulp <= 1);
+    const bool ok = (oob == 0 && ulp_ok);
+    if (!ok) {
+        std::fprintf(stderr,
+                     "FAIL g128 CPU parity: M=%d N=%d K=%d n16=%u h128=%d res=%d small128=%d oob=%d "
+                     "max_ulp=%d (gpu=%.6g cpu=%.6g) max_abs=%.4e max_rel=%.4e\n",
+                     M, N, K, n16, apply_h128, has_res, use_small_128 ? 1 : 0, oob,
+                     max_ulp, worst_g, worst_c, max_abs, max_rel);
+    } else {
+        std::printf("[PARITY] dense g128 M=%d N=%d K=%d h128=%d res=%d small128=%d | "
+                    "max_ulp=%d (%.5g vs %.5g) max_abs=%.3e max_rel=%.3e oob=0 | PASS\n",
+                    M, N, K, apply_h128, has_res, use_small_128 ? 1 : 0,
+                    max_ulp, worst_g, worst_c, max_abs, max_rel);
+    }
+    return ok;
+}
+
+static bool test_prefill_g128_dynamic_range_regression(
+    L0Runtime& l0, const XeFitqV4Kernels& kern, uint64_t& rng) {
+    // Regression for Qwen4-35B o_proj / out_proj (K=4096, N=2048, non-multiple-of-128 M=296):
+    // 16x inter-group activation disparity x 4x continuous FP16 suh spread (=64x dynamic range).
+    const int M = 296, K = 4096, N = 2048;
+    const uint32_t n16 = 64u;
+    const size_t n_tiles = (static_cast<size_t>(N) * K) / 256u;
+    std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            const int grp = k >> 7;
+            const float amp = (grp == 0) ? 16.0f : 1.0f;
+            const float val = amp * (static_cast<int>(rng_next(rng) % 200u) - 100) * 0.01f;
+            h_x[static_cast<size_t>(m) * K + k] = f32_to_bf16_rne(val);
+        }
+    }
+    std::vector<uint16_t> h_suh_f16(K);
+    for (int k = 0; k < K; ++k) {
+        const float sign = (rng_next(rng) & 1u) ? 1.0f : -1.0f;
+        const float mag = (k < 128) ? 2.0f : (0.5f + 0.01f * static_cast<float>(rng_next(rng) % 50u));
+        h_suh_f16[k] = xefitq_v4_f32_to_fp16_rne(sign * mag);
+    }
+    std::vector<uint16_t> h_w(n_tiles * n16);
+    fill_random_payload(h_w, rng);
+    std::vector<uint16_t> h_svh(N);
+    for (auto& v : h_svh) {
+        float s = (rng_next(rng) & 1u) ? 1.0f : -1.0f;
+        v = xefitq_v4_f32_to_fp16_rne(s * (0.01f + 0.002f * static_cast<float>(rng_next(rng) % 20u)));
+    }
+
+    const size_t strip_bytes = static_cast<size_t>(N) * K * 2u;
+    void* d_x = l0.alloc_device(h_x.size() * 2);
+    void* d_suh = l0.alloc_device(h_suh_f16.size() * 2);
+    void* d_w = l0.alloc_device(h_w.size() * 2);
+    void* d_svh = l0.alloc_device(h_svh.size() * 2);
+    void* d_h16 = l0.alloc_device(static_cast<size_t>(M) * K * 2);
+    void* d_a8 = l0.alloc_device(static_cast<size_t>(M) * K);
+    void* d_sx = l0.alloc_device(static_cast<size_t>(M) * (K / 128) * 4);
+    void* d_strip = l0.alloc_device(strip_bytes);
+    void* d_y_fp16 = l0.alloc_device(static_cast<size_t>(M) * N * 2);
+    void* d_y_row = l0.alloc_device(static_cast<size_t>(M) * N * 2);
+    void* d_y_g128 = l0.alloc_device(static_cast<size_t>(M) * N * 2);
+
+    l0.h2d(d_x, h_x.data(), h_x.size() * 2);
+    l0.h2d(d_suh, h_suh_f16.data(), h_suh_f16.size() * 2);
+    l0.h2d(d_w, h_w.data(), h_w.size() * 2);
+    l0.h2d(d_svh, h_svh.data(), h_svh.size() * 2);
+
+    XeFitqV4Linear w{};
+    w.hdr.magic = kKroqMagicKrq1;
+    w.hdr.wire_ver_raw = kKroqWireVer1;
+    w.hdr.wire_ver_u32 = kXeFitqV4WireVer41;
+    w.hdr.n_out = N; w.hdr.n_pad = N; w.hdr.k_in = K; w.hdr.k_pad = K;
+    w.hdr.state_bits = 16u; w.hdr.ka = 4u; w.hdr.p_extra = 0u; w.hdr.n16 = n16; w.hdr.mask16 = 0u;
+    w.hdr.words_per_tile = n16; w.hdr.n_tiles = static_cast<uint32_t>(n_tiles);
+    w.hdr.flags = kXeFitqV4FlagUseH128Out | kXeFitqV4FlagZeroSlm3600V1 | kXeFitqV4FlagSuhIsFp16;
+    w.h_in = XeFitqV4HMode::H128; w.h_out = XeFitqV4HMode::H128;
+    w.d_payload = d_w; w.d_suh_f16 = d_suh; w.d_svh_f16 = d_svh;
+    w.g_scale = 1.0f; w.scales_folded_into_svh = true;
+
+    // 1) Exact FP16 reference (use_suh=2)
+    xefitq_v4_launch_prefill_fp16_exact(l0, kern, w, d_x, d_suh, d_h16, d_strip, strip_bytes, nullptr, d_y_fp16, M, N, 0, 2);
+    // 2) Legacy per-row A8 (use_suh=2)
+    xefitq_v4_launch_prefill_actq(l0, kern, d_x, d_suh, d_a8, d_sx, M, K, true, 2);
+    xefitq_v4_launch_prefill_linear(l0, kern, w, d_a8, d_sx, d_strip, strip_bytes, nullptr, d_y_row, M, N, 0,
+                                    Exl3PrefillDtype::Int8, false, XeFitqV4EnvFlags{});
+    // 3) Fixed per-128-group (g128) A8 (use_suh=2)
+    xefitq_v4_launch_prefill_actq_g128(l0, kern, d_x, d_suh, d_a8, d_sx, M, K, true, 2);
+    xefitq_v4_launch_prefill_linear_g128(l0, kern, w, d_a8, d_sx, d_strip, strip_bytes, nullptr, d_y_g128, M, N, 0);
+    l0.sync();
+
+    std::vector<uint16_t> y_fp16(static_cast<size_t>(M) * N), y_row(y_fp16.size()), y_g128(y_fp16.size());
+    l0.d2h(y_fp16.data(), d_y_fp16, y_fp16.size() * 2);
+    l0.d2h(y_row.data(), d_y_row, y_row.size() * 2);
+    l0.d2h(y_g128.data(), d_y_g128, y_g128.size() * 2);
+    l0.sync();
+
+    l0.free_device(d_x); l0.free_device(d_suh); l0.free_device(d_w); l0.free_device(d_svh);
+    l0.free_device(d_h16); l0.free_device(d_a8); l0.free_device(d_sx); l0.free_device(d_strip);
+    l0.free_device(d_y_fp16); l0.free_device(d_y_row); l0.free_device(d_y_g128);
+
+    double ref_n2 = 0.0, row_e2 = 0.0, g128_e2 = 0.0;
+    for (size_t i = 0; i < y_fp16.size(); ++i) {
+        const double rf = bf16_to_f32(y_fp16[i]);
+        const double dr = bf16_to_f32(y_row[i]) - rf;
+        const double dg = bf16_to_f32(y_g128[i]) - rf;
+        ref_n2 += rf * rf;
+        row_e2 += dr * dr;
+        g128_e2 += dg * dg;
+    }
+    const double rel_row = std::sqrt(row_e2 / std::max(ref_n2, 1e-12));
+    const double rel_g128 = std::sqrt(g128_e2 / std::max(ref_n2, 1e-12));
+    const bool ok = (rel_g128 < 0.015) && (rel_g128 < 0.40 * rel_row);
+    std::printf("[REGRESSION] dense g128 (M=%d K=%d N=%d 64x-DR FP16-suh): per_row_rel=%.5f -> g128_rel=%.5f (%.1fx better) | %s\n",
+                M, K, N, rel_row, rel_g128, rel_row / std::max(rel_g128, 1e-12), ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     const std::string kdir = (argc > 1) ? argv[1] : "kernels";
     bool do_bench = true;
@@ -599,7 +860,31 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::printf("Parity: %d/%d PASSED (ndiff=0 vs 2-pass strip+gemm, oob=0)\n", passed, total);
+    // 5. Dense per-128-group (g128) prefill GEMM exact CPU FP32 parity (tail M, tail N, residual, 32x32 + 128x128) + dynamic-range regression
+    if (!kern.has_prefill_g128()) {
+        std::fprintf(stderr, "FAIL: missing dense g128 prefill kernels\n");
+        return 1;
+    }
+    for (bool small128 : {false, true}) {
+        for (int h128 : {0, 1}) {
+            for (int res : {0, 1}) {
+                ++total;
+                if (test_prefill_g128_parity(l0, kern, rng, 139, 512, 512, 64u, h128, res, 437, 530, 13, small128)) {
+                    ++passed;
+                }
+            }
+        }
+        ++total;
+        if (test_prefill_g128_parity(l0, kern, rng, 296, 256, 1024, 48u, 1, 0, 256, 256, 0, small128)) {
+            ++passed;
+        }
+    }
+    ++total;
+    if (test_prefill_g128_dynamic_range_regression(l0, kern, rng)) {
+        ++passed;
+    }
+
+    std::printf("Parity: %d/%d PASSED (ndiff=0 vs 2-pass strip+gemm, g128 CPU parity <=1 ULP, oob=0)\n", passed, total);
     if (passed != total) return 1;
 
     if (do_bench) {

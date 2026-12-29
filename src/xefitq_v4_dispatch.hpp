@@ -129,7 +129,7 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_zipf_lmh_k3p5 = nullptr, k_zipf_lmh_k4 = nullptr, k_zipf_lmh_k6 = nullptr, k_zipf_lmh_generic = nullptr;
 
     // Prefill (256-GRF, 0 B spill on bmg_g21 & bmg_g31).
-    ze_kernel_handle_t k_actq_had16 = nullptr, k_actq_had128 = nullptr, k_silu_mul_actq = nullptr;
+    ze_kernel_handle_t k_actq_had16 = nullptr, k_actq_had128 = nullptr, k_actq_had16_g128 = nullptr, k_actq_had128_g128 = nullptr, k_silu_mul_actq = nullptr;
     ze_kernel_handle_t k_strip_k2 = nullptr, k_strip_k3 = nullptr, k_strip_k4 = nullptr, k_strip_k5 = nullptr, k_strip_b18_k4 = nullptr;
     ze_kernel_handle_t k_strip_k2p5 = nullptr, k_strip_k2p625 = nullptr, k_strip_k2p75 = nullptr, k_strip_k2p875 = nullptr, k_strip_k3p125 = nullptr;
     ze_kernel_handle_t k_strip_k3p25 = nullptr, k_strip_k3p375 = nullptr, k_strip_k3p5 = nullptr, k_strip_k3p625 = nullptr, k_strip_k3p75 = nullptr;
@@ -137,28 +137,39 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_strip_k4p625 = nullptr, k_strip_k4p75 = nullptr, k_strip_k4p875 = nullptr, k_strip_k5p125 = nullptr;
     ze_kernel_handle_t k_strip_even_le48 = nullptr, k_strip_even_gt48 = nullptr, k_strip_generic = nullptr, k_strip_b18_generic = nullptr;
     ze_kernel_handle_t k_rot_f16 = nullptr, k_strip_f16 = nullptr;
-    ze_kernel_handle_t k_gemm_s8s8_32x32 = nullptr, k_gemm_s8s8_128x128 = nullptr, k_gemm_f16_32x32 = nullptr, k_direct_reg_m32_k4 = nullptr;
+    ze_kernel_handle_t k_gemm_s8s8_32x32 = nullptr, k_gemm_s8s8_128x128 = nullptr, k_gemm_s8s8_g128_32x32 = nullptr, k_gemm_s8s8_g128_128x128 = nullptr;
+    ze_kernel_handle_t k_gemm_f16_32x32 = nullptr, k_direct_reg_m32_k4 = nullptr;
 
     // Optional single-pass batch/spec-verify XMX + fused H_128_out (128-GRF, 0 B spill).
     // Modes: 0=k2, 1=k2p5, 2=k3, 3=k3p5, 4=k3p75, 5=k4, 6=k4p5, 7=k5, 8=even_le48, 9=even_gt48, 10=generic
     ze_kernel_handle_t k_batch_m16[11] = {}, k_batch_m32[11] = {}, k_batch_splitk_epi = nullptr;
 
-    // Optional GPU-driven zero-sync grouped MoE (128-GRF decode128 + 256-GRF M128 T512/T256 prefill, 0 B spill).
+    // Optional GPU-driven zero-sync grouped MoE (128-GRF decode128 + 256-GRF M128/M64-g128 T512/T256 prefill, 0 B spill).
     ze_kernel_handle_t k_moe_grouped_m1_gateup_silu = nullptr, k_moe_grouped_m1_down = nullptr, k_moe_repack_silu_mul = nullptr, k_moe_scatter_rows = nullptr;
     ze_kernel_handle_t k_moe_bucket_actq_s8 = nullptr, k_moe_bucket_actq_gu_tok_s8 = nullptr, k_moe_bucket_silu_actq_s8 = nullptr;
+    ze_kernel_handle_t k_moe_bucket_actq_g128_s8 = nullptr, k_moe_bucket_actq_gu_tok_g128_s8 = nullptr, k_moe_bucket_silu_actq_g128_s8 = nullptr;
     ze_kernel_handle_t k_moe_bucket_xmx_m32_k4 = nullptr, k_moe_bucket_xmx_m32_generic = nullptr;
     ze_kernel_handle_t k_moe_bucket_xmx_m64_k4 = nullptr, k_moe_bucket_xmx_m128_k4 = nullptr, k_moe_bucket_xmx_m64_n512_k4 = nullptr, k_moe_bucket_xmx_m128_n512_k4 = nullptr, k_moe_bucket_xmx_m64_k3 = nullptr, k_moe_bucket_xmx_m64_n512_k3 = nullptr, k_moe_bucket_xmx_m128_n512_k3 = nullptr;
     ze_kernel_handle_t k_moe_pre_m128_t512_k4 = nullptr, k_moe_pre_m128_t512_k3 = nullptr, k_moe_pre_m128_t256_k4 = nullptr, k_moe_pre_m128_t256_k3 = nullptr;
     ze_kernel_handle_t k_moe_pre_m128_t512_silu_k4 = nullptr, k_moe_pre_m128_t512_silu_k3 = nullptr, k_moe_pre_m128_t256_silu_k4 = nullptr, k_moe_pre_m128_t256_silu_k3 = nullptr;
+    ze_kernel_handle_t k_moe_pre_m64_g128_t512_k4 = nullptr, k_moe_pre_m64_g128_t512_k3 = nullptr, k_moe_pre_m64_g128_t256_k4 = nullptr, k_moe_pre_m64_g128_t256_k3 = nullptr;
+    ze_kernel_handle_t k_moe_pre_m64_g128_t512_silu_k4 = nullptr, k_moe_pre_m64_g128_t512_silu_k3 = nullptr, k_moe_pre_m64_g128_t256_silu_k4 = nullptr, k_moe_pre_m64_g128_t256_silu_k3 = nullptr;
 
     int xe_cores = 16;
     bool loaded = false;
+    bool has_prefill_g128() const noexcept { return k_actq_had16_g128 && k_actq_had128_g128 && k_gemm_s8s8_g128_32x32; }
     bool has_moe_grouped() const noexcept { return k_moe_grouped_m1_gateup_silu && k_moe_grouped_m1_down; }
     bool has_moe_batch_helpers() const noexcept { return k_moe_repack_silu_mul && k_moe_scatter_rows; }
     bool has_moe_bucket_xmx() const noexcept { return k_moe_bucket_actq_s8 && k_moe_bucket_silu_actq_s8 && k_moe_bucket_xmx_m32_k4 && k_moe_bucket_xmx_m32_generic; }
     bool has_moe_pre_m128(int eff_k, int I) const noexcept {
         if (eff_k == 4) return (I == 512) ? (k_moe_pre_m128_t512_k4 && k_moe_pre_m128_t512_silu_k4 && k_moe_pre_m128_t256_k4) : (I == 256 && k_moe_pre_m128_t256_k4 && k_moe_pre_m128_t256_silu_k4);
         if (eff_k == 3) return (I == 512) ? (k_moe_pre_m128_t512_k3 && k_moe_pre_m128_t512_silu_k3 && k_moe_pre_m128_t256_k3) : (I == 256 && k_moe_pre_m128_t256_k3 && k_moe_pre_m128_t256_silu_k3);
+        return false;
+    }
+    bool has_moe_pre_m64_g128(int eff_k, int I) const noexcept {
+        if (!k_moe_bucket_actq_g128_s8) return false;
+        if (eff_k == 4) return (I == 512) ? (k_moe_pre_m64_g128_t512_k4 && k_moe_pre_m64_g128_t512_silu_k4 && k_moe_pre_m64_g128_t256_k4) : (I == 256 && k_moe_pre_m64_g128_t256_k4 && k_moe_pre_m64_g128_t256_silu_k4);
+        if (eff_k == 3) return (I == 512) ? (k_moe_pre_m64_g128_t512_k3 && k_moe_pre_m64_g128_t512_silu_k3 && k_moe_pre_m64_g128_t256_k3) : (I == 256 && k_moe_pre_m64_g128_t256_k3 && k_moe_pre_m64_g128_t256_silu_k3);
         return false;
     }
 
@@ -211,7 +222,9 @@ struct XeFitqV4Kernels {
         k_zipf_lmh_k3p5    = gk(mod_decode, "xefitq_v4_zipf_lmhead_k3p5_m1");       k_zipf_lmh_k4   = gk(mod_decode, "xefitq_v4_zipf_lmhead_k4_m1");
         k_zipf_lmh_k6      = gk(mod_decode, "xefitq_v4_zipf_lmhead_k6_m1");         k_zipf_lmh_generic = gk(mod_decode, "xefitq_v4_zipf_lmhead_generic_m1");
 
-        k_actq_had16 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_s8"); k_actq_had128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_s8"); k_silu_mul_actq = gk(mod_prefill, "xefitq_v4_prefill_silu_mul_had128_actq_s8");
+        k_actq_had16 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_s8"); k_actq_had128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_s8");
+        k_actq_had16_g128 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_g128_s8"); k_actq_had128_g128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_g128_s8");
+        k_silu_mul_actq = gk(mod_prefill, "xefitq_v4_prefill_silu_mul_had128_actq_s8");
         k_strip_k2 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2"); k_strip_k3 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k3"); k_strip_k4 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k4"); k_strip_k5 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k5");
         k_strip_k2p5 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2p5"); k_strip_k2p625 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2p625"); k_strip_k2p75 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2p75"); k_strip_k2p875 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2p875");
         k_strip_k3p125 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k3p125"); k_strip_k3p25 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k3p25"); k_strip_k3p375 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k3p375"); k_strip_k3p5 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k3p5");
@@ -220,7 +233,9 @@ struct XeFitqV4Kernels {
         k_strip_k4p75 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k4p75"); k_strip_k4p875 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k4p875"); k_strip_k5p125 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k5p125");
         k_strip_even_le48 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_even_le48"); k_strip_even_gt48 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_even_gt48"); k_strip_b18_k4 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_b18_k4");
         k_strip_generic = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_generic"); k_strip_b18_generic = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_b18_generic"); k_rot_f16 = gk(mod_prefill, "xefitq_v4_prefill_rot_f16"); k_strip_f16 = gk(mod_prefill, "xefitq_v4_strip_f16_generic");
-        k_gemm_s8s8_32x32 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_epilogue"); k_gemm_s8s8_128x128 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_128x128_h128_epilogue"); k_gemm_f16_32x32 = gk(mod_prefill, "xefitq_v4_gemm_f16_32x32_h128_epilogue"); k_direct_reg_m32_k4 = gk(mod_prefill, "xefitq_v4_direct_reg_s8s8_m32_k4");
+        k_gemm_s8s8_32x32 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_epilogue"); k_gemm_s8s8_128x128 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_128x128_h128_epilogue");
+        k_gemm_s8s8_g128_32x32 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_g128_32x32_h128_epilogue"); k_gemm_s8s8_g128_128x128 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_g128_128x128_h128_epilogue");
+        k_gemm_f16_32x32 = gk(mod_prefill, "xefitq_v4_gemm_f16_32x32_h128_epilogue"); k_direct_reg_m32_k4 = gk(mod_prefill, "xefitq_v4_direct_reg_s8s8_m32_k4");
         k_moe_bucket_xmx_m128_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_k4"); k_moe_bucket_xmx_m128_n512_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k4"); k_moe_bucket_xmx_m128_n512_k3 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k3");
 
         try {
@@ -244,6 +259,8 @@ struct XeFitqV4Kernels {
             k_moe_repack_silu_mul = gk(m128, "xefitq_v4_moe_repack_silu_mul"); k_moe_scatter_rows = gk(m128, "xefitq_v4_moe_scatter_rows");
             k_moe_bucket_actq_s8 = gk(m128, "xefitq_v4_moe_bucket_actq_s8"); k_moe_bucket_actq_gu_tok_s8 = gk(m128, "xefitq_v4_moe_bucket_actq_gu_tok_s8");
             k_moe_bucket_silu_actq_s8 = gk(m128, "xefitq_v4_moe_bucket_silu_actq_s8");
+            k_moe_bucket_actq_g128_s8 = gk(m128, "xefitq_v4_moe_bucket_actq_g128_s8"); k_moe_bucket_actq_gu_tok_g128_s8 = gk(m128, "xefitq_v4_moe_bucket_actq_gu_tok_g128_s8");
+            k_moe_bucket_silu_actq_g128_s8 = gk(m128, "xefitq_v4_moe_bucket_silu_actq_g128_s8");
             k_moe_bucket_xmx_m32_k4 = gk(m128, "xefitq_v4_moe_bucket_xmx_m32_k4"); k_moe_bucket_xmx_m32_generic = gk(m128, "xefitq_v4_moe_bucket_xmx_m32_generic");
             k_moe_bucket_xmx_m64_k4 = gk(m128, "xefitq_v4_moe_bucket_xmx_m64_k4"); k_moe_bucket_xmx_m64_k3 = gk(m128, "xefitq_v4_moe_bucket_xmx_m64_k3");
             k_moe_bucket_xmx_m64_n512_k4 = gk(m128, "xefitq_v4_moe_bucket_xmx_m64_n512_k4"); k_moe_bucket_xmx_m64_n512_k3 = gk(mod_moe, "xefitq_v4_moe_bucket_xmx_m64_n512_k3");
@@ -251,13 +268,20 @@ struct XeFitqV4Kernels {
             k_moe_pre_m128_t256_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m128_t256_k4"); k_moe_pre_m128_t256_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m128_t256_k3");
             k_moe_pre_m128_t512_silu_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m128_t512_silu_k4"); k_moe_pre_m128_t512_silu_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m128_t512_silu_k3");
             k_moe_pre_m128_t256_silu_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m128_t256_silu_k4"); k_moe_pre_m128_t256_silu_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m128_t256_silu_k3");
+            k_moe_pre_m64_g128_t512_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t512_k4"); k_moe_pre_m64_g128_t512_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t512_k3");
+            k_moe_pre_m64_g128_t256_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_k4"); k_moe_pre_m64_g128_t256_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_k3");
+            k_moe_pre_m64_g128_t512_silu_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t512_silu_k4"); k_moe_pre_m64_g128_t512_silu_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t512_silu_k3");
+            k_moe_pre_m64_g128_t256_silu_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_silu_k4"); k_moe_pre_m64_g128_t256_silu_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_silu_k3");
         } catch (...) {
             mod_moe = mod_moe_128 = nullptr;
             k_moe_grouped_m1_gateup_silu = k_moe_grouped_m1_down = k_moe_repack_silu_mul = k_moe_scatter_rows = nullptr;
             k_moe_bucket_actq_s8 = k_moe_bucket_actq_gu_tok_s8 = k_moe_bucket_silu_actq_s8 = nullptr;
+            k_moe_bucket_actq_g128_s8 = k_moe_bucket_actq_gu_tok_g128_s8 = k_moe_bucket_silu_actq_g128_s8 = nullptr;
             k_moe_bucket_xmx_m32_k4 = k_moe_bucket_xmx_m32_generic = k_moe_bucket_xmx_m64_k4 = k_moe_bucket_xmx_m64_k3 = k_moe_bucket_xmx_m64_n512_k4 = k_moe_bucket_xmx_m64_n512_k3 = nullptr;
             k_moe_pre_m128_t512_k4 = k_moe_pre_m128_t512_k3 = k_moe_pre_m128_t256_k4 = k_moe_pre_m128_t256_k3 = nullptr;
             k_moe_pre_m128_t512_silu_k4 = k_moe_pre_m128_t512_silu_k3 = k_moe_pre_m128_t256_silu_k4 = k_moe_pre_m128_t256_silu_k3 = nullptr;
+            k_moe_pre_m64_g128_t512_k4 = k_moe_pre_m64_g128_t512_k3 = k_moe_pre_m64_g128_t256_k4 = k_moe_pre_m64_g128_t256_k3 = nullptr;
+            k_moe_pre_m64_g128_t512_silu_k4 = k_moe_pre_m64_g128_t512_silu_k3 = k_moe_pre_m64_g128_t256_silu_k4 = k_moe_pre_m64_g128_t256_silu_k3 = nullptr;
         }
 
         loaded = (k_dec_m1_generic != nullptr && k_h128_epilogue != nullptr &&
@@ -522,6 +546,17 @@ inline void xefitq_v4_launch_prefill_actq(
     if (!ak) throw std::runtime_error("missing xefitq_v4_prefill actq kernel");
     l0.launch(ak, static_cast<uint32_t>(m_rows), 1u, 1u, 128u, 1u, 1u,
               d_x_bf16, d_suh_bf16, d_out_s8, d_sx_f32, m_rows, k_dim, use_suh);
+}
+
+inline void xefitq_v4_launch_prefill_actq_g128(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_bf16, const void* d_suh, void* d_out_s8, void* d_sx_g128_f32,
+    int m_rows, int k_dim, bool use_h128, int use_suh) {
+    if (m_rows <= 0) return;
+    ze_kernel_handle_t ak = use_h128 ? k.k_actq_had128_g128 : k.k_actq_had16_g128;
+    if (!ak) throw std::runtime_error("missing xefitq_v4_prefill actq g128 kernel");
+    l0.launch(ak, static_cast<uint32_t>(m_rows), 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh, d_out_s8, d_sx_g128_f32, m_rows, k_dim, use_suh);
 }
 
 inline void xefitq_v4_launch_prefill_silu_mul_actq(

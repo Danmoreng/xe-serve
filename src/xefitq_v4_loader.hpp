@@ -406,7 +406,8 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
 //   2) Fold optional s_row and g_scale into io_svh_f16 [n_pad] via fold_xefitq_v4_scales_into_svh.
 inline void finalize_xefitq_v4_slab_proj_host(
     XeFitqV4SlabProjMeta& meta, std::span<const float> s_row,
-    const uint8_t* raw_suh_bytes, uint16_t* dst_suh_bf16, uint16_t* io_svh_f16) {
+    const uint8_t* raw_suh_bytes, uint16_t* dst_suh_bf16, uint16_t* io_svh_f16,
+    bool preserve_fp16_suh = false) {
     if (!raw_suh_bytes || !dst_suh_bf16 || !io_svh_f16) {
         throw std::invalid_argument("KroQ slab finalize: null host staging pointer");
     }
@@ -414,17 +415,23 @@ inline void finalize_xefitq_v4_slab_proj_host(
         throw std::invalid_argument("KroQ slab finalize: uninitialized header dimensions");
     }
 
-    std::vector<uint16_t> suh_bf16;
-    if (meta.hdr.suh_is_fp16()) {
-        std::vector<uint16_t> suh_f16(meta.hdr.k_pad);
-        std::memcpy(suh_f16.data(), raw_suh_bytes, static_cast<size_t>(meta.hdr.k_pad) * sizeof(uint16_t));
-        suh_bf16 = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
+    if (meta.hdr.suh_is_fp16() && preserve_fp16_suh) {
+        const size_t bytes = static_cast<size_t>(meta.hdr.k_pad) * sizeof(uint16_t);
+        std::memcpy(dst_suh_bf16, raw_suh_bytes, bytes);
+        meta.suh_bf16_bytes = bytes;
     } else {
-        const std::span<const uint8_t> suh_bit1(raw_suh_bytes, static_cast<size_t>(meta.hdr.k_pad) / 8u);
-        suh_bf16 = materialize_xefitq_suh_bf16_from_bit1(suh_bit1, meta.hdr.k_pad);
+        std::vector<uint16_t> suh_bf16;
+        if (meta.hdr.suh_is_fp16()) {
+            std::vector<uint16_t> suh_f16(meta.hdr.k_pad);
+            std::memcpy(suh_f16.data(), raw_suh_bytes, static_cast<size_t>(meta.hdr.k_pad) * sizeof(uint16_t));
+            suh_bf16 = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
+        } else {
+            const std::span<const uint8_t> suh_bit1(raw_suh_bytes, static_cast<size_t>(meta.hdr.k_pad) / 8u);
+            suh_bf16 = materialize_xefitq_suh_bf16_from_bit1(suh_bit1, meta.hdr.k_pad);
+        }
+        std::memcpy(dst_suh_bf16, suh_bf16.data(), suh_bf16.size() * sizeof(uint16_t));
+        meta.suh_bf16_bytes = suh_bf16.size() * sizeof(uint16_t);
     }
-    std::memcpy(dst_suh_bf16, suh_bf16.data(), suh_bf16.size() * sizeof(uint16_t));
-    meta.suh_bf16_bytes = suh_bf16.size() * sizeof(uint16_t);
 
     std::vector<uint16_t> raw_svh(meta.hdr.n_pad);
     std::memcpy(raw_svh.data(), io_svh_f16, static_cast<size_t>(meta.hdr.n_pad) * sizeof(uint16_t));
@@ -810,7 +817,7 @@ inline void bind_xefitq_v4_slab_view(
 // Bind a non-owning MoE projection whose payload and finalized suh/svh live in separate buffers.
 inline void bind_xefitq_v4_moe_proj_ptrs(
     XeFitqV4Linear& dst, void* d_payload, void* d_suh_bf16, void* d_svh_f16,
-    const XeFitqV4SlabProjMeta& meta) {
+    const XeFitqV4SlabProjMeta& meta, bool preserve_fp16_suh = false) {
     if (dst.l0 != nullptr) {
         throw std::logic_error("bind_xefitq_v4_moe_proj_ptrs: cannot rebind an owning XeFitqV4Linear");
     }
@@ -823,10 +830,17 @@ inline void bind_xefitq_v4_moe_proj_ptrs(
     dst.payload_bytes = meta.payload_bytes;
     dst.d_suh_bit1 = nullptr;
     dst.suh_bit1_bytes = 0;
-    dst.d_suh_f16 = nullptr;
-    dst.suh_f16_bytes = 0;
-    dst.d_suh_bf16 = d_suh_bf16;
-    dst.suh_bf16_bytes = meta.suh_bf16_bytes;
+    if (meta.hdr.suh_is_fp16() && preserve_fp16_suh) {
+        dst.d_suh_f16 = d_suh_bf16;
+        dst.suh_f16_bytes = meta.suh_bf16_bytes;
+        dst.d_suh_bf16 = nullptr;
+        dst.suh_bf16_bytes = 0;
+    } else {
+        dst.d_suh_f16 = nullptr;
+        dst.suh_f16_bytes = 0;
+        dst.d_suh_bf16 = d_suh_bf16;
+        dst.suh_bf16_bytes = meta.suh_bf16_bytes;
+    }
     dst.d_svh_f16 = d_svh_f16;
     dst.svh_f16_bytes = meta.svh_bytes;
     dst.d_s_row = nullptr;

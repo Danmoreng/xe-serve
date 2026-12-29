@@ -128,6 +128,41 @@ inline void xefitq_v4_launch_prefill_linear(
     }
 }
 
+inline void xefitq_v4_launch_gemm_s8s8_g128(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_a_i8, const void* d_sx_g128_f32, const void* d_strip_i8,
+    const void* d_svh_f16, const void* d_res_bf16, void* d_y_bf16, int m_rows, int n_cnt, int k_dim,
+    int n_begin, int ldc, int col_off, int n_out, float w_scale, int apply_h128, int has_res) {
+    if (!k.k_gemm_s8s8_g128_32x32) throw std::runtime_error("missing xefitq_v4_gemm_s8s8_g128_32x32_h128_epilogue");
+    const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128), gy256 = static_cast<uint32_t>((m_rows + 255) / 256);
+    const bool use128 = (k.k_gemm_s8s8_g128_128x128 != nullptr) &&
+                        (gx * gy256 < static_cast<uint32_t>(k.xe_cores + (k.xe_cores >> 1)));
+    l0.launch(use128 ? k.k_gemm_s8s8_g128_128x128 : k.k_gemm_s8s8_g128_32x32,
+              gx, use128 ? static_cast<uint32_t>((m_rows + 127) / 128) : gy256, 1u, use128 ? 256u : 512u, 1u, 1u,
+              d_a_i8, d_sx_g128_f32, d_strip_i8, d_svh_f16, d_res_bf16, d_y_bf16,
+              m_rows, n_cnt, k_dim, n_begin, ldc, col_off, n_out, w_scale, apply_h128, has_res);
+}
+
+inline void xefitq_v4_launch_prefill_linear_g128(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    const void* d_a_i8, const void* d_sx_g128_f32, void* d_strip_i8, size_t strip_cap_bytes,
+    const void* d_res_bf16, void* d_y_bf16, int m_rows, int ldc, int col_off) {
+    if (m_rows <= 0) return;
+    const int n_tot = static_cast<int>(w.hdr.n_pad);
+    const int n_out = static_cast<int>(w.hdr.n_out);
+    const int k_dim = static_cast<int>(w.hdr.k_pad);
+    const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+    const float w_scale = kXeFitqV4Scale3600 * eff_g;
+    const int strip_n = xefitq_v4_l2_strip_n_s8(n_tot, k_dim, k.xe_cores, strip_cap_bytes);
+    const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
+    const int has_res = (d_res_bf16 != nullptr) ? 1 : 0;
+    for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
+        const int n_cnt = std::min(strip_n, n_tot - n_begin);
+        xefitq_v4_launch_strip_s8(l0, k, w, d_strip_i8, nullptr, n_begin, n_cnt, 0);
+        xefitq_v4_launch_gemm_s8s8_g128(l0, k, d_a_i8, d_sx_g128_f32, d_strip_i8, w.d_svh_f16, d_res_bf16, d_y_bf16,
+                                        m_rows, n_cnt, k_dim, n_begin, ldc, col_off, n_out, w_scale, apply_h128, has_res);
+    }
+}
+
 struct XeFitqV4RowScratch {
     void* d_h16 = nullptr;
     void* d_a8 = nullptr;
