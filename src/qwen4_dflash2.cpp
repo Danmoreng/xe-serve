@@ -769,9 +769,25 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
             }
         }
     }
+    exl3_prefix_cols_ = shared_weights ? shared_weights->exl3_prefix_cols_
+        : env_int("XE_DFLASH_EXL3_COLS", 0, 0, cfg_.vocab_size);
+    const int prefix_chunks = q4_dflash_exl3_prefix_chunks(exl3_prefix_cols_, cfg_.vocab_size);
+    if (prefix_chunks) {
+        // Unlike q4df_topk16_s1, the fast top-64 pass interleaves chunks
+        // across the entire stride. It cannot consume a strided prefix.
+        if (is_xedraft_ || head_ != Head::TargetExl3 || !use_topk16_ || fused_head_ ||
+            target_.tp_size_ != 1 || target_.ep_size_ != 1 || target_.pp_stage() ||
+            sharded_exl3_head || head_v_ != cfg_.vocab_size ||
+            target_.lm_head_exl3_.exl3_parts.size() != 1 ||
+            target_.lm_head_exl3_.exl3_parts.front().N != head_v_)
+            df_fail("XE_DFLASH_EXL3_COLS needs single-GPU DFlash-2 using the target EXL3 head and top-16");
+        std::fprintf(stderr, "[dflash2-q4] draft EXL3 prefix=%d stride=%d top16_chunks=%d\n",
+                     exl3_prefix_cols_, head_v_, prefix_chunks);
+    }
     for (auto& rk : ranks_) {
         rk->topk_chunks_ = (rk->head_v_ + 2047) / 2048;
-        rk->topk16_chunks_ = (fused_head_ || l2_head_) ? rk->lm_wg_ : (rk->head_v_ + 1023) / 1024;
+        rk->topk16_chunks_ = prefix_chunks ? prefix_chunks
+            : (fused_head_ || l2_head_) ? rk->lm_wg_ : (rk->head_v_ + 1023) / 1024;
     }
 
     if (shared_weights) {
@@ -2840,7 +2856,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits(void* h_rows, int K) {
         l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
                    d_logits_bf16_, d_logits_, tot);
     } else if (d_.head_ == Head::TargetExl3) {
-        target_.launch_exl3_lm_head_logits(h_rows, d_logits_, K);
+        target_.launch_exl3_lm_head_logits(h_rows, d_logits_, K, d_.exl3_prefix_cols_, /*pack_prefix=*/false);
     } else if (d_.head_ == Head::TargetInt8 || d_.head_ == Head::CompactInt8) {
         const bool compact = (d_.head_ == Head::CompactInt8);
         l0_.launch(k_lmh_actq8_, (uint32_t)K, 1, 1, 256, 1, 1, h_rows, d_lm_xi8_, d_lm_sx_, H);
@@ -3982,7 +3998,8 @@ bool Qwen4DFlash2Drafter::can_batch_propose(const Q4DFlash2BatchSlot* slots, int
         for (int j = 0; j < i; ++j) {
             if (slots[j].drafter == s) return false;
         }
-        if (s->head_ != head_ || s->head_v_ != head_v_ || s->static_n_ != static_n_ || s->ring_n_ != ring_n_) return false;
+        if (s->head_ != head_ || s->head_v_ != head_v_ || s->static_n_ != static_n_ || s->ring_n_ != ring_n_ ||
+            s->exl3_prefix_cols_ != exl3_prefix_cols_) return false;
         if (s->use_i8_ != use_i8_ || s->use_w4_ != use_w4_ || s->use_fast_proj_ != use_fast_proj_ ||
             s->host_sel_ != host_sel_ || s->head_w4_ != head_w4_ || s->fused_head_ != fused_head_ ||
             s->head_inplace_ != head_inplace_ || s->kv_i8_ != kv_i8_ || s->b16_ != b16_ ||

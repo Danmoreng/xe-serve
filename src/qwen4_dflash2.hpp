@@ -555,6 +555,7 @@ private:
     int n_taps_ = 0;
     Head head_ = Head::Shadow;
     int head_v_ = 0;        // draft head rows over all drafter GPUs
+    int exl3_prefix_cols_ = 0; // 0 = full, otherwise whole 1024-logit top-16 chunks at the original stride
     int static_n_ = 0;      // CompactInt8: fixed rows over all drafter GPUs
     int ring_n_ = 0;        // CompactInt8: ring rows over all drafter GPUs (XE_DFLASH_COMPACT_RING, default 4096)
     std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
