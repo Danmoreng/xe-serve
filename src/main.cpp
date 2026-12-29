@@ -14011,12 +14011,7 @@ static int run_main(int argc, char** original_argv) {
         po.force_spirv = force_spirv;
         po.ep = ep_size;
         po.tp = tp_size;
-        if (tp_size > 1 || ep_size > 1) {
-            po.pp = 1;
-        } else {
-            if ((pp_auto || implicit_moe_pp) && !pp_set) po.pp = 0;
-            else po.pp = pp_size;
-        }
+        po.pp = xe2::resolve_nemochonk_pp(tp_size, ep_size, pp_size, pp_auto, implicit_moe_pp);
         po.devices = selected;
         po.host_tier_disabled = moe_host_off;
         if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);

@@ -674,6 +674,38 @@ static void test_muse_glimmer_kroq_p1_contracts() {
           "strip-outer loop visits each N-strip once across all S=4 slices");
 }
 
+static void test_nemochonk_pp_auto_resolution() {
+    // Non-KroQ NemoChonk (MXFP4/EXL3/BF16): `--devices all --pp auto` or `--pp auto` sets
+    // pp_auto=true, pp_set=true, pp_size=1 and skips the KroQ census block -> must resolve to 0 (auto PP).
+    CHECK(resolve_nemochonk_pp(/*tp=*/1, /*ep=*/1, /*pp=*/1, /*pp_auto=*/true, /*implicit=*/false) == 0,
+          "non-KroQ NemoChonk --devices all --pp auto resolves to po.pp=0");
+    // Bare NemoChonk without --devices/--pp: implicit_moe_pp=true -> po.pp=0.
+    CHECK(resolve_nemochonk_pp(1, 1, 1, false, true) == 0,
+          "bare NemoChonk implicit_moe_pp resolves to po.pp=0");
+    // KroQ NemoChonk after kroq_pp_census_dir planning: pp_auto cleared to false, pp_size=plan.pp().
+    CHECK(resolve_nemochonk_pp(1, 1, 1, false, false) == 1,
+          "KroQ census plan pp=1 stays po.pp=1");
+    CHECK(resolve_nemochonk_pp(1, 1, 2, false, false) == 2,
+          "KroQ census plan pp=2 stays po.pp=2");
+    CHECK(resolve_nemochonk_pp(1, 1, 4, false, false) == 4,
+          "KroQ census plan pp=4 stays po.pp=4");
+    // Explicit --pp N overrides auto.
+    CHECK(resolve_nemochonk_pp(1, 1, 3, false, false) == 3,
+          "explicit --pp 3 resolves to po.pp=3");
+    // TP / EP always pin po.pp=1 even if flags were passed.
+    CHECK(resolve_nemochonk_pp(2, 1, 2, true, true) == 1,
+          "TP=2 pins po.pp=1");
+    CHECK(resolve_nemochonk_pp(1, 2, 2, true, true) == 1,
+          "EP=2 pins po.pp=1");
+
+    // Wiring guard in src/main.cpp: ensure the v0.20.0 `!pp_set` regression cannot return.
+    const std::string maincpp = read_text_file("src/main.cpp");
+    CHECK(maincpp.find("po.pp = xe2::resolve_nemochonk_pp(tp_size, ep_size, pp_size, pp_auto, implicit_moe_pp);") != std::string::npos,
+          "main.cpp wires NemoChonk po.pp through resolve_nemochonk_pp");
+    CHECK(maincpp.find("(pp_auto || implicit_moe_pp) && !pp_set") == std::string::npos,
+          "main.cpp no longer gates pp_auto on !pp_set");
+}
+
 int main() {
     test_kroq_byte_estimator_and_census();
     test_pp_auto_heterogeneous_and_homogeneous();
@@ -684,6 +716,7 @@ int main() {
     test_ep4_config_and_2rank_collective_guards();
     test_kroq_pp_auto_census_all_families();
     test_muse_glimmer_kroq_p1_contracts();
+    test_nemochonk_pp_auto_resolution();
     if (g_failed != 0) {
         std::printf("FAILED: %d / %d checks\n", g_failed, g_checks);
         return 1;
