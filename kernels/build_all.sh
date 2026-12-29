@@ -162,9 +162,10 @@ TARGETS = [
     # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
     # 152 = 147 + 5 (qwen4_ep_* pure Expert Parallelism helpers).
     # 153 = 152 + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
+    # 157 = 156 + 1 (qwen4_qsa_sparse_verify_xmx_s1 8-row shared-KV split-K BF16 XMX sparse verify, 256-GRF).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     156, True, None),
+     157, True, None),
     # 137 = 136 (main #324) + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",

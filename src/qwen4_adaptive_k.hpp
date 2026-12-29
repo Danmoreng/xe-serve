@@ -361,6 +361,109 @@ public:
         return k;
     }
 
+    // Incremental stopping-rule stepper for AR32 early-stop: produces the exact same decision as choose(),
+    // allowing sequential micro-decoders to skip steps after the stopping rule has already halted.
+    struct Stepper {
+        int k_cap = 1;
+        int fixed_k = 0;           // >0 when k is known before seeing conf (warmup, multi-slot, probe)
+        bool is_fast_return = false; // true on warmup or multi-slot (skips saved_ms_ bookkeeping)
+        bool track_saved = false;  // true when (cand & ~avail) != 0 (requires all conf[0..k_cap-1])
+        unsigned cand = 0;
+        unsigned avail = 0;
+        unsigned rem = 0;
+        int cur_k = 1;
+        int seen = -1;
+        int chosen_k = 0;
+        double p[kMaxK] = {};
+        float conf_buf[kMaxK] = {};
+        const Qwen4AdaptiveK* owner = nullptr;
+        const Qwen4VerifyCost* cost = nullptr;
+
+        // True before running AR32 step `step` when every needed draft and confidence is already ready.
+        bool done_before_step(int step) const {
+            if (track_saved) return false;
+            if (fixed_k > 0) return step >= fixed_k;
+            return chosen_k > 0 && step >= chosen_k;
+        }
+
+        // Feed conf[step] right before sampling draft `step`. Returns true if the stopping rule halted at
+        // chosen_k <= step and we no longer need draft `step` or any subsequent step.
+        bool stop_after_conf(int step, float c_step) {
+            if (step >= 0 && step < k_cap) {
+                conf_buf[step] = c_step;
+                p[step] = blend(owner->ema_acc_[step], c_step);
+                if (step > seen) seen = step;
+            }
+            if (fixed_k > 0) return false;
+            while (chosen_k == 0 && rem != 0u && seen >= cur_k) {
+                const double stop = owner->score(p, cur_k, *cost);
+                double cont = 0.0;
+                for (unsigned a = rem; a; a &= a - 1u) {
+                    cont = std::max(cont, owner->score(p, std::countr_zero(a), *cost));
+                }
+                if (!(cont > stop)) {
+                    chosen_k = cur_k;
+                    break;
+                }
+                cur_k = std::countr_zero(rem);
+                rem &= rem - 1u;
+            }
+            if (chosen_k == 0 && rem == 0u) chosen_k = cur_k;
+            return !track_saved && chosen_k > 0 && step >= chosen_k;
+        }
+    };
+
+    Stepper begin_choose(int k_cap, const Qwen4VerifyCost& cost) {
+        Stepper st;
+        st.k_cap = std::clamp(k_cap, 1, kMaxK);
+        st.owner = this;
+        st.cost = &cost;
+        const int step = steps_++;
+        if (step < kWarmupSteps || cost.drafting_slots() > 1) {
+            st.fixed_k = st.k_cap;
+            st.is_fast_return = true;
+            return st;
+        }
+        st.cand = (kCandidates & upto(st.k_cap)) | (1u << st.k_cap);
+        const unsigned ready = st.cand & cost.recorded();
+        st.avail = ready ? ready : st.cand;
+        for (unsigned m = st.cand & ~st.avail; m; m &= m - 1u) {
+            const int k = std::countr_zero(m);
+            if (saved_ms_[k] >= Qwen4VerifyCost::kRecordMs) st.avail |= 1u << k;
+        }
+        st.track_saved = (st.cand & ~st.avail) != 0u;
+        st.cur_k = std::countr_zero(st.avail);
+        st.rem = st.avail & (st.avail - 1u);
+        if (step % kProbePeriod == 0) {
+            int pk = st.cur_k;
+            const unsigned half = st.avail & upto(std::max(1, st.k_cap / 2));
+            if ((step / kProbePeriod) % 2) pk = highest(st.avail);
+            else if (half) pk = highest(half);
+            st.fixed_k = pk;
+            return st;
+        }
+        for (int d = 0; d < st.k_cap; ++d) st.p[d] = blend(ema_acc_[d], ema_acc_[d]);
+        if (st.rem == 0u) st.chosen_k = st.cur_k;
+        return st;
+    }
+
+    int finish_choose(const Stepper& st) {
+        const int k = st.fixed_k > 0 ? st.fixed_k : (st.chosen_k > 0 ? st.chosen_k : st.cur_k);
+        if (st.is_fast_return) return k;
+        if (!((st.cost->recorded() >> k) & 1u)) saved_ms_[k] = 0.0;
+        if (st.track_saved) {
+            double p[kMaxK];
+            for (int d = 0; d < st.k_cap; ++d) p[d] = blend(ema_acc_[d], st.conf_buf[d]);
+            const double rate = score(p, k, *st.cost);
+            for (unsigned m = st.cand & ~st.avail; m; m &= m - 1u) {
+                const int a = std::countr_zero(m);
+                const double ms = st.cost->fixed_ms() + ver(*st.cost, a + 1);
+                saved_ms_[a] += std::max(0.0, expected_tokens(p, a) / rate - ms);
+            }
+        }
+        return k;
+    }
+
     // Exact stopping-rule decision for 2-Block Chained DFlash-2: given Block 1 confidences conf_b1[0..k1-1]
     // (all fixed BEFORE draft d_{k1-1} is drawn, preserving zero sampling bias!) and Block 2 draft cost draft2_ms,
     // returns the optimal Block 2 length k2 in [0..k2_cap] maximizing expected tok/ms (0 = skip Block 2).

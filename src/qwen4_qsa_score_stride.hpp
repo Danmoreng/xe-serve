@@ -49,4 +49,22 @@ constexpr int qwen4_qsa_score_stride(int bucket, int max_seq, int compress_ratio
     return std::max(1, std::min(caps[bucket], max_g));
 }
 
+// Position-aware sub-bucket indexer score stride for decode and verify steps.
+// Eliminates the 4x jump at bucket 2->3 (2048 -> 8192 groups) by stepping in finer sub-buckets
+// (~1024..2048 groups across 8K..32K context, then 4096/8192/16384/32768/65536/max_g) so a 9K..12K
+// context runs 48 WGs (3072 groups) instead of 128 WGs (8192 groups) while staying replayable.
+// Non-replayable steps use the exact 64-group aligned width for pos_max.
+constexpr int qwen4_qsa_pos_score_stride(int pos_max, int max_seq, int compress_ratio, bool replayable) {
+    const int max_g = (max_seq + compress_ratio - 1) / compress_ratio;
+    if (pos_max < 0) return std::max(1, std::min(512, max_g));
+    const int comp_g = (pos_max + 1) / compress_ratio;
+    const int exact = std::max(64, (comp_g + 63) & ~63);
+    if (!replayable) return std::max(1, std::min(exact, max_g));
+    const int sub_caps[] = {512, 1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 32768, 65536, max_g};
+    for (int c : sub_caps) {
+        if (exact <= c) return std::max(1, std::min(c, max_g));
+    }
+    return std::max(1, max_g);
+}
+
 }  // namespace xe2
