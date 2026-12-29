@@ -456,6 +456,7 @@ public:
     void destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept;
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
+    void ccs_wait_many(const ze_event_handle_t* evs, uint32_t count);
     void ccs_barrier_signal(ze_event_handle_t ev);
     void sync_bcs();
     // One more in-order immediate list on the copy-only queue group, for a thread of its own (null: no copy engine). The caller destroys it.
