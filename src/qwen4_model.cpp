@@ -4975,8 +4975,6 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
             return (t == 32 || t == 64 || t == 128 || t == 192) ? t : 0;
         }();
         static const bool no_w10b_moe        = env_flag_on("XE_KROQ_NO_W10B_MOE");
-        static const bool no_w11b_moe        = env_flag_on("XE_NO_W11B_MOE");
-        static const bool no_w2d_layout      = env_flag_on("XE_KROQ_NO_W2D");
         static const bool no_w10b_tile_actq  = env_flag_on("XE_KROQ_NO_W10B_TILE_ACTQ");
         static const bool no_down_atomic     = env_flag_on("XE_KROQ_NO_DOWN_ATOMIC");
         static const int w10b_tile_rpw       = static_cast<int>(env_int("XE_KROQ_W10B_TILE_RPW", 16, 8, 64));
@@ -5007,9 +5005,9 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
         static const bool en_down_atomic = env_flag_on("XE_KROQ_DOWN_ATOMIC") && !no_down_atomic;
         const int avg_exp = P / std::max(1, cfg_.num_experts);
 
-        // Wave 10B Rocket 1 + Wave 11B (default, rollback via XE_NO_W11B_MOE=1):
-        //   Zero-barrier 256-GRF M=192 per-128-group (g128) T512/T256 + 2-DPAS BF16 XMX H16 tile ActQ
-        //   + W2D-only slimmed M192 (0-branch sx4, 2-DPAS epilogue, fits 48 KiB L1 I-cache).
+        // Wave 10B Rocket 1 (default): Zero-barrier 256-GRF M=192 per-128-group (g128) T512/T256
+        //   + tile-driven single-pass GU g128 ActQ + bit-exact deterministic contiguous T256 Down
+        //   (0-ULP ndiff=0 vs M64 g128, ~2x fewer tiles, opt-in DownAtomic via XE_KROQ_DOWN_ATOMIC=1).
         const bool use_pre_m192_g128 = !no_w10b_moe && !no_pre_m128 && !no_moe_g128 && all_hout_h128 &&
                                        (eff_k == 4 || eff_k == 3) &&
                                        (H & 255) == 0 && (I == 512 || I == 256) &&
@@ -5019,12 +5017,6 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
         if (use_pre_m192_g128) {
             const int tile_sz = 192;
             const int max_tiles = P / tile_sz + cfg_.num_experts + 1;
-            const bool use_w11b_m192 = !no_w11b_moe && !no_w2d_layout &&
-                                       !xf.engine.env.prefill_fp16 &&
-                                       xefitq_prefill_uses_int8(xf.prefill_dtype, false) &&
-                                       cfg_.num_experts + 1 <= 513 && I <= H &&
-                                       xf.moe_w10b.has_m192_w11b(eff_k);
-            const bool use_w11b_actq = !no_w11b_moe && xf.moe_w10b.k_actq_gu_tile_g128_w11b != nullptr;
             const bool use_down_atomic = en_down_atomic && !ep_active() &&
                                          xf.moe_atomic_out_bf16 != nullptr &&
                                          d_sh_out_ != nullptr && d_sh_gate_ != nullptr &&
@@ -5061,7 +5053,7 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
                     xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
                     xf.d_moe_a8, d_moe_xi8_, sx_half0, sx_half1,
                     suh_stride, max_tiles, tile_sz, w10b_tile_rpw, P, H, cfg_.top_k,
-                    cfg_.num_experts, E_loc, ep_r, ep_s, use_w11b_actq);
+                    cfg_.num_experts, E_loc, ep_r, ep_s);
                 a8_u = d_moe_xi8_; sx_u = sx_half1;
                 a8_dn = xf.d_moe_a8; sx_dn = sx_half0;
             } else if (use_gu_tok) {
@@ -5096,7 +5088,7 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
                 xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
                 d_moe_tiles_, d_moe_ntiles_, nullptr, a8_g, sx_g, d_exp_gu_,
                 lay.expert_stride_bytes, svh_stride, P, max_tiles, H, I, I, 0, 1,
-                cfg_.num_experts, E_loc, ep_r, ep_s, use_w11b_m192);
+                cfg_.num_experts, E_loc, ep_r, ep_s);
             // 2) Fused Up + SiLU(gate)*up*suh_d + FWHT128 + g128 A8 quant -> (a8_dn, sx_dn)
             xefitq_v4_launch_moe_pre_m192_g128_silu(
                 l0_, xf.moe_w10b, eff_k, silu_w,
@@ -5104,7 +5096,7 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
                 xf.moe_d_svh[(size_t)layer], xf.moe_d_suh_bf16[(size_t)layer],
                 d_moe_tiles_, d_moe_ntiles_, a8_u, sx_u, d_exp_gu_, a8_dn, sx_dn,
                 lay.expert_stride_bytes, svh_stride, suh_stride, P, max_tiles, H, I,
-                cfg_.num_experts, E_loc, ep_r, ep_s, use_w11b_m192);
+                cfg_.num_experts, E_loc, ep_r, ep_s);
             // 3) Down: opt-in FP32 atomic reduce + in-place-zeroing shared finish
             if (use_down_atomic) {
                 if (!xf.moe_acc_f32_zeroed) {
@@ -5129,7 +5121,7 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
                 xf.moe_d_payloads[(size_t)layer], xf.moe_d_dev_meta[(size_t)layer], xf.moe_d_svh[(size_t)layer],
                 d_moe_tiles_, d_moe_ntiles_, use_inv_perm_down ? nullptr : d_moe_perm_, a8_dn, sx_dn, d_exp_out_,
                 lay.expert_stride_bytes, svh_stride, P, max_tiles, I, H, I, 2, 1,
-                cfg_.num_experts, E_loc, ep_r, ep_s, use_w11b_m192);
+                cfg_.num_experts, E_loc, ep_r, ep_s);
             return use_inv_perm_down;
         }
 
@@ -10657,16 +10649,19 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     // Measured on 1x B70 (E=256): tile=128 reads each active expert ONCE and beats tile=32 by +12.4% at M=1024;
     // tile=32 (128-GRF) is used for tiny prefill chunks (avg <= 8 rows/expert, M <= 256) or XE_EXL3_MOE_PRE_TILE=32.
     const bool use_t32 = all_f16 && (exl3_moe_pre_tile_ == 32 || (exl3_moe_pre_tile_ == 0 && P <= 8 * E));
+    const int tile_sz = use_t32 ? 32 : 128;
+    const int max_tiles = P / tile_sz + E + 1;
     static const bool allow_inv_perm = !env_flag_on("XE_NO_MOE_INV_PERM");
     const bool use_inv_perm = (allow_inv_perm && (E + 1) <= 513 && k_moe_red_sh_inv_ != nullptr);
+    launch_moe_bucket(P, tile_sz, use_inv_perm, ids_p, E);
+    void* null_perm = nullptr;
+    auto& pre_f16_tbl = use_t32 ? k_exl3_moe_pre32_f16_ : k_exl3_moe_pre_f16_;
+    void* dn_perm = use_inv_perm ? nullptr : d_moe_perm_;
 
     static const bool no_fused_moe_pre = env_flag_on("XE_EXL3_NO_FUSED_MOE_PRE");
     static const bool no_i8u8_gu       = env_flag_on("XE_EXL3_NO_I8U8_GU");
     static const bool no_i8u8_dn       = env_flag_on("XE_EXL3_NO_I8U8_DN");
     static const bool no_tok_in        = env_flag_on("XE_EXL3_NO_TOK_IN");
-    static const bool no_w11b_moe      = env_flag_on("XE_NO_W11B_MOE");
-    static const bool no_moe_t384      = env_flag_on("XE_NO_EXL3_MOE_T384");
-    static const bool force_dn_t512_w11b = env_flag_on("XE_EXL3_DN_T512") && !env_flag_on("XE_EXL3_DN_T256");
     // Optional sensitive-layer exact FP16 override (comma-separated layer indices, e.g. "0,1,39").
     static const uint64_t fp16_layer_mask = []() -> uint64_t {
         const char* v = std::getenv("XE_EXL3_FP16_LAYERS");
@@ -10690,105 +10685,6 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     }
     const bool force_layer_fp16 = (layer_idx >= 0 && layer_idx < 64 && ((fp16_layer_mask >> (unsigned)layer_idx) & 1ull) != 0);
 
-    // Wave 11B EXL3 MoE kernel handle cache (owned by L0Runtime, keyed by module handles).
-    struct Exl3W11bMoeKernels {
-        ze_kernel_handle_t k_in_gu_tile_i8 = nullptr;
-        ze_kernel_handle_t k_m160_t256[6]{};
-        ze_kernel_handle_t k_m160_t384[6]{};
-        ze_kernel_handle_t k_m160_t512[6]{};
-        ze_kernel_handle_t k_m160_t256_silu_row[6]{};
-        ze_kernel_handle_t k_m160_t384_silu_row[6]{};
-        ze_kernel_handle_t k_m160_t512_silu_row[6]{};
-    };
-    const Exl3W11bMoeKernels& w11b = [&]() -> const Exl3W11bMoeKernels& {
-        struct CacheEntry {
-            ze_module_handle_t m256 = nullptr;
-            ze_module_handle_t m128 = nullptr;
-            ze_kernel_handle_t tag  = nullptr;
-            Exl3W11bMoeKernels k{};
-        };
-        static std::mutex mu;
-        static std::vector<CacheEntry> cache;
-        std::lock_guard<std::mutex> lk(mu);
-        ze_kernel_handle_t tag = k_exl3_moe_pre_i8u8_t256_[0];
-        for (const auto& c : cache) {
-            if (c.m256 == mod_exl3_ && c.m128 == mod_exl3_128_ && c.tag == tag) return c.k;
-        }
-        CacheEntry ent{};
-        ent.m256 = mod_exl3_;
-        ent.m128 = mod_exl3_128_;
-        ent.tag  = tag;
-        if (ze_module_handle_t m_gu = mod_exl3_128_ ? mod_exl3_128_ : mod_exl3_) {
-            ent.k.k_in_gu_tile_i8 = l0_.get_kernel(m_gu, "exl3_moe_input_had128_gu_tile_i8");
-        }
-        if (mod_exl3_) {
-            static constexpr const char* kBits[6] = {"b4", "b5", "b6", "b7", "b8", "b10"};
-            for (int s = 0; s < 6; ++s) {
-                const std::string n256   = std::string("exl3_mul1_moe_pre_i8u8_m160_t256_") + kBits[s];
-                const std::string n384   = std::string("exl3_mul1_moe_pre_i8u8_m160_t384_") + kBits[s];
-                const std::string n512   = std::string("exl3_mul1_moe_pre_i8u8_m160_t512_") + kBits[s];
-                const std::string n256sr = std::string("exl3_mul1_moe_pre_i8u8_m160_t256_silu_row_") + kBits[s];
-                const std::string n384sr = std::string("exl3_mul1_moe_pre_i8u8_m160_t384_silu_row_") + kBits[s];
-                const std::string n512sr = std::string("exl3_mul1_moe_pre_i8u8_m160_t512_silu_row_") + kBits[s];
-                ent.k.k_m160_t256[(size_t)s]          = l0_.get_kernel(mod_exl3_, n256.c_str());
-                ent.k.k_m160_t384[(size_t)s]          = l0_.get_kernel(mod_exl3_, n384.c_str());
-                ent.k.k_m160_t512[(size_t)s]          = l0_.get_kernel(mod_exl3_, n512.c_str());
-                ent.k.k_m160_t256_silu_row[(size_t)s] = l0_.get_kernel(mod_exl3_, n256sr.c_str());
-                ent.k.k_m160_t384_silu_row[(size_t)s] = l0_.get_kernel(mod_exl3_, n384sr.c_str());
-                ent.k.k_m160_t512_silu_row[(size_t)s] = l0_.get_kernel(mod_exl3_, n512sr.c_str());
-            }
-        }
-        cache.push_back(ent);
-        return cache.back().k;
-    }();
-
-    const bool all_i8u8_bits_ok = (eg.exl3_bits2 <= 10 && eu.exl3_bits2 <= 10 && ed.exl3_bits2 <= 10);
-    const bool fast_i8u8_policy = (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16) && all_i8u8_bits_ok && !force_layer_fp16;
-    ze_kernel_handle_t k_m160_g = nullptr;
-    ze_kernel_handle_t k_m160_u = nullptr;
-    ze_kernel_handle_t k_m160_d = nullptr;
-    uint32_t m160_gu_lx = 0u;
-    uint32_t m160_dn_tile_n = 256u;
-    if (sg_slot >= 0 && sg_slot < 6 && su_slot >= 0 && su_slot < 6 && sd_slot >= 0 && sd_slot < 6) {
-        if (I == 512) {
-            k_m160_g = w11b.k_m160_t512[(size_t)sg_slot];
-            k_m160_u = w11b.k_m160_t512_silu_row[(size_t)su_slot];
-            m160_gu_lx = 512u;
-        } else if (I == 384 && !no_moe_t384) {
-            k_m160_g = w11b.k_m160_t384[(size_t)sg_slot];
-            k_m160_u = w11b.k_m160_t384_silu_row[(size_t)su_slot];
-            m160_gu_lx = 384u;
-        } else if (I == 256) {
-            k_m160_g = w11b.k_m160_t256[(size_t)sg_slot];
-            k_m160_u = w11b.k_m160_t256_silu_row[(size_t)su_slot];
-            m160_gu_lx = 256u;
-        }
-        if (force_dn_t512_w11b && (ed.N & 511) == 0 && w11b.k_m160_t512[(size_t)sd_slot] != nullptr) {
-            k_m160_d = w11b.k_m160_t512[(size_t)sd_slot];
-            m160_dn_tile_n = 512u;
-        } else {
-            k_m160_d = w11b.k_m160_t256[(size_t)sd_slot];
-            m160_dn_tile_n = 256u;
-        }
-    }
-    const bool use_w11b_m160 = !no_w11b_moe && !use_t32 && use_inv_perm && apply_h128 != 0 &&
-                               !no_fused_moe_pre && !no_i8u8_gu && !no_i8u8_dn && !force_layer_fp16 &&
-                               (all_f16 || fast_i8u8_policy) &&
-                               exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 && all_i8u8_bits_ok &&
-                               (exl3_moe_pre_tile_ == 0 || exl3_moe_pre_tile_ == 160) &&
-                               eg.K == eu.K && eg.K == H && eg.N == I && eu.N == I && ed.K == I &&
-                               (eg.K & 127) == 0 && (ed.N & 255) == 0 && (std::max(H, I) / 128) >= 6 &&
-                               (size_t)2 * (size_t)P * (size_t)eg.K <= exl3_a_f16_elems_ * 2u &&
-                               (size_t)P * (size_t)I <= exl3_a_f16_elems_ * 2u &&
-                               (size_t)6 * (size_t)P <= exl3_sx_elems_ &&
-                               k_exl3_moe_in_gu_pos_i8_ != nullptr &&
-                               k_m160_g != nullptr && k_m160_u != nullptr && k_m160_d != nullptr;
-    const int tile_sz = use_w11b_m160 ? 160 : (use_t32 ? 32 : 128);
-    const int max_tiles = P / tile_sz + E + 1;
-    launch_moe_bucket(P, tile_sz, use_inv_perm, ids_p, E);
-    void* null_perm = nullptr;
-    auto& pre_f16_tbl = use_t32 ? k_exl3_moe_pre32_f16_ : k_exl3_moe_pre_f16_;
-    void* dn_perm = use_inv_perm ? nullptr : d_moe_perm_;
 
     ze_kernel_handle_t k_g_fast     = k_exl3_moe_pre_raw_t256_[(size_t)sg_slot];
     ze_kernel_handle_t k_u_fast     = k_exl3_moe_pre_raw_t256_silu_[(size_t)su_slot];
@@ -10803,7 +10699,10 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     ze_kernel_handle_t k_u_i8u8_r5  = (su_slot < 6) ? k_exl3_moe_pre_i8u8_t512_silu_row_[(size_t)su_slot] : nullptr;
     ze_kernel_handle_t k_d_i8u8     = (sd_slot < 6) ? k_exl3_moe_pre_i8u8_t256_[(size_t)sd_slot]          : nullptr;
     ze_kernel_handle_t k_d_i8u8_512 = (sd_slot < 6) ? k_exl3_moe_pre_i8u8_t512_[(size_t)sd_slot]          : nullptr;
-    const bool use_fast_raw_moe = !use_w11b_m160 && (all_f16 || fast_i8u8_policy) && !use_t32 && use_inv_perm && apply_h128 != 0 && !no_fused_moe_pre &&
+    static const bool no_moe_t384 = env_flag_on("XE_NO_EXL3_MOE_T384");
+    const bool all_i8u8_bits_ok = (eg.exl3_bits2 <= 10 && eu.exl3_bits2 <= 10 && ed.exl3_bits2 <= 10);
+    const bool fast_i8u8_policy = (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16) && all_i8u8_bits_ok && !force_layer_fp16;
+    const bool use_fast_raw_moe = (all_f16 || fast_i8u8_policy) && !use_t32 && use_inv_perm && apply_h128 != 0 && !no_fused_moe_pre &&
                                   eg.K == eu.K && eg.K == H &&
                                   eg.N == I && eu.N == I && ed.K == I &&
                                   (I == 512 || I == 256) &&
@@ -10815,7 +10714,7 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     ze_kernel_handle_t k_g_i8u8_128 = (sg_slot < 6) ? k_exl3_moe_pre_i8u8_t128_[(size_t)sg_slot] : nullptr;
     ze_kernel_handle_t k_u_i8u8_128 = (su_slot < 6) ? k_exl3_moe_pre_i8u8_t128_[(size_t)su_slot] : nullptr;
     ze_kernel_handle_t k_d_i8u8_128 = (sd_slot < 6) ? k_exl3_moe_pre_i8u8_t128_[(size_t)sd_slot] : nullptr;
-    const bool use_i8u8_gen = !use_w11b_m160 && !use_fast_raw_moe && !no_i8u8_gen && !no_i8u8_gu && !no_i8u8_dn &&
+    const bool use_i8u8_gen = !use_fast_raw_moe && !no_i8u8_gen && !no_i8u8_gu && !no_i8u8_dn &&
                               !force_layer_fp16 && (all_f16 || fast_i8u8_policy) && !use_t32 && use_inv_perm &&
                               apply_h128 != 0 && !no_fused_moe_pre &&
                               exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 &&
@@ -10829,52 +10728,7 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                               k_g_i8u8_128 != nullptr && k_u_i8u8_128 != nullptr &&
                               (k_d_i8u8 != nullptr || k_d_i8u8_128 != nullptr) &&
                               k_exl3_moe_silu_row_ != nullptr;
-    if (use_w11b_m160) {
-        // Wave 11B: M=160 ping-pong i8 x u8 MoE prefill + tile-driven hoisted-Suh Gate+Up rotation (rollback via XE_NO_W11B_MOE=1).
-        void* a_gate_i8 = d_exl3_a_f16_;
-        void* a_up_i8   = static_cast<char*>(d_exl3_a_f16_) + (size_t)P * (size_t)eg.K;
-        void* sx_g      = d_exl3_sx_;
-        void* sx_u      = static_cast<float*>(d_exl3_sx_) + (size_t)P;
-        void* asum_g    = static_cast<float*>(d_exl3_sx_) + (size_t)2 * (size_t)P;
-        void* asum_u    = static_cast<float*>(d_exl3_sx_) + (size_t)3 * (size_t)P;
-        void* sx_d      = static_cast<float*>(d_exl3_sx_) + (size_t)4 * (size_t)P;
-        void* asum_d_r  = static_cast<float*>(d_exl3_sx_) + (size_t)5 * (size_t)P;
-        void* a_down_i8 = up_buf;
-        static const bool no_gu_tok_k2560 = env_flag_on("XE_NO_GU_TOK_K2560");
-        if (!no_tok_in && eg.K == 2048 && M >= 1024 && w11b.k_in_gu_tile_i8 != nullptr) {
-            constexpr int kRpw = 16;
-            const uint32_t splits = (uint32_t)((tile_sz + kRpw - 1) / kRpw);
-            l0_.launch(w11b.k_in_gu_tile_i8, (uint32_t)max_tiles, splits, 1u, 256u, 1u, 1u,
-                       x, eg.suh, eu.suh, d_moe_tiles_, d_moe_ntiles_, d_moe_perm_,
-                       a_gate_i8, a_up_i8, sx_g, sx_u, asum_g, asum_u, P, eg.K, E, cfg_.top_k, kRpw);
-        } else if (!no_tok_in && eg.K == 2048 && cfg_.top_k <= 8 && k_exl3_moe_in_gu_tok_i8_ != nullptr) {
-            l0_.launch(k_exl3_moe_in_gu_tok_i8_, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
-                       x, eg.suh, eu.suh, ids_p, d_moe_inv_perm_,
-                       a_gate_i8, a_up_i8, sx_g, sx_u, asum_g, asum_u, M, eg.K, E, cfg_.top_k);
-        } else if (!no_gu_tok_k2560 && !no_tok_in && eg.K == 2560 && cfg_.top_k <= 10 &&
-                   k_exl3_moe_in_gu_tok_i8_k2560_ != nullptr) {
-            l0_.launch(k_exl3_moe_in_gu_tok_i8_k2560_, (uint32_t)M, 1u, 1u, 320u, 1u, 1u,
-                       x, eg.suh, eu.suh, ids_p, d_moe_inv_perm_,
-                       a_gate_i8, a_up_i8, sx_g, sx_u, asum_g, asum_u, M, eg.K, E, cfg_.top_k);
-        } else {
-            l0_.launch(k_exl3_moe_in_gu_pos_i8_, (uint32_t)P, 1u, 1u, 256u, 1u, 1u,
-                       x, eg.suh, eu.suh, ids_p, d_moe_perm_,
-                       a_gate_i8, a_up_i8, sx_g, sx_u, asum_g, asum_u, P, eg.K, E, cfg_.top_k);
-        }
-        // 1) Gate: M160 ping-pong i8 x u8 (reads A_gate 1x across full I={256,384,512}!)
-        l0_.launch(k_m160_g, (uint32_t)max_tiles, 1u, 1u, m160_gu_lx, 1u, 1u,
-                   a_gate_i8, sx_g, asum_g, eg.q_pack, eg.svh, null_perm,
-                   d_moe_tiles_, d_moe_ntiles_, gate_buf, P, eg.N, eg.K, E);
-        // 2) Fused Up + SiLU(gate)*up*ed.suh + FWHT128 -> per-row INT8 a_down_i8
-        l0_.launch(k_m160_u, (uint32_t)max_tiles, 1u, 1u, m160_gu_lx, 1u, 1u,
-                   a_up_i8, sx_u, asum_u, eu.q_pack, eu.svh,
-                   d_moe_tiles_, d_moe_ntiles_, gate_buf, ed.suh, a_down_i8, sx_d, asum_d_r,
-                   P, eu.N, eu.K, E);
-        // 3) Down: M160 ping-pong i8 x u8 -> contiguous BF16 d_exp_out_
-        l0_.launch(k_m160_d, (uint32_t)(max_tiles * (ed.N / (int)m160_dn_tile_n)), 1u, 1u, m160_dn_tile_n, 1u, 1u,
-                   a_down_i8, sx_d, asum_d_r, ed.q_pack, ed.svh, dn_perm,
-                   d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, E);
-    } else if (use_i8u8_gen) {
+    if (use_i8u8_gen) {
         // Generalized Zero-Bias i8 x u8 (367 TOPS INT8 DPAS) MoE prefill.
         void* null_ptr  = nullptr;
         void* a_gate_i8 = d_exl3_a_f16_;

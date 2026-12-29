@@ -275,10 +275,9 @@ TARGETS = [
     # 194 = 193 + 1 (exl3_mul1_moe_dec_slab_b6_ha256_fast).
     # 197 = 194 + 3 (exl3_mul1_moe_dec_slab_{b4,b5,b7}_ha256_fast).
     # (exl3_quad_* are #ifdef EXL3_DECODE128_ONLY and live exclusively in qwen4_exl3_decode128.)
-    # 235 = 198 + 1 (exl3_moe_input_had128_gu_tile_i8) + 36 (W11B M160 i8u8 MoE prefill t256/t384/t512 x pure/silu_row x b4..b10).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     235, True, None),
+     198, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
     # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
@@ -290,10 +289,9 @@ TARGETS = [
     # 102 = 98 + 4 (exl3_quad_rot_asum_mwg + exl3_quad_dec_b{6,8,10}).
     # 103 = 102 + 1 (exl3_input_had128_silu_mul_actq_row_reg 1-pass reg-only SwiGLU+H128+INT8 row prep).
     # 106 = 103 + 3 (exl3_input_had128_{actq_row_reg,gdn_norm_sig_actq_row,silu_gu_actq_row_reg}).
-    # 107 = 106 + 1 (exl3_moe_input_had128_gu_tile_i8 tile-driven hoisted-Suh Gate+Up rotation).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     107, False, (
+     106, False, (
          "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
@@ -371,16 +369,15 @@ TARGETS = [
     ("xefitq_v4_batch_xmx", "xefitq_v4_batch_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      23, True, None),
-    # Optional KroQ / XeFITQ v4.1 GPU-driven grouped MoE kernels (256-GRF M=128 + M=64 g128 + W10B/W11B M192 g128 + bucketed XMX)
+    # Optional KroQ / XeFITQ v4.1 GPU-driven grouped MoE kernels (256-GRF M=128 + M=64 g128 + W10B M192 g128 + bucketed XMX)
     # (kernels/xefitq_v4_moe.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
-    # 66 = 59 + 1 (actq_gu_tile_g128_w11b_s8) + 6 (W11B W2D-only M192 g128 t512/t256 pure+silu k4/k3).
     ("xefitq_v4_moe", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     66, True, None),
-    # Optional 128-GRF companion for decode / small-batch / bucket-actq (row + g128 + tile_g128 + w11b) / fused-actq kernels in kernels/xefitq_v4_moe.cl (2x thread occupancy).
+     59, True, None),
+    # Optional 128-GRF companion for decode / small-batch / bucket-actq (row + g128 + tile_g128) / fused-actq kernels in kernels/xefitq_v4_moe.cl (2x thread occupancy).
     ("xefitq_v4_moe_decode128", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXF_MOE_DECODE128_ONLY",
-     26, True, None),
+     25, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:
