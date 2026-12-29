@@ -78,7 +78,8 @@ limit and slot count that fit the GPU.
 
 Remove `--no-vision` for checkpoints with embedded Muse vision weights. The
 server loads one vision encoder for all slots. Allow room for the encoder and
-temporary image buffers in addition to the KV pool. Check `/v1/capabilities`
+temporary image buffers in addition to the KV pool. If the buffers for one image
+do not fit, only that request fails; the other slots keep running. Check `/v1/capabilities`
 for vision availability. Text-only checkpoints and `--no-vision` reject images.
 
 The HTTP thread validates image geometry and ordered patch runs. Up to four

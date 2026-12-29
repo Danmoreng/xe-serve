@@ -426,7 +426,14 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 continue;
                             }
                         }
-                        r.muse_vision->advance();
+                        try {
+                            r.muse_vision->advance();
+                        } catch (const VramBudgetError& e) {
+                            // The encoder allocates all its buffers before its first GPU command, so a
+                            // refused one leaves every slot intact: only this request fails.
+                            complete(pre, e.what());
+                            continue;
+                        }
                         if (r.muse_vision->deferred.empty()) r.muse_vision->attach_cached();
                     } else {
                         bool did_multi_prefill = false;

@@ -51,6 +51,11 @@ struct MoeCacheOptions {
     std::string hot_profile;      // --moe-hot-profile <path>: persistent hot-expert ranking (XEH1); empty = off
 };
 
+// Thrown by check_vram_budget(): the allocation was refused before it reached the driver.
+struct VramBudgetError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 class L0Runtime {
 public:
     using ZexImportExtPtrFn  = ze_result_t (*)(ze_driver_handle_t, void*, size_t);

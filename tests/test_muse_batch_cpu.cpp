@@ -681,6 +681,63 @@ void test_failed_worker(bool vision) {
         return 0;
     });
 }
+// The encoder's buffers do not fit: that request fails, a request that is already decoding
+// and later ones (text and image) keep their exact tokens.
+void test_vision_vram_budget() {
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    auto tokens_of = [](auto& submit, const GenerateRequest& req) {
+        std::vector<int> out;
+        submit(req, [&](int token, auto*) { out.push_back(token); return true; });
+        return out;
+    };
+    std::vector<int> want_text, want_image;
+    {
+        Fake model;
+        xe2::muse_batch::run(model, cfg, {}, 3, false, [&](auto submit) {
+            want_text = tokens_of(submit, request(200));
+            want_image = tokens_of(submit, image_request(8));
+            return 0;
+        });
+    }
+    assert(want_text.size() == 200 && want_image.size() == 8);
+    for (int fail_at : {1, 2}) { // before any prompt row, and with the prompt partly in the slot
+        Fake model;
+        std::latch decoding(1), failed(1);
+        xe2::muse_batch::run(model, cfg, {}, 3, false, [&](auto submit) {
+            auto peer = std::async(std::launch::async, [&] {
+                std::vector<int> out;
+                submit(request(200), [&](int token, auto*) {
+                    out.push_back(token);
+                    if (out.size() == 1) {
+                        decoding.count_down();
+                        failed.wait(); // still active when the image request fails
+                    }
+                    return true;
+                });
+                return out;
+            });
+            decoding.wait();
+            auto req = image_request(8);
+            int images = 0;
+            req.muse_vision->encode = [&](const auto&) -> xe2::Qwen4ImageCache::Embeddings {
+                if (++images == fail_at) throw xe2::VramBudgetError("VRAM budget exceeded");
+                return std::make_shared<std::vector<uint16_t>>(1, 42);
+            };
+            std::string error;
+            try { submit(req, emit); }
+            catch (const std::runtime_error& e) { error = e.what(); }
+            failed.count_down();
+            assert(error == "VRAM budget exceeded" && images == fail_at);
+            assert(peer.get() == want_text);
+            assert(tokens_of(submit, request(200)) == want_text);
+            assert(tokens_of(submit, image_request(8)) == want_image);
+            return 0;
+        });
+    }
+}
+
 void test_vision() {
     using namespace xe2::muse_batch;
     GenerateRequest r = request(12);
@@ -1467,6 +1524,7 @@ int main() {
     test_zc_release_failure_fails_all(true);
     test_failed_worker(false);
     test_failed_worker(true);
+    test_vision_vram_budget();
     test_prefill(false);
     test_prefill(true);
     test_prefill(false, true);
