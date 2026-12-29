@@ -496,7 +496,27 @@ void test_host_selector_edge_scoring() {
 
 } // namespace
 
+static void test_exl3_prefix_geometry() {
+    constexpr int vocab = 248320;
+    assert(q4_dflash_exl3_prefix_chunks(0, vocab) == 0);
+    for (int cols : {1024, 65536, 98304, 131072, 247808}) {
+        int chunks = q4_dflash_exl3_prefix_chunks(cols, vocab);
+        assert(chunks * 1024 == cols && cols % 128 == 0);
+        for (int row = 0; row < 32; ++row) {
+            const int last = row * vocab + (chunks - 1) * 1024 + 1023;
+            assert(last == row * vocab + cols - 1 && last < (row + 1) * vocab);
+        }
+    }
+    for (int cols : {-1024, 1, 128, 1025, 65535, vocab, 248832}) {
+        bool threw = false;
+        try { (void)q4_dflash_exl3_prefix_chunks(cols, vocab); }
+        catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
+    }
+}
+
 int main() {
+    test_exl3_prefix_geometry();
     test_tp_plan_validation();
     test_weight_slicing_and_row_parallel_bf16();
     test_row_parallel_int8_quant_math();

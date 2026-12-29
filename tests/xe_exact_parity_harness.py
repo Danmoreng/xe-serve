@@ -63,6 +63,8 @@ VALID_AXES: Tuple[str, ...] = (
     "base_vs_candidate",
 )
 SAMPLE_SEEDS: Tuple[int, ...] = (42, 43, 137, 2026)
+DEFAULT_LONG_CONTEXT_DEPTHS: Tuple[int, ...] = (8192, 32768, 65536, 131072)
+LONG_CONTEXT_MIN_PROMPT_RATIO: float = 0.65
 
 # ---------------------------------------------------------------------------
 # All 11 model-family presets (real model-card T > 0 sampling + rollbacks)
@@ -312,6 +314,7 @@ class ParityCase:
     category: str
     prompt: str
     tile_offset_target: Optional[int] = None
+    target_context_tokens: Optional[int] = None
 
 
 ADVERSARIAL_PROMPT_BANK: Tuple[ParityCase, ...] = (
@@ -585,7 +588,133 @@ QUICK_CASE_IDS: Tuple[str, ...] = (
 )
 
 
-def select_cases(quick: bool = False, max_tokens_override: Optional[int] = None) -> List[ParityCase]:
+def parse_context_depths(depths_arg: str) -> List[int]:
+    """Parse comma-separated long-context token depths (each >= 1024)."""
+    raw = [d.strip() for d in depths_arg.split(",") if d.strip()]
+    if not raw:
+        raise ValueError("--context-depths must not be empty")
+    depths: List[int] = []
+    for item in raw:
+        val = int(item)
+        if val < 1024:
+            raise ValueError(f"context depth must be >= 1024 tokens (got {val})")
+        if val not in depths:
+            depths.append(val)
+    return sorted(depths)
+
+
+def make_long_context_prompt(
+    target_tokens: int,
+    case_tag: str,
+    tile_mod16: int,
+    tail_question: str,
+) -> str:
+    """Build deterministic, non-repetitive filler near `target_tokens` with an embedded needle.
+
+    Each record carries a unique index and derived key/value payload so prefix caching and
+    suffix drafting cannot shortcut long-context attention or sparse-indexer paths.
+    The filler uses ~4 chars/token (conservative word-rich prose/records) and places a
+    unique passkey token at 50% depth so retrieval drift diverges immediately.
+    """
+    needle_key = f"PK_{case_tag}_{target_tokens}"
+    needle_val = f"{((target_tokens * 2654435761) ^ (tile_mod16 * 40503)) & 0xFFFFFFFF:08x}"
+    header = make_tile_boundary_padding(tile_mod16, repeat_blocks=2)
+    tail = (
+        f"\n\n[END_OF_ARCHIVE target_tokens={target_tokens} tag={case_tag}]\n"
+        f"1. Report the exact value recorded for `{needle_key}`.\n"
+        f"2. {tail_question}\n"
+    )
+    # Approximate token budget using ~3.8 chars per token for alphanumeric records.
+    target_chars = int(target_tokens * 3.8)
+    budget = max(512, target_chars - len(header) - len(tail))
+    blocks: List[str] = []
+    total_chars = 0
+    idx = 0
+    needle_inserted = False
+    while total_chars < budget:
+        if not needle_inserted and total_chars >= budget // 2:
+            line = f"RECORD {idx:06d} | audit_key={needle_key} | audit_value={needle_val} | status=verified\n"
+            needle_inserted = True
+        else:
+            h = ((idx + 1) * 2654435761 + target_tokens + tile_mod16 * 97) & 0xFFFFFFFF
+            svc = ("kv_pool", "router", "indexer", "scheduler", "sampler", "vision", "dma", "graph")[idx % 8]
+            op = ("flush", "route", "score", "admit", "merge", "split", "probe", "drain")[(idx // 3) % 8]
+            line = (
+                f"REC {idx:06d} svc={svc} op={op} seq={h % 99991:05d} "
+                f"lat_us={(h >> 8) % 4099:04d} tag=x{(h >> 16):04x} "
+                f"note=entry_{idx}_at_depth_{target_tokens}\n"
+            )
+        blocks.append(line)
+        total_chars += len(line)
+        idx += 1
+    if not needle_inserted:
+        blocks.append(f"RECORD {idx:06d} | audit_key={needle_key} | audit_value={needle_val} | status=verified\n")
+    return header + "".join(blocks) + tail
+
+
+def build_long_context_cases(
+    depths: Sequence[int] = DEFAULT_LONG_CONTEXT_DEPTHS,
+    max_tokens_override: Optional[int] = None,
+) -> List[ParityCase]:
+    """Generate 1 greedy + 1 real T>0 sampled parity case per context depth."""
+    offsets = (1, 7, 15, 0)
+    tail_questions = (
+        "Summarize the two most frequent operations and write a brief tie-breaking pseudocode rule.",
+        "Explain how a split-KV attention kernel keeps reduction order invariant across non-aligned block tails.",
+        "Compare prefix-cache key validation against sparse-indexer depth gating in three concise bullets.",
+        "State three invariants required to preserve bit-exact output between M=1 decode and M>1 verify.",
+    )
+    out_tok = 192 if max_tokens_override is None else max_tokens_override
+    if out_tok < 16:
+        raise ValueError(f"--max-tokens must be >= 16 (got {out_tok})")
+    cases: List[ParityCase] = []
+    for i, d in enumerate(depths):
+        if d < 1024:
+            raise ValueError(f"context depth must be >= 1024 tokens (got {d})")
+        label = f"{d // 1024}k" if d % 1024 == 0 else f"{d}"
+        mod_g = offsets[i % len(offsets)]
+        mod_s = offsets[(i + 1) % len(offsets)]
+        seed_s = SAMPLE_SEEDS[i % len(SAMPLE_SEEDS)]
+        q_g = tail_questions[i % len(tail_questions)]
+        q_s = tail_questions[(i + 1) % len(tail_questions)]
+        cases.append(
+            ParityCase(
+                case_id=f"lc_{label}_greedy_off{mod_g}",
+                mode="greedy",
+                seed=42,
+                max_tokens=out_tok,
+                category="long_context_depth_ladder",
+                prompt=make_long_context_prompt(d, f"g_{label}", mod_g, q_g),
+                tile_offset_target=mod_g,
+                target_context_tokens=d,
+            )
+        )
+        cases.append(
+            ParityCase(
+                case_id=f"lc_{label}_sampled_s{seed_s}_off{mod_s}",
+                mode="sampled",
+                seed=seed_s,
+                max_tokens=out_tok,
+                category="long_context_depth_ladder",
+                prompt=make_long_context_prompt(d, f"s_{label}", mod_s, q_s),
+                tile_offset_target=mod_s,
+                target_context_tokens=d,
+            )
+        )
+    return cases
+
+
+def select_cases(
+    quick: bool = False,
+    max_tokens_override: Optional[int] = None,
+    long_context: bool = False,
+    context_depths: Optional[Sequence[int]] = None,
+) -> List[ParityCase]:
+    if long_context:
+        return build_long_context_cases(
+            depths=tuple(context_depths) if context_depths is not None else DEFAULT_LONG_CONTEXT_DEPTHS,
+            max_tokens_override=max_tokens_override,
+        )
     if quick:
         by_id = {c.case_id: c for c in ADVERSARIAL_PROMPT_BANK}
         cases = [by_id[cid] for cid in QUICK_CASE_IDS]
@@ -646,6 +775,7 @@ class ComparisonResult:
     content_diff: Optional[Dict[str, Any]]
     ref: CompletionRecord
     cand: CompletionRecord
+    target_context_tokens: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -656,6 +786,7 @@ class ComparisonResult:
             "thinking": self.thinking,
             "max_tokens": self.max_tokens,
             "tile_offset_target": self.tile_offset_target,
+            "target_context_tokens": self.target_context_tokens,
             "passed": self.passed,
             "failure_reasons": list(self.failure_reasons),
             "reasoning_diff": self.reasoning_diff,
@@ -797,6 +928,19 @@ def compare_completions(
     if cand.reasoning_content == "" and cand.content == "":
         reasons.append("cand_vacuous_empty_output")
 
+    # Anti-vacuous long-context depth verification.
+    if case.target_context_tokens is not None:
+        min_prompt = int(case.target_context_tokens * LONG_CONTEXT_MIN_PROMPT_RATIO)
+        if ref.prompt_tokens < min_prompt or cand.prompt_tokens < min_prompt:
+            reasons.append(
+                f"vacuous_shallow_context(target={case.target_context_tokens},min={min_prompt},"
+                f"ref={ref.prompt_tokens},cand={cand.prompt_tokens})"
+            )
+        if ref.prompt_tokens != cand.prompt_tokens:
+            reasons.append(
+                f"prompt_tokens_mismatch(ref={ref.prompt_tokens},cand={cand.prompt_tokens})"
+            )
+
     # Cold-cache verification.
     if expect_cold:
         if ref.cached_tokens != 0:
@@ -837,6 +981,7 @@ def compare_completions(
         content_diff=content_diff,
         ref=ref,
         cand=cand,
+        target_context_tokens=case.target_context_tokens,
     )
 
 
@@ -1298,7 +1443,11 @@ def summarize_results(results: Sequence[ComparisonResult]) -> Dict[str, Any]:
     for axis in sorted({r.axis for r in results}):
         by_axis[axis] = _count_pass([r for r in results if r.axis == axis])
 
-    return {
+    by_depth: Dict[str, Dict[str, int]] = {}
+    for depth in sorted({r.target_context_tokens for r in results if r.target_context_tokens is not None}):
+        by_depth[str(depth)] = _count_pass([r for r in results if r.target_context_tokens == depth])
+
+    out: Dict[str, Any] = {
         "all_passed": len(results) > 0 and all(r.passed for r in results),
         "total": _count_pass(results),
         "greedy": _count_pass([r for r in results if r.mode == "greedy"]),
@@ -1307,6 +1456,9 @@ def summarize_results(results: Sequence[ComparisonResult]) -> Dict[str, Any]:
         "thinking_on": _count_pass([r for r in results if r.thinking]),
         "per_axis": by_axis,
     }
+    if by_depth:
+        out["per_depth"] = by_depth
+    return out
 
 
 def _esc_md(text: str) -> str:
@@ -1345,6 +1497,11 @@ def render_markdown_receipt(
         st = "PASS" if counts["failed"] == 0 and counts["total"] > 0 else "FAIL"
         lines.append(
             f"| Axis `{axis}` | {counts['passed']} | {counts['failed']} | {counts['total']} | {st} |"
+        )
+    for depth, counts in summary.get("per_depth", {}).items():
+        st = "PASS" if counts["failed"] == 0 and counts["total"] > 0 else "FAIL"
+        lines.append(
+            f"| Depth `{depth}` tok | {counts['passed']} | {counts['failed']} | {counts['total']} | {st} |"
         )
 
     failures = [r for r in results if not r.passed]
@@ -1453,6 +1610,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     suite_grp = ap.add_mutually_exclusive_group()
     suite_grp.add_argument("--full", action="store_true", help="Run full 20-case adversarial prompt bank (default)")
     suite_grp.add_argument("--quick", action="store_true", help="Run 8-case quick smoke subset")
+    suite_grp.add_argument(
+        "--long-context",
+        action="store_true",
+        help="Run long-context depth-ladder ndiff suite (greedy + real T>0 sampled per depth, anti-vacuous depth gate)",
+    )
+    ap.add_argument(
+        "--context-depths",
+        default=",".join(str(d) for d in DEFAULT_LONG_CONTEXT_DEPTHS),
+        help="Comma-separated target prompt token depths for --long-context (default: 8192,32768,65536,131072)",
+    )
     ap.add_argument("--max-tokens", type=int, default=None, help="Optional global max_tokens override (default: per-case 96..256)")
     ap.add_argument("--tp", type=int, choices=(1, 2), default=1, help="Tensor parallel degree (1 or 2)")
     ap.add_argument("--device", type=int, default=0, help="Single-GPU device index when --tp 1")
@@ -1498,7 +1665,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     preset = FAMILY_PRESETS[args.family]
     axes = parse_axes(args.axes)
     thinking_modes = resolve_thinking_modes(preset, args.thinking)
-    cases = select_cases(quick=args.quick, max_tokens_override=args.max_tokens)
+    context_depths: Optional[List[int]] = None
+    effective_max_seq = args.max_seq
+    if args.long_context:
+        context_depths = parse_context_depths(args.context_depths)
+        min_needed_seq = max(context_depths) + (args.max_tokens or 192) + 512
+        if effective_max_seq < min_needed_seq:
+            effective_max_seq = max(effective_max_seq, max(context_depths) + 1024)
+        suite_mode = "long_context"
+    elif args.quick:
+        suite_mode = "quick"
+    else:
+        suite_mode = "full"
+    cases = select_cases(
+        quick=args.quick,
+        max_tokens_override=args.max_tokens,
+        long_context=args.long_context,
+        context_depths=context_depths,
+    )
     work_items: List[Tuple[ParityCase, bool]] = [(c, th) for th in thinking_modes for c in cases]
 
     sampling = SamplingPreset(
@@ -1526,7 +1710,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tp=args.tp,
         device=args.device,
         devices=args.devices,
-        max_seq=args.max_seq,
+        max_seq=effective_max_seq,
         kv_quant=args.kv_quant,
         kv_dtype=args.kv_dtype,
         prefill_chunk=args.prefill_chunk,
@@ -1552,12 +1736,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.dry_run:
         plan: Dict[str, Any] = {
             "family": preset.name,
-            "suite_mode": "quick" if args.quick else "full",
+            "suite_mode": suite_mode,
             "cases": len(cases),
+            "max_seq": effective_max_seq,
             "thinking_modes": thinking_modes,
             "sampling": dataclasses.asdict(sampling),
             "axes": {},
         }
+        if context_depths is not None:
+            plan["context_depths"] = context_depths
         for axis in axes:
             if external_mode:
                 plan["axes"][axis] = {"ref_url": args.ref_url, "cand_url": args.cand_url}
@@ -1628,8 +1815,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     meta = {
         "family": preset.name,
         "display_name": preset.display_name,
-        "suite_mode": "quick" if args.quick else "full",
+        "suite_mode": suite_mode,
         "case_count": len(cases),
+        "max_seq": effective_max_seq,
         "axes": axes,
         "tp": args.tp,
         "thinking_modes": thinking_modes,
@@ -1639,6 +1827,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "kernels": args.kernels,
         "timestamp_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
     }
+    if context_depths is not None:
+        meta["context_depths"] = context_depths
     json_path, md_path = write_receipts(out_dir, meta, summary, all_results)
     print(f"\n[parity] receipt written: {json_path} & {md_path}", flush=True)
     print(render_markdown_receipt(meta, summary, all_results), flush=True)
