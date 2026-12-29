@@ -386,6 +386,20 @@ void test_qwen_container_delimiters() {
           "a missing close and duplicated close cannot jointly authorize recovery");
     check(parse(start + "[{\"x\":\"\n" + path + "</function>").empty(),
           "unclosed JSON cannot be split at an embedded opener");
+    for (const std::string& bad : std::vector<std::string>{
+             R"(["bad\q"])", R"(["\ud800"])", R"(["\udfff"])", "[\"actual\nnewline\"]",
+             "[\"raw\ttab\"]", "[\"\xc0\xa0\"]", "[1e999]", "[1e-9999]", "[01]", "[1.]",
+             "[123456789012345678901234567890]", R"([{"a":1,"\u0061":2}])"}) {
+        check(parse(start + bad + close + "</function>").empty(), "reject lossy JSON before a repeated closer");
+    }
+    check(!parse(start + R"([{"oldText":"\ud83d\ude00\\\"\/\n","x":-1.25e+1}])" + close + "</function>").empty(),
+          "a complete surrogate pair, valid escapes and a finite number still recover");
+    const std::string text = "<function=edit>\n<parameter=path>\n";
+    const std::string later = "<parameter=edits>\n[]\n</parameter>\n</function>";
+    check(parse(text + "x\n" + later) == R"({"path":"x","edits":[]})", "missing close before a real parameter line");
+    check(parse(text + "x " + later).empty(), "inline tag cannot split a string");
+    check(parse(text + "x<parameter=bad>\n</parameter>\n" + later).empty(), "do not consume an earlier closer");
+    check(parse(text + "x<parameter=bad>\n" + later).empty(), "do not consume an earlier opener");
     const std::string good = start + literal + close + path + "</function>";
     const std::string broken = start + "[]" + close + "<parameter=path>\nabc</function>";
     ParsedToolCall probe;

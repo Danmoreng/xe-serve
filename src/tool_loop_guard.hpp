@@ -46,6 +46,13 @@ public:
         }
     }
 
+    // A recovered tool argument needs both a complete document and
+    // lossless JSON text. A plain parse alone tolerates unknown escapes,
+    // raw control characters and isolated UTF-16 surrogate escapes.
+    static bool try_parse_tool_value(const std::string& text, JsonVal& value) {
+        return strict_json_text(text) && JsonParser::try_parse_strict(text, value, /*unique_fields=*/true);
+    }
+
     static bool valid_threshold(int n) noexcept { return n == 0 || (n >= 3 && n <= 16); }
     bool enabled() const noexcept { return threshold_ != 0; }
 

@@ -801,9 +801,14 @@ bool parse_xml_tool_call(std::string_view body,
                             if (const auto expected = container_type(key); expected != JsonVal::Null) {
                                 if (occ == 0 || value[occ - 1] != '\n') continue;
                                 JsonVal prefix;
-                                if (!JsonParser::try_parse_strict(std::string(value.substr(0, occ)), prefix,
-                                                                  /*unique_fields=*/true) ||
+                                if (!xe2::ToolLoopGuard::try_parse_tool_value(std::string(value.substr(0, occ)), prefix) ||
                                     prefix.type != expected) continue;
+                            } else if (occ == 0 || value[occ - 1] != '\n' || occ != value.find(param_open) ||
+                                       value.find(param_close) < occ) {
+                                // A missing closer can only precede the first
+                                // new parameter line. Never absorb an earlier
+                                // delimiter or split a quoted inline string.
+                                continue;
                             }
                             raw.push_back({key, value.substr(0, occ), false, false});
                             // value is a prefix of rest, so the continuation from the embedded opener
@@ -826,7 +831,7 @@ bool parse_xml_tool_call(std::string_view body,
                 // otherwise look like the start of another real argument.
                 if (rem_start != rem.npos && !value.ends_with('\n') && container_type(key) != JsonVal::Null) {
                     JsonVal prefix;
-                    if (!JsonParser::try_parse_strict(std::string(value), prefix) ||
+                    if (!xe2::ToolLoopGuard::try_parse_tool_value(std::string(value), prefix) ||
                         prefix.type != container_type(key)) continue;
                 }
                 raw.push_back({key, value, true, rem.starts_with('\n') || rem.starts_with("\r\n")});
@@ -849,7 +854,7 @@ bool parse_xml_tool_call(std::string_view body,
         if (expected != JsonVal::Null && (p.value.find(param_close) != p.value.npos ||
                                          p.value.find(param_open) != p.value.npos)) {
             JsonVal parsed;
-            if (!JsonParser::try_parse_strict(value, parsed, /*unique_fields=*/true) || parsed.type != expected) {
+            if (!xe2::ToolLoopGuard::try_parse_tool_value(value, parsed) || parsed.type != expected) {
                 // A complete, independently framed call may contain one extra
                 // closing line after a typed JSON value. Never combine this
                 // recovery with a missing delimiter or a second call.
@@ -861,7 +866,7 @@ bool parse_xml_tool_call(std::string_view body,
                     std::any_of(raw.begin(), raw.end(), [](const RawParam& r) { return !r.explicit_close; })) return false;
                 const auto json = value.substr(0, value.size() - param_close.size());
                 if (!json.ends_with('\n') ||
-                    !JsonParser::try_parse_strict(json, parsed, /*unique_fields=*/true) || parsed.type != expected)
+                    !xe2::ToolLoopGuard::try_parse_tool_value(json, parsed) || parsed.type != expected)
                     return false;
                 repaired = true;
             }
