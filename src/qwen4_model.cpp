@@ -4489,10 +4489,12 @@ static const XeFitqV4Linear* qwen4_xefitq_single_prefill_linear(
 
 static const XeFitqV4Linear* qwen4_xefitq_single_prefill_linear_g128(
     const Qwen4Engine::XeFitqState* xf, const Q4Linear& lin, int M, int expected_k, int* out_col_offset) {
-    static const bool no_w11a_fuse = env_flag_on("XE_NO_W11A_FUSE");
+    // Measured on 1x B70 Qwen4-35B KroQ-v1 4.0bpw (pp4188): fusing gdn_norm_sig/attn_gate/silu_mul
+    // into g128 ActQ regressed 433.07 -> 437.72 ms (+4.65 ms, ndiff=0). Keep opt-in via XE_W11A_FUSE=1.
+    static const bool want_w11a_fuse = env_flag_on("XE_W11A_FUSE");
     static const bool no_fused_actq = env_flag_on("XE_KROQ_NO_FUSED_ACTQ");
     static const bool no_dense_g128 = env_flag_on("XE_KROQ_NO_G128");
-    if (no_w11a_fuse || no_fused_actq || no_dense_g128 ||
+    if (!want_w11a_fuse || no_fused_actq || no_dense_g128 ||
         !xf || !xf->active || xf->engine.env.no_fuse || M <= 1 ||
         lin.bits != 0 || lin.is_exl3 || lin.q_pack == nullptr ||
         expected_k <= 0 || (expected_k & 127) != 0 ||
@@ -11400,8 +11402,10 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             static const bool no_hc_g32_fast  = env_flag_on("XE_HC_G32_NO_FAST");
             static const bool want_hc_g32_a8  = env_flag_on("XE_HC_G32_A8");
             static const bool no_hc_w10b_i8hn = env_flag_on("XE_NO_HC_W10B_I8HN");
-            static const bool no_w11a_fuse    = env_flag_on("XE_NO_W11A_FUSE");
-            static const bool no_hc_comb_down = env_flag_on("XE_NO_HC_COMB_DOWN_FUSE");
+            // Measured on 1x B70 pp4188: qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256 (37 KiB SLM)
+            // regressed EXL3 350.48 -> 380.95 ms (+30.5 ms) and KroQ 437.72 -> 470.70 ms (+33 ms).
+            // Keep opt-in via XE_HC_COMB_DOWN_FUSE=1.
+            static const bool want_hc_comb_down = env_flag_on("XE_HC_COMB_DOWN_FUSE");
             const Q4W10bKernels w10b_hc = q4_get_w10b_kernels(this);
             const bool allow_g32_a8 = want_hc_g32_a8 || (hc.down_proj.N == 320);
             const bool g32_a8_sub = g32_hc && !no_hc_g32_fast && allow_g32_a8 &&
@@ -11414,7 +11418,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                                       w10b_hc.k_hc_up_w8g32_a8_i8hn_m64 != nullptr &&
                                       ((hc.down_proj.N == 256 && k_hc_down_w8g32_a8_pre_m32_n256_ != nullptr) ||
                                        (hc.down_proj.N == 320 && k_hc_down_w8g32_a8_pre_m32_n320_ != nullptr));
-            const bool g32_comb_down_sub = g32_i8hn_sub && !no_w11a_fuse && !no_hc_comb_down &&
+            const bool g32_comb_down_sub = g32_i8hn_sub && want_hc_comb_down &&
                                            H == 2048 && hc.down_proj.N == 256 && hc.down_proj.K == 4 * H &&
                                            w10b_hc.k_hc_comb_norm_down_m16_n256 != nullptr;
             const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env
