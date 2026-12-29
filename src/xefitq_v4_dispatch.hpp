@@ -132,6 +132,8 @@ struct XeFitqV4Kernels {
 
     // Prefill (auto-large-GRF: eu=8 ActQ/Strip, eu=4 XMX GEMM; 0 B spill on bmg_g21 & bmg_g31).
     ze_kernel_handle_t k_actq_had16 = nullptr, k_actq_had128 = nullptr, k_actq_had16_g128 = nullptr, k_actq_had128_g128 = nullptr, k_silu_mul_actq = nullptr;
+    ze_kernel_handle_t k_actq_had128_g128_multi2 = nullptr, k_actq_had128_g128_multi3 = nullptr;
+    ze_kernel_handle_t k_gdn_norm_sig_actq_g128 = nullptr, k_attn_gate_actq_g128 = nullptr, k_silu_mul_actq_g128 = nullptr;
     ze_kernel_handle_t k_strip_k2 = nullptr, k_strip_k3 = nullptr, k_strip_k4 = nullptr, k_strip_k5 = nullptr, k_strip_b18_k4 = nullptr;
     ze_kernel_handle_t k_strip_k2p5 = nullptr, k_strip_k2p625 = nullptr, k_strip_k2p75 = nullptr, k_strip_k2p875 = nullptr, k_strip_k3p125 = nullptr;
     ze_kernel_handle_t k_strip_k3p25 = nullptr, k_strip_k3p375 = nullptr, k_strip_k3p5 = nullptr, k_strip_k3p625 = nullptr, k_strip_k3p75 = nullptr;
@@ -250,6 +252,11 @@ struct XeFitqV4Kernels {
 
         k_actq_had16 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_s8"); k_actq_had128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_s8");
         k_actq_had16_g128 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_g128_s8"); k_actq_had128_g128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_g128_s8");
+        k_actq_had128_g128_multi2 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_g128_s8_multi2");
+        k_actq_had128_g128_multi3 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_g128_s8_multi3");
+        k_gdn_norm_sig_actq_g128 = gk(mod_prefill, "xefitq_v4_prefill_gdn_norm_sig_had128_actq_g128_s8");
+        k_attn_gate_actq_g128 = gk(mod_prefill, "xefitq_v4_prefill_attn_gate_had128_actq_g128_s8");
+        k_silu_mul_actq_g128 = gk(mod_prefill, "xefitq_v4_prefill_silu_mul_had128_actq_g128_s8");
         k_silu_mul_actq = gk(mod_prefill, "xefitq_v4_prefill_silu_mul_had128_actq_s8");
         k_strip_k2 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2"); k_strip_k3 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k3"); k_strip_k4 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k4"); k_strip_k5 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k5");
         k_strip_k2p5 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2p5"); k_strip_k2p625 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2p625"); k_strip_k2p75 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2p75"); k_strip_k2p875 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k2p875");
@@ -653,6 +660,77 @@ inline void xefitq_v4_launch_prefill_actq_g128(
     const uint32_t gx = (m_tiles * n128 + 7u) >> 3;
     l0.launch(ak, gx, 1u, 1u, 128u, 1u, 1u,
               d_x_bf16, d_suh, d_out_s8, d_sx_g128_f32, m_rows, k_dim, use_suh);
+}
+
+inline void xefitq_v4_launch_prefill_actq_g128_multi2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_bf16, const void* d_suh0, const void* d_suh1,
+    void* d_out0_s8, void* d_sx0_f32, void* d_out1_s8, void* d_sx1_f32,
+    int m_rows, int k_dim, int use_suh0, int use_suh1) {
+    if (m_rows <= 0) return;
+    if (!k.k_actq_had128_g128_multi2) throw std::runtime_error("missing xefitq_v4_prefill_had128_actq_g128_s8_multi2");
+    const uint32_t m_tiles = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    const uint32_t gx = (m_tiles * n128 + 7u) >> 3;
+    l0.launch(k.k_actq_had128_g128_multi2, gx, 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh0, d_suh1, d_out0_s8, d_sx0_f32, d_out1_s8, d_sx1_f32,
+              m_rows, k_dim, use_suh0, use_suh1);
+}
+
+inline void xefitq_v4_launch_prefill_actq_g128_multi3(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_bf16, const void* d_suh0, const void* d_suh1, const void* d_suh2,
+    void* d_out0_s8, void* d_sx0_f32, void* d_out1_s8, void* d_sx1_f32, void* d_out2_s8, void* d_sx2_f32,
+    int m_rows, int k_dim, int use_suh0, int use_suh1, int use_suh2) {
+    if (m_rows <= 0) return;
+    if (!k.k_actq_had128_g128_multi3) throw std::runtime_error("missing xefitq_v4_prefill_had128_actq_g128_s8_multi3");
+    const uint32_t m_tiles = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    const uint32_t gx = (m_tiles * n128 + 7u) >> 3;
+    l0.launch(k.k_actq_had128_g128_multi3, gx, 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh0, d_suh1, d_suh2,
+              d_out0_s8, d_sx0_f32, d_out1_s8, d_sx1_f32, d_out2_s8, d_sx2_f32,
+              m_rows, k_dim, use_suh0, use_suh1, use_suh2);
+}
+
+inline void xefitq_v4_launch_prefill_gdn_norm_sig_actq_g128(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_o_bf16, const void* d_z_bf16, const void* d_norm_w_bf16, const void* d_suh,
+    void* d_out_s8, void* d_sx_f32,
+    int z_offset, int z_stride, int hv, int ms, int m_off, int m_total, float eps, int use_suh) {
+    if (ms <= 0 || hv <= 0) return;
+    if (!k.k_gdn_norm_sig_actq_g128) throw std::runtime_error("missing xefitq_v4_prefill_gdn_norm_sig_had128_actq_g128_s8");
+    const uint32_t m_tiles = static_cast<uint32_t>((ms + 15) >> 4);
+    const uint32_t gx = (m_tiles * static_cast<uint32_t>(hv) + 7u) >> 3;
+    l0.launch(k.k_gdn_norm_sig_actq_g128, gx, 1u, 1u, 128u, 1u, 1u,
+              d_o_bf16, d_z_bf16, d_norm_w_bf16, d_suh, d_out_s8, d_sx_f32,
+              z_offset, z_stride, hv, ms, m_off, m_total, eps, use_suh);
+}
+
+inline void xefitq_v4_launch_prefill_attn_gate_actq_g128(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_attn_bf16, const void* d_gate_bf16, const void* d_suh,
+    void* d_out_s8, void* d_sx_f32, int m_rows, int k_dim, int use_suh) {
+    if (m_rows <= 0) return;
+    if (!k.k_attn_gate_actq_g128) throw std::runtime_error("missing xefitq_v4_prefill_attn_gate_had128_actq_g128_s8");
+    const uint32_t m_tiles = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    const uint32_t gx = (m_tiles * n128 + 7u) >> 3;
+    l0.launch(k.k_attn_gate_actq_g128, gx, 1u, 1u, 128u, 1u, 1u,
+              d_attn_bf16, d_gate_bf16, d_suh, d_out_s8, d_sx_f32, m_rows, k_dim, use_suh);
+}
+
+inline void xefitq_v4_launch_prefill_silu_mul_actq_g128(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_gateup_bf16, const void* d_suh,
+    void* d_out_s8, void* d_sx_f32, int m_rows, int k_dim, int row_stride, int use_suh) {
+    if (m_rows <= 0) return;
+    if (!k.k_silu_mul_actq_g128) throw std::runtime_error("missing xefitq_v4_prefill_silu_mul_had128_actq_g128_s8");
+    const uint32_t m_tiles = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    const uint32_t gx = (m_tiles * n128 + 7u) >> 3;
+    l0.launch(k.k_silu_mul_actq_g128, gx, 1u, 1u, 128u, 1u, 1u,
+              d_gateup_bf16, d_suh, d_out_s8, d_sx_f32, m_rows, k_dim, row_stride, use_suh);
 }
 
 inline void xefitq_v4_launch_prefill_silu_mul_actq(
