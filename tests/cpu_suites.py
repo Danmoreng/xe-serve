@@ -460,9 +460,8 @@ EXCLUDED = {
     "test_qwen4_multi_slot_graph_cache": "needs a GPU, kernels and a Qwen4 model directory",
     "test_loop_g1": "needs a GPU, kernels and the loop adapter bundle",
     "test_loop_loader": "needs the loop adapter directory as argv[1]",
-    "test_prefill_track2_cpu": "KNOWN FAILING: its OpenCL shim needs clang to declare the Intel sub-group builtins; "
-                               "stock clang 21 declares OpenCL builtins from a table that omits them, so the kernel "
-                               "translation units do not compile (also no clang on this host class by default)",
+    "test_prefill_track2_cpu": "manual x86-64 Linux OpenCL emulator, needs clang in PATH, -rdynamic and "
+                               "-ffp-contract=off (see tests/test_prefill_track2_cpu.cpp)",
     "test_http_server": "needs a model directory and the xe-serve binary",
     "test_loop_concurrency": "needs a model, an n-gram table and a GPU",
     "test_loop_g2": "needs a model, the loop bundle and a GPU",
