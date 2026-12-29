@@ -297,6 +297,58 @@ struct Job {
     }
 };
 
+// Presence, frequency and repetition penalties the scheduler can apply: the top-64 list of the raw row
+// usually proves the penalized decision (PenalizedTopK). Logit bias may raise an unlisted token.
+inline bool penalties_supported(const SamplingParams& p) {
+    return !p.has_penalties() || PenalizedTopK::eligible(p);
+}
+
+// Target decisions for one row of the last forward or prefill call. `row` is its index in that call.
+// With penalties, a row the top-64 list cannot prove is read back in full.
+template<class Device>
+struct TargetRows {
+    Device& model;
+    const vector<MuseGlimmerTopKRow>& rows;
+    vector<float> full{};
+
+    int sample(Job& j, int row) {
+        const auto& r = rows.at(size_t(row));
+        const auto& sp = j.req.sampling;
+        if (!sp.has_penalties()) return j.sampler.sample_from_topk(r.val, r.idx, r.count, sp);
+        int tok = 0;
+        if (!j.sampler.sample_penalized_topk(r.val, r.idx, r.count, r.tail_bound, sp, tok)) {
+            model.read_last_logits_row(row, full);
+            tok = j.sampler.sample_one(full.data(), int(full.size()), sp);
+        }
+        return tok;
+    }
+    // Draft `d` of the job against `row`. On rejection `bonus` holds the replacement token.
+    bool verify(Job& j, int row, int d, int& bonus) {
+        const auto& r = rows.at(size_t(row));
+        const auto& sp = j.req.sampling;
+        const int draft = j.drafts.at(size_t(d));
+        if (sp.temperature <= 0) { // greedy, with or without penalties: the draft must be the argmax
+            const int want = sp.has_penalties() ? sample(j, row) : r.idx[0];
+            if (want == draft) return true;
+            bonus = want;
+            return false;
+        }
+        const auto& q_ids = j.ids.at(size_t(d));
+        const auto& q = j.probs.at(size_t(d));
+        if (!sp.has_penalties())
+            return j.sampler.verify_draft_token_dist_topk(r.val, r.idx, r.count, draft, q_ids.data(), q.data(),
+                                                          int(q_ids.size()), sp, bonus);
+        bool ok = false;
+        if (!j.sampler.verify_penalized_topk(r.val, r.idx, r.count, r.tail_bound, draft, q_ids.data(), q.data(),
+                                             int(q_ids.size()), sp, ok, bonus)) {
+            model.read_last_logits_row(row, full);
+            ok = j.sampler.verify_draft_token_dist(full.data(), int(full.size()), draft, q_ids.data(), q.data(),
+                                                   int(q_ids.size()), sp, bonus);
+        }
+        return ok;
+    }
+};
+
 // Give a long-context decoder a head start when the queued prefill work
 // dwarfs its remaining output budget. At roughly 1k prefill vs 30-45 decode
 // tokens/s on B70, 128 input tokens cost several times one decode token.

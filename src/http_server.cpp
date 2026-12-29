@@ -2995,11 +2995,12 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             e.message = "Muse batching does not support repetition_guard or max_generation_seconds";
             return false;
         }
-        if (greq.structured || sampling.has_penalties() || sampling.reports_logprobs() ||
+        const bool penalties_ok = !sampling.has_penalties() || xe2::PenalizedTopK::eligible(sampling);
+        if (greq.structured || !penalties_ok || sampling.reports_logprobs() ||
             sampling.suppressed_token_id >= 0 ||
             (sampling.temperature > 0 && (sampling.top_k <= 0 || sampling.top_k > 64))) {
-            e.message = "Muse EXL3 batching supports greedy or top_k 1..64, "
-                        "without penalties, logit bias, structured output or logprobs";
+            e.message = "Muse batching supports greedy or top_k 1..64, without negative penalties, "
+                        "repetition_penalty below 1, logit bias, structured output or logprobs";
             return false;
         }
         if (!greq.images.empty()) {

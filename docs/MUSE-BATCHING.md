@@ -44,7 +44,9 @@ limit and slot count that fit the GPU.
   existing speculative backoff can temporarily disable drafts after repeated
   rejections.
 - Use greedy decoding or sampling with top_k from 1 through 64.
-  For structured output, logprobs, penalties, logit bias, or thinking
+  Presence, frequency and repetition penalties work with drafts, unless they
+  can raise a logit (negative values, or `repetition_penalty` below 1).
+  For those, structured output, logprobs, logit bias, or thinking
   budgets, use the single-slot server. Enabling
   `repetition_guard` or `max_generation_seconds` also requires one slot.
   The multi-slot server rejects these options at startup or with HTTP 400

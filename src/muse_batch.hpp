@@ -542,9 +542,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         const int pk_idx = fin_indices[fi];
                                         const int s_idx = packed[(size_t)pk_idx].slot;
                                         auto& pj = *slots[s_idx];
-                                        const auto& row = fin_rows.at(fi);
                                         shared_ptr<Job> done_job;
-                                        const int first_tok = pj.sampler.sample_from_topk(row.val, row.idx, row.count, pj.req.sampling);
+                                        const int first_tok = TargetRows<Device>{model, fin_rows}.sample(pj, (int)fi);
                                         if (pj.spec_policy_on) pj.spec_policy.observe(first_tok);
                                         send(s_idx, first_tok, &done_job);
                                         if (ram_cache_on && done_job) {
@@ -632,9 +631,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             capture_to_cache(pre, j, j.pos);
                         }
                         if (r.muse_vision) r.muse_vision->release();
-                        const auto &row = rows.at(0);
                         shared_ptr<Job> done_job;
-                        const int first_tok = j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling);
+                        const int first_tok = TargetRows<Device>{model, rows}.sample(j, 0);
                         if (j.spec_policy_on) j.spec_policy.observe(first_tok);
                         send(pre, first_tok, &done_job);
                         if (ram_cache_on && done_job) {
@@ -726,30 +724,17 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     vector<int> counts;
                     vector<pair<int, shared_ptr<Job>>> clean_finished;
                     int off = 0;
+                    TargetRows<Device> target{model, rows};
                     for (auto span : spans) {
                         const int i = span.slot;
                         auto &j = *slots[i];
                         const auto &r = j.req;
-                        const auto &sp = r.sampling;
                         const int anchor_tok = j.next;
                         int k = span.rows - 1, accepted = 0, bonus = -1;
                         for (; accepted < k; accepted++) {
-                            const auto &row = rows.at(off + accepted);
-                            if (sp.temperature <= 0) {
-                                if (row.idx[0] != j.drafts[accepted]) {
-                                    bonus = row.idx[0];
-                                    break;
-                                }
-                            } else if (!j.sampler.verify_draft_token_dist_topk(
-                                           row.val, row.idx, row.count, j.drafts.at(accepted),
-                                           j.ids.at(accepted).data(), j.probs.at(accepted).data(),
-                                           (int)j.ids.at(accepted).size(), sp, bonus))
-                                break;
+                            if (!target.verify(j, off + accepted, accepted, bonus)) break;
                         }
-                        if (accepted == k) {
-                            const auto &row = rows.at(off + k);
-                            bonus = j.sampler.sample_from_topk(row.val, row.idx, row.count, sp);
-                        }
+                        if (accepted == k) bonus = target.sample(j, off + k);
                         if (j.spec_copy_active) {
                             j.spec_policy.on_copy_round(k, accepted);
                             j.spec_copy_active = false;
@@ -843,7 +828,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         const auto &s = r.sampling;
         if (s.repetition_guard || s.max_generation_seconds > 0)
             throw invalid_argument("Muse batching does not support repetition_guard or max_generation_seconds");
-        if (r.structured || s.has_penalties() || s.reports_logprobs() || s.suppressed_token_id >= 0 ||
+        if (r.structured || !penalties_supported(s) || s.reports_logprobs() || s.suppressed_token_id >= 0 ||
             (s.temperature > 0 && (s.top_k <= 0 || s.top_k > 64)) || r.prompt_ids.empty() ||
             r.thinking_budget.enabled() || (r.images.empty() != (r.muse_vision == nullptr)) || r.max_tokens < 1 ||
             r.prompt_ids.size() + r.max_tokens > size_t(cfg.max_seq))

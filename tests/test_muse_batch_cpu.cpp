@@ -100,6 +100,7 @@ struct Fake {
             out.push_back(r);
         }
     }
+    void read_last_logits_row(int, std::vector<float>&) { throw std::logic_error("unexpected full row"); }
     void commit_batch(const std::vector<int>& counts) {
         assert(counts.size() == layout_rows.size());
         for (size_t i = 0; i < counts.size(); ++i) {
@@ -1290,6 +1291,111 @@ void test_cache_independent_prefill() {
     }
 }
 
+// Rows depend on the input token only, so a serial reference is easy to state. Once penalties have hit every token of a
+// flat row's list, a token outside the list can win: only the full row decides those.
+struct PenaltyFake : Fake {
+    static constexpr int V = 160, kList = 4; // short list, so that penalties exhaust it
+    std::vector<int> last_tokens;
+    int full_reads = 0;
+    static std::vector<float> logits(int tok) {
+        std::vector<float> v((size_t)V);
+        const float step = tok % 4 == 0 ? 0.001f : 0.4f;
+        for (int i = 0; i < V; ++i) v[(size_t)((tok * 7 + i * 3) % V)] = 10.0f - step * (float)i;
+        return v;
+    }
+    static Row top(int tok) {
+        const auto v = logits(tok);
+        std::vector<int> id((size_t)V);
+        for (int i = 0; i < V; ++i) id[(size_t)i] = i;
+        std::sort(id.begin(), id.end(), [&](int a, int b) { return v[(size_t)a] > v[(size_t)b]; });
+        Row r{};
+        r.count = kList;
+        for (int i = 0; i < kList; ++i) { r.idx[i] = id[(size_t)i]; r.val[i] = v[(size_t)id[(size_t)i]]; }
+        r.tail_bound = r.val[kList - 1];
+        return r;
+    }
+    void prefill_batch(Model::Span part, const std::vector<int>& ids, int total, std::vector<Row>& out,
+                       const xe2::MuseGlimmerVisionContext*, bool = false) {
+        slot_positions.at((size_t)part.slot) = part.position + part.rows;
+        if (part.position + part.rows != total) return;
+        last_tokens = {ids.back()};
+        out.assign(1, top(ids.back()));
+    }
+    // Drafts follow the unpenalized argmax: right as long as no penalty changes the choice.
+    void propose_batch(const std::vector<Model::Proposal>& proposals) {
+        for (auto& p : proposals) {
+            p.drafts->clear();
+            if (p.ids) { p.ids->clear(); p.probs->clear(); }
+            int t = p.anchor;
+            for (int d = 0; d + 1 < p.span.rows; ++d) {
+                t = top(t).idx[0];
+                p.drafts->push_back(t);
+                if (p.ids) { p.ids->push_back({t}); p.probs->push_back({1.0f}); }
+            }
+        }
+    }
+    void forward_topk(const std::vector<int>& tokens, int, void*, bool, std::vector<Row>& out) {
+        last_tokens = tokens;
+        out.clear();
+        for (int t : tokens) out.push_back(top(t));
+    }
+    void read_last_logits_row(int row, std::vector<float>& out) {
+        ++full_reads;
+        out = logits(last_tokens.at((size_t)row));
+    }
+};
+
+void test_penalties_match_serial() {
+    auto make = [](int first, float temperature) {
+        GenerateRequest r;
+        r.prompt_ids = {first, first + 1, first + 2};
+        r.max_tokens = 48;
+        r.sampling.temperature = temperature;
+        r.sampling.top_k = 1; // sampled with one candidate: deterministic, but takes the rejection sampling path
+        r.sampling.presence_penalty = 1.5f;
+        r.sampling.frequency_penalty = 0.25f;
+        return r;
+    };
+    auto serial = [](const GenerateRequest& r) {
+        xe2::Sampler s(r.sampling, r.prompt_ids);
+        std::vector<int> out;
+        int t = r.prompt_ids.back();
+        while ((int)out.size() < r.max_tokens) {
+            const auto v = PenaltyFake::logits(t);
+            out.push_back(t = s.sample_one(v.data(), PenaltyFake::V, r.sampling));
+        }
+        return out;
+    };
+    for (int K : {0, 3}) {
+        for (float temperature : {0.0f, 1.0f}) {
+            PenaltyFake model;
+            HttpServerConfig cfg;
+            cfg.max_concurrent = 3;
+            cfg.max_seq = 4096;
+            xe2::muse_batch::run(model, cfg, {}, K, false, [&](auto submit) {
+                std::vector<std::future<void>> clients;
+                for (int first : {4, 21, 90}) {
+                    clients.push_back(std::async(std::launch::async, [&, first] {
+                        const auto r = make(first, temperature);
+                        std::vector<int> got;
+                        submit(r, [&](int t, auto*) { got.push_back(t); return true; });
+                        assert(got == serial(r));
+                    }));
+                }
+                for (auto& c : clients) c.get();
+                // A bias can raise a token outside the list: refused, as before.
+                auto bad = make(5, 0.0f);
+                bad.sampling.logit_bias = {{3, 5.0f}};
+                bool refused = false;
+                try { submit(bad, [](int, auto*) { return true; }); } catch (const std::exception&) { refused = true; }
+                assert(refused);
+                return 0;
+            });
+            assert(model.full_reads > 0);
+        }
+    }
+}
+
 struct TreeFake : Fake {
     xe2::MuseGlimmerConfig cfg_val{};
     int tree_propose_calls = 0;
@@ -1462,6 +1568,7 @@ void test_single_active_tree_turbo() {
 
 int main() {
     test_single_active_tree_turbo();
+    test_penalties_match_serial();
     test_vision_prefix_cache();
     test_replay_assistant_history();
     test_cache_independent_prefill();
