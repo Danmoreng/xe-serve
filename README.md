@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/SergiioB/xe-serve/releases/latest"><img src="https://img.shields.io/github/v/release/SergiioB/xe-serve?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
-  <a href="docs/AGENT-UPGRADE-v0.19.0.md"><img src="https://img.shields.io/badge/upgrade-v0.19.0%20Guide-6366F1?style=flat-square" alt="v0.19.0 Upgrade Guide" /></a>
+  <a href="docs/AGENT-UPGRADE-v0.20.0.md"><img src="https://img.shields.io/badge/upgrade-v0.20.0%20Guide-6366F1?style=flat-square" alt="v0.20.0 Upgrade Guide" /></a>
   <a href="docs/HARDWARE-SETUP-GUIDE.md"><img src="https://img.shields.io/badge/setup-Hardware%20Guide-10B981?style=flat-square" alt="Hardware Setup Guide" /></a>
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/benchmarks-Verified%20Receipts-2563EB?style=flat-square" alt="Verified Benchmarks" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
@@ -132,7 +132,7 @@ Full tables, roofline proofs, and reproducible `hwmon` scripts: **[`docs/QUANTIZ
 | Map `src/` engines, kernels, and subsystem ownership | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
 | Check model-specific playbooks and known tuning recipes | [`docs/models/README.md`](docs/models/README.md) |
 | Verify format, parity, and release contracts | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
-| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
+| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.20.0.md`](docs/AGENT-UPGRADE-v0.20.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
 
 ---
 
@@ -153,6 +153,6 @@ python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3
 
 ## Community & License
 
-- **Docs & Guides:** [Docs & Skills Map](docs/INDEX.md) · [Upgrade Guide (`v0.19.0`)](docs/AGENT-UPGRADE-v0.19.0.md) · [Changelog](CHANGELOG.md)
+- **Docs & Guides:** [Docs & Skills Map](docs/INDEX.md) · [Upgrade Guide (`v0.20.0`)](docs/AGENT-UPGRADE-v0.20.0.md) · [Changelog](CHANGELOG.md)
 - **Community:** [Discord](https://discord.gg/VvJ5urCfva) · [Contributing](CONTRIBUTING.md) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **License:** [Apache-2.0](LICENSE) (preserve [`NOTICE`](NOTICE) and cite via [`CITATION.cff`](CITATION.cff)).
