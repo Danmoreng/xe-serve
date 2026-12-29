@@ -78,7 +78,7 @@ Full router (KV/prefix cache, MoE offload, multi-GPU, serving, quant finder, rig
     --long-context --context-depths 8192,32768,65536,131072 \
     --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both
   ```
-  (Checks greedy **and** real model-card `T > 0` coupled sampling across `pos0 % 16` boundaries, thinking OFF & ON, with anti-vacuous depth enforcement; `src/` changes that affect logits, KV cache, routing, speculation, or batch/TP execution follow the same rule, or state `N/A: <reason>`.)
+  (Checks greedy **and** real model-card `T > 0` coupled sampling across `pos0 % 16` boundaries, thinking OFF & ON, with anti-vacuous depth enforcement; `src/` changes that affect logits, KV cache, routing, speculation, or batch/TP execution follow the same rule, or state `N/A: <reason>`. For uncoupled Leviathan/Chen linear rejection sampling where a PR alters proposal `q` or adaptive-`K` draw counts, `T > 0` trajectory `ndiff = 0` vs serial is waived when greedy `8K -> 128K+` passes `100%`, the exact `min(1, p/q)` / `(p - q)_+` & rollback invariants are preserved, and the full `T > 0` long-context receipts + mismatches are published — see [`REVIEW.md`](REVIEW.md) §2.)
 - **Benchmarks:** always measure with **real model-card sampling** across the context curve (`4K → 64K+`), never greedy `temp=0` headline speed numbers.
 - **Privacy hygiene:** no personal host paths (`/home/<user>/...`), LAN IPs, tokens, or credentials in code, tests, or commit messages (Gate 7 enforces this).
 
