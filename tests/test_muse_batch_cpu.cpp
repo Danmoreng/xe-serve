@@ -1883,7 +1883,7 @@ int main() {
                 for (size_t i = 0; i < reqs.size(); ++i) {
                     const auto& sp = reqs[i].span;
                     // The three test prompts fit individually, even when their sum does not.
-                    if (cfg_val.quant_format == xe2::MuseQuantFormat::EXL3_MUL1) {
+                    if (cfg_val.quant_format != xe2::MuseQuantFormat::BF16) {
                         assert(sp.position == 0 && sp.rows == reqs[i].total);
                     }
                     sum += sp.rows;
@@ -1954,6 +1954,9 @@ int main() {
     check_packing(exl3, {255, 256, 5}, 0);       // three incompatible single-prompt paths
     check_packing(exl3, {1535, 1535, 1535}, 2);  // never take a partial third prompt
     check_packing(xe2::MuseQuantFormat::BF16, {1535, 1535, 1535}, 3);
+    constexpr auto int4 = xe2::MuseQuantFormat::FRACTIONAL_Q4;
+    check_packing(int4, {1535, 1535, 1535}, 2);  // INT4 keeps every prompt's own chunk boundaries too
+    check_packing(int4, {256, 256, 256}, 3);     // whole prompts still share a chunk
     check_packing(exl3, {1792, 1792, 5}, 2);        // TP1 can pack the two large chunks
     check_packing(exl3, {1792, 1792, 5}, 0, true);  // only the joined shape is sliced on TP2
     check_packing(exl3, {1536, 1536, 5}, 2, true);  // sliced before and after packing
