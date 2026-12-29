@@ -9297,9 +9297,9 @@ void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids,
         rows.clear();
         L0Runtime::DmaUnwindGuard guard(*rt_);
         forward(ids, part.position, nullptr, false, true, vision);
-        // No per-chunk rt_->sync(): run_layers uses an event-guarded rotating h_tok_ring for slots > 1.
-        // Guard only if h_tok_ring wasn't initialized for any reason.
-        if (d.h_tok_ring == nullptr || part.rows > d.h_tok_ring_stride) rt_->sync();
+        // Wait for the chunk, like the TP=2 path. Otherwise the scheduler queues a whole long prompt within milliseconds,
+        // and a short request, a decoder or a cancel then waits for all of it.
+        rt_->sync();
     }
     finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos);
 }

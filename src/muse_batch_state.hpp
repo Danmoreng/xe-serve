@@ -369,11 +369,14 @@ struct DecodeWindow {
     static bool under_pressure(int64_t pending_rows, int remaining) {
         return remaining > 0 && pending_rows >= int64_t(remaining) * 128;
     }
-    void after_chunk(bool large, bool last, bool pressure, Clock::time_point now) {
+    // `chunk` is how long the chunk ran. Decoders get about as long before the next one, so that an answer keeps moving
+    // next to a long prompt.
+    void after_chunk(bool large, bool last, bool pressure, Clock::time_point now, Clock::duration chunk = {}) {
         if (!large) return;
         granted = pressure && last;
-        until = now + (pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
-                                : chrono::milliseconds(100));
+        const Clock::duration gap = pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
+                                             : chrono::milliseconds(100);
+        until = now + max(gap, min<Clock::duration>(chunk, chrono::seconds(1)));
     }
     bool defer(bool large, bool has_decoder, Clock::time_point now) {
         if (!has_decoder) {

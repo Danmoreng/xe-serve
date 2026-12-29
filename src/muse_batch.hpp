@@ -344,6 +344,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                     }
                     int n = 0;
+                    const auto chunk_start = events.window_now();
                     const int prev_pos = j.pos;
                     const bool has_vis = !r.images.empty();
                     const vector<int>* cache_key = !has_vis ? &r.prompt_ids
@@ -572,7 +573,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         }
                                     }
                                     const bool pressure = DecodeWindow::under_pressure(backlog - total_packed_n, remaining);
-                                    window.after_chunk(pre != short_job, any_last, pressure, now);
+                                    window.after_chunk(pre != short_job, any_last, pressure, now, now - chunk_start);
                                     gave_priority = false;
                                     cursor = (packed.back().slot + 1) % n_slots;
                                     did_multi_prefill = true;
@@ -630,7 +631,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         remaining = min(remaining, r.max_tokens - 1);
                     const bool pressure = DecodeWindow::under_pressure(backlog - n, remaining);
                     const auto now = events.window_now();
-                    window.after_chunk(pre != short_job, last, pressure, now);
+                    window.after_chunk(pre != short_job, last, pressure, now, now - chunk_start);
                     if (!gave_priority)
                         cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % n_slots : pre;
                     if (last) {

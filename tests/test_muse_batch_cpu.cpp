@@ -171,6 +171,14 @@ void test_decode_window() {
     window.after_chunk(true, true, true, t + 6s);
     assert(!window.defer(true, false, t + 6s));
     assert(!window.defer(true, true, t + 6s));
+    // The gap follows the chunk time, between 100 ms and 1 s.
+    for (auto [chunk, gap] : {std::pair{0, 100}, {600, 600}, {5000, 1000}}) {
+        xe2::muse_batch::DecodeWindow w;
+        const std::chrono::steady_clock::time_point t{};
+        w.after_chunk(true, false, false, t, std::chrono::milliseconds(chunk));
+        assert(w.defer(true, true, t + std::chrono::milliseconds(gap - 1)));
+        assert(!w.defer(true, true, t + std::chrono::milliseconds(gap)));
+    }
 }
 
 GenerateRequest image_request(int n) {

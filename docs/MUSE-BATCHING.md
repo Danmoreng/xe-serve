@@ -61,7 +61,8 @@ limit and slot count that fit the GPU.
   a 4,096-row prefill chunk yields after 2,048 rows if at least 1,536 rows
   remain in that chunk. Subsequent chunks keep their original boundaries.
 - When two multi-chunk requests compete for decode and prefill, the worker
-  normally reserves 100 ms of decode time between chunks. If pending input
+  normally reserves as much decode time between chunks as the last chunk
+  took, at least 100 ms and at most 1 s. If pending input
   reaches 128 rows per remaining output token of the closest-to-finished
   decoder, the worker favors finishing one prompt and allows 400 ms between
   chunks or up to 4 s after a prompt completes. These B70 heuristics trade
