@@ -13,6 +13,7 @@
 #include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
+#include "xe_core/tp_prefill_overlap.hpp"
 #include "xefitq_v4_moe_dispatch.hpp"
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_moe_slab.hpp"
@@ -3523,6 +3524,10 @@ struct NemoChonkModel::Impl {
         }
     }
 
+    void launch_tp_barrier_peer(int rank) {
+        rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, rank);
+    }
+
     void tp2_allreduce_bf16(int M, int H, void* buf) {
         Dsv41EpPeer* peer = opt.ep_peer;
         const int rank = tp_rank();
@@ -3549,29 +3554,27 @@ struct NemoChonkModel::Impl {
                 if (use_i8_ar) {
                     const bool use_bcs_p2p = (tp_pack_local_dev != nullptr && rt->has_copy_engine() && !env_flag_on("XE_NC_NO_P2P_BCS_AR"));
                     if (use_bcs_p2p) {
-                        const size_t packed_bytes = ((((size_t)nr * (size_t)H) + 15ULL) & ~15ULL) + (size_t)nr * sizeof(float);
+                        const size_t packed_bytes = core::tp_int8_row_f32_slice_bytes(nr, H);
                         ze_event_handle_t ev4 = rt->copy_event(4);
                         ze_event_handle_t ev5 = rt->copy_event(5);
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, src, src, tp_pack_local_dev, nr, H, 0, 0);
-                        rt->ccs_barrier_signal(ev4);
-                        rt->bcs_wait(ev4);
-                        ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev4), "EventReset(bcs,ev4)");
-                        rt->copy_bcs(peer_slot, tp_pack_local_dev, packed_bytes, ev5, 0, nullptr);
-                        rt->ccs_wait(ev5);
-                        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev5), "EventReset(ccs,ev5)");
+                        core::tp_bcs_handoff_copy(*rt, ev4, peer_slot, tp_pack_local_dev, packed_bytes, ev5);
+                        core::tp_ccs_finish_bcs_and_barrier(*rt, ev5, [&] { launch_tp_barrier_peer(rank); });
                     } else if (tp_pack_local_dev != nullptr && env_flag_on("XE_NC_P2P_DMA_COPY")) {
-                        const size_t packed_bytes = ((((size_t)nr * (size_t)H) + 15ULL) & ~15ULL) + (size_t)nr * sizeof(float);
+                        const size_t packed_bytes = core::tp_int8_row_f32_slice_bytes(nr, H);
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, src, src, tp_pack_local_dev, nr, H, 0, 0);
                         rt->d2d(peer_slot, tp_pack_local_dev, packed_bytes);
+                        launch_tp_barrier_peer(rank);
+                        rt->barrier(); // Unconditional L1/L2 cache invalidate after peer P2P write to my_slot!
                     } else {
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, src, src, peer_slot, nr, H, 0, 0);
+                        launch_tp_barrier_peer(rank);
+                        rt->barrier(); // Unconditional L1/L2 cache invalidate after peer P2P write to my_slot!
                     }
-                    rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, rank);
-                    rt->barrier(); // Unconditional L1/L2 cache invalidate after peer P2P write to my_slot!
                     rt->launch(k_tp2_ar_unpack_add_i8, (uint32_t)nr, 1, 1, 256, 1, 1, src, my_slot, nr, H);
                 } else {
                     rt->d2d(peer_slot, src, bytes);
-                    rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, rank);
+                    launch_tp_barrier_peer(rank);
                     rt->barrier();
                     rt->launch(k_tp2_reduce_bf16, (uint32_t)((elems + 255) / 256), 1, 1, 256, 1, 1,
                                src, my_slot, (int64_t)elems, rank);
@@ -3610,23 +3613,22 @@ struct NemoChonkModel::Impl {
                 const uint32_t slot = ep & 1u;
                 void* peer_slot = static_cast<uint8_t*>(peer->rank_recv[other]) + (size_t)slot * tp_slot_bytes;
                 void* my_slot = static_cast<uint8_t*>(tp_recv_dev) + (size_t)slot * tp_slot_bytes;
+                bool bcs_used = false;
                 if (send_n > 0) {
                     const void* src_p = static_cast<const uint8_t*>(my_src) + off;
                     if (rt->has_copy_engine() && !env_flag_on("XE_NC_NO_P2P_BCS_AR")) {
-                        ze_event_handle_t ev4 = rt->copy_event(4);
-                        ze_event_handle_t ev5 = rt->copy_event(5);
-                        rt->ccs_barrier_signal(ev4);
-                        rt->bcs_wait(ev4);
-                        ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev4), "EventReset(bcs,ev4)");
-                        rt->copy_bcs(peer_slot, src_p, send_n, ev5, 0, nullptr);
-                        rt->ccs_wait(ev5);
-                        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev5), "EventReset(ccs,ev5)");
+                        core::tp_bcs_handoff_copy(*rt, rt->copy_event(4), peer_slot, src_p, send_n, rt->copy_event(5));
+                        bcs_used = true;
                     } else {
                         rt->d2d(peer_slot, src_p, send_n);
                     }
                 }
-                rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, rank);
-                rt->barrier(); // Unconditional L1/L2 cache invalidate after peer P2P write to my_slot!
+                if (bcs_used) {
+                    core::tp_ccs_finish_bcs_and_barrier(*rt, rt->copy_event(5), [&] { launch_tp_barrier_peer(rank); });
+                } else {
+                    launch_tp_barrier_peer(rank);
+                    rt->barrier(); // Unconditional L1/L2 cache invalidate after peer P2P write to my_slot!
+                }
                 if (recv_n > 0) {
                     rt->d2d(static_cast<uint8_t*>(peer_dst) + off, my_slot, recv_n);
                 }
@@ -6646,6 +6648,7 @@ struct NemoChonkModel::Impl {
                                         b.moe.resident && b.moe.local_E <= 512 && rt->has_copy_engine() &&
                                         tp_pack_local_dev != nullptr && M > kDsv41EpSmallMaxRows && M <= kTpArMaxRows &&
                                         (D % 16 == 0) && (cfg.expert_latent_dim % 4 == 0) &&
+                                        !env_flag_on("XE_NO_NC_TP_OVERLAP") &&
                                         !env_flag_on("XE_NC_NO_BCS_AR") && !env_flag_on("XE_NC_CPU_GROUP");
 
             // 2. Mixer (GDP or DSA)
@@ -6920,14 +6923,11 @@ struct NemoChonkModel::Impl {
                 const uint32_t sl1 = ep1 & 1u;
                 void* peer_sl1 = static_cast<uint8_t*>(peer->rank_recv[other]) + (size_t)sl1 * tp_slot_bytes;
                 void* my_sl1 = static_cast<uint8_t*>(tp_recv_dev) + (size_t)sl1 * tp_slot_bytes;
-                const size_t pack_d_b = ((((size_t)M * (size_t)D) + 15ULL) & ~15ULL) + (size_t)M * sizeof(float);
+                const size_t pack_d_b = core::tp_int8_row_f32_slice_bytes(M, D);
                 ze_event_handle_t ev4 = rt->copy_event(4);
                 ze_event_handle_t ev5 = rt->copy_event(5);
                 rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)M, 1, 1, 256, 1, 1, s_mixer_out, s_mixer_out, tp_pack_local_dev, M, D, 0, 0);
-                rt->ccs_barrier_signal(ev4);
-                rt->bcs_wait(ev4);
-                ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev4), "EventReset(bcs,ev4)");
-                rt->copy_bcs(peer_sl1, tp_pack_local_dev, pack_d_b, ev5, 0, nullptr);
+                core::tp_bcs_handoff_copy(*rt, ev4, peer_sl1, tp_pack_local_dev, pack_d_b, ev5);
 
                 // 3b. Run routed MoE on CCS (100% overlapped with mixer BCS P2P transfer!)
                 run_linear(moe.gate, s_sc_x, s_moe_logits, M, D, E, 0, true, sp.block_idx, "moe_router");
@@ -6977,10 +6977,7 @@ struct NemoChonkModel::Impl {
 
                 // 3c. Complete mixer TP2 AR (BCS transfer already done!) + FUSED AR-unpack + wide_write_read_rmsnorm -> s_x
                 static const bool skip_tp2_ar_bar = env_flag_on("XE_NC_SKIP_TP2_AR_BARRIERS");
-                rt->ccs_wait(ev5);
-                ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev5), "EventReset(ccs,ev5)");
-                rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, rk);
-                if (!skip_tp2_ar_bar) rt->barrier(); // Invalidate local L1/L2 cache after peer BCS DMA wrote my_sl1!
+                core::tp_ccs_finish_bcs_and_barrier(*rt, ev5, [&] { launch_tp_barrier_peer(rk); }, !skip_tp2_ar_bar);
                 rt->launch(k_wide_write_ar_i8_read, (uint32_t)M, 1, 1, 256, 1, 1,
                            s_streams, s_mixer_out, my_sl1,
                            b.attn_write_logit, b.attn_ret_logit,
@@ -6992,14 +6989,11 @@ struct NemoChonkModel::Impl {
                 const uint32_t sl2 = ep2 & 1u;
                 void* peer_sl2 = static_cast<uint8_t*>(peer->rank_recv[other]) + (size_t)sl2 * tp_slot_bytes;
                 void* my_sl2 = static_cast<uint8_t*>(tp_recv_dev) + (size_t)sl2 * tp_slot_bytes;
-                const size_t pack_l_b = ((((size_t)M * (size_t)L) + 15ULL) & ~15ULL) + (size_t)M * sizeof(float);
+                const size_t pack_l_b = core::tp_int8_row_f32_slice_bytes(M, L);
                 ze_event_handle_t ev6 = rt->copy_event(6);
                 ze_event_handle_t ev7 = rt->copy_event(7);
                 rt->launch(k_ep2_ar_pack_i8_p2p, (uint32_t)M, 1, 1, 256, 1, 1, s_moe_lat_f32, tp_pack_local_dev, M, L);
-                rt->ccs_barrier_signal(ev6);
-                rt->bcs_wait(ev6);
-                ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev6), "EventReset(bcs,ev6)");
-                rt->copy_bcs(peer_sl2, tp_pack_local_dev, pack_l_b, ev7, 0, nullptr);
+                core::tp_bcs_handoff_copy(*rt, ev6, peer_sl2, tp_pack_local_dev, pack_l_b, ev7);
 
                 run_linear(moe.shared_w1, s_x, s_shared_h, M, D, I_sh, 0, false, sp.block_idx, "moe_sh_w1");
                 const int64_t sh_tot = (int64_t)M * I_sh;
@@ -7008,10 +7002,7 @@ struct NemoChonkModel::Impl {
                            1.0f / cfg.squared_relu_tanh_clamp_scale);
                 run_linear(moe.shared_w2, s_shared_h, s_shared_out, M, I_sh, D, 0, false, sp.block_idx, "moe_sh_w2");
 
-                rt->ccs_wait(ev7);
-                ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev7), "EventReset(ccs,ev7)");
-                rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, rk);
-                if (!skip_tp2_ar_bar) rt->barrier(); // Invalidate local L1/L2 cache after peer BCS DMA wrote my_sl2!
+                core::tp_ccs_finish_bcs_and_barrier(*rt, ev7, [&] { launch_tp_barrier_peer(rk); }, !skip_tp2_ar_bar);
                 rt->launch(k_ep2_ar_unpack_rmsnorm_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                            s_moe_lat_f32, my_sl2, moe.latent_norm_w, s_moe_lat_bf16, M, L, cfg.norm_eps);
 
@@ -7080,10 +7071,7 @@ struct NemoChonkModel::Impl {
                         }
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)M0, 1, 1, 256, 1, 1,
                                    s_ffn_out, s_shared_out, tp_pack_local_dev, M, D, 0, 1);
-                        rt->ccs_barrier_signal(ev4);
-                        rt->bcs_wait(ev4);
-                        ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev4), "EventReset(bcs,ev4)");
-                        rt->copy_bcs(peer_sl3, tp_pack_local_dev, h0_b, nullptr, 0, nullptr);
+                        core::tp_bcs_handoff_copy(*rt, ev4, peer_sl3, tp_pack_local_dev, h0_b, nullptr);
                         // Half 1: overlaps 100% with Half 0 BCS P2P, then copies Half-1 chars + ALL M scales in one DMA!
                         void* lat1 = static_cast<uint8_t*>(lat_slice) + (size_t)M0 * (size_t)L * 2ULL;
                         void* ffn1 = static_cast<uint8_t*>(s_ffn_out) + (size_t)M0 * (size_t)D * 2ULL;
@@ -7103,31 +7091,24 @@ struct NemoChonkModel::Impl {
                         }
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)M1, 1, 1, 256, 1, 1,
                                    s_ffn_out, s_shared_out, tp_pack_local_dev, M, D, M0, 1);
-                        rt->ccs_barrier_signal(ev6);
-                        rt->bcs_wait(ev6);
-                        ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev6), "EventReset(bcs,ev6)");
-                        rt->copy_bcs(static_cast<uint8_t*>(peer_sl3) + h0_b,
-                                     static_cast<uint8_t*>(tp_pack_local_dev) + h0_b,
-                                     pack_d_b - h0_b, ev5, 0, nullptr);
-                        rt->ccs_wait(ev5);
-                        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev5), "EventReset(ccs,ev5)");
+                        core::tp_bcs_handoff_copy(*rt, ev6,
+                                                  static_cast<uint8_t*>(peer_sl3) + h0_b,
+                                                  static_cast<uint8_t*>(tp_pack_local_dev) + h0_b,
+                                                  pack_d_b - h0_b, ev5);
+                        core::tp_ccs_finish_bcs_and_barrier(*rt, ev5, [&] { launch_tp_barrier_peer(rk); }, !skip_tp2_ar_bar);
                     } else if (use_bcs_p2p) {
                         run_linear(moe.up_proj, lat_slice, s_ffn_out, M, L, D, 0, false, sp.block_idx, "moe_up");
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)M, 1, 1, 256, 1, 1,
                                    s_ffn_out, s_shared_out, tp_pack_local_dev, M, D, 0, 1);
-                        rt->ccs_barrier_signal(ev4);
-                        rt->bcs_wait(ev4);
-                        ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev4), "EventReset(bcs,ev4)");
-                        rt->copy_bcs(peer_sl3, tp_pack_local_dev, pack_d_b, ev5, 0, nullptr);
-                        rt->ccs_wait(ev5);
-                        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev5), "EventReset(ccs,ev5)");
+                        core::tp_bcs_handoff_copy(*rt, ev4, peer_sl3, tp_pack_local_dev, pack_d_b, ev5);
+                        core::tp_ccs_finish_bcs_and_barrier(*rt, ev5, [&] { launch_tp_barrier_peer(rk); }, !skip_tp2_ar_bar);
                     } else {
                         run_linear(moe.up_proj, lat_slice, s_ffn_out, M, L, D, 0, false, sp.block_idx, "moe_up");
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)M, 1, 1, 256, 1, 1,
                                    s_ffn_out, s_shared_out, peer_sl3, M, D, 0, 1);
+                        launch_tp_barrier_peer(rk);
+                        if (!skip_tp2_ar_bar) rt->barrier();
                     }
-                    rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, rk);
-                    if (!skip_tp2_ar_bar) rt->barrier();
                     if (bi + 1 < blocks.size()) {
                         auto& nb = blocks[bi + 1];
                         if (nb.spec.ffn == NemoChonkFfnKind::ShortcutMoe) {

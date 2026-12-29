@@ -17,6 +17,7 @@
 #include "prefill_precision.hpp"
 #include "safetensors.hpp"
 #include "xe_core/paged_kv_table.hpp"
+#include "xe_core/tp_prefill_overlap.hpp"
 #include "xefitq_v4_dispatch.hpp"
 #include "xefitq_v4_format.hpp"
 #include "xefitq_v4_loader.hpp"
@@ -2934,9 +2935,8 @@ struct MuseGlimmerModel::Impl {
         h_top64_vals      = static_cast<float*>(rt->alloc_host((size_t)head_cap * 64ULL * sizeof(float)));
     }
 
-    static size_t tp2_i8_g128_pack_bytes(int nr, int H) {
-        const size_t row_stride = ((size_t)H + (size_t)(H >> 7) * sizeof(uint16_t) + 63ULL) & ~63ULL;
-        return (size_t)nr * row_stride;
+    static size_t tp2_i8_g128_pack_bytes(int nr, int H) noexcept {
+        return core::tp_int8_g128_fp16_slice_bytes(nr, H);
     }
 
     void init_tp2_buffers() {
@@ -2957,9 +2957,8 @@ struct MuseGlimmerModel::Impl {
         // (e.g. 1000 rows -> 13,312,000 bytes) would otherwise leave the slot
         // tail unpadded. The fail-closed check in tp2_allreduce_inplace guards
         // any future format that outgrows the slot.
-        const size_t pack_b_g128 = tp2_i8_g128_pack_bytes(tp_max_rows, cfg.hidden_size) + 512ULL;
-        const size_t pack_b_full = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 15ULL) & ~15ULL) +
-                                    (size_t)tp_max_rows * sizeof(float);
+        const size_t pack_b_g128 = core::tp_int8_g128_fp16_slice_bytes(tp_max_rows, cfg.hidden_size) + 512ULL;
+        const size_t pack_b_full = core::tp_int8_row_f32_slice_bytes(tp_max_rows, cfg.hidden_size);
         const size_t pack_b_max = std::max(pack_b_full, pack_b_g128);
         tp_epoch_bytes = ((std::max(tp_slot_bytes, pack_b_max) + (64ULL << 10) - 1) & ~((64ULL << 10) - 1));
         void* recv_slab = rt->alloc_device_peer(2 * tp_epoch_bytes, 4096);
@@ -3026,6 +3025,10 @@ struct MuseGlimmerModel::Impl {
         opt.tp_peer->mark_linked(opt.tp_rank);
     }
 
+    void launch_tp_barrier_peer() {
+        rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
+    }
+
     void tp2_allreduce_inplace(void* local_dev, int M, int D) {
         if (opt.tp_size <= 1 || opt.tp_peer == nullptr) return;
         if (opt.tp_peer->p2p) {
@@ -3063,24 +3066,18 @@ struct MuseGlimmerModel::Impl {
                         ze_event_handle_t ev_done = rt->copy_event(4);
                         rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
                                    src, tp_pack_local_dev, nr, D);
-                        rt->ccs_barrier_signal(ev0);
-                        rt->bcs_wait(ev0);
-                        rt->bcs_reset_event(ev0);
-                        rt->copy_bcs(tp_peer_recv[slot], tp_pack_local_dev, pb, ev_done, 0, nullptr);
-                        rt->ccs_wait(ev_done);
-                        rt->ccs_reset_event(ev_done);
+                        core::tp_bcs_handoff_copy(*rt, ev0, tp_peer_recv[slot], tp_pack_local_dev, pb, ev_done);
+                        core::tp_ccs_finish_bcs_and_barrier(*rt, ev_done, [&] { launch_tp_barrier_peer(); });
                     } else {
                         rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
                                    src, tp_peer_recv[slot], nr, D);
+                        launch_tp_barrier_peer();
+                        rt->barrier();
                     }
-                    rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
-                               tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-                    rt->barrier();
                     rt->launch(k_tp2_ar_unpack_add_i8_g128, (uint32_t)nr, 1, 1, 256, 1, 1,
                                src, tp_recv_dev[slot], nr, D);
                 } else if (use_i8) {
-                    const size_t packed_bytes = ((((size_t)nr * (size_t)D) + 15ULL) & ~15ULL) +
-                                                (size_t)nr * sizeof(float);
+                    const size_t packed_bytes = core::tp_int8_row_f32_slice_bytes(nr, D);
                     // Fail-closed (contracts §3): the packed shard must fit the epoch slot.
                     if (packed_bytes > tp_epoch_bytes) {
                         throw std::runtime_error("Fail-closed: TP i8 pack exceeds epoch slot (" +
@@ -3088,15 +3085,13 @@ struct MuseGlimmerModel::Impl {
                     }
                     rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
                                src, tp_peer_recv[slot], nr, D);
-                    rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
-                               tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
+                    launch_tp_barrier_peer();
                     rt->barrier(); // L1/L2 invalidate after peer P2P write to tp_recv_dev[slot]!
                     rt->launch(k_tp2_ar_unpack_add_i8, (uint32_t)nr, 1, 1, 256, 1, 1,
                                src, tp_recv_dev[slot], nr, D);
                 } else {
                     rt->d2d(tp_peer_recv[slot], src, bytes);
-                    rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
-                               tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
+                    launch_tp_barrier_peer();
                     rt->barrier();
                     rt->launch(k_tp2_ar_add, ceil_div_u32(elems, 256), 1, 1, 256, 1, 1,
                                src, tp_recv_dev[slot], elems);
@@ -3141,18 +3136,13 @@ struct MuseGlimmerModel::Impl {
                 ze_event_handle_t ev0 = rt->copy_event(0);
                 ze_event_handle_t ev_done = rt->copy_event(4);
                 rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, s_ptr, tp_pack_local_dev, nr, D);
-                rt->ccs_barrier_signal(ev0);
-                rt->bcs_wait(ev0);
-                rt->bcs_reset_event(ev0);
-                rt->copy_bcs(tp_peer_recv[slot], tp_pack_local_dev, pb, ev_done, 0, nullptr);
-                rt->ccs_wait(ev_done);
-                rt->ccs_reset_event(ev_done);
+                core::tp_bcs_handoff_copy(*rt, ev0, tp_peer_recv[slot], tp_pack_local_dev, pb, ev_done);
+                core::tp_ccs_finish_bcs_and_barrier(*rt, ev_done, [&] { launch_tp_barrier_peer(); });
             } else {
                 rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, s_ptr, tp_peer_recv[slot], nr, D);
+                launch_tp_barrier_peer();
+                rt->barrier();
             }
-            rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
-                       tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-            rt->barrier();
             rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)nr, 1, 1, 256, 1, 1,
                        tp_recv_dev[slot], s_ptr, r_ptr, post_w, pre_w, n_ptr,
                        nr, D, post_eps, pre_eps);
@@ -3162,6 +3152,9 @@ struct MuseGlimmerModel::Impl {
 
     static int muse_tp_overlap_req_slices() {
         static const int req = []() -> int {
+            if (const char* no_ov = std::getenv("XE_NO_MUSE_TP_OVERLAP")) {
+                if (no_ov[0] == '1' && no_ov[1] == '\0') return -1; // explicit rollback
+            }
             const char* e = std::getenv("XE_MUSE_TP_OVERLAP");
             if (e == nullptr || e[0] == '\0' || (e[0] == '1' && e[1] == '\0')) return 0; // auto (S=4 on M>=1024)
             if (e[0] == '0' && e[1] == '\0') return -1; // disabled rollback
@@ -3199,8 +3192,8 @@ struct MuseGlimmerModel::Impl {
 
         const int sm = M / S;
         const size_t slice_bytes = use_i8
-            ? ((((size_t)sm * (size_t)D) + 15ULL) & ~15ULL) + (size_t)sm * sizeof(float)
-            : (size_t)sm * (size_t)D * sizeof(uint16_t);
+            ? core::tp_int8_row_f32_slice_bytes(sm, D)
+            : core::tp_bf16_wire_bytes((size_t)sm * (size_t)D);
         if (slice_bytes * (size_t)S > tp_slot_bytes) return 0;
 
         const uint64_t ep = ++tp_ar_seq;
@@ -3223,27 +3216,17 @@ struct MuseGlimmerModel::Impl {
                     ze_event_handle_t ev_c2b  = rt->copy_event((uint32_t)si);
                     ze_event_handle_t ev_done = (si + 1 == slices.size()) ? rt->copy_event(9) : nullptr;
                     void* peer_s = static_cast<uint8_t*>(tp_peer_recv[slot]) + off_s;
+                    const void* dma_src = src_s;
                     if (use_i8) {
                         void* pack_s = static_cast<uint8_t*>(tp_pack_local_dev) + off_s;
                         rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)cnt, 1, 1, 256, 1, 1, src_s, pack_s, cnt, D);
-                        rt->ccs_barrier_signal(ev_c2b);
-                        rt->bcs_wait(ev_c2b);
-                        ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_ov_c2b)");
-                        rt->copy_bcs(peer_s, pack_s, slice_bytes, ev_done, 0, nullptr);
-                    } else {
-                        rt->ccs_barrier_signal(ev_c2b);
-                        rt->bcs_wait(ev_c2b);
-                        ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_ov_c2b)");
-                        rt->copy_bcs(peer_s, src_s, slice_bytes, ev_done, 0, nullptr);
+                        dma_src = pack_s;
                     }
+                    core::tp_bcs_handoff_copy(*rt, ev_c2b, peer_s, dma_src, slice_bytes, ev_done);
                 });
         });
 
-        ze_event_handle_t ev_done = rt->copy_event(9);
-        rt->ccs_wait(ev_done);
-        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_done), "EventReset(mg_ov_done)");
-        rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-        rt->barrier(); // L1/L2 invalidate after peer P2P write to tp_recv_dev[slot]!
+        core::tp_ccs_finish_bcs_and_barrier(*rt, rt->copy_event(9), [&] { launch_tp_barrier_peer(); });
         if (use_i8) {
             if (post_w != nullptr && pre_w != nullptr && D <= 8192 &&
                 k_tp2_ar_unpack_add_i8_post_pre_norm != nullptr) {
@@ -3324,8 +3307,8 @@ struct MuseGlimmerModel::Impl {
 
         const int sm = M / S;
         const size_t slice_bytes = use_i8
-            ? ((((size_t)sm * (size_t)D) + 15ULL) & ~15ULL) + (size_t)sm * sizeof(float)
-            : (size_t)sm * (size_t)D * sizeof(uint16_t);
+            ? core::tp_int8_row_f32_slice_bytes(sm, D)
+            : core::tp_bf16_wire_bytes((size_t)sm * (size_t)D);
         if (slice_bytes * (size_t)S > tp_slot_bytes) return 0;
 
         const auto& xslot = xefitq->slots[(size_t)lin.xefitq_id];
@@ -3376,19 +3359,13 @@ struct MuseGlimmerModel::Impl {
             ze_event_handle_t ev_c2b  = rt->copy_event((uint32_t)si);
             ze_event_handle_t ev_done = (si + 1 == S) ? rt->copy_event(9) : nullptr;
             void* peer_s = static_cast<uint8_t*>(tp_peer_recv[slot]) + off_s;
+            const void* dma_src = out_s;
             if (use_i8) {
                 void* pack_s = static_cast<uint8_t*>(tp_pack_local_dev) + off_s;
                 rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)sm, 1, 1, 256, 1, 1, out_s, pack_s, sm, D);
-                rt->ccs_barrier_signal(ev_c2b);
-                rt->bcs_wait(ev_c2b);
-                ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_xe_ov_c2b)");
-                rt->copy_bcs(peer_s, pack_s, slice_bytes, ev_done, 0, nullptr);
-            } else {
-                rt->ccs_barrier_signal(ev_c2b);
-                rt->bcs_wait(ev_c2b);
-                ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev_c2b), "EventReset(mg_xe_ov_c2b)");
-                rt->copy_bcs(peer_s, out_s, slice_bytes, ev_done, 0, nullptr);
+                dma_src = pack_s;
             }
+            core::tp_bcs_handoff_copy(*rt, ev_c2b, peer_s, dma_src, slice_bytes, ev_done);
         };
 
         rt->ts_project(M, layer_idx, proj_name, [&] { return lin.weight_bytes; }, [&] {
@@ -3512,11 +3489,7 @@ struct MuseGlimmerModel::Impl {
             }
         });
 
-        ze_event_handle_t ev_done = rt->copy_event(9);
-        rt->ccs_wait(ev_done);
-        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_done), "EventReset(mg_xe_ov_done)");
-        rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-        rt->barrier(); // L1/L2 invalidate after peer P2P write to tp_recv_dev[slot]!
+        core::tp_ccs_finish_bcs_and_barrier(*rt, rt->copy_event(9), [&] { launch_tp_barrier_peer(); });
         if (use_i8) {
             if (post_w != nullptr && pre_w != nullptr && D <= 8192) {
                 const int64_t sb64 = (int64_t)slice_bytes;
@@ -3688,17 +3661,11 @@ struct MuseGlimmerModel::Impl {
                 void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + cur_off;
                 rt->launch(k_tp2_ar_pack_i8_g128_cols_p2p, (uint32_t)M, 1, 1, 128, 1, 1,
                            dpp.out, pack_dst, M, D, n_begin, n_cnt);
-                ze_event_handle_t ev_p = rt->copy_event((uint32_t)si);
-                rt->ccs_barrier_signal(ev_p);
-                rt->bcs_wait(ev_p);
-                rt->bcs_reset_event(ev_p);
-                rt->copy_bcs(peer_dst, pack_dst, sb, is_last ? ev_done : nullptr, 0, nullptr);
+                core::tp_bcs_handoff_copy(*rt, rt->copy_event((uint32_t)si), peer_dst, pack_dst, sb,
+                                          is_last ? ev_done : nullptr);
             }
 
-            rt->ccs_wait(ev_done);
-            rt->ccs_reset_event(ev_done);
-            rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-            rt->barrier(); // L1/L2 invalidate after peer BCS P2P DMA into tp_recv_dev[slot]!
+            core::tp_ccs_finish_bcs_and_barrier(*rt, ev_done, [&] { launch_tp_barrier_peer(); });
 
             if (fuse_actq_n == 4 && fuse_suhs != nullptr &&
                 k_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4 != nullptr) {
@@ -3734,48 +3701,39 @@ struct MuseGlimmerModel::Impl {
         auto pack_bytes_for = [&](int nr) -> size_t {
             return tp2_i8_g128_pack_bytes(nr, D);
         };
-        std::vector<Exl3DpRowSlice> slices;
+        core::TpSliceRec recs[8];
+        int n_slices = 0;
         size_t total_packed = 0;
-        for (int r0 = 0; r0 < M; r0 += slice_rows) {
-            const int nr = std::min(slice_rows, M - r0);
-            slices.push_back({r0, nr});
-            total_packed = ((total_packed + 63ULL) & ~63ULL) + pack_bytes_for(nr);
+        if (!core::tp_plan_uniform_slices(M, slice_rows, pack_bytes_for, recs, 8, n_slices, total_packed, 64u)) {
+            return false;
         }
         if (total_packed > tp_pack_local_bytes || total_packed > tp_slot_bytes) return false;
 
-        struct SliceRec { int r0; int nr; size_t byte_off; };
-        SliceRec recs[8];
-        int n_slices = 0;
+        std::vector<Exl3DpRowSlice> slices;
+        slices.reserve((size_t)n_slices);
+        for (int i = 0; i < n_slices; ++i) slices.push_back({recs[i].r0, recs[i].nr});
+
         const uint64_t ep = ++tp_ar_seq;
         const int slot = (int)(ep & 1ULL);
-        size_t cur_off = 0;
         ze_event_handle_t ev_done = rt->copy_event(15);
 
         exl3_dp_launch_part_sliced(
             *rt, exl3_dp, exl3_dp_scratch, dp, dpp, slices,
             [](int, int) { return false; },
             [&](size_t si, int r0, int nr) {
-                cur_off = (cur_off + 63ULL) & ~63ULL;
+                const size_t cur_off = recs[si].byte_off;
                 const size_t sb = pack_bytes_for(nr);
                 const bool is_last = (si + 1 == slices.size());
                 void* s_ptr    = static_cast<uint8_t*>(dpp.out) + (size_t)r0 * (size_t)D * sizeof(uint16_t);
                 void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + cur_off;
                 void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + cur_off;
                 rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, s_ptr, pack_dst, nr, D);
-                ze_event_handle_t ev_p = rt->copy_event((uint32_t)si);
-                rt->ccs_barrier_signal(ev_p);
-                rt->bcs_wait(ev_p);
-                rt->bcs_reset_event(ev_p);
-                rt->copy_bcs(peer_dst, pack_dst, sb, is_last ? ev_done : nullptr, 0, nullptr);
-                recs[n_slices++] = {r0, nr, cur_off};
-                cur_off += sb;
+                core::tp_bcs_handoff_copy(*rt, rt->copy_event((uint32_t)si), peer_dst, pack_dst, sb,
+                                          is_last ? ev_done : nullptr);
             }
         );
 
-        rt->ccs_wait(ev_done);
-        rt->ccs_reset_event(ev_done);
-        rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-        rt->barrier(); // L1/L2 invalidate after peer BCS P2P DMA into tp_recv_dev[slot]!
+        core::tp_ccs_finish_bcs_and_barrier(*rt, ev_done, [&] { launch_tp_barrier_peer(); });
 
         const bool do_actq2 = (fuse_actq_n == 2 && fuse_suhs != nullptr &&
                                k_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2 != nullptr);
@@ -3808,38 +3766,14 @@ struct MuseGlimmerModel::Impl {
         return true;
     }
 
-    struct Tp2SliceRec { int r0; int nr; size_t byte_off; };
+    using Tp2SliceRec = core::TpSliceRec;
 
-    // Geometric tapering slice planner for CCS/BCS P2P overlap:
-    // Keeps slices large (up to max_nr, 256-aligned for full XMX M-tiles & r64_h4 32-WG waves)
-    // and tapers >= 0.50x so early slices finish BCS well before the final slice finishes CCS,
-    // allowing 2-stage overlapped unpack_add to hide 100% of the final slice's BCS P2P DMA.
+    // Geometric tapering slice planner forwarded to cross-engine xe2::core::tp_plan_tapered_slices.
     static bool plan_tp2_tapered_slices(int M, int max_nr, int D, Tp2SliceRec* recs, int max_recs,
-                                        int& out_n_slices, size_t& out_total_packed, int min_tail = 512) {
-        out_n_slices = 0;
-        out_total_packed = 0;
-        int r0 = 0;
-        while (r0 < M) {
-            if (out_n_slices >= max_recs) return false;
-            const int left = M - r0;
-            int nr = left;
-            if (left > max_nr + 1536) {
-                nr = max_nr;
-            } else if (left > min_tail) {
-                int target = (left * 55 + 50) / 100;
-                int cap = (left * 67) / 100;
-                nr = ((target + 128) / 256) * 256;
-                if (nr > cap) nr = (cap / 256) * 256;
-                if (nr > max_nr) nr = max_nr;
-                if (nr < 256) nr = 256;
-                if (nr >= left) nr = 256;
-            }
-            const size_t pb = tp2_i8_g128_pack_bytes(nr, D);
-            recs[out_n_slices++] = {r0, nr, out_total_packed};
-            out_total_packed += pb;
-            r0 += nr;
-        }
-        return (out_n_slices >= 2 && out_n_slices <= max_recs);
+                                        int& out_n_slices, size_t& out_total_packed, int min_tail = 512) noexcept {
+        return core::tp_plan_tapered_slices(
+            M, max_nr, [D](int nr) noexcept { return core::tp_int8_g128_fp16_slice_bytes(nr, D); },
+            recs, max_recs, out_n_slices, out_total_packed, min_tail);
     }
 
     struct Tp2MlpStripPlan {
@@ -4133,99 +4067,12 @@ struct MuseGlimmerModel::Impl {
         const uint32_t gx = (uint32_t)((part.N + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
         const uint32_t attn_gy = (uint32_t)(hkv_local * (gqa_n / 4));
         const int kv_dim = hkv_local * cfg.head_dim;
-        bool contiguous_pack = true;
-        for (int i = 0; i < n_slices; ++i) {
-            if (recs[i].byte_off != pack_bytes_for(recs[i].r0)) { contiguous_pack = false; break; }
-        }
-        const int split_si = (contiguous_pack && n_slices >= 3) ? (n_slices - 3) : -1;
-        ze_event_handle_t ev_early = (split_si >= 0) ? rt->copy_event(14) : nullptr;
-        ze_event_handle_t ev_done = rt->copy_event(15);
-
-        for (int si = 0; si < n_slices; ++si) {
-            const int sr0 = recs[si].r0;
-            const int nr  = recs[si].nr;
-            const bool is_last = (si + 1 == n_slices);
-            const size_t q_off_b = (size_t)sr0 * (size_t)q_dim * sizeof(uint16_t);
-            void* q_ptr    = defer_q_and_gate ? d_q    : (static_cast<uint8_t*>(d_q) + q_off_b);
-            void* gate_ptr = defer_q_and_gate ? d_gate : (static_cast<uint8_t*>(d_gate) + q_off_b);
-            void* sub_ptr  = static_cast<uint8_t*>(d_sub_out) + (size_t)sr0 * (size_t)D * sizeof(uint16_t);
-            const uint32_t gy = (uint32_t)((nr + kExl3DpWgTileM - 1) / kExl3DpWgTileM);
-
-            // 0. Optional deferred q_proj + QK-norm/RoPE/KV-store for [sr0, sr0+nr) -> L2-hot d_q[0..nr)!
-            //    Causal mask only attends to positions <= sp_pos + sr0 + nr - 1, all written by slices 0..si!
-            if (defer_q_and_gate) {
-                rt->launch(exl3_dp.gemm_i8_row, q_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                           static_cast<uint8_t*>(gv0.a_i8) + (size_t)sr0 * (size_t)D,
-                           static_cast<float*>(gv0.sx) + sr0,
-                           static_cast<float*>(gv0.xhat) + sr0,
-                           q_strip, qpart_ptr->svh, d_q,
-                           nr, qpart_ptr->N, qpart_ptr->K, 0, q_dim, 0, 1);
-                const size_t kv_off_b = (size_t)sr0 * (size_t)kv_dim * sizeof(uint16_t);
-                if (cfg.head_dim == 128 && k_qk_norm_rope_kv_bf16_row_d128 != nullptr) {
-                    rt->launch(k_qk_norm_rope_kv_bf16_row_d128, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                               d_q, static_cast<uint8_t*>(d_k) + kv_off_b, static_cast<uint8_t*>(d_v) + kv_off_b,
-                               kc, vc, nr, hq_local, hkv_local, sp_pos + sr0, lw.ring_cap,
-                               lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
-                } else {
-                    rt->launch(k_qk_norm_rope_kv_bf16, (uint32_t)(hq_local + hkv_local), (uint32_t)nr, 1u, 64u, 1u, 1u,
-                               d_q, static_cast<uint8_t*>(d_k) + kv_off_b, static_cast<uint8_t*>(d_v) + kv_off_b,
-                               kc, vc, nr, hq_local, hkv_local, cfg.head_dim, sp_pos + sr0, lw.ring_cap,
-                               lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
-                }
-            }
-            // 1. Causal GQA prefill for [sr0, sr0+nr) -> d_attn_o[0..nr) (L2-hot!)
-            rt->launch(k_gqa_prefill_xmx_r64_h4_bc32,
-                       ceil_div_u32(nr, 64u), attn_gy, 1u, 512u, 1u, 1u,
-                       q_ptr, kc, vc, d_attn_o,
-                       nr, hq_local, hkv_local, sp_pos + sr0, lw.ring_cap, swa_win, attn_scale);
-            // 1b. Optional deferred gate_proj for [sr0, sr0+nr) -> d_gate[0..nr) (L2-hot for step 2 & extends CCS behind BCS!)
-            if (defer_q_and_gate) {
-                rt->launch(exl3_dp.gemm_i8_row, gate_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                           static_cast<uint8_t*>(gv1.a_i8) + (size_t)sr0 * (size_t)D,
-                           static_cast<float*>(gv1.sx) + sr0,
-                           static_cast<float*>(gv1.xhat) + sr0,
-                           gate_strip, gpart_ptr->svh, d_gate,
-                           nr, gpart_ptr->N, gpart_ptr->K, 0, q_dim, 0, 1);
-            }
-            // 2. Fused SigmoidGate + H128 + per-row INT8 act quant -> o_in.{a_i8, sx, xhat}[0..nr)
-            ze_kernel_handle_t k_gate_pre = k_attn_sigmoid_gate_had128_actq_row_256
-                                                ? k_attn_sigmoid_gate_had128_actq_row_256
-                                                : k_attn_sigmoid_gate_had128_actq_row;
-            rt->launch(k_gate_pre, (uint32_t)nr, 1u, 1u, 128u, 1u, 1u,
-                       d_attn_o, gate_ptr, part.suh, o_in.a_i8,
-                       o_in.sx, o_in.xhat, nr, q_dim);
-            // 3+4. o_proj XMX GEMM + bit-exact TP2 AR per-128-group INT8 pack (256-GRF to avoid 128<->256 flush),
-            //      then kick off asynchronous BCS P2P DMA while CCS runs slice si+1!
-            void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + recs[si].byte_off;
-            void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + recs[si].byte_off;
-            rt->launch(exl3_dp.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                       o_in.a_i8, o_in.sx, o_in.xhat,
-                       o_strip, part.svh, sub_ptr,
-                       nr, part.N, part.K, 0, D, 0, 1);
-            ze_kernel_handle_t k_pack_pre = k_tp2_ar_pack_i8_g128_p2p_256
-                                                ? k_tp2_ar_pack_i8_g128_p2p_256
-                                                : k_tp2_ar_pack_i8_g128_p2p;
-            rt->launch(k_pack_pre, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                       sub_ptr, pack_dst, nr, D);
-            ze_event_handle_t ev_p = rt->copy_event((uint32_t)si);
-            rt->ccs_barrier_signal(ev_p);
-            rt->bcs_wait(ev_p);
-            rt->bcs_reset_event(ev_p);
-            ze_event_handle_t ev_sig = is_last ? ev_done : ((si == split_si) ? ev_early : nullptr);
-            rt->copy_bcs(peer_dst, pack_dst, pack_bytes_for(nr), ev_sig, 0, nullptr);
-        }
-
         const bool do_actq2 = (mlp_gate_suh != nullptr && mlp_up_suh != nullptr &&
                                k_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2 != nullptr);
-        // Hide the final slice's BCS P2P DMA completely behind CCS by pre-decoding MLP strips into dead d_mlp_g & d_mlp_act!
-        if (predecode_mlp && do_actq2 && out_mlp_strips_predecoded != nullptr) {
-            *out_mlp_strips_predecoded = muse_tp2_try_predecode_mlp_strips(lw, layer_idx, M, D);
-        }
-
         const Exl3DpScratch v0 = exl3_dp_i8_view(0, M, D);
         const Exl3DpScratch v1 = exl3_dp_i8_view(1, M, D);
-        auto launch_attn_unpack = [&](int r_start, int r_count) {
-            void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + pack_bytes_for(r_start);
+        auto launch_attn_unpack = [&](int r_start, int r_count, size_t recv_off) {
+            void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + recv_off;
             const size_t row_off_b = (size_t)r_start * (size_t)D * sizeof(uint16_t);
             void* s_ptr = static_cast<uint8_t*>(d_sub_out) + row_off_b;
             void* r_ptr = static_cast<uint8_t*>(d_res)     + row_off_b;
@@ -4246,53 +4093,82 @@ struct MuseGlimmerModel::Impl {
             }
         };
 
-        if (split_si >= 0) {
-            const int early_rows = recs[split_si + 1].r0;
-            rt->ccs_wait(ev_early);
-            rt->ccs_reset_event(ev_early);
-            rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-            rt->barrier();
-            launch_attn_unpack(0, early_rows);
+        void* peer_recv_bases[1] = {tp_peer_recv[slot]};
+        core::TpBcsSliceOverlap<L0Runtime>(*rt, opt.tp_size).run(
+            M, recs, n_slices, tp_pack_local_dev, peer_recv_bases, pack_bytes_for,
+            [&](int /*si*/, const core::TpSliceRec& rec) {
+                const int sr0 = rec.r0;
+                const int nr  = rec.nr;
+                const size_t q_off_b = (size_t)sr0 * (size_t)q_dim * sizeof(uint16_t);
+                void* q_ptr    = defer_q_and_gate ? d_q    : (static_cast<uint8_t*>(d_q) + q_off_b);
+                void* gate_ptr = defer_q_and_gate ? d_gate : (static_cast<uint8_t*>(d_gate) + q_off_b);
+                void* sub_ptr  = static_cast<uint8_t*>(d_sub_out) + (size_t)sr0 * (size_t)D * sizeof(uint16_t);
+                const uint32_t gy = (uint32_t)((nr + kExl3DpWgTileM - 1) / kExl3DpWgTileM);
 
-            rt->ccs_wait(ev_done);
-            rt->ccs_reset_event(ev_done);
-            rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-            rt->barrier();
-            launch_attn_unpack(early_rows, M - early_rows);
-        } else {
-            rt->ccs_wait(ev_done);
-            rt->ccs_reset_event(ev_done);
-            rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-            rt->barrier(); // L1/L2 invalidate after peer BCS P2P DMA into tp_recv_dev[slot]!
-
-            if (contiguous_pack) {
-                launch_attn_unpack(0, M);
-            } else {
-                for (int i = 0; i < n_slices; ++i) {
-                    const int sr0 = recs[i].r0;
-                    const int nr  = recs[i].nr;
-                    void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + recs[i].byte_off;
-                    const size_t row_off_b = (size_t)sr0 * (size_t)D * sizeof(uint16_t);
-                    void* s_ptr = static_cast<uint8_t*>(d_sub_out) + row_off_b;
-                    void* r_ptr = static_cast<uint8_t*>(d_res)     + row_off_b;
-                    if (do_actq2) {
-                        const size_t a_off = (size_t)sr0 * (size_t)D;
-                        rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                                   my_sl, s_ptr, r_ptr, lw.post_attn_ln, lw.pre_ffn_ln,
-                                   mlp_gate_suh, mlp_up_suh,
-                                   static_cast<uint8_t*>(v0.a_i8) + a_off, static_cast<uint8_t*>(v1.a_i8) + a_off,
-                                   static_cast<float*>(v0.sx) + sr0, static_cast<float*>(v1.sx) + sr0,
-                                   static_cast<float*>(v0.xhat) + sr0, static_cast<float*>(v1.xhat) + sr0,
-                                   nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                // 0. Optional deferred q_proj + QK-norm/RoPE/KV-store for [sr0, sr0+nr) -> L2-hot d_q[0..nr)!
+                //    Causal mask only attends to positions <= sp_pos + sr0 + nr - 1, all written by slices 0..si!
+                if (defer_q_and_gate) {
+                    rt->launch(exl3_dp.gemm_i8_row, q_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                               static_cast<uint8_t*>(gv0.a_i8) + (size_t)sr0 * (size_t)D,
+                               static_cast<float*>(gv0.sx) + sr0,
+                               static_cast<float*>(gv0.xhat) + sr0,
+                               q_strip, qpart_ptr->svh, d_q,
+                               nr, qpart_ptr->N, qpart_ptr->K, 0, q_dim, 0, 1);
+                    const size_t kv_off_b = (size_t)sr0 * (size_t)kv_dim * sizeof(uint16_t);
+                    if (cfg.head_dim == 128 && k_qk_norm_rope_kv_bf16_row_d128 != nullptr) {
+                        rt->launch(k_qk_norm_rope_kv_bf16_row_d128, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
+                                   d_q, static_cast<uint8_t*>(d_k) + kv_off_b, static_cast<uint8_t*>(d_v) + kv_off_b,
+                                   kc, vc, nr, hq_local, hkv_local, sp_pos + sr0, lw.ring_cap,
+                                   lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
                     } else {
-                        void* n_ptr = static_cast<uint8_t*>(d_h) + row_off_b;
-                        rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                                   my_sl, s_ptr, r_ptr, lw.post_attn_ln, lw.pre_ffn_ln, n_ptr,
-                                   nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                        rt->launch(k_qk_norm_rope_kv_bf16, (uint32_t)(hq_local + hkv_local), (uint32_t)nr, 1u, 64u, 1u, 1u,
+                                   d_q, static_cast<uint8_t*>(d_k) + kv_off_b, static_cast<uint8_t*>(d_v) + kv_off_b,
+                                   kc, vc, nr, hq_local, hkv_local, cfg.head_dim, sp_pos + sr0, lw.ring_cap,
+                                   lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
                     }
                 }
-            }
-        }
+                // 1. Causal GQA prefill for [sr0, sr0+nr) -> d_attn_o[0..nr) (L2-hot!)
+                rt->launch(k_gqa_prefill_xmx_r64_h4_bc32,
+                           ceil_div_u32(nr, 64u), attn_gy, 1u, 512u, 1u, 1u,
+                           q_ptr, kc, vc, d_attn_o,
+                           nr, hq_local, hkv_local, sp_pos + sr0, lw.ring_cap, swa_win, attn_scale);
+                // 1b. Optional deferred gate_proj for [sr0, sr0+nr) -> d_gate[0..nr) (L2-hot for step 2 & extends CCS behind BCS!)
+                if (defer_q_and_gate) {
+                    rt->launch(exl3_dp.gemm_i8_row, gate_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                               static_cast<uint8_t*>(gv1.a_i8) + (size_t)sr0 * (size_t)D,
+                               static_cast<float*>(gv1.sx) + sr0,
+                               static_cast<float*>(gv1.xhat) + sr0,
+                               gate_strip, gpart_ptr->svh, d_gate,
+                               nr, gpart_ptr->N, gpart_ptr->K, 0, q_dim, 0, 1);
+                }
+                // 2. Fused SigmoidGate + H128 + per-row INT8 act quant -> o_in.{a_i8, sx, xhat}[0..nr)
+                ze_kernel_handle_t k_gate_pre = k_attn_sigmoid_gate_had128_actq_row_256
+                                                    ? k_attn_sigmoid_gate_had128_actq_row_256
+                                                    : k_attn_sigmoid_gate_had128_actq_row;
+                rt->launch(k_gate_pre, (uint32_t)nr, 1u, 1u, 128u, 1u, 1u,
+                           d_attn_o, gate_ptr, part.suh, o_in.a_i8,
+                           o_in.sx, o_in.xhat, nr, q_dim);
+                // 3+4. o_proj XMX GEMM + bit-exact TP2 AR per-128-group INT8 pack (256-GRF to avoid 128<->256 flush).
+                void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + rec.byte_off;
+                rt->launch(exl3_dp.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                           o_in.a_i8, o_in.sx, o_in.xhat,
+                           o_strip, part.svh, sub_ptr,
+                           nr, part.N, part.K, 0, D, 0, 1);
+                ze_kernel_handle_t k_pack_pre = k_tp2_ar_pack_i8_g128_p2p_256
+                                                    ? k_tp2_ar_pack_i8_g128_p2p_256
+                                                    : k_tp2_ar_pack_i8_g128_p2p;
+                rt->launch(k_pack_pre, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
+                           sub_ptr, pack_dst, nr, D);
+            },
+            [&] {
+                // Hide the final slice's BCS P2P DMA completely behind CCS by pre-decoding MLP strips into dead d_mlp_g & d_mlp_act!
+                if (predecode_mlp && do_actq2 && out_mlp_strips_predecoded != nullptr) {
+                    *out_mlp_strips_predecoded = muse_tp2_try_predecode_mlp_strips(lw, layer_idx, M, D);
+                }
+            },
+            [&] { launch_tp_barrier_peer(); },
+            [&](int r_start, int r_count) { launch_attn_unpack(r_start, r_count, pack_bytes_for(r_start)); },
+            [&](int /*si*/, const core::TpSliceRec& rec) { launch_attn_unpack(rec.r0, rec.nr, rec.byte_off); });
         if (do_actq2 && out_mlp_prepped) *out_mlp_prepped = true;
         return true;
     }
@@ -4355,72 +4231,14 @@ struct MuseGlimmerModel::Impl {
         const uint32_t down_gx = (uint32_t)((D + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
         const Exl3DpScratch iv0 = exl3_dp_i8_view(0, M, D);
         const Exl3DpScratch iv1 = exl3_dp_i8_view(1, M, D);
-        bool contiguous_pack = true;
-        for (int i = 0; i < n_slices; ++i) {
-            if (recs[i].byte_off != pack_bytes_for(recs[i].r0)) { contiguous_pack = false; break; }
-        }
-        const int split_si = (contiguous_pack && n_slices >= 3) ? (n_slices - 3) : -1;
-        ze_event_handle_t ev_early = (split_si >= 0) ? rt->copy_event(14) : nullptr;
-        ze_event_handle_t ev_done = rt->copy_event(15);
-
-        for (int si = 0; si < n_slices; ++si) {
-            const int sr0 = recs[si].r0;
-            const int nr  = recs[si].nr;
-            const bool is_last = (si + 1 == n_slices);
-            const uint32_t gy = (uint32_t)((nr + kExl3DpWgTileM - 1) / kExl3DpWgTileM);
-            const size_t in_a_off = (size_t)sr0 * (size_t)D;
-            void* sub_ptr = static_cast<uint8_t*>(d_sub_out) + (size_t)sr0 * (size_t)D * sizeof(uint16_t);
-
-            // 1. mlp_gate & mlp_up -> mp.g_slice / mp.u_slice
-            rt->launch(exl3_dp.gemm_i8_row, gu_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                       static_cast<uint8_t*>(iv0.a_i8) + in_a_off,
-                       static_cast<float*>(iv0.sx) + sr0,
-                       static_cast<float*>(iv0.xhat) + sr0,
-                       mp.gate_strip, gp.svh, mp.g_slice,
-                       nr, gp.N, gp.K, 0, inter_local, 0, 1);
-            rt->launch(exl3_dp.gemm_i8_row, gu_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                       static_cast<uint8_t*>(iv1.a_i8) + in_a_off,
-                       static_cast<float*>(iv1.sx) + sr0,
-                       static_cast<float*>(iv1.xhat) + sr0,
-                       mp.up_strip, up.svh, mp.u_slice,
-                       nr, up.N, up.K, 0, inter_local, 0, 1);
-            // 2. Fused register-only SiLU*Up + H128 + per-row INT8 ActQuant -> mp.silu_a_i8[0..nr)
-            rt->launch(exl3_dp.prep_silu_i8_row_128_reg, (uint32_t)nr, 1u, 1u, 512u, 1u, 1u,
-                       mp.g_slice, mp.u_slice, dp.suh, mp.silu_a_i8, silu_sx, silu_xhat, nr, inter_local);
-            // 3+4. Full-N mlp_down XMX GEMM + bit-exact TP2 AR per-128-group INT8 pack (256-GRF to avoid 128<->256 flush),
-            //      then kick off asynchronous BCS P2P DMA while CCS runs slice si+1!
-            void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + recs[si].byte_off;
-            void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + recs[si].byte_off;
-            rt->launch(exl3_dp.gemm_i8_row, down_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                       mp.silu_a_i8, silu_sx, silu_xhat,
-                       mp.down_strip, dp.svh, sub_ptr,
-                       nr, dp.N, dp.K, 0, D, 0, 1);
-            ze_kernel_handle_t k_pack_pre = k_tp2_ar_pack_i8_g128_p2p_256
-                                                ? k_tp2_ar_pack_i8_g128_p2p_256
-                                                : k_tp2_ar_pack_i8_g128_p2p;
-            rt->launch(k_pack_pre, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                       sub_ptr, pack_dst, nr, D);
-            ze_event_handle_t ev_p = rt->copy_event((uint32_t)si);
-            rt->ccs_barrier_signal(ev_p);
-            rt->bcs_wait(ev_p);
-            rt->bcs_reset_event(ev_p);
-            ze_event_handle_t ev_sig = is_last ? ev_done : ((si == split_si) ? ev_early : nullptr);
-            rt->copy_bcs(peer_dst, pack_dst, pack_bytes_for(nr), ev_sig, 0, nullptr);
-        }
-
         const bool do_actq4 = (next_input_ln != nullptr && qkvg_suhs != nullptr &&
                                k_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4 != nullptr);
-        // Hide the final slice's BCS P2P DMA behind CCS by pre-decoding next layer's gate/q/o strips into dead d_mlp_g!
-        if (do_actq4 && next_lw_for_attn_predecode != nullptr && out_next_attn_strips_predecoded != nullptr) {
-            *out_next_attn_strips_predecoded = muse_tp2_try_predecode_attn_strips(*next_lw_for_attn_predecode, M, next_q_dim, D);
-        }
-
         const Exl3DpScratch ov0 = exl3_dp_i8_view(0, M, D);
         const Exl3DpScratch ov1 = exl3_dp_i8_view(1, M, D);
         const Exl3DpScratch ov2 = exl3_dp_i8_view(2, M, D);
         const Exl3DpScratch ov3 = exl3_dp_i8_view(3, M, D);
-        auto launch_mlp_unpack = [&](int r_start, int r_count) {
-            void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + pack_bytes_for(r_start);
+        auto launch_mlp_unpack = [&](int r_start, int r_count, size_t recv_off) {
+            void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + recv_off;
             const size_t row_off_b = (size_t)r_start * (size_t)D * sizeof(uint16_t);
             void* s_ptr = static_cast<uint8_t*>(d_sub_out) + row_off_b;
             void* r_ptr = static_cast<uint8_t*>(d_res)     + row_off_b;
@@ -4447,59 +4265,53 @@ struct MuseGlimmerModel::Impl {
             }
         };
 
-        if (split_si >= 0) {
-            const int early_rows = recs[split_si + 1].r0;
-            rt->ccs_wait(ev_early);
-            rt->ccs_reset_event(ev_early);
-            rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-            rt->barrier();
-            launch_mlp_unpack(0, early_rows);
+        void* peer_recv_bases[1] = {tp_peer_recv[slot]};
+        core::TpBcsSliceOverlap<L0Runtime>(*rt, opt.tp_size).run(
+            M, recs, n_slices, tp_pack_local_dev, peer_recv_bases, pack_bytes_for,
+            [&](int /*si*/, const core::TpSliceRec& rec) {
+                const int sr0 = rec.r0;
+                const int nr  = rec.nr;
+                const uint32_t gy = (uint32_t)((nr + kExl3DpWgTileM - 1) / kExl3DpWgTileM);
+                const size_t in_a_off = (size_t)sr0 * (size_t)D;
+                void* sub_ptr = static_cast<uint8_t*>(d_sub_out) + (size_t)sr0 * (size_t)D * sizeof(uint16_t);
 
-            rt->ccs_wait(ev_done);
-            rt->ccs_reset_event(ev_done);
-            rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-            rt->barrier();
-            launch_mlp_unpack(early_rows, M - early_rows);
-        } else {
-            rt->ccs_wait(ev_done);
-            rt->ccs_reset_event(ev_done);
-            rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
-            rt->barrier(); // L1/L2 invalidate after peer BCS P2P DMA into tp_recv_dev[slot]!
-
-            if (contiguous_pack) {
-                launch_mlp_unpack(0, M);
-            } else {
-                for (int i = 0; i < n_slices; ++i) {
-                    const int sr0 = recs[i].r0;
-                    const int nr  = recs[i].nr;
-                    void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + recs[i].byte_off;
-                    const size_t row_off_b = (size_t)sr0 * (size_t)D * sizeof(uint16_t);
-                    void* s_ptr = static_cast<uint8_t*>(d_sub_out) + row_off_b;
-                    void* r_ptr = static_cast<uint8_t*>(d_res)     + row_off_b;
-                    if (do_actq4) {
-                        const size_t a_off = (size_t)sr0 * (size_t)D;
-                        rt->launch(k_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                                   my_sl, s_ptr, r_ptr, lw.post_ffn_ln, next_input_ln,
-                                   qkvg_suhs[0], qkvg_suhs[1], qkvg_suhs[2], qkvg_suhs[3],
-                                   static_cast<uint8_t*>(ov0.a_i8) + a_off, static_cast<uint8_t*>(ov1.a_i8) + a_off,
-                                   static_cast<uint8_t*>(ov2.a_i8) + a_off, static_cast<uint8_t*>(ov3.a_i8) + a_off,
-                                   static_cast<float*>(ov0.sx) + sr0, static_cast<float*>(ov1.sx) + sr0,
-                                   static_cast<float*>(ov2.sx) + sr0, static_cast<float*>(ov3.sx) + sr0,
-                                   static_cast<float*>(ov0.xhat) + sr0, static_cast<float*>(ov1.xhat) + sr0,
-                                   static_cast<float*>(ov2.xhat) + sr0, static_cast<float*>(ov3.xhat) + sr0,
-                                   nr, D, /*strip_cols=*/D, cfg.post_norm_eps, cfg.rms_norm_eps);
-                    } else if (next_input_ln != nullptr) {
-                        void* n_ptr = static_cast<uint8_t*>(d_h) + row_off_b;
-                        rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                                   my_sl, s_ptr, r_ptr, lw.post_ffn_ln, next_input_ln, n_ptr,
-                                   nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
-                    } else {
-                        rt->launch(k_tp2_ar_unpack_add_i8_g128, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                                   s_ptr, my_sl, nr, D);
-                    }
+                // 1. mlp_gate & mlp_up -> mp.g_slice / mp.u_slice
+                rt->launch(exl3_dp.gemm_i8_row, gu_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                           static_cast<uint8_t*>(iv0.a_i8) + in_a_off,
+                           static_cast<float*>(iv0.sx) + sr0,
+                           static_cast<float*>(iv0.xhat) + sr0,
+                           mp.gate_strip, gp.svh, mp.g_slice,
+                           nr, gp.N, gp.K, 0, inter_local, 0, 1);
+                rt->launch(exl3_dp.gemm_i8_row, gu_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                           static_cast<uint8_t*>(iv1.a_i8) + in_a_off,
+                           static_cast<float*>(iv1.sx) + sr0,
+                           static_cast<float*>(iv1.xhat) + sr0,
+                           mp.up_strip, up.svh, mp.u_slice,
+                           nr, up.N, up.K, 0, inter_local, 0, 1);
+                // 2. Fused register-only SiLU*Up + H128 + per-row INT8 ActQuant -> mp.silu_a_i8[0..nr)
+                rt->launch(exl3_dp.prep_silu_i8_row_128_reg, (uint32_t)nr, 1u, 1u, 512u, 1u, 1u,
+                           mp.g_slice, mp.u_slice, dp.suh, mp.silu_a_i8, silu_sx, silu_xhat, nr, inter_local);
+                // 3+4. Full-N mlp_down XMX GEMM + bit-exact TP2 AR per-128-group INT8 pack (256-GRF to avoid 128<->256 flush).
+                void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + rec.byte_off;
+                rt->launch(exl3_dp.gemm_i8_row, down_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                           mp.silu_a_i8, silu_sx, silu_xhat,
+                           mp.down_strip, dp.svh, sub_ptr,
+                           nr, dp.N, dp.K, 0, D, 0, 1);
+                ze_kernel_handle_t k_pack_pre = k_tp2_ar_pack_i8_g128_p2p_256
+                                                    ? k_tp2_ar_pack_i8_g128_p2p_256
+                                                    : k_tp2_ar_pack_i8_g128_p2p;
+                rt->launch(k_pack_pre, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
+                           sub_ptr, pack_dst, nr, D);
+            },
+            [&] {
+                // Hide the final slice's BCS P2P DMA behind CCS by pre-decoding next layer's gate/q/o strips into dead d_mlp_g!
+                if (do_actq4 && next_lw_for_attn_predecode != nullptr && out_next_attn_strips_predecoded != nullptr) {
+                    *out_next_attn_strips_predecoded = muse_tp2_try_predecode_attn_strips(*next_lw_for_attn_predecode, M, next_q_dim, D);
                 }
-            }
-        }
+            },
+            [&] { launch_tp_barrier_peer(); },
+            [&](int r_start, int r_count) { launch_mlp_unpack(r_start, r_count, pack_bytes_for(r_start)); },
+            [&](int /*si*/, const core::TpSliceRec& rec) { launch_mlp_unpack(rec.r0, rec.nr, rec.byte_off); });
         if (do_actq4 && out_qkvg_prepped) *out_qkvg_prepped = true;
         return true;
     }
