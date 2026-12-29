@@ -34,6 +34,8 @@ python3 tests/test_async_prefix_snapshot_protocol.py
 python3 tests/test_kernel_spill_gate.py
 python3 tests/test_install_pack_pin.py
 python3 tests/test_engine_parity_matrix.py
+python3 tests/test_ratchet.py
+python3 scripts/perf/scorecard.py --validate
 
 if [ "$FAST" -eq 1 ]; then
   echo ""

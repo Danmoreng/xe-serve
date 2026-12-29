@@ -7779,6 +7779,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     std::vector<uint8_t> draft_is_suffix((size_t)k_max, 0);
     std::vector<int> v_toks((size_t)k_max + 1), v_pos((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     const bool adaptive = df.adaptive_k();
+    const bool rate_k = df.rate_k() && use_gpu_topk && !io.thinking_budget && !use_chain;
     xe2::Qwen4AdaptiveK policy;
     // XE_ADAPTIVE_K_U=1: price verify rows at the request's expert locality (VerifyFeedback::unique_experts).
     static const bool adaptive_u = xe2::adaptive_k_u_enabled();
@@ -7901,20 +7902,28 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             suffix_first_toks  += k;
         } else {
             const bool need_conf = adaptive || use_chain || use_suffix;
+            const bool use_early_k = adaptive && !rate_k;
             int k1 = k_df_cap;
             if (prefetched_propose) {
                 if (!prefetched_eager) df.sync_propose();
-                const bool early_ok = adaptive && (prefetched_k == k_df_cap);
+                const bool early_ok = use_early_k && (prefetched_k == k_df_cap);
                 df.propose_finish(prefetched_k, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
                                   need_conf ? conf.data() : nullptr, /*record_finish=*/true,
                                   early_ok ? &policy : nullptr, early_ok ? &k1 : nullptr);
                 prefetched_propose = false;
-                if (adaptive && !early_ok) k1 = policy.choose(conf.data(), k_df_cap, cost);
+                if (adaptive && !early_ok) {
+                    const xe2::Qwen4DraftRanks prefix{q_ids.data(), q_probs.data(), draft_toks.data()};
+                    k1 = policy.choose(conf.data(), k_df_cap, cost, rate_k ? &prefix : nullptr);
+                }
             } else {
                 // Always the k_df_cap-draft graph; adaptive K then verifies a prefix of the drafts.
                 df.propose(cur_tok, pos, k_df_cap, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
                            need_conf ? conf.data() : nullptr,
-                           adaptive ? &policy : nullptr, adaptive ? &k1 : nullptr);
+                           use_early_k ? &policy : nullptr, use_early_k ? &k1 : nullptr);
+                if (adaptive && rate_k) {
+                    const xe2::Qwen4DraftRanks prefix{q_ids.data(), q_probs.data(), draft_toks.data()};
+                    k1 = policy.choose(conf.data(), k_df_cap, cost, &prefix);
+                }
             }
             for (int d = 0; d < k1; ++d) draft_is_suffix[(size_t)d] = 0;
             k = k1;
@@ -8111,6 +8120,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         // the next step's propose or suffix lookup is submitted below.
         double step_rho = 0.0;
         if (adaptive) {
+            if (rate_k && !used_suffix_first_step) policy.observe_rate(k, n_acc, cost);
             policy.observe(k, n_acc);
             // 0 unless XE_ADAPTIVE_K_U=1 and the step has telemetry: then cost.observe sees the sample at rho = 1.
             step_rho = policy.observe_experts(m_ver, feedback.unique_experts);

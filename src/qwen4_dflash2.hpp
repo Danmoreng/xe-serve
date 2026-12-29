@@ -414,6 +414,7 @@ public:
     bool xedraft_hints() const { return xe_hints_; }
     int xedraft_passes() const { return xe_passes_; }
     int max_draft() const { return q4_dflash2_effective_max_draft(cfg_.block_size, target_.max_decode_batch_); }
+    bool rate_k() const { return rate_k_; }
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     bool defer_ctx() const { return defer_ctx_; }
@@ -516,6 +517,7 @@ private:
     L0Runtime& l0_;                     // rank 0
     Q4DFlash2Config cfg_;
     bool is_xedraft_ = false;
+    float proposal_temp_scale_ = 1.0f;
     XeDraftConfig xedraft_cfg_;
     bool xe_hints_ = false;
     bool xe_host_copy_bonus_ = false; // v3+: apply copy_bonus in propose_finish() instead of open_k attention hints
@@ -557,6 +559,7 @@ private:
     int n_taps_ = 0;
     Head head_ = Head::Shadow;
     int head_v_ = 0;        // draft head rows over all drafter GPUs
+    int exl3_prefix_cols_ = 0; // 0 = full, otherwise whole 1024-logit top-16 chunks at the original stride
     int static_n_ = 0;      // CompactInt8: fixed rows over all drafter GPUs
     int ring_n_ = 0;        // CompactInt8: ring rows over all drafter GPUs (XE_DFLASH_COMPACT_RING, default 4096)
     std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
@@ -576,6 +579,7 @@ private:
     bool use_xmx_attn_ = true;  // XE_DFLASH_NO_XMX_ATTN=1: scalar q4df_block_attn_split_bf16 fallback
     bool use_graph_ = true;     // XE_DFLASH_NO_GRAPH=1: eager propose() / ingest_context() (same-session A/B)
     bool use_topk16_ = true;    // XE_DFLASH_TOPK64=1 (or selector_top_k > 16): qwen4_topk64_s1/s2
+    bool rate_k_ = false;
     bool adaptive_k_ = false;   // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     // propose lists then start with a barrier, which orders them after all earlier work on the replay queue.

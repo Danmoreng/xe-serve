@@ -130,7 +130,7 @@ Full tables, roofline proofs, and reproducible `hwmon` scripts: **[`docs/QUANTIZ
 | Look up every CLI flag, environment variable, and HTTP endpoint | [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) |
 | Check full benchmark tables, roofline/power receipts, and quality gates | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/QUANTIZATION-ROOFLINE.md`](docs/QUANTIZATION-ROOFLINE.md) · [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md) |
 | Map `src/` engines, kernels, and subsystem ownership | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
-| Check model-specific playbooks and known tuning recipes | [`skills/xe-serve-model-playbooks/SKILL.md`](skills/xe-serve-model-playbooks/SKILL.md) |
+| Check model-specific playbooks and known tuning recipes | [`docs/models/README.md`](docs/models/README.md) |
 | Verify format, parity, and release contracts | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
 | Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
 

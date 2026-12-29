@@ -14,7 +14,7 @@ python3 tools/xe_check_hf_quant.py <hf_repo_or_local_dir> [--vram-gb 32 --gpus 2
 ```
 
 Reads only `config.json`/`params.json`, `quantization_config.json`, and safetensors index headers:
-1. **Family:** `model_type` (or NemoChonk `params.json`) must match one of the 10 engines (incl. `muse_glimmer` / `muse_glimmer_text`); never trust repo titles.
+1. **Family:** `model_type` (or NemoChonk `params.json`) must match one of the 12 engines (incl. `muse_glimmer` / `muse_glimmer_text`); never trust repo titles.
 2. **EXL3 codebook:** `quant_method: exl3` + **`codebook: mul1`** only (`mcg` and `3inst` fail closed).
 3. **Tensors & bitrates:** matching `.trellis`, `.suh`, `.svh`, `.mul1` groups; routed experts in `{2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0}` bpw.
 4. **MTP / DSpark:** require **both** `mtp.*` tensors and `mtp_bits` (omit `--dspark` / `--mtp-k` when `mtp.*` is absent).
