@@ -171,6 +171,7 @@ public:
                            uint64_t* out_h2d_bytes = nullptr,
                            std::string* out_why = nullptr);
     int chunk_limit() const;
+    int settle_prefill_chunk(); // chunk_limit(), lowered once if its scratch does not fit (single GPU, one slot)
     int slot_pos(int slot) const;
     void reset_slot_kv(int slot);
 

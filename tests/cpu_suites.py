@@ -69,6 +69,7 @@ SUITES = [
     cpp("test_slot_step_batch_cpu", flags=PTHREAD),
     cpp("test_muse_swa_dma_cpu"),
     cpp("test_muse_tree_spec_cpu"),
+    cpp("test_muse_int4_defaults_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
