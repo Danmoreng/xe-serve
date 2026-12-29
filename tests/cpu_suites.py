@@ -365,6 +365,7 @@ SUITES = [
     cpp("test_dense_batch_v2_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_wait_elimination_all_engines_cpu", flags=PTHREAD),
     cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_sku_vram_and_dispatch_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table
@@ -387,6 +388,7 @@ SUITES = [
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
     py("test_exact_parity_harness_cpu"),  # universal 11-family byte-exact parity harness unit tests
+    py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy

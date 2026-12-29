@@ -38,22 +38,34 @@ Fastest way for humans and coding agents to find the exact doc or skill without 
 
 ---
 
-## 3. Coding Agent Skills Map (`skills/`)
+## 3. Coding Agent Skills & Reference Map
 
-Load **only** the skill(s) matching your current task:
+Active skills in `skills/` stay short and judgment-focused; deeper subsystem and per-model references live on demand under `docs/reference/` and `docs/models/` (see [`WORKFLOW-AND-SHIFT-LEFT.md`](WORKFLOW-AND-SHIFT-LEFT.md)).
+
+### Active Skills (`skills/`)
 
 | Task | Load Skill |
 |---|---|
-| **Orient in `src/` & `kernels/` or route a change** | `skills/xe-serve-architecture/SKILL.md` |
-| **Mandatory pre-edit / pre-release gates (0-spill, DMA, `ndiff = 0`, 19 static gates)** | `skills/xe-serve-contracts/SKILL.md` |
+| **Design tradeoffs, fail-closed defaults, strong types, dual-SKU rules** | `skills/design-principles/SKILL.md` |
+| **Priority order, roofline & linear multi-card scaling targets (`perf/goals.json`)** | `skills/project-goals/SKILL.md` |
+| **Falsifying micro-probes, AB/BA hardware profiling, blinded skill evals** | `skills/empirical-research/SKILL.md` |
+| **Mandatory pre-edit / pre-release gates (`XS-*`, 0-spill, DMA, `ndiff = 0`)** | `skills/xe-serve-contracts/SKILL.md` |
+| **Orient in `src/` & `kernels/` or map the 12 engine families** | `skills/xe-serve-architecture/SKILL.md` |
+| **Write, modify, or benchmark OpenCL C kernels (`kernels/*.cl`, Xe2/XMX)** | `skills/xe-serve-kernel-pr/SKILL.md` · `skills/xe-serve-xe2-xmx-playbooks/SKILL.md` |
+| **Add a new model architecture or checkpoint variant** | `skills/xe-serve-adding-a-model/SKILL.md` |
 | **Recommend GPU × RAM × model × launch flags** | `skills/xe-serve-rig-advisor/SKILL.md` |
 | **Inspect HF checkpoints before downloading (`mul1` vs `mcg`)** | `skills/xe-serve-quant-finder/SKILL.md` |
-| **Optimize or debug a specific model family** | `skills/xe-serve-model-playbooks/SKILL.md` → load **one** focused playbook (`qwen4/35b-a3b.md`, `qwen4/27b.md`, `meta/muse-glimmer-15.md`, `mistral/nemochonk.md`, `deepseek/v41-flash.md`, `glm/glm53-flash.md`, `gemma4/gemma4.md`, `nemotronh/cascade-3.md`, `lfm/lfm3.md`, `gpt-oss/gpt-oss.md`, `large-moe-shared.md`) |
-| **Add a new model architecture or checkpoint variant** | `skills/xe-serve-adding-a-model/SKILL.md` |
-| **Write, modify, or benchmark OpenCL C kernels (`kernels/*.cl`)** | `skills/xe-serve-kernel-pr/SKILL.md` · `skills/xe-serve-xe2-xmx-playbooks/SKILL.md` |
-| **Work on KV pools, KV quantization, or prefix caching** | `skills/xe-serve-kv-and-prefix-cache/SKILL.md` |
-| **Work on speculative drafters or verify loops** | `skills/xe-serve-speculative-decoding/SKILL.md` |
-| **Work on EXL3/XeBit/FP8/MXFP4 loaders or 3-tier MoE offload** | `skills/xe-serve-quantization-and-moe-offload/SKILL.md` |
-| **Work on `--tp 2`, `--pp auto`, `--ep 2`, or L0 graph replay** | `skills/xe-serve-multi-gpu-and-graphs/SKILL.md` |
-| **Work on HTTP APIs (OpenAI / Anthropic / Responses), tools, or schedulers** | `skills/xe-serve-serving-and-protocols/SKILL.md` |
-| **Create or review release charts & social cards** | `skills/xe-serve-release-visuals/SKILL.md` |
+
+### On-Demand Technical References (`docs/reference/` & `docs/models/`)
+
+| Subsystem / Topic | Reference |
+|---|---|
+| **Workflow, Shift Left gates, serialized queue & Perf Demon** | [`docs/WORKFLOW-AND-SHIFT-LEFT.md`](WORKFLOW-AND-SHIFT-LEFT.md) |
+| **Per-model playbooks & tuning recipes (11 families)** | [`docs/models/README.md`](models/README.md) |
+| **KV pools, KV quantization (`k8v4`/Manifold/Q4) & prefix cache** | [`docs/reference/kv-and-prefix-cache.md`](reference/kv-and-prefix-cache.md) |
+| **Multi-GPU (`--tp 2`, `--pp auto`, `--ep 2`) & L0 graph replay** | [`docs/reference/multi-gpu-and-graphs.md`](reference/multi-gpu-and-graphs.md) |
+| **EXL3/XeBit/FP8/MXFP4 loaders, 3-tier MoE offload & PLE** | [`docs/reference/quantization-and-moe-offload.md`](reference/quantization-and-moe-offload.md) |
+| **Speculative decoding (MTP, DFlash-2, Glimpse, DSpark, SoloSpec)** | [`docs/reference/speculative-decoding.md`](reference/speculative-decoding.md) |
+| **HTTP APIs (OpenAI / Anthropic / Responses), tools, grammar & PD** | [`docs/reference/serving-and-protocols.md`](reference/serving-and-protocols.md) |
+| **Release charts, social cards & demo visuals** | [`docs/reference/release-visuals.md`](reference/release-visuals.md) |
+| **Upstream Intel XPU/Xe2 optimization & kernel-doctor reference** | [`docs/reference/intel-xpu-inference-optimisation/SKILL.md`](reference/intel-xpu-inference-optimisation/SKILL.md) |

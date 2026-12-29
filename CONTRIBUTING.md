@@ -51,12 +51,13 @@ Before touching kernels, engines, or speculative decoding, load the matching rep
 
 | Area | Skill |
 |---|---|
+| Design principles, roofline goals (`perf/goals.json`), empirical research | [`skills/design-principles/SKILL.md`](skills/design-principles/SKILL.md) · [`skills/project-goals/SKILL.md`](skills/project-goals/SKILL.md) · [`skills/empirical-research/SKILL.md`](skills/empirical-research/SKILL.md) |
 | Rules, rule IDs (`XS-*`), ratchets, DMA/VMEM/RAII, long-context `ndiff = 0` | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
 | Repo map, 12 engines, closed dead ends | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
 | OpenCL `.cl` kernels, GRF/0-spill gates, AB/BA timing | [`skills/xe-serve-kernel-pr/SKILL.md`](skills/xe-serve-kernel-pr/SKILL.md) |
 | Xe2/XMX roofline playbooks, DPAS/SLM FlashDecoding, verified dead ends | [`skills/xe-serve-xe2-xmx-playbooks/SKILL.md`](skills/xe-serve-xe2-xmx-playbooks/SKILL.md) |
-| Upstream Intel XPU/Xe2 optimization & kernel-doctor reference | [`skills/intel-xpu-inference-optimisation/SKILL.md`](skills/intel-xpu-inference-optimisation/SKILL.md) |
-| Speculative decoding (MTP, DFlash-2, Glimpse, DSpark, suffix) | [`skills/xe-serve-speculative-decoding/SKILL.md`](skills/xe-serve-speculative-decoding/SKILL.md) |
+| Upstream Intel XPU/Xe2 optimization & kernel-doctor reference | [`docs/reference/intel-xpu-inference-optimisation/SKILL.md`](docs/reference/intel-xpu-inference-optimisation/SKILL.md) |
+| Speculative decoding (MTP, DFlash-2, Glimpse, DSpark, suffix) | [`docs/reference/speculative-decoding.md`](docs/reference/speculative-decoding.md) |
 | Adding a new model architecture or sidecar (Day-0 X-Ray gate) | [`skills/xe-serve-adding-a-model/SKILL.md`](skills/xe-serve-adding-a-model/SKILL.md) |
 
 Full router (KV/prefix cache, MoE offload, multi-GPU, serving, quant finder, rig advisor): [`AGENTS.md`](AGENTS.md) · Review tiers & blockers: [`REVIEW.md`](REVIEW.md).

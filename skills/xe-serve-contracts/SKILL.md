@@ -30,7 +30,7 @@ description: Load before editing src/, kernels/, CI, or releases — rule-ID con
 - Every dispatched kernel compiles with `0 B` spill on both `bmg_g21` and `bmg_g31` under the pinned release `ocloc` toolchain (`docker build --target kernels --build-arg BUILD_KERNELS=local`).
 - Every `.spv` declares zero `OpCapability Float64` (guard AOT-only `double` paths with `#ifndef XE2_PORTABLE_SPV`). `parse_stats()` fails closed on `.ze_info` schema drift.
 - Lean `_decode128` twins prune prefill-only kernels with `-D<MOD>_DECODE128_ONLY`; never narrow a filter to hide a spill.
-- Keep `install.sh` (`38` required + `16` optional = `54` modules, `114` required / `162` total files) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`). Keep runtime `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
+- Keep `install.sh` synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py` is the canonical source for module/file counts). Keep runtime `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
 
 ## `XS-PAR-01` & `XS-PAR-02` — Long-context lossless parity (`ndiff = 0`)
 

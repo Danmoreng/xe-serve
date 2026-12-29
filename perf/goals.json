@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "description": "Live numeric subsystem goals, roofline floors, scaling targets, and VRAM budgets for xe-serve.",
+  "stagnation_policy": {
+    "max_flat_runs": 3,
+    "min_meaningful_delta_pct": 1.0,
+    "action_on_stagnation": "Stop micro-tuning current path; re-run roofline breakdown and open an architectural hypothesis via skills/empirical-research/SKILL.md."
+  },
+  "global_invariants": {
+    "greedy_ndiff_max": 0,
+    "kernel_grf_spill_bytes_max": 0,
+    "skills_markdown_budget_kb": 95.0,
+    "min_achievable_roofline_pct": 70.0
+  },
+  "sku_vram_budgets_mb": {
+    "arc_pro_b70_32g": {
+      "device_id": "0xE220",
+      "total_mb": 32768,
+      "reserve_mb": 1024,
+      "max_strip_scratch_mb": 40
+    },
+    "arc_pro_b50_16g": {
+      "device_id": "0xE211",
+      "total_mb": 16384,
+      "reserve_mb": 1024,
+      "max_strip_scratch_mb": 12
+    },
+    "arc_b580_12g": {
+      "device_id": "0xE20B",
+      "total_mb": 12288,
+      "reserve_mb": 512,
+      "max_strip_scratch_mb": 12
+    }
+  },
+  "subsystems": [
+    {
+      "id": "qwen4_35b_exl3_b70_decode",
+      "family": "qwen4",
+      "hardware": "1x Arc Pro B70",
+      "metric": "decode_tok_s",
+      "unit": "tok/s",
+      "floor": 95.0,
+      "target": 120.0,
+      "roofline_ceiling": 145.0,
+      "max_vram_mb": 31200,
+      "priority_weight": 1.0,
+      "notes": "Single-card 1x B70 MoE decode with offload/prefix cache active."
+    },
+    {
+      "id": "qwen4_35b_exl3_b70_prefill",
+      "family": "qwen4",
+      "hardware": "1x Arc Pro B70",
+      "metric": "prefill_tok_s",
+      "unit": "tok/s",
+      "floor": 11000.0,
+      "target": 16000.0,
+      "roofline_ceiling": 22000.0,
+      "max_vram_mb": 31200,
+      "priority_weight": 1.5,
+      "notes": "Long-prompt prefill throughput; plateauing near 10k triggers RED roofline alarm."
+    },
+    {
+      "id": "qwen4_35b_tp2_scaling",
+      "family": "qwen4",
+      "hardware": "2x Arc Pro B70 (--tp 2)",
+      "metric": "tp2_speedup_ratio",
+      "unit": "x",
+      "floor": 1.55,
+      "target": 1.75,
+      "roofline_ceiling": 1.95,
+      "max_vram_mb": 31200,
+      "priority_weight": 1.6,
+      "notes": "2-card TP scaling efficiency vs 1x B70; <1.55x flags collective/sync overhead."
+    },
+    {
+      "id": "nemochonk_exl3_b70_decode",
+      "family": "nemochonk",
+      "hardware": "1x Arc Pro B70",
+      "metric": "decode_tok_s",
+      "unit": "tok/s",
+      "floor": 55.0,
+      "target": 72.0,
+      "roofline_ceiling": 90.0,
+      "max_vram_mb": 31200,
+      "priority_weight": 1.2,
+      "notes": "Replay-cache cardinality must stay <= 64 unique keys to avoid thrash."
+    },
+    {
+      "id": "qwen38_27b_exl3_b70_prefill",
+      "family": "qwen38",
+      "hardware": "1x Arc Pro B70",
+      "metric": "prefill_tok_s",
+      "unit": "tok/s",
+      "floor": 1800.0,
+      "target": 2400.0,
+      "roofline_ceiling": 3100.0,
+      "max_vram_mb": 31200,
+      "priority_weight": 1.0,
+      "notes": "Dense EXL3 L2-strip prefill path."
+    },
+    {
+      "id": "b580_12g_dense_vram_headroom",
+      "family": "b580_residency",
+      "hardware": "1x Arc B580 (12 GB)",
+      "metric": "decode_tok_s",
+      "unit": "tok/s",
+      "floor": 45.0,
+      "target": 60.0,
+      "roofline_ceiling": 78.0,
+      "max_vram_mb": 11500,
+      "priority_weight": 1.1,
+      "notes": "Strict 12 GB SKU residency ceiling to prevent silent OOM regressions."
+    }
+  ]
+}
