@@ -1098,6 +1098,7 @@ struct MuseXeFitqScratch {
     void* d_strip = nullptr;
     size_t strip_bytes = 0;
     int cap_rows = 0;
+    int a8_cap_rows = 0;
     int cap_k = 0;
 
     MuseXeFitqScratch() = default;
@@ -1114,7 +1115,7 @@ struct MuseXeFitqScratch {
         }
         d_strip = d_sx = d_a_i8 = d_a_f16 = nullptr;
         strip_bytes = sx_bytes = a_i8_bytes = a_f16_bytes = 0;
-        cap_rows = cap_k = 0;
+        cap_rows = a8_cap_rows = cap_k = 0;
         rt = nullptr;
     }
 
@@ -1122,13 +1123,18 @@ struct MuseXeFitqScratch {
         const int vram_row_cap = (r.total_vram_bytes_ > 0 && r.total_vram_bytes_ <= (16ULL << 30)) ? 1024
                                : (r.total_vram_bytes_ > 0 && r.total_vram_bytes_ < (24ULL << 30))  ? 2048
                                : 4096;
-        const int eff_rows = std::max(1, std::min(max_rows, vram_row_cap));
-        if (rt == &r && eff_rows <= cap_rows && max_k <= cap_k && d_a_f16 != nullptr) return;
+        const bool no_bigm_hoist = env_flag_on("XE_MUSE_NO_BIGM_ACTQ_HOIST");
+        const int a8_vram_cap = (!no_bigm_hoist && r.total_vram_bytes_ >= (24ULL << 30)) ? 8192 : vram_row_cap;
+        const int eff_rows    = std::max(1, std::min(max_rows, vram_row_cap));
+        const int eff_a8_rows = std::max(eff_rows, std::min(max_rows, a8_vram_cap));
+        if (rt == &r && eff_rows <= cap_rows && eff_a8_rows <= a8_cap_rows &&
+            max_k <= cap_k && d_a_f16 != nullptr) return;
         release();
         rt = &r;
         const size_t need_f16 = (size_t)eff_rows * (size_t)max_k * sizeof(uint16_t);
-        const size_t need_i8  = (size_t)eff_rows * (size_t)max_k;
-        const size_t need_sx  = (size_t)eff_rows * (size_t)(max_k / 16 + 1) * sizeof(float);
+        const size_t need_i8  = (size_t)eff_a8_rows * (size_t)max_k;
+        // 4 contiguous per-row scale vectors (for 4-way fused sandwich-norm + ActQ4).
+        const size_t need_sx  = std::max<size_t>(4ULL * (size_t)eff_a8_rows * sizeof(float), 4096ULL);
         const size_t strip_cap = (r.total_vram_bytes_ >= (24ULL << 30) && xe_cores >= 32)
             ? (size_t(40) << 20) : (size_t(20) << 20);
         const int strip_n = xefitq_v4_l2_strip_n_s8(std::max(128, max_n), std::max(256, max_k),
@@ -1143,6 +1149,7 @@ struct MuseXeFitqScratch {
             d_sx    = r.alloc_device(need_sx, 64);  sx_bytes    = need_sx;
             d_strip = r.alloc_device(need_strip, 64); strip_bytes = need_strip;
             cap_rows = eff_rows;
+            a8_cap_rows = eff_a8_rows;
             cap_k = max_k;
         } catch (...) {
             release();
@@ -1153,12 +1160,66 @@ struct MuseXeFitqScratch {
 
 struct MuseXeFitqState {
     bool is_v4p1 = false;
+    bool no_kroq_fusion = false; // XE_MUSE_NO_KROQ_FUSION=1 rolls back fused Muse KroQ ActQ epilogues
+    bool no_pair_triple = false; // XE_MUSE_NO_PAIR_TRIPLE=1 rolls back M=1 pair/triple decode fusion
     XeFitqV4EnvFlags env{};
     Exl3PrefillDtype policy = Exl3PrefillDtype::Auto;
     XeFitqV4Kernels kernels{};
     MuseXeFitqScratch scratch{};
     std::vector<MuseXeFitqSlot> slots;
     std::unordered_map<int, XeFitqV4LoraGpu> lora_gpu;
+
+    // Muse-specific fused KroQ prefill & M=1 pair/triple decode kernels (loaded from kernels.mod_{prefill,decode})
+    ze_kernel_handle_t k_attn_sigmoid_gate_actq = nullptr;
+    ze_kernel_handle_t k_post_pre_norm_actq2 = nullptr;
+    ze_kernel_handle_t k_post_pre_norm_actq4 = nullptr;
+    ze_kernel_handle_t k_tp2_unpack_post_pre_norm_actq2 = nullptr;
+    ze_kernel_handle_t k_tp2_unpack_post_pre_norm_actq4 = nullptr;
+    ze_kernel_handle_t k_pair_m1_k4 = nullptr;
+    ze_kernel_handle_t k_pair_m1_k3 = nullptr;
+    ze_kernel_handle_t k_triple_m1_k4 = nullptr;
+    ze_kernel_handle_t k_triple_m1_k3 = nullptr;
+    ze_kernel_handle_t k_quad_m1_k4 = nullptr;
+    ze_kernel_handle_t k_quad_m1_k3 = nullptr;
+    ze_kernel_handle_t k_pair_m1_s32_k4 = nullptr;
+    ze_kernel_handle_t k_pair_m1_s32_k3 = nullptr;
+    ze_kernel_handle_t k_triple_m1_s32_k4 = nullptr;
+    ze_kernel_handle_t k_triple_m1_s32_k3 = nullptr;
+    ze_kernel_handle_t k_quad_m1_s32_k4 = nullptr;
+    ze_kernel_handle_t k_quad_m1_s32_k3 = nullptr;
+    ze_kernel_handle_t k_quad_splitk_epi = nullptr;
+
+    void load_muse_kernels(L0Runtime& rt) {
+        no_kroq_fusion = env_flag_on("XE_MUSE_NO_KROQ_FUSION");
+        no_pair_triple = env_flag_on("XE_MUSE_NO_PAIR_TRIPLE");
+        if (kernels.mod_prefill != nullptr) {
+            k_attn_sigmoid_gate_actq = rt.try_get_kernel(
+                kernels.mod_prefill, "xefitq_v4_prefill_attn_sigmoid_gate_had128_actq_s8");
+            k_post_pre_norm_actq2 = rt.try_get_kernel(
+                kernels.mod_prefill, "xefitq_v4_prefill_post_add_pre_norm_actq2_s8");
+            k_post_pre_norm_actq4 = rt.try_get_kernel(
+                kernels.mod_prefill, "xefitq_v4_prefill_post_add_pre_norm_actq4_s8");
+            k_tp2_unpack_post_pre_norm_actq2 = rt.try_get_kernel(
+                kernels.mod_prefill, "xefitq_v4_prefill_tp2_unpack_add_i8_post_pre_norm_actq2_s8");
+            k_tp2_unpack_post_pre_norm_actq4 = rt.try_get_kernel(
+                kernels.mod_prefill, "xefitq_v4_prefill_tp2_unpack_add_i8_post_pre_norm_actq4_s8");
+        }
+        if (kernels.mod_decode != nullptr) {
+            k_pair_m1_k4       = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
+            k_pair_m1_k3       = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
+            k_triple_m1_k4     = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
+            k_triple_m1_k3     = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
+            k_quad_m1_k4       = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_k4");
+            k_quad_m1_k3       = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_k3");
+            k_pair_m1_s32_k4   = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_s32_k4");
+            k_pair_m1_s32_k3   = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_s32_k3");
+            k_triple_m1_s32_k4 = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_s32_k4");
+            k_triple_m1_s32_k3 = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_s32_k3");
+            k_quad_m1_s32_k4   = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_s32_k4");
+            k_quad_m1_s32_k3   = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_s32_k3");
+            k_quad_splitk_epi  = rt.try_get_kernel(kernels.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
+        }
+    }
 
     int add_slot(MuseXeFitqSlot&& s) {
         const int id = static_cast<int>(slots.size());
@@ -1175,10 +1236,346 @@ struct MuseXeFitqState {
         }
     }
 
-    // TODO(Wave 6): xefitq_v4_triple_dec_qkv in kernels/xefitq_v4_decode.cl only supports
-    // K=4.0 (state_bits==16, n16==64) without H_128_out and shares one pre-rotated input.
-    // Enabling this for general Muse-30B checkpoints requires H_128_out / generic-K kernel
-    // variants plus matching suh/h_in equality tracking (as in Lfm3Engine).
+    static bool m1_part_fuse_ok(const XeFitqV4Linear& w) noexcept {
+        return w.valid() && w.scales_folded_into_svh && w.hdr.state_bits == 16u &&
+               (w.hdr.n16 == 64u || w.hdr.n16 == 48u) &&
+               (w.hdr.n_pad & 127u) == 0u && (w.hdr.k_pad & 127u) == 0u &&
+               w.hdr.n_out == w.hdr.n_pad;
+    }
+
+    static int h_in_mode_int(const XeFitqV4Linear& w) noexcept {
+        return (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+    }
+
+    static int h_out_mode_int(const XeFitqV4Linear& w) noexcept {
+        return (w.h_out == XeFitqV4HMode::H16) ? 1 : (w.h_out == XeFitqV4HMode::H128 ? 2 : 0);
+    }
+
+    static float* m1_partial_slice(void* base, size_t cap, size_t& off,
+                                   int n_pad, int k_splits) noexcept {
+        if (k_splits <= 1) return nullptr;
+        const size_t need = (size_t)n_pad * (size_t)k_splits * sizeof(float);
+        if (base == nullptr || off + need > cap) {
+            return reinterpret_cast<float*>(static_cast<uintptr_t>(1));
+        }
+        float* p = reinterpret_cast<float*>(static_cast<char*>(base) + off);
+        off += need;
+        return p;
+    }
+
+    static float* m1_xrot_slice(void* base, size_t cap, size_t off,
+                                int k_dim, int n_mats) noexcept {
+        const size_t aligned_off = (off + 255u) & ~static_cast<size_t>(255u);
+        const size_t need = static_cast<size_t>(n_mats) * static_cast<size_t>(k_dim) * sizeof(float);
+        if (base == nullptr || aligned_off + need > cap) return nullptr;
+        return reinterpret_cast<float*>(static_cast<char*>(base) + aligned_off);
+    }
+
+    static bool m1_partial_ok(const float* p) noexcept {
+        return p != reinterpret_cast<float*>(static_cast<uintptr_t>(1));
+    }
+
+    bool can_pair_m1(int a_id, int b_id) const noexcept {
+        if (env.no_fuse || no_pair_triple || !kernels.loaded || a_id < 0 || b_id < 0) return false;
+        const auto& a = slots[(size_t)a_id].w;
+        const auto& b = slots[(size_t)b_id].w;
+        if (!m1_part_fuse_ok(a) || !m1_part_fuse_ok(b)) return false;
+        if (a.hdr.n16 != b.hdr.n16 || a.hdr.k_pad != b.hdr.k_pad ||
+            a.h_in != b.h_in || a.h_out != b.h_out) return false;
+        ze_kernel_handle_t pk = (a.hdr.n16 == 64u) ? k_pair_m1_k4 : k_pair_m1_k3;
+        ze_kernel_handle_t pk_s32 = (a.hdr.n16 == 64u) ? k_pair_m1_s32_k4 : k_pair_m1_s32_k3;
+        return pk != nullptr || (pk_s32 != nullptr && kernels.k_rot_x_m1 != nullptr);
+    }
+
+    bool try_launch_pair_m1(L0Runtime& rt, int a_id, int b_id,
+                            const void* x_bf16, void* out_a, void* out_b) const {
+        if (!can_pair_m1(a_id, b_id)) return false;
+        const auto& a = slots[(size_t)a_id].w;
+        const auto& b = slots[(size_t)b_id].w;
+        ze_kernel_handle_t pk = (a.hdr.n16 == 64u) ? k_pair_m1_k4 : k_pair_m1_k3;
+        ze_kernel_handle_t pk_s32 = (a.hdr.n16 == 64u) ? k_pair_m1_s32_k4 : k_pair_m1_s32_k3;
+        int use_suh_a = 0, use_suh_b = 0;
+        const void* suh_a = xefitq_v4_suh_ptr(a, use_suh_a);
+        const void* suh_b = xefitq_v4_suh_ptr(b, use_suh_b);
+        const int ks_a = xefitq_v4_choose_m1_ksplits(kernels, a, (int)a.hdr.n_pad, (int)a.hdr.k_pad,
+                                                     scratch.d_strip, scratch.strip_bytes);
+        const int ks_b = xefitq_v4_choose_m1_ksplits(kernels, b, (int)b.hdr.n_pad, (int)b.hdr.k_pad,
+                                                     scratch.d_strip, scratch.strip_bytes);
+        size_t poff = 0;
+        float* partial_a = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)a.hdr.n_pad, ks_a);
+        float* partial_b = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)b.hdr.n_pad, ks_b);
+        if (!m1_partial_ok(partial_a) || !m1_partial_ok(partial_b)) return false;
+        if ((ks_a > 1 || ks_b > 1) && kernels.k_splitk_epilogue == nullptr) return false;
+        const uint32_t gx = (a.hdr.n_pad + b.hdr.n_pad) >> 7;
+        const uint32_t gy = (uint32_t)std::max(ks_a, ks_b);
+        bool launched_s32 = false;
+        if (xefitq_v4_s32_m1_enabled() && pk_s32 != nullptr && kernels.k_rot_x_m1 != nullptr &&
+            (a.hdr.n_pad + b.hdr.n_pad) >= 4096u) {
+            const bool same_suh = (use_suh_a == use_suh_b) && (use_suh_a == 0 || suh_a == suh_b);
+            const int n_mats = same_suh ? 1 : 2;
+            const int xr_stride = same_suh ? 0 : (int)a.hdr.k_pad;
+            if (float* xrot = m1_xrot_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)a.hdr.k_pad, n_mats)) {
+                xefitq_v4_launch_rot_x_m1(rt, kernels, x_bf16, suh_a, suh_b, suh_a, suh_a,
+                                          xrot, (int)a.hdr.k_pad, n_mats,
+                                          use_suh_a, use_suh_b, use_suh_a, use_suh_a, h_in_mode_int(a));
+                rt.launch(pk_s32, gx, gy, 1u, 1024u, 1u, 1u,
+                          a.d_payload, b.d_payload, xrot,
+                          a.d_svh_f16, b.d_svh_f16, out_a, out_b, partial_a, partial_b,
+                          (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                          (int)a.hdr.k_pad, h_out_mode_int(a), ks_a, ks_b, xr_stride);
+                launched_s32 = true;
+            }
+        }
+        if (!launched_s32) {
+            if (pk == nullptr) return false;
+            rt.launch(pk, gx, gy, 1u, 512u, 1u, 1u,
+                      a.d_payload, b.d_payload, x_bf16, suh_a, suh_b,
+                      a.d_svh_f16, b.d_svh_f16, out_a, out_b, partial_a, partial_b,
+                      (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                      (int)a.hdr.k_pad, use_suh_a, use_suh_b,
+                      h_in_mode_int(a), h_out_mode_int(a), ks_a, ks_b);
+        }
+        if (ks_a > 1) {
+            rt.launch(kernels.k_splitk_epilogue, (a.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                      partial_a, a.d_svh_f16, out_a, (int)a.hdr.n_pad, (int)a.hdr.n_out, ks_a, h_out_mode_int(a));
+        }
+        if (ks_b > 1) {
+            rt.launch(kernels.k_splitk_epilogue, (b.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                      partial_b, b.d_svh_f16, out_b, (int)b.hdr.n_pad, (int)b.hdr.n_out, ks_b, h_out_mode_int(b));
+        }
+        return true;
+    }
+
+    bool can_triple_m1(int a_id, int b_id, int c_id) const noexcept {
+        if (env.no_fuse || no_pair_triple || !kernels.loaded || a_id < 0 || b_id < 0 || c_id < 0) return false;
+        const auto& a = slots[(size_t)a_id].w;
+        const auto& b = slots[(size_t)b_id].w;
+        const auto& c = slots[(size_t)c_id].w;
+        if (!m1_part_fuse_ok(a) || !m1_part_fuse_ok(b) || !m1_part_fuse_ok(c)) return false;
+        if (a.hdr.n16 != b.hdr.n16 || a.hdr.n16 != c.hdr.n16 ||
+            a.hdr.k_pad != b.hdr.k_pad || a.hdr.k_pad != c.hdr.k_pad ||
+            a.h_in != b.h_in || a.h_in != c.h_in ||
+            a.h_out != b.h_out || a.h_out != c.h_out) return false;
+        ze_kernel_handle_t tk = (a.hdr.n16 == 64u) ? k_triple_m1_k4 : k_triple_m1_k3;
+        ze_kernel_handle_t tk_s32 = (a.hdr.n16 == 64u) ? k_triple_m1_s32_k4 : k_triple_m1_s32_k3;
+        return tk != nullptr || (tk_s32 != nullptr && kernels.k_rot_x_m1 != nullptr);
+    }
+
+    bool try_launch_triple_m1(L0Runtime& rt, int a_id, int b_id, int c_id,
+                              const void* x_bf16, void* out_a, void* out_b, void* out_c) const {
+        if (!can_triple_m1(a_id, b_id, c_id)) return false;
+        const auto& a = slots[(size_t)a_id].w;
+        const auto& b = slots[(size_t)b_id].w;
+        const auto& c = slots[(size_t)c_id].w;
+        ze_kernel_handle_t tk = (a.hdr.n16 == 64u) ? k_triple_m1_k4 : k_triple_m1_k3;
+        ze_kernel_handle_t tk_s32 = (a.hdr.n16 == 64u) ? k_triple_m1_s32_k4 : k_triple_m1_s32_k3;
+        int use_suh_a = 0, use_suh_b = 0, use_suh_c = 0;
+        const void* suh_a = xefitq_v4_suh_ptr(a, use_suh_a);
+        const void* suh_b = xefitq_v4_suh_ptr(b, use_suh_b);
+        const void* suh_c = xefitq_v4_suh_ptr(c, use_suh_c);
+        const int ks_a = xefitq_v4_choose_m1_ksplits(kernels, a, (int)a.hdr.n_pad, (int)a.hdr.k_pad,
+                                                     scratch.d_strip, scratch.strip_bytes);
+        const int ks_b = xefitq_v4_choose_m1_ksplits(kernels, b, (int)b.hdr.n_pad, (int)b.hdr.k_pad,
+                                                     scratch.d_strip, scratch.strip_bytes);
+        const int ks_c = xefitq_v4_choose_m1_ksplits(kernels, c, (int)c.hdr.n_pad, (int)c.hdr.k_pad,
+                                                     scratch.d_strip, scratch.strip_bytes);
+        size_t poff = 0;
+        float* partial_a = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)a.hdr.n_pad, ks_a);
+        float* partial_b = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)b.hdr.n_pad, ks_b);
+        float* partial_c = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)c.hdr.n_pad, ks_c);
+        if (!m1_partial_ok(partial_a) || !m1_partial_ok(partial_b) || !m1_partial_ok(partial_c)) return false;
+        if ((ks_a > 1 || ks_b > 1 || ks_c > 1) && kernels.k_splitk_epilogue == nullptr) return false;
+        const uint32_t gx = (a.hdr.n_pad + b.hdr.n_pad + c.hdr.n_pad) >> 7;
+        const uint32_t gy = (uint32_t)std::max(ks_a, std::max(ks_b, ks_c));
+        bool launched_s32 = false;
+        if (xefitq_v4_s32_m1_enabled() && tk_s32 != nullptr && kernels.k_rot_x_m1 != nullptr) {
+            const bool same_suh = (use_suh_a == use_suh_b && use_suh_a == use_suh_c) &&
+                                  (use_suh_a == 0 || (suh_a == suh_b && suh_a == suh_c));
+            const int n_mats = same_suh ? 1 : 3;
+            const int xr_stride = same_suh ? 0 : (int)a.hdr.k_pad;
+            if (float* xrot = m1_xrot_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)a.hdr.k_pad, n_mats)) {
+                xefitq_v4_launch_rot_x_m1(rt, kernels, x_bf16, suh_a, suh_b, suh_c, suh_a,
+                                          xrot, (int)a.hdr.k_pad, n_mats,
+                                          use_suh_a, use_suh_b, use_suh_c, use_suh_a, h_in_mode_int(a));
+                rt.launch(tk_s32, gx, gy, 1u, 1024u, 1u, 1u,
+                          a.d_payload, b.d_payload, c.d_payload, xrot,
+                          a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, out_a, out_b, out_c,
+                          partial_a, partial_b, partial_c,
+                          (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                          (int)c.hdr.n_pad, (int)c.hdr.n_out, (int)a.hdr.k_pad,
+                          h_out_mode_int(a), ks_a, ks_b, ks_c, xr_stride);
+                launched_s32 = true;
+            }
+        }
+        if (!launched_s32) {
+            if (tk == nullptr) return false;
+            rt.launch(tk, gx, gy, 1u, 512u, 1u, 1u,
+                      a.d_payload, b.d_payload, c.d_payload, x_bf16, suh_a, suh_b, suh_c,
+                      a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, out_a, out_b, out_c,
+                      partial_a, partial_b, partial_c,
+                      (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                      (int)c.hdr.n_pad, (int)c.hdr.n_out, (int)a.hdr.k_pad,
+                      use_suh_a, use_suh_b, use_suh_c,
+                      h_in_mode_int(a), h_out_mode_int(a), ks_a, ks_b, ks_c);
+        }
+        if (ks_a > 1) {
+            rt.launch(kernels.k_splitk_epilogue, (a.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                      partial_a, a.d_svh_f16, out_a, (int)a.hdr.n_pad, (int)a.hdr.n_out, ks_a, h_out_mode_int(a));
+        }
+        if (ks_b > 1) {
+            rt.launch(kernels.k_splitk_epilogue, (b.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                      partial_b, b.d_svh_f16, out_b, (int)b.hdr.n_pad, (int)b.hdr.n_out, ks_b, h_out_mode_int(b));
+        }
+        if (ks_c > 1) {
+            rt.launch(kernels.k_splitk_epilogue, (c.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                      partial_c, c.d_svh_f16, out_c, (int)c.hdr.n_pad, (int)c.hdr.n_out, ks_c, h_out_mode_int(c));
+        }
+        return true;
+    }
+
+    bool can_quad_m1(int a_id, int b_id, int c_id, int d_id) const noexcept {
+        if (env.no_fuse || no_pair_triple || !kernels.loaded ||
+            a_id < 0 || b_id < 0 || c_id < 0 || d_id < 0) return false;
+        const auto& a = slots[(size_t)a_id].w;
+        const auto& b = slots[(size_t)b_id].w;
+        const auto& c = slots[(size_t)c_id].w;
+        const auto& d = slots[(size_t)d_id].w;
+        if (!m1_part_fuse_ok(a) || !m1_part_fuse_ok(b) || !m1_part_fuse_ok(c) || !m1_part_fuse_ok(d)) return false;
+        if (a.hdr.n16 != b.hdr.n16 || a.hdr.n16 != c.hdr.n16 || a.hdr.n16 != d.hdr.n16 ||
+            a.hdr.k_pad != b.hdr.k_pad || a.hdr.k_pad != c.hdr.k_pad || a.hdr.k_pad != d.hdr.k_pad ||
+            a.h_in != b.h_in || a.h_in != c.h_in || a.h_in != d.h_in ||
+            a.h_out != b.h_out || a.h_out != c.h_out || a.h_out != d.h_out) return false;
+        ze_kernel_handle_t qk = (a.hdr.n16 == 64u) ? k_quad_m1_k4 : k_quad_m1_k3;
+        ze_kernel_handle_t qk_s32 = (a.hdr.n16 == 64u) ? k_quad_m1_s32_k4 : k_quad_m1_s32_k3;
+        return qk != nullptr || (qk_s32 != nullptr && kernels.k_rot_x_m1 != nullptr);
+    }
+
+    bool try_launch_quad_m1(L0Runtime& rt, int a_id, int b_id, int c_id, int d_id,
+                            const void* x_bf16, void* out_a, void* out_b, void* out_c, void* out_d) const {
+        if (!can_quad_m1(a_id, b_id, c_id, d_id)) return false;
+        const auto& a = slots[(size_t)a_id].w;
+        const auto& b = slots[(size_t)b_id].w;
+        const auto& c = slots[(size_t)c_id].w;
+        const auto& d = slots[(size_t)d_id].w;
+        const bool is_k4 = (a.hdr.n16 == 64u);
+        ze_kernel_handle_t qk = is_k4 ? k_quad_m1_k4 : k_quad_m1_k3;
+        ze_kernel_handle_t qk_s32 = is_k4 ? k_quad_m1_s32_k4 : k_quad_m1_s32_k3;
+        int use_suh_a = 0, use_suh_b = 0, use_suh_c = 0, use_suh_d = 0;
+        const void* suh_a = xefitq_v4_suh_ptr(a, use_suh_a);
+        const void* suh_b = xefitq_v4_suh_ptr(b, use_suh_b);
+        const void* suh_c = xefitq_v4_suh_ptr(c, use_suh_c);
+        const void* suh_d = xefitq_v4_suh_ptr(d, use_suh_d);
+        const bool use_s32 = xefitq_v4_s32_m1_enabled() && qk_s32 != nullptr && kernels.k_rot_x_m1 != nullptr;
+        int ks_a = xefitq_v4_choose_m1_ksplits(kernels, a, (int)a.hdr.n_pad, (int)a.hdr.k_pad,
+                                               scratch.d_strip, scratch.strip_bytes);
+        int ks_b = xefitq_v4_choose_m1_ksplits(kernels, b, (int)b.hdr.n_pad, (int)b.hdr.k_pad,
+                                               scratch.d_strip, scratch.strip_bytes);
+        int ks_c = xefitq_v4_choose_m1_ksplits(kernels, c, (int)c.hdr.n_pad, (int)c.hdr.k_pad,
+                                               scratch.d_strip, scratch.strip_bytes);
+        int ks_d = xefitq_v4_choose_m1_ksplits(kernels, d, (int)d.hdr.n_pad, (int)d.hdr.k_pad,
+                                               scratch.d_strip, scratch.strip_bytes);
+        if (use_s32) {
+            const int ta = static_cast<int>(a.hdr.n_pad >> 7);
+            const int tb = static_cast<int>(b.hdr.n_pad >> 7);
+            const int tc = static_cast<int>(c.hdr.n_pad >> 7);
+            const int td = static_cast<int>(d.hdr.n_pad >> 7);
+            const int tot_tiles = ta + tb + tc + td;
+            const int n_kblk = static_cast<int>(a.hdr.k_pad >> 7);
+            if (kernels.xe_cores >= 32 && ta >= 32 && tb >= 32 && tc <= 8 && td <= 8 && n_kblk >= 4) {
+                // Wave 8B L=512 SIMD32 on 32 Xe-cores (bmg_g31): ks=(3,3,4,4) -> 224 WGs = 7.00 WGs/Xe-core
+                // with nearly uniform K/3 vs K/4 work per WG (504 GB/s @4.0, 435 GB/s @3.0 vs 448/367 base).
+                ks_a = 3; ks_b = 3; ks_c = 4; ks_d = 4;
+            } else if (tot_tiles <= kernels.xe_cores * 4 && n_kblk >= 4) {
+                // Balanced 2-wave L=512 split-K for 20-Xe-core (bmg_g21) / narrower shapes: 160 WGs = 2.00 waves.
+                ks_a = 2; ks_b = 2; ks_c = 4; ks_d = 4;
+            }
+        }
+        size_t poff = 0;
+        float* partial_a = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)a.hdr.n_pad, ks_a);
+        float* partial_b = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)b.hdr.n_pad, ks_b);
+        float* partial_c = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)c.hdr.n_pad, ks_c);
+        float* partial_d = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)d.hdr.n_pad, ks_d);
+        if (!m1_partial_ok(partial_a) || !m1_partial_ok(partial_b) ||
+            !m1_partial_ok(partial_c) || !m1_partial_ok(partial_d)) return false;
+        const bool any_sk = (ks_a > 1 || ks_b > 1 || ks_c > 1 || ks_d > 1);
+        if (any_sk && k_quad_splitk_epi == nullptr && kernels.k_splitk_epilogue == nullptr) return false;
+        const uint32_t gx = (a.hdr.n_pad >> 7) * (uint32_t)ks_a +
+                            (b.hdr.n_pad >> 7) * (uint32_t)ks_b +
+                            (c.hdr.n_pad >> 7) * (uint32_t)ks_c +
+                            (d.hdr.n_pad >> 7) * (uint32_t)ks_d;
+        bool launched_s32 = false;
+        if (use_s32) {
+            const bool same_suh = (use_suh_a == use_suh_b && use_suh_a == use_suh_c && use_suh_a == use_suh_d) &&
+                                  (use_suh_a == 0 || (suh_a == suh_b && suh_a == suh_c && suh_a == suh_d));
+            const int n_mats = same_suh ? 1 : 4;
+            const int xr_stride = same_suh ? 0 : (int)a.hdr.k_pad;
+            if (float* xrot = m1_xrot_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)a.hdr.k_pad, n_mats)) {
+                xefitq_v4_launch_rot_x_m1(rt, kernels, x_bf16, suh_a, suh_b, suh_c, suh_d,
+                                          xrot, (int)a.hdr.k_pad, n_mats,
+                                          use_suh_a, use_suh_b, use_suh_c, use_suh_d, h_in_mode_int(a));
+                rt.launch(qk_s32, gx, 1u, 1u, 512u, 1u, 1u,
+                          a.d_payload, b.d_payload, c.d_payload, d.d_payload,
+                          xrot,
+                          a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, d.d_svh_f16,
+                          out_a, out_b, out_c, out_d,
+                          partial_a, partial_b, partial_c, partial_d,
+                          (int)a.hdr.n_pad, (int)a.hdr.n_out,
+                          (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                          (int)c.hdr.n_pad, (int)c.hdr.n_out,
+                          (int)d.hdr.n_pad, (int)d.hdr.n_out,
+                          (int)a.hdr.k_pad, h_out_mode_int(a),
+                          ks_a, ks_b, ks_c, ks_d, xr_stride);
+                launched_s32 = true;
+            }
+        }
+        if (!launched_s32) {
+            if (qk == nullptr) return false;
+            rt.launch(qk, gx, 1u, 1u, 512u, 1u, 1u,
+                      a.d_payload, b.d_payload, c.d_payload, d.d_payload,
+                      x_bf16,
+                      suh_a, suh_b, suh_c, suh_d,
+                      a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, d.d_svh_f16,
+                      out_a, out_b, out_c, out_d,
+                      partial_a, partial_b, partial_c, partial_d,
+                      (int)a.hdr.n_pad, (int)a.hdr.n_out,
+                      (int)b.hdr.n_pad, (int)b.hdr.n_out,
+                      (int)c.hdr.n_pad, (int)c.hdr.n_out,
+                      (int)d.hdr.n_pad, (int)d.hdr.n_out,
+                      (int)a.hdr.k_pad,
+                      use_suh_a, use_suh_b, use_suh_c, use_suh_d,
+                      h_in_mode_int(a), h_out_mode_int(a),
+                      ks_a, ks_b, ks_c, ks_d);
+        }
+        if (any_sk) {
+            if (k_quad_splitk_epi != nullptr) {
+                const uint32_t egx = ((ks_a > 1) ? (a.hdr.n_pad >> 7) : 0u) +
+                                     ((ks_b > 1) ? (b.hdr.n_pad >> 7) : 0u) +
+                                     ((ks_c > 1) ? (c.hdr.n_pad >> 7) : 0u) +
+                                     ((ks_d > 1) ? (d.hdr.n_pad >> 7) : 0u);
+                rt.launch(k_quad_splitk_epi, egx, 1u, 1u, 128u, 1u, 1u,
+                          partial_a, partial_b, partial_c, partial_d,
+                          a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, d.d_svh_f16,
+                          out_a, out_b, out_c, out_d,
+                          (int)a.hdr.n_pad, (int)a.hdr.n_out, ks_a,
+                          (int)b.hdr.n_pad, (int)b.hdr.n_out, ks_b,
+                          (int)c.hdr.n_pad, (int)c.hdr.n_out, ks_c,
+                          (int)d.hdr.n_pad, (int)d.hdr.n_out, ks_d,
+                          h_out_mode_int(a));
+            } else {
+                if (ks_a > 1) rt.launch(kernels.k_splitk_epilogue, (a.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                                        partial_a, a.d_svh_f16, out_a, (int)a.hdr.n_pad, (int)a.hdr.n_out, ks_a, h_out_mode_int(a));
+                if (ks_b > 1) rt.launch(kernels.k_splitk_epilogue, (b.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                                        partial_b, b.d_svh_f16, out_b, (int)b.hdr.n_pad, (int)b.hdr.n_out, ks_b, h_out_mode_int(b));
+                if (ks_c > 1) rt.launch(kernels.k_splitk_epilogue, (c.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                                        partial_c, c.d_svh_f16, out_c, (int)c.hdr.n_pad, (int)c.hdr.n_out, ks_c, h_out_mode_int(c));
+                if (ks_d > 1) rt.launch(kernels.k_splitk_epilogue, (d.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
+                                        partial_d, d.d_svh_f16, out_d, (int)d.hdr.n_pad, (int)d.hdr.n_out, ks_d, h_out_mode_int(d));
+            }
+        }
+        return true;
+    }
+
+    // Legacy K=4.0 H_16-only triple QKV (kept for backward compatibility when suh==null).
     bool can_triple_qkv(int q_id, int k_id, int v_id) const noexcept {
         if (env.no_fuse || !kernels.loaded || kernels.k_triple_qkv == nullptr) return false;
         if (q_id < 0 || k_id < 0 || v_id < 0) return false;
@@ -1215,10 +1612,6 @@ struct MuseXeFitqState {
                                     /*apply_in_h16=*/0, apply_out_h16, env);
     }
 
-    // TODO(Wave 6): xefitq_v4_pair_dec_gateup_silu in kernels/xefitq_v4_decode.cl only supports
-    // K=4.0 (state_bits==16, n16==64) without H_128_out and shares one pre-rotated input.
-    // Enabling this for general Muse-30B checkpoints requires H_128_out / generic-K kernel
-    // variants plus matching suh/h_in equality tracking (as in Lfm3Engine).
     bool can_pair_gateup_silu(int g_id, int u_id, bool has_down_lora) const noexcept {
         if (!muse_xefitq_can_fuse_mlp_down(has_down_lora, env)) return false;
         if (!kernels.loaded || kernels.k_pair_gateup_silu == nullptr) return false;
@@ -1248,21 +1641,44 @@ struct MuseXeFitqState {
                                           /*apply_in_h16=*/0, apply_out_h16);
     }
 
+    bool can_prefill_i8_slot(int id, int M, int expected_k) const noexcept {
+        if (no_kroq_fusion || !kernels.loaded || id < 0 || M <= 16) return false;
+        const int eff_a8_cap = (scratch.a8_cap_rows > 0) ? scratch.a8_cap_rows : scratch.cap_rows;
+        if (M > eff_a8_cap || kernels.k_gemm_s8s8_32x32 == nullptr || scratch.d_strip == nullptr) return false;
+        const auto& s = slots[(size_t)id];
+        if (!s.w.valid() || static_cast<int>(s.w.hdr.k_pad) != expected_k) return false;
+        if (s.w.h_in != XeFitqV4HMode::H128 && s.w.h_in != XeFitqV4HMode::H16) return false;
+        return select_xefitq_v4_route(M, s.w.hdr, policy, /*is_gemma4_12b=*/false, env) ==
+               XeFitqV4Route::L2StripS8S8;
+    }
+
+    void launch_prepped_linear(L0Runtime& rt, int id, const void* d_a_i8, const void* d_sx,
+                               void* y_bf16, int M, int out_n) const {
+        if (M <= 0) return;
+        const auto& s = slots[(size_t)id];
+        xefitq_v4_launch_prefill_linear(
+            rt, kernels, s.w, d_a_i8, d_sx, scratch.d_strip, scratch.strip_bytes,
+            /*d_res_bf16=*/nullptr, y_bf16, M, out_n, /*col_off=*/0, policy,
+            /*is_gemma4_12b=*/false, env);
+    }
+
     void launch_linear(L0Runtime& rt, int id, const void* x_bf16, void* y_bf16, int M, int out_n) const {
         if (M <= 0) return;
         const auto& s = slots[(size_t)id];
         int use_suh = 0;
         const void* d_suh = xefitq_v4_suh_ptr(s.w, use_suh);
         const XeFitqV4RowScratch row_sc{scratch.d_a_f16, scratch.d_a_i8, scratch.d_sx,
-                                        scratch.d_strip, scratch.strip_bytes, scratch.cap_rows};
+                                        scratch.d_strip, scratch.strip_bytes, scratch.cap_rows,
+                                        scratch.a8_cap_rows};
         xefitq_v4_launch_linear_rows_ext(rt, kernels, s.w, x_bf16, d_suh, use_suh,
                                          y_bf16, M, out_n, /*col_off=*/0, row_sc, policy,
                                          /*is_gemma4_12b=*/false, env);
     }
 
-    bool try_launch_silu_mul_down(L0Runtime& rt, int id, const void* gate_bf16, const void* up_bf16,
+    bool try_launch_silu_mul_down(L0Runtime& rt, int id, void* gate_bf16, const void* up_bf16,
                                   void* y_bf16, int M, int inter_k, int out_n) const {
-        if (M <= 1 || M > scratch.cap_rows || !kernels.k_silu_mul_actq || (inter_k & 127) != 0) return false;
+        const int eff_a8_cap = (scratch.a8_cap_rows > 0) ? scratch.a8_cap_rows : scratch.cap_rows;
+        if (M <= 1 || M > eff_a8_cap || !kernels.k_silu_mul_actq || (inter_k & 127) != 0) return false;
         const auto& s = slots[(size_t)id];
         if (!s.w.valid() || (s.w.h_in != XeFitqV4HMode::H128 && s.w.h_in != XeFitqV4HMode::H16) ||
             static_cast<int>(s.w.hdr.k_pad) != inter_k) return false;
@@ -1279,10 +1695,12 @@ struct MuseXeFitqState {
             xefitq_v4_launch_verify_m2_16(rt, kernels, s.w, scratch.d_a_i8, scratch.d_sx, y_bf16, M);
             return true;
         }
+        // gate_bf16 (d_mlp_g) is dead once fused SiLU+H128+ActQuant finishes -> zero-VRAM exact INT32 K-slice buffer!
+        const size_t dead_gate_bytes = static_cast<size_t>(M) * static_cast<size_t>(inter_k) * sizeof(uint16_t);
         xefitq_v4_launch_prefill_linear(
             rt, kernels, s.w, scratch.d_a_i8, scratch.d_sx, scratch.d_strip, scratch.strip_bytes,
             /*d_res_bf16=*/nullptr, y_bf16, M, out_n, /*col_off=*/0, policy,
-            /*is_gemma4_12b=*/false, env);
+            /*is_gemma4_12b=*/false, env, {}, gate_bf16, dead_gate_bytes);
         return true;
     }
 };
@@ -1319,11 +1737,14 @@ struct MuseGlimmerModel::Impl {
     bool use_tp_fuse = true;   // XE_MUSE_NO_TP_FUSE=1 disables fused TP2 P2P AR + sandwich norm
     bool use_tp_wire_i8 = false; // XE_MUSE_TP_WIRE_I8=1 enables INT8-g32 P2P wire compression inside fused TP2 AR
     bool use_df_tp = false;    // 5L DFlash-2 stays replicated on TP2 (10 P2P barriers/step regressed -33 tok/s)
+    bool no_bf16_lmhead_xmx = false; // XE_MUSE_NO_BF16_LMHEAD_XMX=1 rolls back M>=2 BF16 lm_head XMX to scalar GEMV
     bool imm_dirty = true;     // tracks pending immediate-list commands before recorded graph replay
 
-    // Loaded zebin modules: 256-GRF + 128-GRF lean 0-spill decode/verify/batch kernels
+    // Loaded zebin modules: 256-GRF + 128-GRF lean 0-spill decode/verify/batch kernels + xe2_ops XMX lm_head
     ze_module_handle_t mod256 = nullptr;
     ze_module_handle_t mod128 = nullptr;
+    ze_module_handle_t mod_xe2 = nullptr;
+    ze_kernel_handle_t k_lm_head_bf16_xmx_f32 = nullptr;
 
     // Lean 128-GRF kernels (mod128)
     ze_kernel_handle_t k_q4_embed = nullptr;
@@ -1740,6 +2161,7 @@ struct MuseGlimmerModel::Impl {
     int* h_top64_ids = nullptr;        // pinned [head_cap, 64] int32
     float* h_top64_vals = nullptr;     // pinned [head_cap, 64] float32
     bool last_logits_raw_exl3 = false; // true when fast strided top-64 skipped mg_logit_scale_softcap_f32
+    bool last_logits_raw_bf16 = false; // true when BF16 XMX lm_head + scaled top-64 skipped mg_logit_scale_softcap_f32
 
     // TP=2 peer AllReduce (zero-host-sync P2P BF16 for M<=16, INT8 BCS P2P for M>16, host relay fallback)
     void* tp_recv_dev[2] = {nullptr, nullptr};
@@ -1972,9 +2394,22 @@ struct MuseGlimmerModel::Impl {
         if (const char* esk = std::getenv("XE_MG_XMX_SPLITK")) {
             xmx_splitk_override = (std::atoi(esk) != 0) ? 1 : 0;
         }
+        no_bf16_lmhead_xmx = env_flag_on("XE_MUSE_NO_BF16_LMHEAD_XMX");
+        if (!no_bf16_lmhead_xmx && mod_xe2 == nullptr) {
+            try {
+                mod_xe2 = rt->load_module(
+                    opt.kernel_dir, "xe2_ops",
+                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+                k_lm_head_bf16_xmx_f32 = rt->try_get_kernel(mod_xe2, "lm_head_bf16_xmx_f32");
+            } catch (...) {
+                mod_xe2 = nullptr;
+                k_lm_head_bf16_xmx_f32 = nullptr;
+            }
+        }
         if (xefitq) {
             xefitq->kernels.try_load(*rt, opt.kernel_dir);
             xefitq->kernels.require_loaded("MuseGlimmer");
+            xefitq->load_muse_kernels(*rt);
         }
     }
 
@@ -2830,11 +3265,44 @@ struct MuseGlimmerModel::Impl {
         return 1;
     }
 
-    // Sub-tile row-sliced XeFITQ v4 projection + BCS P2P AllReduce overlap (S=4 on M>=1024).
+    struct KroqPreppedView {
+        void* a_i8 = nullptr;
+        void* sx   = nullptr;
+    };
+
+    // Zero-VRAM multi-slot INT8 activation views for fused sandwich-norm + ActQ2/4 (reuses d_xi8 / d_mlp_act / xefitq->scratch.d_sx).
+    KroqPreppedView kroq_prepped_view(int slot_idx, int M, int D) const {
+        KroqPreppedView v{};
+        const size_t stride_a = (size_t)M * (size_t)D;
+        if (slot_idx == 0) {
+            v.a_i8 = d_xi8;
+        } else if (slot_idx == 1) {
+            v.a_i8 = static_cast<uint8_t*>(d_xi8) + stride_a;
+        } else if (slot_idx == 2) {
+            v.a_i8 = d_mlp_act;
+        } else {
+            v.a_i8 = static_cast<uint8_t*>(d_mlp_act) + stride_a;
+        }
+        v.sx = static_cast<float*>(xefitq->scratch.d_sx) + (size_t)slot_idx * (size_t)M;
+        return v;
+    }
+
+    bool can_fuse_kroq_actq_lin(const MuseLinear& lin, int M, int expected_k) const noexcept {
+        return xefitq != nullptr && lin.is_xefitq() &&
+               xefitq->can_prefill_i8_slot(lin.xefitq_id, M, expected_k);
+    }
+
+    // Sub-tile row-sliced XeFITQ v4 projection + BCS P2P AllReduce overlap (default S=2 on KroQ M<=4096 -> cuts barriers 416->208!).
+    // Supports pre-quantized input (input_a8_prepped), fused SiLU+H128+ActQ (silu_gate/silu_up), and fused TP2 unpack+norm+ActQ2/4.
     // Returns 0 = not taken, 1 = projection + AllReduce done, 2 = projection + AllReduce + fused sandwich norm done.
     int launch_xefitq_tp2_overlap_and_allreduce(const MuseLinear& lin, void* x, void* out, int M, int D, int layer_idx,
                                                 const char* proj_name, bool allow_xmx, bool recording, bool has_lora,
-                                                void* post_w = nullptr, void* pre_w = nullptr) {
+                                                void* post_w = nullptr, void* pre_w = nullptr,
+                                                bool input_a8_prepped = false,
+                                                const void* silu_gate = nullptr, const void* silu_up = nullptr,
+                                                int fuse_actq_n = 0, const int* fuse_slot_ids = nullptr,
+                                                bool* out_actq_prepped = nullptr) {
+        if (out_actq_prepped) *out_actq_prepped = false;
         const int req = muse_tp_overlap_req_slices();
         if (req < 0 || recording || has_lora || !allow_xmx || M <= 16) return 0;
         if (opt.tp_size != 2 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || !rt->has_copy_engine()) return 0;
@@ -2842,7 +3310,16 @@ struct MuseGlimmerModel::Impl {
         const bool use_i8 = !tp_bf16_prefill;
         if (use_i8 && tp_pack_local_dev == nullptr) return 0;
         if (!lin.is_xefitq() || !xefitq) return 0;
-        const int S = exl3_dp_choose_tp_slices(M, req);
+
+        int kroq_req = req;
+        if (const char* es = std::getenv("XE_MUSE_TP2_SLICES")) {
+            const int v = std::atoi(es);
+            if (v >= 2 && v <= 8) kroq_req = v;
+        } else if (kroq_req == 0 && M <= 4096) {
+            // S=2 halves CCS<->BCS barrier/pack overhead (416 -> 208/chunk) while keeping full BCS overlap.
+            kroq_req = 2;
+        }
+        const int S = exl3_dp_choose_tp_slices(M, kroq_req);
         if (S < 2 || S > 8 || (M % S) != 0) return 0;
 
         const int sm = M / S;
@@ -2850,6 +3327,44 @@ struct MuseGlimmerModel::Impl {
             ? ((((size_t)sm * (size_t)D) + 15ULL) & ~15ULL) + (size_t)sm * sizeof(float)
             : (size_t)sm * (size_t)D * sizeof(uint16_t);
         if (slice_bytes * (size_t)S > tp_slot_bytes) return 0;
+
+        const auto& xslot = xefitq->slots[(size_t)lin.xefitq_id];
+        const auto& w = xslot.w;
+        const auto& xk = xefitq->kernels;
+        const auto& sc = xefitq->scratch;
+        const int n_tot = static_cast<int>(w.hdr.n_pad);
+        const int n_out = static_cast<int>(w.hdr.n_out);
+        const int k_dim = static_cast<int>(w.hdr.k_pad);
+        const int f16_chunk_rows = xefitq_v4_row_chunk_cap(sc.cap_rows);
+        const int a8_chunk_rows  = xefitq_v4_row_chunk_cap(sc.a8_cap_rows > 0 ? sc.a8_cap_rows : sc.cap_rows);
+        const bool all_a8_once   = (M <= a8_chunk_rows) && (k_dim <= sc.cap_k);
+        const bool all_f16_once  = (M <= f16_chunk_rows) && (k_dim <= sc.cap_k);
+        const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
+        const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
+        const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+        int use_suh = 0;
+        const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
+        const XeFitqV4Route route = select_xefitq_v4_route(sm, w.hdr, xefitq->policy,
+                                                           /*is_gemma4_12b=*/false, xefitq->env);
+        const bool want_fused_silu = (silu_gate != nullptr && silu_up != nullptr);
+        const int i8_strip_n = (route == XeFitqV4Route::L2StripS8S8 && xk.loaded && w.valid() &&
+                                xk.k_gemm_s8s8_32x32 != nullptr &&
+                                sc.d_a_i8 != nullptr && sc.d_sx != nullptr && sc.d_strip != nullptr)
+                                   ? xefitq_v4_strip_n_for_sku(n_tot, k_dim, xk.xe_cores, sc.strip_bytes)
+                                   : 0;
+        // Pre-quantized input or fused SiLU+ActQ requires the L2StripS8S8 full-M activation path.
+        if (input_a8_prepped && (i8_strip_n <= 0 || !all_a8_once)) return 0;
+        if (want_fused_silu) {
+            static const bool tp2_fused_silu_off = []() {
+                const char* e = std::getenv("XE_MUSE_TP2_FUSED_SILU");
+                return e && std::strcmp(e, "0") == 0;
+            }();
+            if (tp2_fused_silu_off || i8_strip_n <= 0 || !all_a8_once ||
+                xk.k_silu_mul_actq == nullptr || (k_dim & 127) != 0 ||
+                (w.h_in != XeFitqV4HMode::H128 && w.h_in != XeFitqV4HMode::H16)) {
+                return 0;
+            }
+        }
 
         const uint64_t ep = ++tp_ar_seq;
         const int slot = (int)(ep & 1ULL);
@@ -2876,70 +3391,59 @@ struct MuseGlimmerModel::Impl {
             }
         };
 
-        const auto& xslot = xefitq->slots[(size_t)lin.xefitq_id];
-        const auto& w = xslot.w;
-        const auto& xk = xefitq->kernels;
-        const auto& sc = xefitq->scratch;
-        const int n_tot = static_cast<int>(w.hdr.n_pad);
-        const int n_out = static_cast<int>(w.hdr.n_out);
-        const int k_dim = static_cast<int>(w.hdr.k_pad);
-        const int chunk_rows = xefitq_v4_row_chunk_cap(sc.cap_rows);
-        const bool all_actq_once = (M <= chunk_rows) && (k_dim <= sc.cap_k);
-        const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
-        const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
-        const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
-        int use_suh = 0;
-        const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
-        const XeFitqV4Route route = select_xefitq_v4_route(sm, w.hdr, xefitq->policy,
-                                                           /*is_gemma4_12b=*/false, xefitq->env);
-
         rt->ts_project(M, layer_idx, proj_name, [&] { return lin.weight_bytes; }, [&] {
-            if (route == XeFitqV4Route::L2StripS8S8 && xk.loaded && w.valid() &&
-                xk.k_gemm_s8s8_32x32 != nullptr &&
-                sc.d_a_i8 != nullptr && sc.d_sx != nullptr && sc.d_strip != nullptr) {
-                const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, xk.xe_cores, sc.strip_bytes);
-                if (strip_n > 0) {
-                    const float w_scale = kXeFitqV4Scale3600 * eff_g;
-                    if (all_actq_once) {
-                        xefitq_v4_launch_prefill_actq(*rt, xk, x, d_suh, sc.d_a_i8, sc.d_sx,
-                                                      M, k_dim, use_h128, use_suh);
-                    }
-                    // Hoist weight strip_s8 unpack outside the S-slice loop so each N-strip
-                    // is unpacked once (S× / 4× less dequant work) with bit-identical ndiff=0.
-                    for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
-                        const int n_cnt = std::min(strip_n, n_tot - n_begin);
-                        const bool is_last_strip = (n_begin + n_cnt >= n_tot);
-                        xefitq_v4_launch_strip_s8(*rt, xk, w, sc.d_strip, nullptr, n_begin, n_cnt, 0);
-                        const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
-                        for (int si = 0; si < S; ++si) {
-                            const int m0 = si * sm;
-                            if (all_actq_once) {
-                                const void* a_ptr = static_cast<const uint8_t*>(sc.d_a_i8) + (size_t)m0 * (size_t)k_dim;
-                                const void* sx_ptr = static_cast<const float*>(sc.d_sx) + (size_t)m0;
-                                void* out_s = static_cast<uint8_t*>(out) + (size_t)m0 * (size_t)D * sizeof(uint16_t);
-                                const uint32_t gy = static_cast<uint32_t>((sm + 255) / 256);
-                                rt->launch(xk.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
-                                           a_ptr, sx_ptr, sc.d_strip, w.d_svh_f16, nullptr, out_s,
-                                           sm, n_cnt, k_dim, n_begin, D, 0, n_out, w_scale, apply_h128, 0);
-                            } else {
-                                for (int r_off = 0; r_off < sm; r_off += chunk_rows) {
-                                    const int rows = std::min(chunk_rows, sm - r_off);
-                                    const int r0 = m0 + r_off;
-                                    const void* xr = static_cast<const uint8_t*>(x) + (size_t)r0 * (size_t)k_dim * 2u;
-                                    void* yr = static_cast<uint8_t*>(out) + (size_t)r0 * (size_t)D * 2u;
-                                    xefitq_v4_launch_prefill_actq(*rt, xk, xr, d_suh, sc.d_a_i8, sc.d_sx,
-                                                                  rows, k_dim, use_h128, use_suh);
-                                    const uint32_t gy = static_cast<uint32_t>((rows + 255) / 256);
-                                    rt->launch(xk.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
-                                               sc.d_a_i8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
-                                               rows, n_cnt, k_dim, n_begin, D, 0, n_out, w_scale, apply_h128, 0);
-                                }
-                            }
-                            if (is_last_strip) emit_bcs_slice(si);
-                        }
-                    }
-                    return;
+            if (i8_strip_n > 0) {
+                const float w_scale = kXeFitqV4Scale3600 * eff_g;
+                if (want_fused_silu) {
+                    xefitq_v4_launch_prefill_silu_mul_actq(
+                        *rt, xk, silu_gate, silu_up, d_suh,
+                        sc.d_a_i8, sc.d_sx, M, k_dim, k_dim, use_suh, use_h128 ? 1 : 0);
+                } else if (!input_a8_prepped && all_a8_once) {
+                    xefitq_v4_launch_prefill_actq(*rt, xk, x, d_suh, sc.d_a_i8, sc.d_sx,
+                                                  M, k_dim, use_h128, use_suh);
                 }
+                // Hoist weight strip_s8 unpack outside the S-slice loop AND launch full-M GEMM on
+                // non-last strips (only slice the last strip for BCS pipelining -> 0-ULP ndiff=0!).
+                for (int n_begin = 0; n_begin < n_tot; n_begin += i8_strip_n) {
+                    const int n_cnt = std::min(i8_strip_n, n_tot - n_begin);
+                    const bool is_last_strip = (n_begin + n_cnt >= n_tot);
+                    xefitq_v4_launch_strip_s8(*rt, xk, w, sc.d_strip, nullptr, n_begin, n_cnt, 0);
+                    const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
+                    if (all_a8_once && !is_last_strip) {
+                        const uint32_t gy = static_cast<uint32_t>((M + 255) / 256);
+                        rt->launch(xk.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
+                                   sc.d_a_i8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, out,
+                                   M, n_cnt, k_dim, n_begin, D, 0, n_out, w_scale, apply_h128, 0);
+                        continue;
+                    }
+                    for (int si = 0; si < S; ++si) {
+                        const int m0 = si * sm;
+                        if (all_a8_once) {
+                            const void* a_ptr = static_cast<const uint8_t*>(sc.d_a_i8) + (size_t)m0 * (size_t)k_dim;
+                            const void* sx_ptr = static_cast<const float*>(sc.d_sx) + (size_t)m0;
+                            void* out_s = static_cast<uint8_t*>(out) + (size_t)m0 * (size_t)D * sizeof(uint16_t);
+                            const uint32_t gy = static_cast<uint32_t>((sm + 255) / 256);
+                            rt->launch(xk.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
+                                       a_ptr, sx_ptr, sc.d_strip, w.d_svh_f16, nullptr, out_s,
+                                       sm, n_cnt, k_dim, n_begin, D, 0, n_out, w_scale, apply_h128, 0);
+                        } else {
+                            for (int r_off = 0; r_off < sm; r_off += a8_chunk_rows) {
+                                const int rows = std::min(a8_chunk_rows, sm - r_off);
+                                const int r0 = m0 + r_off;
+                                const void* xr = static_cast<const uint8_t*>(x) + (size_t)r0 * (size_t)k_dim * 2u;
+                                void* yr = static_cast<uint8_t*>(out) + (size_t)r0 * (size_t)D * 2u;
+                                xefitq_v4_launch_prefill_actq(*rt, xk, xr, d_suh, sc.d_a_i8, sc.d_sx,
+                                                              rows, k_dim, use_h128, use_suh);
+                                const uint32_t gy = static_cast<uint32_t>((rows + 255) / 256);
+                                rt->launch(xk.k_gemm_s8s8_32x32, gx, gy, 1u, 512u, 1u, 1u,
+                                           sc.d_a_i8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
+                                           rows, n_cnt, k_dim, n_begin, D, 0, n_out, w_scale, apply_h128, 0);
+                            }
+                        }
+                        if (is_last_strip) emit_bcs_slice(si);
+                    }
+                }
+                return;
             }
             if (route == XeFitqV4Route::ExactFp16 && xk.loaded && w.valid() &&
                 xk.k_rot_f16 != nullptr && xk.k_strip_f16 != nullptr && xk.k_gemm_f16_32x32 != nullptr &&
@@ -2951,7 +3455,7 @@ struct MuseGlimmerModel::Impl {
                     const int ka = static_cast<int>(w.hdr.n16 >> 4);
                     const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
                     const int is_b18 = (w.hdr.state_bits == 18u) ? 1 : 0;
-                    if (all_actq_once) {
+                    if (all_f16_once) {
                         rt->launch(xk.k_rot_f16, static_cast<uint32_t>(M), 1u, 1u, 128u, 1u, 1u,
                                    x, d_suh, sc.d_a_f16, M, k_dim, use_suh, h_in_mode);
                     }
@@ -2963,9 +3467,16 @@ struct MuseGlimmerModel::Impl {
                         rt->launch(xk.k_strip_f16, sgx, sgy, 1u, 128u, 1u, 1u,
                                    w.d_payload, sc.d_strip, n_begin, n_cnt, k_dim, n_tiles_n_tot, ka, frac_mask16, is_b18);
                         const uint32_t ggx = static_cast<uint32_t>((n_cnt + 127) / 128);
+                        if (all_f16_once && !is_last_strip) {
+                            const uint32_t ggy = static_cast<uint32_t>((M + 255) / 256);
+                            rt->launch(xk.k_gemm_f16_32x32, ggx, ggy, 1u, 512u, 1u, 1u,
+                                       sc.d_a_f16, sc.d_strip, w.d_svh_f16, nullptr, out,
+                                       M, n_cnt, k_dim, n_begin, D, 0, n_out, eff_g, apply_h128, 0);
+                            continue;
+                        }
                         for (int si = 0; si < S; ++si) {
                             const int m0 = si * sm;
-                            if (all_actq_once) {
+                            if (all_f16_once) {
                                 const void* a_ptr = static_cast<const uint8_t*>(sc.d_a_f16) + (size_t)m0 * (size_t)k_dim * 2u;
                                 void* out_s = static_cast<uint8_t*>(out) + (size_t)m0 * (size_t)D * 2u;
                                 const uint32_t ggy = static_cast<uint32_t>((sm + 255) / 256);
@@ -2973,8 +3484,8 @@ struct MuseGlimmerModel::Impl {
                                            a_ptr, sc.d_strip, w.d_svh_f16, nullptr, out_s,
                                            sm, n_cnt, k_dim, n_begin, D, 0, n_out, eff_g, apply_h128, 0);
                             } else {
-                                for (int r_off = 0; r_off < sm; r_off += chunk_rows) {
-                                    const int rows = std::min(chunk_rows, sm - r_off);
+                                for (int r_off = 0; r_off < sm; r_off += f16_chunk_rows) {
+                                    const int rows = std::min(f16_chunk_rows, sm - r_off);
                                     const int r0 = m0 + r_off;
                                     const void* xr = static_cast<const uint8_t*>(x) + (size_t)r0 * (size_t)k_dim * 2u;
                                     void* yr = static_cast<uint8_t*>(out) + (size_t)r0 * (size_t)D * 2u;
@@ -3007,13 +3518,64 @@ struct MuseGlimmerModel::Impl {
         rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
         rt->barrier(); // L1/L2 invalidate after peer P2P write to tp_recv_dev[slot]!
         if (use_i8) {
-            if (post_w != nullptr && pre_w != nullptr && D <= 8192 &&
-                k_tp2_ar_unpack_add_i8_post_pre_norm != nullptr) {
+            if (post_w != nullptr && pre_w != nullptr && D <= 8192) {
                 const int64_t sb64 = (int64_t)slice_bytes;
-                rt->launch(k_tp2_ar_unpack_add_i8_post_pre_norm, (uint32_t)M, 1, 1, 256, 1, 1,
-                           d_res, out, tp_recv_dev[slot], post_w, pre_w, d_h,
-                           M, D, sm, sb64, cfg.post_norm_eps, cfg.rms_norm_eps);
-                return 2;
+                if (fuse_actq_n == 2 && fuse_slot_ids != nullptr && (D % 128) == 0 &&
+                    xefitq->k_tp2_unpack_post_pre_norm_actq2 != nullptr) {
+                    const void* suhs[2];
+                    int use_suh_mask = 0;
+                    int use_h128_mask = 0;
+                    for (int i = 0; i < 2; ++i) {
+                        const auto& sw = xefitq->slots[(size_t)fuse_slot_ids[i]].w;
+                        int us = 0;
+                        const void* p = xefitq_v4_suh_ptr(sw, us);
+                        suhs[i] = p ? p : post_w;
+                        use_suh_mask  |= (us & 3) << (2 * i);
+                        use_h128_mask |= ((sw.h_in == XeFitqV4HMode::H128) ? 1 : 0) << i;
+                    }
+                    const KroqPreppedView v0 = kroq_prepped_view(0, M, D);
+                    const KroqPreppedView v1 = kroq_prepped_view(1, M, D);
+                    rt->launch(xefitq->k_tp2_unpack_post_pre_norm_actq2, (uint32_t)M, 1, 1, 128, 1, 1,
+                               d_res, out, tp_recv_dev[slot], post_w, pre_w,
+                               suhs[0], suhs[1], v0.a_i8, v1.a_i8, v0.sx, v1.sx,
+                               M, D, sm, sb64, cfg.post_norm_eps, cfg.rms_norm_eps,
+                               use_suh_mask, use_h128_mask);
+                    if (out_actq_prepped) *out_actq_prepped = true;
+                    return 2;
+                }
+                if (fuse_actq_n == 4 && fuse_slot_ids != nullptr && (D % 128) == 0 &&
+                    xefitq->k_tp2_unpack_post_pre_norm_actq4 != nullptr) {
+                    const void* suhs[4];
+                    int use_suh_mask = 0;
+                    int use_h128_mask = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const auto& sw = xefitq->slots[(size_t)fuse_slot_ids[i]].w;
+                        int us = 0;
+                        const void* p = xefitq_v4_suh_ptr(sw, us);
+                        suhs[i] = p ? p : post_w;
+                        use_suh_mask  |= (us & 3) << (2 * i);
+                        use_h128_mask |= ((sw.h_in == XeFitqV4HMode::H128) ? 1 : 0) << i;
+                    }
+                    const KroqPreppedView v0 = kroq_prepped_view(0, M, D);
+                    const KroqPreppedView v1 = kroq_prepped_view(1, M, D);
+                    const KroqPreppedView v2 = kroq_prepped_view(2, M, D);
+                    const KroqPreppedView v3 = kroq_prepped_view(3, M, D);
+                    rt->launch(xefitq->k_tp2_unpack_post_pre_norm_actq4, (uint32_t)M, 1, 1, 128, 1, 1,
+                               d_res, out, tp_recv_dev[slot], post_w, pre_w,
+                               suhs[0], suhs[1], suhs[2], suhs[3],
+                               v0.a_i8, v1.a_i8, v2.a_i8, v3.a_i8,
+                               v0.sx, v1.sx, v2.sx, v3.sx,
+                               M, D, sm, sb64, cfg.post_norm_eps, cfg.rms_norm_eps,
+                               use_suh_mask, use_h128_mask);
+                    if (out_actq_prepped) *out_actq_prepped = true;
+                    return 2;
+                }
+                if (k_tp2_ar_unpack_add_i8_post_pre_norm != nullptr) {
+                    rt->launch(k_tp2_ar_unpack_add_i8_post_pre_norm, (uint32_t)M, 1, 1, 256, 1, 1,
+                               d_res, out, tp_recv_dev[slot], post_w, pre_w, d_h,
+                               M, D, sm, sb64, cfg.post_norm_eps, cfg.rms_norm_eps);
+                    return 2;
+                }
             }
             for (int si = 0; si < S; ++si) {
                 void* src_s  = static_cast<uint8_t*>(out) + (size_t)(si * sm) * (size_t)D * sizeof(uint16_t);
@@ -4270,10 +4832,31 @@ struct MuseGlimmerModel::Impl {
                     launch_lora_lmhead(x, logits_out, M, N);
                 }
             } else {
-                rt->launch(k_bf16_gemv_f32, ceil_div_u32(N, 8), 1, 1, 128, 1, 1,
-                           x, lm_head.w_dev, logits_out, M, K, N, out_mult, softcap);
+                const bool use_bf16_xmx = !no_bf16_lmhead_xmx &&
+                                          k_lm_head_bf16_xmx_f32 != nullptr &&
+                                          M >= 2 && (K % 32) == 0 && lm_head.w_dev != nullptr;
+                if (use_bf16_xmx) {
+                    const bool has_lora_lm = lora_lmhead.active() && lora_lmhead_scale != 0.0f;
+                    const bool direct_softcap = !skip_exl3_scale_softcap && !has_lora_lm && out_mult == 1.0f;
+                    rt->launch(k_lm_head_bf16_xmx_f32, ceil_div_u32(N, 128), ceil_div_u32(M, 32), 1u, 64u, 1u, 1u,
+                               x, lm_head.w_dev, logits_out, M, N, K, direct_softcap ? softcap : 0.0f);
+                    if (has_lora_lm) {
+                        launch_lora_lmhead(x, logits_out, M, N);
+                    }
+                    if (!skip_exl3_scale_softcap && !direct_softcap && (out_mult != 1.0f || softcap > 0.0f)) {
+                        rt->launch(k_logit_scale_softcap_f32, ceil_div_u32(N, 1024), (uint32_t)M, 1u, 256u, 1u, 1u,
+                                   logits_out, logits_out, M, N, N, out_mult, softcap);
+                    }
+                } else {
+                    rt->launch(k_bf16_gemv_f32, ceil_div_u32(N, 8), 1, 1, 128, 1, 1,
+                               x, lm_head.w_dev, logits_out, M, K, N, out_mult, softcap);
+                    if (lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
+                        launch_lora_lmhead(x, logits_out, M, N);
+                    }
+                }
             }
-            if (lm_head.fmt != MuseQuantFormat::EXL3_MUL1 && lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
+            if ((lm_head.fmt == MuseQuantFormat::FRACTIONAL_Q4 || lm_head.fmt == MuseQuantFormat::NVFP4) &&
+                lora_lmhead.active() && lora_lmhead_scale != 0.0f) {
                 launch_lora_lmhead(x, logits_out, M, N);
             }
         });
@@ -4286,8 +4869,20 @@ struct MuseGlimmerModel::Impl {
                v_local >= kTop64Parts * 64;
     }
 
-    // Fused LM-head + top-64 path: on EXL3 skips full-vocab mg_logit_scale_softcap_f32 (25.86 MB DRAM R/W +
-    // 3.23M tanh() per 16-row step) by reading raw padded logits directly in stage-1 and scaling only the 64 winners.
+    bool can_use_bf16_xmx_strided_top64(int M, float out_mult, float softcap) const noexcept {
+        return lm_head.fmt != MuseQuantFormat::FRACTIONAL_Q4 &&
+               lm_head.fmt != MuseQuantFormat::NVFP4 &&
+               lm_head.fmt != MuseQuantFormat::EXL3_MUL1 &&
+               !no_bf16_lmhead_xmx && k_lm_head_bf16_xmx_f32 != nullptr &&
+               lm_head.w_dev != nullptr && M >= 2 && (lm_head.K % 32) == 0 &&
+               (out_mult != 1.0f || softcap > 0.0f) &&
+               out_mult > 0.0f && softcap >= 0.0f &&
+               k_top64_s1_strided != nullptr && k_top64_s2_scaled != nullptr &&
+               v_local >= kTop64Parts * 64;
+    }
+
+    // Fused LM-head + top-64 path: on EXL3 & BF16-XMX skips full-vocab mg_logit_scale_softcap_f32 (25.86 MB DRAM R/W +
+    // 3.23M tanh() per 16-row step) by reading raw logits directly in stage-1 and scaling only the 64 winners.
     void launch_lm_head_top64_f32(void* x, int M, float out_mult, float softcap, bool allow_xmx = true) {
         if (can_use_exl3_strided_top64(out_mult, softcap)) {
             const auto& part = lm_head.exl3_parts[0];
@@ -4299,10 +4894,21 @@ struct MuseGlimmerModel::Impl {
                        d_top64_part_ids, d_top64_part_vals, d_top64_ids, d_top64_vals,
                        M, kTop64Parts, out_mult, softcap);
             last_logits_raw_exl3 = true;
+            last_logits_raw_bf16 = false;
+        } else if (can_use_bf16_xmx_strided_top64(M, out_mult, softcap)) {
+            launch_lm_head_f32(x, d_logits, M, out_mult, softcap, allow_xmx, /*skip_exl3_scale_softcap=*/true);
+            rt->launch(k_top64_s1_strided, (uint32_t)kTop64Parts, (uint32_t)M, 1, 256, 1, 1,
+                       d_logits, d_top64_part_ids, d_top64_part_vals, M, v_local, lm_head.N, kTop64Parts);
+            rt->launch(k_top64_s2_scaled, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_top64_part_ids, d_top64_part_vals, d_top64_ids, d_top64_vals,
+                       M, kTop64Parts, out_mult, softcap);
+            last_logits_raw_exl3 = false;
+            last_logits_raw_bf16 = true;
         } else {
             launch_lm_head_f32(x, d_logits, M, out_mult, softcap, allow_xmx, false);
             launch_top64_f32(d_logits, M, v_local);
             last_logits_raw_exl3 = false;
+            last_logits_raw_bf16 = false;
         }
     }
 
@@ -5318,6 +5924,8 @@ struct MuseGlimmerModel::Impl {
         bool exl3_mlp_rot_ready   = false; // post-attn fused norm+2-way rot into d_exl3_a_f16
         bool exl3_dp_qkvg_prepped = false; // previous layer fused sandwich norm + 4-way H128 per-row INT8 actq
         bool exl3_dp_mlp_prepped  = false; // post-attn fused sandwich norm + 2-way H128 per-row INT8 actq
+        bool kroq_qkvg_prepped    = false; // previous layer fused sandwich norm + 4-way KroQ INT8 actq
+        bool kroq_mlp_prepped     = false; // post-attn fused sandwich norm + 2-way KroQ INT8 actq
         bool tp2_attn_strips_predecoded = false; // previous layer MLP BCS tail pre-decoded next layer gate/q/o strips into d_mlp_g
         bool tp2_mlp_strips_predecoded  = false; // current layer Attn BCS tail pre-decoded MLP gate/up/down strips into d_mlp_g/d_mlp_act
 
@@ -5364,6 +5972,7 @@ struct MuseGlimmerModel::Impl {
             const int qkvg_stride = 2 * q_dim + 2 * kv_dim;
             const int gate_off = q_dim + 2 * kv_dim;
             exl3_dp_mlp_prepped = false;
+            kroq_mlp_prepped = false;
             const bool layer_attn_strips_predecoded = tp2_attn_strips_predecoded;
             tp2_attn_strips_predecoded = false;
             tp2_mlp_strips_predecoded = false;
@@ -5373,6 +5982,7 @@ struct MuseGlimmerModel::Impl {
             if (lw.fused_qkvg) {
                 exl3_qkvg_rot_ready = false;
                 exl3_dp_qkvg_prepped = false;
+                kroq_qkvg_prepped = false;
                 launch_linear_bf16(lw.qkvg_proj, d_h, d_qkvg, M, l, "qkvg_proj", h_i8_valid, target_allow_xmx);
                 if (lw.lora_scale != 0.0f) {
                     const int kv_dim = hkv_local * HD;
@@ -5384,7 +5994,20 @@ struct MuseGlimmerModel::Impl {
                 h_i8_valid = false;
             } else {
                 bool did_prepped_dp_qkvg = false;
-                if (exl3_dp_qkvg_prepped) {
+                if (kroq_qkvg_prepped && xefitq) {
+                    kroq_qkvg_prepped = false;
+                    auto run_kroq_prepped = [&](const MuseLinear& lin, void* out_ptr, int slot_idx, const char* pname) {
+                        const KroqPreppedView v = kroq_prepped_view(slot_idx, M, D);
+                        rt->ts_project(M, l, pname, [&] { return lin.weight_bytes; }, [&] {
+                            xefitq->launch_prepped_linear(*rt, lin.xefitq_id, v.a_i8, v.sx, out_ptr, M, lin.N);
+                        });
+                    };
+                    run_kroq_prepped(lw.q_proj,    d_q,    0, "q_proj");
+                    run_kroq_prepped(lw.gate_proj, d_gate, 1, "gate_proj");
+                    run_kroq_prepped(lw.k_proj,    d_k,    2, "k_proj");
+                    run_kroq_prepped(lw.v_proj,    d_v,    3, "v_proj");
+                    did_prepped_dp_qkvg = true;
+                } else if (exl3_dp_qkvg_prepped) {
                     exl3_dp_qkvg_prepped = false;
                     exl3_qkvg_rot_ready = false;
                     const bool mlp_is_q4_pre = !use_xmx_bf16 && !use_bf16_act && (D % 256) == 0 && (inter_local % 16) == 0 &&
@@ -5454,7 +6077,32 @@ struct MuseGlimmerModel::Impl {
                                                  lw.gate_proj.exl3_parts[0].bits2 == 8;
                         bool did_qg_pair = false;
                         bool did_kv_pair = false;
-                        if (try_qg_pair) {
+                        if (M == 1 && xefitq &&
+                            lw.q_proj.is_xefitq() && lw.gate_proj.is_xefitq() &&
+                            lw.k_proj.is_xefitq() && lw.v_proj.is_xefitq() &&
+                            xefitq->can_quad_m1(lw.q_proj.xefitq_id, lw.gate_proj.xefitq_id,
+                                                lw.k_proj.xefitq_id, lw.v_proj.xefitq_id)) {
+                            rt->ts_project(M, l, "qgkv_quad_m1",
+                                [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes +
+                                             lw.k_proj.weight_bytes + lw.v_proj.weight_bytes; },
+                                [&] {
+                                    if (xefitq->try_launch_quad_m1(*rt,
+                                            lw.q_proj.xefitq_id, lw.gate_proj.xefitq_id,
+                                            lw.k_proj.xefitq_id, lw.v_proj.xefitq_id,
+                                            d_h, d_q, d_gate, d_k, d_v)) {
+                                        did_qg_pair = true;
+                                        did_kv_pair = true;
+                                    }
+                                });
+                        }
+                        if (!did_qg_pair && M == 1 && xefitq && lw.q_proj.is_xefitq() && lw.gate_proj.is_xefitq() &&
+                            xefitq->can_pair_m1(lw.q_proj.xefitq_id, lw.gate_proj.xefitq_id)) {
+                            rt->ts_project(M, l, "qg_pair_m1", [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes; }, [&] {
+                                did_qg_pair = xefitq->try_launch_pair_m1(*rt, lw.q_proj.xefitq_id, lw.gate_proj.xefitq_id,
+                                                                         d_h, d_q, d_gate);
+                            });
+                        }
+                        if (!did_qg_pair && try_qg_pair) {
                             rt->ts_project(M, l, "qg_proj", [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes; }, [&] {
                                 did_qg_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.q_proj.exl3_parts[0], &lw.gate_proj.exl3_parts[0],
                                                                   d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_q, d_gate, M, 1);
@@ -5466,6 +6114,13 @@ struct MuseGlimmerModel::Impl {
                         }
                         if (!did_qg_pair) {
                             launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
+                        }
+                        if (!did_kv_pair && M == 1 && xefitq && lw.k_proj.is_xefitq() && lw.v_proj.is_xefitq() &&
+                            xefitq->can_pair_m1(lw.k_proj.xefitq_id, lw.v_proj.xefitq_id)) {
+                            rt->ts_project(M, l, "kv_pair_m1", [&] { return lw.k_proj.weight_bytes + lw.v_proj.weight_bytes; }, [&] {
+                                did_kv_pair = xefitq->try_launch_pair_m1(*rt, lw.k_proj.xefitq_id, lw.v_proj.xefitq_id,
+                                                                         d_h, d_k, d_v);
+                            });
                         }
                         if (!did_kv_pair && M <= 16 && lw.k_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.v_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
                             lw.k_proj.exl3_parts.size() == 1 && lw.v_proj.exl3_parts.size() == 1 &&
@@ -5933,6 +6588,11 @@ struct MuseGlimmerModel::Impl {
                                                (D <= 8192) && ((D % 128) == 0) && (D >= 512) &&
                                                can_exl3_dp_i8_part(lw.mlp_gate, M, D, l) &&
                                                can_exl3_dp_i8_part(lw.mlp_up,   M, D, l);
+            const bool can_fuse_mlp_kroq_actq2 = target_allow_xmx && (M > 16) && !lw.fused_mlp_gu && (lw.lora_scale == 0.0f) &&
+                                                 (D <= 8192) && ((D % 128) == 0) &&
+                                                 can_fuse_kroq_actq_lin(lw.mlp_gate, M, D) &&
+                                                 can_fuse_kroq_actq_lin(lw.mlp_up,   M, D);
+            const int mlp_slot_ids[2] = {lw.mlp_gate.xefitq_id, lw.mlp_up.xefitq_id};
             const bool tp_can_fuse = (opt.tp_size > 1) && (opt.tp_peer != nullptr) && opt.tp_peer->p2p &&
                                      use_tp_fuse && (M <= kMaxVerify) && (D <= 8192) && ((D % 32) == 0) &&
                                      (k_tp2_ar_p2p_post_pre_norm != nullptr);
@@ -5989,6 +6649,37 @@ struct MuseGlimmerModel::Impl {
                         did_fused_o_prefill = true;
                     }
                 }
+                if (!did_fused_o_prefill && !lw.fused_qkvg && !has_o_lora &&
+                    lw.o_proj.is_xefitq() && target_allow_xmx && (M > 16) &&
+                    xefitq && xefitq->k_attn_sigmoid_gate_actq != nullptr &&
+                    q_dim <= 8192 && (q_dim % 128) == 0 &&
+                    can_fuse_kroq_actq_lin(lw.o_proj, M, q_dim)) {
+                    const auto& ow = xefitq->slots[(size_t)lw.o_proj.xefitq_id].w;
+                    int use_suh = 0;
+                    const void* d_suh = xefitq_v4_suh_ptr(ow, use_suh);
+                    const void* suh_arg = d_suh ? d_suh : d_attn_o;
+                    const int use_h128 = (ow.h_in == XeFitqV4HMode::H128) ? 1 : 0;
+                    rt->launch(xefitq->k_attn_sigmoid_gate_actq, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                               d_attn_o, d_gate, suh_arg,
+                               xefitq->scratch.d_a_i8, xefitq->scratch.d_sx,
+                               M, q_dim, use_suh, use_h128);
+                    o_ar_rc = launch_xefitq_tp2_overlap_and_allreduce(
+                        lw.o_proj, d_attn_o, d_sub_out, M, D, l, "o_proj", target_allow_xmx, recording, has_o_lora,
+                        o_fuse_norm ? lw.post_attn_ln : nullptr,
+                        o_fuse_norm ? lw.pre_ffn_ln : nullptr,
+                        /*input_a8_prepped=*/true, nullptr, nullptr,
+                        (o_fuse_norm && can_fuse_mlp_kroq_actq2) ? 2 : 0,
+                        (o_fuse_norm && can_fuse_mlp_kroq_actq2) ? mlp_slot_ids : nullptr,
+                        &kroq_mlp_prepped);
+                    if (o_ar_rc == 0) {
+                        rt->ts_project(M, l, "o_proj", [&] { return lw.o_proj.weight_bytes; }, [&] {
+                            xefitq->launch_prepped_linear(*rt, lw.o_proj.xefitq_id,
+                                                          xefitq->scratch.d_a_i8, xefitq->scratch.d_sx,
+                                                          d_sub_out, M, D);
+                        });
+                    }
+                    did_fused_o_prefill = true;
+                }
                 if (!did_fused_o_prefill) {
                     if (lw.fused_qkvg) {
                         rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 2048), (uint32_t)M, 1, 256, 1, 1,
@@ -6002,7 +6693,11 @@ struct MuseGlimmerModel::Impl {
                         o_ar_rc = launch_xefitq_tp2_overlap_and_allreduce(
                             lw.o_proj, d_attn_o, d_sub_out, M, D, l, "o_proj", target_allow_xmx, recording, has_o_lora,
                             o_fuse_norm ? lw.post_attn_ln : nullptr,
-                            o_fuse_norm ? lw.pre_ffn_ln : nullptr);
+                            o_fuse_norm ? lw.pre_ffn_ln : nullptr,
+                            /*input_a8_prepped=*/false, nullptr, nullptr,
+                            (o_fuse_norm && can_fuse_mlp_kroq_actq2) ? 2 : 0,
+                            (o_fuse_norm && can_fuse_mlp_kroq_actq2) ? mlp_slot_ids : nullptr,
+                            &kroq_mlp_prepped);
                     } else {
                         o_ar_rc = launch_exl3_tp2_overlap_and_allreduce(
                             lw.o_proj, d_attn_o, d_sub_out, M, D, l, "o_proj", target_allow_xmx, recording, has_o_lora,
@@ -6066,6 +6761,28 @@ struct MuseGlimmerModel::Impl {
                            M, D, cfg.post_norm_eps, cfg.rms_norm_eps);
                 exl3_dp_mlp_prepped = true;
                 h_i8_valid = false;
+            } else if (opt.tp_size == 1 && can_fuse_mlp_kroq_actq2 && xefitq &&
+                       xefitq->k_post_pre_norm_actq2 != nullptr) {
+                const void* suhs[2];
+                int use_suh_mask = 0;
+                int use_h128_mask = 0;
+                for (int i = 0; i < 2; ++i) {
+                    const auto& sw = xefitq->slots[(size_t)mlp_slot_ids[i]].w;
+                    int us = 0;
+                    const void* p = xefitq_v4_suh_ptr(sw, us);
+                    suhs[i] = p ? p : lw.post_attn_ln;
+                    use_suh_mask  |= (us & 3) << (2 * i);
+                    use_h128_mask |= ((sw.h_in == XeFitqV4HMode::H128) ? 1 : 0) << i;
+                }
+                const KroqPreppedView v0 = kroq_prepped_view(0, M, D);
+                const KroqPreppedView v1 = kroq_prepped_view(1, M, D);
+                rt->launch(xefitq->k_post_pre_norm_actq2, (uint32_t)M, 1, 1, 128, 1, 1,
+                           d_res, d_sub_out, lw.post_attn_ln, lw.pre_ffn_ln,
+                           suhs[0], suhs[1], v0.a_i8, v1.a_i8, v0.sx, v1.sx,
+                           M, D, cfg.post_norm_eps, cfg.rms_norm_eps,
+                           use_suh_mask, use_h128_mask);
+                kroq_mlp_prepped = true;
+                h_i8_valid = false;
             } else if (opt.tp_size > 1 && o_ar_rc == 0 && M > kMaxVerify && !next_mlp_i8 &&
                        tp2_prefill_ar_fused_sandwich(d_sub_out, d_res, lw.post_attn_ln, lw.pre_ffn_ln, d_h,
                                                      M, D, cfg.post_norm_eps, cfg.rms_norm_eps)) {
@@ -6100,12 +6817,27 @@ struct MuseGlimmerModel::Impl {
                                                 can_exl3_dp_i8_part(layers[idx + 1].gate_proj, M, D, layers[idx + 1].layer_idx) &&
                                                 can_exl3_dp_i8_part(layers[idx + 1].k_proj,    M, D, layers[idx + 1].layer_idx) &&
                                                 can_exl3_dp_i8_part(layers[idx + 1].v_proj,    M, D, layers[idx + 1].layer_idx);
+            const bool can_fuse_qkvg_kroq_actq4 = has_next_layer && target_allow_xmx && (M > 16) &&
+                                                  !layers[idx + 1].fused_qkvg && (layers[idx + 1].lora_scale == 0.0f) &&
+                                                  (D <= 8192) && ((D % 128) == 0) &&
+                                                  ((size_t)inter_local * sizeof(uint16_t) >= 2ULL * (size_t)D) &&
+                                                  can_fuse_kroq_actq_lin(layers[idx + 1].q_proj,    M, D) &&
+                                                  can_fuse_kroq_actq_lin(layers[idx + 1].gate_proj, M, D) &&
+                                                  can_fuse_kroq_actq_lin(layers[idx + 1].k_proj,    M, D) &&
+                                                  can_fuse_kroq_actq_lin(layers[idx + 1].v_proj,    M, D);
+            const int next_qkvg_ids[4] = {
+                has_next_layer ? layers[idx + 1].q_proj.xefitq_id    : -1,
+                has_next_layer ? layers[idx + 1].gate_proj.xefitq_id : -1,
+                has_next_layer ? layers[idx + 1].k_proj.xefitq_id    : -1,
+                has_next_layer ? layers[idx + 1].v_proj.xefitq_id    : -1
+            };
             const bool mlp_fuse_norm = has_next_layer && !next_qkv_i8 && !tp_can_fuse;
             void* mlp_post_w = mlp_fuse_norm ? lw.post_ffn_ln : nullptr;
             void* mlp_pre_w  = mlp_fuse_norm ? layers[idx + 1].input_ln : nullptr;
             if (lw.fused_mlp_gu) {
                 exl3_mlp_rot_ready = false;
                 exl3_dp_mlp_prepped = false;
+                kroq_mlp_prepped = false;
                 launch_linear_bf16(lw.mlp_gu, d_h, d_mlp_g, M, l, "mlp_gu", h_i8_valid, target_allow_xmx);
                 if (lw.lora_scale != 0.0f) {
                     launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::MlpGateProj)], d_h, d_mlp_g, M, 2 * inter_local, 0,           lw.lora_scale);
@@ -6135,7 +6867,18 @@ struct MuseGlimmerModel::Impl {
                 bool xefitq_silu_done = false;
                 bool did_prepped_dp_mlp = false;
                 bool did_fused_mlp_down_ar = false;
-                if (exl3_dp_mlp_prepped) {
+                if (kroq_mlp_prepped && xefitq) {
+                    kroq_mlp_prepped = false;
+                    auto run_kroq_prepped_mlp = [&](const MuseLinear& lin, void* out_ptr, int slot_idx, const char* pname) {
+                        const KroqPreppedView v = kroq_prepped_view(slot_idx, M, D);
+                        rt->ts_project(M, l, pname, [&] { return lin.weight_bytes; }, [&] {
+                            xefitq->launch_prepped_linear(*rt, lin.xefitq_id, v.a_i8, v.sx, out_ptr, M, lin.N);
+                        });
+                    };
+                    run_kroq_prepped_mlp(lw.mlp_gate, d_mlp_g, 0, "mlp_gate");
+                    run_kroq_prepped_mlp(lw.mlp_up,   d_mlp_u, 1, "mlp_up");
+                    did_prepped_dp_mlp = true;
+                } else if (exl3_dp_mlp_prepped) {
                     exl3_dp_mlp_prepped = false;
                     exl3_mlp_rot_ready = false;
                     if ((!has_next_layer || !next_qkv_i8) && target_allow_xmx) {
@@ -6210,7 +6953,14 @@ struct MuseGlimmerModel::Impl {
                                                  lw.mlp_gate.exl3_parts[0].bits2 == 8 &&
                                                  lw.mlp_up.exl3_parts[0].bits2 == 8;
                         bool did_gu_pair = false;
-                        if (try_gu_pair) {
+                        if (M == 1 && xefitq && lw.mlp_gate.is_xefitq() && lw.mlp_up.is_xefitq() &&
+                            xefitq->can_pair_m1(lw.mlp_gate.xefitq_id, lw.mlp_up.xefitq_id)) {
+                            rt->ts_project(M, l, "mlp_gu_pair_m1", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
+                                did_gu_pair = xefitq->try_launch_pair_m1(*rt, lw.mlp_gate.xefitq_id, lw.mlp_up.xefitq_id,
+                                                                         d_h, d_mlp_g, d_mlp_u);
+                            });
+                        }
+                        if (!did_gu_pair && try_gu_pair) {
                             rt->ts_project(M, l, "mlp_gu", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
                                 did_gu_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.mlp_gate.exl3_parts[0], &lw.mlp_up.exl3_parts[0],
                                                                   d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_mlp_g, d_mlp_u, M, 1);
@@ -6290,6 +7040,16 @@ struct MuseGlimmerModel::Impl {
                             did_silu_down = xefitq->try_launch_silu_mul_down(
                                 *rt, lw.mlp_down.xefitq_id, d_mlp_g, d_mlp_u, d_sub_out, M, inter_local, D);
                         });
+                    } else if (!xefitq_silu_done && !has_down_lora && lw.lora_scale == 0.0f &&
+                               opt.tp_size == 2 && M > 16 && xefitq && lw.mlp_down.is_xefitq()) {
+                        mlp_ar_rc = launch_xefitq_tp2_overlap_and_allreduce(
+                            lw.mlp_down, d_mlp_act, d_sub_out, M, D, l, "mlp_down", target_allow_xmx, recording, has_down_lora,
+                            mlp_post_w, mlp_pre_w,
+                            /*input_a8_prepped=*/false, d_mlp_g, d_mlp_u,
+                            (mlp_fuse_norm && can_fuse_qkvg_kroq_actq4) ? 4 : 0,
+                            (mlp_fuse_norm && can_fuse_qkvg_kroq_actq4) ? next_qkvg_ids : nullptr,
+                            &kroq_qkvg_prepped);
+                        if (mlp_ar_rc > 0) did_silu_down = true;
                     }
                     if (!did_silu_down && !xefitq_silu_done && !has_down_lora && M <= 64 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
                         lw.mlp_down.exl3_parts.size() == 1) {
@@ -6313,7 +7073,11 @@ struct MuseGlimmerModel::Impl {
                         if (lw.mlp_down.is_xefitq()) {
                             mlp_ar_rc = launch_xefitq_tp2_overlap_and_allreduce(
                                 lw.mlp_down, d_mlp_act, d_sub_out, M, D, l, "mlp_down", target_allow_xmx, recording, has_down_lora,
-                                mlp_post_w, mlp_pre_w);
+                                mlp_post_w, mlp_pre_w,
+                                /*input_a8_prepped=*/false, nullptr, nullptr,
+                                (mlp_fuse_norm && can_fuse_qkvg_kroq_actq4) ? 4 : 0,
+                                (mlp_fuse_norm && can_fuse_qkvg_kroq_actq4) ? next_qkvg_ids : nullptr,
+                                &kroq_qkvg_prepped);
                         } else {
                             mlp_ar_rc = launch_exl3_tp2_overlap_and_allreduce(
                                 lw.mlp_down, d_mlp_act, d_sub_out, M, D, l, "mlp_down", target_allow_xmx, recording, has_down_lora,
@@ -6381,6 +7145,32 @@ struct MuseGlimmerModel::Impl {
                                v0.xhat, v1.xhat, v2.xhat, v3.xhat,
                                M, D, cfg.post_norm_eps, cfg.rms_norm_eps);
                     exl3_dp_qkvg_prepped = true;
+                    h_i8_valid = false;
+                } else if (opt.tp_size == 1 && can_fuse_qkvg_kroq_actq4 && xefitq &&
+                           xefitq->k_post_pre_norm_actq4 != nullptr) {
+                    const void* suhs[4];
+                    int use_suh_mask = 0;
+                    int use_h128_mask = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const auto& sw = xefitq->slots[(size_t)next_qkvg_ids[i]].w;
+                        int us = 0;
+                        const void* p = xefitq_v4_suh_ptr(sw, us);
+                        suhs[i] = p ? p : lw.post_ffn_ln;
+                        use_suh_mask  |= (us & 3) << (2 * i);
+                        use_h128_mask |= ((sw.h_in == XeFitqV4HMode::H128) ? 1 : 0) << i;
+                    }
+                    const KroqPreppedView v0 = kroq_prepped_view(0, M, D);
+                    const KroqPreppedView v1 = kroq_prepped_view(1, M, D);
+                    const KroqPreppedView v2 = kroq_prepped_view(2, M, D);
+                    const KroqPreppedView v3 = kroq_prepped_view(3, M, D);
+                    rt->launch(xefitq->k_post_pre_norm_actq4, (uint32_t)M, 1, 1, 128, 1, 1,
+                               d_res, d_sub_out, lw.post_ffn_ln, next_lw.input_ln,
+                               suhs[0], suhs[1], suhs[2], suhs[3],
+                               v0.a_i8, v1.a_i8, v2.a_i8, v3.a_i8,
+                               v0.sx, v1.sx, v2.sx, v3.sx,
+                               M, D, cfg.post_norm_eps, cfg.rms_norm_eps,
+                               use_suh_mask, use_h128_mask);
+                    kroq_qkvg_prepped = true;
                     h_i8_valid = false;
                 } else if (opt.tp_size > 1 && mlp_ar_rc == 0 && M > kMaxVerify && !next_qkv_i8 &&
                            tp2_prefill_ar_fused_sandwich(d_sub_out, d_res, lw.post_ffn_ln, next_lw.input_ln, d_h,
@@ -6495,6 +7285,7 @@ struct MuseGlimmerModel::Impl {
                                /*allow_xmx=*/xmx_verify);
             launch_top64_f32(d_logits, nrows, v_local);
             last_logits_raw_exl3 = false;
+            last_logits_raw_bf16 = false;
         }
         rt->d2h(h_top64_ids,  d_top64_ids,  (size_t)nrows * 64ULL * sizeof(int32_t));
         rt->d2h(h_top64_vals, d_top64_vals, (size_t)nrows * 64ULL * sizeof(float));
@@ -6653,6 +7444,7 @@ struct MuseGlimmerModel::Impl {
         rt->execute_recorded(cl);
         post_meta_seq = 0; // execute_recorded syncs the in-order replay queue
         last_logits_raw_exl3 = can_use_exl3_strided_top64((float)cfg.output_multiplier, cfg.final_logit_softcapping);
+        last_logits_raw_bf16 = can_use_bf16_xmx_strided_top64(nrows, (float)cfg.output_multiplier, cfg.final_logit_softcapping);
         if (opt.tp_size > 1 && opt.tp_peer && opt.tp_peer->p2p) {
             tp_ar_seq += 2ULL * (uint64_t)layers.size();
         }
@@ -6787,6 +7579,7 @@ struct MuseGlimmerModel::Impl {
         rt->execute_recorded(cl);
         post_meta_seq = 0;
         last_logits_raw_exl3 = can_use_exl3_strided_top64((float)cfg.output_multiplier, cfg.final_logit_softcapping);
+        last_logits_raw_bf16 = can_use_bf16_xmx_strided_top64(M, (float)cfg.output_multiplier, cfg.final_logit_softcapping);
         if (opt.tp_size > 1 && opt.tp_peer && opt.tp_peer->p2p) {
             tp_ar_seq += 2ULL * (uint64_t)layers.size();
         }
@@ -9085,10 +9878,16 @@ void MuseGlimmerModel::read_last_logits_row(int row, float* dst_shard) {
     if (le_ < cfg_.num_hidden_layers || !d.d_logits) return;
     const size_t row_b = (size_t)d.v_local * sizeof(float);
     L0Runtime::DmaUnwindGuard guard(*rt_);
-    if (d.last_logits_raw_exl3 && d.lm_head.fmt == MuseQuantFormat::EXL3_MUL1 && !d.lm_head.exl3_parts.empty()) {
-        const auto& part = d.lm_head.exl3_parts[0];
-        const void* raw_src = (part.N != d.lm_head.N && d.d_logits_exl3_pad != nullptr) ? d.d_logits_exl3_pad : d.d_logits;
-        rt_->d2h(dst_shard, static_cast<const uint8_t*>(raw_src) + (size_t)row * (size_t)part.N * sizeof(float), row_b);
+    if ((d.last_logits_raw_exl3 && d.lm_head.fmt == MuseQuantFormat::EXL3_MUL1 && !d.lm_head.exl3_parts.empty()) ||
+        d.last_logits_raw_bf16) {
+        const size_t stride_n = (d.last_logits_raw_exl3 && !d.lm_head.exl3_parts.empty())
+                                    ? (size_t)d.lm_head.exl3_parts[0].N
+                                    : (size_t)d.v_local;
+        const void* raw_src = (d.last_logits_raw_exl3 && !d.lm_head.exl3_parts.empty() &&
+                               d.lm_head.exl3_parts[0].N != d.lm_head.N && d.d_logits_exl3_pad != nullptr)
+                                  ? d.d_logits_exl3_pad
+                                  : d.d_logits;
+        rt_->d2h(dst_shard, static_cast<const uint8_t*>(raw_src) + (size_t)row * stride_n * sizeof(float), row_b);
         rt_->sync();
         const float out_mult = (float)cfg_.output_multiplier;
         const float softcap = cfg_.final_logit_softcapping;

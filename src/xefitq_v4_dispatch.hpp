@@ -124,6 +124,8 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_dec_m1_k5p125 = nullptr, k_dec_m1_k5p25 = nullptr, k_dec_m1_k5p375 = nullptr, k_dec_m1_k5p5 = nullptr;
     ze_kernel_handle_t k_dec_m1_k5p625 = nullptr, k_dec_m1_k5p75 = nullptr, k_dec_m1_k5p875 = nullptr, k_dec_m1_k6 = nullptr;
     ze_kernel_handle_t k_pair_gateup_silu = nullptr, k_triple_qkv = nullptr, k_h128_epilogue = nullptr, k_splitk_epilogue = nullptr;
+    ze_kernel_handle_t k_rot_x_m1 = nullptr, k_dec_m1_s32_k3 = nullptr, k_dec_m1_s32_k4 = nullptr;
+    ze_kernel_handle_t k_dec_m1_s32_l512_k3 = nullptr, k_dec_m1_s32_l512_k4 = nullptr;
     ze_kernel_handle_t k_rmsnorm_had16 = nullptr, k_verify_m16_k4 = nullptr, k_verify_m16_k2 = nullptr;
     ze_kernel_handle_t k_zipf_embed = nullptr, k_lora_merge = nullptr;
     ze_kernel_handle_t k_zipf_lmh_k3p5 = nullptr, k_zipf_lmh_k4 = nullptr, k_zipf_lmh_k6 = nullptr, k_zipf_lmh_generic = nullptr;
@@ -138,7 +140,7 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_strip_even_le48 = nullptr, k_strip_even_gt48 = nullptr, k_strip_generic = nullptr, k_strip_b18_generic = nullptr;
     ze_kernel_handle_t k_rot_f16 = nullptr, k_strip_f16 = nullptr;
     ze_kernel_handle_t k_gemm_s8s8_32x32 = nullptr, k_gemm_s8s8_128x128 = nullptr, k_gemm_s8s8_g128_32x32 = nullptr, k_gemm_s8s8_g128_128x128 = nullptr;
-    ze_kernel_handle_t k_gemm_f16_32x32 = nullptr, k_direct_reg_m32_k4 = nullptr;
+    ze_kernel_handle_t k_gemm_s8s8_kslice = nullptr, k_gemm_f16_32x32 = nullptr, k_direct_reg_m32_k4 = nullptr;
 
     // Optional single-pass batch/spec-verify XMX + fused H_128_out (128-GRF, 0 B spill).
     // Modes: 0=k2, 1=k2p5, 2=k3, 3=k3p5, 4=k3p75, 5=k4, 6=k4p5, 7=k5, 8=even_le48, 9=even_gt48, 10=generic
@@ -216,6 +218,9 @@ struct XeFitqV4Kernels {
         k_dec_m1_k5p875    = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k5p875"); k_dec_m1_k6     = gk(mod_decode, "xefitq_v4_dec_m1_dual_kslice_k6");
         k_pair_gateup_silu = gk(mod_decode, "xefitq_v4_pair_dec_gateup_silu");      k_triple_qkv    = gk(mod_decode, "xefitq_v4_triple_dec_qkv");
         k_h128_epilogue    = gk(mod_decode, "xefitq_v4_h128_svh_epilogue");         k_splitk_epilogue = gk(mod_decode, "xefitq_v4_splitk_h128_epilogue");
+        k_rot_x_m1         = gk(mod_decode, "xefitq_v4_rot_x_m1");                  k_dec_m1_s32_k3 = gk(mod_decode, "xefitq_v4_dec_m1_s32_k3");
+        k_dec_m1_s32_k4    = gk(mod_decode, "xefitq_v4_dec_m1_s32_k4");             k_dec_m1_s32_l512_k3 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k3");
+        k_dec_m1_s32_l512_k4 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k4");
         k_rmsnorm_had16    = gk(mod_decode, "xefitq_v4_rmsnorm_had16_fuse");        k_verify_m16_k4 = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify");
         k_verify_m16_k2    = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify_k2");      k_zipf_embed    = gk(mod_decode, "xefitq_v4_zipf_embed_gather_bf16");
         k_lora_merge       = gk(mod_decode, "xefitq_v4_lora_merge_rot_bf16");
@@ -235,7 +240,7 @@ struct XeFitqV4Kernels {
         k_strip_generic = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_generic"); k_strip_b18_generic = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_b18_generic"); k_rot_f16 = gk(mod_prefill, "xefitq_v4_prefill_rot_f16"); k_strip_f16 = gk(mod_prefill, "xefitq_v4_strip_f16_generic");
         k_gemm_s8s8_32x32 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_epilogue"); k_gemm_s8s8_128x128 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_128x128_h128_epilogue");
         k_gemm_s8s8_g128_32x32 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_g128_32x32_h128_epilogue"); k_gemm_s8s8_g128_128x128 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_g128_128x128_h128_epilogue");
-        k_gemm_f16_32x32 = gk(mod_prefill, "xefitq_v4_gemm_f16_32x32_h128_epilogue"); k_direct_reg_m32_k4 = gk(mod_prefill, "xefitq_v4_direct_reg_s8s8_m32_k4");
+        k_gemm_s8s8_kslice = gk(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_kslice"); k_gemm_f16_32x32 = gk(mod_prefill, "xefitq_v4_gemm_f16_32x32_h128_epilogue"); k_direct_reg_m32_k4 = gk(mod_prefill, "xefitq_v4_direct_reg_s8s8_m32_k4");
         k_moe_bucket_xmx_m128_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_k4"); k_moe_bucket_xmx_m128_n512_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k4"); k_moe_bucket_xmx_m128_n512_k3 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k3");
 
         try {
@@ -452,14 +457,63 @@ inline void xefitq_v4_launch_decode_m1_core(
     }
 }
 
+inline bool xefitq_v4_s32_m1_enabled() noexcept {
+    static const bool disabled = [] {
+        const char* v = std::getenv("XE_XEFITQ_NO_S32_M1");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return !disabled;
+}
+
+inline void xefitq_v4_launch_rot_x_m1(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_in,
+    const void* d_suh0, const void* d_suh1, const void* d_suh2, const void* d_suh3,
+    void* d_out_f32, int k_dim, int n_mats,
+    int use_suh0, int use_suh1, int use_suh2, int use_suh3, int h_in_mode) {
+    l0.launch(k.k_rot_x_m1, static_cast<uint32_t>(k_dim >> 7), static_cast<uint32_t>(n_mats), 1u, 32u, 1u, 1u,
+              d_x_in, d_suh0, d_suh1, d_suh2, d_suh3, d_out_f32,
+              k_dim, use_suh0, use_suh1, use_suh2, use_suh3, h_in_mode);
+}
+
 inline void xefitq_v4_launch_decode_m1_fused(
     L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
     const void* d_x_bf16, const void* d_suh, int use_suh,
     void* d_out_bf16, void* d_partial = nullptr, size_t partial_bytes = 0) {
     const int n = static_cast<int>(w.hdr.n_pad);
+    const int n_out = static_cast<int>(w.hdr.n_out);
     const int k_dim = static_cast<int>(w.hdr.k_pad);
     const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
     const int ks = xefitq_v4_choose_m1_ksplits(k, w, n, k_dim, d_partial, partial_bytes);
+    if (xefitq_v4_s32_m1_enabled() && w.hdr.state_bits == 16u &&
+        (w.hdr.n16 == 48u || w.hdr.n16 == 64u) && k_dim > 0 && (k_dim & 127) == 0 &&
+        k.k_rot_x_m1 != nullptr && d_partial != nullptr) {
+        ze_kernel_handle_t s32_k = (w.hdr.n16 == 64u) ? k.k_dec_m1_s32_k4 : k.k_dec_m1_s32_k3;
+        const size_t part_bytes = (ks > 1) ? (static_cast<size_t>(n) * static_cast<size_t>(ks) * sizeof(float)) : 0u;
+        const size_t xr_off = (part_bytes + 255u) & ~static_cast<size_t>(255u);
+        const size_t xr_bytes = static_cast<size_t>(k_dim) * sizeof(float);
+        if (s32_k != nullptr && xr_off + xr_bytes <= partial_bytes) {
+            k.require_loaded("xefitq_v4_launch_decode_m1_fused");
+            const int h_mode = (w.h_out == XeFitqV4HMode::H16) ? 1 : (w.h_out == XeFitqV4HMode::H128 ? 2 : 0);
+            if (h_mode == 2 && (n & 127) != 0) {
+                throw std::runtime_error("KroQ H_128 decode requires n_pad divisible by 128");
+            }
+            const uint32_t gx = static_cast<uint32_t>((n + 127) / 128);
+            const uint32_t gy = static_cast<uint32_t>(std::max(1, ks));
+            void* partial_ptr = (gy > 1u) ? d_partial : nullptr;
+            void* d_xrot = static_cast<char*>(d_partial) + xr_off;
+            xefitq_v4_launch_rot_x_m1(l0, k, d_x_bf16, d_suh, d_suh, d_suh, d_suh,
+                                      d_xrot, k_dim, 1, use_suh, use_suh, use_suh, use_suh, h_in_mode);
+            l0.launch(s32_k, gx, gy, 1u, 1024u, 1u, 1u,
+                      w.d_payload, d_xrot, w.d_svh_f16, d_out_bf16, partial_ptr,
+                      n, n_out, k_dim, h_mode);
+            if (gy > 1u) {
+                l0.launch(k.k_splitk_epilogue, gx, 1u, 1u, 128u, 1u, 1u,
+                          partial_ptr, w.d_svh_f16, d_out_bf16, n, n_out, static_cast<int>(gy), h_mode);
+            }
+            return;
+        }
+    }
     xefitq_v4_launch_decode_m1_core(l0, k, w, d_x_bf16, d_suh, use_suh, h_in_mode, d_out_bf16, d_partial, ks);
 }
 
