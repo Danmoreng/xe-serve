@@ -227,6 +227,27 @@ inline void xefitq_v4_launch_moe_bucket_actq_gu_tok_s8(
               suh_stride, M, K, top_k, E_total, E_loc, ep_rank, ep_size);
 }
 
+inline void xefitq_v4_launch_moe_grp_xmx_m32(
+    L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k,
+    const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
+    const void* d_tiles, const void* d_ntiles, const void* d_perm,
+    const void* d_a8_0, const void* d_sx_0, const void* d_a8_1, const void* d_sx_1,
+    void* d_out, uint64_t expert_stride_bytes, uint32_t svh_stride,
+    int P, int max_tiles, int K, int N, int I_local, int proj_base, int proj_cnt,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || max_tiles <= 0 || K <= 0 || N <= 0 || proj_cnt <= 0) return;
+    ze_kernel_handle_t kern = (eff_k == 4) ? k.k_moe_grp_xmx_m32_k4 : ((eff_k == 3) ? k.k_moe_grp_xmx_m32_k3 : nullptr);
+    if (!kern) throw std::runtime_error("missing xefitq_v4_moe_grp_xmx_m32 kernel");
+    const void* a8_1 = (d_a8_1 != nullptr) ? d_a8_1 : d_a8_0;
+    const void* sx_1 = (d_sx_1 != nullptr) ? d_sx_1 : d_sx_0;
+    l0.launch(kern, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>(max_tiles),
+              static_cast<uint32_t>(proj_cnt), 128u, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_tiles, d_ntiles, d_perm,
+              d_a8_0, d_sx_0, a8_1, sx_1, d_out,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride,
+              P, K, N, I_local, proj_base, E_total, E_loc, ep_rank, ep_size);
+}
+
 inline void xefitq_v4_launch_moe_pre_m128_pure(
     L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k, bool prefer_t512,
     const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
@@ -357,6 +378,147 @@ inline void xefitq_v4_launch_moe_pre_m64_g128_silu(
               P, K, I_local, E_total, E_loc, ep_rank, ep_size);
 }
 
+inline void xefitq_v4_launch_moe_bucket_actq_gu_tile_s8(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_x_bf16,
+    const void* d_tiles, const void* d_ntiles, const void* d_perm,
+    const void* d_exp_meta, const void* d_suh_all,
+    void* d_a8_g, void* d_a8_u, void* d_sx_g, void* d_sx_u,
+    uint32_t suh_stride, int max_tiles, int tile_sz, int rows_per_wg, int K, int top_k,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (max_tiles <= 0 || tile_sz <= 0 || rows_per_wg <= 0 || K != 2048 || top_k <= 0) return;
+    if (!k.k_moe_bucket_actq_gu_tile_s8) throw std::runtime_error("missing xefitq_v4_moe_bucket_actq_gu_tile_s8");
+    const uint32_t tile_splits = static_cast<uint32_t>((tile_sz + rows_per_wg - 1) / rows_per_wg);
+    l0.launch(k.k_moe_bucket_actq_gu_tile_s8, static_cast<uint32_t>(max_tiles), tile_splits, 1u, 256u, 1u, 1u,
+              d_x_bf16, d_tiles, d_ntiles, d_perm, d_exp_meta, d_suh_all,
+              d_a8_g, d_a8_u, d_sx_g, d_sx_u,
+              suh_stride, K, top_k, rows_per_wg, E_total, E_loc, ep_rank, ep_size);
+}
+
+inline void xefitq_v4_launch_moe_pre_m64_gusu(
+    L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k,
+    const void* d_slab, const void* d_exp_meta, const void* d_svh_all, const void* d_suh_all,
+    const void* d_tiles, const void* d_ntiles,
+    const void* d_a8_g, const void* d_sx_g, const void* d_a8_u, const void* d_sx_u,
+    void* d_out_a8, void* d_out_sx,
+    uint64_t expert_stride_bytes, uint32_t svh_stride, uint32_t suh_stride,
+    int P, int max_tiles, int K, int I_local,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || max_tiles <= 0 || K <= 0 || I_local <= 0) return;
+    ze_kernel_handle_t kern = nullptr;
+    uint32_t lx = 0u;
+    if (I_local == 512) {
+        kern = (eff_k == 4) ? k.k_moe_pre_m64_t512_gusu_k4 : ((eff_k == 3) ? k.k_moe_pre_m64_t512_gusu_k3 : nullptr);
+        lx = 512u;
+    } else if (I_local == 256) {
+        kern = (eff_k == 4) ? k.k_moe_pre_m64_t256_gusu_k4 : ((eff_k == 3) ? k.k_moe_pre_m64_t256_gusu_k3 : nullptr);
+        lx = 256u;
+    }
+    if (!kern) throw std::runtime_error("missing xefitq_v4_moe_pre_m64_gusu kernel");
+    l0.launch(kern, static_cast<uint32_t>(max_tiles), 1u, 1u, lx, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_suh_all, d_tiles, d_ntiles,
+              d_a8_g, d_sx_g, d_a8_u, d_sx_u, d_out_a8, d_out_sx,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride, suh_stride,
+              P, K, I_local, E_total, E_loc, ep_rank, ep_size);
+}
+
+inline void xefitq_v4_launch_moe_pre_m64_pure(
+    L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k,
+    const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
+    const void* d_tiles, const void* d_ntiles, const void* d_perm,
+    const void* d_a8, const void* d_sx, void* d_out,
+    uint64_t expert_stride_bytes, uint32_t svh_stride,
+    int P, int max_tiles, int K, int N, int I_local, int proj_base, int proj_cnt,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || max_tiles <= 0 || K <= 0 || N <= 0 || proj_cnt <= 0) return;
+    ze_kernel_handle_t kern = (eff_k == 4) ? k.k_moe_pre_m64_t256_k4 : ((eff_k == 3) ? k.k_moe_pre_m64_t256_k3 : nullptr);
+    if (!kern || (N & 255) != 0) throw std::runtime_error("missing xefitq_v4_moe_pre_m64_pure kernel");
+    l0.launch(kern, static_cast<uint32_t>(N >> 8), static_cast<uint32_t>(max_tiles), static_cast<uint32_t>(proj_cnt),
+              256u, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_tiles, d_ntiles, d_perm, d_a8, d_sx, d_out,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride,
+              P, K, N, I_local, proj_base, E_total, E_loc, ep_rank, ep_size);
+}
+
+inline void xefitq_v4_launch_moe_pre_m128_down_atomic(
+    L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k,
+    const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
+    const void* d_tiles, const void* d_ntiles, const void* d_perm, const void* d_topk_w,
+    const void* d_a8, const void* d_sx, void* d_acc_f32,
+    uint64_t expert_stride_bytes, uint32_t svh_stride,
+    int P, int max_tiles, int K, int N, int I_local, int top_k,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || max_tiles <= 0 || K <= 0 || N <= 0 || top_k <= 0) return;
+    ze_kernel_handle_t kern = (eff_k == 4) ? k.k_moe_pre_m128_t256_down_atomic_k4
+                                           : ((eff_k == 3) ? k.k_moe_pre_m128_t256_down_atomic_k3 : nullptr);
+    if (!kern || (N & 255) != 0) throw std::runtime_error("missing xefitq_v4_moe_pre_m128_t256_down_atomic kernel");
+    l0.launch(kern, static_cast<uint32_t>(N >> 8), static_cast<uint32_t>(max_tiles), 1u,
+              256u, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_tiles, d_ntiles, d_perm, d_topk_w, d_a8, d_sx, d_acc_f32,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride,
+              P, K, N, I_local, top_k, E_total, E_loc, ep_rank, ep_size);
+}
+
+inline void xefitq_v4_launch_moe_atomic_finish_sh(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    void* d_acc_f32, const void* d_sh_out, const void* d_sh_gate, void* d_out, int M, int H) {
+    if (M <= 0 || H <= 0) return;
+    if (!k.k_moe_atomic_finish_sh) throw std::runtime_error("missing xefitq_v4_moe_atomic_finish_sh_bf16");
+    l0.launch(k.k_moe_atomic_finish_sh, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u,
+              d_acc_f32, d_sh_out, d_sh_gate, d_out, M, H);
+}
+
+inline void xefitq_v4_launch_moe_silu_mul_actq(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_gate, const void* d_up, const void* d_suh,
+    void* d_a8, void* d_sx, int M, int K, int row_stride, int use_suh, int use_h128) {
+    if (M <= 0 || K <= 0) return;
+    if (!k.k_moe_silu_mul_actq) throw std::runtime_error("missing xefitq_v4_moe_silu_mul_actq_s8");
+    l0.launch(k.k_moe_silu_mul_actq, static_cast<uint32_t>(M), 1u, 1u, 64u, 1u, 1u,
+              d_gate, d_up, d_suh, d_a8, d_sx, M, K, row_stride, use_suh, use_h128);
+}
+
+inline void xefitq_v4_launch_moe_gdn_norm_sig_actq(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_o_in, const void* d_z_in, const void* d_norm_w, const void* d_suh,
+    void* d_a8, void* d_sx, int z_offset, int z_stride, int Hv, int M, float eps, int use_suh, int use_h128) {
+    if (M <= 0 || Hv <= 0) return;
+    if (!k.k_moe_gdn_norm_sig_actq) throw std::runtime_error("missing xefitq_v4_moe_gdn_norm_sig_actq_s8");
+    l0.launch(k.k_moe_gdn_norm_sig_actq, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u,
+              d_o_in, d_z_in, d_norm_w, d_suh, d_a8, d_sx, z_offset, z_stride, Hv, M, eps, use_suh, use_h128);
+}
+
+inline void xefitq_v4_launch_moe_attn_gate_mul_actq(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_attn_out, const void* d_gate, const void* d_suh,
+    void* d_a8, void* d_sx, int M, int K, int use_suh, int use_h128) {
+    if (M <= 0 || K <= 0) return;
+    if (!k.k_moe_attn_gate_mul_actq) throw std::runtime_error("missing xefitq_v4_moe_attn_gate_mul_actq_s8");
+    l0.launch(k.k_moe_attn_gate_mul_actq, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u,
+              d_attn_out, d_gate, d_suh, d_a8, d_sx, M, K, use_suh, use_h128);
+}
+
+inline void xefitq_v4_launch_moe_actq_pair(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x, const void* d_suh0, const void* d_suh1,
+    void* d_a8_0, void* d_sx_0, void* d_a8_1, void* d_sx_1,
+    int M, int K, int use_suh0, int use_suh1, int use_h128) {
+    if (M <= 0 || K <= 0) return;
+    if (!k.k_moe_actq_pair) throw std::runtime_error("missing xefitq_v4_moe_actq_pair_s8");
+    l0.launch(k.k_moe_actq_pair, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u,
+              d_x, d_suh0, d_suh1, d_a8_0, d_sx_0, d_a8_1, d_sx_1, M, K, use_suh0, use_suh1, use_h128);
+}
+
+inline void xefitq_v4_launch_moe_actq_triple(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x, const void* d_suh0, const void* d_suh1, const void* d_suh2,
+    void* d_a8_0, void* d_sx_0, void* d_a8_1, void* d_sx_1, void* d_a8_2, void* d_sx_2,
+    int M, int K, int use_suh0, int use_suh1, int use_suh2, int use_h128) {
+    if (M <= 0 || K <= 0) return;
+    if (!k.k_moe_actq_triple) throw std::runtime_error("missing xefitq_v4_moe_actq_triple_s8");
+    l0.launch(k.k_moe_actq_triple, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u,
+              d_x, d_suh0, d_suh1, d_suh2, d_a8_0, d_sx_0, d_a8_1, d_sx_1, d_a8_2, d_sx_2,
+              M, K, use_suh0, use_suh1, use_suh2, use_h128);
+}
 #endif // XE_SAFETENSORS_CPU_ONLY
 
 } // namespace xe2
