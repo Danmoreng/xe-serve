@@ -2122,18 +2122,179 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
     l0.free_device(d_t1);
 }
 
+static void run_qwen4_dense_bench(L0Runtime& l0, const XeFitqV4Kernels& kern) {
+    const double tick_ns = l0.ts_ns_per_tick_;
+    const uint64_t ts_mask = l0.ts_mask_;
+    void* d_t0 = l0.alloc_device(8);
+    void* d_t1 = l0.alloc_device(8);
+
+    auto measure_us = [&](int iters, auto&& fn) -> double {
+        for (int i = 0; i < 3; ++i) fn();
+        l0.sync();
+        std::vector<double> samples;
+        samples.reserve(iters);
+        for (int i = 0; i < iters; ++i) {
+            l0.barrier();
+            zeCommandListAppendWriteGlobalTimestamp(l0.active_cl_, static_cast<uint64_t*>(d_t0), nullptr, 0, nullptr);
+            l0.barrier();
+            fn();
+            l0.barrier();
+            zeCommandListAppendWriteGlobalTimestamp(l0.active_cl_, static_cast<uint64_t*>(d_t1), nullptr, 0, nullptr);
+            l0.barrier();
+            uint64_t t0 = 0, t1 = 0;
+            l0.d2h(&t0, d_t0, 8);
+            l0.d2h(&t1, d_t1, 8);
+            l0.sync();
+            samples.push_back(static_cast<double>((t1 - t0) & ts_mask) * tick_ns / 1000.0);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const int maxM = 4096, maxK = 4096, maxN = 8192;
+    const size_t strip_cap = 8ULL * 1024 * 1024; // Qwen4-35B dense d_strip_bytes = 8 MiB
+    void* d_x = l0.alloc_device(static_cast<size_t>(maxM) * maxK * 2);
+    void* d_suh = l0.alloc_device(static_cast<size_t>(maxK) * 2);
+    void* d_a = l0.alloc_device(static_cast<size_t>(maxM) * maxK);
+    void* d_sx = l0.alloc_device(static_cast<size_t>(maxM) * (maxK / 128) * 4);
+    void* d_svh = l0.alloc_device(static_cast<size_t>(maxN) * 2);
+    void* d_strip = l0.alloc_device(strip_cap);
+    void* d_y = l0.alloc_device(static_cast<size_t>(maxM) * maxN * 2);
+    const size_t max_w_bytes = (static_cast<size_t>(maxN) * 2048 / 256) * 64 * 2;
+    void* d_w = l0.alloc_device(max_w_bytes);
+
+    std::vector<uint16_t> h_x(static_cast<size_t>(maxM) * maxK, f32_to_bf16_rne(0.25f));
+    std::vector<uint16_t> h_suh(maxK, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<int8_t> h_a(static_cast<size_t>(maxM) * maxK, 3);
+    std::vector<float> h_sx(static_cast<size_t>(maxM) * (maxK / 128), 0.01f);
+    std::vector<uint16_t> h_svh(maxN, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<uint16_t> h_w(max_w_bytes / 2);
+    uint64_t rng = 0x123456789ABCDEFULL;
+    fill_random_payload(h_w, rng);
+    l0.h2d(d_x, h_x.data(), h_x.size() * 2);
+    l0.h2d(d_suh, h_suh.data(), h_suh.size() * 2);
+    l0.h2d(d_a, h_a.data(), h_a.size());
+    l0.h2d(d_sx, h_sx.data(), h_sx.size() * 4);
+    l0.h2d(d_svh, h_svh.data(), h_svh.size() * 2);
+    l0.h2d(d_w, h_w.data(), max_w_bytes);
+    l0.sync();
+
+    struct QShape { const char* name; int K; int N; int calls; };
+    const std::vector<QShape> shapes = {
+        {"qkv/q_proj", 2048, 8192, 40},
+        {"in_proj_z",  2048, 4096, 30},
+        {"o/out_proj", 4096, 2048, 40},
+        {"kv/sh_gu",   2048,  512, 100},
+        {"sh_down",     512, 2048, 40},
+    };
+    const float w_scale = kXeFitqV4Scale3600;
+
+    for (int M : {512, 2048, 4096}) {
+        std::printf("\n=== Qwen4-35B Dense Microbench M=%d (k4, H128_out=1, strip_cap=8MiB) ===\n", M);
+        std::printf("%-11s %4s %4s %3s | %8s %7s | %8s %7s | %8s %7s | %7s %7s\n",
+                    "Shape", "K", "N", "cnt", "g128_256", "TOPS", "g128_128", "TOPS", "row_256", "TOPS", "strip", "disp");
+        double sum_g128_disp_ms = 0.0, sum_g128_256_ms = 0.0, sum_g128_128_ms = 0.0, sum_row_256_ms = 0.0, sum_strip_ms = 0.0;
+        for (const auto& s : shapes) {
+            XeFitqV4Linear w{};
+            w.hdr.n_out = s.N; w.hdr.n_pad = s.N; w.hdr.k_in = s.K; w.hdr.k_pad = s.K;
+            w.hdr.state_bits = 16u; w.hdr.ka = 4u; w.hdr.p_extra = 0u; w.hdr.n16 = 64u; w.hdr.mask16 = 0u;
+            w.hdr.words_per_tile = 64u; w.hdr.n_tiles = static_cast<uint32_t>((static_cast<size_t>(s.N) * s.K) / 256u);
+            w.hdr.flags = kXeFitqV4FlagUseH128Out | kXeFitqV4FlagZeroSlm3600V1 | kXeFitqV4FlagSuhIsFp16;
+            w.d_payload = d_w; w.d_svh_f16 = d_svh; w.g_scale = 1.0f; w.scales_folded_into_svh = true;
+
+            const int sn = xefitq_v4_l2_strip_n_s8(s.N, s.K, kern.xe_cores, strip_cap);
+            const int n_strips = (s.N + sn - 1) / sn;
+            // Populate strip once for GEMM measurements
+            xefitq_v4_launch_strip_s8(l0, kern, w, d_strip, nullptr, 0, std::min(sn, s.N), 0);
+            l0.sync();
+
+            const int n_cnt = std::min(sn, s.N);
+            const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
+            const uint32_t gy256 = static_cast<uint32_t>((M + 255) / 256);
+            const uint32_t gy128 = static_cast<uint32_t>((M + 127) / 128);
+
+            const double us_strip = measure_us(15, [&]() {
+                for (int nb = 0; nb < s.N; nb += sn) {
+                    xefitq_v4_launch_strip_s8(l0, kern, w, d_strip, nullptr, nb, std::min(sn, s.N - nb), 0);
+                }
+            });
+            const double us_g128_256 = measure_us(15, [&]() {
+                for (int i = 0; i < n_strips; ++i) {
+                    l0.launch(kern.k_gemm_s8s8_g128_32x32, gx, gy256, 1u, 512u, 1u, 1u,
+                              d_a, d_sx, d_strip, d_svh, nullptr, d_y,
+                              M, n_cnt, s.K, i * sn, s.N, 0, s.N, w_scale, 1, 0);
+                }
+            });
+            const double us_g128_128 = measure_us(15, [&]() {
+                for (int i = 0; i < n_strips; ++i) {
+                    l0.launch(kern.k_gemm_s8s8_g128_128x128, gx, gy128, 1u, 256u, 1u, 1u,
+                              d_a, d_sx, d_strip, d_svh, nullptr, d_y,
+                              M, n_cnt, s.K, i * sn, s.N, 0, s.N, w_scale, 1, 0);
+                }
+            });
+            const double us_g128_disp = measure_us(15, [&]() {
+                for (int nb = 0; nb < s.N; nb += sn) {
+                    const int nc = std::min(sn, s.N - nb);
+                    xefitq_v4_launch_gemm_s8s8_g128(l0, kern, d_a, d_sx, d_strip, d_svh, nullptr, d_y,
+                                                    M, nc, s.K, nb, s.N, 0, s.N, w_scale, 1, 0);
+                }
+            });
+            const double us_row_256 = measure_us(15, [&]() {
+                for (int i = 0; i < n_strips; ++i) {
+                    l0.launch(kern.k_gemm_s8s8_32x32, gx, gy256, 1u, 512u, 1u, 1u,
+                              d_a, d_sx, d_strip, d_svh, nullptr, d_y,
+                              M, n_cnt, s.K, i * sn, s.N, 0, s.N, w_scale, 1, 0);
+                }
+            });
+            const double ops = 2.0 * static_cast<double>(M) * s.N * s.K;
+            std::printf("%-11s %4d %4d %3d | %6.1fus %6.1fT | %6.1fus %6.1fT | %6.1fus %6.1fT | %5.1fus %6.1fus\n",
+                        s.name, s.K, s.N, s.calls,
+                        us_g128_256, ops / (us_g128_256 * 1e6),
+                        us_g128_128, ops / (us_g128_128 * 1e6),
+                        us_row_256, ops / (us_row_256 * 1e6),
+                        us_strip, us_g128_disp);
+            sum_g128_disp_ms += us_g128_disp * s.calls / 1000.0;
+            sum_g128_256_ms  += us_g128_256  * s.calls / 1000.0;
+            sum_g128_128_ms  += us_g128_128  * s.calls / 1000.0;
+            sum_row_256_ms   += us_row_256   * s.calls / 1000.0;
+            sum_strip_ms     += us_strip     * s.calls / 1000.0;
+        }
+        // ActQ g128 across Qwen4-35B K shapes: K=2048 (170x), K=4096 (40x), K=512 (40x)
+        struct AShape { int K; int calls; };
+        double sum_actq_ms = 0.0;
+        std::printf("  ActQ g128 (use_suh=2):");
+        for (const AShape a : std::vector<AShape>{{2048, 170}, {4096, 40}, {512, 40}}) {
+            const double us_a = measure_us(15, [&]() {
+                xefitq_v4_launch_prefill_actq_g128(l0, kern, d_x, d_suh, d_a, d_sx, M, a.K, true, 2);
+            });
+            const double bytes = static_cast<double>(M) * a.K * 3.0 + static_cast<double>(M) * (a.K / 128) * 4.0 + a.K * 2.0;
+            std::printf("  K=%d(%dx)=%.1fus(%.0fGB/s)", a.K, a.calls, us_a, bytes / (us_a * 1e3));
+            sum_actq_ms += us_a * a.calls / 1000.0;
+        }
+        std::printf("\n  [MODEL-WEIGHTED SUM M=%d] g128_disp=%.2fms (256=%.2fms, 128=%.2fms, row256=%.2fms) | strip=%.2fms | actq=%.2fms | TOTAL=%.2fms\n",
+                    M, sum_g128_disp_ms, sum_g128_256_ms, sum_g128_128_ms, sum_row_256_ms,
+                    sum_strip_ms, sum_actq_ms, sum_g128_disp_ms + sum_strip_ms + sum_actq_ms);
+    }
+
+    l0.free_device(d_x); l0.free_device(d_suh); l0.free_device(d_a); l0.free_device(d_sx);
+    l0.free_device(d_svh); l0.free_device(d_strip); l0.free_device(d_y); l0.free_device(d_w);
+    l0.free_device(d_t0); l0.free_device(d_t1);
+}
+
 int main(int argc, char** argv) {
     const std::string kdir = (argc > 1) ? argv[1] : "kernels";
     bool do_bench = true;
     bool do_muse_abba = false;
     bool only_muse = false;
     bool muse_bench_only = false;
+    bool qwen4_dense_bench = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--no-bench") do_bench = false;
         else if (a == "--muse-abba") do_muse_abba = true;
         else if (a == "--only-muse") { only_muse = true; do_muse_abba = true; do_bench = false; }
         else if (a == "--muse-bench-only") { only_muse = true; muse_bench_only = true; do_muse_abba = true; do_bench = false; }
+        else if (a == "--qwen4-dense-bench") { qwen4_dense_bench = true; do_bench = false; }
     }
 
     L0Runtime l0(0);
@@ -2155,6 +2316,11 @@ int main(int argc, char** argv) {
     std::printf("Device: %s | timerResolution=%llu | ts_ns_per_tick=%.4f | timestampValidBits=%u\n",
                 dp.name, static_cast<unsigned long long>(dp.timerResolution),
                 l0.ts_ns_per_tick_, dp.kernelTimestampValidBits);
+
+    if (qwen4_dense_bench) {
+        run_qwen4_dense_bench(l0, kern);
+        return 0;
+    }
 
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     if (!only_muse) {
@@ -2251,7 +2417,8 @@ int main(int argc, char** argv) {
     ze_module_handle_t mod_mg = l0.load_module(kdir, "muse_glimmer_ops_decode128");
 
     // 6. Wave 7 Rocket C Muse-30B-KroQ Parity Regression (K=19968 SiLU+ActQ, M=5120/8192 hoist, A7-A11)
-    if (!muse_bench_only && !test_muse_rocket_c_parity(l0, kern, mod_mg, rng)) {
+    uint64_t muse_rng = 0x9E3779B97F4A7C15ULL;
+    if (!muse_bench_only && !test_muse_rocket_c_parity(l0, kern, mod_mg, muse_rng)) {
         return 1;
     }
 

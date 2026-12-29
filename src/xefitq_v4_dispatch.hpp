@@ -130,7 +130,7 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_zipf_embed = nullptr, k_lora_merge = nullptr;
     ze_kernel_handle_t k_zipf_lmh_k3p5 = nullptr, k_zipf_lmh_k4 = nullptr, k_zipf_lmh_k6 = nullptr, k_zipf_lmh_generic = nullptr;
 
-    // Prefill (256-GRF, 0 B spill on bmg_g21 & bmg_g31).
+    // Prefill (auto-large-GRF: eu=8 ActQ/Strip, eu=4 XMX GEMM; 0 B spill on bmg_g21 & bmg_g31).
     ze_kernel_handle_t k_actq_had16 = nullptr, k_actq_had128 = nullptr, k_actq_had16_g128 = nullptr, k_actq_had128_g128 = nullptr, k_silu_mul_actq = nullptr;
     ze_kernel_handle_t k_strip_k2 = nullptr, k_strip_k3 = nullptr, k_strip_k4 = nullptr, k_strip_k5 = nullptr, k_strip_b18_k4 = nullptr;
     ze_kernel_handle_t k_strip_k2p5 = nullptr, k_strip_k2p625 = nullptr, k_strip_k2p75 = nullptr, k_strip_k2p875 = nullptr, k_strip_k3p125 = nullptr;
@@ -199,7 +199,7 @@ struct XeFitqV4Kernels {
     bool try_load(L0Runtime& l0, const std::string& kernel_dir) {
         static constexpr const char* kDecFlags = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt";
         static constexpr const char* kPreFlags =
-            "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread";
+            "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-enable-auto-large-GRF-mode";
 
         ze_device_properties_t props{};
         props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
@@ -648,7 +648,10 @@ inline void xefitq_v4_launch_prefill_actq_g128(
     if (m_rows <= 0) return;
     ze_kernel_handle_t ak = use_h128 ? k.k_actq_had128_g128 : k.k_actq_had16_g128;
     if (!ak) throw std::runtime_error("missing xefitq_v4_prefill actq g128 kernel");
-    l0.launch(ak, static_cast<uint32_t>(m_rows), 1u, 1u, 128u, 1u, 1u,
+    const uint32_t m_tiles = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    const uint32_t gx = (m_tiles * n128 + 7u) >> 3;
+    l0.launch(ak, gx, 1u, 1u, 128u, 1u, 1u,
               d_x_bf16, d_suh, d_out_s8, d_sx_g128_f32, m_rows, k_dim, use_suh);
 }
 
@@ -667,7 +670,7 @@ inline void xefitq_v4_launch_strip_s8(
     void* d_w_i8, void* d_w_sc, int n_begin, int n_cnt, int write_sc) {
     const int k_dim = static_cast<int>(w.hdr.k_pad), n_tiles_n_tot = static_cast<int>(w.hdr.n_pad >> 4);
     const float w_scale = kXeFitqV4Scale3600 * (w.scales_folded_into_svh ? 1.0f : w.g_scale);
-    const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128), gy = static_cast<uint32_t>(((k_dim >> 5) + 3) / 4);
+    const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128), gy = static_cast<uint32_t>(k_dim >> 5);
     if (w.hdr.state_bits == 18u && w.hdr.n16 == 64u && k.k_strip_b18_k4 != nullptr) {
         l0.launch(k.k_strip_b18_k4, gx, gy, 1u, 128u, 1u, 1u,
                   w.d_payload, d_w_i8, d_w_sc, n_begin, n_cnt, k_dim, n_tiles_n_tot, w_scale, write_sc);
