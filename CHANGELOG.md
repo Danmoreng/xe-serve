@@ -10,6 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.20.1] - 2026-12-29
+
+### Fixed
+- **NemoChonk `--devices all --pp auto` single-GPU regression (`src/main.cpp`, `src/xefitq_v4_multigpu_plan.hpp`, `tests/test_xefitq_v4_multigpu_cpu.cpp`):** `--pp auto` sets both `pp_auto = true` and `pp_set = true` with `pp_size = 1`. In `v0.20.0`, the NemoChonk pipeline setup gated auto-PP on `&& !pp_set`, which forced non-KroQ NemoChonk checkpoints (MXFP4, EXL3, BF16) onto a single GPU (`po.pp = 1`) whenever `--pp auto` was passed explicitly. Extracted `xe2::resolve_nemochonk_pp(...)` without the `!pp_set` guard so non-KroQ checkpoints restore multi-GPU auto-PP (`po.pp = 0`) while KroQ checkpoints keep their resolved `kroq_pp_census_dir()` stage count. Reuses the unchanged `v0.20.0` 177-file kernel pack (SHA-256 `540c9ff88a05590ef2cb5538a01248bca97d2278a07caa190256472df3fee684`).
+
+---
+
 ## [0.20.0] - 2026-12-29
 
 ### Added

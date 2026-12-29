@@ -458,4 +458,16 @@ inline bool q4_pp_run_microbatch_slots(
     return true;
 }
 
+// Resolve NemoChonkPipelineOptions::pp after CLI parsing and optional KroQ census planning.
+// `--pp auto` sets both `pp_auto = true` and `pp_set = true` with `pp_size = 1`. KroQ census
+// planning clears `pp_auto = false` and stores `pp_size = plan.pp()`. Non-KroQ checkpoints
+// (MXFP4, EXL3, BF16) skip that block and still carry `pp_auto == true && pp_set == true`,
+// so gating on `!pp_set` wrongly forces single-GPU `po.pp = 1`.
+inline constexpr int resolve_nemochonk_pp(int tp_size, int ep_size, int pp_size,
+                                          bool pp_auto, bool implicit_moe_pp) noexcept {
+    if (tp_size > 1 || ep_size > 1) return 1;
+    if (pp_auto || implicit_moe_pp) return 0;
+    return pp_size;
+}
+
 } // namespace xe2
