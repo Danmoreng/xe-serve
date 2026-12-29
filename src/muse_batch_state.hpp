@@ -394,6 +394,9 @@ struct NoEvents {
     void pending_pushed() const noexcept {}
 };
 
+// A cached conversation shorter than this is given up before any longer one.
+inline constexpr int kCheapLineage = 1024;
+
 struct PrefixCacheOptions {
     bool enabled = false;
     uint64_t total_budget_bytes = 0; // total host-RAM checkpoint budget across all slots

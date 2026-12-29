@@ -27,7 +27,9 @@ limit and slot count that fit the GPU.
   use one device, `--max-concurrent 2..32`, `--kv-quant int4|bf16`,
   automatic prefill chunk size, and no TP or PP.
 - With the per-slot prefix cache, the scheduler prefers the free slot with
-  the longest reusable text prefix. It estimates prefill work from the
+  the longest reusable text prefix. Without a hit it replaces a cached
+  conversation below 1,024 tokens first, then the one that was idle longest.
+  It estimates prefill work from the
   uncached suffix until the worker validates the cache hit. Use
   `--no-prefix-cache` to disable reuse.
 - The context limit is **per slot**. KV memory grows with the configured slot
@@ -52,7 +54,8 @@ limit and slot count that fit the GPU.
   The multi-slot server rejects these options at startup or with HTTP 400
   before a stream starts. Explicit false and zero remain valid.
 - One prompt chunk can run between decode steps. A prompt that fits in one
-  chunk may bypass a runnable long prompt once. The last chunk of a long
+  chunk may bypass a runnable long prompt once. A longer prompt with at most
+  a quarter of the work left alternates chunks with it. The last chunk of a long
   prompt keeps its original priority. Long
   prefills can still increase inter-token latency. During active decode,
   a 4,096-row prefill chunk yields after 2,048 rows if at least 1,536 rows

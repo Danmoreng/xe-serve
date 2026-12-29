@@ -38,6 +38,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         vector<SlotMeta> meta((size_t)n_slots);
         deque<shared_ptr<Job>> parked;
         uint64_t slot_tick = 0;
+        vector<uint64_t> lineage_used((size_t)n_slots); // when each slot's cached conversation last finished a turn
         bool prefer_parked = true;
         RamSlotManager<Device, Events> ram_mgr{
             model, ram_cfg, events, slots, meta, parked, pending,
@@ -55,6 +56,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 } else {
                     slot_pc[(size_t)i].invalidate_live();
                 }
+                lineage_used[(size_t)i] = ++slot_tick;
             }
             if (j->stats.completion_tokens > 0)
                 j->stats.decode_ms = since(j->decode);
@@ -173,7 +175,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         const auto& next_req = pending.front()->req;
                         int best = -1;
                         int best_hit = -1;
-                        int best_held = INT_MAX;
+                        uint64_t best_age = 0;
                         const bool has_vis = !next_req.images.empty();
                         const vector<int>* next_key = !has_vis ? &next_req.prompt_ids
                             : (next_req.muse_vision &&
@@ -187,11 +189,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 break;
                             }
                             const int hit = next_key ? slot_pc[(size_t)l].reusable_len(*next_key, K > 0) : 0;
+                            // Without a hit, give up a conversation that is cheap to read again, then the oldest one.
                             const int held = slot_pc[(size_t)l].held_tokens();
-                            if (best < 0 || hit > best_hit || (hit == best_hit && held < best_held)) {
+                            const uint64_t age = held < kCheapLineage ? uint64_t(held) : kCheapLineage + lineage_used[(size_t)l];
+                            if (best < 0 || hit > best_hit || (hit == best_hit && age < best_age)) {
                                 best = l;
                                 best_hit = hit;
-                                best_held = held;
+                                best_age = age;
                             }
                         }
                         if (best < 0) break;
@@ -256,7 +260,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 vector<int> input;
                 vector<MuseGlimmerTopKRow> rows;
                 vector<int> decoding;
-                int pre = -1, short_job = -1;
+                int pre = -1, short_job = -1, small_job = -1;
+                int pre_left = 0, small_left = INT_MAX;
                 bool long_decoder = false;
                 int short_remaining = cfg.max_seq;
                 int64_t backlog = 0;
@@ -275,8 +280,15 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         const int size = int(j.req.prompt_ids.size());
                         const int reused = j.pc_checked ? 0 : max(j.admission_reuse, j.stats.cached_tokens);
                         backlog += size - max(j.pos, reused);
-                        if (pre < 0)
+                        const int left = size - max(j.pos, reused);
+                        if (pre < 0) {
                             pre = i;
+                            pre_left = left;
+                        }
+                        if (left < small_left && !j.encoding()) {
+                            small_job = i;
+                            small_left = left;
+                        }
                         const bool needs_vis_encode =
                             j.encoding() && (!j.req.muse_vision || j.req.muse_vision->needs_encode_after(reused));
                         if (short_job < 0 && size - reused <= model.chunk_limit() &&
@@ -300,7 +312,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 const bool deferred = window.defer(pre >= 0 && pre != short_job,
                                                    long_decoder || protect, events.window_now());
                 const bool bypass = short_job >= 0 && short_job != pre && (deferred || !gave_priority);
+                // Alternate chunks with a prompt that has at most a quarter of the work left, so that a request of a few
+                // chunks does not wait for a very long prompt.
+                const bool overtake = !bypass && !deferred && !gave_priority && small_job >= 0 && small_job != pre &&
+                                      int64_t(small_left) * 4 <= pre_left;
                 if (bypass) pre = short_job;
+                else if (overtake) pre = small_job;
                 else if (deferred) pre = -1;
                 if (pre >= 0) {
                     auto &j = *slots[pre];
@@ -608,7 +625,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             }
                         }
                     }
-                    gave_priority = bypass;
+                    gave_priority = bypass || overtake;
                     if (last && r.max_tokens > 1)
                         remaining = min(remaining, r.max_tokens - 1);
                     const bool pressure = DecodeWindow::under_pressure(backlog - n, remaining);

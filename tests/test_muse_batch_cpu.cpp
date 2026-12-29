@@ -461,6 +461,67 @@ void test_priority(PriorityCase scenario) {
     }
 }
 
+// A prompt of a few chunks takes turns with a much longer one instead of waiting for its end.
+void test_medium_prompt_takes_turns() {
+    Fake model;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    std::latch entered(1), queued(1);
+    std::vector<int> order;
+    model.on_prefill = [&](auto part) {
+        order.push_back(part.slot);
+        if (order.size() == 1) { entered.count_down(); queued.wait(); }
+    };
+    xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+        auto first = std::async(std::launch::async, [&] {
+            auto req = request(1);
+            req.prompt_ids.assign(1280, 42);
+            return submit(req, emit);
+        });
+        entered.wait();
+        auto req = request(1);
+        req.prompt_ids.assign(192, 42);
+        bool signalled = false;
+        req.abort_probe = [&] {
+            if (!signalled) { queued.count_down(); signalled = true; }
+            return false;
+        };
+        assert(submit(req, emit).completion_tokens == 1);
+        assert(first.get().completion_tokens == 1);
+        return 0;
+    });
+    std::vector<int> expected{0, 1, 0, 1, 0, 1};
+    expected.resize(23, 0);
+    assert(order == expected);
+}
+
+// A new prompt replaces a tiny cached conversation first, then the one that was idle longest, whatever its length.
+void test_slot_replacement_order() {
+    Fake m;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 131072;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 4096;
+    xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+        auto turn = [&](int rows, int token) {
+            auto r = request(1);
+            r.prompt_ids.assign(rows, token);
+            return submit(r, emit).cached_tokens;
+        };
+        assert(turn(32768, 10) == 0); // idle longest, but the larger one
+        assert(turn(4096, 20) == 0);
+        assert(turn(8192, 30) == 0);    // replaces the 32K conversation
+        assert(turn(4097, 20) == 4096); // still cached
+        assert(turn(2, 40) == 0);       // replaces the 8K conversation
+        assert(turn(16384, 50) == 0);   // replaces the tiny one
+        assert(turn(4098, 20) == 4097);
+        return 0;
+    }, xe2::muse_batch::NoEvents{}, pc);
+}
+
 // The sole consumer cannot drain until the worker has checked the wait
 // predicate under the queue mutex. No new request can wake it incidentally.
 void test_idle_wakeup() {
@@ -1569,6 +1630,8 @@ void test_single_active_tree_turbo() {
 int main() {
     test_single_active_tree_turbo();
     test_penalties_match_serial();
+    test_medium_prompt_takes_turns();
+    test_slot_replacement_order();
     test_vision_prefix_cache();
     test_replay_assistant_history();
     test_cache_independent_prefill();
@@ -1753,7 +1816,7 @@ int main() {
             assert(st_b2.cached_tokens == (int)b1.prompt_ids.size() && st_b2.prefill_tokens == 1);
             assert(m.prefill_slots.back() == 1);
 
-            // Vision turn picks slot with smallest held_tokens (slot 0: 18 vs slot 1: 21) and invalidates only that slot.
+            // Both conversations are tiny: the vision turn takes the shorter one (slot 0: 18, slot 1: 21) and invalidates only that slot.
             auto vis = image_request(1);
             auto st_v = submit(vis, emit);
             assert(st_v.cached_tokens == 0);
