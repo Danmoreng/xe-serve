@@ -178,10 +178,6 @@ CONTRACTS = (
 # Explicit, documented waivers for capabilities not yet implemented on specific engines.
 # Stale waivers (where the capability now passes) fail the gate so this map only shrinks.
 WAIVERS = {
-    ("lfm3", "exl3_loader_or_native_mxfp4"): (
-        "LFM3 is an official BF16-only checkpoint family; quantization is explicitly unsupported "
-        "and the strict config/weight loader refuses quantized variants fail-closed."
-    ),
     ("inkling2", "tool_calling"): (
         "Tokenizer::supports_tool_calling() explicitly refuses inkling2/inkling2_loop "
         "fail-closed (no official tool-calling chat template)."
@@ -303,7 +299,7 @@ def main() -> int:
             "ts_mbu": bool(re.search(r"\b(?:ts_project|ts_mbu_active|ts_projection_name|ts_record)\b", eng_blob)),
             "decode128_module": bool(re.search(r'"[A-Za-z0-9_]+_decode128"', eng_blob)),
             "exl3_loader_or_native_mxfp4": bool(
-                re.search(r"\b(?:exl3|EXL3|Exl3|mxfp4|MXFP4)\w*", eng_blob)
+                re.search(r"\b(?:exl3|EXL3|Exl3|mxfp4|MXFP4|xefitq|XeFitq|XEFITQ)\w*", eng_blob)
             ),
             "prefix_cache": bool(
                 re.search(

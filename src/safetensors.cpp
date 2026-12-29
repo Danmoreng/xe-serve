@@ -3,6 +3,7 @@
 
 #include "safetensors.hpp"
 #include "json_mini.hpp"
+#include "xefitq_v4_format.hpp"
 #ifndef XE_SAFETENSORS_CPU_ONLY
 #include "l0_runtime.hpp"
 #endif
@@ -897,6 +898,174 @@ const TensorView& SafetensorsStore::get(const std::string& name) const {
     auto it = tensors_.find(name);
     if (it == tensors_.end()) throw std::runtime_error("Missing tensor in safetensors: " + name);
     return it->second;
+}
+
+XeFitqDetectResult detect_xefitq_format(const SafetensorsStore& st) {
+    XeFitqDetectResult res;
+    auto fail = [&](std::string msg) -> XeFitqDetectResult {
+        res.tag = QuantFormatTag::Unknown;
+        res.wire_ver_u32 = 0;
+        res.is_canonical_kroq = false;
+        res.wire_magic.clear();
+        res.error = std::move(msg);
+        return res;
+    };
+    auto ends_with = [](const std::string& s, const char* suf) -> bool {
+        const size_t n = std::strlen(suf);
+        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+    };
+    auto meta_val = [&](const char* key) -> std::string {
+        auto it = st.metadata().find(key);
+        return it == st.metadata().end() ? std::string{} : it->second;
+    };
+
+    const std::string qm = meta_val("quant_method");
+    const std::string ft = meta_val("format_type");
+    const std::string wv = meta_val("wire_ver");
+    const std::string kv = meta_val("kroq_version");
+
+    uint32_t meta_ver = 0;
+    bool meta_claims_kroq = false;
+    bool meta_conflicts = false;
+    if (!kv.empty()) {
+        if (kv == "1.0" || kv == "1" || kv == "4.1" || kv == "41") {
+            meta_claims_kroq = true;
+            meta_ver = kXeFitqV4WireVer41;
+        } else {
+            return fail("KroQ fail-closed: unsupported metadata kroq_version='" + kv + "'");
+        }
+    }
+    if (qm == "kroq" || qm == "kroq_v1" || qm == "kroq_v1.0" ||
+        ft == "kroq" || ft == "kroq_v1" || ft == "kroq_wire_v1" ||
+        qm == "xefitq_v4p1" || ft == "xefitq_wire_v4p1") {
+        meta_claims_kroq = true;
+        meta_ver = kXeFitqV4WireVer41;
+    } else if (qm == "xefitq_v4" || qm == "xefitq" || ft == "xefitq_wire_v4") {
+        meta_claims_kroq = true;
+        if (meta_ver == 0) meta_ver = kXeFitqV4WireVer40;
+    } else if (!qm.empty()) {
+        meta_conflicts = true;
+    }
+    if (!wv.empty() && meta_claims_kroq) {
+        uint32_t parsed_wv = 0;
+        if (wv == "1" || wv == "1.0" || wv == "4.1" || wv == "41") parsed_wv = kXeFitqV4WireVer41;
+        else if (wv == "4.0" || wv == "4" || wv == "40") parsed_wv = kXeFitqV4WireVer40;
+        else return fail("KroQ fail-closed: unsupported metadata wire_ver='" + wv + "'");
+        if (meta_ver != 0 && parsed_wv != meta_ver) {
+            return fail("KroQ fail-closed: metadata quant_method/format_type conflicts with wire_ver='" + wv + "'");
+        }
+        meta_ver = parsed_wv;
+    }
+
+    size_t linear_headers = 0, zipf_headers = 0;
+    bool has_exl3_trellis = false, has_legacy_packed_words = false, has_warped_lut = false;
+    bool any_zeroslm = false;
+    bool any_canonical_kroq = false;
+    uint32_t hdr_ver = 0;
+    std::string first_linear_magic, first_zipf_magic;
+
+    for (const auto& [name, tv] : st.tensors()) {
+        if (ends_with(name, ".trellis")) has_exl3_trellis = true;
+        if (ends_with(name, ".packed_words") || name == "packed_words") has_legacy_packed_words = true;
+        if (ends_with(name, ".xefitq_v4.warped_lut_s8") || name == "xefitq_v4.warped_lut_s8" ||
+            ends_with(name, ".kroq_v1.warped_lut_s8") || ends_with(name, ".kroq.warped_lut_s8")) {
+            has_warped_lut = true;
+            if (tv.nbytes != 256u) {
+                return fail("KroQ fail-closed: warped_lut_s8 '" + name + "' has " +
+                            std::to_string(tv.nbytes) + " bytes (expected 256)");
+            }
+            continue;
+        }
+        if (ends_with(name, ".kroq_v1.header") || ends_with(name, ".kroq.header") ||
+            ends_with(name, ".xefitq_v4p1.header") || ends_with(name, ".xefitq_v4.header") ||
+            ends_with(name, ".xefitq.header")) {
+            if (tv.nbytes != kXeFitqV4HeaderWords * sizeof(uint32_t)) {
+                return fail("KroQ fail-closed: header '" + name + "' has " +
+                            std::to_string(tv.nbytes) + " bytes (expected 48)");
+            }
+            std::array<uint32_t, kXeFitqV4HeaderWords> words{};
+            if (SafetensorsStore::is_virtual(tv)) st.read_tensor(tv, words.data());
+            else std::memcpy(words.data(), tv.data, words.size() * sizeof(uint32_t));
+            XeFitqV4Header parsed{};
+            std::string herr;
+            if (!parse_xefitq_v4_header(words, parsed, &herr)) {
+                return fail("KroQ fail-closed: invalid header '" + name + "': " + herr);
+            }
+            if (hdr_ver == 0) hdr_ver = parsed.wire_ver_u32;
+            else if (hdr_ver != parsed.wire_ver_u32) {
+                return fail("KroQ fail-closed: mixed wire_ver headers in store (" +
+                            std::to_string(hdr_ver) + " vs " + std::to_string(parsed.wire_ver_u32) + ")");
+            }
+            if (parsed.zeroslm_3600()) any_zeroslm = true;
+            if (parsed.is_canonical_kroq()) any_canonical_kroq = true;
+            if (first_linear_magic.empty()) first_linear_magic = parsed.magic_name();
+            ++linear_headers;
+            continue;
+        }
+        if (ends_with(name, ".kroq_v1_zipf.header") || ends_with(name, ".kroq_zipf.header") ||
+            ends_with(name, ".kroq.zipf.header") || ends_with(name, ".krz1.header") ||
+            ends_with(name, ".xefitq_v4p1_zipf.header") || ends_with(name, ".xefitq_zipf.header") ||
+            ends_with(name, ".xez4.header")) {
+            if (tv.nbytes < 32u || (tv.nbytes % 4u) != 0u) {
+                return fail("KroQ fail-closed: Zipf header '" + name + "' invalid size " + std::to_string(tv.nbytes));
+            }
+            std::vector<uint32_t> zwords(tv.nbytes / sizeof(uint32_t), 0u);
+            if (SafetensorsStore::is_virtual(tv)) st.read_tensor(tv, zwords.data());
+            else std::memcpy(zwords.data(), tv.data, tv.nbytes);
+            if (!is_kroq_zipf_magic(zwords[0])) {
+                return fail("KroQ fail-closed: Zipf header '" + name + "' bad magic (expected KRZ1 or legacy XEZ4)");
+            }
+            const bool is_krz1 = (zwords[0] == kKroqMagicKrz1);
+            const bool valid_ver = is_krz1
+                ? (zwords[1] == kKroqWireVer1 || zwords[1] == kXeFitqV4WireVer41)
+                : (zwords[1] == kXeFitqV4WireVer40Raw || zwords[1] == kXeFitqV4WireVer40 || zwords[1] == kXeFitqV4WireVer41);
+            if (!valid_ver) {
+                return fail("KroQ fail-closed: Zipf header '" + name + "' unsupported wire_ver");
+            }
+            if (is_krz1) any_canonical_kroq = true;
+            if (first_zipf_magic.empty()) first_zipf_magic = kroq_magic_name(zwords[0]);
+            res.has_zipf_lmhead = true;
+            ++zipf_headers;
+        }
+    }
+
+    const bool has_any_kroq = meta_claims_kroq || linear_headers > 0 || zipf_headers > 0 || has_warped_lut;
+    if (!has_any_kroq) {
+        if (has_legacy_packed_words) {
+            return fail("KroQ fail-closed: legacy scalar packed_words checkpoint is unsupported");
+        }
+        if (has_exl3_trellis) res.tag = QuantFormatTag::Exl3Mul1;
+        else if (st.num_tensors() > 0) res.tag = QuantFormatTag::Native;
+        else res.tag = QuantFormatTag::Unknown;
+        return res;
+    }
+
+    if (meta_conflicts) {
+        return fail("KroQ fail-closed: conflicting metadata quant_method='" + qm + "' with KroQ tensors");
+    }
+    if (has_legacy_packed_words) {
+        return fail("KroQ fail-closed: legacy scalar packed_words tensor present in KroQ checkpoint");
+    }
+    if (linear_headers == 0 && zipf_headers == 0) {
+        return fail("KroQ fail-closed: metadata/LUT claims KroQ but no *.kroq*.header or *.xefitq_v4*.header tensor found");
+    }
+    const uint32_t final_ver = (hdr_ver != 0) ? hdr_ver : (meta_ver != 0 ? meta_ver : kXeFitqV4WireVer41);
+    if (meta_ver != 0 && hdr_ver != 0 && meta_ver != hdr_ver) {
+        return fail("KroQ fail-closed: metadata wire_ver (" + std::to_string(meta_ver) +
+                    ") conflicts with tensor headers (" + std::to_string(hdr_ver) + ")");
+    }
+    res.wire_ver_u32 = final_ver;
+    res.tag = (final_ver == kXeFitqV4WireVer41) ? QuantFormatTag::XeFitqV4p1 : QuantFormatTag::XeFitqV4;
+    res.zeroslm_3600 = any_zeroslm || (final_ver == kXeFitqV4WireVer41 && !has_warped_lut);
+    res.is_canonical_kroq = any_canonical_kroq;
+    res.wire_magic = !first_linear_magic.empty() ? first_linear_magic : first_zipf_magic;
+    return res;
+}
+
+XeFitqDetectResult detect_xefitq_format_or_throw(const SafetensorsStore& st) {
+    XeFitqDetectResult res = detect_xefitq_format(st);
+    if (!res.ok()) throw std::runtime_error(res.error);
+    return res;
 }
 
 } // namespace xe2

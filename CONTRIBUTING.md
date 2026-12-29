@@ -51,12 +51,13 @@ Before touching kernels, engines, or speculative decoding, load the matching rep
 
 | Area | Skill |
 |---|---|
+| Design principles, roofline goals (`perf/goals.json`), empirical research | [`skills/design-principles/SKILL.md`](skills/design-principles/SKILL.md) · [`skills/project-goals/SKILL.md`](skills/project-goals/SKILL.md) · [`skills/empirical-research/SKILL.md`](skills/empirical-research/SKILL.md) |
 | Rules, rule IDs (`XS-*`), ratchets, DMA/VMEM/RAII, long-context `ndiff = 0` | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
 | Repo map, 12 engines, closed dead ends | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
 | OpenCL `.cl` kernels, GRF/0-spill gates, AB/BA timing | [`skills/xe-serve-kernel-pr/SKILL.md`](skills/xe-serve-kernel-pr/SKILL.md) |
 | Xe2/XMX roofline playbooks, DPAS/SLM FlashDecoding, verified dead ends | [`skills/xe-serve-xe2-xmx-playbooks/SKILL.md`](skills/xe-serve-xe2-xmx-playbooks/SKILL.md) |
-| Upstream Intel XPU/Xe2 optimization & kernel-doctor reference | [`skills/intel-xpu-inference-optimisation/SKILL.md`](skills/intel-xpu-inference-optimisation/SKILL.md) |
-| Speculative decoding (MTP, DFlash-2, Glimpse, DSpark, suffix) | [`skills/xe-serve-speculative-decoding/SKILL.md`](skills/xe-serve-speculative-decoding/SKILL.md) |
+| Upstream Intel XPU/Xe2 optimization & kernel-doctor reference | [`docs/reference/intel-xpu-inference-optimisation/SKILL.md`](docs/reference/intel-xpu-inference-optimisation/SKILL.md) |
+| Speculative decoding (MTP, DFlash-2, Glimpse, DSpark, suffix) | [`docs/reference/speculative-decoding.md`](docs/reference/speculative-decoding.md) |
 | Adding a new model architecture or sidecar (Day-0 X-Ray gate) | [`skills/xe-serve-adding-a-model/SKILL.md`](skills/xe-serve-adding-a-model/SKILL.md) |
 
 Full router (KV/prefix cache, MoE offload, multi-GPU, serving, quant finder, rig advisor): [`AGENTS.md`](AGENTS.md) · Review tiers & blockers: [`REVIEW.md`](REVIEW.md).
@@ -77,7 +78,7 @@ Full router (KV/prefix cache, MoE offload, multi-GPU, serving, quant finder, rig
     --long-context --context-depths 8192,32768,65536,131072 \
     --axes spec_vs_serial,graph_vs_eager,batch_vs_solo --thinking both
   ```
-  (Checks greedy **and** real model-card `T > 0` coupled sampling across `pos0 % 16` boundaries, thinking OFF & ON, with anti-vacuous depth enforcement; `src/` changes that affect logits, KV cache, routing, speculation, or batch/TP execution follow the same rule, or state `N/A: <reason>`.)
+  (Checks greedy **and** real model-card `T > 0` coupled sampling across `pos0 % 16` boundaries, thinking OFF & ON, with anti-vacuous depth enforcement; `src/` changes that affect logits, KV cache, routing, speculation, or batch/TP execution follow the same rule, or state `N/A: <reason>`. For uncoupled Leviathan/Chen linear rejection sampling where a PR alters proposal `q` or adaptive-`K` draw counts, `T > 0` trajectory `ndiff = 0` vs serial is waived when greedy `8K -> 128K+` passes `100%`, the exact `min(1, p/q)` / `(p - q)_+` & rollback invariants are preserved, and the full `T > 0` long-context receipts + mismatches are published — see [`REVIEW.md`](REVIEW.md) §2.)
 - **Benchmarks:** always measure with **real model-card sampling** across the context curve (`4K → 64K+`), never greedy `temp=0` headline speed numbers.
 - **Privacy hygiene:** no personal host paths (`/home/<user>/...`), LAN IPs, tokens, or credentials in code, tests, or commit messages (Gate 7 enforces this).
 

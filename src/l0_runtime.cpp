@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string>
 
 namespace xe2 {
 
@@ -477,6 +478,7 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     spin_us_ = parse_wait_us_env("XE_L0_SPIN_US", std::getenv("XE_L0_SPIN_US"), 200u, 20000u);
     yield_limit_us_ = parse_wait_us_env("XE_L0_YIELD_LIMIT_US", std::getenv("XE_L0_YIELD_LIMIT_US"), 2000u, 50000u);
     force_host_visible_events_ = env_flag_on("XE_L0_HOST_VISIBLE_EVENTS");
+    ccs_signal_barrier_ = env_flag_on("XE_L0_CCS_SIGNAL_BARRIER");
 }
 
 bool L0Runtime::try_drain_for_teardown() noexcept {
@@ -504,6 +506,9 @@ L0Runtime::~L0Runtime() {
     };
     // Command lists, fences, and queues first: they may still refer to events, kernels, and backing memory.
     for (auto rc : recorded_bcs_cls_) record(zeCommandListDestroy(rc));
+    for (auto& f : copy_queue_fences_) {
+        if (f) { record(zeFenceDestroy(f)); f = nullptr; }
+    }
     if (copy_queue2_) record(zeCommandQueueDestroy(copy_queue2_));
     if (copy_queue_) record(zeCommandQueueDestroy(copy_queue_));
     if (copy_cl2_) record(zeCommandListDestroy(copy_cl2_));
@@ -603,6 +608,8 @@ L0Runtime::~L0Runtime() {
         if (record(zeMemFree(context_, hp.first)) == ZE_RESULT_SUCCESS) HostPinBudget::process().release(hp.second);
     }
     host_allocs_.clear();
+    xefitq_h128_dots_ = nullptr;
+    xefitq_h128_dots_bytes_ = 0;
     for (const auto& dp : device_allocs_) record(zeMemFree(context_, dp.first));
     device_allocs_.clear();
     if (owns_context_ && context_) record(zeContextDestroy(context_));
@@ -898,6 +905,20 @@ ze_kernel_handle_t L0Runtime::clone_kernel(ze_module_handle_t mod, const std::st
 
 void* L0Runtime::alloc_device(size_t bytes, size_t align) {
     return alloc_device_impl(bytes, align, uncompressed_policy_ == UncompressedPolicy::All);
+}
+
+void* L0Runtime::ensure_xefitq_h128_dots(int n_rows) {
+    if (n_rows <= 0) return xefitq_h128_dots_;
+    const size_t need = static_cast<size_t>(n_rows) * sizeof(float);
+    if (xefitq_h128_dots_ != nullptr && xefitq_h128_dots_bytes_ >= need) return xefitq_h128_dots_;
+    if (xefitq_h128_dots_ != nullptr) {
+        throw std::runtime_error("KroQ H_128 decode scratch is too small for n_rows=" + std::to_string(n_rows));
+    }
+    // 1 Mi floats covers every dense KroQ linear (and 128K-vocab heads) without relocating.
+    const size_t cap = std::max(need, static_cast<size_t>(1u << 20) * sizeof(float));
+    xefitq_h128_dots_ = alloc_device(cap, 64);
+    xefitq_h128_dots_bytes_ = cap;
+    return xefitq_h128_dots_;
 }
 
 void* L0Runtime::alloc_device_peer(size_t bytes, size_t align) {
@@ -1255,6 +1276,26 @@ bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
     ze_command_queue_handle_t cq = nullptr;
     if (zeCommandQueueCreate(context_, device_, &rqd, &cq) == ZE_RESULT_SUCCESS) {
         copy_queue_ = cq;
+        if (use_queue_fences_) {
+            bool cf_ok = true;
+            for (size_t i = 0; i < kQueueFences; ++i) {
+                ze_fence_desc_t fd{};
+                fd.stype = ZE_STRUCTURE_TYPE_FENCE_DESC;
+                fd.flags = ZE_FENCE_FLAG_SIGNALED;
+                if (zeFenceCreate(copy_queue_, &fd, &copy_queue_fences_[i]) != ZE_RESULT_SUCCESS) {
+                    cf_ok = false;
+                    break;
+                }
+            }
+            if (!cf_ok) {
+                for (auto& f : copy_queue_fences_) {
+                    if (f) { (void)zeFenceDestroy(f); f = nullptr; }
+                }
+                use_copy_queue_fences_ = false;
+            } else {
+                use_copy_queue_fences_ = true;
+            }
+        }
     }
     if (copy_cl2_ != nullptr && copy_ord2_ != UINT32_MAX) {
         ze_command_queue_desc_t rqd2 = rqd;
@@ -1300,10 +1341,10 @@ void L0Runtime::copy_bcs_routed(BcsLane lane, bool is_h2d, void* dst, const void
     if (cl == active_cl_) drain_before_imm_append();
     if (is_h2d) {
         rt_h2d_bytes_ += bytes;
-        HostProfile::note_h2d(bytes);
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_h2d(bytes);
     } else {
         rt_d2h_bytes_ += bytes;
-        HostProfile::note_d2h(bytes);
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2h(bytes);
     }
     ze_check(zeCommandListAppendMemoryCopy(cl, dst, src, bytes, signal, wait_count, waits), "copy_bcs_routed");
 }
@@ -1318,7 +1359,7 @@ void L0Runtime::bcs_barrier_signal(BcsLane lane, ze_event_handle_t ev) {
     ze_command_list_handle_t cl = resolve_bcs_list(lane, true);
     if (cl == active_cl_) drain_before_imm_append();
     ++rt_barriers_;
-    HostProfile::note_barrier();
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_barrier();
     ze_check(zeCommandListAppendBarrier(cl, ev, 0, nullptr), "bcs_barrier_signal");
 }
 
@@ -1418,7 +1459,24 @@ void L0Runtime::end_record_bcs(ze_command_list_handle_t cl) {
 
 void L0Runtime::submit_recorded_bcs(ze_command_list_handle_t cl) {
     const HostScope prof(HostPhase::Submit);
-    ze_check(zeCommandQueueExecuteCommandLists(copy_queue_, 1, &cl, nullptr), "zeCommandQueueExecuteCommandLists(bcs)");
+    ze_fence_handle_t fence = nullptr;
+    size_t slot = 0;
+    if (use_copy_queue_fences_) {
+        slot = static_cast<size_t>(copy_submit_seq_ % kQueueFences);
+        const uint64_t prev_seq = copy_fence_seq_[slot];
+        if (prev_seq > copy_synced_seq_ && copy_queue_fences_[slot] != nullptr) {
+            wait_bcs_submission(prev_seq);
+        }
+        fence = copy_queue_fences_[slot];
+        if (fence != nullptr) {
+            ze_check(zeFenceReset(fence), "zeFenceReset(bcs)");
+        }
+    }
+    ze_check(zeCommandQueueExecuteCommandLists(copy_queue_, 1, &cl, fence), "zeCommandQueueExecuteCommandLists(bcs)");
+    ++copy_submit_seq_;
+    if (fence != nullptr) {
+        copy_fence_seq_[slot] = copy_submit_seq_;
+    }
     bcs_replay_submitted_ = true;
 }
 
@@ -1437,7 +1495,7 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     const HostScope prof(HostPhase::Sync);
     ++rt_syncs_;
-    HostProfile::note_sync_event();
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_event();
     ze_check(host_wait([ev] { return zeEventQueryStatus(ev); },
                        [ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }),
              "zeEventHostSynchronize");
@@ -1446,10 +1504,16 @@ void L0Runtime::event_host_sync(ze_event_handle_t ev) {
 void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
     const HostScope prof(HostPhase::Sync);
     ++rt_syncs_;
-    HostProfile::note_sync_event();
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_event();
     if (!spin_sync_ || spin_us == 0) {
-        HostProfile::note_wait_outcome(true);
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_wait_outcome(true);
         ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+        return;
+    }
+    const ze_result_t r0 = zeEventQueryStatus(ev);
+    if (r0 != ZE_RESULT_NOT_READY) {
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_wait_outcome(false);
+        ze_check(r0, "zeEventHostSynchronize");
         return;
     }
     using std::chrono::microseconds;
@@ -1460,7 +1524,7 @@ void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
         [ev] { return zeEventQueryStatus(ev); },
         [ev] { return zeEventHostSynchronize(ev, UINT64_MAX); },
         &blocked);
-    HostProfile::note_wait_outcome(blocked);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_wait_outcome(blocked);
     ze_check(r, "zeEventHostSynchronize");
 }
 
@@ -1475,7 +1539,7 @@ void L0Runtime::h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_ev
     if (bytes == 0) throw std::runtime_error("h2d_bcs of zero bytes cannot signal its event");
     if (!copy_cl_) throw std::runtime_error("h2d_bcs without a copy engine (call init_copy_engine first)");
     rt_h2d_bytes_ += bytes;
-    HostProfile::note_h2d(bytes);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_h2d(bytes);
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_dev, src_host, bytes, signal_or_null, 0, nullptr), "h2d_bcs");
 }
 
@@ -1483,7 +1547,7 @@ void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_ev
     if (bytes == 0) return;
     if (!copy_cl_) throw std::runtime_error("d2h_bcs without a copy engine (call init_copy_engine first)");
     rt_d2h_bytes_ += bytes;
-    HostProfile::note_d2h(bytes);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2h(bytes);
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_host, src_dev, bytes, signal_or_null, 0, nullptr), "d2h_bcs");
 }
 
@@ -1496,7 +1560,7 @@ void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_e
     ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
     if (!cl) throw std::runtime_error("h2d_bcs2 without a copy engine (call init_copy_engine first)");
     rt_h2d_bytes_ += bytes;
-    HostProfile::note_h2d(bytes);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_h2d(bytes);
     ze_check(zeCommandListAppendMemoryCopy(cl, dst_dev, src_host, bytes, signal_or_null, wait_count, waits), "h2d_bcs2");
 }
 
@@ -1509,7 +1573,7 @@ void L0Runtime::d2h_bcs2(void* dst_host, const void* src_dev, size_t bytes, ze_e
     ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
     if (!cl) throw std::runtime_error("d2h_bcs2 without a copy engine (call init_copy_engine first)");
     rt_d2h_bytes_ += bytes;
-    HostProfile::note_d2h(bytes);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2h(bytes);
     ze_check(zeCommandListAppendMemoryCopy(cl, dst_host, src_dev, bytes, signal_or_null, wait_count, waits), "d2h_bcs2");
 }
 
@@ -1552,29 +1616,81 @@ void L0Runtime::ccs_wait(ze_event_handle_t ev) {
     ze_check(zeCommandListAppendWaitOnEvents(active_cl_, 1, &ev), "ccs_wait");
 }
 
+void L0Runtime::ccs_wait_many(const ze_event_handle_t* evs, uint32_t count) {
+    if (count == 0u) return;
+    drain_before_imm_append();
+    ze_check(zeCommandListAppendWaitOnEvents(active_cl_, count, const_cast<ze_event_handle_t*>(evs)), "ccs_wait_many");
+}
+
 void L0Runtime::ccs_barrier_signal(ze_event_handle_t ev) {
     drain_before_imm_append();
     ++rt_barriers_;
-    HostProfile::note_barrier();
-    ze_check(zeCommandListAppendBarrier(active_cl_, ev, 0, nullptr), "ccs_barrier_signal");
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_barrier();
+    // Both immediate (cmdlist_) and recorded (begin_record()) CCS command lists are created with
+    // ZE_COMMAND_LIST_FLAG_IN_ORDER, so AppendSignalEvent strictly orders after prior CCS work and
+    // honors ev's signal coherency scope without the redundant full-pipeline AppendBarrier stall.
+    if (ccs_signal_barrier_) [[unlikely]] {
+        ze_check(zeCommandListAppendBarrier(active_cl_, ev, 0, nullptr), "ccs_barrier_signal");
+        return;
+    }
+    ze_check(zeCommandListAppendSignalEvent(active_cl_, ev), "ccs_barrier_signal");
+}
+
+void L0Runtime::wait_bcs_submission(uint64_t seq) {
+    if (seq <= copy_synced_seq_) return;
+    if (use_copy_queue_fences_ && seq <= copy_submit_seq_) {
+        const size_t slot = static_cast<size_t>((seq - 1u) % kQueueFences);
+        ze_fence_handle_t fence = copy_queue_fences_[slot];
+        if (fence != nullptr && copy_fence_seq_[slot] == seq) {
+            const HostScope prof(HostPhase::Sync);
+            ++rt_syncs_;
+            if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_bcs0();
+            ze_check(host_wait([fence]() { return zeFenceQueryStatus(fence); },
+                               [fence](uint64_t ns) { return zeFenceHostSynchronize(fence, ns); }),
+                     "zeFenceHostSynchronize(bcs)");
+            if (seq > copy_synced_seq_) copy_synced_seq_ = seq;
+            if (copy_synced_seq_ >= copy_submit_seq_) bcs_replay_submitted_ = false;
+            return;
+        }
+    }
+    if (copy_queue_) {
+        bcs_replay_submitted_ = true;
+        sync_bcs();
+    }
 }
 
 void L0Runtime::sync_bcs() {
     const HostScope prof(HostPhase::Sync);
     if (copy_cl_) {
         ++rt_syncs_;
-        HostProfile::note_sync_bcs0();
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_bcs0();
         ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(copy_cl_, ns); }), "sync_bcs");
     }
     if (copy_cl2_) {
         ++rt_syncs_;
-        HostProfile::note_sync_bcs1();
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_bcs1();
         ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(copy_cl2_, ns); }), "sync_bcs2");
     }
     if (copy_queue_ && bcs_replay_submitted_) {
+        const uint64_t seq = copy_submit_seq_;
+        if (use_copy_queue_fences_ && seq > copy_synced_seq_) {
+            const size_t slot = static_cast<size_t>((seq - 1u) % kQueueFences);
+            ze_fence_handle_t fence = copy_queue_fences_[slot];
+            if (fence != nullptr && copy_fence_seq_[slot] == seq) {
+                ++rt_syncs_;
+                if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_bcs0();
+                ze_check(host_wait([fence]() { return zeFenceQueryStatus(fence); },
+                                   [fence](uint64_t ns) { return zeFenceHostSynchronize(fence, ns); }),
+                         "sync_bcs(fence)");
+                copy_synced_seq_ = seq;
+                bcs_replay_submitted_ = false;
+                return;
+            }
+        }
         ++rt_syncs_;
-        HostProfile::note_sync_bcs0();
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_bcs0();
         ze_check(host_wait([this](uint64_t ns) { return zeCommandQueueSynchronize(copy_queue_, ns); }), "sync_bcs(queue)");
+        copy_synced_seq_ = seq;
         bcs_replay_submitted_ = false;
     }
 }
@@ -1583,7 +1699,7 @@ void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {
     if (bytes == 0) return;
     drain_before_imm_append();
     rt_h2d_bytes_ += bytes;
-    HostProfile::note_h2d(bytes);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_h2d(bytes);
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_host, bytes, nullptr, 0, nullptr), "h2d");
 }
 
@@ -1591,14 +1707,14 @@ void L0Runtime::d2h(void* dst_host, const void* src_dev, size_t bytes) {
     if (bytes == 0) return;
     drain_before_imm_append();
     rt_d2h_bytes_ += bytes;
-    HostProfile::note_d2h(bytes);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2h(bytes);
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_host, src_dev, bytes, nullptr, 0, nullptr), "d2h");
 }
 
 void L0Runtime::d2d(void* dst_dev, const void* src_dev, size_t bytes) {
     if (bytes == 0) return;
     drain_before_imm_append();
-    HostProfile::note_d2d(bytes);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2d(bytes);
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_dev, bytes, nullptr, 0, nullptr), "d2d");
 }
 
@@ -1607,7 +1723,7 @@ void L0Runtime::d2d_2d(void* dst_dev, size_t dst_pitch_bytes, size_t dst_col_byt
                        size_t width_bytes, size_t height_rows) {
     if (width_bytes == 0 || height_rows == 0) return;
     drain_before_imm_append();
-    HostProfile::note_d2d(width_bytes * height_rows);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2d(width_bytes * height_rows);
     const ze_copy_region_t dst_reg{
         static_cast<uint32_t>(dst_col_bytes), 0u, 0u,
         static_cast<uint32_t>(width_bytes), static_cast<uint32_t>(height_rows), 0u
@@ -1634,14 +1750,21 @@ void L0Runtime::memset_zero(void* dst_dev, size_t bytes) {
 void L0Runtime::barrier() {
     drain_before_imm_append();
     ++rt_barriers_;
-    HostProfile::note_barrier();
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_barrier();
     ze_check(zeCommandListAppendBarrier(active_cl_, nullptr, 0, nullptr), "barrier");
 }
 
 template <class Poll, class Wait> ze_result_t L0Runtime::host_wait(Poll&& poll, Wait&& wait) {
     if (!spin_sync_ || yield_limit_us_ == 0) {
-        HostProfile::note_wait_outcome(true);
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_wait_outcome(true);
         return wait(UINT64_MAX);
+    }
+    // Zero-clock fast path when the GPU work / fence / idle BCS list is already complete
+    // (common on rank-1 sync after rank-0 and post-CCS sync_bcs()).
+    const ze_result_t r0 = poll();
+    if (r0 != ZE_RESULT_NOT_READY) {
+        if (host_profile_enabled_) [[unlikely]] HostProfile::note_wait_outcome(false);
+        return r0;
     }
     using std::chrono::microseconds;
     const uint32_t spin_us = std::min(spin_us_, yield_limit_us_);
@@ -1649,7 +1772,7 @@ template <class Poll, class Wait> ze_result_t L0Runtime::host_wait(Poll&& poll, 
     const ze_result_t r = spin_then_block_batched_status(
         ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_limit_us_),
         std::forward<Poll>(poll), [&] { return wait(UINT64_MAX); }, &blocked);
-    HostProfile::note_wait_outcome(blocked);
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_wait_outcome(blocked);
     return r;
 }
 
@@ -1660,7 +1783,7 @@ template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
 void L0Runtime::sync() {
     const HostScope prof(HostPhase::Sync);
     ++rt_syncs_;
-    HostProfile::note_sync_ccs();
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_ccs();
     ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(cmdlist_, ns); }), "sync");
 }
 

@@ -99,6 +99,7 @@ SUITES = [
     cpp("test_hy41_async_cpu", srcs=["src/hy41_engram.cpp", "src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
     cpp("test_hy41_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_hy41_tp_cpu", flags=PTHREAD),
+    cpp("test_hy41_tp_overlap_cpu", flags=PTHREAD),
     cpp("test_hy41_exl3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
@@ -203,6 +204,12 @@ SUITES = [
     cpp("test_xedraft_ar32_cpu"),
     cpp("test_xedraft_contract_cpu"),
     cpp("test_xedraft_loader_cpu"),
+    cpp("test_xefitq_v4_cpu", srcs=["src/safetensors.cpp"],
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
+        flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
+    cpp("test_xefitq_v4_multigpu_cpu", srcs=["src/safetensors.cpp"],
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
+        flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
     cpp("test_propose_finish_pool_cpu", opt=["-O1", "-g", "-fsanitize=thread"], flags=PTHREAD),
     # Needs the tokenizer and structured-output sources.
     cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
@@ -365,6 +372,7 @@ SUITES = [
     cpp("test_dense_batch_v2_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_wait_elimination_all_engines_cpu", flags=PTHREAD),
     cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_sku_vram_and_dispatch_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table
@@ -387,6 +395,7 @@ SUITES = [
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
     py("test_exact_parity_harness_cpu"),  # universal 11-family byte-exact parity harness unit tests
+    py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
@@ -404,6 +413,8 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_xefitq_v4_batch_xmx_gpu": "needs an Intel GPU and compiled kernel modules (KroQ Sprint K2 batch XMX parity and ABBA microbench)",
+    "test_xefitq_v4_moe_gpu": "needs an Intel GPU and compiled kernel modules (KroQ Sprint K4-A grouped MoE parity and ABBA microbench)",
     "test_muse_rope_gpu": "needs an Intel GPU and compiled kernel modules (Muse RoPE consistency across decode paths)",
     "test_muse_batch_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse multi-slot XMX attention vs single-span Q4 and BF16)",
     "test_muse_q4_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse Q4 global KV attention, CPU reference, M-invariance)",
@@ -451,9 +462,8 @@ EXCLUDED = {
     "test_qwen4_multi_slot_graph_cache": "needs a GPU, kernels and a Qwen4 model directory",
     "test_loop_g1": "needs a GPU, kernels and the loop adapter bundle",
     "test_loop_loader": "needs the loop adapter directory as argv[1]",
-    "test_prefill_track2_cpu": "KNOWN FAILING: its OpenCL shim needs clang to declare the Intel sub-group builtins; "
-                               "stock clang 21 declares OpenCL builtins from a table that omits them, so the kernel "
-                               "translation units do not compile (also no clang on this host class by default)",
+    "test_prefill_track2_cpu": "manual x86-64 Linux OpenCL emulator, needs clang in PATH, -rdynamic and "
+                               "-ffp-contract=off (see tests/test_prefill_track2_cpu.cpp)",
     "test_http_server": "needs a model directory and the xe-serve binary",
     "test_loop_concurrency": "needs a model, an n-gram table and a GPU",
     "test_loop_g2": "needs a model, the loop bundle and a GPU",

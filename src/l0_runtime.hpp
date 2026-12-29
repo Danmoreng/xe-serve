@@ -151,6 +151,11 @@ public:
     std::array<ze_fence_handle_t, kQueueFences> queue_fences_{};
     std::array<uint64_t, kQueueFences>          fence_seq_{};
     bool                                        use_queue_fences_ = true;
+    std::array<ze_fence_handle_t, kQueueFences> copy_queue_fences_{};
+    std::array<uint64_t, kQueueFences>          copy_fence_seq_{};
+    uint64_t                                    copy_submit_seq_ = 0;
+    uint64_t                                    copy_synced_seq_ = 0;
+    bool                                        use_copy_queue_fences_ = false;
 
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
@@ -382,6 +387,10 @@ public:
     ze_kernel_handle_t clone_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
+    // Stable M=1 KroQ H_128 FP32 dot scratch (never relocated after first alloc so graphs stay valid).
+    void* xefitq_h128_dots_ = nullptr;
+    size_t xefitq_h128_dots_bytes_ = 0;
+    void* ensure_xefitq_h128_dots(int n_rows);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
     void* alloc_host_cached(size_t bytes, size_t align = 64);
@@ -447,6 +456,7 @@ public:
     void destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept;
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
+    void ccs_wait_many(const ze_event_handle_t* evs, uint32_t count);
     void ccs_barrier_signal(ze_event_handle_t ev);
     void sync_bcs();
     // One more in-order immediate list on the copy-only queue group, for a thread of its own (null: no copy engine). The caller destroys it.
@@ -486,6 +496,7 @@ public:
     uint32_t spin_us_ = 200;
     uint32_t yield_limit_us_ = 2000;
     bool force_host_visible_events_ = false; // XE_L0_HOST_VISIBLE_EVENTS=1 rollback switch
+    bool ccs_signal_barrier_ = false; // XE_L0_CCS_SIGNAL_BARRIER=1 rollback switch (default: IN_ORDER AppendSignalEvent)
     bool host_profile_enabled_ = HostProfile::enabled();
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
@@ -653,6 +664,7 @@ private:
     void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
     template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
+    void wait_bcs_submission(uint64_t seq);
     void drain_before_imm_append() {
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) [[unlikely]] {
             ++rt_implicit_drains_;

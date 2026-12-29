@@ -3,6 +3,7 @@
 
 #include "qwen4_dflash2.hpp"
 #include "draft_head_blocks.hpp"
+#include "env_num.hpp"
 #include "json_mini.hpp"
 #include "qwen4_dflash_w4.hpp"
 
@@ -617,6 +618,13 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
             ring_cap_ = std::max(ring_cap_, 2 * cfg_.sliding_window);
         }
     }
+    proposal_temp_scale_ = shared_weights ? shared_weights->proposal_temp_scale_
+        : static_cast<float>(env_double("XE_DFLASH_PROPOSAL_TEMP_SCALE", 1.0, 0.25, 2.0, EmptyIs::Error));
+    if (proposal_temp_scale_ != 1.0f) {
+        if (is_xedraft_) df_fail("XE_DFLASH_PROPOSAL_TEMP_SCALE requires DFlash-2");
+        std::fprintf(stderr, "[dflash2-q4] proposal temperature scale=%.6g for top-k sampling\n",
+                     static_cast<double>(proposal_temp_scale_));
+    }
     const bool xedraft_auto_w4 = is_xedraft_v2() && xedraft_cfg_.default_proj == "w4a16";
     use_w4_ = env_switch_default("XE_DFLASH_W4", xedraft_auto_w4);
     head_w4_ = env_switch("XE_DFLASH_HEAD_W4");
@@ -727,6 +735,12 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
         ranks_.back()->load_kernels(kernel_dir);
     }
     adaptive_k_    = env_switch_default("XE_DFLASH_ADAPTIVE_K", max_draft() <= Qwen4AdaptiveK::kMaxK);
+    rate_k_ = shared_weights ? shared_weights->rate_k_ : env_bool("XE_DFLASH_RATE_K");
+    if (rate_k_) {
+        if (!adaptive_k_ || is_xedraft_ || !use_topk16_ || cfg_.selector_top_k != 16)
+            df_fail("XE_DFLASH_RATE_K requires adaptive DFlash-2 with the top-16 selector");
+        std::fprintf(stderr, "[dflash2-q4] sampled rate-based K enabled\n");
+    }
     async_commit_  = env_switch_default("XE_ASYNC_COMMIT", true);
     defer_ctx_     = env_switch_default("XE_DFLASH_DEFER_CTX", true);
     if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) df_fail("XE_DFLASH_ADAPTIVE_K=1 covers block_size <= 16");
@@ -769,9 +783,25 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
             }
         }
     }
+    exl3_prefix_cols_ = shared_weights ? shared_weights->exl3_prefix_cols_
+        : env_int("XE_DFLASH_EXL3_COLS", 0, 0, cfg_.vocab_size);
+    const int prefix_chunks = q4_dflash_exl3_prefix_chunks(exl3_prefix_cols_, cfg_.vocab_size);
+    if (prefix_chunks) {
+        // Unlike q4df_topk16_s1, the fast top-64 pass interleaves chunks
+        // across the entire stride. It cannot consume a strided prefix.
+        if (is_xedraft_ || head_ != Head::TargetExl3 || !use_topk16_ || fused_head_ ||
+            target_.tp_size_ != 1 || target_.ep_size_ != 1 || target_.pp_stage() ||
+            sharded_exl3_head || head_v_ != cfg_.vocab_size ||
+            target_.lm_head_exl3_.exl3_parts.size() != 1 ||
+            target_.lm_head_exl3_.exl3_parts.front().N != head_v_)
+            df_fail("XE_DFLASH_EXL3_COLS needs single-GPU DFlash-2 using the target EXL3 head and top-16");
+        std::fprintf(stderr, "[dflash2-q4] draft EXL3 prefix=%d stride=%d top16_chunks=%d\n",
+                     exl3_prefix_cols_, head_v_, prefix_chunks);
+    }
     for (auto& rk : ranks_) {
         rk->topk_chunks_ = (rk->head_v_ + 2047) / 2048;
-        rk->topk16_chunks_ = (fused_head_ || l2_head_) ? rk->lm_wg_ : (rk->head_v_ + 1023) / 1024;
+        rk->topk16_chunks_ = prefix_chunks ? prefix_chunks
+            : (fused_head_ || l2_head_) ? rk->lm_wg_ : (rk->head_v_ + 1023) / 1024;
     }
 
     if (shared_weights) {
@@ -2840,7 +2870,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits(void* h_rows, int K) {
         l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
                    d_logits_bf16_, d_logits_, tot);
     } else if (d_.head_ == Head::TargetExl3) {
-        target_.launch_exl3_lm_head_logits(h_rows, d_logits_, K);
+        target_.launch_exl3_lm_head_logits(h_rows, d_logits_, K, d_.exl3_prefix_cols_, /*pack_prefix=*/false);
     } else if (d_.head_ == Head::TargetInt8 || d_.head_ == Head::CompactInt8) {
         const bool compact = (d_.head_ == Head::CompactInt8);
         l0_.launch(k_lmh_actq8_, (uint32_t)K, 1, 1, 256, 1, 1, h_rows, d_lm_xi8_, d_lm_sx_, H);
@@ -3982,7 +4012,8 @@ bool Qwen4DFlash2Drafter::can_batch_propose(const Q4DFlash2BatchSlot* slots, int
         for (int j = 0; j < i; ++j) {
             if (slots[j].drafter == s) return false;
         }
-        if (s->head_ != head_ || s->head_v_ != head_v_ || s->static_n_ != static_n_ || s->ring_n_ != ring_n_) return false;
+        if (s->head_ != head_ || s->head_v_ != head_v_ || s->static_n_ != static_n_ || s->ring_n_ != ring_n_ ||
+            s->exl3_prefix_cols_ != exl3_prefix_cols_) return false;
         if (s->use_i8_ != use_i8_ || s->use_w4_ != use_w4_ || s->use_fast_proj_ != use_fast_proj_ ||
             s->host_sel_ != host_sel_ || s->head_w4_ != head_w4_ || s->fused_head_ != fused_head_ ||
             s->head_inplace_ != head_inplace_ || s->kv_i8_ != kv_i8_ || s->b16_ != b16_ ||
@@ -4249,9 +4280,12 @@ void Qwen4DFlash2Drafter::note_propose_finish(int K, const SamplingParams& sp) {
 
 void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                                          int* draft_out, int* q_ids_out, float* q_probs_out,
-                                         float* conf_out, bool record_finish) {
+                                         float* conf_out, bool record_finish,
+                                         Qwen4AdaptiveK* early_stop_policy, int* chosen_k_out) {
     const int top_k = cfg_.selector_top_k;
     const RankCtx& root = *ranks_[0];
+    float local_conf[kQ4DraftMaxRows]{};
+    float* eff_conf = conf_out ? conf_out : (early_stop_policy ? local_conf : nullptr);
 
     if (is_xedraft_) {
         float local_probs[64];
@@ -4260,6 +4294,10 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         int local_ids[64];
         if (ar32_w_ && root.h_sel_hproj_) {
             // XeDraft-V1 (AR32) sequential causal micro-decoder + live per-step 16K O(1) hash suffix-copy matcher.
+            if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+            const bool use_early = (early_stop_policy != nullptr && chosen_k_out != nullptr);
+            Qwen4AdaptiveK::Stepper stepper{};
+            if (use_early) stepper = early_stop_policy->begin_choose(K, *verify_cost_);
             const int proj_dim = 3 * ar32_w_->ar_dim;
             const int min_copy_len = std::max(3, xe_min_hint_match_);
             if (!ar32_warmed_) {
@@ -4271,6 +4309,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
             int32_t pending[17];
             pending[0] = xe_last_anchor_tok_;
             for (int step = 0; step < K; ++step) {
+                if (use_early && stepper.done_before_step(step)) break;
                 const int* raw_ids = root.h_cand_idx_ + (size_t)step * (size_t)top_k;
                 const float* raw_row = root.h_cand_val_ + (size_t)step * (size_t)top_k;
                 std::memcpy(local_ids, raw_ids, (size_t)top_k * sizeof(int));
@@ -4280,16 +4319,19 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                     *ar32_w_, ar32_ws_, step, pending[step],
                     root.h_sel_hproj_ + (size_t)step * (size_t)proj_dim,
                     local_ids, raw_row, top_k, copy_tok, copy_len, xe_copy_inject_min_len_, sel_scores);
-                if (conf_out) {
+                float c_step = 0.0f;
+                if (eff_conf) {
                     const float scale_mean = 0.5f * (ar_out.alpha + ar_out.beta);
                     if (scale_mean > 1.01f) {
                         const float inv_s = 1.0f / scale_mean;
                         for (int c = 0; c < top_k; ++c) cal_scores[c] = sel_scores[c] * inv_s;
-                        conf_out[step] = top_prob_t1(cal_scores, top_k);
+                        c_step = top_prob_t1(cal_scores, top_k);
                     } else {
-                        conf_out[step] = top_prob_t1(sel_scores, top_k);
+                        c_step = top_prob_t1(sel_scores, top_k);
                     }
+                    eff_conf[step] = c_step;
                 }
+                if (use_early && stepper.stop_after_conf(step, c_step)) break;
                 float* p_dst = q_probs_out ? (q_probs_out + (size_t)step * (size_t)top_k) : local_probs;
                 int chosen = 0;
                 if (xe_sample_filter_) {
@@ -4307,7 +4349,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                 pending[1 + step] = draft_out[step];
                 if (q_ids_out) std::memcpy(q_ids_out + (size_t)step * (size_t)top_k, local_ids, (size_t)top_k * sizeof(int));
             }
-            if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+            if (use_early) *chosen_k_out = early_stop_policy->finish_choose(stepper);
             return;
         }
         const bool use_sel = xe_use_selector_ && h_sel_pred_cb_ && h_sel_succ_cb_ && root.h_sel_hproj_;
@@ -4376,11 +4418,11 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                     }
                 }
             }
-            if (conf_out) {
+            if (eff_conf) {
                 if (xe_use_conf_temp_) {
                     const float inv_t = 1.0f / xe_conf_temp_[(size_t)(1 + step)];
                     for (int c = 0; c < top_k; ++c) cal_scores[c] = row[c] * inv_t;
-                    conf_out[step] = top_prob_t1(cal_scores, top_k);
+                    eff_conf[step] = top_prob_t1(cal_scores, top_k);
                 } else {
                     // Undo Leviathan proposal sharpening (alpha_u, beta_e > 1) when reporting conf_out to adaptive_k_,
                     // so adaptive-K stopping sees calibrated T=1.0 probabilities instead of over-confident 2.3x logits.
@@ -4388,9 +4430,9 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                     if (scale_mean > 1.01f) {
                         const float inv_s = 1.0f / scale_mean;
                         for (int c = 0; c < top_k; ++c) cal_scores[c] = row[c] * inv_s;
-                        conf_out[step] = top_prob_t1(cal_scores, top_k);
+                        eff_conf[step] = top_prob_t1(cal_scores, top_k);
                     } else {
-                        conf_out[step] = top_prob_t1(row, top_k);
+                        eff_conf[step] = top_prob_t1(row, top_k);
                     }
                 }
             }
@@ -4439,6 +4481,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
 
         for (int step = 1; step < K; ++step) sample_step(step);
         if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+        if (early_stop_policy && chosen_k_out) *chosen_k_out = early_stop_policy->choose(eff_conf, K, *verify_cost_);
         return;
     }
 
@@ -4463,6 +4506,9 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
     const float* cand_vals = sharded ? merged_val : root.h_cand_val_;
 
     // Greedy (T=0) or sampled chain over the selector's edge scores; q = the distribution each draft was drawn from.
+    // Keep the target filters, the adaptive policy's pre-draw confidence and
+    // greedy selection unchanged. Export the exact q used for each draw.
+    const float proposal_temp = sp.uses_gpu_topk() ? sp.temperature * proposal_temp_scale_ : sp.temperature;
     int prev_idx = 0;
     float local_probs[64];
     float host_scores[64];
@@ -4478,9 +4524,9 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         }
         // Taken before this step's draw: an adaptive-K rule may use it to decide whether this draft is verified
         // (the drawn candidate's own q may not; see qwen4_adaptive_k.hpp).
-        if (conf_out) conf_out[step] = top_prob_t1(row, top_k);
+        if (eff_conf) eff_conf[step] = top_prob_t1(row, top_k);
         float* p_dst = q_probs_out ? (q_probs_out + (size_t)step * top_k) : local_probs;
-        const int chosen = sampler.sample_small_logits(row, top_k, sp.temperature, p_dst);
+        const int chosen = sampler.sample_small_logits(row, top_k, proposal_temp, p_dst);
         if (step == 0) {
             tree_d0_r2_ = -1;
             tree_d1_cond_ = -1;
@@ -4517,6 +4563,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         if (q_ids_out) std::memcpy(q_ids_out + (size_t)step * top_k, ids, (size_t)top_k * sizeof(int));
         prev_idx = chosen;
     }
+    if (early_stop_policy && chosen_k_out) *chosen_k_out = early_stop_policy->choose(eff_conf, K, *verify_cost_);
 }
 
 void Qwen4DFlash2Drafter::stage_chain_kv(int blk1_pos, int blk1_k) {
@@ -4546,11 +4593,12 @@ void Qwen4DFlash2Drafter::stage_chain_kv(int blk1_pos, int blk1_k) {
 
 void Qwen4DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp,
                                   Sampler& sampler, int* draft_out, int* q_ids_out, float* q_probs_out,
-                                  float* conf_out) {
+                                  float* conf_out, Qwen4AdaptiveK* early_stop_policy, int* chosen_k_out) {
     if (propose_submit(anchor_tok, anchor_pos, K)) {
         sync_propose();
     }
-    propose_finish(K, sp, sampler, draft_out, q_ids_out, q_probs_out, conf_out);
+    propose_finish(K, sp, sampler, draft_out, q_ids_out, q_probs_out, conf_out, true,
+                   early_stop_policy, chosen_k_out);
 }
 
 void Qwen4DFlash2Drafter::propose_chained(int blk1_pos, int blk1_k, int anchor_tok, int K2,

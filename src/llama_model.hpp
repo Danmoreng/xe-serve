@@ -296,9 +296,15 @@ public:
     float* h_mass_ = nullptr;
     int num_lm_wg_ = 0;
 
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
+
     LlamaDenseEngine(L0Runtime& l0, const std::string& kernel_dir,
                      const std::string& model_dir, int max_seq = 32768,
                      bool kv_int8 = false, int num_slots = 1);
+    ~LlamaDenseEngine();
+
+    bool is_xefitq() const noexcept { return xefitq_ != nullptr; }
 
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
