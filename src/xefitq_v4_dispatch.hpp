@@ -137,7 +137,7 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_strip_k4p625 = nullptr, k_strip_k4p75 = nullptr, k_strip_k4p875 = nullptr, k_strip_k5p125 = nullptr;
     ze_kernel_handle_t k_strip_even_le48 = nullptr, k_strip_even_gt48 = nullptr, k_strip_generic = nullptr, k_strip_b18_generic = nullptr;
     ze_kernel_handle_t k_rot_f16 = nullptr, k_strip_f16 = nullptr;
-    ze_kernel_handle_t k_gemm_s8s8_32x32 = nullptr, k_gemm_s8s8_128x128 = nullptr, k_gemm_f16_32x32 = nullptr, k_direct_reg_m32_k4 = nullptr;
+    ze_kernel_handle_t k_gemm_s8s8_32x32 = nullptr, k_gemm_s8s8_128x128 = nullptr, k_gemm_s8s8_kslice = nullptr, k_gemm_f16_32x32 = nullptr, k_direct_reg_m32_k4 = nullptr;
 
     // Optional single-pass batch/spec-verify XMX + fused H_128_out (128-GRF, 0 B spill).
     // Modes: 0=k2, 1=k2p5, 2=k3, 3=k3p5, 4=k3p75, 5=k4, 6=k4p5, 7=k5, 8=even_le48, 9=even_gt48, 10=generic
@@ -220,7 +220,7 @@ struct XeFitqV4Kernels {
         k_strip_k4p75 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k4p75"); k_strip_k4p875 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k4p875"); k_strip_k5p125 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_k5p125");
         k_strip_even_le48 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_even_le48"); k_strip_even_gt48 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_even_gt48"); k_strip_b18_k4 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_b18_k4");
         k_strip_generic = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_generic"); k_strip_b18_generic = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_b18_generic"); k_rot_f16 = gk(mod_prefill, "xefitq_v4_prefill_rot_f16"); k_strip_f16 = gk(mod_prefill, "xefitq_v4_strip_f16_generic");
-        k_gemm_s8s8_32x32 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_epilogue"); k_gemm_s8s8_128x128 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_128x128_h128_epilogue"); k_gemm_f16_32x32 = gk(mod_prefill, "xefitq_v4_gemm_f16_32x32_h128_epilogue"); k_direct_reg_m32_k4 = gk(mod_prefill, "xefitq_v4_direct_reg_s8s8_m32_k4");
+        k_gemm_s8s8_32x32 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_epilogue"); k_gemm_s8s8_128x128 = gk(mod_prefill, "xefitq_v4_gemm_s8s8_128x128_h128_epilogue"); k_gemm_s8s8_kslice = gk(mod_prefill, "xefitq_v4_gemm_s8s8_32x32_h128_kslice"); k_gemm_f16_32x32 = gk(mod_prefill, "xefitq_v4_gemm_f16_32x32_h128_epilogue"); k_direct_reg_m32_k4 = gk(mod_prefill, "xefitq_v4_direct_reg_s8s8_m32_k4");
         k_moe_bucket_xmx_m128_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_k4"); k_moe_bucket_xmx_m128_n512_k4 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k4"); k_moe_bucket_xmx_m128_n512_k3 = gk(mod_prefill, "xefitq_v4_moe_bucket_xmx_m128_n512_k3");
 
         try {

@@ -355,12 +355,12 @@ TARGETS = [
     # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_decode", "xefitq_v4_decode.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     55, True, None),
+     58, True, None),
     # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 + exact FP16 fallback + 1/8 bpw Bresenham strips)
     # (kernels/xefitq_v4_prefill.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_prefill", "xefitq_v4_prefill.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     47, True, None),
+     48, True, None),
     # Optional KroQ / XeFITQ v4.1 single-pass direct-register INT8 XMX batch/spec-verify (M=2..32, H_128_out)
     # (kernels/xefitq_v4_batch_xmx.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_batch_xmx", "xefitq_v4_batch_xmx.cl",

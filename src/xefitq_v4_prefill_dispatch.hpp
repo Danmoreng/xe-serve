@@ -81,7 +81,8 @@ inline void xefitq_v4_launch_prefill_linear(
     const void* d_a_i8, const void* d_sx_f32, void* d_strip_i8, size_t strip_cap_bytes,
     const void* d_res_bf16, void* d_y_bf16, int m_rows, int ldc, int col_off,
     Exl3PrefillDtype policy, bool is_gemma4_12b, const XeFitqV4EnvFlags& env,
-    const std::function<void()>& exact_fp16_fallback = {}) {
+    const std::function<void()>& exact_fp16_fallback = {},
+    void* d_kslice_i32 = nullptr, size_t kslice_i32_bytes = 0) {
     if (m_rows <= 0) return;
     const XeFitqV4Route route = select_xefitq_v4_route(m_rows, w.hdr, policy, is_gemma4_12b, env);
     if (route == XeFitqV4Route::ExactFp16) {
@@ -117,9 +118,63 @@ inline void xefitq_v4_launch_prefill_linear(
     }
 
     if (!k.k_gemm_s8s8_32x32) throw std::runtime_error("missing xefitq_v4_gemm_s8s8_32x32_h128_epilogue");
-    const int strip_n = xefitq_v4_l2_strip_n_s8(n_tot, k_dim, k.xe_cores, strip_cap_bytes);
     const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
     const int has_res = (d_res_bf16 != nullptr) ? 1 : 0;
+
+    // Exact INT32 tile-major K-slicing for tall-K projections (e.g. Muse MLP_D K=19968):
+    // When 32 concurrent 256x128 WGs exceed the Xe2 L2 working-set cliff (2048*K > L2),
+    // splitting K into slices <= k_l2_max keeps W+A hot in L2 for +27%..+53% speedup with ndiff=0.
+    static const bool no_kslice = []() {
+        const char* e = std::getenv("XE_XF_NO_KSLICE");
+        return e != nullptr && e[0] == '1';
+    }();
+    const int k_l2_max = (k.xe_cores >= 32) ? 13312 : ((k.xe_cores >= 20) ? 8192 : 4096);
+    if (!no_kslice && k.k_gemm_s8s8_kslice != nullptr && d_kslice_i32 != nullptr &&
+        m_rows >= 256 && k_dim > k_l2_max && (k_dim & 127) == 0 && w.hdr.words_per_tile > 0u) {
+        const int k_chunks = (k_dim + k_l2_max - 1) / k_l2_max;
+        const int kc = ((k_dim / k_chunks) / 128) * 128;
+        if (kc >= 128 && kc < k_dim) {
+            const int sn = xefitq_v4_l2_strip_n_s8(n_tot, kc, k.xe_cores, strip_cap_bytes);
+            const size_t max_gx = static_cast<size_t>((std::min(sn, n_tot) + 127) / 128);
+            const size_t gy = static_cast<size_t>((m_rows + 255) / 256);
+            const size_t p32_need = max_gx * gy * 32u * 4096u;
+            if (p32_need <= kslice_i32_bytes) {
+                const size_t row_k_bytes = static_cast<size_t>(n_tot >> 4) *
+                                           static_cast<size_t>(w.hdr.words_per_tile) * 2u;
+                for (int n_begin = 0; n_begin < n_tot; n_begin += sn) {
+                    const int n_cnt = std::min(sn, n_tot - n_begin);
+                    const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
+                    for (int ki = 0; ki < k_dim; ) {
+                        const bool is_first = (ki == 0);
+                        const bool is_last  = (ki + kc + kc > k_dim);
+                        const int k_cnt = is_last ? (k_dim - ki) : kc;
+                        const int mode  = is_first ? 1 : (is_last ? 3 : 2);
+                        XeFitqV4Linear w_sub{};
+                        w_sub.hdr = w.hdr;
+                        w_sub.hdr.k_in  = static_cast<uint32_t>(k_cnt);
+                        w_sub.hdr.k_pad = static_cast<uint32_t>(k_cnt);
+                        w_sub.h_in = w.h_in;
+                        w_sub.h_out = w.h_out;
+                        w_sub.d_svh_f16 = w.d_svh_f16;
+                        w_sub.g_scale = w.g_scale;
+                        w_sub.scales_folded_into_svh = w.scales_folded_into_svh;
+                        w_sub.d_payload = static_cast<uint8_t*>(w.d_payload) +
+                                          static_cast<size_t>(ki >> 4) * row_k_bytes;
+                        xefitq_v4_launch_strip_s8(l0, k, w_sub, d_strip_i8, nullptr, n_begin, n_cnt, 0);
+                        l0.launch(k.k_gemm_s8s8_kslice, gx, static_cast<uint32_t>(gy), 1u, 512u, 1u, 1u,
+                                  d_a_i8, d_sx_f32, d_strip_i8, w.d_svh_f16,
+                                  is_last ? d_res_bf16 : nullptr, d_y_bf16, d_kslice_i32,
+                                  m_rows, n_cnt, k_cnt, n_begin, ldc, col_off, n_out,
+                                  w_scale, apply_h128, is_last ? has_res : 0, k_dim, ki, mode);
+                        ki += k_cnt;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    const int strip_n = xefitq_v4_l2_strip_n_s8(n_tot, k_dim, k.xe_cores, strip_cap_bytes);
     for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
         const int n_cnt = std::min(strip_n, n_tot - n_begin);
         xefitq_v4_launch_strip_s8(l0, k, w, d_strip_i8, nullptr, n_begin, n_cnt, 0);

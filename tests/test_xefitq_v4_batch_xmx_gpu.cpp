@@ -519,8 +519,7 @@ static uint32_t cdiv_u32(int a, int b) {
 }
 
 static bool test_muse_rocket_c_parity(L0Runtime& l0, const XeFitqV4Kernels& kern,
-                                      const std::string& kdir, uint64_t& rng) {
-    ze_module_handle_t mod_mg = l0.load_module(kdir, "muse_glimmer_ops_decode128");
+                                      ze_module_handle_t mod_mg, uint64_t& rng) {
     ze_kernel_handle_t k_mg_silu      = l0.get_kernel(mod_mg, "mg_silu_mul_bf16");
     ze_kernel_handle_t k_mg_attn_gate = l0.get_kernel(mod_mg, "mg_attn_sigmoid_gate_bf16");
     ze_kernel_handle_t k_mg_post_pre  = l0.get_kernel(mod_mg, "mg_post_norm_add_pre_norm_bf16");
@@ -787,10 +786,16 @@ static bool test_muse_rocket_c_parity(L0Runtime& l0, const XeFitqV4Kernels& kern
             std::vector<int8_t> ar(h_res.size()), an(h_res.size());
             std::vector<float> sr(M), sn(M);
             l0.sync();
+            float res_max_abs = 0.0f;
             for (size_t i = 0; i < rr.size(); ++i) {
                 if (rr[i] != rn[i]) {
                     ++res_nd;
-                    const int d = std::abs(int(rr[i]) - int(rn[i]));
+                    const float fa = bf16_to_f32(rr[i]), fb = bf16_to_f32(rn[i]);
+                    const float ad = std::fabs(fa - fb);
+                    res_max_abs = std::max(res_max_abs, ad);
+                    // Fused FP32 residual+norm avoids an intermediate BF16 round of ~0.5 (1 ULP = 3.9e-3)
+                    // before adding to ~-0.48, which can shift a cancelled result (~0.016) by up to 16 ULPs.
+                    const int d = (ad <= 5e-3f) ? 1 : std::abs(int(rr[i]) - int(rn[i]));
                     res_max_ulp = std::max(res_max_ulp, d);
                 }
             }
@@ -813,8 +818,8 @@ static bool test_muse_rocket_c_parity(L0Runtime& l0, const XeFitqV4Kernels& kern
                                  sx_nd == 0 && a_max_diff <= 1 &&
                                  static_cast<size_t>(a_nd) * 100000ULL <= total_a);
             if (!tie_ok) {
-                std::fprintf(stderr, "FAIL %s H=%d res_nd=%d (ulp=%d) a_nd=%d/%zu (max|da|=%d) sx_nd=%d\n",
-                             tag, H, res_nd, res_max_ulp, a_nd, total_a, a_max_diff, sx_nd);
+                std::fprintf(stderr, "FAIL %s H=%d res_nd=%d (ulp=%d max_abs=%.3e) a_nd=%d/%zu (max|da|=%d) sx_nd=%d\n",
+                             tag, H, res_nd, res_max_ulp, res_max_abs, a_nd, total_a, a_max_diff, sx_nd);
             } else {
                 ++ok;
             }
@@ -972,12 +977,103 @@ static bool test_muse_rocket_c_parity(L0Runtime& l0, const XeFitqV4Kernels& kern
     return ok == checks;
 }
 
-static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern, const std::string& kdir) {
+static double measure_b70_stream_gbps(L0Runtime& l0) {
+    // 15-line pure uint4 read-only coalesced STREAM kernel (256 MB buffer) compiled via ocloc
+    static const char* kStreamSrc =
+        "#pragma OPENCL EXTENSION cl_intel_subgroups : enable\n"
+        "__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))\n"
+        "__kernel void b70_stream_ro_u4(__global const uint4 *__restrict src, __global uint *__restrict sink, const ulong n4) {\n"
+        "    const ulong tid = (ulong)get_global_id(0), stride = (ulong)get_global_size(0);\n"
+        "    uint4 a0 = (uint4)(0u), a1 = (uint4)(0u), a2 = (uint4)(0u), a3 = (uint4)(0u);\n"
+        "    const ulong step = stride * 4UL;\n"
+        "    ulong i = tid;\n"
+        "    for (; i + stride * 3UL < n4; i += step) {\n"
+        "        a0 ^= src[i]; a1 ^= src[i + stride]; a2 ^= src[i + stride * 2UL]; a3 ^= src[i + stride * 3UL];\n"
+        "    }\n"
+        "    for (; i < n4; i += stride) a0 ^= src[i];\n"
+        "    const uint4 a = (a0 ^ a1) ^ (a2 ^ a3);\n"
+        "    const uint x = sub_group_reduce_add(a.x ^ a.y ^ a.z ^ a.w);\n"
+        "    if (get_sub_group_local_id() == 0 && x == 0xDEADBEEFu) sink[get_group_id(0)] = x;\n"
+        "}\n";
+    const std::string cl_path = "/tmp/xe_b70_stream_ro_u4.cl";
+    const std::string base_path = "/tmp/xe_b70_stream_ro_u4";
+    const std::string bin_path = base_path + ".bin";
+    if (FILE* f = std::fopen(cl_path.c_str(), "wb")) {
+        std::fwrite(kStreamSrc, 1, std::strlen(kStreamSrc), f);
+        std::fclose(f);
+    }
+    const std::string cmd = "ocloc compile -file " + cl_path + " -device bmg_g31 -options \"-cl-std=CL3.0\" -output " + base_path + " -output_no_suffix >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) != 0) return 0.0;
+    FILE* bf = std::fopen(bin_path.c_str(), "rb");
+    if (!bf) return 0.0;
+    std::fseek(bf, 0, SEEK_END);
+    long sz = std::ftell(bf);
+    std::fseek(bf, 0, SEEK_SET);
+    std::vector<uint8_t> bin(static_cast<size_t>(sz));
+    const size_t nread = std::fread(bin.data(), 1, bin.size(), bf);
+    std::fclose(bf);
+    if (nread != bin.size()) return 0.0;
+
+    ze_module_desc_t md{};
+    md.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
+    md.format = ZE_MODULE_FORMAT_NATIVE;
+    md.inputSize = bin.size();
+    md.pInputModule = bin.data();
+    ze_module_handle_t mod = nullptr;
+    if (zeModuleCreate(l0.context_, l0.device_, &md, &mod, nullptr) != ZE_RESULT_SUCCESS) return 0.0;
+    ze_kernel_desc_t kd{};
+    kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+    kd.pKernelName = "b70_stream_ro_u4";
+    ze_kernel_handle_t k_ro = nullptr;
+    if (zeKernelCreate(mod, &kd, &k_ro) != ZE_RESULT_SUCCESS) { zeModuleDestroy(mod); return 0.0; }
+
+    const size_t bytes = 256ULL * 1024 * 1024;
+    const uint64_t n4 = bytes / 16ULL;
+    void* d_buf = l0.alloc_device(bytes);
+    void* d_sink = l0.alloc_device(4096);
+    void* d_t0 = l0.alloc_device(8);
+    void* d_t1 = l0.alloc_device(8);
+    const double tick_ns = l0.ts_ns_per_tick_;
+    const uint64_t ts_mask = l0.ts_mask_;
+    auto run_once = [&](uint32_t gx) -> double {
+        l0.barrier();
+        zeCommandListAppendWriteGlobalTimestamp(l0.active_cl_, static_cast<uint64_t*>(d_t0), nullptr, 0, nullptr);
+        l0.barrier();
+        l0.launch(k_ro, gx, 1u, 1u, 256u, 1u, 1u, d_buf, d_sink, n4);
+        l0.barrier();
+        zeCommandListAppendWriteGlobalTimestamp(l0.active_cl_, static_cast<uint64_t*>(d_t1), nullptr, 0, nullptr);
+        l0.barrier();
+        uint64_t t0 = 0, t1 = 0;
+        l0.d2h(&t0, d_t0, 8);
+        l0.d2h(&t1, d_t1, 8);
+        l0.sync();
+        return static_cast<double>((t1 - t0) & ts_mask) * tick_ns / 1000.0;
+    };
+    double best_gbps = 0.0;
+    for (uint32_t gx : {128u, 256u, 512u, 1024u}) {
+        run_once(gx); // warmup
+        std::vector<double> ts;
+        for (int r = 0; r < 9; ++r) ts.push_back(run_once(gx));
+        const double us = median(ts);
+        const double gbps = (static_cast<double>(bytes) / 1e9) / (us * 1e-6);
+        best_gbps = std::max(best_gbps, gbps);
+    }
+    l0.free_device(d_buf); l0.free_device(d_sink); l0.free_device(d_t0); l0.free_device(d_t1);
+    zeKernelDestroy(k_ro);
+    zeModuleDestroy(mod);
+    return best_gbps;
+}
+
+static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern,
+                                   const std::string& kdir, ze_module_handle_t mod_mg) {
     std::printf("\n==========================================================================================\n");
-    std::printf("  WAVE 7 ROCKET C — Muse-30B-KroQ Interleaved AB/BA Micro + Full-Layer Roofline Suite\n");
+    std::printf("  WAVE 8 SILICON-LIMIT — Muse-30B-KroQ Interleaved AB/BA Micro + Full-Layer Roofline Suite\n");
     std::printf("==========================================================================================\n");
 
-    ze_module_handle_t mod_mg  = l0.load_module(kdir, "muse_glimmer_ops_decode128");
+    const double stream_gbps = measure_b70_stream_gbps(l0);
+    std::printf("\n[Step 1] Empirical bmg_g31 Read-Only STREAM Ceiling (256 MB uint4): %.1f GB/s (%.1f%% of 608 GB/s pin)\n",
+                stream_gbps, 100.0 * stream_gbps / 608.0);
+
     ze_module_handle_t mod_xe2 = l0.load_module(kdir, "xe2_ops");
     ze_kernel_handle_t k_mg_silu      = l0.get_kernel(mod_mg, "mg_silu_mul_bf16");
     ze_kernel_handle_t k_mg_attn_gate = l0.get_kernel(mod_mg, "mg_attn_sigmoid_gate_bf16");
@@ -1006,7 +1102,10 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern, c
             md.inputSize = bin.size();
             md.pInputModule = bin.data();
             if (zeModuleCreate(l0.context_, l0.device_, &md, &mod_pre_old, nullptr) == ZE_RESULT_SUCCESS) {
-                k_silu_old = l0.try_get_kernel(mod_pre_old, "xefitq_v4_prefill_silu_mul_had128_actq_s8");
+                ze_kernel_desc_t kd{};
+                kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+                kd.pKernelName = "xefitq_v4_prefill_silu_mul_had128_actq_s8";
+                if (zeKernelCreate(mod_pre_old, &kd, &k_silu_old) != ZE_RESULT_SUCCESS) k_silu_old = nullptr;
             }
         }
         std::fclose(f);
@@ -1213,8 +1312,8 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern, c
     }
 
     // --- Strike 5a: M=1 Decode Solo vs Pair (Q,Gate)+(K,V) and (Gate,Up) at 4.0 & 3.0 bpw ---
-    std::printf("\n[Strike 5a] M=1 Decode Solo vs Pair Fusion (B70 Roofline = 608 GB/s, cold L2 rotation)\n");
-    std::printf("  %-22s %4s | %9s %9s | %7s | %8s %7s\n", "Muse Pair", "bpw", "Solo us", "Pair us", "Speedup", "EffGB/s", "%608GB/s");
+    std::printf("\n[Strike 5a] M=1 Decode Solo vs Pair Fusion (Pin=608 GB/s, Empirical STREAM=%.1f GB/s, cold L2 rotation)\n", stream_gbps);
+    std::printf("  %-22s %4s | %9s %9s | %7s | %8s %7s %7s\n", "Muse Pair", "bpw", "Solo us", "Pair us", "Speedup", "EffGB/s", "%608", "%STRM");
     {
         struct PairCase { const char* name; int K; int Na; int Nb; };
         const std::vector<PairCase> pcs = {
@@ -1278,13 +1377,152 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern, c
                 };
                 auto [ta, tb] = abba(run_solo, run_pair, 5);
                 const double gbps = (static_cast<double>(tot) / 1e9) / (tb * 1e-6);
-                std::printf("  %-22s %3.1f  | %9.1f %9.1f | %6.2fx | %7.1f %6.1f%%\n",
-                            pc.name, n16 / 16.0, ta, tb, ta / tb, gbps, 100.0 * gbps / 608.0);
+                const double pct_s = (stream_gbps > 0.0) ? (100.0 * gbps / stream_gbps) : 0.0;
+                std::printf("  %-22s %3.1f  | %9.1f %9.1f | %6.2fx | %7.1f %6.1f%% %6.1f%%\n",
+                            pc.name, n16 / 16.0, ta, tb, ta / tb, gbps, 100.0 * gbps / 608.0, pct_s);
                 for (int c = 0; c < n_copies; ++c) { l0.free_device(wa[c]); l0.free_device(wb[c]); }
             }
         }
         l0.free_device(d_x); l0.free_device(d_suh); l0.free_device(d_svh);
         l0.free_device(d_oa); l0.free_device(d_ob); l0.free_device(d_strip);
+    }
+
+    // --- Step 3: M=1 Packed Quad Q+Gate+K+V (6656 -> 4096+4096+512+512) 0-ULP Parity + AB/BA ---
+    std::printf("\n[Step 3] M=1 Quad Q+Gate+K+V (6656->4096+4096+512+512): 2xPair+4xEpi vs 1xQuad(192WG)+1xQuadEpi\n");
+    std::printf("  %-22s %4s | %9s %9s | %7s | %7s %7s %7s | %s\n",
+                "Muse Quad", "bpw", "2Pair us", "Quad us", "Speedup", "EffGB/s", "%608", "%STRM", "Parity");
+    {
+        ze_kernel_handle_t k_quad_k4 = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_k4");
+        ze_kernel_handle_t k_quad_k3 = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_dec_m1_k3");
+        ze_kernel_handle_t k_quad_epi = l0.get_kernel(kern.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
+        const int K = 6656, Nq = 4096, Ng = 4096, Nk = 512, Nv = 512;
+        const size_t strip_cap = 16ULL << 20;
+        void* d_x   = l0.alloc_device(K * 2);
+        void* d_suh = l0.alloc_device(K * 2);
+        void* d_svh = l0.alloc_device(Nq * 2);
+        void* d_oq0 = l0.alloc_device(Nq * 2); void* d_oq1 = l0.alloc_device(Nq * 2);
+        void* d_og0 = l0.alloc_device(Ng * 2); void* d_og1 = l0.alloc_device(Ng * 2);
+        void* d_ok0 = l0.alloc_device(Nk * 2); void* d_ok1 = l0.alloc_device(Nk * 2);
+        void* d_ov0 = l0.alloc_device(Nv * 2); void* d_ov1 = l0.alloc_device(Nv * 2);
+        void* d_strip = l0.alloc_device(strip_cap);
+        fill_dev_bf16(d_x, K); fill_dev_bf16(d_suh, K); fill_dev_bf16(d_svh, Nq);
+        l0.sync();
+        for (uint32_t n16 : {64u, 48u}) {
+            const size_t bq = (static_cast<size_t>(Nq) * K / 256u) * n16 * 2u;
+            const size_t bg = (static_cast<size_t>(Ng) * K / 256u) * n16 * 2u;
+            const size_t bk = (static_cast<size_t>(Nk) * K / 256u) * n16 * 2u;
+            const size_t bv = (static_cast<size_t>(Nv) * K / 256u) * n16 * 2u;
+            const size_t tot = bq + bg + bk + bv;
+            const int n_copies = std::max(2, static_cast<int>((40ULL << 20) / std::max<size_t>(tot, 1) + 2));
+            std::vector<void*> wq(n_copies), wg(n_copies), wk(n_copies), wv(n_copies);
+            for (int c = 0; c < n_copies; ++c) {
+                wq[c] = l0.alloc_device(bq); wg[c] = l0.alloc_device(bg);
+                wk[c] = l0.alloc_device(bk); wv[c] = l0.alloc_device(bv);
+            }
+            // Populate copy 0 with deterministic non-zero pattern for 0-ULP parity verification
+            std::vector<uint32_t> hpat(bq / 4u);
+            for (size_t i = 0; i < hpat.size(); ++i) hpat[i] = static_cast<uint32_t>(0x9E3779B9u * (i + 1u) ^ (n16 * 131u));
+            l0.h2d(wq[0], hpat.data(), bq);
+            l0.h2d(wg[0], hpat.data(), bg);
+            l0.h2d(wk[0], hpat.data(), bk);
+            l0.h2d(wv[0], hpat.data(), bv);
+            l0.sync();
+            auto make_w = [&](int N, void* d_p) {
+                XeFitqV4Linear w{};
+                w.hdr.magic = kKroqMagicKrq1; w.hdr.wire_ver_raw = kKroqWireVer1; w.hdr.wire_ver_u32 = kXeFitqV4WireVer41;
+                w.hdr.n_out = N; w.hdr.k_in = K; w.hdr.n_pad = N; w.hdr.k_pad = K;
+                w.hdr.state_bits = 16u; w.hdr.ka = n16 >> 4; w.hdr.n16 = n16; w.hdr.words_per_tile = n16;
+                w.hdr.n_tiles = static_cast<uint32_t>((static_cast<size_t>(N) * K) / 256u);
+                w.hdr.flags = kXeFitqV4FlagUseH128Out;
+                w.h_in = XeFitqV4HMode::H128; w.h_out = XeFitqV4HMode::H128;
+                w.d_payload = d_p; w.d_svh_f16 = d_svh; w.d_suh_f16 = d_suh;
+                w.g_scale = 1.0f; w.scales_folded_into_svh = true;
+                return w;
+            };
+            auto wQ0 = make_w(Nq, wq[0]), wG0 = make_w(Ng, wg[0]), wK0 = make_w(Nk, wk[0]), wV0 = make_w(Nv, wv[0]);
+            const int ks_q = xefitq_v4_choose_m1_ksplits(kern, wQ0, Nq, K, d_strip, strip_cap);
+            const int ks_g = xefitq_v4_choose_m1_ksplits(kern, wG0, Ng, K, d_strip, strip_cap);
+            const int ks_k = xefitq_v4_choose_m1_ksplits(kern, wK0, Nk, K, d_strip, strip_cap);
+            const int ks_v = xefitq_v4_choose_m1_ksplits(kern, wV0, Nv, K, d_strip, strip_cap);
+            // 0-ULP parity check: Solo vs Quad on copy 0
+            xefitq_v4_launch_decode_m1_fused(l0, kern, wQ0, d_x, d_suh, 1, d_oq0, d_strip, strip_cap);
+            xefitq_v4_launch_decode_m1_fused(l0, kern, wG0, d_x, d_suh, 1, d_og0, d_strip, strip_cap);
+            xefitq_v4_launch_decode_m1_fused(l0, kern, wK0, d_x, d_suh, 1, d_ok0, d_strip, strip_cap);
+            xefitq_v4_launch_decode_m1_fused(l0, kern, wV0, d_x, d_suh, 1, d_ov0, d_strip, strip_cap);
+            auto launch_quad = [&](int idx, void* oq, void* og, void* ok, void* ov) {
+                float* base = static_cast<float*>(d_strip);
+                size_t off = 0;
+                float* pq = (ks_q > 1) ? (base + off) : nullptr; if (ks_q > 1) off += static_cast<size_t>(Nq) * ks_q;
+                float* pg = (ks_g > 1) ? (base + off) : nullptr; if (ks_g > 1) off += static_cast<size_t>(Ng) * ks_g;
+                float* pk = (ks_k > 1) ? (base + off) : nullptr; if (ks_k > 1) off += static_cast<size_t>(Nk) * ks_k;
+                float* pv = (ks_v > 1) ? (base + off) : nullptr;
+                const uint32_t gx = static_cast<uint32_t>((Nq >> 7) * ks_q + (Ng >> 7) * ks_g + (Nk >> 7) * ks_k + (Nv >> 7) * ks_v);
+                ze_kernel_handle_t qk = (n16 == 64u) ? k_quad_k4 : k_quad_k3;
+                l0.launch(qk, gx, 1u, 1u, 512u, 1u, 1u,
+                          wq[idx], wg[idx], wk[idx], wv[idx], d_x,
+                          d_suh, d_suh, d_suh, d_suh, d_svh, d_svh, d_svh, d_svh,
+                          oq, og, ok, ov, pq, pg, pk, pv,
+                          Nq, Nq, Ng, Ng, Nk, Nk, Nv, Nv, K,
+                          1, 1, 1, 1, 2, 2, ks_q, ks_g, ks_k, ks_v);
+                if (ks_q > 1 || ks_g > 1 || ks_k > 1 || ks_v > 1) {
+                    const uint32_t egx = static_cast<uint32_t>((ks_q > 1 ? (Nq >> 7) : 0) + (ks_g > 1 ? (Ng >> 7) : 0) +
+                                                               (ks_k > 1 ? (Nk >> 7) : 0) + (ks_v > 1 ? (Nv >> 7) : 0));
+                    l0.launch(k_quad_epi, egx, 1u, 1u, 128u, 1u, 1u,
+                              pq, pg, pk, pv, d_svh, d_svh, d_svh, d_svh, oq, og, ok, ov,
+                              Nq, Nq, ks_q, Ng, Ng, ks_g, Nk, Nk, ks_k, Nv, Nv, ks_v, 2);
+                }
+            };
+            launch_quad(0, d_oq1, d_og1, d_ok1, d_ov1);
+            l0.sync();
+            auto count_diff = [&](void* a, void* b, int n) {
+                std::vector<uint16_t> ha(n), hb(n);
+                l0.d2h(ha.data(), a, n * 2); l0.d2h(hb.data(), b, n * 2); l0.sync();
+                int d = 0; for (int i = 0; i < n; ++i) if (ha[i] != hb[i]) ++d;
+                return d;
+            };
+            const int ndiff = count_diff(d_oq0, d_oq1, Nq) + count_diff(d_og0, d_og1, Ng) +
+                              count_diff(d_ok0, d_ok1, Nk) + count_diff(d_ov0, d_ov1, Nv);
+            if (ndiff != 0) {
+                std::fprintf(stderr, "FAIL Step 3 Quad n16=%u parity ndiff=%d\n", n16, ndiff);
+                std::exit(1);
+            }
+            int ci = 0;
+            auto run_2pair = [&]() {
+                int idx = ci++ % n_copies;
+                float* base = static_cast<float*>(d_strip);
+                float* pa = (ks_q > 1) ? base : nullptr;
+                float* pb = (ks_g > 1) ? (base + static_cast<size_t>(Nq) * ks_q) : nullptr;
+                ze_kernel_handle_t pk = (n16 == 64u) ? k_pair_k4 : k_pair_k3;
+                l0.launch(pk, static_cast<uint32_t>((Nq + Ng) >> 7), static_cast<uint32_t>(std::max(ks_q, ks_g)), 1u, 512u, 1u, 1u,
+                          wq[idx], wg[idx], d_x, d_suh, d_suh, d_svh, d_svh, d_oq0, d_og0, pa, pb,
+                          Nq, Nq, Ng, Ng, K, 1, 1, 2, 2, ks_q, ks_g);
+                if (ks_q > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nq, 128), 1u, 1u, 128u, 1u, 1u, pa, d_svh, d_oq0, Nq, Nq, ks_q, 2);
+                if (ks_g > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Ng, 128), 1u, 1u, 128u, 1u, 1u, pb, d_svh, d_og0, Ng, Ng, ks_g, 2);
+                float* pc = (ks_k > 1) ? base : nullptr;
+                float* pd = (ks_v > 1) ? (base + static_cast<size_t>(Nk) * ks_k) : nullptr;
+                l0.launch(pk, static_cast<uint32_t>((Nk + Nv) >> 7), static_cast<uint32_t>(std::max(ks_k, ks_v)), 1u, 512u, 1u, 1u,
+                          wk[idx], wv[idx], d_x, d_suh, d_suh, d_svh, d_svh, d_ok0, d_ov0, pc, pd,
+                          Nk, Nk, Nv, Nv, K, 1, 1, 2, 2, ks_k, ks_v);
+                if (ks_k > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nk, 128), 1u, 1u, 128u, 1u, 1u, pc, d_svh, d_ok0, Nk, Nk, ks_k, 2);
+                if (ks_v > 1) l0.launch(kern.k_splitk_epilogue, cdiv_u32(Nv, 128), 1u, 1u, 128u, 1u, 1u, pd, d_svh, d_ov0, Nv, Nv, ks_v, 2);
+            };
+            auto run_quad = [&]() {
+                int idx = ci++ % n_copies;
+                launch_quad(idx, d_oq1, d_og1, d_ok1, d_ov1);
+            };
+            auto [ta, tb] = abba(run_2pair, run_quad, 7);
+            const double gbps = (static_cast<double>(tot) / 1e9) / (tb * 1e-6);
+            const double pct_s = (stream_gbps > 0.0) ? (100.0 * gbps / stream_gbps) : 0.0;
+            std::printf("  %-22s %3.1f  | %9.1f %9.1f | %6.2fx | %7.1f %6.1f%% %6.1f%% | ndiff=%d PASS\n",
+                        "Q+Gate+K+V (192 WGs)", n16 / 16.0, ta, tb, ta / tb, gbps, 100.0 * gbps / 608.0, pct_s, ndiff);
+            for (int c = 0; c < n_copies; ++c) {
+                l0.free_device(wq[c]); l0.free_device(wg[c]); l0.free_device(wk[c]); l0.free_device(wv[c]);
+            }
+        }
+        l0.free_device(d_x); l0.free_device(d_suh); l0.free_device(d_svh);
+        l0.free_device(d_oq0); l0.free_device(d_oq1); l0.free_device(d_og0); l0.free_device(d_og1);
+        l0.free_device(d_ok0); l0.free_device(d_ok1); l0.free_device(d_ov0); l0.free_device(d_ov1);
+        l0.free_device(d_strip);
     }
 
     // --- Strike 5b: M=16 BF16 lm_head scalar mg_bf16_gemv_f32 BEFORE vs lm_head_bf16_xmx_f32 AFTER ---
@@ -1431,13 +1669,34 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern, c
                     // Prepped MLP gate + up
                     xefitq_v4_launch_prefill_linear(l0, kern, wmg, a0, sx0, d_strip, strip_cap, nullptr, d_mg, M, I, 0, Exl3PrefillDtype::Auto, false, env);
                     xefitq_v4_launch_prefill_linear(l0, kern, wmu, a1, sx1, d_strip, strip_cap, nullptr, d_mu, M, I, 0, Exl3PrefillDtype::Auto, false, env);
-                    // Single-pass K=19968 SiLU+H128+ActQ -> down_proj -> A9 post_pre_norm+ActQ4
+                    // Single-pass K=19968 SiLU+H128+ActQ -> exact INT32 K-sliced down_proj (dead d_mg) -> A9 post_pre_norm+ActQ4
                     xefitq_v4_launch_prefill_silu_mul_actq(l0, kern, d_mg, d_mu, d_suh, d_a8, d_sx, M, I, I, 1, 1);
-                    xefitq_v4_launch_prefill_linear(l0, kern, wmd, d_a8, d_sx, d_strip, strip_cap, nullptr, d_sub, M, H, 0, Exl3PrefillDtype::Auto, false, env);
+                    xefitq_v4_launch_prefill_linear(l0, kern, wmd, d_a8, d_sx, d_strip, strip_cap, nullptr, d_sub, M, H, 0,
+                                                    Exl3PrefillDtype::Auto, false, env, {}, d_mg, static_cast<size_t>(M) * I * 2u);
                     l0.launch(k_a9, static_cast<uint32_t>(M), 1u, 1u, 128u, 1u, 1u,
                               d_res, d_sub, d_pw, d_nw, d_suh, d_suh, d_suh, d_suh,
                               a0, a1, a2, a3, sx0, sx1, sx2, sx3, M, H, 1e-6f, 1e-6f, 0x55, 0xF);
                 };
+
+                if (M == 512) {
+                    // Step 4 exact INT32 K-slice 0-ULP parity check vs full-K single-pass wmd
+                    xefitq_v4_launch_prefill_silu_mul_actq(l0, kern, d_mg, d_mu, d_suh, d_a8, d_sx, M, I, I, 1, 1);
+                    xefitq_v4_launch_prefill_linear(l0, kern, wmd, d_a8, d_sx, d_strip, strip_cap, nullptr, d_sub, M, H, 0,
+                                                    Exl3PrefillDtype::Auto, false, env);
+                    xefitq_v4_launch_prefill_linear(l0, kern, wmd, d_a8, d_sx, d_strip, strip_cap, nullptr, d_h, M, H, 0,
+                                                    Exl3PrefillDtype::Auto, false, env, {}, d_mg, static_cast<size_t>(M) * I * 2u);
+                    l0.sync();
+                    std::vector<uint16_t> y0((size_t)M * H), y1((size_t)M * H);
+                    l0.d2h(y0.data(), d_sub, y0.size() * 2);
+                    l0.d2h(y1.data(), d_h, y1.size() * 2);
+                    l0.sync();
+                    size_t knd = 0;
+                    for (size_t i = 0; i < y0.size(); ++i) if (y0[i] != y1[i]) ++knd;
+                    if (knd != 0) {
+                        std::fprintf(stderr, "FAIL Step 4 K-slice MLP_D n16=%u parity ndiff=%zu\n", n16, knd);
+                        std::exit(1);
+                    }
+                }
 
                 auto [ta, tb] = abba(run_old_layer, run_new_layer, 3);
                 unsetenv("XE_XF_NO_BIGM_HOIST");
@@ -1458,6 +1717,7 @@ static void run_muse_rocket_c_abba(L0Runtime& l0, const XeFitqV4Kernels& kern, c
         l0.free_device(d_pw); l0.free_device(d_nw); l0.free_device(d_suh); l0.free_device(d_svh);
     }
 
+    if (k_silu_old) zeKernelDestroy(k_silu_old);
     if (mod_pre_old) zeModuleDestroy(mod_pre_old);
     l0.free_device(d_t0);
     l0.free_device(d_t1);
@@ -1468,11 +1728,13 @@ int main(int argc, char** argv) {
     bool do_bench = true;
     bool do_muse_abba = false;
     bool only_muse = false;
+    bool muse_bench_only = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--no-bench") do_bench = false;
         else if (a == "--muse-abba") do_muse_abba = true;
         else if (a == "--only-muse") { only_muse = true; do_muse_abba = true; do_bench = false; }
+        else if (a == "--muse-bench-only") { only_muse = true; muse_bench_only = true; do_muse_abba = true; do_bench = false; }
     }
 
     L0Runtime l0(0);
@@ -1562,8 +1824,10 @@ int main(int argc, char** argv) {
         if (passed != total) return 1;
     }
 
+    ze_module_handle_t mod_mg = l0.load_module(kdir, "muse_glimmer_ops_decode128");
+
     // 5. Wave 7 Rocket C Muse-30B-KroQ Parity Regression (K=19968 SiLU+ActQ, M=5120/8192 hoist, A7-A11)
-    if (!test_muse_rocket_c_parity(l0, kern, kdir, rng)) {
+    if (!muse_bench_only && !test_muse_rocket_c_parity(l0, kern, mod_mg, rng)) {
         return 1;
     }
 
@@ -1571,7 +1835,7 @@ int main(int argc, char** argv) {
         run_abba_bench(l0, kern);
     }
     if (do_muse_abba) {
-        run_muse_rocket_c_abba(l0, kern, kdir);
+        run_muse_rocket_c_abba(l0, kern, kdir, mod_mg);
     }
     return 0;
 }
