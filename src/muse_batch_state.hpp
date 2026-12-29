@@ -110,6 +110,16 @@ inline PrefillPlan plan_prefill(const vector<int>& ids, int system, int start_id
     return plan;
 }
 
+inline int env_k(const char* nm, int dflt) {
+    const char* s = getenv(nm);
+    return (s && s[0]) ? max(0, atoi(s)) : dflt;
+}
+
+// Longest draft of the adaptive mode: 7, or more if XE_MUSE_C1_K / XE_MUSE_C2_K ask for it.
+inline int adaptive_draft_ceiling() {
+    return clamp(max(env_k("XE_MUSE_C1_K", 7), env_k("XE_MUSE_C2_K", 7)), 7, 15);
+}
+
 struct Job {
     const GenerateRequest &req;
     mutex output_mu;
@@ -261,10 +271,6 @@ struct Job {
         int cap = K;
         if (adaptive) {
             const int max_row_k = max(0, (64 / max(1, active)) - 1);
-            auto env_k = [](const char* nm, int dflt) {
-                const char* s = getenv(nm);
-                return (s && s[0]) ? max(0, atoi(s)) : dflt;
-            };
             static const int c1_k  = env_k("XE_MUSE_C1_K", 7);
             static const int c2_k  = env_k("XE_MUSE_C2_K", 7);
             static const int c4_k  = env_k("XE_MUSE_C4_K", 3);

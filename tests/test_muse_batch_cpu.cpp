@@ -130,6 +130,16 @@ GenerateRequest request(int n) {
 }
 bool emit(int token, const xe2::TokenLogprobInfo*) { return token == 7; }
 
+void test_adaptive_draft_ceiling() {
+    using namespace xe2::muse_batch;
+    assert(adaptive_draft_ceiling() == 7);
+    for (auto [value, ceiling] : {std::pair{"11", 11}, {"3", 7}, {"40", 15}}) {
+        setenv("XE_MUSE_C1_K", value, 1);
+        assert(adaptive_draft_ceiling() == ceiling);
+    }
+    unsetenv("XE_MUSE_C1_K");
+}
+
 void test_decode_window() {
     using namespace std::chrono_literals;
     using xe2::muse_batch::Clock;
@@ -1686,6 +1696,7 @@ int main() {
     test_vision();
     test_deferred_vision_history();
     test_high_concurrency_slots();
+    test_adaptive_draft_ceiling();
     test_decode_window();
     test_priority(PriorityCase::LongTail);
     test_priority(PriorityCase::TwoShort);

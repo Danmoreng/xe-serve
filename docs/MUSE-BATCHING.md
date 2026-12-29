@@ -41,7 +41,9 @@ limit and slot count that fit the GPU.
   for `1..6` active decoders (each joint proposal fits 16 rows including
   anchors), and automatically steps down to target-only (`K=0`) above `6`
   active decoders while `commit_batch` keeps each slot's DFlash context ring
-  synchronized so DFlash resumes when concurrency drops. An explicit
+  synchronized so DFlash resumes when concurrency drops. `XE_MUSE_C1_K` and
+  `XE_MUSE_C2_K` set the limit for one and two active decoders (default 7, at
+  most 15). An explicit
   `--dflash-k` supports `1..15` with `(K + 1) * max_concurrent <= 64`. The
   existing speculative backoff can temporarily disable drafts after repeated
   rejections.
