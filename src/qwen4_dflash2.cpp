@@ -735,6 +735,12 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
         ranks_.back()->load_kernels(kernel_dir);
     }
     adaptive_k_    = env_switch_default("XE_DFLASH_ADAPTIVE_K", max_draft() <= Qwen4AdaptiveK::kMaxK);
+    rate_k_ = shared_weights ? shared_weights->rate_k_ : env_bool("XE_DFLASH_RATE_K");
+    if (rate_k_) {
+        if (!adaptive_k_ || is_xedraft_ || !use_topk16_ || cfg_.selector_top_k != 16)
+            df_fail("XE_DFLASH_RATE_K requires adaptive DFlash-2 with the top-16 selector");
+        std::fprintf(stderr, "[dflash2-q4] sampled rate-based K enabled\n");
+    }
     async_commit_  = env_switch_default("XE_ASYNC_COMMIT", true);
     defer_ctx_     = env_switch_default("XE_DFLASH_DEFER_CTX", true);
     if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) df_fail("XE_DFLASH_ADAPTIVE_K=1 covers block_size <= 16");
