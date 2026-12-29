@@ -683,12 +683,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     // with this step's confidence via Proposal::conf for the next step.
                     // k_cap = the configured K (the --dflash-k ceiling): the policy adapts
                     // the effective depth WITHIN [1, K], it never exceeds the ceiling.
-<<<<<<< HEAD
-                    if (adaptive_k && k > 0) {
-=======
                     // Skipped on the spec-copy path: the copy depth is the policy's own.
                     if (adaptive_k_state.adaptive_k && k > 0 && !j.spec_copy_active) {
->>>>>>> 23ebf56b (fix(muse): extract adaptive-K setup into AdaptiveKState (header budget))
                         if (!joint_k.empty()) {
                             k = joint_k[di]; // batched ratio-optimal allocation (Option C)
                         } else {
@@ -705,13 +701,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
                                              sample ? &j.ids : nullptr, sample ? &j.probs : nullptr,
-<<<<<<< HEAD
-                                             adaptive_k ? &j.conf : nullptr});
-                    } else if (j.backoff.blocked())
-=======
                                              adaptive_k_state.adaptive_k ? &j.conf : nullptr});
                     } else if (!j.spec_copy_active && j.backoff.blocked())
->>>>>>> 23ebf56b (fix(muse): extract adaptive-K setup into AdaptiveKState (header budget))
                         j.backoff.tick();
                 }
 
