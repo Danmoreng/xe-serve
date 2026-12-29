@@ -25,7 +25,7 @@ Risk is a property of the change, never the author.
 ## 3. Severity Policy & Convergence
 
 - Label findings **`blocking`** (violates §2 or breaks behaviour), **`important`** (missing test, canonical-source violation, unclear revert), or **`nit`** (style only — never blocks).
-- **Three rounds maximum.** From round two, review only the new diff. Report the **class** of bug once so every instance is fixed in one pass. Never re-report a resolved finding.
+- **One to two rounds maximum** (three hard cap). Split build and review (no self-review on `high` tier). From round two, review only the new diff. Report the **class** of bug once so every instance is fixed in one pass. Never re-report a resolved finding.
 - An agent approval is not a human approval and covers one commit SHA only.
 - **Same correction twice -> add a check, not a sentence.**
 
@@ -35,7 +35,7 @@ Risk is a property of the change, never the author.
 
 ## 5. Ignored Paths (Low Reviewer Signal)
 
-- `CHANGELOG.md` formatting nits, generated `.bin`/`.spv` blobs (verified by SHA-256 and `Kernel 0-spill gate`), and vendored `skills/intel-xpu-inference-optimisation/` (verified by `./tools/sync_xpu_skill.sh --check`).
+- `CHANGELOG.md` formatting nits, generated `.bin`/`.spv` blobs (verified by SHA-256 and `Kernel 0-spill gate`), and vendored `docs/reference/intel-xpu-inference-optimisation/` (verified by `./tools/sync_xpu_skill.sh --check`).
 
 ## 6. Recurring-Issues Log (Seeded from Repo Audit)
 
