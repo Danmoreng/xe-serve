@@ -185,21 +185,21 @@ struct CohereAsrNano::Impl {
     Impl(L0Runtime& r, Modules m, const std::filesystem::path& path)
         : rt(r), mem(r), vocabulary(cohere::read(path / "tokenizer.json")) {
         cohere::validate(cohere::read(path / "config.json"), cohere::read(path / "processor_config.json"));
-        gemm = rt.get_kernel(m.vision, "vis_gemm_bf16_bias");
-        gemm2d = rt.get_kernel(m.vision, "vis_gemm_bf16_bias_2d");
-        gemv = rt.get_kernel(m.qwen_decode, "qwen4_bf16_gemv_s8_m1");
-        rms = rt.get_kernel(m.minicpm, "mcpo_rmsnorm_plain_bf16");
-        silu = rt.get_kernel(m.ops, "silu_mul_bf16");
-        head = rt.get_kernel(m.ops, "lm_head_bf16_gemv_softcap");
-        argmax = rt.get_kernel(m.ops, "argmax_reduce_stage2");
+        gemm = rt.get_kernel(m.mod_vis_, "vis_gemm_bf16_bias");
+        gemm2d = rt.get_kernel(m.mod_vis_, "vis_gemm_bf16_bias_2d");
+        gemv = rt.get_kernel(m.mod_q4_128_, "qwen4_bf16_gemv_s8_m1");
+        rms = rt.get_kernel(m.mod_mcpo_, "mcpo_rmsnorm_plain_bf16");
+        silu = rt.get_kernel(m.mod_ops_, "silu_mul_bf16");
+        head = rt.get_kernel(m.mod_ops_, "lm_head_bf16_gemv_softcap");
+        argmax = rt.get_kernel(m.mod_ops_, "argmax_reduce_stage2");
         attn96 = rt.get_kernel(m.muse, "mg_vis_attn_xmx_d96_bf16");
-        attn128 = rt.get_kernel(m.minicpm, "cohere_decode_attention_bf16");
-        qk = rt.get_kernel(m.minicpm, "cohere_qk_norm_rope_bf16");
-        subsample = rt.get_kernel(m.minicpm, "cohere_subsample_bf16");
-        activate = rt.get_kernel(m.minicpm, "cohere_subsample_silu_bf16");
-        glu = rt.get_kernel(m.minicpm, "cohere_glu_bf16");
-        conv = rt.get_kernel(m.minicpm, "cohere_conformer_conv_bf16");
-        residual = rt.get_kernel(m.minicpm, "cohere_residual_bf16");
+        attn128 = rt.get_kernel(m.mod_mcpo_, "cohere_decode_attention_bf16");
+        qk = rt.get_kernel(m.mod_mcpo_, "cohere_qk_norm_rope_bf16");
+        subsample = rt.get_kernel(m.mod_mcpo_, "cohere_subsample_bf16");
+        activate = rt.get_kernel(m.mod_mcpo_, "cohere_subsample_silu_bf16");
+        glu = rt.get_kernel(m.mod_mcpo_, "cohere_glu_bf16");
+        conv = rt.get_kernel(m.mod_mcpo_, "cohere_conformer_conv_bf16");
+        residual = rt.get_kernel(m.mod_mcpo_, "cohere_residual_bf16");
 
         Loader weights(mem, (path / "model.safetensors").string());
         const string prefix = "encoder.pre_encode.conv.";

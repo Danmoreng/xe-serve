@@ -17,7 +17,8 @@ class L0Runtime;
 class CohereAsrNano {
   public:
     struct Modules {
-        ze_module_handle_t ops, vision, qwen_decode, minicpm, muse;
+        // Match the engine handle names for the cross-file spill audit.
+        ze_module_handle_t mod_ops_, mod_vis_, mod_q4_128_, mod_mcpo_, muse;
     };
     static constexpr int max_samples = 545 * 512;
     CohereAsrNano(L0Runtime& runtime, Modules modules, const std::string& model_dir);
