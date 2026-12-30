@@ -178,6 +178,8 @@ add_executable(xe-serve
     src/minicpmo55_talker.cpp
     src/minicpmo55_voice.cpp
     src/minicpmo55_session.cpp
+    src/cohere_asr.cpp
+    src/silero_vad.cpp
     src/nemochonk_vision.cpp
     src/vision_sidecar.cpp
     src/gemma4_model.cpp
@@ -344,6 +346,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_minicpmo55_session_gpu.cpp")
         tests/check_minicpmo55_session_gpu.cpp
         src/minicpmo55_model.cpp src/minicpmo55_audio.cpp src/minicpmo55_talker.cpp
         src/minicpmo55_vision.cpp src/minicpmo55_voice.cpp src/minicpmo55_session.cpp
+        src/cohere_asr.cpp src/silero_vad.cpp
         src/qwen4_vision.cpp src/vision_sidecar.cpp src/tokenizer.cpp
         src/structured_output.cpp src/l0_runtime.cpp src/safetensors.cpp
     )
@@ -351,6 +354,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_minicpmo55_session_gpu.cpp")
     target_compile_options(check_minicpmo55_session_gpu PRIVATE ${XE_ENGINE_FLAGS})
     target_link_libraries(check_minicpmo55_session_gpu PRIVATE ${XE_LINK_LIBS})
 endif()
+
+foreach(check check_cohere_asr_gpu check_microphone_captions_gpu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${check}.cpp")
+        add_executable(${check} EXCLUDE_FROM_ALL
+            tests/${check}.cpp src/cohere_asr.cpp src/silero_vad.cpp
+            src/l0_runtime.cpp src/safetensors.cpp
+        )
+        target_include_directories(${check} PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+        target_compile_options(${check} PRIVATE ${XE_ENGINE_FLAGS})
+        target_link_libraries(${check} PRIVATE ${XE_LINK_LIBS})
+    endif()
+endforeach()
 
 # Optional deterministic kernel and waveform checks with no LLM weights.
 foreach(check check_minicpmo55_voice_gpu check_minicpmo55_token2wav_gpu)

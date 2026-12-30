@@ -46,12 +46,13 @@ class Channel {
     await this.take('session.queue_done');
     assert.equal(this.ws.protocol,'map.realtime');
   }
-  async start(audio) {
+  async start(audio,transcription='off') {
     await this.queued();
-    this.send({type:'session.init',payload:{fc_duplex:false,generate_audio:audio,xe:{version:1,seed:123456}}});
+    this.send({type:'session.init',payload:{fc_duplex:false,generate_audio:audio,xe:{version:1,seed:123456,transcription}}});
     const init=await this.take('session.created');
     assert.equal(init.session_config.generate_audio,audio);
     assert.ok(init.session_config.xe.interrupt);
+    assert.equal(init.session_config.xe.transcription,transcription);
   }
   append(id,data) {this.send({type:'input.append',input:{input_id:id,...data}});}
   async end() {
@@ -62,7 +63,7 @@ class Channel {
 }
 
 await status(false);
-const {model}=await get('/v1/realtime/status');
+const {model,realtime}=await get('/v1/realtime/status');
 function rejectUpgrade(path,headers,expected) {
   return new Promise((ok,fail)=>{
     const req=request(origin+path,{headers:{
@@ -120,6 +121,7 @@ await status(false);
 for(const [event,code] of [
   [{type:'session.init',payload:{fc_duplex:true}},'invalid_request'],
   [{type:'session.init',payload:{ref_audio_path:'never-open'}},'unsupported_option'],
+  [{type:'session.init',payload:{xe:{version:1,transcription:'bad'}}},'invalid_request'],
   [{type:'input.append',input:{input_id:'bad',audio_base64:'AAAA'}},'invalid_media']
 ]) {
   const c=new Channel();
@@ -136,8 +138,9 @@ if(question && frame) {
   const mic=readFileSync(question);
   const jpeg=readFileSync(frame).toString('base64');
   const c=new Channel();
-  await c.start(true);
+  await c.start(true,realtime.transcription?'auto':'off');
   let caption='',done=false;
+  const heard=new Map();
   const pcm=[];
   for(let n=0;n<32 && !done;n++) {
     const samples=new Float32Array(16000);
@@ -146,6 +149,14 @@ if(question && frame) {
     c.append(String(n),{audio_base64:Buffer.from(samples.buffer).toString('base64'),video_frames:[jpeg]});
     for(;;) {
       const e=await c.take();
+      if(e.type==='xe.transcript') {
+        assert.ok(realtime.transcription && Number(e.input_id)<=n);
+        const previous=heard.get(e.id);
+        assert.ok(!previous?.final);
+        if(previous) assert.equal(previous.input_id,e.input_id);
+        heard.set(e.id,e);
+        continue;
+      }
       assert.equal(e.input_id,String(n));
       if(e.type==='xe.unit.committed') {
         assert.equal(e.audio_rows,10);
@@ -165,11 +176,41 @@ if(question && frame) {
     }
   }
   assert.ok(done && caption && pcm.length);
+  if(realtime.transcription) {
+    const final=[...heard.values()].filter(e=>e.final && e.text);
+    assert.ok(final.length);
+    console.log('PASS microphone captions',final.map(e=>e.text));
+  }
   const waveform=Buffer.concat(pcm);
   if(output) writeFileSync(output,waveform,{flag:'wx'});
   console.log('PASS',waveform.length/4,'samples',caption);
   await c.end();
   await status(false);
+}
+if(realtime.transcription && question) {
+  // Closing with a padded microphone tail must never invoke the Talker.
+  const mic=readFileSync(question);
+  const c=new Channel();
+  await c.start(false,'auto');
+  let final='';
+  for(let n=0;n<3;n++) {
+    const samples=new Float32Array(16000);
+    for(let j=0;j<16000 && n*32000+2*j+1<mic.length;j++)
+      samples[j]=mic.readInt16LE(n*32000+2*j)/32768;
+    const audio_base64=Buffer.from(samples.buffer).toString('base64');
+    if(n===2) c.send({type:'session.close',tail:{input_id:String(n),audio_base64}});
+    else c.append(String(n),{audio_base64});
+    for(;;) {
+      const e=await c.take();
+      if(e.type==='xe.transcript' && e.final) final=e.text;
+      if(e.type===(n<2?'xe.unit.committed':'session.closed')) break;
+      if(n===2) assert.equal(e.type,'xe.transcript');
+    }
+  }
+  assert.ok(final);
+  assert.equal((await c.closed).code,1000);
+  await status(false);
+  console.log('PASS final microphone-only tail',final);
 }
 const lost=new Channel();
 await lost.start(false);

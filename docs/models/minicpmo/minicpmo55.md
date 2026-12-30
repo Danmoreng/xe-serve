@@ -37,7 +37,7 @@
 
 ## 4. Kernels & verified B70 receipts
 
-- **Kernels (`kernels/minicpmo55_ops.cl`):** `minicpmo55_ops` (`256`-GRF, `34/34` checked kernels) + `minicpmo55_ops_decode128` (`128`-GRF, `14/14` checked kernels) — `0 B` spill on both `bmg_g21` and `bmg_g31`, zero `OpCapability Float64`. W4 INT4 g128 MoE kernels: `mcpo_int4_g128_moe_gu_swiglu_idx` / `mcpo_int4_g128_moe_down_idx` (decode) and `mcpo_xmx32x64_int4_g128_gu_swiglu_wl` / `mcpo_xmx32x64_int4_g128_down_wl` (worklist XMX prefill).
+- **Kernels (`kernels/minicpmo55_ops.cl`):** `minicpmo55_ops` (`256`-GRF, `44/44` checked kernels) + `minicpmo55_ops_decode128` (`128`-GRF, `14/14` checked kernels) — `0 B` spill on both `bmg_g21` and `bmg_g31`, zero `OpCapability Float64`. W4 INT4 g128 MoE kernels: `mcpo_int4_g128_moe_gu_swiglu_idx` / `mcpo_int4_g128_moe_down_idx` (decode) and `mcpo_xmx32x64_int4_g128_gu_swiglu_wl` / `mcpo_xmx32x64_int4_g128_down_wl` (worklist XMX prefill).
 - **Verified `1× Arc Pro B70` (`0xe223`, `bmg_g31`) live receipts (`MiniCPM-o-5_5-GPTQ` + `--base-metadata`, `max_seq=8192`, 0-spill gated):**
   - Sampled text (`T=0.7, top_p=0.95`, `--no-vision`): **`87.85 tok/s`** decode, `20.60 GiB` VRAM.
   - 3,044-token needle-in-haystack prefill & split-prefill parity (`--prefill-chunk 2048` vs `--prefill-chunk 256`, greedy): **`4,922.0 tok/s`** prefill (`20.62 GiB` VRAM) / **`87.29–87.47 tok/s`** decode, **`ndiff = 0`** across all 128 generated tokens.
@@ -230,4 +230,76 @@ the same microphone fixture as §6 and a JPEG of the red circle.
 ```sh
 TEST_TIMEOUTS=1 node tests/check_minicpmo55_realtime.mjs \
     'ws://127.0.0.1:8000/v1/realtime?mode=omni&model=omni' question.raw card.jpg answer.f32
+```
+
+## 8. Optional microphone captions
+
+This is an independent speech recognizer. The MiniCPM audio encoder still
+receives the original microphone signal. No transcript is inserted into
+the model context. The same Level Zero worker holds
+[Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/tree/d99838e261282b5198596c33d7a106ca66230ff0)
+and a [Silero VAD v6 graph distributed with faster-whisper](https://github.com/SYSTRAN/faster-whisper/tree/master/faster_whisper/assets).
+Supply these separately under their respective licenses. This feature
+requires the `muse_glimmer_ops` module in addition to the MiniCPM kernel
+set for its existing D96 XMX bidirectional attention kernel.
+
+* Use the original local Nano BF16 `model.safetensors`, `config.json`,
+  `processor_config.json` and `tokenizer.json`. The loader checks dimensions,
+  tensor shapes, byte counts and prompt IDs. Alignment and CTC heads are
+  unused. This path does not support FP8 or other Cohere architectures.
+* Run the offline VAD packer once with NumPy, ONNX and safetensors installed.
+  It accepts the 16 kHz `silero_vad_v6.onnx` graph with SHA-256
+  `4cbf549b8326f60f80f2536d9eefeb450a9abe83365a098031c89719f1be17d2`.
+  It extracts data without running the graph. The serving binary has no
+  dependency on Python, PyTorch or ONNX Runtime.
+* Add both flags to the §7 command. Omit both to save approximately
+  1 GiB of device memory. A missing file, incomplete pair or incompatible
+  checkpoint fails startup.
+
+```sh
+python3 tools/xe_prepare_silero_v6.py silero_vad_v6.onnx vad.safetensors
+# Append to xe-serve serve --minicpm-realtime ...
+# --minicpm-asr "$NANO" --minicpm-vad vad.safetensors
+```
+
+Check `realtime.transcription` in capabilities. Opt in per connection via
+`"xe":{"version":1,"transcription":"auto"}` in `session.init.payload`.
+Use `auto`, `de`, `en` or `off` (default). The hint only affects input
+transcription. The worker emits revisions like
+`{"type":"xe.transcript","id":1,"input_id":"u2","final":false,"text":"Hello"}`.
+Maintain one bubble per session and `id`. Use the first `input_id` to place
+it before later assistant replies. Replace the whole string on updates.
+An empty draft marks speech onset and an empty final retracts that bubble.
+Interrupting output preserves microphone transcription. A fresh-context
+reset discards the current draft. Close flushes the last segment before
+`session.closed`. For a partial last second, optionally send
+`{"type":"session.close","tail":{"input_id":"u9","audio_base64":"..."}}`
+with zero-padded one-second PCM. This tail only enters the recognizer.
+
+The native Silero detector operates in 512-sample hops with 64 samples
+of history. It starts after three hits and ends after 576 ms of quiet,
+a shorter pause beyond 12 s or 17.44 s of continuous input. Drafts are
+re-decoded from the current segment. Brief or very quiet sounds may be
+dropped. The CPU computes the deterministic dither, pre-emphasis and
+normalized 128-bin Slaney log-mel features. The B70 runs the VAD filters
+and LSTM, 24-layer FastConformer with 8× subsampling, bridge, four-layer
+decoder, cross attention and greedy tied head. This follows the verbatim
+prompt with punctuation. Native dither and floating-point reduction order
+can give different transcripts from other runtimes.
+
+### Verification
+
+`tests/test_microphone_captions_cpu.cpp` checks the frontend, stable IDs,
+silence, resets, tail flush and maximum segment length. Additional probes
+take synthetic mono 16 kHz PCM16LE clips. Supply a voiced first clip for
+the repeatability check. For the segmentation check pad to whole seconds,
+provide either independent float32 VAD probabilities for each complete
+512-sample hop or `-`, and specify the expected final utterance count.
+
+```sh
+cmake --build build --target check_cohere_asr_gpu check_microphone_captions_gpu
+scripts/xe-exec --gpu-lock 0 --timeout 90 -- build/check_cohere_asr_gpu \
+    kernels "$NANO" auto english.raw de german.raw
+scripts/xe-exec --gpu-lock 0 --timeout 90 -- build/check_microphone_captions_gpu \
+    kernels "$NANO" vad.safetensors one.raw one.f32 1 silence.raw - 0
 ```

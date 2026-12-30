@@ -8,6 +8,7 @@
 #include "http_server.hpp"
 #include "minicpmo55_model.hpp"
 #include "minicpmo55_session.hpp"
+#include "microphone_captions.hpp"
 #include "realtime_media.hpp"
 #include "realtime_upgrade.hpp"
 #include "qwen4_vision.hpp"
@@ -74,6 +75,8 @@ struct Conversation {
     const string& model;
     string mode, id;
     std::unique_ptr<MiniCPMO55Session> session;
+    std::unique_ptr<MicrophoneCaptions> captions;
+    string language = "off";
     bool extended = false;
     uint64_t epoch = 1, turn = 0;
 
@@ -104,9 +107,20 @@ struct Conversation {
         opt.system_prompt = value(p, "system_prompt", opt.system_prompt);
         if (p.has("xe")) {
             const auto& xe = get(p, "xe", JsonVal::Object);
-            fields(xe, {"version", "seed", "force_listen_count", "speak_threshold"});
+            fields(xe, {"version", "seed", "force_listen_count", "speak_threshold", "transcription"});
             check(number(xe, "version", 1) == 1, "Only xe version 1 is supported");
             extended = true;
+            language = value(xe, "transcription", "off");
+            check(language == "off" || language == "auto" || language == "de" || language == "en",
+                  "Unsupported transcription language");
+            if (language != "off") {
+                check(engine.asr() && engine.vad(), "No microphone recognizer is loaded");
+                static_assert(MicrophoneCaptions::max_hops * SileroVad::hop == CohereAsrNano::max_samples);
+                captions = std::make_unique<MicrophoneCaptions>(
+                    [this](auto pcm) { return engine.vad()->score(pcm); },
+                    [this](auto pcm) { return engine.asr()->transcribe(pcm, language); },
+                    [this] { engine.vad()->reset(); });
+            }
             if (xe.has("seed")) opt.seed = static_cast<uint32_t>(number(xe, "seed", UINT32_MAX));
             if (xe.has("force_listen_count"))
                 opt.force_listen_count = int(number(xe, "force_listen_count", 60));
@@ -117,7 +131,10 @@ struct Conversation {
         string config = string("{\"fc_duplex\":false,\"generate_audio\":") +
                         (opt.generate_audio ? "true" : "false") +
                         ",\"sample_rate\":24000,\"input_sample_rate\":16000,\"max_slice_nums\":1";
-        if (extended) config += ",\"xe\":{\"version\":1,\"interrupt\":true,\"reset\":true,\"epoch\":1}";
+        if (extended)
+            config += ",\"xe\":{\"version\":1,\"interrupt\":true,\"reset\":true,\"epoch\":1,"
+                      "\"transcription\":" +
+                      json_escape(language) + "}";
         return {{"{\"type\":\"session.created\",\"session_id\":" + json_escape(id) +
                  ",\"model\":" + json_escape(model) + ",\"mode\":" + json_escape(mode) +
                  ",\"resume\":false,\"metrics\":{},\"system_prefill\":{},\"session_config\":" + config +
@@ -132,6 +149,7 @@ struct Conversation {
         check(target && target <= epoch && target_turn <= turn, "Unexpected interrupt epoch or turn");
         auto ack = session->interrupt(target, reset);
         epoch = ack.new_epoch;
+        if (captions && ack.recovery == "fresh_context") captions->clear();
         return {{"{\"type\":\"xe.interrupted\",\"retired_epoch\":" + to_string(ack.retired_epoch) +
                  ",\"epoch\":" + to_string(epoch) + ",\"turn_id\":" + to_string(target_turn) +
                  ",\"played_samples\":" + to_string(played) + ",\"recovery\":" + json_escape(ack.recovery) +
@@ -166,6 +184,13 @@ struct Conversation {
         return in;
     }
 
+    static void revisions(Reply& events, const MicrophoneCaptions::Events& updates) {
+        for (const auto& e : updates)
+            events.push_back({"{\"type\":\"xe.transcript\",\"id\":" + to_string(e.id) + ",\"input_id\":" +
+                              json_escape(e.input_id) + ",\"final\":" + (e.final ? "true" : "false") +
+                              ",\"text\":" + json_escape(e.text) + "}"});
+    }
+
     Reply append(const JsonVal& msg) {
         auto start = Clock::now();
         auto in = parse(msg);
@@ -182,6 +207,7 @@ struct Conversation {
                             ",\"unit_index\":" + to_string(result.unit);
             events.push_back({terminal + "}", epoch});
         }
+        if (captions && !in.audio.empty()) revisions(events, captions->append(in.id, in.audio));
         string meta;
         if (extended) {
             meta = ",\"input_id\":" + json_escape(in.id) + ",\"unit_index\":" + to_string(result.unit) +
@@ -223,9 +249,23 @@ struct Conversation {
             if (type == "session.init" && !session) return init(msg);
             check(bool(session), "Expected session.init");
             if (type == "session.close") {
-                fields(msg, {"type"});
+                fields(msg, {"type", "tail"});
+                Reply events;
+                if (msg.has("tail")) {
+                    check(bool(captions), "Audio tail requires microphone transcription");
+                    const auto& tail = get(msg, "tail", JsonVal::Object);
+                    fields(tail, {"input_id", "audio_base64"});
+                    auto tail_id = value(tail, "input_id");
+                    check(!tail_id.empty() && tail_id.size() <= 128, "Expected a tail ID");
+                    // Client zero-pads a partial microphone block. It is for
+                    // captions only and must never start another model turn.
+                    auto pcm = decode_pcm(value(tail, "audio_base64"));
+                    revisions(events, captions->append(tail_id, pcm));
+                }
+                if (captions) revisions(events, captions->finish());
                 session->close();
-                return {{"{\"type\":\"session.closed\",\"reason\":\"client_close\"}"}};
+                events.push_back({"{\"type\":\"session.closed\",\"reason\":\"client_close\"}"});
+                return events;
             }
             if (type == "input.append") return append(msg);
             if (extended && (type == "xe.interrupt" || type == "xe.reset"))
@@ -250,7 +290,8 @@ void configure_minicpmo55_realtime(HttpServerConfig& cfg, MiniCPMO55Engine& engi
                                        "\"text\":true,\"audio_input\":\"f32le-16000\",\"video_frames\":") +
                                 (engine.has_vision() ? "1" : "0") +
                                 ",\"audio_output\":" + (engine.voice() ? "\"f32le-24000\"" : "null") +
-                                ",\"interrupt\":true,\"transcription\":false}";
+                                ",\"interrupt\":true,\"transcription\":" + (engine.asr() ? "true" : "false") +
+                                "}";
     cfg.realtime = [&engine, &tok, model = cfg.model_id,
                     clear = std::move(clear_prefix)](int fd, const HttpRequest& req, bool admitted) {
         if (!admitted) {

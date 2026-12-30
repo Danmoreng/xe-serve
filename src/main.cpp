@@ -11771,6 +11771,7 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--vision-residency auto|vram|ram] [--image <path>] [--base-metadata <dir>]\n"
         "           [--minicpm-realtime [--minicpm-voice <voice.safetensors>]]\n"
+        "           [--minicpm-asr <cohere-nano-dir> --minicpm-vad <vad.safetensors>]\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all|auto]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
@@ -12484,6 +12485,7 @@ static int run_main(int argc, char** original_argv) {
     std::string base_metadata_dir;            // --base-metadata <dir> (base metadata overlay for W4 bundles e.g. MiniCPM-o 5.5)
     bool minicpm_realtime = false;
     std::string minicpm_voice;
+    std::string minicpm_asr, minicpm_vad;
     std::string verify_vision_png;
     std::string verify_vision_ref;
     std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head: raw int32 path, "auto", or "" (sidecar)
@@ -12706,6 +12708,11 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--model") model_dir = next_val(a, i);
         else if (a == "--base-metadata") base_metadata_dir = next_val(a, i);
         else if (a == "--minicpm-realtime") minicpm_realtime = true;
+        else if (a == "--minicpm-asr" || a == "--minicpm-vad") {
+            std::string& path = a == "--minicpm-asr" ? minicpm_asr : minicpm_vad;
+            path = next_val(a, i);
+            if (path.empty()) throw std::runtime_error(a + " requires a nonempty path");
+        }
         else if (a == "--minicpm-voice") {
             minicpm_voice = next_val(a, i);
             if (minicpm_voice.empty()) throw std::runtime_error("--minicpm-voice requires a prepared voice file");
@@ -13344,7 +13351,7 @@ static int run_main(int argc, char** original_argv) {
     const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
     const bool hy41_type = (model_type == "hy_v4_flash");
     const bool minicpmo_type = (model_type == "minicpmo");
-    if (minicpm_realtime || !minicpm_voice.empty()) {
+    if (minicpm_realtime || !minicpm_voice.empty() || !minicpm_asr.empty() || !minicpm_vad.empty()) {
         if (!minicpmo_type || !serve_mode || repl_mode || !minicpm_realtime)
             throw std::runtime_error("MiniCPM realtime options require serve --minicpm-realtime and a minicpmo checkpoint");
 #if !defined(XE_SERVE_REALTIME)
@@ -13352,6 +13359,9 @@ static int run_main(int argc, char** original_argv) {
 #endif
         if (!minicpm_voice.empty() && !fs::is_regular_file(minicpm_voice))
             throw std::runtime_error("--minicpm-voice requires a prepared safetensors file");
+        if (minicpm_asr.empty() != minicpm_vad.empty() || (!minicpm_asr.empty() &&
+            (!fs::is_directory(minicpm_asr) || !fs::is_regular_file(minicpm_vad))))
+            throw std::runtime_error("Provide --minicpm-asr <checkpoint directory> and --minicpm-vad <prepared VAD file> together");
     }
     if (!base_metadata_dir.empty()) {
         if (!minicpmo_type) {
@@ -14964,6 +14974,8 @@ static int run_main(int argc, char** original_argv) {
         mopt.load_audio = minicpm_realtime || xe2::env_flag_on("XE_MCPO_AUDIO");
         mopt.load_talker = !minicpm_voice.empty() || xe2::env_flag_on("XE_MCPO_TALKER");
         mopt.voice_file = minicpm_voice;
+        mopt.asr_dir = minicpm_asr;
+        mopt.vad_file = minicpm_vad;
         xe2::MiniCPMO55Engine engine(mopt);
         if (!cli_image_paths.empty() && !engine.has_vision()) {
             throw std::runtime_error("Fail-closed: --image on MiniCPM-o 5.5 requires vision weights (remove --no-vision)");
