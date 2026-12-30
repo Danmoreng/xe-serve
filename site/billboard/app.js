@@ -211,11 +211,16 @@
   function prepareActivity(data) {
     if (!data || !Array.isArray(data.entries)) return;
     const now = Date.now();
+    const generatedMs = (parseDateSafe(data.generated_at) || new Date(now)).getTime();
+    const snapshotAgeSeconds = Math.max(0, (now - generatedMs) / 1000);
     for (const entry of data.entries) {
       if (!isActivity(entry)) continue;
       if (!entry.key) entry.key = entryKey(entry);
       const secs = Number(entry.expires_in_seconds);
-      entry._expiresAtLocal = now + Math.max(0, Number.isFinite(secs) ? secs : 0) * 1000;
+      const remaining = Math.max(0, (Number.isFinite(secs) ? secs : 0) - snapshotAgeSeconds);
+      entry._expiresAtLocal = now + remaining * 1000;
+      const updated = parseDateSafe(entry.updated_at);
+      entry._updatedMs = updated ? updated.getTime() : now;
     }
   }
 
@@ -684,9 +689,12 @@
     const fill = el("span", { class: fillClass.join(" ") });
     fill.style.width = `${Math.round((entry.stale ? 0 : Math.max(0.03, ratio)) * 100)}%`;
     if (activity) fill.setAttribute("data-lease-key", key);
+    const idleSeconds = activity
+      ? Math.max(0, (Date.now() - (entry._updatedMs || Date.now())) / 1000)
+      : (entry.idle_seconds || 0);
     const leaseTextValue = entry.stale
       ? `lease expired ${duration(-(entry.expires_in_seconds || 0))} ago / renew or release`
-      : `updated ${formatAge(entry.idle_seconds || 0)} / ${formatLeft(remaining)}`;
+      : `updated ${formatAge(idleSeconds)} / ${formatLeft(remaining)}`;
     const leaseText = el("div", { class: "lease-text", text: leaseTextValue });
     if (activity) leaseText.setAttribute("data-lease-key", key);
 
@@ -1048,7 +1056,8 @@
         const ratio = Math.max(0, Math.min(1, remaining / leaseSeconds));
         node.style.width = `${Math.round((remaining > 0 ? Math.max(0.03, ratio) : 0) * 100)}%`;
       } else {
-        node.textContent = `updated ${formatAge(entry.idle_seconds || 0)} / ${formatLeft(remaining)}`;
+        const idleSeconds = Math.max(0, (Date.now() - (entry._updatedMs || Date.now())) / 1000);
+        node.textContent = `updated ${formatAge(idleSeconds)} / ${formatLeft(remaining)}`;
       }
     }
   }
