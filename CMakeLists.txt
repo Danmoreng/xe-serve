@@ -170,6 +170,10 @@ add_executable(xe-serve
     src/nemochonk_model.cpp
     src/muse_glimmer_model.cpp
     src/muse_glimmer_vision.cpp
+    src/minicpmo55_model.cpp
+    src/minicpmo55_vision.cpp
+    src/minicpmo55_audio.cpp
+    src/minicpmo55_talker.cpp
     src/nemochonk_vision.cpp
     src/vision_sidecar.cpp
     src/gemma4_model.cpp

@@ -2286,7 +2286,8 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 }
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
-    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
+    if (model_family == "inkling2_loop" || model_family == "inkling2" ||
+        model_family == "minicpmo" || model_family == "minicpmo55") return false;
     return model_family == "lfm3" || model_family == "hy_v4_flash" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
            model_family == "glm5_next" || model_family == "glm5_next_text" ||
            model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
@@ -4619,6 +4620,63 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     }
                 }
             }
+        }
+        return;
+    }
+
+    if (model_family == "minicpmo" || model_family == "minicpmo55") {
+        auto emit_mcpo_content = [&](const ChatMessage& msg) {
+            if (msg.parts.empty()) {
+                dt(msg.content);
+                return;
+            }
+            image_msgs.push_back(&msg);
+            const int32_t img_s = token_to_id("<image>");
+            const int32_t unk_id = token_to_id("<unk>");
+            const int32_t img_e = token_to_id("</image>");
+            for (size_t pi = 0; pi < msg.parts.size(); ++pi) {
+                if (pi > 0) sp("\n");
+                const auto& part = msg.parts[pi];
+                if (part.kind == ChatContentPart::Kind::Text) {
+                    dt(part.text);
+                } else if (part.kind == ChatContentPart::Kind::Image) {
+                    if (img_s >= 0 && unk_id >= 0 && img_e >= 0) {
+                        spans.push_back({"<image>", true, img_s, 1});
+                        if (part.num_image_tokens > 0) {
+                            spans.push_back({"<unk>", true, unk_id, part.num_image_tokens});
+                        }
+                        spans.push_back({"</image>", true, img_e, 1});
+                    } else {
+                        sp("<image>");
+                        for (int k = 0; k < part.num_image_tokens; ++k) sp("<unk>");
+                        sp("</image>");
+                    }
+                }
+            }
+        };
+        for (const auto& m : messages) {
+            std::string role = (m.role == "developer") ? "system" : m.role;
+            sp("<|im_start|>" + role + "\n");
+            if (role == "user") {
+                emit_mcpo_content(m);
+            } else if (role == "assistant") {
+                if (!m.reasoning.empty()) {
+                    sp("<think>\n");
+                    dt(m.reasoning);
+                    sp("\n</think>\n\n");
+                } else {
+                    sp("<think>\n\n</think>\n\n");
+                }
+                dt(m.content);
+            } else {
+                dt(m.content);
+            }
+            sp("<|im_end|>\n");
+        }
+        if (add_gen) {
+            sp("<|im_start|>assistant\n");
+            if (thinking) sp("<think>\n");
+            else sp("<think>\n\n</think>\n\n");
         }
         return;
     }

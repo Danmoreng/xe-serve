@@ -65,6 +65,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | Option | Default | Notes |
 |---|---|---|
 | `--model <dir>` | required | Architecture detected fail-closed |
+| `--base-metadata <dir>` | auto | Optional base MiniCPM-o 5.5 metadata directory (`config.json`, `tokenizer.json`, `chat_template.jinja`, `generation_config.json`, `assets/token2wav_causal_vocoder`) overlaid onto quantized W4 checkpoints whose own `config.json` ships legacy `4.6` metadata (auto-discovered from sibling `MiniCPM-o-5_5-base-meta` / `MiniCPM-o-5_5` / `base_metadata` when omitted) |
 | `--auto` / `--no-auto` | bare `serve --model <dir>`: on | Map GPUs, VRAM, host RAM, and checkpoint via `xe-serve doctor` and auto-apply recommended `--tp`/`--pp`, `--kv-quant`, `--max-seq`, `--moe-host-gb`, and `--mtp-k` flags (explicit CLI flags always win; a bare `xe-serve serve --model <dir>` enables this automatically, and `--no-auto` turns it off). The hardware policy is sized to the selected device budget (`--device 0` = one card, `--devices 0,1` / `--tp 2` = two cards), and local DFlash/assistant sidecars are auto-discovered when present (MTP sidecars are noted, not auto-injected) |
 | `--kernels <dir>` | auto | Override kernel-pack directory |
 | `--device <id>` / `--devices <csv\|all\|auto>` | `0` | Physical Level-Zero ordinals: `auto` picks the highest-VRAM P2P homogeneous clique for `--tp`; `all` alone means `--pp auto` |

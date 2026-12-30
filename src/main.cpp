@@ -81,6 +81,7 @@
 #include "muse_glimmer_model.hpp"
 #include "muse_batch.hpp"
 #include "muse_glimmer_vision.hpp"
+#include "minicpmo55_model.hpp"
 #include "glm5_spec.hpp"
 #include "lineage_parking.hpp"
 #include "lineage_prefix_cache.hpp"
@@ -234,7 +235,8 @@ static std::string detect_model_type(const std::string& model_dir, int& n_ctx_tr
     if (!j.has("model_type") || j.at("model_type").type != JsonVal::String) {
         throw std::runtime_error("Missing string model_type in " + cfg_path);
     }
-    const JsonVal& text = j.has("text_config") ? j.at("text_config") : j;
+    const JsonVal& text = j.has("text_config") ? j.at("text_config")
+                        : (j.has("llm_config") ? j.at("llm_config") : j);
     if (text.has("max_position_embeddings")) {
         const auto& n = text.at("max_position_embeddings");
         if (n.type == JsonVal::Number && n.num > 0 && n.num <= std::numeric_limits<int>::max() &&
@@ -2893,6 +2895,133 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
                          (unsigned long long)engine.moe_ram_hits(),
                          (unsigned long long)engine.moe_nvme_reads());
         }
+    }
+    return 0;
+}
+
+static std::vector<xe2::MiniCPMO55MediaRowSpan> align_minicpmo55_vision_spans(
+    int img_start_id, int unk_id, int img_end_id,
+    const std::vector<int>& prompt,
+    const std::vector<xe2::MiniCPMO55EncodedImage>& encoded) {
+    std::vector<xe2::MiniCPMO55MediaRowSpan> spans;
+    if (encoded.empty()) return spans;
+    if (img_start_id < 0 || unk_id < 0 || img_end_id < 0) {
+        throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 tokenizer missing <image>/<unk>/</image> token IDs");
+    }
+    spans.reserve(encoded.size());
+    size_t pos = 0;
+    for (size_t idx = 0; idx < encoded.size(); ++idx) {
+        const auto& enc = encoded[idx];
+        while (pos < prompt.size() && prompt[pos] != img_start_id) ++pos;
+        if (pos >= prompt.size()) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision alignment found fewer <image> blocks than images");
+        }
+        const size_t start = pos + 1;
+        size_t end = start;
+        while (end < prompt.size() && prompt[end] == unk_id) ++end;
+        const int run_len = (int)(end - start);
+        if (run_len != enc.num_tokens || end >= prompt.size() || prompt[end] != img_end_id) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision placeholder mismatch (got " +
+                                     std::to_string(run_len) + " <unk> tokens, expected " +
+                                     std::to_string(enc.num_tokens) + ")");
+        }
+        xe2::MiniCPMO55MediaRowSpan span;
+        span.start_index = (int)start;
+        span.embeds_bf16 = enc.embeds_bf16.data();
+        span.num_tokens = enc.num_tokens;
+        span.grid_h = enc.grid_h;
+        span.grid_w = enc.grid_w;
+        spans.push_back(span);
+        pos = end + 1;
+    }
+    return spans;
+}
+
+static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
+                                  const std::vector<int>& prompt,
+                                  const std::vector<xe2::MiniCPMO55MediaRowSpan>& media_spans,
+                                  int max_tokens,
+                                  bool stop_on_eos,
+                                  const std::set<int>& eos_ids,
+                                  const xe2::SamplingParams& sp,
+                                  const std::string& dump_logits_path,
+                                  const SessionIO& io_in = {}) {
+    if (prompt.empty() || (int)prompt.size() >= engine.max_seq()) {
+        throw std::runtime_error("minicpmo: prompt must be 1.." + std::to_string(engine.max_seq() - 1) + " tokens");
+    }
+    SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
+    const int vocab_size = engine.config().vocab_size;
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool gpu_tk = sp.uses_gpu_topk() && !io.structured && !sp.reports_logprobs();
+    const bool gpu_nucleus = !gpu_tk && !io.structured && !sp.reports_logprobs() &&
+                             xe2::Sampler::nucleus_from_topk_ok(sp);
+    xe2::Sampler sampler(sp, prompt);
+    std::vector<float> logits_host;
+
+    auto select_next = [&](int argmax_tok, bool is_prefill_step) -> int {
+        if (!dump_logits_path.empty() && is_prefill_step) {
+            engine.read_logits(logits_host);
+            std::ofstream lf(dump_logits_path, std::ios::binary);
+            lf.write(reinterpret_cast<const char*>(logits_host.data()),
+                     (std::streamsize)(logits_host.size() * sizeof(float)));
+        }
+        if (!do_sample) return argmax_tok;
+        if (gpu_tk) {
+            xe2::GpuTop64Mass top{};
+            engine.read_top64_and_mass(sp.temperature, top);
+            return sampler.sample_from_topk(top.val, top.idx, std::min(sp.top_k, 64), sp);
+        }
+        if (gpu_nucleus) {
+            xe2::GpuTop64Mass top{};
+            engine.read_top64_and_mass(sp.temperature, top);
+            int picked = argmax_tok;
+            if (sampler.sample_nucleus_from_topk(top, vocab_size, sp, picked)) return picked;
+        }
+        if (logits_host.empty() || !is_prefill_step || dump_logits_path.empty()) {
+            engine.read_logits(logits_host);
+        }
+        return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+    };
+
+    engine.reset_state();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!report_prefill_progress(io, 0, (int)prompt.size(), t0, 0)) {
+        prefill_aborted(io, 0, (int)prompt.size(), t0, 0);
+        return 0;
+    }
+    const int pre_argmax = media_spans.empty()
+        ? engine.prefill_tokens(prompt)
+        : engine.prefill_multimodal(prompt, media_spans);
+    report_prefill_progress(io, (int)prompt.size(), (int)prompt.size(), t0, 0);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    int next_tok = select_next(pre_argmax, true);
+    int gen = 0;
+    const auto td0 = std::chrono::steady_clock::now();
+    while (gen < max_tokens && engine.kv_pos() < engine.max_seq()) {
+        if (stop_on_eos && eos_ids.count(next_tok)) break;
+        if (io.should_abort()) break;
+        ++gen;
+        sampler.record_penalties(next_tok, sp);
+        if (io.on_token && !io.on_token(next_tok, nullptr)) break;
+        if (gen >= max_tokens || engine.kv_pos() >= engine.max_seq()) break;
+        const int step_argmax = engine.step_token(next_tok);
+        next_tok = select_next(step_argmax, false);
+    }
+    const auto td1 = std::chrono::steady_clock::now();
+    const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    if (io.stats) {
+        io.stats->prompt_tokens = (int)prompt.size();
+        io.stats->prefill_tokens = (int)prompt.size();
+        io.stats->completion_tokens = gen;
+        io.stats->prefill_ms = prefill_ms;
+        io.stats->decode_ms = decode_ms;
+    } else if (!io.quiet) {
+        std::fprintf(stderr, "\n[MiniCPM-o 5.5] prompt=%zu (%.1f tok/s) gen=%d (%.2f tok/s) | kv_pos=%d canvas_pos=%d\n",
+                     prompt.size(), prefill_ms > 0 ? prompt.size() * 1000.0 / prefill_ms : 0.0,
+                     gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
+                     engine.kv_pos(), engine.canvas_pos());
     }
     return 0;
 }
@@ -11279,7 +11408,7 @@ static void print_usage() {
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
-        "           [--vision <file_or_dir> | --no-vision] [--vision-residency auto|vram|ram] [--image <path>] (Native Qwen4 Vision)\n"
+        "           [--vision <file_or_dir> | --no-vision] [--vision-residency auto|vram|ram] [--image <path>] [--base-metadata <dir>]\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all|auto]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
@@ -11927,6 +12056,7 @@ static int run_main(int argc, char** original_argv) {
     int vision_gpu_idx = -1; // --vision-gpu <idx>: optional dedicated GPU ordinal for asymmetric ViT/ingest offload
     std::string frame_socket_path; // --frame-socket <path>: optional AF_UNIX XEF1 binary frame ingest socket
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
+    std::string base_metadata_dir;            // --base-metadata <dir> (base metadata overlay for W4 bundles e.g. MiniCPM-o 5.5)
     std::string verify_vision_png;
     std::string verify_vision_ref;
     std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head: raw int32 path, "auto", or "" (sidecar)
@@ -12147,6 +12277,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--port") port = parse_int(a, next_val(a, i));
         else if (a == "--served-model-name") served_model_name = next_val(a, i);
         else if (a == "--model") model_dir = next_val(a, i);
+        else if (a == "--base-metadata") base_metadata_dir = next_val(a, i);
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
         else if (a == "--device") { device_idx = parse_int(a, next_val(a, i)); device_set = true; }
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
@@ -12780,6 +12911,15 @@ static int run_main(int argc, char** original_argv) {
     const bool nemochonk_type = (model_type == "nemochonk");
     const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
     const bool hy41_type = (model_type == "hy_v4_flash");
+    const bool minicpmo_type = (model_type == "minicpmo");
+    if (!base_metadata_dir.empty()) {
+        if (!minicpmo_type) {
+            throw std::runtime_error("Fail-closed: --base-metadata is only supported on minicpmo checkpoints (got model_type=" + model_type + ")");
+        }
+        if (!fs::is_directory(base_metadata_dir)) {
+            throw std::runtime_error("Fail-closed: --base-metadata path is not a directory: " + base_metadata_dir);
+        }
+    }
     // XE_GLM5_EP: GLM-5.3's env alias for --ep (XE_DSV41_EP still accepted; --ep flag wins over both).
     if (glm5_type && ep_arg.empty()) {
         const char* ge = std::getenv("XE_GLM5_EP");
@@ -13252,10 +13392,13 @@ static int run_main(int argc, char** original_argv) {
     if (muse_glimmer_type && prefill_chunk > 4096) {
         throw std::runtime_error("--prefill-chunk must be in 0..4096 on muse_glimmer (got " + std::to_string(prefill_chunk) + ")");
     }
+    if (model_type == "minicpmo" && prefill_chunk > 2048) {
+        throw std::runtime_error("--prefill-chunk must be in 0..2048 on minicpmo (got " + std::to_string(prefill_chunk) + ")");
+    }
     if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && !muse_glimmer_type && !hy41_type &&
-        model_type != "nemotron_h" && model_type != "inkling2_loop" && model_type != "lfm3" && prefill_chunk > 128) {
-        // Gemma-4, Llama/Qwen3 and LFM3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3/LFM3 up to 2048).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk, muse_glimmer and lfm3");
+        model_type != "nemotron_h" && model_type != "inkling2_loop" && model_type != "lfm3" && model_type != "minicpmo" && prefill_chunk > 128) {
+        // Gemma-4, Llama/Qwen3, LFM3 and MiniCPM-o validate the chunk in the engine.
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk, muse_glimmer, lfm3 and minicpmo");
     }
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
@@ -13590,12 +13733,13 @@ static int run_main(int argc, char** original_argv) {
     }
 
     // Load native C++ tokenizer when needed (--serve, --chat, --prompt, or a budget: its reasoning tags)
+    const std::string& meta_dir = (minicpmo_type && !base_metadata_dir.empty()) ? base_metadata_dir : model_dir;
     Tokenizer tok;
     const bool text_mode = !chat_text.empty() || !prompt_text.empty();
     if (serve_mode || text_mode || thinking_token_budget >= 0) {
         auto tt0 = std::chrono::steady_clock::now();
-        if (!tok.load(model_dir)) {
-            std::fprintf(stderr, "Error: failed to load %s/tokenizer.json\n", model_dir.c_str());
+        if (!tok.load(meta_dir)) {
+            std::fprintf(stderr, "Error: failed to load %s/tokenizer.json\n", meta_dir.c_str());
             return 1;
         }
         auto tt1 = std::chrono::steady_clock::now();
@@ -13647,7 +13791,7 @@ static int run_main(int argc, char** original_argv) {
                     cli_images.push_back(std::move(rimg));
                 }
                 umsg.parts.push_back({ChatContentPart::Kind::Text, chat_text, 0});
-            } else if (!cli_image_paths.empty() && !muse_glimmer_type) {
+            } else if (!cli_image_paths.empty() && !muse_glimmer_type && !minicpmo_type) {
                 xe2::Qwen4VisionConfig vcfg;
                 xe2::vision::load_vision_config_from_dir(model_dir, vcfg);
                 for (const auto& ipath : cli_image_paths) {
@@ -13705,7 +13849,7 @@ static int run_main(int argc, char** original_argv) {
         }
     }
 
-    xe2::SamplingParams sp = load_model_card_sampling(model_dir);
+    xe2::SamplingParams sp = load_model_card_sampling(meta_dir);
     const int model_card_top_k = sp.top_k;
     sp.seed = seed;
     xe2::copy_sampling_filters(cli_sampling, sp, cli_sampling_explicit);
@@ -13726,7 +13870,7 @@ static int run_main(int argc, char** original_argv) {
 
     // EOS ids: generation_config.json, else config.json / tokenizer_config.json (src/eos_ids.hpp).
     // Fail closed when nothing names one: generating until EOS with another family's ids never stops.
-    const xe2::EosIds eos_info = xe2::load_eos_ids(model_dir, model_type, [&](const std::string& t) -> int {
+    const xe2::EosIds eos_info = xe2::load_eos_ids(meta_dir, model_type, [&](const std::string& t) -> int {
         return tok.is_loaded() ? (int)tok.token_to_id(t) : -1;
     });
     if (eos_info.ids.empty() && (serve_mode || stop_on_eos)) {
@@ -14349,6 +14493,156 @@ static int run_main(int argc, char** original_argv) {
         finish_cli_io(dec);
         return rc;
     };
+
+    if (minicpmo_type) {
+        if (tp_size != 1 || pp_size != 1 || pp_auto || ep_size > 1) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 currently runs on a single GPU (--tp/--pp/--ep are unsupported)");
+        }
+        if (max_concurrent != 1) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 currently supports --max-concurrent 1 only");
+        }
+        if (kv_dtype_str != "bf16" || (kv_quant_explicit && kv_quant != xe2::Q4KvQuant::Bf16)) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 supports BF16 KV only");
+        }
+        if (want_dflash || !dflash_dir.empty() || !dflash2_dir.empty() || dspark_k > 0 || mtp_k > 0 || suffix_k > 0 || want_loop) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 does not ship MTP/drafter/loop tensors");
+        }
+        if (!vision_path.empty()) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 loads embedded vision weights from --model; separate --vision <path> is not supported");
+        }
+        xe2::MiniCPMO55LoadOptions mopt;
+        mopt.model_dir = model_dir;
+        mopt.base_metadata_dir = base_metadata_dir;
+        mopt.kernel_dir = kernel_dir;
+        mopt.device_idx = selected.empty() ? device_idx : selected[0];
+        mopt.max_seq = max_seq;
+        if (prefill_chunk > 0) mopt.prefill_chunk = prefill_chunk;
+        mopt.load_vision = !no_vision;
+        mopt.load_audio = xe2::env_flag_on("XE_MCPO_AUDIO");
+        mopt.load_talker = xe2::env_flag_on("XE_MCPO_TALKER");
+        xe2::MiniCPMO55Engine engine(mopt);
+        if (!cli_image_paths.empty() && !engine.has_vision()) {
+            throw std::runtime_error("Fail-closed: --image on MiniCPM-o 5.5 requires vision weights (remove --no-vision)");
+        }
+        const int mcpo_img_s = tok.is_loaded() ? tok.token_to_id("<image>") : 248078;
+        const int mcpo_unk   = tok.is_loaded() ? tok.token_to_id("<unk>")   : 248077;
+        const int mcpo_img_e = tok.is_loaded() ? tok.token_to_id("</image>") : 248079;
+        if (serve_mode) {
+            HttpServerConfig hc;
+            hc.host = host;
+            hc.port = port;
+            hc.cors_origin = cors_origin;
+            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
+            hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
+            hc.device_name = engine.runtime().device_name_;
+            hc.vram_gib = (double)engine.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+            hc.vram_bytes = [&engine] { return engine.vram_bytes(); };
+            hc.max_seq = engine.max_seq();
+            hc.default_max_tokens = default_max_tokens;
+            hc.compact_threshold = compact_threshold;
+            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hc.sse_keep_alive_interval = sse_keep_alive_interval;
+            hc.header_timeout_seconds = header_timeout_s;
+            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
+            hc.request_timeout_seconds = request_timeout_s;
+            hc.default_sampling = sp;
+            hc.model_card_top_k = model_card_top_k;
+            hc.default_thinking = enable_thinking;
+            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            hc.default_effort_explicit = hc.default_thinking && cli_effort_explicit;
+            hc.default_effort_medium = hc.default_thinking && cli_effort_medium;
+            hc.default_thinking_token_budget = thinking_token_budget;
+            hc.default_thinking_budget_message = thinking_budget_message;
+            hc.thinking_budget_enforced = false;
+            hc.api_key = api_key;
+            hc.idle_exit_seconds = idle_exit_seconds;
+            hc.version = XE_SERVE_VERSION;
+            hc.drafter = "none";
+            hc.prefix_cache = false;
+            hc.vision = engine.has_vision();
+            if (engine.has_vision()) {
+                hc.vision_vram_mib = (int)std::lround((double)engine.vision()->vram_bytes() / (1024.0 * 1024.0));
+                const auto vcfg = engine.config().vision;
+                hc.vision_probe = [vcfg](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) -> bool {
+                    int w = 0, h = 0;
+                    std::vector<uint8_t> rgb;
+                    if (!xe2::vision::decode_image_rgb(b, n, w, h, rgb, e)) return false;
+                    const auto g = xe2::compute_minicpmo55_vision_grid(
+                        w, h, vcfg.scale_resolution, vcfg.patch_size, vcfg.downsample_16x);
+                    gh = g.out_h;
+                    gw = g.out_w;
+                    nt = g.num_vision_rows();
+                    return true;
+                };
+            }
+            return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                std::vector<xe2::MiniCPMO55EncodedImage> enc_imgs;
+                std::vector<xe2::MiniCPMO55MediaRowSpan> media_spans;
+                if (!req.images.empty()) {
+                    if (!engine.has_vision()) {
+                        throw std::runtime_error("Fail-closed: image request received on MiniCPM-o 5.5 with vision disabled");
+                    }
+                    enc_imgs.reserve(req.images.size());
+                    const int max_px = engine.config().vision.scale_resolution * engine.config().vision.scale_resolution;
+                    for (const auto& rimg : req.images) {
+                        enc_imgs.push_back(engine.vision()->encode_image_bytes(
+                            rimg.bytes.data(), rimg.bytes.size(), max_px));
+                    }
+                    media_spans = align_minicpmo55_vision_spans(
+                        mcpo_img_s, mcpo_unk, mcpo_img_e, req.prompt_ids, enc_imgs);
+                }
+                run_minicpmo55_session(engine, req.prompt_ids, media_spans, req.max_tokens,
+                                       req.stop_on_eos, eos_ids, req.sampling, "", io);
+                return st;
+            });
+        }
+        std::vector<xe2::MiniCPMO55EncodedImage> cli_enc;
+        std::vector<xe2::MiniCPMO55MediaRowSpan> cli_spans;
+        if (!cli_image_paths.empty()) {
+            if (chat_text.empty()) {
+                throw std::runtime_error("Fail-closed: --image on MiniCPM-o 5.5 requires --chat <text>");
+            }
+            std::vector<ChatMessage> msgs;
+            if (!system_text.empty()) msgs.push_back({"system", system_text, ""});
+            ChatMessage umsg;
+            umsg.role = "user";
+            umsg.content = chat_text;
+            cli_enc.reserve(cli_image_paths.size());
+            const int max_px = engine.config().vision.scale_resolution * engine.config().vision.scale_resolution;
+            for (const auto& ipath : cli_image_paths) {
+                std::ifstream ifs(ipath, std::ios::binary);
+                if (!ifs) throw std::runtime_error("Cannot open --image file: " + ipath);
+                std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                auto enc = engine.vision()->encode_image_bytes(bytes.data(), bytes.size(), max_px);
+                umsg.parts.push_back({ChatContentPart::Kind::Image, "", enc.num_tokens});
+                cli_enc.push_back(std::move(enc));
+            }
+            umsg.parts.push_back({ChatContentPart::Kind::Text, chat_text, 0});
+            msgs.push_back(std::move(umsg));
+            ChatTemplateOptions copt;
+            copt.add_generation_prompt = true;
+            copt.enable_thinking = enable_thinking;
+            copt.effort = copt.enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            copt.effort_explicit = copt.enable_thinking && cli_effort_explicit;
+            copt.is_medium_effort = copt.enable_thinking && cli_effort_medium;
+            prompt = tok.encode_chat(model_type, msgs, copt);
+            stop_on_eos = true;
+            if ((int)prompt.size() >= max_seq) {
+                throw std::runtime_error("Prompt length " + std::to_string(prompt.size()) +
+                                         " >= max_seq " + std::to_string(max_seq));
+            }
+            cli_spans = align_minicpmo55_vision_spans(mcpo_img_s, mcpo_unk, mcpo_img_e, prompt, cli_enc);
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_minicpmo55_session(engine, prompt, cli_spans, max_tokens, stop_on_eos, eos_ids, sp,
+                                        dump_logits_path, io);
+        finish_cli_io(dec);
+        return rc;
+    }
 
     if (dsv41_type) {
         xe2::DeepseekV41PipelineOptions po;

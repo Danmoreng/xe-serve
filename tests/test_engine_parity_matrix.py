@@ -163,6 +163,23 @@ ENGINES = {
         "sessions": ("run_inkling2_session", "run_inkling2_dspark_session"),
         "tok_family": "inkling2",
     },
+    "minicpmo55": {
+        "tus": ("src/minicpmo55_model.cpp",),
+        "files": (
+            "src/minicpmo55_model.cpp",
+            "src/minicpmo55_model.hpp",
+            "src/minicpmo55_config.hpp",
+            "src/minicpmo55_manifest.hpp",
+            "src/minicpmo55_canvas.hpp",
+            "src/minicpmo55_duplex.hpp",
+            "src/minicpmo55_fc.hpp",
+            "src/minicpmo55_vision.cpp",
+            "src/minicpmo55_audio.cpp",
+            "src/minicpmo55_talker.cpp",
+        ),
+        "sessions": ("run_minicpmo55_session",),
+        "tok_family": "minicpmo",
+    },
 }
 
 CONTRACTS = (
@@ -184,6 +201,17 @@ WAIVERS = {
     ),
     ("hy41", "prefix_cache"): (
         "Hy4.1-flash bring-up phase 1; LineagePrefixCache wiring scheduled for phase 2."
+    ),
+    ("minicpmo55", "exl3_loader_or_native_mxfp4"): (
+        "Upstream openbmb/MiniCPM-o-5_5 W4 checkpoints use compressed-tensors pack-quantized "
+        "INT4 g128 (weight_packed/weight_scale/weight_shape) rather than EXL3/MXFP4."
+    ),
+    ("minicpmo55", "spec_clamp_or_driver"): (
+        "MiniCPM-o 5.5 ships zero MTP/drafter tensors in its published safetensors shards."
+    ),
+    ("minicpmo55", "tool_calling"): (
+        "Tokenizer::supports_tool_calling() explicitly refuses minicpmo fail-closed until "
+        "full-duplex FC tool-calling HTTP/WS endpoints ship (RFC #561 §12)."
     ),
 }
 

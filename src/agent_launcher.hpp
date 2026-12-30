@@ -126,6 +126,8 @@ inline ModelKvSpec parse_model_kv_spec(const JsonVal& root, const std::string& k
         s.model_type = "gemma4";
     } else if (mt == "inkling2_loop" || mt == "inkling2") {
         s.model_type = "inkling2_loop";
+    } else if (mt == "minicpmo" || mt == "minicpmo55") {
+        s.model_type = "minicpmo";
     } else if (!mt.empty()) {
         s.model_type = mt;
     }
@@ -158,7 +160,7 @@ inline ModelKvSpec parse_model_kv_spec(const JsonVal& root, const std::string& k
         int interval = read_int_field(tc, root, "full_attention_interval", 0);
         if (interval > 1) {
             s.num_full_attn_layers = std::max(1, s.num_hidden_layers / interval);
-        } else if (s.model_type == "inkling2_loop") {
+        } else if (s.model_type == "inkling2_loop" || s.model_type == "minicpmo") {
             s.num_full_attn_layers = std::max(1, s.num_hidden_layers / 4);
         } else {
             s.num_full_attn_layers = s.num_hidden_layers;
@@ -167,7 +169,7 @@ inline ModelKvSpec parse_model_kv_spec(const JsonVal& root, const std::string& k
 
     int mtp_layers = read_int_field(tc, root, "mtp_num_hidden_layers",
                                     read_int_field(tc, root, "num_nextn_predict_layers", 0));
-    s.has_mtp = (mtp_layers > 0);
+    s.has_mtp = (mtp_layers > 0) && (s.model_type != "minicpmo");
 
     int max_pos = read_int_field(tc, root, "max_position_embeddings", 0);
     // Honor rope_scaling / yarn factor when it extends the effective context window.

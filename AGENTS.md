@@ -32,7 +32,7 @@ Code, types, and tests enforce mechanics; skills hold only durable judgment (see
 
 ## 4. Repo Map
 
-- `src/` — Level-Zero runtime (`l0_runtime.*`), 12 production engine families (`*_model.*`, `*_engine.*`), shared `src/xe_core/`, HTTP APIs, CLI & version.
+- `src/` — Level-Zero runtime (`l0_runtime.*`), 13 production engine families (`*_model.*`, `*_engine.*`), shared `src/xe_core/`, HTTP APIs, CLI & version.
 - `kernels/` — OpenCL C sources + AOT packs (`*_bmg_g21.bin`, `*_bmg_g31.bin`, `*.spv`), built by `kernels/build_all.sh`.
 - `perf/` — Machine-readable roofline/scaling targets (`goals.json`) evaluated by `scripts/perf/scorecard.py` & `scripts/perf/perf_demon.py`.
 - `tests/` — `audit_static.py` (static + math-family + skill-budget gates), `cpu_suites.py`, `test_ratchet.py`, `test_shift_left_gates.py`, `eval_skills_ab.py`, `xe_exact_parity_harness.py`.
@@ -47,7 +47,7 @@ Pair any `src/` or `kernels/` edit with `skills/xe-serve-contracts/SKILL.md`. Lo
 |---|---|
 | Tradeoffs, priorities, empirical workflow | `skills/design-principles/SKILL.md` · `skills/project-goals/SKILL.md` · `skills/empirical-research/SKILL.md` |
 | Rule IDs (`XS-*`), 0-spill, DMA/VMEM/RAII, `ndiff=0`, PR gates | `skills/xe-serve-contracts/SKILL.md` |
-| Orienting in `src/`/`kernels/`, 12-engine map, dead ends | `skills/xe-serve-architecture/SKILL.md` |
+| Orienting in `src/`/`kernels/`, 13-engine map, dead ends | `skills/xe-serve-architecture/SKILL.md` |
 | Writing or benchmarking OpenCL `.cl` kernels (Xe2/XMX) | `skills/xe-serve-kernel-pr/SKILL.md` · `skills/xe-serve-xe2-xmx-playbooks/SKILL.md` |
 | Adding a new model architecture or sidecar | `skills/xe-serve-adding-a-model/SKILL.md` · `docs/models/README.md` |
 | Picking rig flags or verifying HF checkpoints | `skills/xe-serve-rig-advisor/SKILL.md` · `skills/xe-serve-quant-finder/SKILL.md` |
