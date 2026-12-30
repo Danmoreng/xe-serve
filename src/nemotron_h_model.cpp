@@ -678,12 +678,8 @@ void NemotronHEngine::load_xmx_attn(const std::string& kernel_dir) {
     if (c.head_dim != 128 || c.num_heads / c.num_kv_heads > 16) return;  // other shapes keep attn_gqa_bf16_d128
     auto mod = l0_.load_module(kernel_dir, "qwen4_dflash2",
                                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
-    ze_kernel_handle_t k = l0_.try_get_kernel(mod, "q4df_cache_attn_xmx_rows_bf16");
-    if (k == nullptr) {
-        std::printf("[nemotron_h] kernel pack without q4df_cache_attn_xmx_rows_bf16: per-row attention\n");
-        return;
-    }
-    k_attn_x_ = k;
+    // The optimized path requires a matching kernel pack; XE_NO_NH_XMX_ATTN=1 selects the legacy path.
+    k_attn_x_ = l0_.get_kernel(mod, "q4df_cache_attn_xmx_rows_bf16");
     k_attn_xm_ = l0_.get_kernel(mod, "q4df_attn_merge_bf16");
     d_slot0_ = l0_.alloc_device(64, 64);
     l0_.memset_zero(d_slot0_, 64);
