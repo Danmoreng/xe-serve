@@ -58,7 +58,7 @@ Large launches are bandwidth-bound: cut bytes. Short launches also pay for occup
 
 Bit-exact rewrites keep the FP32 reduction order. Hoisting an activation sum out of a K-slice, or merging accumulators, changes it.
 
-**QAT W4A8 dense (Muse Glimmer, `gs = 256`)** uses three exact paths that share the `int32` group dot: `M = 1` two-row GEMV, `M = 2..16` `mg_q4_xmx_m16_i8_*` (weights unpacked in registers, no SLM or barriers), `M > 16` L2-Strip `mg_dp_gemm_i8`. Store linear scales as `[G, N]`, `embed_tokens` scales as `[V, G]`.
+**QAT W4A8 dense (Muse Glimmer, `gs = 256`)** uses three exact paths that share the `int32` group dot: `M = 1` two-row GEMV, `M = 2..16` `mg_q4_xmx_m16_i8_*` (weights unpacked in registers, no SLM or barriers), `M > 16` L2-Strip `mg_dp_gemm_sc_i8`. Store linear scales as `[G, N]`, `embed_tokens` scales as `[V, G]`.
 
 ## 4. Prefill laws
 
