@@ -12054,7 +12054,7 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
 static std::atomic<xe2::router::RouterServer*> g_active_router{nullptr};
 static void router_signal_handler(int) {
     if (auto* srv = g_active_router.load(std::memory_order_acquire)) {
-        srv->request_stop();
+        srv->request_stop_signal_safe();
     }
 }
 
