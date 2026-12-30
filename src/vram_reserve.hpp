@@ -14,7 +14,29 @@ inline constexpr uint64_t kVramReserveMinMb = 128;
 inline constexpr uint64_t kVramReserveDefaultMb = 1024;
 inline constexpr uint64_t kUmaVramReserveDefaultMb = 256;
 inline constexpr uint64_t kUmaOsHeadroomBytes = 2ULL << 30;
+inline constexpr int kUmaQwen4DefaultPrefillChunk = 1024;
 inline constexpr uint64_t kVramReserveMaxMb = 16384;
+
+// Base Qwen4 prefill chunk when --prefill-chunk is omitted (0).
+// Integrated UMA iGPUs (Lunar Lake lnl_m / Panther Lake ptl) cap auto prefill at 1024 tokens
+// (~0.42 GiB scratch vs 2.40 GiB at M=8192) so 32 GB laptops keep >= 8 GiB host MemAvailable
+// for Tier-2 prefix caching and OS headroom; explicit --prefill-chunk overrides always win.
+inline int qwen4_auto_prefill_chunk_base(int explicit_prefill_chunk, bool is_integrated,
+                                         bool moe_cache_enabled, int max_seq,
+                                         double vram_cap_gib = 0.0) {
+    if (explicit_prefill_chunk > 0) return explicit_prefill_chunk;
+    if (moe_cache_enabled) return (vram_cap_gib > 0.0 && vram_cap_gib <= 10.0) ? 512 : 1024;
+    if (is_integrated) return kUmaQwen4DefaultPrefillChunk;
+    return (max_seq >= 2048) ? 2048 : 1024;
+}
+
+// Whether resident Qwen4 may auto-upgrade prefill chunks to 4096/8192 (discrete 20+ GiB GPUs only).
+inline bool qwen4_allow_large_prefill_upgrade(int explicit_prefill_chunk, bool is_integrated,
+                                              bool moe_cache_enabled, int max_seq,
+                                              uint64_t total_vram_bytes) {
+    return explicit_prefill_chunk == 0 && !is_integrated && !moe_cache_enabled &&
+           max_seq >= 4096 && total_vram_bytes >= (20ULL << 30);
+}
 
 inline uint64_t& vram_reserve_bytes_storage() {
     static uint64_t bytes = kVramReserveDefaultMb << 20;
