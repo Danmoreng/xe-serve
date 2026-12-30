@@ -387,6 +387,7 @@ SUITES = [
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),
     py("test_xe_release_bench"),
+    py("test_active_billboard"),  # active-workstream billboard parser, overlap checks and static build
     py("test_matched_bench"),
     py("test_install_pack_pin"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures

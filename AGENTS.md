@@ -16,6 +16,7 @@ Code, types, and tests enforce mechanics; skills hold only durable judgment (see
 - **Fail closed, zero cheats (`XS-FBK-01`, `XS-BENCH-01`):** No silent `try_get_kernel` fallback off XMX, no unvalidated `getenv` (`tests/test_ratchet.py`), no uncalibrated `W4A4` cheats, no `--greedy` speed headlines, no opt-in-only breakthroughs.
 - **DMA / VMEM / RAII (`XS-DMA-01`, `XS-VMEM-01`):** Sync before freeing `h2d()` host buffers; `EventScope::DeviceOnly` + GPU resets; `offset == 0` 1:1 VMEM chunks; `<= 4 GiB` `alloc_imported_host()`; `abort_record(cl)` on failing captures.
 - **Hygiene (`XS-HYG-01`):** Zero private paths/IPs/creds/AI attribution. Add new `tests/test_*` to `tests/cpu_suites.py`. Update `CHANGELOG.md` under `## [Unreleased]` for user-visible changes. Run `./scripts/check-pr.sh` before pushing.
+- **Active workstream coordination:** Before opening a branch/PR, launching a GPU run, or starting a research sprint, check the [billboard](https://sergiiob.github.io/xe-serve/) (`python3 tools/active_agents.py check --area <path-or-tag>`) and claim your scope (§6).
 
 ## 3. Canonical Sources (Never Duplicate Numbers)
 
@@ -36,6 +37,7 @@ Code, types, and tests enforce mechanics; skills hold only durable judgment (see
 - `perf/` — Machine-readable roofline/scaling targets (`goals.json`) evaluated by `scripts/perf/scorecard.py` & `scripts/perf/perf_demon.py`.
 - `tests/` — `audit_static.py` (static + math-family + skill-budget gates), `cpu_suites.py`, `test_ratchet.py`, `test_shift_left_gates.py`, `eval_skills_ab.py`, `xe_exact_parity_harness.py`.
 - `scripts/` — `check-pr.sh` (local CI mirror), `xe-exec` (lock/RAM/disk-safe runner), `scripts/perf/` (scorecard & Perf Demon), `scripts/ci/` (PR bot & watchdog).
+- `site/billboard/` — static site for the public active-workstream billboard; `tools/active_agents.py` + `tools/active_workstreams.py` + `tools/active_billboard.py` implement the claim CLI, overlap checks, and GitHub Pages build.
 
 ## 5. Narrow Skill & On-Demand Reference Router
 
@@ -52,3 +54,14 @@ Pair any `src/` or `kernels/` edit with `skills/xe-serve-contracts/SKILL.md`. Lo
 | On-demand subsystem & Xe2 references (KV, multi-GPU, spec, quant, HTTP, upstream XPU) | `docs/reference/` (`./tools/sync_xpu_skill.sh --check`) · `docs/models/` |
 
 Community Discord: https://discord.gg/VvJ5urCfva
+
+## 6. Active Workstream Billboard (Mandatory Before Starting Work)
+
+Public coordination board: **https://sergiiob.github.io/xe-serve/** — backed by open GitHub Issues labeled `active-workstream` (rendered by `.github/workflows/active-billboard.yml`). Before opening a branch/PR, launching a GPU run, or starting a research sprint:
+
+1. **Check:** run `python3 tools/active_agents.py check --area <path-or-tag> [...]` (exit `2` means an active claim overlaps). If it overlaps, coordinate on that issue or pick a different scope first.
+2. **Claim:** `python3 tools/active_agents.py claim --topic "..." --areas "src/foo*,engine:qwen4" [--branch ...] [--pr ...] [--gpu B70] [--ttl 24]` (or open the **Active Workstream Claim** issue form). One issue per workstream; areas are path globs/tags used for overlap detection.
+3. **Renew / release:** `python3 tools/active_agents.py touch <issue>` while working, `update <issue>` for status/PR/scope changes, and `release <issue>` on completion or when parked. Claims fade from the active board after their TTL (default `24h`) if not renewed.
+4. **Public-safe only:** topic, areas, branch, PR, public hardware; never private paths, IPs, credentials, or internal prompts. Host-local GPU locks and scratch stay in `ACTIVE_WORKSTREAMS.local.md`.
+
+Claims are advisory, not exclusive locks: overlapping claims raise a visible alert on the board. Full human/agent guide: [`docs/ACTIVE-WORKSTREAMS.md`](docs/ACTIVE-WORKSTREAMS.md).
