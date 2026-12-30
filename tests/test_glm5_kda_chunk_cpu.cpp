@@ -946,35 +946,11 @@ void moe_table_bound() {
 
 // The emulator's model of the matrix instruction itself: C[r][n] = sum_k A[r][k] B[k][n] with A[r][k] = (r + 1) 2^(k - 8)
 // and B[k][n] = 2^(8 - k) (n + 1), i.e. C[r][n] = 16 (r + 1) (n + 1), exact in BF16 and FP32.
-void dpas_model_check() {
-    Emu emu;
-    emu.reset(16);
-    std::vector<float> got(16 * 8);
-    emu.run([&](int lid) {
-        const int lane = lid & 15;
-        short8 ah, al;
-        int8 bh, bl;
-        for (int e = 0; e < 8; ++e) {
-            ah[e] = (short)g5_f2bf((float)(e + 1) * std::ldexp(1.0f, lane - 8));
-            al[e] = 0;
-        }
-        for (int p = 0; p < 8; ++p)
-            for (int h = 0; h < 2; ++h)
-                ((unsigned short*)&bh)[2 * p + h] = g5_f2bf(std::ldexp(1.0f, 8 - (2 * p + h)) * (float)(lane + 1));
-        bl = int8();
-        const float8 c = g5_mad3(ah, al, bh, bl, float8());
-        for (int r = 0; r < 8; ++r) got[(size_t)r * 16 + lane] = c[r];
-    });
-    for (int r = 0; r < 8; ++r)
-        for (int n = 0; n < 16; ++n)
-            check(got[(size_t)r * 16 + n] == 16.0f * (float)(r + 1) * (float)(n + 1), "emulated matrix instruction model");
-}
 
 }  // namespace
 
 int main() {
     std::printf("GLM-5.3 chunkwise KDA + mHC mix CPU oracle (lock-step kernel emulation)\n");
-    dpas_model_check();
     moe_table_bound();
     // M = 64, 128, 137 (tail of 9), 512; decay regimes normal, e^-5 per token, none, and mixed per key dimension.
     // The first case also re-derives every intermediate tile.

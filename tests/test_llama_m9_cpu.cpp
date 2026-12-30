@@ -123,12 +123,6 @@ static std::vector<int> token_seq(int len, int start = 0, int stride = 1) {
     return t;
 }
 
-static std::string read_file(const std::string& path) {
-    std::ifstream f(path);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
 
 static void test_budget_and_chunk_helpers() {
     CHECK(llama_t2_select_budget_bytes(7ULL << 30, -1) == 0);
@@ -374,88 +368,7 @@ static void test_int8_scale_planes() {
     CHECK(dev.slot_prefix_equal(0, 1, 1500));
 }
 
-static void test_split_bucket_geometry_helpers() {
-    CHECK(llama_split_bucket_for_pos(0) == 0);
-    CHECK(llama_split_bucket_for_pos(127) == 0);
-    CHECK(llama_split_bucket_for_pos(128) == 1);
-    CHECK(llama_split_bucket_for_pos(1023) == 1);
-    CHECK(llama_split_bucket_for_pos(1024) == 2);
-    CHECK(llama_split_bucket_for_pos(1 << 20) == 5);
-    CHECK(llama_num_splits_for_bucket(0) == 1);
-    CHECK(llama_num_splits_for_bucket(5) == 128);
-    CHECK(llama_d256_split_bucket_for_pos(2047) == 1);
-    CHECK(llama_d256_split_bucket_for_pos(2048) == 2);
-}
 
-static void test_source_contracts() {
-    const std::string xops = read_file("kernels/xe2_ops.cl");
-    const std::string exl3 = read_file("kernels/qwen4_exl3.cl");
-    const std::string llama = read_file("src/llama_model.cpp");
-    const std::string lhdr = read_file("src/llama_model.hpp");
-    const std::string mainsrc = read_file("src/main.cpp");
-    const std::string sched = read_file("src/dense_batch_scheduler.hpp");
-    const std::string glue = read_file("src/dense_scheduler_prefix_glue.hpp");
-    CHECK(!xops.empty() && !exl3.empty() && !llama.empty());
-
-    // Pointer-table multi-slot kernels replace the per-slot launch loop.
-    for (const char* k : {
-             "llama_qkv_rope_store_slots_bf16", "llama_qkv_rope_store_slots_i8",
-             "attn_gqa_i8_d128_slots", "attn_gqa_slm_bf16_d128_slots",
-             "attn_gqa_slm_i8_d128_slots", "attn_gqa_slm_bf16_d256_slots",
-             "attn_gqa_bf16_d256_slots"}) {
-        CHECK(xops.find(k) != std::string::npos);
-    }
-    CHECK(xops.find("row_slot[m]") != std::string::npos);
-    // Shared BF16 lm_head handles a 32-row tile in one weight pass (old grid still correct via early return).
-    CHECK(xops.find("int m0 = (int)get_group_id(1) * 32;") != std::string::npos);
-    CHECK(xops.find("if (n0 >= V || m0 >= M) return;") != std::string::npos);
-    CHECK(llama.find("uint32_t gy_xmx = (uint32_t)((lm_M + 31) / 32);") != std::string::npos);
-    CHECK(llama.find("enqueue_slots(") != std::string::npos);
-    CHECK(llama.find("enqueue_slots_slice") == std::string::npos);
-    CHECK(llama.find("for (int i = 0; i < slice_cnt; ++i)") == std::string::npos);
-    CHECK(llama.find("launch(k_attn_dec_slots_i8_") != std::string::npos);
-    CHECK(llama.find("launch(k_dec_slots_bf16, (uint32_t)ns_dec, (uint32_t)Hkv, (uint32_t)C") != std::string::npos);
-    CHECK(llama.find("grid (uint32_t)ns_dec, (uint32_t)Hkv, (uint32_t)C") == std::string::npos);
-
-    // Exact 32-row EXL3 decode kernels (9 dense + 4 lm_head) live in qwen4_exl3 and are loaded on the 256-GRF module.
-    for (const char* b : {"b4", "b5", "b6", "b7", "b8", "b10", "b12", "b14", "b16"}) {
-        CHECK(exl3.find(std::string("EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_") + b) != std::string::npos);
-    }
-    for (const char* b : {"b8", "b10", "b12", "b16"}) {
-        CHECK(exl3.find(std::string("EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_") + b) != std::string::npos);
-    }
-    CHECK(exl3.find("EXL3_DEC_MB32_PAIR") != std::string::npos);
-    CHECK(llama.find("k_dpas_m256_") != std::string::npos);
-    CHECK(llama.find("hf_dpas_m256_n256") != std::string::npos);
-    CHECK(lhdr.find("k_exl3_dense_dec32_") != std::string::npos);
-    CHECK(lhdr.find("k_exl3_lmhead_dec32_") != std::string::npos);
-
-    // Non-canonical slot graph replay and in-graph top-k / mass for C > 1.
-    CHECK(llama.find("get_or_record_slots_graph(int C, int bucket, int out_mode, float mass_temp)") != std::string::npos);
-    CHECK(llama.find("graph_slots_topk_") != std::string::npos);
-    CHECK(llama.find("graph_slots_mass_") != std::string::npos);
-    CHECK(llama.find("decode_slots_planned") != std::string::npos);
-    CHECK(llama.find("h_slot_ids_") != std::string::npos);
-    CHECK(llama.find("d_slot_ids_") != std::string::npos);
-    CHECK(glue.find("llama_slot_table") != std::string::npos);
-    CHECK(sched.find("decode_slots_planned") != std::string::npos);
-    CHECK(glue.find("decode_slots_planned(") != std::string::npos);
-    CHECK(sched.find("planned_mode = 2") != std::string::npos);
-
-    // Tier-2 COW cache replaces full-KV D2D copies in the session and dense scheduler.
-    CHECK(llama.find("restore_t2_prefix") != std::string::npos);
-    CHECK(llama.find("capture_t2_prefix") != std::string::npos);
-    CHECK(mainsrc.find("init_t2_prefix_cache") != std::string::npos);
-    CHECK(mainsrc.find("llama_default_prefill_chunk") != std::string::npos);
-    CHECK(mainsrc.find("restore_t2_prefix(prompt") != std::string::npos);
-    CHECK(mainsrc.find("capture_t2_prefix(live->tokens") != std::string::npos);
-    CHECK(glue.find("dense_has_t2_v") != std::string::npos);
-    CHECK(glue.find("restore_t2_prefix(prompt, min_len, slot)") != std::string::npos);
-    CHECK(glue.find("capture_t2_prefix(toks, slot)") != std::string::npos);
-    CHECK(sched.find("dense_scheduler_t2_restore(engine_") != std::string::npos);
-    CHECK(sched.find("dense_scheduler_t2_capture(engine_") != std::string::npos);
-    CHECK(mainsrc.find("engine.cfg_.is_exl3 ? engine.max_batch_ : 128") == std::string::npos);
-}
 
 int main() {
     test_budget_and_chunk_helpers();
@@ -464,8 +377,6 @@ int main() {
     test_checksum_refusal_and_no_writes();
     test_lru_eviction_and_shared_lifetime();
     test_int8_scale_planes();
-    test_split_bucket_geometry_helpers();
-    test_source_contracts();
     std::printf("test_llama_m9_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

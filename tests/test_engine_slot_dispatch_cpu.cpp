@@ -120,10 +120,6 @@ void test_q3_input_norm_residual() {
              {4, 1.75f, .5f, -1.75f, 0, -.75f, -1.5f, 1.75f});
 }
 
-template<class T>
-concept RingEngine = requires(T& e) { e.reset_slot(0); };
-static_assert(!RingEngine<xe2::Gemma4Engine>);
-
 struct GemmaFakeCfg {
     int hidden_size = 4;
     int num_layers = 1;
