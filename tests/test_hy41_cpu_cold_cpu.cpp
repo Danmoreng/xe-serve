@@ -350,94 +350,6 @@ static void test_validation_and_lifecycle() {
     expect_throw([&] { pool.execute_batch(dummy_x, 8, &dummy_btask, 1, dummy_out, 128, 128, 10.0f); }, "bad tok_idx");
 }
 
-static void run_benchmark() {
-    constexpr int latent = 1536;
-    constexpr int inter = 1536;
-    constexpr int n_experts_m1 = 16;   // full top-16 missed experts in 1 layer
-    constexpr int n_experts_m8 = 32;   // 32 unique Host-RAM experts across DFly2.1 M=8 verify
-    constexpr int n_pool_experts = 64; // > L3 size (~223 MiB total) so weights stream from Host DRAM
-
-    std::mt19937 rng(777);
-    std::vector<SyntheticExpert> pool_experts;
-    pool_experts.reserve(n_pool_experts);
-    for (int i = 0; i < n_pool_experts; ++i) {
-        pool_experts.push_back(make_random_expert(rng, latent, inter, 0.02f));
-    }
-    const double mb_per_expert = static_cast<double>(pool_experts[0].weight_bytes) / 1e6;
-
-    std::vector<uint16_t> x_m8(8 * latent);
-    for (size_t i = 0; i < x_m8.size(); ++i) x_m8[i] = ref_f2bf(0.5f * static_cast<float>((i % 13) - 6));
-
-    std::vector<float> acc_m1(latent, 0.0f);
-    std::vector<float> acc_m8(8 * latent, 0.0f);
-
-    const std::array<int, 3> thread_counts = {8, 12, 16};
-    std::printf("\n=== Hy4.1 CPU Cold-Expert Executor Benchmark (latent=%d, inter=%d, %.3f MB/expert) ===\n",
-                latent, inter, mb_per_expert);
-
-    for (int nt : thread_counts) {
-        Hy41CpuColdMoePool pool(nt);
-
-        // M=1 benchmark cycling through 64 experts (16 experts per call -> 4 sets) to avoid L3 caching.
-        std::vector<Hy41CpuExpertTask> t_m1(n_experts_m1);
-        auto prep_m1 = [&](int wave) {
-            for (int i = 0; i < n_experts_m1; ++i) {
-                const auto& ex = pool_experts[static_cast<size_t>((wave * n_experts_m1 + i) % n_pool_experts)];
-                t_m1[static_cast<size_t>(i)] = Hy41CpuExpertTask::from_slot(ex.slab.data(), ex.off, 0.125f);
-            }
-        };
-        for (int w = 0; w < 4; ++w) {
-            prep_m1(w);
-            pool.execute_m1(x_m8.data(), t_m1.data(), n_experts_m1, acc_m1.data(), latent, inter, 10.0f);
-        }
-
-        constexpr int kItersM1 = 24;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < kItersM1; ++it) {
-            prep_m1(it);
-            pool.execute_m1(x_m8.data(), t_m1.data(), n_experts_m1, acc_m1.data(), latent, inter, 10.0f);
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        const double sec_m1 = std::chrono::duration<double>(t1 - t0).count();
-        const double total_bytes_m1 = static_cast<double>(kItersM1) * n_experts_m1 * static_cast<double>(pool_experts[0].weight_bytes);
-        const double gbps_m1 = (total_bytes_m1 / 1e9) / sec_m1;
-        const double ms_per_exp_m1 = (sec_m1 * 1e3) / (kItersM1 * n_experts_m1);
-
-        // M=8 DFly2.1 verify benchmark: 32 unique experts, average 4 token hits per expert (128 total hits).
-        std::vector<Hy41CpuBatchTask> t_m8(n_experts_m8);
-        auto prep_m8 = [&](int wave) {
-            for (int i = 0; i < n_experts_m8; ++i) {
-                const auto& ex = pool_experts[static_cast<size_t>((wave * n_experts_m8 + i) % n_pool_experts)];
-                auto bt = Hy41CpuBatchTask::from_slot(ex.slab.data(), ex.off);
-                bt.count = 4;
-                for (int c = 0; c < 4; ++c) {
-                    bt.tok_idx[static_cast<size_t>(c)] = (i + c * 2) & 7;
-                    bt.weights[static_cast<size_t>(c)] = 0.2f;
-                }
-                t_m8[static_cast<size_t>(i)] = bt;
-            }
-        };
-        for (int w = 0; w < 2; ++w) {
-            prep_m8(w);
-            pool.execute_batch(x_m8.data(), 8, t_m8.data(), n_experts_m8, acc_m8.data(), latent, inter, 10.0f);
-        }
-        constexpr int kItersM8 = 12;
-        const auto b0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < kItersM8; ++it) {
-            prep_m8(it);
-            pool.execute_batch(x_m8.data(), 8, t_m8.data(), n_experts_m8, acc_m8.data(), latent, inter, 10.0f);
-        }
-        const auto b1 = std::chrono::steady_clock::now();
-        const double sec_m8 = std::chrono::duration<double>(b1 - b0).count();
-        const double total_bytes_m8 = static_cast<double>(kItersM8) * n_experts_m8 * static_cast<double>(pool_experts[0].weight_bytes);
-        const double gbps_m8 = (total_bytes_m8 / 1e9) / sec_m8;
-        const double ms_per_exp_m8 = (sec_m8 * 1e3) / (kItersM8 * n_experts_m8);
-
-        std::printf("  [%2dT | %s]  M=1: %6.2f GB/s (%6.4f ms/expert)  |  M=8 (4 hits/exp): %6.2f GB/s (%6.4f ms/expert)\n",
-                    pool.num_threads(), pool.isa_name(),
-                    gbps_m1, ms_per_exp_m1, gbps_m8, ms_per_exp_m8);
-    }
-}
 
 } // namespace
 
@@ -467,7 +379,6 @@ int main() {
         return 1;
     }
 
-    run_benchmark();
     std::printf("[PASS] test_hy41_cpu_cold_cpu\n");
     return 0;
 }

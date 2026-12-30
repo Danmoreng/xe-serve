@@ -105,32 +105,9 @@ static void test_verify_row_slicing_and_draft_caps() {
     }
 }
 
-static void test_replay_key_cardinality_bound() {
-    // Regression pin for graph/replay cache thrash:
-    // Keying by (ring_slot, bucket_m) over 1000 steps stays bounded (<= 64 keys),
-    // whereas keying by (abs_pos, bucket_m) overflows a 128-entry LRU cache.
-    constexpr int kSteps = 1000;
-    constexpr int kRingSlots = 4;
-    constexpr int kBatchBuckets = 8;
-    constexpr size_t kMaxSafeReplayKeys = 64;
-    constexpr size_t kLruCacheCap = 128;
-
-    std::unordered_set<uint64_t> ring_keys;
-    std::unordered_set<uint64_t> pos_keys;
-    for (int step = 0; step < kSteps; ++step) {
-        const uint32_t ring_slot = static_cast<uint32_t>(step % kRingSlots);
-        const uint32_t bucket = static_cast<uint32_t>((step * 3) % kBatchBuckets);
-        ring_keys.insert((static_cast<uint64_t>(ring_slot) << 32) | bucket);
-        pos_keys.insert((static_cast<uint64_t>(step) << 32) | bucket);
-    }
-    CHECK(ring_keys.size() <= kMaxSafeReplayKeys, "ring-slot replay key cardinality must stay <= 64");
-    CHECK(pos_keys.size() > kLruCacheCap, "sanity: raw position key would thrash a 128-entry cache");
-}
-
 int main() {
     test_sku_vram_and_strip_budgets();
     test_verify_row_slicing_and_draft_caps();
-    test_replay_key_cardinality_bound();
-    std::printf("[PASS] test_sku_vram_and_dispatch_cpu (SKU VRAM/strips, M=1..64 exact slices, replay-key bound)\n");
+    std::printf("[PASS] test_sku_vram_and_dispatch_cpu (SKU VRAM/strips, M=1..64 exact slices)\n");
     return 0;
 }

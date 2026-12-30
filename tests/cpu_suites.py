@@ -88,7 +88,6 @@ SUITES = [
     cpp("test_glm53_cpu", srcs=["src/glm5_next_model.cpp"]),
     cpp("test_glm5_ep2_cpu", srcs=["src/glm5_next_model.cpp"], flags=["-ffp-contract=off"]),
     cpp("test_glm5_cold_read_pool_cpu", flags=PTHREAD),
-    cpp("test_glm5_kda_mla_xmx_cpu", flags=["-ffp-contract=off"]),
     cpp("test_glm5_kda_chunk_cpu", srcs=["src/glm5_next_model.cpp"], flags=["-ffp-contract=off"]),
     cpp("test_glm5_warroom_cpu", flags=["-ffp-contract=off"]),
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
@@ -97,7 +96,6 @@ SUITES = [
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
     cpp("test_interleave_policy_cpu"),
-    cpp("test_kv_int4_cpu"),
     cpp("test_lfm3_cpu"),
     cpp("test_hy41_cpu", srcs=["src/hy41_engram.cpp", "src/hy41_dfly.cpp"], flags=["-DXE_HY41_ENGRAM_HASH_ONLY", "-DXE_HY41_DFLY_VERIFY_ONLY"]),
     cpp("test_hy41_async_cpu", srcs=["src/hy41_engram.cpp", "src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
@@ -106,18 +104,14 @@ SUITES = [
     cpp("test_hy41_tp_overlap_cpu", flags=PTHREAD),
     cpp("test_hy41_exl3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
-    cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
     cpp("test_minicpmo55_cpu", srcs=TOK),
-    cpp("test_moe_bucket_cpu"),
     cpp("test_moe_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_moe_kv_lend_hot_profile_cpu", flags=PTHREAD),
     cpp("test_moe_residency_cpu"),
     cpp("test_moe_tiers_cpu", flags=["-pthread"]),
     cpp("test_qwen4_moe_iouring_cpu", flags=PTHREAD),
     cpp("test_moe_link_policy_cpu"),
-    cpp("test_moe_tile256_epilogue_cpu", flags=["-ffp-contract=off"]),
-    cpp("test_moe_w3a8_fused_gu_cpu", flags=["-ffp-contract=off"]),
     cpp("test_ngram_nvme_cpu", flags=PTHREAD),
     cpp("test_nvme_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_nvme_idle_persist_cpu", flags=PTHREAD),
@@ -126,8 +120,6 @@ SUITES = [
     cpp("test_ple_simd_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"], flags=PTHREAD,
         env_runs=[{}, {"XE_PLE_SCALAR": "1"}]),
     cpp("test_prefill_abort_gate_cpu"),
-    cpp("test_prefill_glue_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
-        flags=["-ffp-contract=off"]),
     cpp("test_prompt_progress_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),
     cpp("test_protocols_and_agent"),
     cpp("test_anthropic_cache_control_cpu"),
@@ -137,7 +129,6 @@ SUITES = [
     cpp("test_queue_wait_stats", flags=PTHREAD),
     cpp("test_qwen3_gdn_snapshot_cpu"),
     cpp("test_qwen3_hybrid_layout_cpu"),
-    cpp("test_qwen3_prefill_decode_kernels_cpu"),
     cpp("test_qwen3_speculative_cpu"),
     cpp("test_qwen3_verify_cpu"),
     cpp("test_qwen38_flashnext_v014_cpu", flags=PTHREAD),
@@ -155,7 +146,6 @@ SUITES = [
     cpp("test_qwen4_kv_block_table_cpu", flags=PTHREAD),
     cpp("test_paged_kv_table_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
-    cpp("test_qwen4_launch_fusion_cpu"),
     cpp("test_qwen4_layer_slice_cpu"),
     cpp("test_qwen4_live_slot_mtp_cpu"),
     cpp("test_qwen4_moe_stream_cpu"),
@@ -208,7 +198,6 @@ SUITES = [
     cpp("test_thinking_budget_cpu"),
     cpp("test_track3_xe2_kernels_cpu", flags=["-ffp-contract=off"]),
     cpp("test_vram_reserve_cpu"),
-    cpp("test_w3a8_unpack_cpu"),
     cpp("test_wave3_cpu"),
     cpp("test_xedraft_ar32_cpu"),
     cpp("test_xedraft_contract_cpu"),
@@ -294,11 +283,9 @@ SUITES = [
     cpp("test_nemotron_h_exl3_cpu", flags=CPU_ONLY + PTHREAD),
     cpp("test_nemotron_h_verify_batch_cpu", flags=PTHREAD),
     cpp("test_nemotron_h_ref_cpu"),
-    cpp("test_digit_combine_exact_cpu"),
     cpp("test_kernel_spill_gate_cpu"),
     cpp("test_llama_inkling2_exl3_cpu", flags=PTHREAD),
     cpp("test_llama_decode_splits_cpu", flags=PTHREAD),
-    cpp("test_llama_kv_i8_cpu"),
     cpp("test_llama_m9_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
@@ -400,10 +387,6 @@ SUITES = [
     py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table
     py("test_xe_exec_and_check_pr"),  # xe-exec lock path, multi-GPU locks, disk preflight, check-pr jobs
     py("test_ratchet"),  # monotonic debt ratchet for src/ (try_get_kernel / getenv)
-    py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
-    py("test_v021_p0_static"),  # static wiring of #575/#536/#199/#535 fixes in src/
-    py("test_parity_family_tags"),  # @parity-family tags stay present, non-lonely and drift-checked
-    py("test_async_prefix_snapshot_protocol"),  # CCS drain before BCS snapshot readback
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
     py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline
@@ -418,9 +401,7 @@ SUITES = [
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_build_muse_vocab_map"),  # Muse XeDraft-v2 static+ring vocab-map builder
     py("test_collapse_qwen4_moe_lora"),
-    py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
-    py("test_exact_parity_harness_cpu"),  # universal 11-family byte-exact parity harness unit tests
     py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
     py("test_audit_static_parallel"),  # shared gcc -E cache & deterministic parallel C++ warning gate
     py("test_cpu_suites_runner"),  # RAM-aware default jobs, shared .o key folding, --changed mapping

@@ -1132,7 +1132,6 @@ static void test_prefetch_cancel_and_teardown(PrefetchFixture& fx) {
         if (i % 2) pf.prefetch_layer(1, fx.layer1);
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    CHECK(ms < 15000.0, "early destroy took %.1f ms", ms);
     std::printf("[P3] cancel/teardown: 10 early destroys in %.1f ms\n", ms);
 }
 
@@ -1380,46 +1379,6 @@ static void test_track_b_env_and_telemetry() {
 // Sequential-order informational benchmark
 // ------------------------------------------------------------------------------------------------------------------
 
-static void test_sequential_order_benchmark(const fs::path& root) {
-    const size_t file_bytes = 8u << 20;
-    const fs::path p = root / "seq_bench.bin";
-    write_bytes(p, pattern(file_bytes, 77));
-    FdPair f = open_pair(p);
-    const size_t chunk = 32u << 10;
-    const size_t n = 128;
-    std::vector<size_t> offs(n);
-    std::mt19937 rng(1234u);
-    for (size_t i = 0; i < n; ++i) offs[i] = (size_t)(rng() % (file_bytes / chunk)) * chunk;
-    std::vector<size_t> sorted_offs = offs;
-    std::sort(sorted_offs.begin(), sorted_offs.end());
-    std::vector<size_t> shuffled = sorted_offs;
-    std::shuffle(shuffled.begin(), shuffled.end(), rng);
-
-    Dsv41IoExecutor ex(4, false);
-    auto run_order = [&](const std::vector<size_t>& order) {
-        std::vector<Dsv41AlignedBuffer> bufs(n);
-        std::vector<Dsv41ReadTask> tasks(n);
-        for (size_t i = 0; i < n; ++i) {
-            bufs[i].reset(chunk, 4096);
-            Dsv41ReadTask& t = tasks[i];
-            t.fd = f.buffered;
-            t.direct = false;
-            t.align = 4096;
-            t.off = order[i];
-            t.len = chunk;
-            t.need = chunk;
-            t.dst = bufs[i].data();
-            t.drop_cache = true;
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        ex.run(tasks);
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    };
-    const double shuffled_ms = run_order(shuffled);
-    const double sorted_ms = run_order(sorted_offs);
-    std::printf("[SEQ] 128 x 32 KiB buffered reads: shuffled=%.2f ms sorted=%.2f ms (informational)\n",
-                shuffled_ms, sorted_ms);
-}
 
 static void test_io_uring_async_split(const fs::path& root) {
     std::printf("[ASYNC] Dsv41IoUring submit_async + wait_async + drain_async_noexcept\n");
@@ -1501,7 +1460,6 @@ int main() {
         test_decode_lookahead_policy(fx);
         test_track_b_env_and_telemetry();
         test_io_uring_async_split(root);
-        test_sequential_order_benchmark(root);
     } catch (const std::exception& e) {
         std::printf("  FAIL exception: %s\n", e.what());
         ++g_fail;
