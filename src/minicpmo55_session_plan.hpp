@@ -19,8 +19,9 @@ struct UnitPlan {
     bool rollover = false;
 };
 
+template <class Controller>
 inline UnitPlan plan_unit(const MiniCPMO55Input& in, std::span<const int> text,
-                          const std::unordered_set<std::string>& seen, const MiniCPMO55NoFcController& ctrl,
+                          const std::unordered_set<std::string>& seen, const Controller& ctrl,
                           const MiniCPMO55Config& cfg, bool vision, int prefix_rows, int kv, int capacity) {
     if (seen.size() >= MiniCPMO55Session::max_inputs)
         throw std::length_error("MiniCPM-o: session input limit reached");

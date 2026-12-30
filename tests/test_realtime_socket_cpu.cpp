@@ -89,7 +89,8 @@ int main() {
     const auto cut = frame(R"({"type":"xe.interrupt","epoch":1})");
     const auto stop = frame(R"({"type":"session.close"})");
     const auto reset = frame(R"({"type":"xe.reset","epoch":2})");
-    for (int overflow : {0, 1, 2, 3}) {
+    const auto tool = frame(R"({"type":"input.tool_result"})");
+    for (int overflow : {0, 1, 2, 3, 4, 5}) {
         std::promise<void> release;
         auto allow = release.get_future();
         int units = 0;
@@ -106,6 +107,8 @@ int main() {
                 c.send(init);
                 assert(receive(c) == "session.init");
                 c.send(media + media + media + media + media);
+                if (overflow != 5)
+                    for (int i = 0; i < 8; ++i) c.send(tool);
                 if (overflow == 3)
                     c.send(frame(R"({"type":"xe.reset","epoch":1})" + string(4096, ' ')));
                 else
@@ -113,6 +116,9 @@ int main() {
                 if (overflow) {
                     if (overflow == 1) c.send(media);
                     if (overflow == 2) c.send(cut);
+                    if (overflow == 4) c.send(tool);
+                    if (overflow == 5)
+                        c.send(frame(R"({"type":"input.tool_result.delta"})" + string(12288, ' ')));
                     assert(receive(c).find("input_overflow") != string::npos);
                     release.set_value();
                     closed(c, 1013);
@@ -124,6 +130,7 @@ int main() {
                     c.send(stop);
                     release.set_value();
                     for (int i = 0; i < 5; ++i) assert(receive(c) == "receipt");
+                    for (int i = 0; i < 8; ++i) assert(receive(c) == "input.tool_result");
                     assert(receive(c) == "xe.interrupt");
                     assert(receive(c) == "xe.reset");
                     assert(receive(c) == "session.close");
