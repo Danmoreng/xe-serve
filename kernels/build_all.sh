@@ -494,23 +494,41 @@ if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
 selected = [t for t in TARGETS if not only or t[0] in only]
 
-def memtotal_gb():
+def mem_available_gb():
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) / (1024.0 * 1024.0)
+        info = Path("/proc/meminfo").read_text()
+        for prefix in ("MemAvailable:", "MemTotal:"):
+            for line in info.splitlines():
+                if line.startswith(prefix):
+                    return int(line.split()[1]) / (1024.0 * 1024.0)
     except OSError:
         pass
     return 0.0
 
 def default_jobs():
     cpus = os.cpu_count() or 4
-    mem_gb = memtotal_gb()
+    mem_gb = mem_available_gb()
     mem_cap = int(mem_gb // 2) if mem_gb else cpus
-    return max(1, min(cpus, 32, max(2, mem_cap)))
+    return max(1, min(cpus, 32, max(1, mem_cap)))
+
+def default_cache_root():
+    env_dir = os.environ.get("XE_KERNEL_BUILD_CACHE", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    home = os.environ.get("HOME", "").strip()
+    base = Path(xdg) if xdg else (Path(home) / ".cache" if home else None)
+    if base is not None:
+        shared = base / "xe-serve" / "kernel-build-cache"
+        try:
+            shared.mkdir(parents=True, exist_ok=True)
+            return shared
+        except OSError:
+            pass
+    return outdir / "cache"
 
 max_jobs = int(os.environ.get("BUILD_ALL_JOBS", str(default_jobs())))
-cache_root = Path(os.environ.get("XE_KERNEL_BUILD_CACHE", str(outdir / "cache")))
+cache_root = default_cache_root()
 cache_root.mkdir(parents=True, exist_ok=True)
 (cache_root / "locks").mkdir(parents=True, exist_ok=True)
 (cache_root / "tmp").mkdir(parents=True, exist_ok=True)
@@ -878,7 +896,7 @@ print(
     f"({cache_hits} cache hits, {cache_misses} compiled)"
 )
 if FORCE:
-    print("CACHE: --force used; every selected module/target pair was recompiled and re-gated")
+    print("CACHE: --force used; every selected module/target pair was recompiled and re-gated (note: cache key already hashes source, includes, flags, and ocloc version)")
 if skipped_igpu:
     print(f"SKIPPED iGPU TARGET(S): {', '.join(skipped_igpu)} (unsupported by host ocloc; portable SPIR-V JIT available)")
 if missing:
