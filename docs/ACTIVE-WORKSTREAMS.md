@@ -61,7 +61,7 @@ Overlaps appear as a banner and inside each affected card. Claims with an expire
 
 ## Safety & privacy
 
-- **Claim-only mutations & ownership:** the CLI refuses to edit, renew, or close any issue that does not carry the `active-workstream` label, and only the issue author or a repository maintainer can update, renew, or release a claim.
+- **Claim-only mutations & ownership:** the CLI refuses to edit, renew, or close any issue that does not carry the `active-workstream` label, and only the issue author, the GitHub handle named in the `Agent / owner` field (e.g. `@handle` or `Name (@handle)`), or a repository maintainer can update, renew, or release a claim.
 - **Public-safe validation & redaction:** `claim` and `update` fail closed on local home/root/Windows paths, private IP ranges, credential/token patterns, and private keys before publishing. As defense-in-depth, the Pages builder also redacts matching patterns if submitted via the web form.
 - **Render safety:** the board renders issue text only as text (no HTML injection), restricts links to GitHub issue/PR URLs with `rel="noopener noreferrer"`, and ships a restrictive Content-Security-Policy (`object-src 'none'`, `base-uri 'none'`, `form-action 'none'`).
 - **No secrets in issues:** issues are public — never paste private paths, IPs, tokens, prompts, or hidden benchmark notes.

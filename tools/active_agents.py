@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -93,16 +94,31 @@ def is_maintainer(repo: str) -> bool:
     return r.returncode == 0 and r.stdout.strip().lower() == "true"
 
 
+def _agent_handles(agent: str) -> set[str]:
+    """Extract explicit @handles (or a bare handle) from an Agent / owner field."""
+    text = str(agent or "").strip()
+    handles = {match.lower() for match in re.findall(r"@([A-Za-z0-9-]{1,39})", text)}
+    bare = text.lstrip("@")
+    if re.fullmatch(r"[A-Za-z0-9-]{1,39}", bare):
+        handles.add(bare.lower())
+    return handles
+
+
 def authorize_claim_action(item: dict, repo: str, action: str) -> None:
-    """Only the issue author or a repo maintainer may renew/update/release a claim."""
+    """Issue author, named agent/owner handle, or maintainer may mutate a claim."""
     login = current_login().lower()
     author = str(item.get("author") or "").lower()
     if login and author and login == author:
         return
+    if login and login in _agent_handles(item.get("agent", "")):
+        return
     if is_maintainer(repo):
         return
     who = f"@{author}" if author else "its author"
-    raise CliError(f"only {who} or a repo maintainer can {action} claim #{item['number']} (you are @{login or 'unknown'})")
+    raise CliError(
+        f"only {who}, the agent/owner handle named in the claim, or a repo maintainer can {action} "
+        f"claim #{item['number']} (you are @{login or 'unknown'})"
+    )
 
 
 def detect_current_branch() -> str:

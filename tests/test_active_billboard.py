@@ -459,6 +459,19 @@ class CliTests(unittest.TestCase):
                 aa.issue_payload(560, "SergiioB/xe-serve")
         self.assertIn("active-workstream", str(ctx.exception))
 
+    def test_authorize_allows_named_agent_handle(self) -> None:
+        item = {"number": 568, "author": "maintainer", "agent": "Astra (@contributor)"}
+        with mock.patch.object(aa, "current_login", return_value="contributor"):
+            aa.authorize_claim_action(item, "SergiioB/xe-serve", "renew")
+        with mock.patch.object(aa, "current_login", return_value="stranger"), \
+             mock.patch.object(aa, "is_maintainer", return_value=False):
+            with self.assertRaises(aa.CliError):
+                aa.authorize_claim_action(item, "SergiioB/xe-serve", "renew")
+        with mock.patch.object(aa, "current_login", return_value=""), \
+             mock.patch.object(aa, "is_maintainer", return_value=False):
+            with self.assertRaises(aa.CliError):
+                aa.authorize_claim_action(item, "SergiioB/xe-serve", "renew")
+
     def test_touch_closed_and_release_idempotent(self) -> None:
         closed_claim = _issue(568, topic="Finished sprint", state="closed", closed=NOW)
         fake_view = subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps(closed_claim), stderr="")
