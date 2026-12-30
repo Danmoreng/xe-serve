@@ -17,6 +17,7 @@
 #include "adaptive_wait.hpp"
 #include "addons.hpp"
 #include "json_mini.hpp"
+#include "platform_compat.hpp"
 #include "proto_common.hpp"
 #include "qwen4_vision_residency.hpp"
 #include "secret_args.hpp"
@@ -711,9 +712,8 @@ inline bool sync_agent_models_json(const std::string& harness, const std::string
     }
     std::string home = home_override;
     if (home.empty()) {
-        const char* h = std::getenv("HOME");
-        if (!h || h[0] == '\0') { err = "HOME is not set; cannot locate " + harness + " config"; return false; }
-        home = h;
+        home = xe_user_home_dir();
+        if (home.empty()) { err = "HOME/USERPROFILE is not set; cannot locate " + harness + " config"; return false; }
     }
     fs::path dir = fs::path(home) / ("." + harness) / "agent";
     std::error_code ec;
@@ -790,9 +790,7 @@ inline bool sync_agent_models_json(const std::string& harness, const std::string
 // ---- Runtime helpers: pidfiles, local HTTP probe, detached serve spawn ----------------------
 
 inline std::string runtime_dir() {
-    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
-    std::string base = (xdg && xdg[0] != '\0') ? std::string(xdg) : std::string("/tmp");
-    return base + "/xe-serve";
+    return xe_runtime_base_dir() + "/xe-serve";
 }
 
 inline std::string pidfile_path(int port) {
@@ -878,21 +876,31 @@ inline bool http_get_local(const std::string& host, int port, const std::string&
 inline bool pid_looks_like_xe_serve(pid_t pid) {
     if (pid <= 1) return false;
     if (::kill(pid, 0) != 0) return false;
+#if defined(_WIN32)
+    return true; // OpenProcess succeeded; there is no /proc to inspect on Windows.
+#else
     std::ifstream comm("/proc/" + std::to_string(pid) + "/comm");
     std::string name;
     if (std::getline(comm, name) && name.find("xe-serve") != std::string::npos) return true;
     std::ifstream cmd("/proc/" + std::to_string(pid) + "/cmdline");
     std::string line((std::istreambuf_iterator<char>(cmd)), std::istreambuf_iterator<char>());
     return line.find("xe-serve") != std::string::npos;
+#endif
 }
 
 inline std::string resolve_self_exe(const char* argv0) {
+#if defined(_WIN32)
+    char buf[4096];
+    const DWORD n = GetModuleFileNameA(nullptr, buf, sizeof(buf));
+    if (n > 0 && n < sizeof(buf)) return std::string(buf, n);
+#else
     char buf[4096];
     ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
         buf[n] = '\0';
         return std::string(buf);
     }
+#endif
     return argv0 ? std::string(argv0) : std::string("xe-serve");
 }
 
@@ -1361,28 +1369,13 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
             const std::string pfile = pidfile_path(port);
             const std::string lfile = logfile_path(port);
 
-            pid_t child = ::fork();
+            std::vector<std::pair<std::string, std::string>> child_env;
+            if (!api_key.empty()) child_env.emplace_back("XE_SERVE_API_KEY", api_key);
+            std::string spawn_err;
+            const pid_t child = xe_spawn_detached(self_exe, srv_args, lfile, child_env, spawn_err);
             if (child < 0) {
-                std::fprintf(stderr, "Error: fork() failed: %s\n", std::strerror(errno));
+                std::fprintf(stderr, "Error: failed to spawn xe-serve: %s\n", spawn_err.c_str());
                 return 1;
-            }
-            if (child == 0) {
-                ::setsid();
-                int devnull = ::open("/dev/null", O_RDONLY);
-                if (devnull >= 0) { ::dup2(devnull, STDIN_FILENO); if (devnull > 2) ::close(devnull); }
-                int logfd = ::open(lfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-                if (logfd >= 0) {
-                    ::dup2(logfd, STDOUT_FILENO);
-                    ::dup2(logfd, STDERR_FILENO);
-                    if (logfd > 2) ::close(logfd);
-                }
-                if (!api_key.empty()) ::setenv("XE_SERVE_API_KEY", api_key.c_str(), 1);
-                std::vector<char*> cargv;
-                cargv.reserve(srv_args.size() + 1);
-                for (auto& s : srv_args) cargv.push_back(s.data());
-                cargv.push_back(nullptr);
-                ::execv(self_exe.c_str(), cargv.data());
-                _exit(127);
             }
 
             {
@@ -1495,14 +1488,11 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
     for (const auto& u : plan.unset_env) ::unsetenv(u.c_str());
     for (const auto& kv : plan.set_env) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
 
-    std::vector<char*> cargv;
-    cargv.reserve(plan.argv.size() + 1);
-    for (auto& a : plan.argv) cargv.push_back(a.data());
-    cargv.push_back(nullptr);
-
-    ::execvp(cargv[0], cargv.data());
+    const int exec_rc = xe_exec_interactive(plan.argv);
+    if (exec_rc >= 0) return exec_rc;
     std::fprintf(stderr, "Error: Failed to exec '%s': %s (is '%s' installed and in PATH?)\n",
-                 cargv[0], std::strerror(errno), cargv[0]);
+                 plan.argv.empty() ? "" : plan.argv[0].c_str(), std::strerror(errno),
+                 plan.argv.empty() ? "" : plan.argv[0].c_str());
     return 127;
 }
 

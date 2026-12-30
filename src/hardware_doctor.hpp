@@ -837,6 +837,15 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         return v.type == JsonVal::Object && (v.has("mtp") || (v.has("mtp_num_hidden_layers") && v.at("mtp_num_hidden_layers").as_int() > 0));
     };
     m.embedded_mtp = has_mtp(cfg) || (cfg.has("text_config") && has_mtp(cfg.at("text_config")));
+    auto read_max_pos = [](const JsonVal& v) -> int {
+        if (v.type != JsonVal::Object || !v.has("max_position_embeddings")) return 0;
+        const JsonVal& n = v.at("max_position_embeddings");
+        if (n.type == JsonVal::Number && n.num > 0 && n.num <= 2147483647.0 && std::floor(n.num) == n.num)
+            return static_cast<int>(n.num);
+        return 0;
+    };
+    m.max_position_embeddings = read_max_pos(cfg);
+    if (m.max_position_embeddings == 0 && cfg.has("text_config")) m.max_position_embeddings = read_max_pos(cfg.at("text_config"));
     const uint64_t vram_total = gpu.vram_bytes * static_cast<uint64_t>(std::max(0, gpu.count));
     const uint64_t usable = vram_total / 100ULL * 85ULL;   // keep ~15% of VRAM for KV, scratch and activations
     if (m.moe && vram_total > 0 && m.weights_bytes > usable) {

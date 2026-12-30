@@ -12669,8 +12669,9 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_dense_type = (model_type == "qwen4" || model_type == "qwen4_text");
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
-    const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4" ||
-                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text"); // --tp, --max-concurrent, --dflash
+    const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
+                                  model_type == "qwen4" || model_type == "qwen4_exp" ||
+                                  model_type == "qwen4_exp_text"); // --tp, --max-concurrent, --dflash
     std::string residency_key;
     if (const char* key = std::getenv("XE_SERVE_RESIDENCY_KEY")) {
         residency_key = key;

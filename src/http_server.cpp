@@ -1120,6 +1120,7 @@ public:
     void use_control_token_ids(int32_t open_id, int32_t close_id) { open_id_ = open_id; close_id_ = close_id; }
 
     bool invalid_call() const { return invalid_call_; }
+    const std::string& invalid_call_text() const { return invalid_call_text_; }
 
     // Report Qwen XML calls while they decode, as ToolParseOut::events: Start once <function=NAME> names a known tool,
     // an Args piece each time a parameter is delimited, End at </tool_call>. Other formats, and Qwen calls with a Hermes
@@ -1143,7 +1144,9 @@ public:
 
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
-        if (text.empty() || invalid_call_) return out;
+        // A leading malformed Mistral call stays fail-closed; once a valid call has been parsed,
+        // malformed siblings are recovered instead of latching and dropping later calls.
+        if (text.empty() || (invalid_call_ && next_index_ == 0)) return out;
         if (format_ == ToolFormat::MuseAtem) {
             auto mo = muse_parser_->push(text);
             out.content = std::move(mo.content);
@@ -1589,6 +1592,74 @@ private:
         return std::string::npos;
     }
 
+    // Non-consuming lookahead for the next opener inside the current hold buffer.
+    size_t peek_mistral_opener(size_t min_pos, size_t max_pos = std::string::npos) const {
+        if (open_id_ >= 0) {
+            const size_t base = received_bytes_ - hold_.size();
+            const std::string_view text(hold_);
+            for (size_t i = next_control_; i < control_ends_.size(); ++i) {
+                const size_t end = control_ends_[i];
+                if (end > received_bytes_) break;
+                if (end < base + open_.size()) continue;
+                if (text.substr(0, end - base).ends_with(open_)) {
+                    const size_t pos = end - base - open_.size();
+                    if (pos < min_pos) continue;
+                    if (max_pos != std::string::npos && pos >= max_pos) break;
+                    return pos;
+                }
+            }
+            return std::string::npos;
+        }
+        const size_t pos = hold_.find(open_, min_pos);
+        if (pos == std::string::npos) return pos;
+        if (max_pos != std::string::npos && pos >= max_pos) return std::string::npos;
+        return pos;
+    }
+
+    // Plain-text Mistral opener scan starting at a JSON argument payload: ignore literal
+    // "[TOOL_CALLS]" sequences inside JSON string values while streaming so split chunks
+    // never abort a valid call mid-string (control-token mode is already unambiguous).
+    size_t peek_mistral_opener_in_json(size_t json_start, size_t max_pos = std::string::npos) const {
+        if (open_id_ >= 0) return peek_mistral_opener(json_start, max_pos);
+        const size_t limit = max_pos == std::string::npos ? hold_.size() : std::min(hold_.size(), max_pos);
+        bool in_str = false;
+        bool esc = false;
+        for (size_t i = json_start; i < limit; ++i) {
+            const char c = hold_[i];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') { in_str = true; continue; }
+            if (i + open_.size() <= limit && hold_.compare(i, open_.size(), open_) == 0) return i;
+        }
+        return std::string::npos;
+    }
+
+    void record_invalid_mistral(size_t raw_len) {
+        if (raw_len == std::string::npos || raw_len > hold_.size()) raw_len = hold_.size();
+        invalid_call_text_ += open_ + hold_.substr(0, raw_len);
+        invalid_call_ = true;
+    }
+
+    // Discard the malformed in-flight call before NEXT_POS and start a fresh call at the
+    // next opener so a later valid sibling is never swallowed. Returns false when the
+    // malformed call leads the turn (fail-closed, no valid sibling to preserve).
+    bool resume_mistral_call_at(size_t next_pos) {
+        record_invalid_mistral(next_pos);
+        if (next_index_ == 0) {
+            hold_.clear();
+            in_call_ = false;
+            return false;
+        }
+        if (open_id_ >= 0) (void)find_control(open_, next_pos);
+        hold_.erase(0, next_pos + open_.size());
+        in_call_ = true;
+        return true;
+    }
+
     void push_mistral_v15(ToolParseOut& out) {
         const std::string_view kCalls = open_;
         static constexpr std::string_view kArgs = "[ARGS]";
@@ -1614,10 +1685,30 @@ private:
                 break;
             }
             size_t args_pos = hold_.find(kArgs);
-            if (args_pos == std::string::npos) break;
+            if (args_pos == std::string::npos) {
+                const size_t next_open = peek_mistral_opener(0);
+                if (next_open != std::string::npos) {
+                    if (!resume_mistral_call_at(next_open)) return;
+                    continue;
+                }
+                break;
+            }
+            const size_t early_open = peek_mistral_opener(0, args_pos);
+            if (early_open != std::string::npos) {
+                if (!resume_mistral_call_at(early_open)) return;
+                continue;
+            }
             size_t json_start = args_pos + kArgs.size();
             size_t json_end = find_complete_json_object_end(hold_, json_start);
-            if (json_end == std::string::npos) break;
+            if (json_end == std::string::npos) {
+                const size_t next_open = peek_mistral_opener_in_json(json_start);
+                if (next_open != std::string::npos) {
+                    if (!resume_mistral_call_at(next_open)) return;
+                    continue;
+                }
+                break;
+            }
+            const size_t inside_open = peek_mistral_opener_in_json(json_start, json_end);
             std::string name_raw = ascii_trim(hold_.substr(0, args_pos));
             // A second opener cannot supply a missing [ARGS] for the first call, even
             // if it would otherwise be consumed as part of an optional call ID.
@@ -1641,14 +1732,20 @@ private:
                 tc.name = std::move(name_raw);
                 tc.arguments_json = json_stringify_ordered(parsed);
                 out.calls.push_back(std::move(tc));
-            } else {
-                invalid_call_ = true;
-                hold_.clear();
+                hold_.erase(0, json_end);
                 in_call_ = false;
-                return;
+                continue;
             }
+            if (inside_open != std::string::npos) {
+                // The candidate merged a truncated call with the next valid call. Resync there.
+                if (!resume_mistral_call_at(inside_open)) return;
+                continue;
+            }
+            record_invalid_mistral(json_end);
             hold_.erase(0, json_end);
             in_call_ = false;
+            if (next_index_ == 0) { hold_.clear(); return; }
+            continue;
         }
     }
 
@@ -1658,9 +1755,18 @@ private:
         const bool cut_opener = next_control_ < control_ends_.size() &&
                                 control_ends_[next_control_] > received_bytes_ &&
                                 control_ends_[next_control_] - received_bytes_ < open_.size();
-        if (in_call_ || cut_opener) {
+        while (in_call_ && next_index_ > 0) {
+            const size_t next_open = peek_mistral_opener(0);
+            if (next_open == std::string::npos) break;
+            if (!resume_mistral_call_at(next_open)) break;
+            push_mistral_v15(out);
+        }
+        if (in_call_) {
             // Once the control token opens a call, its body is never assistant prose.
-            invalid_call_ = true;
+            record_invalid_mistral(hold_.size());
+        } else if (cut_opener) {
+            // A stop sequence cut the next opener mid-control-token: drop the partial prefix
+            // instead of surfacing raw [TOOL_CALLS]/[ARGS] control tokens or duplicating open_.
         } else if (!hold_.empty() && !(next_index_ > 0 && is_all_ascii_ws(hold_))) {
             out.content += hold_;
         }
@@ -1712,6 +1818,7 @@ private:
     bool in_call_ = false;
     bool literal_call_ = false; // control mode: the open call was framed by literal <tool_call> text, not a control token
     bool invalid_call_ = false;
+    std::string invalid_call_text_; // raw malformed call fragment, surfaced only when valid siblings exist
     std::string hold_;
     size_t qwen_close_scan_ = 0; // Qwen control mode: marks below this offset in hold_ were consumed
     size_t pending_end_ = 0;     // Qwen control mode: byte past the last parseable, uncommitted close
@@ -3007,7 +3114,6 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     // it is whole, so a call the guard refuses never reaches the client, as when calls arrive whole.
     std::vector<ToolStreamEvent> held;
     auto emit_tool_out = [&](const ToolParseOut& out) -> bool {
-        if (tool_parser.invalid_call()) return false;
         if (!tool_parser.streams_calls()) {
             if (!mistral_following_text.empty()) mistral_following_text.back() += out.content;
             else if (!out.content.empty() && !emit_delta(ReasoningDelta{"", out.content})) return false;
@@ -3203,7 +3309,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     }
     if (tool_loop_triggered) r.stats.finish_reason = "tool_loop";
     if (stop_filter.stopped()) r.matched_stop = stop_filter.matched();
-    if (tool_parser.invalid_call()) {
+    if (tool_parser.invalid_call() && r.tool_calls.empty()) {
         r.tool_calls.clear();
         r.tool_call_cut = true;
         // Preserve actual output limits and user stop sequences. A natural stop with a broken
@@ -3214,6 +3320,16 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             r.error = "Model produced a malformed or incomplete tool call.";
         }
     } else if (!r.client_disconnected) {
+        if (tool_parser.invalid_call() && !mistral_following_text.empty()) {
+            // A malformed Mistral sibling never wipes already-parsed valid calls. Surface its
+            // fragment in assistant content without raw [TOOL_CALLS]/[ARGS]/[CALL_ID] control tags.
+            std::string recovered = tool_parser.invalid_call_text();
+            for (const char* tag : {"[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"}) {
+                const size_t tlen = std::strlen(tag);
+                for (size_t p; (p = recovered.find(tag)) != std::string::npos;) recovered.erase(p, tlen);
+            }
+            mistral_following_text.back() += recovered;
+        }
         for (size_t i = 0; i < mistral_following_text.size(); ++i) {
             if (sink.on_tool_call && !sink.on_tool_call(r.tool_calls[i])) {
                 r.client_disconnected = true;
