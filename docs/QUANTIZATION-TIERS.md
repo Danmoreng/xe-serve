@@ -7,7 +7,7 @@
 
 | Format | Best When... | Native Engines | Key Strengths |
 |---|---|---|---|
-| **KroQ** (`KRQ1`/`KRZ1`, `XEV4`/`XEZ4` compat) | **Flagship quality-per-byte (`2.5–4.0 bpw`)** or custom conversions | All **12** engines | 2-sided Kronecker-Fisher, `1/8 bpw` Bresenham (`37` rungs), `Zipf-MCKP` tied vocab, `0x3600` zero-SLM, `0 B`-pad `4 KiB` MoE slabs, `-13.2%..-14.26%` KL vs `EXL3-KFC` (`LFM3-1.7B` `4.0`/`3.0`) |
+| **KroQ** (`KRQ1`/`KRZ1`, `XEV4`/`XEZ4` compat) | **Flagship quality-per-byte (`2.5–4.0 bpw`)** or custom conversions | All **12** engines | 2-sided Kronecker-Fisher, `1/8 bpw` Bresenham (`37` rungs), `Zipf-MCKP` tied vocab, `0x3600` zero-SLM, `0 B`-pad `4 KiB` MoE slabs, `-13.2%..-14.26%` KL vs `EXL3-mul1 (KF-calib)` (`LFM3-1.7B` `4.0`/`3.0`) |
 | **EXL3 (`mul1`)** | **Zero-conversion public Hugging Face checkpoints** | 11 engines | Largest existing HF catalog (`Qwen4`, `Muse-30B`, `NemoChonk`, `DeepSeek-V4.1`, `GLM-5.3`, `Gemma-4`); `92–94%` B70 kernel MBU |
 | **MXFP4 / INT4 QAT / FP8** | **Official vendor-published quant checkpoints** | `NemoChonk`, `Muse`, `DeepSeek`, `GLM`, `Inkling-2` | Load upstream Mistral / Meta / DeepSeek / Zhipu weights unmodified |
 | **XeBit (`4.3–8.6`)** | **Legacy Qwen4 / Qwen3.8 / NemotronH / Gemma-4 packs** | `Qwen4`, `Qwen3.8`, `Gemma-4`, `NemotronH`, `Llama` | Supported with zero regressions; `EXL3` and `KroQ` beat XeBit on quality-per-GiB |

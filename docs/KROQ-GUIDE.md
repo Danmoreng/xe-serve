@@ -28,9 +28,9 @@ Start with the highest KroQ rung that leaves room for your target KV cache (`--k
 
 | KroQ Tier | Target VRAM / Rig | Best Model Families | Workload & Why Pick It |
 |---|---|---|---|
-| **`KroQ 4.0 bpw`** (`n16 = 64`) | `1× Pro B60 (24 GB)` · `1× Pro B65/B70 (32 GB)` · `2× B70` | `LFM3-1.7B`, `Gemma-4-12B/31B`, `Qwen3.8-27B`, `Muse-30B`, `Qwen4-35B-A3B` | **Default quality flagship.** Beats `EXL3-KFC` by `-13.2%` KL (`23.22` vs `26.75 mnat`) and `FITQ 2.0` by `-38.2%` on `LFM3-1.7B` `sealed6` across all 6/6 domains. Near-BF16 coding, math, and tool calling. |
+| **`KroQ 4.0 bpw`** (`n16 = 64`) | `1× Pro B60 (24 GB)` · `1× Pro B65/B70 (32 GB)` · `2× B70` | `LFM3-1.7B`, `Gemma-4-12B/31B`, `Qwen3.8-27B`, `Muse-30B`, `Qwen4-35B-A3B` | **Default quality flagship.** Beats `EXL3-mul1 (KF-calib)` by `-13.2%` KL (`23.22` vs `26.75 mnat`) and `FITQ 2.0` by `-38.2%` on `LFM3-1.7B` `sealed6` across all 6/6 domains. Near-BF16 coding, math, and tool calling. |
 | **`KroQ 3.5 bpw`** (`n16 = 56`, or mixed `3.375–3.625`) | `1× Arc B580 (12 GB)` · `1× Pro B50 (16 GB)` · `1× Pro B60 (24 GB)` | `Qwen4-35B-A3B`, `Muse-30B` (`24 GB`), `Qwen3.8-27B` (`24 GB`), `Gemma-4-26B/31B` | **Sweet spot for long context (`128K–256K+`) or `12–16 GB` cards.** Reclaims `~12–15%` weight VRAM over `4.0 bpw` for KV cache or DFlash-2 with minimal quality drop. |
-| **`KroQ 3.0 bpw`** (`n16 = 48`) | `1× B570 (10 GB)` · `1× B580 (12 GB)` · `1× Pro B50 (16 GB)` · `2× B70` (`95B–180B`) | `LFM3-1.7B`, `Muse-30B` (`16 GB` w/ `XE_EMBED_HOST=1`), `NemoChonk-95B`, `Qwen3.8-180B` | **High-compression production rung.** Beats `EXL3-KFC` by `-14.26%` KL (`85.57` vs `99.80 mnat`) and `FITQ 2.0` by `-30.20%` (`122.60 mnat`) across 6/6 domains with `+0 B` post-healing. |
+| **`KroQ 3.0 bpw`** (`n16 = 48`) | `1× B570 (10 GB)` · `1× B580 (12 GB)` · `1× Pro B50 (16 GB)` · `2× B70` (`95B–180B`) | `LFM3-1.7B`, `Muse-30B` (`16 GB` w/ `XE_EMBED_HOST=1`), `NemoChonk-95B`, `Qwen3.8-180B` | **High-compression production rung.** Beats `EXL3-mul1 (KF-calib)` by `-14.26%` KL (`85.57` vs `99.80 mnat`) and `FITQ 2.0` by `-30.20%` (`122.60 mnat`) across 6/6 domains with `+0 B` post-healing. |
 | **`KroQ 2.5 bpw`** (`n16 = 40`, MoE `4 KiB` slab) | `1×–2× Pro B70 (32–64 GB)` + `64–128 GB` RAM + NVMe | `DeepSeek-V4.1-Flash (748B/763B)`, `GLM-5.3-Flash (318B)`, `NemoChonk-Flash (422B)` | **Giant-MoE sweet spot.** Keeps hot routed experts resident in VRAM + pinned RAM (`--moe-host-gb`) and streams cold experts via `0 B`-pad `4 KiB` `O_DIRECT` / `io_uring` NVMe slabs. |
 | **`KroQ 2.0 bpw`** (`n16 = 32`, `1/8 bpw` + `Lever F` + `KRZ1`) | Extreme VRAM constraints only (`10–12 GB` trying to fit `30B+` dense or `300B+` MoE) | Large MoE routed experts; dense models only when `2.5–3.0 bpw` cannot fit | **Emergency fit rung.** Expect visible KL rise vs `3.0 bpw`; use `iso-Zipf` (`KRZ1`) + `1/8 bpw` MCKP so sensitive attention/output layers stay `>= 2.5–3.0 bpw`. See honest status note in §3. |
 | **`iso-Zipf` (`KRZ1`)** | Any model with large tied vocab (`>= 65K–262K` tokens) on `10–24 GB` VRAM | `LFM3`, `Gemma-4`, `Muse-30B`, `Llama-3.x`, `Qwen3.8` | **Free quality upgrade at identical total checkpoint bytes.** Compresses tail vocab rows and reinvests the saved bytes into higher `1/8 bpw` linear rungs. |
@@ -49,24 +49,24 @@ All numbers below are direct measurements. We never invent or extrapolate missin
 
 ### 3.1 `LFM3-1.7B` `sealed6` Held-Out 6-Domain Quality (`wiki`, `code`, `math`, `stru`, `mult`, `chat`)
 
-Measured at **iso-total-model-bytes** (counting every header, scale, and safetensors metadata byte) against exact BF16 logits:
+Measured at **iso-total-model-bytes** (counting every header, scale, and safetensors metadata byte) against exact BF16 logits. Here `EXL3-mul1 (KF-calib)` is our own ExLlamaV3 `mul1` trellis ablation baseline calibrated and healed on the exact same Kronecker-Fisher corpus and splits (not `@spiritbuun`'s closed-source `EXL3-KFC` quantizer):
 
 | Rung & Method | Exact `eff_bpw` | Act | Macro Mean KL ↓ | Med KL ↓ | QuantMark ↑ | Flips `p>=0.90` ↓ | Top-1 ↑ | ΔPPL ↓ | Domains Won |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---|
 | **`4.0 bpw` — KroQ** *(pre-heal)* | **`4.01262`** | `A16` | **`23.22 mnat`** | **`9.95m`** | **`97.705%`** | `0.0061%` | **`93.47%`** | **`+1.28%`** | **6 / 6** |
 | **`4.0 bpw` — KroQ** *(pre-heal)* | **`4.01262`** | `A8` | **`23.88 mnat`** | **`10.21m`** | **`97.640%`** | `0.0061%` | **`93.33%`** | **`+1.31%`** | **6 / 6** |
-| `4.0 bpw` — `EXL3-KFC` *(post-heal)* | `4.01813` | `A16` | `26.75 mnat` | `11.20m` | `97.361%` | `0.0041%` | `92.96%` | `+1.56%` | 0 / 6 |
+| `4.0 bpw` — `EXL3-mul1 (KF-calib)` *(post-heal)* | `4.01813` | `A16` | `26.75 mnat` | `11.20m` | `97.361%` | `0.0041%` | `92.96%` | `+1.56%` | 0 / 6 |
 | `4.0 bpw` — `FITQ 2.0` *(post-heal)* | `4.01298` | `A16` | `37.60 mnat` | `16.05m` | `96.310%` | `0.0081%` | `91.72%` | `+2.15%` | 0 / 6 |
 | **`3.0 bpw` — KroQ** *(post-heal `+0 B`)* | **`3.01277`** | `A16` | **`85.57 mnat`** | **`37.61m`** | **`91.799%`** | **`0.0794%`** | **`87.79%`** | **`+4.33%`** | **6 / 6** |
 | **`3.0 bpw` — KroQ** *(post-heal `+0 B`)* | **`3.01277`** | `A8` | **`86.09 mnat`** | **`37.82m`** | **`91.751%`** | **`0.0733%`** | **`87.78%`** | **`+4.38%`** | **6 / 6** |
-| `3.0 bpw` — `EXL3-KFC` *(post-heal `+0 B`)* | `3.01641` | `A16` | `99.80 mnat` | `43.18m` | `90.502%` | `0.1100%` | `86.91%` | `+5.58%` | 0 / 6 |
+| `3.0 bpw` — `EXL3-mul1 (KF-calib)` *(post-heal `+0 B`)* | `3.01641` | `A16` | `99.80 mnat` | `43.18m` | `90.502%` | `0.1100%` | `86.91%` | `+5.58%` | 0 / 6 |
 | `3.0 bpw` — `FITQ 2.0` *(post-heal `+0 B`)* | `3.01298` | `A16` | `122.60 mnat` | `55.25m` | `88.462%` | `0.1344%` | `85.42%` | `+7.31%` | 0 / 6 |
 
 Per-domain KroQ (`A16`) KL breakdown (mnat):
-- **`4.0 bpw`:** `wiki 27.70` (`-10.8%` vs EXL3-KFC) · `code 20.06` (`-15.1%`) · `math 14.64` (`-11.8%`) · `stru 19.39` (`-8.5%`) · `mult 38.51` (`-19.5%`) · `chat 19.01` (`-5.8%`).
+- **`4.0 bpw`:** `wiki 27.70` (`-10.8%` vs `EXL3-mul1 (KF-calib)`) · `code 20.06` (`-15.1%`) · `math 14.64` (`-11.8%`) · `stru 19.39` (`-8.5%`) · `mult 38.51` (`-19.5%`) · `chat 19.01` (`-5.8%`).
 - **`3.0 bpw`:** `wiki 104.06` (`-10.1%`) · `code 71.54` (`-18.3%`) · `math 57.28` (`-3.9%`) · `stru 67.00` (`-8.5%`) · `mult 137.84` (`-23.9%`) · `chat 75.72` (`-7.2%`).
 
-> **Honest note on `2.0 bpw`:** The earlier coarse `0.5 bpw`-grid `v3.3b` baseline (`2.01299 bpw`, before `1/8 bpw` Bresenham MCKP, `Lever F`, and `Zipf-MCKP`) scored `396.33 mnat` vs `EXL3-KFC` `391.30 mnat` (`+5.03 mnat` / `+1.29%`, winning `code` `331.26` and `mult` `699.81` but trailing on `wiki`/`math`/`stru`/`chat`). KroQ v1.0 adds `1/8 bpw` Bresenham allocation + `Lever F` (`-20.96%` linear-only KL in ablation) + `Zipf-MCKP` (`-54.5%..-89.5%` iso-bytes) specifically for sub-`2.5 bpw` models; the full-model `2.0 bpw` `sealed6` measurement is queued and will be published here once complete.
+> **Honest note on `2.0 bpw`:** The earlier coarse `0.5 bpw`-grid `v3.3b` baseline (`2.01299 bpw`, before `1/8 bpw` Bresenham MCKP, `Lever F`, and `Zipf-MCKP`) scored `396.33 mnat` vs `EXL3-mul1 (KF-calib)` `391.30 mnat` (`+5.03 mnat` / `+1.29%`, winning `code` `331.26` and `mult` `699.81` but trailing on `wiki`/`math`/`stru`/`chat`). KroQ v1.0 adds `1/8 bpw` Bresenham allocation + `Lever F` (`-20.96%` linear-only KL in ablation) + `Zipf-MCKP` (`-54.5%..-89.5%` iso-bytes) specifically for sub-`2.5 bpw` models; the full-model `2.0 bpw` `sealed6` measurement is queued and will be published here once complete.
 
 ### 3.2 Cross-Vendor Silicon Verification (`Intel Xe2` + `NVIDIA CUDA` + `C11`)
 
