@@ -8,6 +8,7 @@
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
+#include "webp_dynload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1102,11 +1103,16 @@ bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int
         err = "Empty or oversized image buffer";
         return false;
     }
-    int w = 0, h = 0, comp = 0;
-    if (!stbi_info_from_memory(bytes, static_cast<int>(len), &w, &h, &comp)) {
-        const char* reason = stbi_failure_reason();
-        err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
-        return false;
+    int w = 0, h = 0;
+    bool webp_handled = false;
+    if (!webp::probe_webp_info_if_magic(bytes, len, w, h, webp_handled, err)) {
+        if (webp_handled) return false;
+        int comp = 0;
+        if (!stbi_info_from_memory(bytes, static_cast<int>(len), &w, &h, &comp)) {
+            const char* reason = stbi_failure_reason();
+            err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
+            return false;
+        }
     }
     if (!valid_image_size(w, h)) {
         err = "Image dimensions out of safe bounds (" + std::to_string(w) + "x" + std::to_string(h) + ")";
@@ -1146,23 +1152,33 @@ MusePreparedImage MuseGlimmerVisionEncoder::prepare_image(const uint8_t* bytes, 
     }
 
     int src_w = 0, src_h = 0, src_comp = 0;
-    unsigned char* raw_rgb = stbi_load_from_memory(bytes, static_cast<int>(len), &src_w, &src_h, &src_comp, 3);
-    if (!raw_rgb) {
-        const char* reason = stbi_failure_reason();
-        throw std::runtime_error(std::string("MuseGlimmerVision: failed to decode image: ") +
-                                 (reason ? reason : "unknown error"));
+    std::vector<uint8_t> webp_rgb;
+    bool webp_handled = false;
+    std::string webp_err;
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(nullptr, stbi_image_free);
+    if (webp::decode_webp_rgb_if_magic(bytes, len, src_w, src_h, webp_rgb, webp_handled, webp_err)) {
+        // WebP pixels decoded into webp_rgb
+    } else if (webp_handled) {
+        throw std::runtime_error("MuseGlimmerVision: failed to decode image: " + webp_err);
+    } else {
+        unsigned char* raw_rgb = stbi_load_from_memory(bytes, static_cast<int>(len), &src_w, &src_h, &src_comp, 3);
+        if (!raw_rgb) {
+            const char* reason = stbi_failure_reason();
+            throw std::runtime_error(std::string("MuseGlimmerVision: failed to decode image: ") +
+                                     (reason ? reason : "unknown error"));
+        }
+        rgb.reset(raw_rgb);
     }
-
-    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(raw_rgb, stbi_image_free);
     if (!valid_image_size(src_w, src_h))
         throw std::invalid_argument("MuseGlimmerVision: decoded dimensions out of bounds");
+    const unsigned char* rgb_ptr = webp_handled ? webp_rgb.data() : rgb.get();
     const auto& cfg = impl_->cfg;
     const int factor = cfg.patch_size * cfg.merge_size;
     const auto [target_h, target_w] = muse_vision::smart_resize(src_h, src_w, factor, cfg.max_image_tokens);
     if (target_h / cfg.patch_size != image.grid_h || target_w / cfg.patch_size != image.grid_w)
         throw std::invalid_argument("MuseGlimmerVision: decoded dimensions disagree with probe");
     std::vector<float> rgb_01;
-    muse_vision::resize_rgb_lanczos3(rgb.get(), src_w, src_h, target_w, target_h, rgb_01);
+    muse_vision::resize_rgb_lanczos3(rgb_ptr, src_w, src_h, target_w, target_h, rgb_01);
     rgb.reset();
     const int pad_k = cfg.pad_patch_k();
 

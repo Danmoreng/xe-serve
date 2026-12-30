@@ -12,6 +12,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Automated Windows x86_64 prebuilt release bundles & MSVC CI gate (`.github/workflows/release-bundle.yml`, `.github/workflows/ci.yml`, `tools/package_release_bundle.ps1`, `src/nvme_parallel_io.hpp`, `src/platform_compat.hpp`, `docs/RELEASE-CONDITIONS.md`, `.github/RELEASE_TEMPLATE.md`, `skills/xe-serve-contracts/SKILL.md`, `tests/test_install_pack_pin.py`):** every GitHub Release now builds and attaches both `xe-serve-vX.Y.Z-linux-x86_64.tar.gz` and `xe-serve-vX.Y.Z-windows-x86_64.zip` (+ `.sha256`, pinned Intel Level Zero Windows SDK `1.37.0`), gated on every code PR by `windows-msvc-build` in `CI Verdict` and enforced statically by `tests/test_install_pack_pin.py`. Fixes MSVC `_aligned_malloc`/`_aligned_free` in `src/nvme_parallel_io.hpp` and implements `readlink("/proc/self/exe")` via `GetModuleFileNameA` in `src/platform_compat.hpp` so `bin\xe-serve.exe` auto-discovers `..\kernels` from any working directory.
 - **Active workstream billboard & agent claim rule (`site/billboard/`, `tools/active_agents.py`, `.github/workflows/active-billboard.yml`, `.github/ISSUE_TEMPLATE/active-workstream.yml`, `AGENTS.md`):** public coordination board at `https://sergiiob.github.io/xe-serve/` backed by GitHub Issues labeled `active-workstream`; agents check/claim/renew/release topics with `python3 tools/active_agents.py` so parallel work never collides, with overlap alerts, TTL leases, and a `/15 min` GitHub Pages refresh.
 
+### Fixed
+- **Muse Glimmer 1.5 vision WebP decode (`src/muse_glimmer_vision.cpp`):** `probe_image` and `prepare_image` now route WebP (`RIFF…WEBP`) through the existing `webp_dynload.hpp` probe/decode helpers before the `stb_image` PNG/JPEG fallback, so `data:image/webp` vision inputs no longer return HTTP `400 Unsupported or corrupt image: unknown image type`. PNG/JPEG behavior is unchanged.
+
 ---
 
 ## [0.20.1] - 2026-12-29
