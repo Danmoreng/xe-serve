@@ -429,6 +429,13 @@ static void test_draft_policy() {
     right.capture(batch, 2, 1, read);
     CHECK(right.full[0].empty() && right.full[1] == std::vector<float>{3.f});
     CHECK((reads == std::vector<int>{2, 3, 3}));
+    // Inside a tool call the grammar masks the rows later: certified rows keep their full logits too.
+    right.keep_full = true;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0] == std::vector<float>{2.f} && right.full[1] == std::vector<float>{3.f});
+    right.keep_full = false;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0].empty());
 
     // T=2 admits -8.5 below the GPU gather margin of 8, even with Min-P .005.
     batch[0].count = 1;
@@ -496,6 +503,15 @@ static void test_config_gate() {
     CHECK(nc_slots_residency_error(4, true, true).empty());       // EXL3 streams experts by design (#225)
     CHECK(nc_slots_residency_error(4, false, false).empty());
     CHECK(!nc_slots_residency_error(4, false, true).empty());
+
+    // EXL3 without the tier: one slot by default, several only on request, never without the kernels or when forced off.
+    CHECK(nc_exl3_can_reside(true, 1, false, false));
+    CHECK(!nc_exl3_can_reside(true, 4, false, false));
+    CHECK(nc_exl3_can_reside(true, 4, true, false));
+    for (int slots : {1, 4}) {
+        CHECK(!nc_exl3_can_reside(true, slots, true, true));
+        CHECK(!nc_exl3_can_reside(false, slots, true, false));
+    }
 }
 
 // Two ranks with the same slot layout; each maps tokens from its own pool. A slot that is not the requester can be

@@ -9382,7 +9382,10 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     // Pure 2048-strip 3-tier scratch (+ extra s_wide_u/lat for 64K); L0Runtime's driver reserve is added
     // once from xe2::vram_reserve_bytes() alongside any caller-supplied extra reserve (e.g. vision).
     const uint64_t tier_scratch = (opt.max_seq_len > 36864) ? (1920ULL << 20) : (1344ULL << 20);
-    const uint64_t dense_scratch = (cfg.dim >= 4096) ? tier_scratch : (640ULL << 20);
+    // XE_NC_X3_SLOT_RESIDENT=1: several EXL3 slots keep every expert resident when they fit, as one slot does. Their
+    // scratch is allocated after the experts, so the larger tier share is reserved for it.
+    const bool x3_slot_resident = x3 && opt.slots > 1 && env_flag_on("XE_NC_X3_SLOT_RESIDENT");
+    const uint64_t dense_scratch = (cfg.dim >= 4096 || x3_slot_resident) ? tier_scratch : (640ULL << 20);
     const uint64_t runtime_reserve = xe2::vram_reserve_bytes();
     uint64_t scratch_reserve = xe2::nemochonk_effective_reserve_bytes(dense_scratch, runtime_reserve, opt.vram_reserve_bytes);
     // With several slots the scratch and the KV memory are already allocated (and in used_now): only the driver margin,
@@ -9476,8 +9479,9 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const uint64_t avail_vram = (rt.total_vram_bytes_ > used_now + scratch_reserve)
                                     ? (rt.total_vram_bytes_ - used_now - scratch_reserve) : 0ULL;
     // EXL3 experts without a RAM tier run like resident MXFP4 ones: GPU-planned groups, recorded decode steps, overlapped
-    // TP / PP prefill. XE_NC_X3_TIER=1 keeps the tier. Several slots still run on the tier.
-    const bool x3_can_reside = x3 && d.x3_has_resident_kernels() && opt.slots <= 1 && !env_flag_on("XE_NC_X3_TIER");
+    // TP / PP prefill. XE_NC_X3_TIER=1 keeps the tier. Several slots run on the tier unless XE_NC_X3_SLOT_RESIDENT=1.
+    const bool x3_can_reside = x3 && nc_exl3_can_reside(d.x3_has_resident_kernels(), opt.slots, x3_slot_resident,
+                                                         env_flag_on("XE_NC_X3_TIER"));
     const bool all_resident = (!x3 || x3_can_reside) && (opt.expert_vram_slots <= 0) && (avail_vram >= all_experts_bytes);
 
     {
@@ -9761,7 +9765,9 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     } else {
         d.ensure_scratch(NemoChonkModel::kMaxVerify);
     }
-    if (d.scratch_frozen && all_resident && rt.alloc_device_bytes_.load() > used_now + all_experts_bytes + slot_after_experts) {
+    // Resident EXL3 slots take their scratch after the experts, out of dense_scratch.
+    const uint64_t after_experts = x3_slot_resident ? dense_scratch : slot_after_experts;
+    if (d.scratch_frozen && all_resident && rt.alloc_device_bytes_.load() > used_now + all_experts_bytes + after_experts) {
         throw std::logic_error("NemoChonk: the slot-mode load allocated more device memory after the experts than its "
                                "reserve plans for (nc_slot_after_experts_bytes)");
     }

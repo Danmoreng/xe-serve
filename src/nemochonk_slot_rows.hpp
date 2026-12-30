@@ -242,6 +242,7 @@ struct NcStepOutput {
     std::array<std::vector<float>, 2> full;
     float min_p = 0.0f, temperature = 1.0f, top_p = 1.0f;
     int top_k = 0;
+    bool keep_full = false;  // a tool grammar masks these rows: certification of the unmasked row is not enough
     int shared = 0, draft_rows = 0, fallbacks = 0;
 
     template<class Read>
@@ -253,7 +254,8 @@ struct NcStepOutput {
         for (auto& v : full) v.clear();
         for (int i = 0; i <= drafts; ++i) {
             rows[i] = batch[first + i];
-            if ((min_p > 0.0f || top_k > 0) && !nc_row_certified(rows[i], min_p, temperature, top_k)) {
+            if (keep_full ||
+                ((min_p > 0.0f || top_k > 0) && !nc_row_certified(rows[i], min_p, temperature, top_k))) {
                 read((int)first + i, full[i]);
                 ++fallbacks;
             }
@@ -351,6 +353,12 @@ inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_acti
         return msg + ": " + kNcSlotsFitHint;
     }
     return {};
+}
+
+// Whether EXL3 experts may skip the tier when all of them fit in VRAM. One slot does by default, several slots only with
+// XE_NC_X3_SLOT_RESIDENT=1 (`slot_opt_in`). XE_NC_X3_TIER=1 (`force_tier`) always keeps the tier.
+inline bool nc_exl3_can_reside(bool resident_kernels, int slots, bool slot_opt_in, bool force_tier) {
+    return resident_kernels && !force_tier && (slots <= 1 || slot_opt_in);
 }
 
 // Rows of one prefill forward, the same rule NemoChonkPipeline::prefill_from applies: XE_NC_PREFILL_CHUNK
