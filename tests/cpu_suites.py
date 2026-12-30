@@ -416,6 +416,7 @@ SUITES = [
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
     py("test_exact_parity_harness_cpu"),  # universal 11-family byte-exact parity harness unit tests
     py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
+    py("test_audit_static_parallel"),  # shared gcc -E cache & deterministic parallel C++ warning gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
