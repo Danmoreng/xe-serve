@@ -521,6 +521,18 @@ struct NcExl3MixedTierPlan {
 // Sizes one ExpertTierPool per native bitrate group under shared VRAM and pinned-RAM budgets. VRAM slots
 // (above each group's probation ring) are split in proportion to each group's expert bytes, then the
 // pinned host tier fills the remaining experts (plus spare eviction slots) within host_budget_bytes.
+static inline uint64_t nc_mul_div_u64(uint64_t a, uint64_t b, uint64_t d) {
+    if (d == 0 || a == 0 || b == 0) return 0;
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)((unsigned __int128)a * b / d);
+#else
+    const uint64_t q = a / d;
+    const uint64_t r = a % d;
+    if (r == 0 || b <= UINT64_MAX / r) return q * b + (r * b) / d;
+    return q * b + (uint64_t)(((long double)r * (long double)b) / (long double)d);
+#endif
+}
+
 inline NcExl3MixedTierPlan nc_exl3_plan_tiers_mixed(const std::vector<NcExl3BucketSpec>& specs,
                                                      int num_experts, int ep_rank, int ep_size,
                                                      uint64_t avail_vram_bytes, uint64_t host_budget_bytes,
@@ -573,7 +585,7 @@ inline NcExl3MixedTierPlan nc_exl3_plan_tiers_mixed(const std::vector<NcExl3Buck
         // Proportional main VRAM slots (floor), then hand out leftovers in bucket order.
         for (auto& x : w) {
             if (x.total_bytes == 0) continue;
-            const uint64_t slots = (uint64_t)((__uint128_t)main_budget * x.total_bytes / total_bytes) /
+            const uint64_t slots = nc_mul_div_u64(main_budget, x.total_bytes, total_bytes) /
                                    (uint64_t)x.spec.expert_bytes;
             x.main_slots = std::min<uint64_t>((uint64_t)x.plan.total_experts, slots);
             used += x.main_slots * x.spec.expert_bytes;
@@ -617,7 +629,7 @@ inline NcExl3MixedTierPlan nc_exl3_plan_tiers_mixed(const std::vector<NcExl3Buck
                 for (auto& x : w) {
                     if (x.total_bytes == 0) continue;
                     const uint64_t desired = (uint64_t)x.plan.host_slots * x.spec.host_slot_bytes;
-                    const uint64_t slots = desired ? (uint64_t)((__uint128_t)usable * desired / desired_bytes) /
+                    const uint64_t slots = desired ? nc_mul_div_u64(usable, desired, desired_bytes) /
                                                          (uint64_t)x.spec.host_slot_bytes : 0;
                     x.plan.host_slots = (int)std::min<uint64_t>((uint64_t)x.plan.host_slots, slots);
                     used_h += (uint64_t)x.plan.host_slots * x.spec.host_slot_bytes;
