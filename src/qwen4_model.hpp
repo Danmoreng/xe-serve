@@ -460,7 +460,7 @@ public:
     ze_module_handle_t mod_dec_  = nullptr;
     ze_module_handle_t mod_x3_   = nullptr;
     ze_module_handle_t mod_x3_128_ = nullptr;
-    ze_module_handle_t mod_vis_ = nullptr;
+    ze_module_handle_t mod_vis_ = nullptr, mod_p2p_mbox_ = nullptr;
 
     // Packed INT4 KV cache (qwen4_kv_int4.cl), loaded only for --kv-quant int4.
     // Store and decode kernels come from the 128-GRF build, the XMX prefill from the 256-GRF build.
@@ -789,6 +789,7 @@ public:
     ze_kernel_handle_t k_tp_quant_slice_i8_   = nullptr; // qwen4_tp_quant_slice_i8_blk128 (SP RS/AG INT8)
     ze_kernel_handle_t k_tp_rs_dequant_sum2_i8_ = nullptr; // qwen4_tp_rs_dequant_sum2_i8_bf16 (SP RS INT8)
     ze_kernel_handle_t k_tp_ag_dequant_i8_    = nullptr; // qwen4_tp_ag_dequant_i8_bf16 (SP AG INT8)
+    ze_kernel_handle_t k_p2p_push_bf16_64b_ = nullptr, k_p2p_poll_reduce_bf16_n_ = nullptr; // 64B decode AR
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_   = nullptr;
@@ -1060,6 +1061,7 @@ public:
     bool  tp_prefill_int8_ = false;   // q4_tp_use_int8(tp_prefill_int8_, M) picks INT8 AR / SP RS+AG
     int   tp_p2p_posted_flag_ = 0;    // XE_TP_P2P_POSTED_FLAG=1: P2P decode AR publishes its flag as a posted store
     bool  tp_ar_small_1wg_    = false; // XE_TP_AR_SMALL_1WG=1: P2P decode AR on the single-WG qwen4_tp_ar_small_bf16
+    TpMailboxRankState tp_mbox_{};    // 64B-coalesced M=1..16 decode AR mailbox (opt-in: XE_ENABLE_P2P_MAILBOX=1)
     int   tp_ag_stride_    = 0;       // max_batch * 4 * H ushorts
     int   tp_large_slot_   = 0;
     static constexpr size_t kTpEpochBytes = 65u * 64u;
@@ -1626,6 +1628,7 @@ public:
                         const std::vector<void*>& peer_state_ptrs,
                         bool use_peer_p2p);
     void setup_tp_host(void* h_recv, void* h_flags, void* h_ag, int ag_stride);
+    void setup_tp_mailbox(const std::vector<void*>& mbox_ptrs, const std::vector<void*>& flag_ptrs, void* my_mbox, void* my_flags, bool is_p2p);
     void enqueue_tp_allreduce(void* buf, int M);
     // --tp-collective-dtype int8: prefill (M > 32) all-reduces and SP RS/AG send INT8 + per-128 FP32 scales. Set once
     // before any graph is recorded; throws when the rank cannot run it (TP != 2, H % 128, old kernel pack).
@@ -2207,21 +2210,12 @@ public:
     std::vector<std::unique_ptr<L0Runtime>> l0s_;
     std::vector<std::unique_ptr<Qwen4Engine>> ranks_;
     Qwen4Config cfg_;
-    int tp_size_ = 1;
-    int max_seq_ = 32768;
-    int max_decode_batch_ = 8;
-    bool use_graph_replay_ = true;
-    bool peer_p2p_ = false;
-    bool tp_overlap_enabled_ = false;
-    bool tp_overlap_serial_ = false;
-    bool tp_full_overlap_ = false;
-    bool tp_full_reported_ = false;
-    void*  h_tp_recv_        = nullptr; // owned by l0s_[0] (shared L0 context)
-    void*  h_tp_flags_       = nullptr;
-    void*  h_tp_ag_          = nullptr;
-    size_t h_tp_flags_bytes_ = 0;
-    int    tp_ag_stride_     = 0;
-    bool last_was_mtp_ = false;
+    int tp_size_ = 1, max_seq_ = 32768, max_decode_batch_ = 8, tp_ag_stride_ = 0;
+    bool use_graph_replay_ = true, peer_p2p_ = false, last_was_mtp_ = false;
+    bool tp_overlap_enabled_ = false, tp_overlap_serial_ = false, tp_full_overlap_ = false, tp_full_reported_ = false;
+    void *h_tp_recv_ = nullptr, *h_tp_flags_ = nullptr, *h_tp_ag_ = nullptr; // owned by l0s_[0]
+    void *h_tp_mbox_ = nullptr, *h_tp_mbox_flags_ = nullptr; // Host USM WC decode mailbox + 128B flags
+    size_t h_tp_flags_bytes_ = 0, h_tp_mbox_flags_bytes_ = 0;
     struct PendingGroupSnap {
         bool active = false;
         Q4PrefixCache* cache = nullptr;

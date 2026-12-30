@@ -175,6 +175,7 @@ SUITES = [
     cpp("test_qwen4_swarm_scheduler_cpu"),
     cpp("test_swarm_row_allocator", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_qwen4_tp_int8_ratio_cpu"),
+    cpp("test_ngpu_mailbox_and_uneven_tp_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_verify_rows_cpu"),
     cpp("test_sampler_partial_sort_cpu"),
     cpp("test_sampler_nucleus_topk_cpu"),
