@@ -320,6 +320,7 @@ SUITES = [
     cpp("test_nemochonk_slot_rows_cpu"),
     cpp("test_nemochonk_adaptive_mtp_eos_cpu", flags=["-pthread"]),
     cpp("test_nc_dflash_layout_cpu", flags=CPU_ONLY),
+    cpp("test_nc_dflash_prefix_cpu", flags=CPU_ONLY),
     cpp("test_nc_dflash_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_nemochonk_tokenizer_cpu", srcs=TOK),
     cpp("test_nemochonk_vision_cpu", srcs=TOK + ["src/nemochonk_vision.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/safetensors.cpp"],

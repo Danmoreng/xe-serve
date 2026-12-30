@@ -9937,6 +9937,9 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     const bool spec_on = !(tools && df) && (mtp_k > 0) && (df || pipe.has_mtp()) &&
                          xe2::glm5_spec_request_ok(io.structured != nullptr, (bool)io.thinking_budget, sp.reports_logprobs());
     const bool want_mtp = spec_on && !df;
+    // Prompt checkpoints include the draft even for turns that decode without
+    // speculation. Generated rows may not have corresponding committed taps.
+    const bool need_spec_prefix = df || want_mtp;
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr || (tools && want_mtp);
     const bool want_logits = do_sample || tool_tail || !dump_logits_path.empty();
     xe2::Glm5SpecPlan plan;
@@ -9969,7 +9972,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     if (prefix_cache && prefix_cache->enabled()) {
         if (turn) turn->share_prefix(ckey, want_mtp, [&io] { return io.should_abort(); });
         std::shared_ptr<const xe2::NemoChonkPipeline::PrefixSnap> snap;
-        auto m = with_cache([&](NcLineageCache& c) { return c.match_and_prepare(ckey, want_mtp, &snap); });
+        auto m = with_cache([&](NcLineageCache& c) { return c.match_and_prepare(ckey, need_spec_prefix, &snap); });
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
         miss_reason = m.miss_reason;
@@ -9986,9 +9989,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());
     auto abort_cb = [&]() { return io.should_abort(); };
-    const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
+    xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
         ckey, cached_tokens, system_prefix_tokens, think_open_id,
         prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
+    if (df && prefix_cache && prefix_cache->enabled())
+        xe2::nc_align_draft_breakpoints(bp, n_prompt, pipe.dflash_prefill_step(prefill_chunk));
     int cur_pos = cached_tokens;
     const auto nc_prog = make_prefill_progress_cb(io, n_prompt, t0, cached_tokens);
     if (!report_prefill_progress(io, cur_pos, n_prompt, t0, cached_tokens)) {
@@ -10020,7 +10025,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         auto snap = std::make_shared<const xe2::NemoChonkPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
         const uint64_t sb = snap->bytes();
         with_cache([&](NcLineageCache& c) {
-            return c.record_checkpoint(std::vector<int>(ckey.begin(), ckey.begin() + len), want_mtp, sb, std::move(snap));
+            return c.record_checkpoint(std::vector<int>(ckey.begin(), ckey.begin() + len), need_spec_prefix, sb, std::move(snap));
         });
     };
     auto run_checkpoint_seg = [&](int target_pos) -> bool {
@@ -10631,6 +10636,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                      sp.top_k, sp.min_p, step_output.shared, step_output.draft_rows, step_output.fallbacks, gen.size());
     }
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
+        // DFlash always requires a draft snapshot. Leave the live tail unmarked
+        // until all policies (tree, tool, early stop) can provide aligned rows.
         // Keep the MTP-ready prompt checkpoints. A tool turn may have hit
         // draft backoff or ended in a partially emitted verify block.
         with_cache([&](NcLineageCache& c) { c.set_live(std::move(kv_tokens), want_mtp && !tool_tail); });
@@ -15232,8 +15239,8 @@ static int run_main(int argc, char** original_argv) {
             if (!set_draft_k) draft_k = 7;
             po.model.dflash2_dir = dflash2_dir;
             po.model.verify_rows = draft_k + 1;
-            if (prefix_cache_enabled) {
-                std::fprintf(stderr, "[nc-dflash2] disabling prefix reuse until draft KV snapshots are available\n");
+            if (prefix_cache_enabled && tp_size != 1) {
+                std::fprintf(stderr, "[nc-dflash2] disabling prefix reuse for tensor-parallel draft KV\n");
                 prefix_cache_enabled = false;
             }
         }
