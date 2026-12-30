@@ -70,7 +70,7 @@ struct AlignedBuf {
             if (mapped) ::munmap(ptr, cap);
             else std::free(ptr);
 #else
-            std::free(ptr);
+            ::_aligned_free(ptr);
 #endif
         }
         ptr = nullptr;
@@ -89,8 +89,10 @@ struct AlignedBuf {
             mapped = true;
             return;
         }
-#endif
         void* p = std::aligned_alloc(kAlign, bytes);
+#else
+        void* p = ::_aligned_malloc(bytes, kAlign);
+#endif
         if (!p) throw std::bad_alloc();
         ptr = static_cast<uint8_t*>(p);
         cap = bytes;

@@ -3966,7 +3966,9 @@ kernel void qwen4_qsa_tile8_union(
     int q_cnt = m_end - m0;
     if (q_cnt <= 0) return;
 
-    int max_comp_g = (positions[m_end - 1] + 1) >> 2;
+    int max_pos = positions[m0];
+    for (int q = 1; q < q_cnt; ++q) max_pos = max(max_pos, positions[m0 + q]);
+    int max_comp_g = (max_pos + 1) >> 2;
     local uint mask_words[4096]; // 16 KiB SLM -> 16384 groups per stripe!
     local uint out_cnt;
     local uint sg_tot[16];
@@ -7424,13 +7426,13 @@ kernel void qwen4_qsa_sparse_verify_xmx_s1(
     pr.s2 = sub_group_broadcast(pos_l, 2); pr.s3 = sub_group_broadcast(pos_l, 3);
     pr.s4 = sub_group_broadcast(pos_l, 4); pr.s5 = sub_group_broadcast(pos_l, 5);
     pr.s6 = sub_group_broadcast(pos_l, 6); pr.s7 = sub_group_broadcast(pos_l, 7);
-    const int pos_last = sub_group_broadcast(pos_l, q_cnt - 1);
-    const int pos_min  = sub_group_reduce_min((lane < q_cnt) ? pos_l : INT_MAX);
+    const int pos_min   = sub_group_reduce_min((lane < q_cnt) ? pos_l : INT_MAX);
+    const int pos_max   = sub_group_reduce_max((lane < q_cnt) ? pos_l : -1);
 
     const int n_union   = union_cnt[wg_q];
     const int n_main    = (n_union + 3) >> 2;
-    const int tail_min  = ((pr.s0 + 1) >> 2) * 4;
-    const int tail_span = min(pos_last - tail_min + 1, 16);
+    const int tail_min  = ((pos_min + 1) >> 2) * 4;
+    const int tail_span = min(max(pos_max - tail_min + 1, 0), 16);
     const int n_tiles   = n_main + ((tail_span > 0) ? 1 : 0);
     const int t_per     = (n_tiles + num_splits - 1) / num_splits;
     const int j_beg     = sid * t_per;
@@ -18530,4 +18532,453 @@ kernel void qwen4_i8_gemm_s8s8_32x32(
         #undef I8S_SC2
     }
 }
+#endif // QWEN4_OPS_DECODE128_ONLY
+
+// =====================================================================================================================
+// XQ-I8 (Moonshot M4): exact-integer shared-KV sparse QSA attention over the raw INT8 KV cache.
+//
+// Neither K nor V is dequantized. Per (row, head), Q is written as signed fixed point t = rint(q * 2^(22 - e_q)) over
+// one power-of-two exponent (max|q| < 2^e_q), and per row the softmax weight P' = p * v_scale is written the same way
+// against u = max_t(s_t * log2e + log2(v_scale_t)), ev = floor(u - m * log2e) + 2. Every |t| <= 2^22 splits exactly
+// into three signed base-256 digits
+//     t = 65536 * d0 + 256 * d1 + d2,   d0 in [-64, 64],  d1, d2 in [-128, 127]
+// so Q.K and P'.V run as s8 x s8 DPAS (intel_sub_group_i8_i8_matrix_mad_k32) with exact int32 accumulation, and the
+// three planes recombine exactly in int64. Pass 1 finds each row's score max m and u = max(s*log2e + log2(v_scale))
+// over all splits; pass 2 uses those global maxima, so p = exp2((s - m) * log2e) depends only on (row, token) and the
+// P'.V and 30-bit fixed-point sum(p) accumulators are exact integers summed over tiles and splits. A row's output is
+// therefore bit-identical for every M, union composition, tile order and split count (M = 1 serial == M = 2..16 verify
+// by construction), while each staged INT8 K/V tile feeds all 8 rows of a query tile (O(L * M) -> O(L * ceil(M / 8))).
+// CPU model of the arithmetic + proofs: src/xe_core/xq_int8_attn.hpp, tests/test_3plane_int8_attn_cpu.cpp.
+//
+//   qwen4_qsa_xq_i8_q_digits  grid (Hq, M)                   local 16   BF16 Q -> 3 digit planes + exponent
+//   qwen4_qsa_xq_i8_max       grid (ceil(M / 8), Hkv, S)     local 512  pass 1: per-split row max of score, u
+//   qwen4_qsa_xq_i8_attn      grid (ceil(M / 8), Hkv, S)     local 512  pass 2: exact integer P'.V and sum(p)
+//   qwen4_qsa_xq_i8_finalize  grid (Hq, M)                   local 256  exact split sum -> BF16 attention output
+// Pass 1/2 work-group = 32 SGs = 8 GQA heads (head_base passes when Hq / Hkv > 8, e.g. gqa = 12) x 4. For Q.K an SG
+// owns (16-token sub-tile, D-half); for P'.V it owns a 64-dim D-quarter. One step = 32 tokens = 2 union tiles.
+// SLM 55,680 B (.ze_info on bmg_g21/bmg_g31). Rollback: XE_DISABLE_3PLANE_INT8_ATTN / XE_DISABLE_SHARED_KV_VERIFY (src/qwen4_model.cpp).
+// =====================================================================================================================
+#ifndef QWEN4_OPS_DECODE128_ONLY
+#define XQ_FX_BITS 22
+#define XQ_L_BITS  30
+
+// Exact signed base-256 split of |t| <= 2^22 (division, not >>, so negative t stays portable).
+inline void xq_split3(const int t, int* d0, int* d1, int* d2) {
+    const int a2 = ((t + 128) & 255) - 128;
+    const int t1 = (t - a2) / 256;
+    const int a1 = ((t1 + 128) & 255) - 128;
+    *d0 = (t1 - a1) / 256;
+    *d1 = a1;
+    *d2 = a2;
+}
+
+// Tail-tile row mask: row r sees the tokens of its own unfinished group, ((p_r + 1) >> 2) * 4 .. p_r.
+inline uint xq_tail_mask(const int tl, const int8 pr) {
+    uint am = 0u;
+    #define XQ_TAIL_BIT(R) { const int _ts = ((pr.s##R + 1) >> 2) * 4; \
+        if (pr.s##R >= 0 && tl >= _ts && tl <= pr.s##R) am |= (1u << (R)); }
+    XQ_TAIL_BIT(0) XQ_TAIL_BIT(1) XQ_TAIL_BIT(2) XQ_TAIL_BIT(3)
+    XQ_TAIL_BIT(4) XQ_TAIL_BIT(5) XQ_TAIL_BIT(6) XQ_TAIL_BIT(7)
+    #undef XQ_TAIL_BIT
+    return am;
+}
+
+// Token in slot s (0..31) of step i, and its 8-row mask. Slots 0..15 = union tile 2i, 16..31 = tile 2i + 1; the tile
+// after the last union tile is the tail tile.
+inline int xq_slot_token(const int s, const int step, global const int* restrict ug, global const uchar* restrict um,
+                         const int n_union, const int n_main, const int tail_min, const int tail_span,
+                         const int8 pr, uint* am) {
+    const int J = 2 * step + (s >> 4);
+    const int n = s & 15;
+    if (J < n_main) {
+        const int e = J * 4 + (n >> 2);
+        if (e < n_union) {
+            *am = (uint)um[e];
+            return ug[e] * 4 + (n & 3);
+        }
+    } else if (J == n_main && n < tail_span) {
+        const int tl = tail_min + n;
+        *am = xq_tail_mask(tl, pr);
+        return tl;
+    }
+    *am = 0u;
+    return -1;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void qwen4_qsa_xq_i8_q_digits(
+    global const ushort* restrict q_in,   // [M, Hq, 256] BF16
+    global char*         restrict q_dig,  // [M, Hq, 3, 256] digit planes d0 | d1 | d2
+    global int*          restrict q_exp,  // [M, Hq]
+    const int Hq
+) {
+    const int hq   = (int)get_group_id(0);
+    const int m    = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
+    const long rh  = (long)m * Hq + hq;
+    ushort qa[16];
+    vstore16(vload16(0, q_in + rh * 256 + lane * 16), 0, qa);
+    float amax = 0.0f;
+    #pragma unroll
+    for (int d = 0; d < 16; ++d) amax = fmax(amax, fabs(bf16_to_f32(qa[d])));
+    amax = sub_group_reduce_max(amax);
+    int e = 0;
+    (void)frexp(amax, &e);                 // max|q| < 2^e (e = 0 when the row is all zero)
+    char c0[16], c1[16], c2[16];
+    #pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        const int t = clamp((int)rint(ldexp(bf16_to_f32(qa[d]), XQ_FX_BITS - e)), -(1 << XQ_FX_BITS), 1 << XQ_FX_BITS);
+        int d0, d1, d2;
+        xq_split3(t, &d0, &d1, &d2);
+        c0[d] = (char)d0; c1[d] = (char)d1; c2[d] = (char)d2;
+    }
+    global char* o = q_dig + rh * 768 + lane * 16;
+    vstore16(vload16(0, c0), 0, o);
+    vstore16(vload16(0, c1), 0, o + 256);
+    vstore16(vload16(0, c2), 0, o + 512);
+    if (lane == 0) q_exp[rh] = e;
+}
+
+// Shared body of pass 1 (PASS = 1: score / u maxima) and pass 2 (PASS = 2: exact P'.V, sum(p)).
+// PASS is a literal at both call sites, so the other pass folds away.
+__attribute__((always_inline))
+inline void xq_i8_body(
+    const int PASS,
+    global const char*  restrict q_dig, global const int* restrict q_exp,
+    global const char*  restrict k_cache, global const char* restrict v_cache,
+    global const float* restrict k_scale, global const float* restrict v_scale,
+    global const int*   restrict union_g, global const uchar* restrict union_mask, global const int* restrict union_cnt,
+    global const int*   restrict positions,
+    global float* restrict stats,            // [M, Hq, S, 2 sub-tiles, 2] (score max, u max)
+    global long*  restrict mid,              // [M, Hq, S, 256]  pass 2
+    global long*  restrict lsum,             // [M, Hq, S, 2]    pass 2
+    const int M, const int Hq, const int Hkv, const int S, const float scale, const int head_base,
+    local uint* kslm, local uint* vslm, local int* xslm, local char* aslm,
+    local int* tok_slm, local uint* am_slm, local float* ks_slm, local float* vs_slm
+) {
+    const int wg_q  = (int)get_group_id(0);
+    const int hkv   = (int)get_group_id(1);
+    const int sid   = (int)get_group_id(2);
+    const int w     = (int)get_local_id(0);
+    const int sg    = (int)get_sub_group_id();         // 0..31
+    const int lane  = (int)get_sub_group_local_id();
+    const int h     = sg >> 2;                         // GQA head in this pass
+    const int st    = (sg >> 1) & 1;                   // Q.K: 16-token sub-tile
+    const int dh    = sg & 1;                          // Q.K: D-half; scores: rows 4 * dh .. 4 * dh + 3
+    const int qq    = sg & 3;                          // P'.V: D-quarter
+    const int gqa   = Hq / Hkv;
+    const int hvalid = (head_base + h) < gqa;
+    const int hq    = hkv * gqa + head_base + h;
+    const int m0    = wg_q * 8;
+    const int q_cnt = min(8, M - m0);
+    if (q_cnt <= 0) return;
+    const float LOG2E = 1.4426950408889634f;
+
+    const int pos_l = (lane < q_cnt) ? positions[m0 + lane] : -1;
+    int8 pr;
+    pr.s0 = sub_group_broadcast(pos_l, 0); pr.s1 = sub_group_broadcast(pos_l, 1);
+    pr.s2 = sub_group_broadcast(pos_l, 2); pr.s3 = sub_group_broadcast(pos_l, 3);
+    pr.s4 = sub_group_broadcast(pos_l, 4); pr.s5 = sub_group_broadcast(pos_l, 5);
+    pr.s6 = sub_group_broadcast(pos_l, 6); pr.s7 = sub_group_broadcast(pos_l, 7);
+    const int pos_min   = sub_group_reduce_min((lane < q_cnt) ? pos_l : INT_MAX);
+    const int pos_max   = sub_group_reduce_max((lane < q_cnt) ? pos_l : -1);
+    const int n_union   = union_cnt[wg_q];
+    const int n_main    = (n_union + 3) >> 2;
+    const int tail_min  = ((pos_min + 1) >> 2) * 4;
+    const int tail_span = min(max(pos_max - tail_min + 1, 0), 16);
+    const int n_tiles   = n_main + ((tail_span > 0) ? 1 : 0);
+    const int n_steps   = (n_tiles + 1) >> 1;
+    const int s_per     = (n_steps + S - 1) / S;
+    const int i_beg     = sid * s_per;
+    const int i_end     = min(i_beg + s_per, n_steps);
+    global const int*   ug = union_g + (long)wg_q * 4096;
+    global const uchar* um = union_mask + (long)wg_q * 4096;
+    const long kv_head = (long)hkv * 256;
+
+    // Q digit planes of the 8 rows for this SG's D-half (A operands of Q.K): qa<plane>_<kb>.
+    short8 qa0_0 = 0, qa0_1 = 0, qa0_2 = 0, qa0_3 = 0;
+    short8 qa1_0 = 0, qa1_1 = 0, qa1_2 = 0, qa1_3 = 0;
+    short8 qa2_0 = 0, qa2_1 = 0, qa2_2 = 0, qa2_3 = 0;
+    if (hvalid) {
+        #define XQ_LQ(R) if ((R) < q_cnt) { \
+            global const ushort* _qp = (global const ushort*)(q_dig + ((long)(m0 + (R)) * Hq + hq) * 768 + dh * 128); \
+            qa0_0.s##R = as_short(intel_sub_group_block_read_us(_qp +   0)); qa0_1.s##R = as_short(intel_sub_group_block_read_us(_qp +  16)); \
+            qa0_2.s##R = as_short(intel_sub_group_block_read_us(_qp +  32)); qa0_3.s##R = as_short(intel_sub_group_block_read_us(_qp +  48)); \
+            qa1_0.s##R = as_short(intel_sub_group_block_read_us(_qp + 128)); qa1_1.s##R = as_short(intel_sub_group_block_read_us(_qp + 144)); \
+            qa1_2.s##R = as_short(intel_sub_group_block_read_us(_qp + 160)); qa1_3.s##R = as_short(intel_sub_group_block_read_us(_qp + 176)); \
+            qa2_0.s##R = as_short(intel_sub_group_block_read_us(_qp + 256)); qa2_1.s##R = as_short(intel_sub_group_block_read_us(_qp + 272)); \
+            qa2_2.s##R = as_short(intel_sub_group_block_read_us(_qp + 288)); qa2_3.s##R = as_short(intel_sub_group_block_read_us(_qp + 304)); }
+        XQ_LQ(0) XQ_LQ(1) XQ_LQ(2) XQ_LQ(3) XQ_LQ(4) XQ_LQ(5) XQ_LQ(6) XQ_LQ(7)
+        #undef XQ_LQ
+    }
+
+    // Per-row state of the 4 score rows r = 4 * dh + ri (exponent of Q; pass 2: global max and P' exponent).
+    int   qe[4];
+    float rmax[4], rumax[4];
+    int   rev[4];
+    long  lacc[4];
+    #pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+        const int r = 4 * dh + ri;
+        qe[ri]    = (hvalid && r < q_cnt) ? q_exp[(long)(m0 + r) * Hq + hq] : 0;
+        rmax[ri]  = -INFINITY;
+        rumax[ri] = -INFINITY;
+        rev[ri]   = 0;
+        lacc[ri]  = 0;
+    }
+    if (PASS == 2) {
+        // Global (all-split) maxima from pass 1. Max is exact and order-free, so every split, every M and every
+        // union agree on the same per-row reference.
+        #pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            const int r = 4 * dh + ri;
+            float mx = -INFINITY, um = -INFINITY;
+            if (hvalid && r < q_cnt) {
+                global const float* srow = stats + ((long)(m0 + r) * Hq + hq) * S * 4;
+                for (int e = lane; e < 2 * S; e += 16) {
+                    mx = fmax(mx, srow[e * 2 + 0]);
+                    um = fmax(um, srow[e * 2 + 1]);
+                }
+            }
+            rmax[ri] = sub_group_reduce_max(mx);
+            const float umg = sub_group_reduce_max(um);
+            rev[ri] = (isfinite(umg) && isfinite(rmax[ri])) ? ((int)floor(umg - rmax[ri] * LOG2E) + 2) : 0;
+        }
+    }
+
+    int8 c0_0 = 0, c0_1 = 0, c0_2 = 0, c0_3 = 0;  // P'.V int32 accumulators: c<plane>_<block>
+    int8 c1_0 = 0, c1_1 = 0, c1_2 = 0, c1_3 = 0;
+    int8 c2_0 = 0, c2_1 = 0, c2_2 = 0, c2_3 = 0;
+
+    for (int i = i_beg; i < i_end; ++i) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        // ---- stage: K (lane = token, conflict-free transposed SLM), V (4 tokens x 4 dims byte transpose), meta ----
+        {
+            const int n  = w & 15;
+            const int c  = (w >> 4) & 15;        // 16-byte chunk of the 256-byte K row
+            const int s2 = (w >> 8) & 1;
+            const int s  = s2 * 16 + n;
+            uint am;
+            const int tok = xq_slot_token(s, i, ug, um, n_union, n_main, tail_min, tail_span, pr, &am);
+            uint4 kv = (uint4)(0u);
+            if (tok >= 0) kv = ((global const uint4*)(k_cache + (long)tok * Hkv * 256 + kv_head))[c];
+            local uint* kd = kslm + ((s2 * 8 + (c >> 1)) * 8 + (c & 1) * 4) * 16 + n;
+            kd[0] = kv.x; kd[16] = kv.y; kd[32] = kv.z; kd[48] = kv.w;
+            if (c == 0) {
+                const long so = (long)max(tok, 0) * Hkv + hkv;
+                tok_slm[s] = tok;
+                am_slm[s]  = am;
+                ks_slm[s]  = (tok >= 0) ? k_scale[so] : 0.0f;
+                vs_slm[s]  = (tok >= 0) ? v_scale[so] : 0.0f;
+            }
+        }
+        if (PASS == 2) {
+            const int j = w >> 6;                // token quad 0..7 of the step
+            const int q = w & 63;                // dims 4q .. 4q + 3
+            uint r4[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                uint am;
+                const int tok = xq_slot_token(4 * j + t, i, ug, um, n_union, n_main, tail_min, tail_span, pr, &am);
+                r4[t] = (tok >= 0) ? ((global const uint*)(v_cache + (long)tok * Hkv * 256 + kv_head))[q] : 0u;
+            }
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int sh = 8 * c;
+                const uint packed = ((r4[0] >> sh) & 255u) | (((r4[1] >> sh) & 255u) << 8) |
+                                    (((r4[2] >> sh) & 255u) << 16) | (((r4[3] >> sh) & 255u) << 24);
+                const int d = 4 * q + c;
+                vslm[((d >> 4) * 8 + j) * 16 + (d & 15)] = packed;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // ---- Q.K partial over this SG's D-half: three exact int32 planes -> (hi, lo) = (D0, 256 * D1 + D2) ----
+        if (hvalid) {
+            int8 a0 = 0, a1 = 0, a2 = 0;
+            local const uint* kb = kslm + (st * 8 + dh * 4) * 128;
+            #define XQ_QK(KB) { const int8 _b = as_int8(intel_sub_group_block_read8(kb + (KB) * 128)); \
+                a0 = intel_sub_group_i8_i8_matrix_mad_k32(qa0_##KB, _b, a0); \
+                a1 = intel_sub_group_i8_i8_matrix_mad_k32(qa1_##KB, _b, a1); \
+                a2 = intel_sub_group_i8_i8_matrix_mad_k32(qa2_##KB, _b, a2); }
+            XQ_QK(0) XQ_QK(1) XQ_QK(2) XQ_QK(3)
+            #undef XQ_QK
+            local uint* xb = (local uint*)xslm + ((h * 2 + st) * 2 + dh) * 256;
+            intel_sub_group_block_write8(xb, as_uint8(a0));
+            intel_sub_group_block_write8(xb + 128, as_uint8(a1 * 256 + a2));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // ---- scores of rows 4 * dh .. 4 * dh + 3 for sub-tile st (lane = token) ----
+        if (hvalid) {
+            const int   s   = st * 16 + lane;
+            const uint  am  = am_slm[s];
+            const float ksv = ks_slm[s] * scale;
+            const float vsv = vs_slm[s];
+            const float lvs = (vsv > 0.0f) ? native_log2(vsv) : -INFINITY;
+            local const int* x0 = xslm + ((h * 2 + st) * 2 + 0) * 256;
+            local const int* x1 = xslm + ((h * 2 + st) * 2 + 1) * 256;
+            #pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                const int r = 4 * dh + ri;
+                const int hi = x0[r * 16 + lane] + x1[r * 16 + lane];
+                const int lo = x0[128 + r * 16 + lane] + x1[128 + r * 16 + lane];
+                const long S64 = (long)hi * 65536 + (long)lo;
+                const float sc = ldexp(convert_float_rte(S64), qe[ri] - XQ_FX_BITS) * ksv;
+                const int on = (r < q_cnt) ? (int)((am >> r) & 1u) : 0;
+                if (PASS == 1) {
+                    if (on) {
+                        rmax[ri]  = fmax(rmax[ri], sc);
+                        rumax[ri] = fmax(rumax[ri], sc * LOG2E + lvs);
+                    }
+                } else {
+                    const float p = on ? native_exp2((sc - rmax[ri]) * LOG2E) : 0.0f;
+                    lacc[ri] += (long)(int)rint(ldexp(p, XQ_L_BITS));
+                    const int t = clamp((int)rint(ldexp(p * vsv, XQ_FX_BITS - rev[ri])), 0, 1 << XQ_FX_BITS);
+                    int d0, d1, d2;
+                    xq_split3(t, &d0, &d1, &d2);
+                    local char* ab = aslm + ((h * 3) * 8 + r) * 32 + s;
+                    ab[0]   = (char)d0;
+                    ab[256] = (char)d1;
+                    ab[512] = (char)d2;
+                }
+            }
+        }
+        if (PASS == 2) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            // ---- P'.V: 32 tokens x this SG's 64-dim quarter, three digit planes ----
+            if (hvalid) {
+                short8 A0, A1, A2;
+                local const ushort* ap = (local const ushort*)(aslm + (h * 3) * 256);
+                #define XQ_LA(R) A0.s##R = as_short(intel_sub_group_block_read_us(ap + (R) * 16)); \
+                                 A1.s##R = as_short(intel_sub_group_block_read_us(ap + 128 + (R) * 16)); \
+                                 A2.s##R = as_short(intel_sub_group_block_read_us(ap + 256 + (R) * 16));
+                XQ_LA(0) XQ_LA(1) XQ_LA(2) XQ_LA(3) XQ_LA(4) XQ_LA(5) XQ_LA(6) XQ_LA(7)
+                #undef XQ_LA
+                local const uint* vb = vslm + qq * 4 * 128;
+                #define XQ_PV(B) { const int8 _b = as_int8(intel_sub_group_block_read8(vb + (B) * 128)); \
+                    c0_##B = intel_sub_group_i8_i8_matrix_mad_k32(A0, _b, c0_##B); \
+                    c1_##B = intel_sub_group_i8_i8_matrix_mad_k32(A1, _b, c1_##B); \
+                    c2_##B = intel_sub_group_i8_i8_matrix_mad_k32(A2, _b, c2_##B); }
+                XQ_PV(0) XQ_PV(1) XQ_PV(2) XQ_PV(3)
+                #undef XQ_PV
+            }
+        }
+    }
+
+    if (!hvalid) return;
+    if (PASS == 1) {
+        #pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            const int r = 4 * dh + ri;
+            const float mx = sub_group_reduce_max(rmax[ri]);
+            const float um = sub_group_reduce_max(rumax[ri]);
+            if (r < q_cnt && lane == 0) {
+                global float* so = stats + ((((long)(m0 + r) * Hq + hq) * S + sid) * 2 + st) * 2;
+                so[0] = mx;
+                so[1] = um;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            const int r = 4 * dh + ri;
+            const long tot = sub_group_reduce_add(lacc[ri]);
+            if (r < q_cnt && lane == 0) lsum[(((long)(m0 + r) * Hq + hq) * S + sid) * 2 + st] = tot;
+        }
+        #define XQ_ST_ROW(R) if ((R) < q_cnt) { \
+            global long* _o = mid + (((long)(m0 + (R)) * Hq + hq) * S + sid) * 256 + qq * 64 + lane; \
+            _o[ 0] = (long)c0_0.s##R * 65536 + (long)c1_0.s##R * 256 + (long)c2_0.s##R; \
+            _o[16] = (long)c0_1.s##R * 65536 + (long)c1_1.s##R * 256 + (long)c2_1.s##R; \
+            _o[32] = (long)c0_2.s##R * 65536 + (long)c1_2.s##R * 256 + (long)c2_2.s##R; \
+            _o[48] = (long)c0_3.s##R * 65536 + (long)c1_3.s##R * 256 + (long)c2_3.s##R; }
+        XQ_ST_ROW(0) XQ_ST_ROW(1) XQ_ST_ROW(2) XQ_ST_ROW(3)
+        XQ_ST_ROW(4) XQ_ST_ROW(5) XQ_ST_ROW(6) XQ_ST_ROW(7)
+        #undef XQ_ST_ROW
+    }
+}
+
+#define XQ_I8_SLM_DECL \
+    local uint  kslm[2048] __attribute__((aligned(64)));   /* 8 KiB: [sub-tile][kb][dword][token]           */ \
+    local uint  vslm[2048] __attribute__((aligned(64)));   /* 8 KiB: [16-dim block][token quad][dim]          */ \
+    local int   xslm[8192] __attribute__((aligned(64)));   /* 32 KiB: [head][sub-tile][D-half][hi|lo][row][tok] */ \
+    local char  aslm[6144] __attribute__((aligned(64)));   /* 6 KiB: [head][plane][row][32 tokens] P' digits  */ \
+    local int   tok_slm[32]; local uint am_slm[32]; local float ks_slm[32]; local float vs_slm[32];
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void qwen4_qsa_xq_i8_max(
+    global const char*  restrict q_dig,      // [M, Hq, 3, 256]
+    global const int*   restrict q_exp,      // [M, Hq]
+    global const char*  restrict k_cache,    // [max_seq, Hkv, 256] INT8
+    global const float* restrict k_scale,    // [max_seq, Hkv]
+    global const float* restrict v_scale,    // [max_seq, Hkv]
+    global const int*   restrict union_g,    // [ceil(M / 8), 4096]
+    global const uchar* restrict union_mask, // [ceil(M / 8), 4096]
+    global const int*   restrict union_cnt,  // [ceil(M / 8)]
+    global const int*   restrict positions,  // [M]
+    global float*       restrict stats,      // [M, Hq, S, 2, 2]
+    const int M, const int Hq, const int Hkv, const int S, const float scale, const int head_base
+) {
+    XQ_I8_SLM_DECL
+    xq_i8_body(1, q_dig, q_exp, k_cache, (global const char*)0, k_scale, v_scale, union_g, union_mask, union_cnt,
+               positions, stats, (global long*)0, (global long*)0, M, Hq, Hkv, S, scale, head_base,
+               kslm, vslm, xslm, aslm, tok_slm, am_slm, ks_slm, vs_slm);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void qwen4_qsa_xq_i8_attn(
+    global const char*  restrict q_dig,      // [M, Hq, 3, 256]
+    global const int*   restrict q_exp,      // [M, Hq]
+    global const char*  restrict k_cache,    // [max_seq, Hkv, 256] INT8
+    global const char*  restrict v_cache,    // [max_seq, Hkv, 256] INT8
+    global const float* restrict k_scale,    // [max_seq, Hkv]
+    global const float* restrict v_scale,    // [max_seq, Hkv]
+    global const int*   restrict union_g,
+    global const uchar* restrict union_mask,
+    global const int*   restrict union_cnt,
+    global const int*   restrict positions,
+    global const float* restrict stats,      // [M, Hq, S, 2, 2] from qwen4_qsa_xq_i8_max
+    global long*        restrict mid,        // [M, Hq, S, 256]
+    global long*        restrict lsum,       // [M, Hq, S, 2]
+    const int M, const int Hq, const int Hkv, const int S, const float scale, const int head_base
+) {
+    XQ_I8_SLM_DECL
+    xq_i8_body(2, q_dig, q_exp, k_cache, v_cache, k_scale, v_scale, union_g, union_mask, union_cnt,
+               positions, (global float*)stats, mid, lsum, M, Hq, Hkv, S, scale, head_base,
+               kslm, vslm, xslm, aslm, tok_slm, am_slm, ks_slm, vs_slm);
+}
+#undef XQ_I8_SLM_DECL
+
+// Exact integer sum over splits, then one rounding each for numerator and denominator and one correctly rounded
+// division (module built with -cl-fp32-correctly-rounded-divide-sqrt): a function of exact integers only.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void qwen4_qsa_xq_i8_finalize(
+    global const long*  restrict mid,    // [M, Hq, S, 256]
+    global const long*  restrict lsum,   // [M, Hq, S, 2]
+    global const float* restrict stats,  // [M, Hq, S, 2, 2]
+    global ushort*      restrict out,    // [M, Hq, 256] BF16
+    const int Hq, const int S
+) {
+    const int hq = (int)get_group_id(0);
+    const int m  = (int)get_group_id(1);
+    const int d  = (int)get_local_id(0);
+    const long rh = (long)m * Hq + hq;
+    const float LOG2E = 1.4426950408889634f;
+    long T = 0, L = 0;
+    float mx = -INFINITY, um = -INFINITY;
+    for (int s = 0; s < S; ++s) T += mid[(rh * S + s) * 256 + d];
+    for (int e = 0; e < 2 * S; ++e) {
+        L += lsum[rh * S * 2 + e];
+        mx = fmax(mx, stats[(rh * S * 2 + e) * 2 + 0]);
+        um = fmax(um, stats[(rh * S * 2 + e) * 2 + 1]);
+    }
+    const int ev = (isfinite(um) && isfinite(mx)) ? ((int)floor(um - mx * LOG2E) + 2) : 0;
+    const float o = (L > 0) ? ldexp(convert_float_rte(T), ev - XQ_FX_BITS) / ldexp(convert_float_rte(L), -XQ_L_BITS) : 0.0f;
+    out[rh * 256 + d] = f32_to_bf16(o);
+}
+#undef XQ_L_BITS
+#undef XQ_FX_BITS
 #endif // QWEN4_OPS_DECODE128_ONLY

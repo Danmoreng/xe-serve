@@ -20,10 +20,10 @@ xe-serve run --model ~/models/<dir> # zero-flag serve (--auto via xe-serve docto
 
 | Your Rig | What you actually get in `v0.20.0` | Copy-Paste Starting Point |
 |---|---|---|
-| **`1× B570 / B580` (`10–12 GB`)** | **KroQ `3.0–3.5 bpw` (`KRQ1`/`KRZ1`) across all 12 engines** — `-14.26%` lower KL than `EXL3-KFC` and `-30.20%` lower KL than `FITQ 2.0` at `3.0 bpw` (`LFM3-1.7B` `sealed6`, `6/6` domains), `1/8 bpw` Bresenham MCKP bit allocation, `KRZ1` Zipf-MCKP tied `embed_tokens`/`lm_head` compression, and `0 B` spill `bmg_g21` AOT kernels. | `xe-serve run --model ~/models/Qwen4-35B-A3B-KroQ-3.5bpw` *(auto-wires `--moe-cache-slots` and KV quant)* |
+| **`1× B570 / B580` (`10–12 GB`)** | **KroQ `3.0–3.5 bpw` (`KRQ1`/`KRZ1`) across all 12 engines** — `-14.26%` lower KL than `EXL3-mul1 (KF-calib)` and `-30.20%` lower KL than `FITQ 2.0` at `3.0 bpw` (`LFM3-1.7B` `sealed6`, `6/6` domains), `1/8 bpw` Bresenham MCKP bit allocation, `KRZ1` Zipf-MCKP tied `embed_tokens`/`lm_head` compression, and `0 B` spill `bmg_g21` AOT kernels. | `xe-serve run --model ~/models/Qwen4-35B-A3B-KroQ-3.5bpw` *(auto-wires `--moe-cache-slots` and KV quant)* |
 | **`1× Pro B50` (`16 GB`)** | Everything above plus **`Muse Glimmer 1.5 30B` KroQ `3.0–3.5 bpw`** with `KRZ1` Zipf-MCKP vocab compression, Muse XMX INT4 KV attention (`30.5 -> 3.8 ms` @ 27K), context-copy drafting (`55 -> 136 tok/s` on edits), and `4 KiB` aligned MoE offload for `Qwen4-35B-A3B`. | `xe-serve run --model ~/models/Muse-Glimmer-1.5-30B-KroQ-3.0bpw --kv-quant int4 --max-seq 65536` |
 | **`1× Pro B60` (`24 GB`)** | Full-resident **`KroQ 3.5–4.0 bpw`** on `Muse-30B`, `Qwen3.8-27B`, `Gemma-4-12B/26B`, and `Qwen4-35B-A3B` with zero-SLM `0x3600` register transcoding, `M=2..16` INT8 XMX speculative verification, and rotated LoRA output double-fusion (`+0` extra GEMM). | `xe-serve run --model ~/models/Muse-Glimmer-1.5-30B-KroQ-3.5bpw --max-concurrent 4` |
-| **`1× Pro B65 / B70` (`32 GB`)** | **Flagship `KroQ 4.0 bpw` (`KRQ1`/`KRZ1`)** (`-13.2%` KL vs `EXL3-KFC`, `-38.2%` vs `FITQ 2.0`, `6/6` domains), **`Qwen4-35B-A3B` KroQ `9,670.6 tok/s` `4K` prefill / `117.11 tok/s` decode** (`EXL3 4.17`: `11,949.2` / `134.09 tok/s`), `Muse-30B` EXL3 `87.94 tok/s` median (`106.85` peak) DFlash-2, and `0 B`-pad `4 KiB` `O_DIRECT`/`io_uring` MoE slabs on `180B–763B` models. | `xe-serve run --model ~/models/Qwen4-35B-A3B-KroQ-v1-4.0bpw --kv-quant int8 --max-seq 262144` |
+| **`1× Pro B65 / B70` (`32 GB`)** | **Flagship `KroQ 4.0 bpw` (`KRQ1`/`KRZ1`)** (`-13.2%` KL vs `EXL3-mul1 (KF-calib)`, `-38.2%` vs `FITQ 2.0`, `6/6` domains), **`Qwen4-35B-A3B` KroQ `9,670.6 tok/s` `4K` prefill / `117.11 tok/s` decode** (`EXL3 4.17`: `11,949.2` / `134.09 tok/s`), `Muse-30B` EXL3 `87.94 tok/s` median (`106.85` peak) DFlash-2, and `0 B`-pad `4 KiB` `O_DIRECT`/`io_uring` MoE slabs on `180B–763B` models. | `xe-serve run --model ~/models/Qwen4-35B-A3B-KroQ-v1-4.0bpw --kv-quant int8 --max-seq 262144` |
 | **`2× Pro B50 / B60 / B70` (`32–64 GB`)** | Multi-GPU **`--tp 2` / `--pp auto` / `--ep 2`** with Wave 11C `--tp 2` prefill overlap: **`Muse-30B` EXL3 `4,004.7 -> 5,593.0 tok/s` (`+39.7%`)**, **`Hy4.1-Flash` EXL3 `1,154.7 -> 1,229.8 tok/s` (`+6.5%`)**, **`Qwen4-35B-A3B` `12,622.7` KroQ / `13,919.8` EXL3 `4K` prefill**, and `NemoChonk-95B` EXL3 `--tp 2` `--max-concurrent 16` (`286 tok/s`, `ndiff = 0`). | `xe-serve serve --model ~/models/Qwen4-35B-A3B-KroQ-v1-4.0bpw --tp 2 --max-seq 262144` |
 
 ---
@@ -36,13 +36,13 @@ Every figure below is a direct measurement (`T > 0` real model-card sampling for
 
 | Rung & Format | Exact `eff_bpw` | Act | Macro Mean KL ↓ | QuantMark ↑ | Top-1 ↑ | ΔPPL ↓ | Domains Won |
 |---|---:|---|---:|---:|---:|---:|---|
-| **`4.0 bpw` — KroQ** *(pre-heal)* | **`4.01262`** | `A16` | **`23.22 mnat`** (`-13.2%` vs EXL3-KFC) | **`97.705%`** | **`93.47%`** | **`+1.28%`** | **6 / 6** |
+| **`4.0 bpw` — KroQ** *(pre-heal)* | **`4.01262`** | `A16` | **`23.22 mnat`** (`-13.2%` vs `EXL3-mul1 (KF-calib)`) | **`97.705%`** | **`93.47%`** | **`+1.28%`** | **6 / 6** |
 | **`4.0 bpw` — KroQ** *(pre-heal)* | **`4.01262`** | `A8` | **`23.88 mnat`** (`+0.66m` A8 delta) | **`97.640%`** | **`93.33%`** | **`+1.31%`** | **6 / 6** |
-| `4.0 bpw` — `EXL3-KFC` *(post-heal)* | `4.01813` | `A16` | `26.75 mnat` | `97.361%` | `92.96%` | `+1.56%` | 0 / 6 |
+| `4.0 bpw` — `EXL3-mul1 (KF-calib)` *(post-heal)* | `4.01813` | `A16` | `26.75 mnat` | `97.361%` | `92.96%` | `+1.56%` | 0 / 6 |
 | `4.0 bpw` — `FITQ 2.0` *(post-heal)* | `4.01298` | `A16` | `37.60 mnat` | `96.310%` | `91.72%` | `+2.15%` | 0 / 6 |
-| **`3.0 bpw` — KroQ** *(post-heal `+0 B`)* | **`3.01277`** | `A16` | **`85.57 mnat`** (`-14.26%` vs EXL3-KFC) | **`91.799%`** | **`87.79%`** | **`+4.33%`** | **6 / 6** |
+| **`3.0 bpw` — KroQ** *(post-heal `+0 B`)* | **`3.01277`** | `A16` | **`85.57 mnat`** (`-14.26%` vs `EXL3-mul1 (KF-calib)`) | **`91.799%`** | **`87.79%`** | **`+4.33%`** | **6 / 6** |
 | **`3.0 bpw` — KroQ** *(post-heal `+0 B`)* | **`3.01277`** | `A8` | **`86.09 mnat`** (`+0.52m` A8 delta) | **`91.751%`** | **`87.78%`** | **`+4.38%`** | **6 / 6** |
-| `3.0 bpw` — `EXL3-KFC` *(post-heal `+0 B`)* | `3.01641` | `A16` | `99.80 mnat` | `90.502%` | `86.91%` | `+5.58%` | 0 / 6 |
+| `3.0 bpw` — `EXL3-mul1 (KF-calib)` *(post-heal `+0 B`)* | `3.01641` | `A16` | `99.80 mnat` | `90.502%` | `86.91%` | `+5.58%` | 0 / 6 |
 | `3.0 bpw` — `FITQ 2.0` *(post-heal `+0 B`)* | `3.01298` | `A16` | `122.60 mnat` | `88.462%` | `85.42%` | `+7.31%` | 0 / 6 |
 
 ### 1.2 Verified `1×` & `2× Arc Pro B70` Real-Silicon Throughput (`v0.20.0`, `ndiff = 0`)

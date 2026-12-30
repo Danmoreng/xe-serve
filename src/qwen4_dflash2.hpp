@@ -464,12 +464,19 @@ public:
     // Returns true when this drafter (the batch leader) can execute slots[0..n_slots-1] in ONE
     // packed <= 16-row batched propose pass (reading shared drafter weights once instead of n_slots times).
     bool can_batch_propose(const Q4DFlash2BatchSlot* slots, int n_slots) const;
+    // Pinned host staging banks for multi-chunk batched propose: C=16 at K=7 packs 16 x (1 + 7) = 128
+    // rows into 8 <=16-row chunks, so 8 banks pipeline the full C=16 K=7 round onto the replay queue
+    // without an inter-chunk sync_replay_queue(). Rounds exceeding kBatchStageBanks async batched chunks
+    // trigger a wrap-around sync_replay_queue() strictly before bank 0 is reused (Q4DFlashStageBankTracker).
+    // Staging banks stay live for the replay queue until sync_replay_queue(); callers never invoke
+    // reset_state() while async batched proposes are in flight.
+    static constexpr int kBatchStageBanks = kQ4DFlashBatchStageBanks;
     // Batched multi-slot propose: runs shared linear/FFN/lm_head projections ONCE across M_tot = sum(1 + k_i) <= 16
     // while keeping every slot's gconv boundaries, DSpine injection, RoPE positions, KV ring, compact ring rows,
     // and CandidateSelector edge scores 100% isolated (bit-exact with serial propose_submit). Writes each slot's
     // h_cand_idx_ and h_edge_scores_ so per-slot propose_finish() runs unchanged.
     // Returns true when submitted asynchronously on the replay queue (caller syncs before propose_finish).
-    bool propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots);
+    bool propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots, int stage_bank = 0);
     void sync_propose(); // waits for the replay queue of every drafter GPU
     bool can_parallel_finish() const { return !is_xedraft_ || xe_passes_ == 1; }
     void note_propose_finish(int K, const SamplingParams& sp);
@@ -602,10 +609,12 @@ private:
 
     // Pinned per-step inputs. Every drafter GPU copies them (the --tp ranks share one L0 context).
     uint16_t* h_blk_emb_ = nullptr;     // pinned [draft_rows_, H]: row 0 = anchor embedding, then mask embeddings
-    uint16_t* h_batch_emb_ = nullptr;   // pinned [scratch_rows_, H]: packed multi-slot batch embeddings (leader only)
+    std::array<uint16_t*, kBatchStageBanks> h_batch_emb_banks_{}; // pinned [scratch_rows_, H] x kBatchStageBanks (leader only)
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
+    static constexpr int kPrefillIngestArgRingSlots = 64; // pinned {pos0, r0} ring for chunked prefill ingest
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
     int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
+    int* h_ingest_args_ring_ = nullptr; // pinned [kPrefillIngestArgRingSlots * 2] {pos0, r0} for prefill chunks
 
     // XE_DFLASH_TP=1: CandidateSelector codebooks stay in host RAM (BF16 [V, 256]), shared across slots.
     std::shared_ptr<const std::vector<uint16_t>> h_sel_pred_cb_;

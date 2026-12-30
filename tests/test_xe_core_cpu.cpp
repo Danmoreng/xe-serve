@@ -16,9 +16,12 @@
 #include "xe_core/linear_desc.hpp"
 #include "xe_core/manifest_v2.hpp"
 #include "xe_core/paged_kv_table.hpp"
+#include "xe_core/sam_tree_drafter.hpp"
+#include "xe_core/spec_cost_model.hpp"
 #include "xe_core/step_graph_cache.hpp"
 #include "xe_core/step_graph_key.hpp"
 #include "xe_core/tp_prefill_overlap.hpp"
+#include "xe_core/tree_verify_driver.hpp"
 #include "xe_core/vmem_pool.hpp"
 
 #if __has_include(<level_zero/ze_api.h>)
@@ -118,6 +121,13 @@ static_assert(!std::is_polymorphic_v<TpInt8P2pLayout>);
 static_assert(!std::is_polymorphic_v<TpInt8P2pLayoutN>);
 static_assert(std::is_trivially_copyable_v<TpEvent>);
 static_assert(std::is_trivially_copyable_v<TpSliceRec>);
+static_assert(!std::is_polymorphic_v<SAMTreeDrafter>);
+static_assert(!std::is_polymorphic_v<SpecCostModel>);
+static_assert(!std::is_polymorphic_v<TreeVerifyDriver>);
+static_assert(!std::is_polymorphic_v<TreePenaltyState>);
+static_assert(std::is_trivially_copyable_v<XeTreePlan>);
+static_assert(std::is_trivially_copyable_v<KvRemapPlan>);
+static_assert(std::is_trivially_copyable_v<TreeVerifyResult>);
 static_assert(XeRuntimeLike<FakeRuntime>);
 static_assert(XeSeqRuntimeLike<FakeRuntime>);
 #ifdef XE_CORE_TEST_HAS_L0

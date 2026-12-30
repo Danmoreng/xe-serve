@@ -57,6 +57,7 @@ def py(name, kind="py", args=()):
 
 SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
+    cpp("test_3plane_int8_attn_cpu"),
     cpp("test_addons"),
     cpp("test_auto_profile_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_bandwidth_drafting_cpu"),
@@ -68,6 +69,7 @@ SUITES = [
     cpp("test_slot_step_batch_cpu", flags=PTHREAD),
     cpp("test_muse_swa_dma_cpu"),
     cpp("test_muse_tree_spec_cpu"),
+    cpp("test_muse_int4_defaults_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
@@ -104,6 +106,7 @@ SUITES = [
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
+    cpp("test_minicpmo55_cpu", srcs=TOK),
     cpp("test_moe_bucket_cpu"),
     cpp("test_moe_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_moe_kv_lend_hot_profile_cpu", flags=PTHREAD),
@@ -126,6 +129,7 @@ SUITES = [
     cpp("test_prompt_progress_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),
     cpp("test_protocols_and_agent"),
     cpp("test_anthropic_cache_control_cpu"),
+    cpp("test_certified_lm_head_cpu"),
     cpp("test_q4_asymmetric_kv_cpu"),
     cpp("test_qwen3_exl3_cpu", flags=PTHREAD),
     cpp("test_queue_wait_stats", flags=PTHREAD),
@@ -172,11 +176,13 @@ SUITES = [
     cpp("test_qwen4_swarm_scheduler_cpu"),
     cpp("test_swarm_row_allocator", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_qwen4_tp_int8_ratio_cpu"),
+    cpp("test_ngpu_mailbox_and_uneven_tp_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_verify_rows_cpu"),
     cpp("test_sampler_partial_sort_cpu"),
     cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
     cpp("test_sampler_penalized_topk_cpu"),
+    cpp("test_zero_wait_sampler_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_sampled_suffix_verify_cpu"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_repetition_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
@@ -186,6 +192,7 @@ SUITES = [
     cpp("test_spiral_monitor_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_spec_sampling_dist_cpu"),
+    cpp("test_sam_tree_and_cost_model_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_solospec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_solospec_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
@@ -207,6 +214,9 @@ SUITES = [
     cpp("test_xefitq_v4_cpu", srcs=["src/safetensors.cpp"],
         opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
+    cpp("test_kroq_m6_cpu",
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
+        flags=CPU_ONLY + ["-ffp-contract=off"]),
     cpp("test_xefitq_v4_multigpu_cpu", srcs=["src/safetensors.cpp"],
         opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
@@ -235,12 +245,14 @@ SUITES = [
     cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_call_arg_order_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_mtp_depth_gate_cpu"),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_anthropic_tool_stream_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_dsv41_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_glm53_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_lfm_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_zero_flag_autotune_and_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
         flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_qwen3_i8_and_o11y_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
@@ -249,6 +261,8 @@ SUITES = [
     cpp("test_kv_pool_concurrency_cpu", srcs=["src/l0_runtime.cpp"], opt=["-O1", "-g", "-fsanitize=thread"],
         flags=GC + PTHREAD),
     cpp("test_dense_batch_scheduler_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
+    cpp("test_c16_swarm_batching_cpu", srcs=TOK + STRUCT,
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_runtime_controls_cpu", flags=PTHREAD),
     cpp("test_qwen4_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_muse_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
@@ -286,6 +300,7 @@ SUITES = [
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_lineage_parking_cpu", flags=PTHREAD),
+    cpp("test_v021_p0_fixes_cpu"),
     cpp("test_muse_q4_strip_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
@@ -295,6 +310,7 @@ SUITES = [
     cpp("test_quickstart_and_mem_summary_cpu"),
     cpp("test_launcher_catalog_cpu"),
     cpp("test_launcher_server_cpu", srcs=["src/launcher_server.cpp"], flags=PTHREAD),
+    cpp("test_router_cpu", srcs=["src/router_server.cpp"], flags=PTHREAD),
     cpp("test_nemotron_h_dflash_cpu"),
     cpp("test_nemotron_h_cli_cpu"),
     cpp("test_nemotron_h_prefix_cache_cpu"),
@@ -378,6 +394,8 @@ SUITES = [
     py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table
     py("test_ratchet"),  # monotonic debt ratchet for src/ (try_get_kernel / getenv)
     py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
+    py("test_v021_p0_static"),  # static wiring of #575/#536/#199/#535 fixes in src/
+    py("test_parity_family_tags"),  # @parity-family tags stay present, non-lonely and drift-checked
     py("test_async_prefix_snapshot_protocol"),  # CCS drain before BCS snapshot readback
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
@@ -387,6 +405,7 @@ SUITES = [
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),
     py("test_xe_release_bench"),
+    py("test_active_billboard"),  # active-workstream billboard parser, overlap checks and static build
     py("test_matched_bench"),
     py("test_install_pack_pin"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures

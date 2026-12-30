@@ -5,6 +5,8 @@
 
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
+#include "minicpmo55_config.hpp"
+#include "minicpmo55_manifest.hpp"
 #include "muse_glimmer_config.hpp"
 #include "qwen4_exl3.hpp"
 #include "qwen4_ngram.hpp"
@@ -147,6 +149,29 @@ std::map<std::string, Group> tensor_groups(const SafetensorsStore& store) {
                 components.insert(part);
             }
         }
+    }
+    // compressed-tensors pack-quantized INT4 (MiniCPM-o-5.5 GPTQ/AWQ):
+    // three-tensor schema (.weight_packed I32 + .weight_scale BF16/F16/F32 + .weight_shape I64[2]).
+    // Count weight_shape as metadata and report logical weights once; do not mislabel as fractional_q4.
+    for (const auto& [name, t] : store.tensors()) {
+        if (components.contains(name)) continue;
+        if (!name.ends_with(".weight_packed") || (t.dtype != "I32" && t.dtype != "U32")) continue;
+        const std::string prefix = name.substr(0, name.size() - 14);
+        const std::string scale_key = prefix + ".weight_scale";
+        const std::string shape_key = prefix + ".weight_shape";
+        if (!store.has(scale_key) || !store.has(shape_key)) continue;
+        const auto& sc = store.get(scale_key);
+        const auto& sh = store.get(shape_key);
+        if ((sc.dtype != "BF16" && sc.dtype != "F16" && sc.dtype != "F32") || sh.dtype != "I64") continue;
+        const double count = elements(t) * 8.0;
+        if (count < 1.0) continue;
+        Group& g = groups["compressed_tensors_int4_g128"];
+        add(g, t.nbytes, count);
+        components.insert(name);
+        add(g, sc.nbytes, 0, 0);
+        components.insert(scale_key);
+        add(g, sh.nbytes, 0, 0);
+        components.insert(shape_key);
     }
     // Muse Glimmer fractional_q4: packed 4-bit weights + float/bf16/f16 group scales.
     for (const auto& [name, t] : store.tensors()) {
@@ -337,6 +362,32 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
         }
     }
     const size_t verified = verify_hashes ? verify_manifest(dir / "tensor_sha256_manifest.json", store) : 0;
+    const bool is_minicpmo = (type.str == "minicpmo");
+    MiniCPMO55Config mcpo_cfg;
+    MiniCPMO55ManifestReport mcpo_manifest;
+    std::string mcpo_err;
+    bool mcpo_ok = false;
+    if (is_minicpmo) {
+        try {
+            const std::string base_meta = resolve_minicpmo55_base_metadata_dir(model_dir);
+            mcpo_cfg = load_minicpmo55_config(model_dir, base_meta);
+            std::unordered_map<std::string, MiniCPMO55TensorDesc> raw_map;
+            raw_map.reserve(store.tensors().size());
+            for (const auto& [tname, ti] : store.tensors()) {
+                MiniCPMO55TensorDesc desc{ti.dtype, ti.shape, ti.nbytes, std::nullopt};
+                if (tname.ends_with(".weight_shape") && ti.dtype == "I64" && ti.nbytes == 2 * sizeof(int64_t)) {
+                    std::array<int64_t, 2> ws{};
+                    store.read_tensor(ti, ws.data());
+                    desc.weight_shape_vals = ws;
+                }
+                raw_map.emplace(tname, std::move(desc));
+            }
+            mcpo_manifest = validate_minicpmo55_manifest(mcpo_cfg, raw_map, model_dir, base_meta);
+            mcpo_ok = mcpo_manifest.valid;
+        } catch (const std::exception& e) {
+            mcpo_err = e.what();
+        }
+    }
     constexpr const char* keys[] = {"quant_method", "format_version", "tier", "had_block", "had_seed"};
     const double effective = params ? bytes * 8.0 / params : 0.0;
     std::ostringstream out;
@@ -351,6 +402,26 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
     } else {
         out << "Architecture: " << type.str << '\n';
         for (const char* key : keys) out << key << ": " << json_stringify(field(quant, key)) << '\n';
+        if (is_minicpmo) {
+            out << "MiniCPM-o-5.5 manifest: " << (mcpo_ok ? "valid" : ("error: " + mcpo_err)) << '\n';
+            if (mcpo_ok) {
+                out << "Layers: " << mcpo_cfg.num_layers << " total ("
+                    << mcpo_cfg.num_linear_layers() << " GDN, " << mcpo_cfg.num_full_layers()
+                    << " Full GQA [Hq=" << mcpo_cfg.num_heads
+                    << ", Hkv=" << mcpo_cfg.num_kv_heads << ", D=" << mcpo_cfg.head_dim << "])\n";
+                out << "MoE: " << mcpo_cfg.num_experts << "E top-" << mcpo_cfg.num_experts_per_tok
+                    << " (" << (mcpo_manifest.is_w4 ? "W4 compressed-tensors INT4 g128" : "BF16")
+                    << ", projections=" << mcpo_manifest.w4_expert_projections << ")\n";
+                out << "Modalities: vision=" << (mcpo_manifest.has_vision ? "yes" : "no")
+                    << " audio=" << (mcpo_manifest.has_audio ? "yes" : "no")
+                    << " tts=" << (mcpo_manifest.has_tts ? "yes" : "no")
+                    << " vocoder_assets=" << (mcpo_manifest.has_vocoder_assets ? "yes" : "no")
+                    << " mtp=" << (mcpo_manifest.has_mtp ? "yes" : "no")
+                    << " (remapped=" << mcpo_manifest.remapped_count
+                    << ", obsolete_discarded=" << mcpo_manifest.discarded_obsolete_tensors << ")\n";
+                out << "Tokenizer check: " << mcpo_manifest.tokenizer_status << '\n';
+            }
+        }
         if (is_muse) {
             out << "Quant format: " << muse_quant_format_name(muse_cfg.quant_format);
             if (muse_cfg.weight_group_size > 0) out << " (group_size=" << muse_cfg.weight_group_size << ")";
@@ -425,6 +496,27 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
     }
     if (json) {
         out << "}";
+        if (is_minicpmo) {
+            out << ",\"minicpmo55\":{"
+                << "\"manifest_valid\":" << (mcpo_ok ? "true" : "false")
+                << ",\"is_w4\":" << (mcpo_manifest.is_w4 ? "true" : "false")
+                << ",\"num_hidden_layers\":" << mcpo_cfg.num_layers
+                << ",\"num_gdn_layers\":" << mcpo_cfg.num_linear_layers()
+                << ",\"num_full_attention_layers\":" << mcpo_cfg.num_full_layers()
+                << ",\"num_experts\":" << mcpo_cfg.num_experts
+                << ",\"w4_expert_projections\":" << mcpo_manifest.w4_expert_projections
+                << ",\"has_vision\":" << (mcpo_manifest.has_vision ? "true" : "false")
+                << ",\"has_audio\":" << (mcpo_manifest.has_audio ? "true" : "false")
+                << ",\"has_tts\":" << (mcpo_manifest.has_tts ? "true" : "false")
+                << ",\"has_vocoder_assets\":" << (mcpo_manifest.has_vocoder_assets ? "true" : "false")
+                << ",\"has_mtp\":" << (mcpo_manifest.has_mtp ? "true" : "false")
+                << ",\"tokenizer_validated\":" << (mcpo_manifest.tokenizer_validated ? "true" : "false")
+                << ",\"tokenizer_status\":" << json_escape(mcpo_manifest.tokenizer_status)
+                << ",\"remapped_tensors\":" << mcpo_manifest.remapped_count
+                << ",\"discarded_obsolete_tensors\":" << mcpo_manifest.discarded_obsolete_tensors;
+            if (!mcpo_ok) out << ",\"error\":" << json_escape(mcpo_err);
+            out << "}";
+        }
         if (is_muse) {
             out << ",\"muse_glimmer\":{"
                 << "\"quant_format\":" << json_escape(muse_quant_format_name(muse_cfg.quant_format))

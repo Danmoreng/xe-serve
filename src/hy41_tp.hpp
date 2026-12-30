@@ -546,6 +546,9 @@ public:
             rt.memset_zero(st.sync_dev, 256);
             if constexpr (requires(L0& r, uint32_t n) { r.init_copy_engine(n); }) {
                 st.bcs_ready = rt.init_copy_engine(kHy41TpBcsMinEvents);
+                if constexpr (requires(L0& r, uint32_t n) { r.init_copy_gpu_events(n); }) {
+                    if (st.bcs_ready) (void)rt.init_copy_gpu_events(kHy41TpBcsMinEvents);  // device-only hand-off bank
+                }
             } else if constexpr (core::XeTpBcsRuntimeLike<L0>) {
                 st.bcs_ready = rt.has_copy_engine();
             }

@@ -263,6 +263,68 @@ void test_gdp(Cl& cl, int n_heads, int num_slots, int steps, uint32_t seed, bool
                 pad ? 1 : 0, checked_rows);
 }
 
+// Paired GDP uses the same five-entry rollback ring as the one-slot path.
+// Compare all of it after an asymmetric step, even entries that must stay untouched.
+void test_gdp_pair(Cl& cl, int na, int nb, int ca, int cb, uint32_t seed) {
+    constexpr int heads = 2, C = heads * (128 + 384 + 192), stride = C + 24;
+    constexpr int off = 3, ds = off + 4 * heads + 5, O = heads * 64;
+    constexpr size_t cr = 3 * C, sr = heads * 64 * 128;
+    const int M = na + nb, lb = seed & 1;
+    std::mt19937 rng(seed);
+    auto in = rand_vec(rng, M * stride, 1.f, true), db = rand_vec(rng, M * ds, 2.f, false);
+    auto w = rand_vec(rng, C * 4, .5f, false), a = rand_vec(rng, heads, 1.f, false);
+    auto bias = rand_vec(rng, heads, 1.f, false);
+    Mem dw(cl.buf(w.size() * 2, w.data())), da(cl.buf(a.size() * 2, a.data())), dbias(cl.buf(bias.size() * 2, bias.data()));
+    Mem din(cl.buf(in.size() * 2, in.data())), ddb(cl.buf(db.size() * 2, db.data()));
+    Mem dc(cl.buf(M * C * 2)), dout(cl.buf(M * O * 2));
+    Kern conv(cl.kernel("nc_gdp_conv_pair_bf16")), recur(cl.kernel("nc_gdp_recur_h3_pair_bf16"));
+    Kern conv1(cl.kernel("nc_gdp_conv_silu_bf16")), recur1(cl.kernel("nc_gdp_recur_h3_bf16"));
+    SlotPool rings(cl, 2, cr * 5 * 2, seed), states(cl, 2, sr * 5 * 4, seed);
+    auto ref_c = rand_vec(rng, 10 * cr, 1.f, true);
+    std::vector<float> ref_s(10 * sr);
+    std::uniform_real_distribution<float> us(-.05f, .05f);
+    for (float& x : ref_s) x = us(rng);
+    std::vector<uint16_t> ref_q(M * C), ref_o(M * O);
+    for (int j : {0, 1}) {
+        const int cur = j ? cb : ca, len = j ? nb : na, start = j ? na : 0;
+        rings.write(j, ref_c.data() + j * 5 * cr, 5 * cr * 2);
+        states.write(j, ref_s.data() + j * 5 * sr, 5 * sr * 4);
+        Mem hist(cl.buf(cr * 2, ref_c.data() + (j * 5 + cur) * cr));
+        Mem state(cl.buf(sr * 4, ref_s.data() + (j * 5 + cur) * sr));
+        for (int t = 0; t < len; ++t) {
+            const int r = start + t, dst = 5 * j + (len == 1 ? cur : (cur + 1 + t) % 5);
+            Mem x(cl.buf(stride * 2, in.data() + r * stride)), d(cl.buf(ds * 2, db.data() + r * ds));
+            Mem q(cl.buf(C * 2)), o(cl.buf(O * 2));
+            conv1.args(x, dw, hist, hist, q, 1, C, stride, 1, 1, 0);
+            cl.run(conv1.k, (C + 255) / 256, 1, 256);
+            recur1.args(q, d, da, dbias, state, state, o, 1, heads, ds, off, lb, -.5f, 1, 0);
+            cl.run(recur1.k, heads * 8, 1, 32);
+            cl.read(hist.m, ref_c.data() + dst * cr, cr * 2);
+            cl.read(state.m, ref_s.data() + dst * sr, sr * 4);
+            cl.read(q.m, ref_q.data() + r * C, C * 2);
+            cl.read(o.m, ref_o.data() + r * O, O * 2);
+        }
+    }
+    conv.args(din, dw, SvmArg{rings.slot_ptr(0)}, SvmArg{rings.slot_ptr(1)}, dc, M, na, ca, cb, C, stride);
+    cl.run(conv.k, (C + 255) / 256, 2, 256);
+    recur.args(dc, ddb, da, dbias, SvmArg{states.slot_ptr(0)}, SvmArg{states.slot_ptr(1)}, dout, M, na, ca, cb,
+               heads, ds, off, lb, -.5f);
+    cl.run(recur.k, heads * 8, 2, 32);
+    std::vector<uint16_t> got_c(10 * cr), got_q(M * C), got_o(M * O);
+    std::vector<float> got_s(10 * sr);
+    for (int j : {0, 1}) {
+        rings.read(j, got_c.data() + j * 5 * cr, 5 * cr * 2);
+        states.read(j, got_s.data() + j * 5 * sr, 5 * sr * 4);
+    }
+    cl.read(dc.m, got_q.data(), got_q.size() * 2);
+    cl.read(dout.m, got_o.data(), got_o.size() * 2);
+    expect_same("paired convolution", ref_q.data(), got_q.data(), ref_q.size() * 2, M);
+    expect_same("paired recurrence", ref_o.data(), got_o.data(), ref_o.size() * 2, M);
+    expect_same("paired conv snapshots", ref_c.data(), got_c.data(), ref_c.size() * 2, M);
+    expect_same("paired recurrent snapshots", ref_s.data(), got_s.data(), ref_s.size() * 4, M);
+    if (rings.gap_damage() || states.gap_damage()) ++g_fail;
+}
+
 // The pending token is row 0. Start each serial child from its own parent's
 // post-state, independent of the order in which the tree kernel visits rows.
 // Compare all snapshots, including the original live slot and unused entries.
@@ -619,6 +681,79 @@ void test_dsa_attn(Cl& cl, const AttnCase& tc) {
     Mem d_hist(cl.buf(zeros_hist.size() * 4, zeros_hist.data()));
     Mem d_meta(cl.buf((size_t)16 * 8 * 4, zeros_hist.data()));
     Mem d_wgc(cl.buf((size_t)16 * 32 * 2 * 4, zeros_hist.data()));
+
+    // Draft rows share a cache only within the same sequence. Poison the
+    // non-causal tail and cross a 16-key boundary in the shorter sequence.
+    if (tc.has_indexer && n_idx_heads == 4 && num_slots >= 2 && slot_seq > 2049 && topk == 2048) {
+        const int stride = slot_seq + 101;
+        std::vector<uint8_t> qu(4 * 512);
+        std::vector<float> wt(4 * 4);
+        std::mt19937 prng(seed + 600);
+        for (auto& b : qu) b = rand_fp8(prng);
+        for (auto& w : wt) w = uw(prng);
+        Mem q(cl.buf(qu.size(), qu.data())), w(cl.buf(wt.size() * 4, wt.data()));
+        Kern slot_pairs(cl.kernel("nc_dsa_idx_score_fp8_rows2_slots"));
+        slot_pairs.svm_ptrs(tc.grouped ? std::vector<void*>{grp.pool.base} : std::vector<void*>{ik_slots.base, isc_slots.base});
+        Kern single_pair(cl.kernel("nc_dsa_idx_score_fp8_rows2"));
+        Kern triple(cl.kernel("nc_dsa_idx_score_fp8_rows3"));
+        for (int rows : {4, 3, 2}) {
+            const int32_t rs[] = {num_slots - 1, num_slots - 1, rows == 4 ? 0 : num_slots - 1, 0};
+            const int start = slot_seq - std::min(rows, 3);
+            const int32_t rp[] = {start, start + 1, rows == 4 ? 2047 : start + 2, 2048};
+            const int32_t replay[] = {start, stride};
+            Mem r_slot(cl.buf(sizeof(rs), rs)), r_pos(cl.buf(sizeof(rp), rp)), dyn(cl.buf(sizeof(replay), replay));
+            std::vector<float> ref(rows * stride, -999.f), got(rows * stride, -1234.f);
+            std::vector<int> rk(rows * topk, -5);
+            Mem ref_scores(cl.buf(ref.size() * 4, ref.data())), scores(cl.buf(got.size() * 4, got.data()));
+            Mem rt(cl.buf(rk.size() * 4, rk.data()));
+            k_score_n.args(q, w, tab_ik, tab_isc, ref_scores, r_slot, r_pos, stride, 4, blk_ik, blk_isc);
+            cl.run(k_score_n.k, (stride + 127) / 128, rows, 128);
+            k_topk_n.args(ref_scores, rt, r_slot, r_pos, stride, topk);
+            cl.run(k_topk_n.k, rows, 1, 256);
+            if (rows == 4) {
+                // Padding must not read the slot table or write any scores.
+                const int32_t pad[] = {-1, -1, -1, -1};
+                Mem padding(cl.buf(sizeof(pad), pad));
+                slot_pairs.args(q, w, tab_ik, tab_isc, scores, padding, r_pos, stride, blk_ik, blk_isc);
+                cl.run(slot_pairs.k, (stride + 15) / 16, 2, 16);
+                std::vector<float> after(got.size());
+                cl.read(scores.m, after.data(), after.size() * 4);
+                expect_same("padded query pairs", got.data(), after.data(), got.size() * 4, rows);
+                slot_pairs.args(q, w, tab_ik, tab_isc, scores, r_slot, r_pos, stride, blk_ik, blk_isc);
+                cl.run(slot_pairs.k, (stride + 15) / 16, 2, 16);
+            } else {
+                Kern& kernel = rows == 2 ? single_pair : triple;
+                const int wg = rows == 2 ? 16 : 64;
+                const size_t off = (size_t)rs[0] * slot_seq;
+                Mem ik(cl.buf((size_t)slot_seq * 128, ik_pool.data() + off * 128));
+                Mem isc(cl.buf((size_t)slot_seq * 4, isc_pool.data() + off));
+                kernel.args(q, w, ik, isc, scores, 0, stride - 2, dyn, own_blk(128), own_blk(4));
+                cl.run(kernel.k, (stride + wg - 1) / wg, 1, wg);
+            }
+            cl.read(ref_scores.m, ref.data(), ref.size() * 4);
+            cl.read(scores.m, got.data(), got.size() * 4);
+            cl.read(rt.m, rk.data(), rk.size() * 4);
+            Mem parallel(cl.buf(rk.size() * 4));
+            for (int pass = 0; pass < 3; ++pass) {
+                k_hist.args(scores, d_meta, d_hist, -1, stride, pass, r_pos);
+                cl.run(k_hist.k, 32, rows, 256);
+                k_pick.args(d_hist, d_meta, topk, pass);
+                cl.run(k_pick.k, rows, 1, 256);
+            }
+            k_wgc.args(scores, d_meta, d_wgc, -1, stride, r_pos);
+            cl.run(k_wgc.k, 32, rows, 256);
+            k_wgs.args(scores, d_meta, d_wgc, parallel, -1, stride, topk, r_pos);
+            cl.run(k_wgs.k, 32, rows, 256);
+            std::vector<int> pk(rows * topk);
+            cl.read(parallel.m, pk.data(), pk.size() * 4);
+            for (int i = 0; i < rows; ++i) {
+                expect_same("grouped query scores", ref.data() + i * stride, got.data() + i * stride, (rp[i] + 1) * 4, rows);
+                if (rp[i] >= topk) {
+                    expect_same("per-slot radix bounds", rk.data() + i * topk, pk.data() + i * topk, topk * 4, rows);
+                }
+            }
+        }
+    }
 
     int checked = 0, sparse_rows = 0, radix_rows = 0;
     for (int step = 0; step < steps; ++step) {
@@ -1014,6 +1149,9 @@ int main(int argc, char** argv) {
             return g_fail ? 1 : 0;
         }
         test_conv_matches_scalar(cl);
+        test_gdp_pair(cl, 2, 1, 4, 2, 91u);
+        test_gdp_pair(cl, 1, 2, 0, 3, 92u);
+        test_gdp_pair(cl, 2, 2, 3, 4, 93u);
         test_gdp_tree(cl, 5, 0, {-1, 0, 0, 1}, true, 71u);
         test_gdp_tree(cl, 9, 8, {-1, 0, 1, 0, 3, 2, 1, 6}, false, 72u);
         test_gdp_tree(cl, 17, 15, {-1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 10, 4, 13}, true, 73u);

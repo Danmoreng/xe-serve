@@ -45,3 +45,11 @@ python3 tools/xe_release_bench.py run --model <dir> --profile standard --out bef
 python3 tools/xe_release_bench.py run --model <dir> --profile standard --out after.json
 python3 tools/xe_release_bench.py compare before.json after.json
 ```
+
+## 4. Release artifacts: always ship Linux and Windows
+
+Every GitHub Release **must** attach prebuilt binaries for **both** supported desktop OSes alongside their `.sha256` checksums (automated by `.github/workflows/release-bundle.yml` and gated on every code PR by `windows-msvc-build` in `.github/workflows/ci.yml`):
+
+1. **Linux x86_64:** `xe-serve-vX.Y.Z-linux-x86_64.tar.gz` + `.sha256` (packaged by `tools/package_release_bundle.sh`).
+2. **Windows x86_64:** `xe-serve-vX.Y.Z-windows-x86_64.zip` + `.sha256` (packaged by `tools/package_release_bundle.ps1`, containing `bin/xe-serve.exe`, the verified kernel pack in `kernels/`, `LICENSE`, `NOTICE`, and `SHA256SUMS`).
+3. **Kernel pack:** `xe-serve-kernels-vX.Y.Z.tar.gz` when kernels change, or the pinned compatible `KERNEL_PACK_VERSION` pack reused across patch releases (`tests/test_install_pack_pin.py`).
