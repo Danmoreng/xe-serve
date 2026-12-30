@@ -465,9 +465,7 @@ public:
     ze_module_handle_t mod_kv_i4_128_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_i4_  = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_i4_ = nullptr;
-    ze_kernel_handle_t k_attn_dec_s1_i4_    = nullptr;
-    ze_kernel_handle_t k_qsa_sparse_s1_i4_  = nullptr;
-    ze_kernel_handle_t k_qsa_xmx_pre_v2_i4_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_i4_ = nullptr, k_qsa_sparse_s1_i4_ = nullptr, k_qsa_xmx_pre_v2_i4_ = nullptr, k_qsa_sparse_verify_xmx_s1_i4_ = nullptr;
 
     // ManifoldKV cache (qwen4_kv_manifold.cl), loaded only for --kv-quant manifold_{2,3,4,5}b.
     ze_module_handle_t mod_kv_mf_     = nullptr;
@@ -475,17 +473,13 @@ public:
     ze_kernel_handle_t k_qkv_gate_rope_mf_  = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_mf_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_mf_    = nullptr;
-    ze_kernel_handle_t k_attn_dec_s2_mf_    = nullptr;
-    ze_kernel_handle_t k_qsa_sparse_s1_mf_  = nullptr;
-    ze_kernel_handle_t k_qsa_xmx_pre_v2_mf_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s2_mf_ = nullptr, k_qsa_sparse_s1_mf_ = nullptr, k_qsa_xmx_pre_v2_mf_ = nullptr, k_qsa_sparse_verify_xmx_s1_mf_ = nullptr;
     // Asymmetric K = INT8 / V = Manifold4b (qwen4_kv_manifold / qwen4_kv_manifold_decode128), loaded only for --kv-quant k8v4.
     ze_kernel_handle_t k_qkv_gate_rope_asym_  = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_asym_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_asym_  = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_ = nullptr;
-    ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_lut256_ = nullptr;
-    ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_h2_ = nullptr;
-    ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_lut256_ = nullptr, k_qsa_sparse_s1_asym_g12_h2_ = nullptr, k_qsa_xmx_pre_v2_asym_ = nullptr, k_qsa_sparse_verify_xmx_s1_asym_ = nullptr;
     // gqa = 12 single-pass variant (24 subgroups); nullptr with XE_QSA_G12_SINGLE_PASS=0.
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g12_ = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g4_m16_ = nullptr;
@@ -863,9 +857,10 @@ public:
     ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_fast_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_fast_g12_ = nullptr;
-    bool use_fast_qsa_i8_ = true;
-    bool use_g12_sparse_dec_ = true;
-    ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
+    bool use_fast_qsa_i8_ = true, use_g12_sparse_dec_ = true;
+    bool use_shared_kv_verify_ = true, use_3plane_i8_attn_ = true;
+    ze_kernel_handle_t k_qsa_tile8_union_ = nullptr;
+    ze_kernel_handle_t k_qsa_xq_i8_q_digits_ = nullptr, k_qsa_xq_i8_max_ = nullptr, k_qsa_xq_i8_attn_ = nullptr, k_qsa_xq_i8_finalize_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_w_ = nullptr;     // qwen4_moe_reduce_add_shared_inv_w_bf16 (128-GRF, 1 KiB/SG)
@@ -1258,6 +1253,8 @@ public:
     void* d_qsa_union_g_    = nullptr;
     void* d_qsa_union_mask_ = nullptr;
     void* d_qsa_union_cnt_  = nullptr;
+    void *d_xq_q_dig_ = nullptr, *d_xq_q_exp_ = nullptr, *d_xq_stats_ = nullptr, *d_xq_lsum_ = nullptr; // XQ-I8 ph_qsa
+    int xq_max_m_ = 0, xq_max_splits_ = 0;
 
     // MoE scratch
     void* d_router_logits_ = nullptr;
@@ -2168,6 +2165,7 @@ private:
         const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, decode_rows, pos_max, max_g, cfg_.qsa_index());
         return replayable ? q4_qsa_replay_shape(exact, bucket, max_g) : exact;
     }
+    bool launch_qsa_shared_verify(void* q_ptr, void* k_cache, void* v_cache, void* k_scale, void* v_scale, void* k_sink, void* v_sink, void* sel_groups, const int* positions, void* out_ptr, int n, int Hq, int Hkv, int num_splits, float scale);
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr, bool exact_m1 = false);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk,

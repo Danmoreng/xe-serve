@@ -21,6 +21,7 @@
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_moe_slab.hpp"
 #include "xefitq_v4_multigpu_plan.hpp"
+#include "xe_core/xq_int8_attn.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -6215,13 +6216,14 @@ int q4_sparse_verify_xmx_splits(int num_splits) {
     if (const int v = static_cast<int>(env_int("XE_QSA_SP_SPLITS", 0, 1, 64)); v >= 1) {
         return std::min(num_splits, v);
     }
-    // Keep sp_splits constant across M=1..16 so the split-K reduction tree is invariant between
-    // M=1 serial decode and M=2..16 verify (ndiff=0): 32 WGs for M=1..8, 64 WGs for M=9..16.
+    // Cap sp_splits at 16 (32 WGs for M=1..8, 64 WGs for M=9..16); XQ-I8 int64 P'.V accumulation
+    // is invariant across both M=1..16 and split counts.
     return std::min(num_splits, 16);
 }
 
-int q4_sparse_verify_xmx_min_m() {
-    return static_cast<int>(env_int("XE_QSA_SPARSE_XMX_MIN_M", 1, 1, 64));
+int q4_sparse_verify_xmx_min_m_override() {
+    // 0 (unset) = auto via xe2::core::qsa_shared_verify_min_m (1 for XQ-I8 only, 2 for INT4/Manifold/k8v4/BF16).
+    return static_cast<int>(env_int("XE_QSA_SPARSE_XMX_MIN_M", 0, 1, 64));
 }
 
 struct Q4W10bKernels {
@@ -6607,9 +6609,11 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_idx_topk_hist_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_hist");
     k_idx_topk_collect_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_collect");
     k_qsa_sparse_s1_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
+    use_shared_kv_verify_ = attn_xmx_ && !env_flag_on("XE_DISABLE_SHARED_KV_VERIFY") && !env_flag_on("XE_NO_QSA_SPARSE_XMX");
+    use_3plane_i8_attn_   = use_shared_kv_verify_ && !env_flag_on("XE_DISABLE_3PLANE_INT8_ATTN");
     q4_set_sparse_verify_xmx_kernel(
         this,
-        (attn_xmx_ && !env_flag_on("XE_NO_QSA_SPARSE_XMX"))
+        use_shared_kv_verify_
             ? l0_.get_kernel(mod_q4_, "qwen4_qsa_sparse_verify_xmx_s1")
             : nullptr);
     k_qsa_sparse_s1_g12_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_g12");
@@ -6619,6 +6623,12 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     use_fast_qsa_i8_ = !env_flag_on("XE_NO_FAST_QSA_I8");
     use_g12_sparse_dec_ = !env_flag_on("XE_NO_G12_SPARSE_DEC");
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
+    if (kv_sym(Q4KvQuant::Int8) && use_3plane_i8_attn_) {
+        k_qsa_xq_i8_q_digits_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_xq_i8_q_digits");
+        k_qsa_xq_i8_max_      = l0_.get_kernel(mod_q4_, "qwen4_qsa_xq_i8_max");
+        k_qsa_xq_i8_attn_     = l0_.get_kernel(mod_q4_, "qwen4_qsa_xq_i8_attn");
+        k_qsa_xq_i8_finalize_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_xq_i8_finalize");
+    }
     {
         Q4W10bKernels wk;
         wk.k_hc_comb_norm_i8only          = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_i8only_pre_bf16");
@@ -6744,6 +6754,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_attn_dec_s1_i4_    = l0_.get_kernel(mod_kv_i4_128_, "qwen4_attn_gqa_i4_d256");
         k_qsa_sparse_s1_i4_  = l0_.get_kernel(mod_kv_i4_128_, "qwen4_qsa_sparse_attn_stage1_i4");
         k_qsa_xmx_pre_v2_i4_ = l0_.get_kernel(mod_kv_i4_, "qwen4_qsa_xmx_prefill_v2_i4");
+        if (use_shared_kv_verify_) {
+            k_qsa_sparse_verify_xmx_s1_i4_ = l0_.get_kernel(mod_kv_i4_, "qwen4_qsa_sparse_verify_xmx_s1_i4");
+        }
     }
     if (kv_is_manifold()) {
         const std::string bs = q4_kv_manifold_suffix(kv_layout_.k_quant);
@@ -6761,6 +6774,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
                 " requires the ManifoldKV kernels (*_m" + bs + ") missing from the loaded qwen4_kv_manifold pack. "
                 "Rebuild the kernel pack with ./kernels/build_all.sh.");
         }
+        if (use_shared_kv_verify_) {
+            k_qsa_sparse_verify_xmx_s1_mf_ = l0_.get_kernel(mod_kv_mf_, "qwen4_qsa_sparse_verify_xmx_s1_m" + bs);
+        }
         k_attn_dec_s2_mf_    = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_stage2_mf");
         k_ms_qkv_rope_mf_    = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_ms_qkv_gate_rope_store_m" + bs);
         k_ms_attn_s1_mf_     = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_ms_attn_gqa_m" + bs + "_d256_s1");
@@ -6775,8 +6791,14 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_qsa_sparse_s1_asym_g12_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4_g12");
         k_qsa_sparse_s1_asym_g12_lut256_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4_g12_lut256");
         k_qsa_sparse_s1_asym_g12_h2_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4_g12_h2");
-        if (k8v4_xmx_prefill_) {
+        if (k8v4_xmx_prefill_ || use_shared_kv_verify_) {
             mod_kv_mf_ = l0_.load_module(kdir, "qwen4_kv_manifold", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        }
+        if (use_shared_kv_verify_) {
+            k_attn_dec_s2_mf_ = l0_.get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_stage2_mf");
+            k_qsa_sparse_verify_xmx_s1_asym_ = l0_.get_kernel(mod_kv_mf_, "qwen4_qsa_sparse_verify_xmx_s1_ki8_vmf4");
+        }
+        if (k8v4_xmx_prefill_) {
             k_qsa_xmx_pre_v2_asym_ = l0_.try_get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4");
             if (k_qsa_xmx_pre_v2_asym_ == nullptr) {
                 throw std::runtime_error(
@@ -8645,6 +8667,15 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_qsa.add(&d_qsa_union_mask_, n_qsa_tiles * 8 * idx_sel_groups * sizeof(uint8_t));
     if (kv_asym() && (cfg_.num_heads / std::max(1, cfg_.num_kv_heads)) == 12) {
         ph_qsa.add(&d_qsa_union_mask16_, (n_qsa_tiles / 2) * 8192 * sizeof(uint16_t));
+    }
+    if (kv_sym(Q4KvQuant::Int8) && use_3plane_i8_attn_) {
+        xq_max_m_      = std::max(max_decode_batch_, kQ4ExactVerifyRows);
+        xq_max_splits_ = 64;
+        const size_t xq_rh = (size_t)xq_max_m_ * (size_t)cfg_.num_heads;
+        ph_qsa.add(&d_xq_q_dig_, xq_rh * 3u * (size_t)cfg_.head_dim * sizeof(int8_t));
+        ph_qsa.add(&d_xq_q_exp_, xq_rh * sizeof(int32_t));
+        ph_qsa.add(&d_xq_stats_, xq_rh * (size_t)xq_max_splits_ * 4u * sizeof(float));
+        ph_qsa.add(&d_xq_lsum_,  xq_rh * (size_t)xq_max_splits_ * 2u * sizeof(int64_t));
     }
     d_qsa_union_cnt_  = l0_.alloc_device(n_qsa_tiles * sizeof(int), 64);
     // Top-512 level-0 histograms: a dedicated allocation (the phase arena would overwrite it) that is zero between
@@ -12718,6 +12749,11 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             void* q_c   = static_cast<uint16_t*>(d_q_) + (size_t)c0 * Hq * D;
             void* sel_c = static_cast<int*>(d_idx_sel_) + (size_t)c0 * cfg_.idx_sel_groups();
             void* out_c = static_cast<uint16_t*>(d_attn_out_) + (size_t)c0 * Hq * D;
+            if (launch_qsa_shared_verify(
+                    q_c, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, nullptr, lw.v_sink,
+                    sel_c, positions + c0, out_c, n, Hq, Hkv, splits, scale)) {
+                continue;
+            }
             static const bool no_g12_sparse_m8_opt = env_flag_on("XE_NO_QSA_G12_SPARSE_M8_OPT");
             int eff_splits = splits;
             if (gqa == 12 && use_g12_sparse_dec_ && !no_g12_sparse_m8_opt &&
@@ -13319,31 +13355,14 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                                positions_sparse, attn_sparse, sparse_m, Hq, Hkv, scale, sp1, hb);
                 }
             }
-        } else {
+        } else if (!launch_qsa_shared_verify(
+                       d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink,
+                       d_idx_sel_, positions, d_attn_out_, M, Hq, Hkv, num_splits, scale)) {
             const bool bf16_kv_s1 = !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
             const bool bf16_g12_s1 = bf16_kv_s1 && gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr;
-            const bool bf16_default_s1 = bf16_kv_s1 && !bf16_g12_s1;
-            ze_kernel_handle_t k_sparse_verify_xmx =
-                bf16_default_s1 ? q4_get_sparse_verify_xmx_kernel(this) : nullptr;
-            const bool use_sparse_verify_xmx =
-                k_sparse_verify_xmx != nullptr && k_qsa_tile8_union_ != nullptr &&
-                d_qsa_union_g_ != nullptr && d_qsa_union_mask_ != nullptr && d_qsa_union_cnt_ != nullptr &&
-                M >= q4_sparse_verify_xmx_min_m();
-            const uint32_t n_tiles_q = (uint32_t)((M + 7) / 8);
-            int sp_splits = use_sparse_verify_xmx
-                                ? q4_sparse_verify_xmx_splits(num_splits)
-                                : std::min(num_splits, 64);
-            if (use_sparse_verify_xmx) {
-                l0_.launch(k_qsa_tile8_union_, n_tiles_q, 1, 1, 256, 1, 1,
-                           d_idx_sel_, positions, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, M);
-                for (int hb = 0; hb < gqa; hb += 8) {
-                    l0_.launch(k_sparse_verify_xmx, n_tiles_q, (uint32_t)Hkv, (uint32_t)sp_splits, 256, 1, 1,
-                               d_q_, lw.k_cache, lw.v_cache,
-                               d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, positions,
-                               d_mid_o_, d_mid_ml_, M, Hq, Hkv, sp_splits, scale, hb);
-                }
-            } else if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
-                       k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
+            const int sp_splits = std::min(num_splits, 64);
+            if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
+                k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
                 l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M,
                            192u, 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, positions,
@@ -13391,6 +13410,126 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     }
 
     launch_qsa_output(lw, out, M, Hq * D, true, exact_m1);
+}
+
+bool Qwen4Engine::launch_qsa_shared_verify(
+    void* q_ptr, void* k_cache, void* v_cache,
+    void* k_scale, void* v_scale, void* k_sink, void* v_sink,
+    void* sel_groups, const int* positions, void* out_ptr,
+    int n, int Hq, int Hkv, int num_splits, float scale
+) {
+    if (k_qsa_tile8_union_ == nullptr ||
+        d_qsa_union_g_ == nullptr || d_qsa_union_mask_ == nullptr || d_qsa_union_cnt_ == nullptr) {
+        return false;
+    }
+    const xe2::core::QsaSharedVerifyFormat fmt =
+        kv_sym(Q4KvQuant::Int8) ? xe2::core::QsaSharedVerifyFormat::Int8Xq
+      : kv_asym()               ? xe2::core::QsaSharedVerifyFormat::K8V4
+      : kv_is_manifold()        ? xe2::core::QsaSharedVerifyFormat::Manifold
+      : kv_sym(Q4KvQuant::Int4) ? xe2::core::QsaSharedVerifyFormat::Int4
+                                : xe2::core::QsaSharedVerifyFormat::Bf16;
+    const xe2::core::QsaSharedVerifyGate gate{
+        use_shared_kv_verify_,
+        use_3plane_i8_attn_,
+        q4_sparse_verify_xmx_min_m_override(),
+    };
+    if (!xe2::core::qsa_shared_verify_allows(fmt, n, max_batch_, gate)) return false;
+    const int gqa = Hq / Hkv;
+    const uint32_t n_tiles_q = (uint32_t)((n + 7) / 8);
+    const int sp_splits = q4_sparse_verify_xmx_splits(num_splits);
+    if (sp_splits < 1) return false;
+
+    if (fmt == xe2::core::QsaSharedVerifyFormat::Int8Xq) {
+        if (k_qsa_xq_i8_q_digits_ == nullptr || k_qsa_xq_i8_max_ == nullptr ||
+            k_qsa_xq_i8_attn_ == nullptr || k_qsa_xq_i8_finalize_ == nullptr ||
+            d_xq_q_dig_ == nullptr || d_xq_q_exp_ == nullptr ||
+            d_xq_stats_ == nullptr || d_xq_lsum_ == nullptr ||
+            n > xq_max_m_ || sp_splits > xq_max_splits_ ||
+            mid_slots_ < (size_t)n * (size_t)Hq * (size_t)sp_splits * 2u) {
+            return false;
+        }
+        l0_.launch(k_qsa_tile8_union_, n_tiles_q, 1, 1, 256, 1, 1,
+                   sel_groups, positions, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, n);
+        l0_.launch(k_qsa_xq_i8_q_digits_, (uint32_t)Hq, (uint32_t)n, 1, 16, 1, 1,
+                   q_ptr, d_xq_q_dig_, d_xq_q_exp_, Hq);
+        for (int hb = 0; hb < gqa; hb += 8) {
+            l0_.launch(k_qsa_xq_i8_max_, n_tiles_q, (uint32_t)Hkv, (uint32_t)sp_splits, 512, 1, 1,
+                       d_xq_q_dig_, d_xq_q_exp_, k_cache, k_scale, v_scale,
+                       d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, positions,
+                       d_xq_stats_, n, Hq, Hkv, sp_splits, scale, hb);
+        }
+        for (int hb = 0; hb < gqa; hb += 8) {
+            l0_.launch(k_qsa_xq_i8_attn_, n_tiles_q, (uint32_t)Hkv, (uint32_t)sp_splits, 512, 1, 1,
+                       d_xq_q_dig_, d_xq_q_exp_, k_cache, v_cache, k_scale, v_scale,
+                       d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, positions,
+                       d_xq_stats_, d_mid_o_, d_xq_lsum_, n, Hq, Hkv, sp_splits, scale, hb);
+        }
+        l0_.launch(k_qsa_xq_i8_finalize_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                   d_mid_o_, d_xq_lsum_, d_xq_stats_, out_ptr, Hq, sp_splits);
+        return true;
+    }
+
+    if (mid_slots_ < (size_t)n * (size_t)Hq * (size_t)sp_splits) return false;
+
+    if (kv_asym()) {
+        if (k_qsa_sparse_verify_xmx_s1_asym_ == nullptr || k_attn_dec_s2_mf_ == nullptr) return false;
+        l0_.launch(k_qsa_tile8_union_, n_tiles_q, 1, 1, 256, 1, 1,
+                   sel_groups, positions, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, n);
+        for (int hb = 0; hb < gqa; hb += 8) {
+            l0_.launch(k_qsa_sparse_verify_xmx_s1_asym_, n_tiles_q, (uint32_t)Hkv, (uint32_t)sp_splits, 256, 1, 1,
+                       q_ptr, k_cache, v_cache, k_scale, v_scale, v_sink,
+                       d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, positions,
+                       d_mid_o_, d_mid_ml_, n, Hq, Hkv, sp_splits, scale, hb);
+        }
+        l0_.launch(k_attn_dec_s2_mf_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                   d_mid_o_, d_mid_ml_, out_ptr, Hq, cfg_.head_dim, sp_splits);
+        return true;
+    }
+
+    if (kv_is_manifold()) {
+        if (k_qsa_sparse_verify_xmx_s1_mf_ == nullptr || k_attn_dec_s2_mf_ == nullptr) return false;
+        l0_.launch(k_qsa_tile8_union_, n_tiles_q, 1, 1, 256, 1, 1,
+                   sel_groups, positions, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, n);
+        for (int hb = 0; hb < gqa; hb += 8) {
+            l0_.launch(k_qsa_sparse_verify_xmx_s1_mf_, n_tiles_q, (uint32_t)Hkv, (uint32_t)sp_splits, 256, 1, 1,
+                       q_ptr, k_cache, v_cache, k_scale, v_scale, k_sink, v_sink,
+                       d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, positions,
+                       d_mid_o_, d_mid_ml_, n, Hq, Hkv, sp_splits, scale, hb);
+        }
+        l0_.launch(k_attn_dec_s2_mf_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                   d_mid_o_, d_mid_ml_, out_ptr, Hq, cfg_.head_dim, sp_splits);
+        return true;
+    }
+
+    if (kv_sym(Q4KvQuant::Int4)) {
+        if (k_qsa_sparse_verify_xmx_s1_i4_ == nullptr) return false;
+        l0_.launch(k_qsa_tile8_union_, n_tiles_q, 1, 1, 256, 1, 1,
+                   sel_groups, positions, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, n);
+        for (int hb = 0; hb < gqa; hb += 8) {
+            l0_.launch(k_qsa_sparse_verify_xmx_s1_i4_, n_tiles_q, (uint32_t)Hkv, (uint32_t)sp_splits, 256, 1, 1,
+                       q_ptr, k_cache, v_cache, k_scale, v_scale,
+                       d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, positions,
+                       d_mid_o_, d_mid_ml_, n, Hq, Hkv, sp_splits, scale, hb);
+        }
+        l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                   d_mid_o_, d_mid_ml_, out_ptr, Hq, cfg_.head_dim, sp_splits);
+        return true;
+    }
+
+    // BF16 KV (both gqa=8 and gqa=12 via head_base passes).
+    ze_kernel_handle_t k_bf16 = q4_get_sparse_verify_xmx_kernel(this);
+    if (k_bf16 == nullptr) return false;
+    l0_.launch(k_qsa_tile8_union_, n_tiles_q, 1, 1, 256, 1, 1,
+               sel_groups, positions, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, n);
+    for (int hb = 0; hb < gqa; hb += 8) {
+        l0_.launch(k_bf16, n_tiles_q, (uint32_t)Hkv, (uint32_t)sp_splits, 256, 1, 1,
+                   q_ptr, k_cache, v_cache,
+                   d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, positions,
+                   d_mid_o_, d_mid_ml_, n, Hq, Hkv, sp_splits, scale, hb);
+    }
+    l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+               d_mid_o_, d_mid_ml_, out_ptr, Hq, cfg_.head_dim, sp_splits);
+    return true;
 }
 
 void Qwen4Engine::launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1) {
@@ -22343,51 +22482,56 @@ void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slo
                            iq_m, sl.mtp_idx_k_pool, pos_m, d_idx_scores_, score_stride);
             }
             launch_qsa_topk512(d_idx_scores_, pos_m, d_idx_sel_, n, score_stride);
-            const int sp_splits = std::min(num_splits, 64);
-            if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
-                k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
-                l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
-                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
-                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-            } else if (kv_sym(Q4KvQuant::Int8) && use_fast_qsa_i8_ && k_qsa_sparse_s1_i8_fast_ != nullptr &&
-                       gqa >= 8 && gqa <= 16) {
-                l0_.launch(k_qsa_sparse_s1_i8_fast_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n,
-                           (uint32_t)(gqa * 16), 1, 1,
-                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
-                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-            } else if (!kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8) &&
-                       gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
-                l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
-                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
-                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-            } else {
-                for (int hb = 0; hb < gqa; hb += 8) {
-                    if (kv_is_manifold()) {
-                        l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                   q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
-                                   sl.mtp_k_sink, sl.mtp_v_sink, d_idx_sel_, pos_m,
-                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                    } else if (kv_sym(Q4KvQuant::Int4)) {
-                        l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                   q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
-                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                    } else if (kv_sym(Q4KvQuant::Int8)) {
-                        l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                   q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
-                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                    } else {
-                        l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                   q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
-                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+            if (!launch_qsa_shared_verify(
+                    q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                    sl.mtp_k_sink, sl.mtp_v_sink, d_idx_sel_, static_cast<const int*>(pos_m),
+                    ao_m, n, Hq, Hkv, num_splits, scale)) {
+                const int sp_splits = std::min(num_splits, 64);
+                if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
+                    k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
+                    l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
+                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                } else if (kv_sym(Q4KvQuant::Int8) && use_fast_qsa_i8_ && k_qsa_sparse_s1_i8_fast_ != nullptr &&
+                           gqa >= 8 && gqa <= 16) {
+                    l0_.launch(k_qsa_sparse_s1_i8_fast_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n,
+                               (uint32_t)(gqa * 16), 1, 1,
+                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                } else if (!kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8) &&
+                           gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
+                    l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
+                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                } else {
+                    for (int hb = 0; hb < gqa; hb += 8) {
+                        if (kv_is_manifold()) {
+                            l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                       q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                                       sl.mtp_k_sink, sl.mtp_v_sink, d_idx_sel_, pos_m,
+                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                        } else if (kv_sym(Q4KvQuant::Int4)) {
+                            l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                       q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                        } else if (kv_sym(Q4KvQuant::Int8)) {
+                            l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                       q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                        } else {
+                            l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                       q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
+                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                        }
                     }
                 }
-            }
-            if (kv_is_manifold() && k_attn_dec_s2_mf_ != nullptr) {
-                l0_.launch(k_attn_dec_s2_mf_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
-                           d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
-            } else {
-                l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
-                           d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
+                if (kv_is_manifold() && k_attn_dec_s2_mf_ != nullptr) {
+                    l0_.launch(k_attn_dec_s2_mf_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                               d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
+                } else {
+                    l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                               d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
+                }
             }
         }
     }
@@ -25775,50 +25919,57 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                        iq_m, sl.idx_k_pool[state_l], pos_m, d_idx_scores_, score_stride);
                         }
                         launch_qsa_topk512(d_idx_scores_, pos_m, d_idx_sel_, n, score_stride);
-                        int sp_splits = std::min(num_splits, 64);
-                        if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
-                            k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
-                            l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
-                                       q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
-                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-                        } else if (kv_sym(Q4KvQuant::Int8) && use_fast_qsa_i8_ && k_qsa_sparse_s1_i8_fast_ != nullptr &&
-                                   gqa >= 8 && gqa <= 16) {
-                            l0_.launch(k_qsa_sparse_s1_i8_fast_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n,
-                                       (uint32_t)(gqa * 16), 1, 1,
-                                       q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
-                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-                        } else if (!kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8) &&
-                                   gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
-                            l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
-                                       q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
-                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
-                        } else {
-                            for (int hb = 0; hb < gqa; hb += 8) {
-                                if (kv_is_manifold()) {
-                                    l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], sl.k_sink[state_l], sl.v_sink[state_l], d_idx_sel_, pos_m,
-                                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                                } else if (kv_sym(Q4KvQuant::Int4)) {
-                                    l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
-                                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                                } else if (kv_sym(Q4KvQuant::Int8)) {
-                                    l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
-                                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                                } else {
-                                    l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
-                                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                        if (!launch_qsa_shared_verify(
+                                q_m, sl.k_cache[state_l], sl.v_cache[state_l],
+                                sl.k_scale[state_l], sl.v_scale[state_l],
+                                sl.k_sink[state_l], sl.v_sink[state_l],
+                                d_idx_sel_, static_cast<const int*>(pos_m),
+                                ao_m, n, Hq, Hkv, num_splits, scale)) {
+                            int sp_splits = std::min(num_splits, 64);
+                            if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
+                                k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
+                                l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
+                                           q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                            } else if (kv_sym(Q4KvQuant::Int8) && use_fast_qsa_i8_ && k_qsa_sparse_s1_i8_fast_ != nullptr &&
+                                       gqa >= 8 && gqa <= 16) {
+                                l0_.launch(k_qsa_sparse_s1_i8_fast_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n,
+                                           (uint32_t)(gqa * 16), 1, 1,
+                                           q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                            } else if (!kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8) &&
+                                       gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
+                                l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
+                                           q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
+                                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                            } else {
+                                for (int hb = 0; hb < gqa; hb += 8) {
+                                    if (kv_is_manifold()) {
+                                        l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                                   q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], sl.k_sink[state_l], sl.v_sink[state_l], d_idx_sel_, pos_m,
+                                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                                    } else if (kv_sym(Q4KvQuant::Int4)) {
+                                        l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                                   q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                                    } else if (kv_sym(Q4KvQuant::Int8)) {
+                                        l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                                   q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                                    } else {
+                                        l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                                   q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
+                                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                                    }
                                 }
                             }
-                        }
-                        if (kv_is_manifold() && k_attn_dec_s2_mf_ != nullptr) {
-                            l0_.launch(k_attn_dec_s2_mf_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
-                                       d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
-                        } else {
-                            l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
-                                       d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
+                            if (kv_is_manifold() && k_attn_dec_s2_mf_ != nullptr) {
+                                l0_.launch(k_attn_dec_s2_mf_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                                           d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
+                            } else {
+                                l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                                           d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
+                            }
                         }
                     }
                     m += n;

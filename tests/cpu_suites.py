@@ -57,6 +57,7 @@ def py(name, kind="py", args=()):
 
 SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
+    cpp("test_3plane_int8_attn_cpu"),
     cpp("test_addons"),
     cpp("test_auto_profile_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_bandwidth_drafting_cpu"),

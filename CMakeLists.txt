@@ -379,6 +379,7 @@ foreach(turbo_test test_agentic_turbo_cpu test_agentic_turbo_loop_cpu)
     endif()
 endforeach()
 foreach(q4_cpu_test
+    test_3plane_int8_attn_cpu
     test_bandwidth_drafting_cpu
     test_dspine_b16_cpu
     test_certified_lm_head_cpu
@@ -495,4 +496,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_zero_wait_l0_gpu.cpp")
     target_include_directories(bench_zero_wait_l0_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
     target_compile_options(bench_zero_wait_l0_gpu PRIVATE -O2 -Wall -Wextra -Werror)
     target_link_libraries(bench_zero_wait_l0_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_qsa_3plane_verify_gpu.cpp")
+    add_executable(bench_qsa_3plane_verify_gpu EXCLUDE_FROM_ALL
+        tests/bench_qsa_3plane_verify_gpu.cpp
+        src/l0_runtime.cpp
+    )
+    target_include_directories(bench_qsa_3plane_verify_gpu PRIVATE src)
+    target_compile_options(bench_qsa_3plane_verify_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(bench_qsa_3plane_verify_gpu PRIVATE ze_loader Threads::Threads)
 endif()
