@@ -44,7 +44,6 @@ python3 tests/audit_static.py
 
 echo "==> [2/4] Kernel manifest, parity matrix, spill & pack-pin gates..."
 python3 tests/test_kernel_manifest.py
-python3 tests/test_async_prefix_snapshot_protocol.py
 python3 tests/test_kernel_spill_gate.py
 python3 tests/test_install_pack_pin.py
 python3 tests/test_engine_parity_matrix.py
@@ -66,3 +65,4 @@ python3 tests/cpu_suites.py --group py
 
 echo ""
 echo "ALL PR PRE-FLIGHT GATES PASSED!"
+

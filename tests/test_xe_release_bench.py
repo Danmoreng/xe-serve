@@ -1290,6 +1290,42 @@ def test_dense_batch_families_s5a_and_s7() -> None:
         assert len(serves) == 1 and "--kv-quant int4" in serves[0] and "--dflash df_dir" in serves[0]
 
 
+def test_muse_glimmer_dflash_concurrent_s5b_sweep() -> None:
+    # Muse Glimmer + --dflash WITHOUT --pp exercises the S5b concurrent speculative-decode
+    # C-sweep (the harness for adaptive-K / joint admission). The stub reports 30.3 GiB VRAM
+    # (>= 20), so the sweep is C=1,4,8,12,16 and every level serves ok. Asserts the sweep
+    # receipt shape and that each level's serve carries the int4 kv-quant + dflash flags.
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, mtp_layers=0, model_type="muse_glimmer")
+        out = Path(td) / "muse_s5b.json"
+        assert _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "standard",
+                          "--tp", "2", "--devices", "0,1", "--dflash", "df_dir", "--dflash-k", "4",
+                          "--out", str(out)],
+                         {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"}) == 0
+        sc = json.loads(out.read_text())["scenarios"]["S5b_serve_dflash_concurrent"]
+        assert sc["status"] == "ok"
+        assert sc["concurrency_levels"] == [1, 4, 8, 12, 16]
+        assert sc["served_levels"] == [1, 4, 8, 12, 16]
+        assert set(sc["sweep"].keys()) == {"1", "4", "8", "12", "16"}
+        # Every level served ok with a positive aggregate throughput.
+        for c in ("1", "4", "8", "12", "16"):
+            lvl = sc["sweep"][c]
+            assert lvl["status"] == "ok", (c, lvl)
+            assert lvl["aggregate_tps"] > 0, (c, lvl)
+        # Headline mirrors the top served level into the legacy fields.
+        assert sc["aggregate_tps"] == sc["sweep"]["16"]["aggregate_tps"]
+        # Every dflash serve carries the int4 kv-quant default + the dflash drafter. (The S7
+        # lineage-prefix-cache serve is also a dflash serve at --max-concurrent 1, so we do
+        # not pin an exact serve count; C=4/8/12/16 are sweep-only and prove the sweep ran.)
+        serves = [ln for ln in argv_log.read_text().splitlines() if ln.startswith("serve ")]
+        dflash_serves = [ln for ln in serves if "--dflash df_dir" in ln]
+        assert dflash_serves, "expected dflash serves"
+        assert all("--kv-quant int4" in ln and "--dflash-k 4" in ln for ln in dflash_serves)
+        conc = {ln.split("--max-concurrent ")[1].split(" ")[0] for ln in dflash_serves}
+        # C=4/8/12/16 only ever come from the S5b sweep (S7 lineage is C=1 only).
+        assert {"4", "8", "12", "16"} <= conc, conc
+
+
 if __name__ == "__main__":
     test_parse_cli_metrics()
     test_estimate_qwen4_vram_capacity_b70()
@@ -1331,4 +1367,5 @@ if __name__ == "__main__":
     test_live_serve_large_moe_issue201()
     test_drafter_skip_paths_issues_171_172()
     test_dense_batch_families_s5a_and_s7()
+    test_muse_glimmer_dflash_concurrent_s5b_sweep()
     print("test_xe_release_bench: ALL PASSED")

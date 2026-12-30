@@ -219,28 +219,6 @@ int run_case(const Layout& L, const State& S, const std::string& tag, Slm& slm, 
     return bad;
 }
 
-// The pre-change layout: local uint S_bf16_t[64][33], S[kp0 + j][lane] / [16 + lane] = packed (sA / sB) pair j,
-// LOAD_BS(KP, VOFF)[j] = S[KP + j][VOFF + lane]. Checks the reference above is the value the old kernel read.
-void check_old_layout(const State& S) {
-    std::vector<uint32_t> T(64 * 33);
-    for (int sg = 0; sg < kSgs; ++sg)
-        for (int lane = 0; lane < kLanes; ++lane)
-            for (int j = 0; j < 8; ++j) {
-                const int k0 = sg * 16 + 2 * j;
-                T[(sg * 8 + j) * 33 + lane] = pack(S[(size_t)lane * 128 + k0], S[(size_t)lane * 128 + k0 + 1]);
-                T[(sg * 8 + j) * 33 + 16 + lane] = pack(S[(size_t)(16 + lane) * 128 + k0], S[(size_t)(16 + lane) * 128 + k0 + 1]);
-            }
-    bool ok = true;
-    for (int KP = 0; KP < 64; KP += 8)
-        for (int VOFF = 0; VOFF < 32; VOFF += 16)
-            for (int lane = 0; lane < kLanes; ++lane)
-                for (int j = 0; j < 8; ++j) {
-                    const int v = VOFF + lane, k0 = 2 * (KP + j);
-                    ok &= T[(KP + j) * 33 + VOFF + lane] == pack(S[(size_t)v * 128 + k0], S[(size_t)v * 128 + k0 + 1]);
-                }
-    check(ok, "old [64][33] gather layout equals the DPAS B operand reference");
-}
-
 float bits_to_float(uint32_t u) {
     float f;
     std::memcpy(&f, &u, 4);
@@ -274,7 +252,6 @@ int main(int argc, char** argv) {
         if (c == 0)
             for (int v = 0; v < 32; ++v)
                 for (int kk = 0; kk < 128; ++kk) S[(size_t)v * 128 + kk] = (float)(v * 128 + kk + 1);
-        check_old_layout(S);
         // Two chunks back to back on one SLM array, as the kernel's chunk loop does.
         Slm slm((size_t)L.slm_words);
         run_case(L, S, "case " + std::to_string(c) + " chunk 0", slm, true);

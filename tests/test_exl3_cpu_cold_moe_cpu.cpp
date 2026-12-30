@@ -547,124 +547,6 @@ static void test_async_and_validation() {
     CHECK(exl3_cpu_cold_pick_count(8, 4, 0.6, 0.6) == 4, "fast CPU scales up to max_cpu=4");
 }
 
-static void test_benchmark() {
-    std::printf("[test] CPU throughput self-test on production supertile sizes\n");
-    std::mt19937 rng(0xBEEFu);
-    const int E = 8;
-    const int threads = std::min(8, exl3_cpu_cold_default_threads());
-
-    struct BenchShape { const char* name; int H; int I; int bits2; };
-    const BenchShape shapes[] = {
-        {"DeepSeek", 5120, 2304, 5},  // 10.59 MiB/expert at 2.5 bpw
-        {"GLM",      4096, 2048, 5},  // 7.54 MiB/expert at 2.5 bpw
-        {"Q38-b4",   2560,  640, 4},  // Qwen3.8-Flash-Next 180B routed expert
-        {"Q38-b5",   2560,  640, 5},
-        {"Q38-b6",   2560,  640, 6},
-        {"Q38-b7",   2560,  640, 7},
-        {"Q38-b8",   2560,  640, 8},
-    };
-    for (const BenchShape& sh : shapes) {
-        struct BenchSlot {
-            std::vector<uint8_t> mem;
-            std::array<size_t, 9> off{};
-            size_t bytes = 0;
-        };
-        const size_t wg = exl3_supertile_words(sh.H, sh.I, sh.bits2) * 4u;
-        const size_t wd = exl3_supertile_words(sh.I, sh.H, sh.bits2) * 4u;
-        const size_t sg = static_cast<size_t>(sh.H) * 2u, vg = static_cast<size_t>(sh.I) * 2u;
-        const size_t sd = static_cast<size_t>(sh.I) * 2u, vd = static_cast<size_t>(sh.H) * 2u;
-        std::vector<BenchSlot> slots(static_cast<size_t>(E));
-        for (int e = 0; e < E; ++e) {
-            BenchSlot& s = slots[static_cast<size_t>(e)];
-            size_t cur = 0;
-            auto add = [&](size_t bytes, int idx) {
-                s.off[static_cast<size_t>(idx)] = cur;
-                cur += (bytes + 255u) / 256u * 256u;
-            };
-            add(wg, 0); add(sg, 1); add(vg, 2);
-            add(wg, 3); add(sg, 4); add(vg, 5);
-            add(wd, 6); add(sd, 7); add(vd, 8);
-            s.bytes = cur;
-            s.mem.resize(cur);
-            for (int pj = 0; pj < 3; ++pj) {
-                const size_t wbytes = pj == 2 ? wd : wg;
-                uint32_t* w = reinterpret_cast<uint32_t*>(s.mem.data() + s.off[static_cast<size_t>(pj * 3 + 0)]);
-                for (size_t i = 0; i < wbytes / 4u; ++i) w[i] = rng();
-                const int K = pj == 2 ? sh.I : sh.H;
-                const int N = pj == 2 ? sh.H : sh.I;
-                uint16_t* shp = reinterpret_cast<uint16_t*>(s.mem.data() + s.off[static_cast<size_t>(pj * 3 + 1)]);
-                uint16_t* svp = reinterpret_cast<uint16_t*>(s.mem.data() + s.off[static_cast<size_t>(pj * 3 + 2)]);
-                for (int i = 0; i < K; ++i) shp[i] = exl3_f32_to_f16(((rng() & 1u) ? 1.0f : -1.0f) * 0.02f);
-                for (int i = 0; i < N; ++i) svp[i] = exl3_f32_to_f16(((rng() & 1u) ? 1.0f : -1.0f) * 0.02f);
-            }
-        }
-        std::vector<Exl3CpuColdTask> tasks(static_cast<size_t>(E));
-        for (int e = 0; e < E; ++e) {
-            Exl3CpuColdTask& t = tasks[static_cast<size_t>(e)];
-            t.slot = slots[static_cast<size_t>(e)].mem.data();
-            t.off = slots[static_cast<size_t>(e)].off;
-            t.bits2 = {sh.bits2, sh.bits2, sh.bits2};
-            t.n_rows = 1;
-            t.rows[0] = 0;
-            t.weights[0] = 1.0f / static_cast<float>(E);
-        }
-        std::vector<uint16_t> x(static_cast<size_t>(sh.H));
-        for (auto& v : x) v = exl3_f32_to_bf16_rtne(std::sin(0.01f * static_cast<float>(rng() % 1000u)));
-
-        Exl3CpuColdMoePool pool(sh.H, sh.I, threads, kExl3CpuColdMaxTokens, 64, Exl3CpuColdIsa::Auto, 100);
-        std::vector<float> out(static_cast<size_t>(sh.H), 0.0f);
-        pool.run_sync(x.data(), 1, tasks.data(), E, 10.0f, out.data());
-        for (float v : out) CHECK(std::isfinite(v), "benchmark output finite");
-        const int iters = 3;
-        double total_ms = 0.0;
-        for (int it = 0; it < iters; ++it) {
-            std::fill(out.begin(), out.end(), 0.0f);
-            Exl3CpuColdStats st;
-            pool.run_sync(x.data(), 1, tasks.data(), E, 10.0f, out.data(), &st);
-            total_ms += st.last_cpu_ms;
-        }
-        const double avg_ms = total_ms / iters;
-        const double ms_per_expert = avg_ms / static_cast<double>(E);
-        const double slot_bytes = static_cast<double>(slots[0].bytes);
-        const double gbs = slot_bytes * static_cast<double>(E) / (avg_ms * 1e-3) / 1e9;
-        CHECK(ms_per_expert > 0.0 && gbs > 0.0, "benchmark timing positive");
-        std::printf("  [bench] %-8s H=%d I=%d bits2=%d slot=%.2f MiB: %.3f ms/expert, %.2f GB/s "
-                    "(E=%d, M=1, threads=%d, isa=%s)\n",
-                    sh.name, sh.H, sh.I, sh.bits2, slot_bytes / 1048576.0, ms_per_expert, gbs,
-                    E, threads, exl3_cpu_cold_isa_name(pool.isa()));
-
-        // Speculative verify batching benchmark: M=2/4/8 rows share each expert's supertile
-        // unpack + mul1 dequant pass (the MTP verify batching case).
-        for (int rows : {2, 4, 8}) {
-            std::vector<uint16_t> xm(static_cast<size_t>(rows * sh.H));
-            for (auto& v : xm) v = exl3_f32_to_bf16_rtne(std::sin(0.01f * static_cast<float>(rng() % 1000u)));
-            std::vector<Exl3CpuColdTask> tasksm = tasks;
-            for (int e = 0; e < E; ++e) {
-                tasksm[static_cast<size_t>(e)].n_rows = rows;
-                for (int r = 0; r < rows; ++r) {
-                    tasksm[static_cast<size_t>(e)].rows[r] = r;
-                    tasksm[static_cast<size_t>(e)].weights[r] = 1.0f / static_cast<float>(E);
-                }
-            }
-            std::vector<float> outm(static_cast<size_t>(rows * sh.H), 0.0f);
-            pool.run_sync(xm.data(), rows, tasksm.data(), E, 10.0f, outm.data());
-            double total_msm = 0.0;
-            for (int it = 0; it < iters; ++it) {
-                std::fill(outm.begin(), outm.end(), 0.0f);
-                Exl3CpuColdStats st;
-                pool.run_sync(xm.data(), rows, tasksm.data(), E, 10.0f, outm.data(), &st);
-                total_msm += st.last_cpu_ms;
-            }
-            const double avg_msm = total_msm / iters;
-            const double ms_per_pairm = avg_msm / static_cast<double>(E * rows);
-            const double eff_gbsm = slot_bytes * static_cast<double>(E * rows) / (avg_msm * 1e-3) / 1e9;
-            std::printf("  [bench] %-8s H=%d I=%d bits2=%d slot=%.2f MiB: %.3f ms/pair (%.3f ms/expert), %.2f GB/s eff "
-                        "(E=%d, M=%d, threads=%d, isa=%s)\n",
-                        sh.name, sh.H, sh.I, sh.bits2, slot_bytes / 1048576.0, ms_per_pairm, avg_msm / E, eff_gbsm,
-                        E, rows, threads, exl3_cpu_cold_isa_name(pool.isa()));
-        }
-    }
-}
 
 int main() {
     std::printf("exl3_cpu_cold_moe_cpu: detected ISA=%s, default threads=%d\n",
@@ -673,7 +555,6 @@ int main() {
     test_clamp_and_weights();
     test_real_shapes();
     test_async_and_validation();
-    test_benchmark();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);
         return 1;

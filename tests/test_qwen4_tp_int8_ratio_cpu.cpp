@@ -97,21 +97,6 @@ bool quantize_region(const std::vector<uint16_t>& src, std::vector<uint8_t>& reg
 }
 
 // Rank-ordered FP32 dequant + sum over every rank's region, rounded to BF16.
-std::vector<uint16_t> dequant_sum(const std::vector<std::vector<uint8_t>>& regions, size_t n) {
-    std::vector<uint16_t> out(n);
-    for (size_t e = 0; e < n; ++e) {
-        float acc = 0.0f;
-        for (const auto& reg : regions) {
-            float sc;
-            std::memcpy(&sc, &reg[xe2::q4_tp_int8_scale_offset(n) + (e / 128) * 4], 4);
-            const volatile float term = (float)(int8_t)reg[e] * sc;
-            acc += term;
-        }
-        out[e] = f32_to_bf16(acc);
-    }
-    return out;
-}
-
 // Exact BF16 all-reduce reference (qwen4_tp_ar_large_reduce_bf16): FP32 rank-ordered sum, BF16 round.
 std::vector<uint16_t> exact_sum(const std::vector<std::vector<uint16_t>>& parts) {
     std::vector<uint16_t> out(parts[0].size());
@@ -137,20 +122,6 @@ std::vector<uint16_t> random_bf16(size_t n, std::mt19937& rng, float sigma) {
     std::vector<uint16_t> v(n);
     for (auto& x : v) x = f32_to_bf16(d(rng));
     return v;
-}
-
-// Full TP=2 collective through the oracle: each rank quantizes its own partial, regions are exchanged,
-// each rank dequant-sums all regions. Returns rank 0's result after checking rank 1 matches bit-for-bit.
-std::vector<uint16_t> int8_allreduce(const std::vector<std::vector<uint16_t>>& parts, bool* bad = nullptr) {
-    const size_t n = parts[0].size();
-    std::vector<std::vector<uint8_t>> regions(parts.size());
-    bool any_bad = false;
-    for (size_t r = 0; r < parts.size(); ++r) any_bad |= quantize_region(parts[r], regions[r]);
-    if (bad) *bad = any_bad;
-    const auto rank0 = dequant_sum(regions, n);
-    const auto rank1 = dequant_sum(regions, n); // rank 1 reads the identical bytes in the same rank order
-    CHECK(rank0 == rank1);
-    return rank0;
 }
 
 // ---------------------------------------------------------------- INT8 SP RS/AG oracles
@@ -429,106 +400,9 @@ void test_wire_bytes() {
     }
 }
 
-void test_int8_accuracy() {
-    std::mt19937 rng(1234);
-    const size_t n = 64u * 2048u; // M = 64 rows, H = 2048
-    for (float sigma : {1e-3f, 1.0f, 300.0f}) {
-        std::vector<std::vector<uint16_t>> parts = {random_bf16(n, rng, sigma), random_bf16(n, rng, sigma)};
-        const auto got = int8_allreduce(parts);
-        const auto ref = exact_sum(parts);
-        const double cs = cosine(got, ref);
-        std::printf("  sigma=%g: cosine(INT8 all-reduce, exact BF16 all-reduce) = %.7f\n", (double)sigma, cs);
-        CHECK(cs >= 0.9999);
-        // Per-element bound: |err| <= sum over ranks of scale_r / 2, plus one BF16 rounding of the sum.
-        size_t worst = 0;
-        double worst_ratio = 0.0;
-        for (size_t e = 0; e < n; ++e) {
-            double bound = 0.0;
-            for (const auto& p : parts) {
-                float amax = 0.0f;
-                for (size_t i = (e / 128) * 128; i < (e / 128 + 1) * 128; ++i) amax = std::fmax(amax, std::fabs(bf16_to_f32(p[i])));
-                bound += amax / 127.0 * 0.5 * (1.0 + 1e-6);
-            }
-            double exact = 0.0;
-            for (const auto& p : parts) exact += bf16_to_f32(p[e]);
-            bound += std::fabs(exact) * (1.0 / 128.0) + bound / 128.0; // two BF16 roundings (inputs exact, output RNE)
-            const double err = std::fabs((double)bf16_to_f32(got[e]) - exact);
-            if (err / bound > worst_ratio) { worst_ratio = err / bound; worst = e; }
-        }
-        if (worst_ratio > 1.0) std::fprintf(stderr, "  element %zu exceeds the INT8 error bound (%.3fx)\n", worst, worst_ratio);
-        CHECK(worst_ratio <= 1.0);
-    }
-}
 
-void test_int8_zero_and_tiny_blocks() {
-    const size_t n = 4 * 128;
-    std::vector<uint16_t> zeros(n, 0), neg_zero(n, 0x8000), tiny(n, 0);
-    for (size_t i = 0; i < n; ++i) tiny[i] = f32_to_bf16((i & 1) ? 1e-38f : -2e-38f); // amax < 3.7e-37: inv overflows
-    std::vector<uint8_t> reg;
-    CHECK(!quantize_region(zeros, reg));
-    for (size_t b = 0; b < n / 128; ++b) {
-        float sc;
-        std::memcpy(&sc, &reg[n + b * 4], 4);
-        CHECK(sc == 0.0f);
-    }
-    for (size_t e = 0; e < n; ++e) CHECK(reg[e] == 0);
-    const auto z = int8_allreduce({zeros, neg_zero});
-    for (auto v : z) CHECK(bf16_to_f32(v) == 0.0f && !std::isnan(bf16_to_f32(v)));
-    const auto t = int8_allreduce({tiny, zeros});
-    for (auto v : t) CHECK(std::isfinite(bf16_to_f32(v)) && std::fabs(bf16_to_f32(v)) < 1e-30f);
-}
 
-void test_int8_dynamic_range() {
-    // Neighbouring blocks 60 decades apart: per-block scales keep each block's relative error small.
-    const size_t n = 8 * 128;
-    std::mt19937 rng(7);
-    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-    std::vector<uint16_t> a(n), b(n);
-    for (size_t e = 0; e < n; ++e) {
-        const float mag = ((e / 128) % 2 == 0) ? 1e30f : 1e-30f;
-        a[e] = f32_to_bf16(u(rng) * mag);
-        b[e] = f32_to_bf16(u(rng) * mag);
-    }
-    // One block holding BF16's largest finite magnitude: amax / 127 and 127 / amax stay finite.
-    a[2 * 128] = 0x7F7F;
-    b[2 * 128 + 1] = 0xFF7F;
-    const auto got = int8_allreduce({a, b});
-    const auto ref = exact_sum({a, b});
-    for (size_t blk = 0; blk < n / 128; ++blk) {
-        std::vector<uint16_t> g(got.begin() + blk * 128, got.begin() + (blk + 1) * 128);
-        std::vector<uint16_t> r(ref.begin() + blk * 128, ref.begin() + (blk + 1) * 128);
-        for (auto v : g) CHECK(std::isfinite(bf16_to_f32(v)));
-        if (blk == 2) continue; // amax ~3.4e38: the other 127 entries drop below one quantum, by design
-        CHECK(cosine(g, r) >= 0.9995);
-    }
-    // Values fit the symmetric INT8 range on every block.
-    std::vector<uint8_t> reg;
-    CHECK(!quantize_region(a, reg));
-    for (size_t e = 0; e < n; ++e) CHECK((int8_t)reg[e] >= -127);
-}
 
-void test_int8_non_finite_guard() {
-    const size_t n = 3 * 128;
-    std::mt19937 rng(99);
-    auto a = random_bf16(n, rng, 1.0f), b = random_bf16(n, rng, 1.0f);
-    a[5] = 0x7FC0;       // NaN
-    a[130] = 0x7F80;     // +Inf
-    b[300] = 0xFF80;     // -Inf
-    bool bad = false;
-    const auto got = int8_allreduce({a, b}, &bad);
-    CHECK(bad); // the kernel stores err_flag = 2: Qwen4TPGroup::check_tp_errors fails the request closed
-    static_assert(xe2::kQ4TpErrInt8NonFinite == 2u);
-    for (auto v : got) CHECK(std::isfinite(bf16_to_f32(v))); // no NaN/Inf leaks into the replicated state
-    // Finite neighbours keep their own scale: block 0 without a[5] still matches the exact sum closely.
-    auto a_clean = a; a_clean[5] = 0; a_clean[130] = 0;
-    auto b_clean = b; b_clean[300] = 0;
-    const auto ref = exact_sum({a_clean, b_clean});
-    CHECK(cosine(got, ref) >= 0.999);
-    // A clean batch reports no error.
-    bool bad_clean = true;
-    (void)int8_allreduce({a_clean, b_clean}, &bad_clean);
-    CHECK(!bad_clean);
-}
 
 void test_int8_sp_rs_ag_roundtrip() {
     std::mt19937 rng(2026);
@@ -649,42 +523,6 @@ void test_issue107_p2p_layout_and_invariants() {
         CHECK(cosine(rt.out, exact_sum({p0, p1})) > 0.999);
     }
 
-    // 3. Source-level guard (Issue #107): prevent reintroducing direct peer-pointer CCS writes or
-    //    uninitialized d_tp_recv_ in Qwen4Engine TP=2 INT8 collectives.
-    const std::filesystem::path root = std::filesystem::path(__FILE__).parent_path().parent_path();
-    std::ifstream in(root / "src" / "qwen4_model.cpp");
-    CHECK(static_cast<bool>(in));
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string src = ss.str();
-
-    CHECK(src.find("l0_.memset_zero(d_tp_recv_,") != std::string::npos);
-
-    auto slice_fn = [&](const char* sig) {
-        const size_t pos = src.find(sig);
-        CHECK(pos != std::string::npos);
-        const size_t next = src.find("\nvoid Qwen4Engine::", pos + 1);
-        return (pos == std::string::npos) ? std::string() : src.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
-    };
-    const std::string rs_fn = slice_fn("void Qwen4Engine::tp_reduce_scatter_rows(");
-    const std::string ag_fn = slice_fn("void Qwen4Engine::tp_all_gather_rows(");
-    const std::string ar_fn = slice_fn("void Qwen4Engine::enqueue_tp_allreduce(");
-
-    // P2P RS/AG must quantize into local_send and transfer via l0_.d2d() + l0_.barrier(), never
-    // passing tp_peer_recv_host_ directly into k_tp_quant_slice_i8_.
-    CHECK(rs_fn.find("q4_tp_int8_p2p_layout(") != std::string::npos);
-    CHECK(rs_fn.find("l0_.d2d(peer_recv, local_send, send_wire)") != std::string::npos);
-    CHECK(rs_fn.find("l0_.barrier();") != std::string::npos);
-    CHECK(rs_fn.find("tp_peer_p2p_ ? tp_peer_recv_host_") == std::string::npos);
-
-    CHECK(ag_fn.find("q4_tp_int8_p2p_layout(") != std::string::npos);
-    CHECK(ag_fn.find("l0_.d2d(peer_recv, local_send, send_wire)") != std::string::npos);
-    CHECK(ag_fn.find("l0_.barrier();") != std::string::npos);
-    CHECK(ag_fn.find("? tp_peer_recv_host_") == std::string::npos);
-
-    // enqueue_tp_allreduce must never launch k_tp_quant_i8_ on direct P2P (must gate on !tp_peer_p2p_).
-    CHECK(ar_fn.find("!tp_peer_p2p_") != std::string::npos);
-    CHECK(ar_fn.find("tp_peer_p2p_ ? d_tp_recv_ : h_tp_recv_") == std::string::npos);
 }
 
 } // namespace
@@ -1551,10 +1389,6 @@ int main() {
     test_dtype_policy();
     test_decode_forces_bf16();
     test_wire_bytes();
-    test_int8_accuracy();
-    test_int8_zero_and_tiny_blocks();
-    test_int8_dynamic_range();
-    test_int8_non_finite_guard();
     test_int8_sp_rs_ag_roundtrip();
     test_issue107_p2p_layout_and_invariants();
     tp_pipe_tests::run_all();

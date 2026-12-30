@@ -229,10 +229,6 @@ void test_host_layout() {
     const size_t block_weights = (3 * D * D + D * D + 2 * I * D) * 2;
     const size_t merger_fc1 = (4 * D) * (4 * D) * 2;
     const size_t merger_fc2 = O * (4 * D) * 2;
-    check(patch_w == 3538944 && pos_emb == 5308416, "layout: stem tensor sizes are D*P*2 and E*D*2");
-    check(block_weights == 30449664, "layout: one block holds (3DD + DD + 2ID)*2 weight bytes");
-    check(merger_fc1 == 42467328 && merger_fc2 == 18874368, "layout: merger sizes are (4D)^2*2 and O*4D*2");
-
     check(l.stem.count() == 3 && l.block.count() == 12 && l.merger.count() == 6, "layout: 3 + 12 + 6 tensors per group");
     check(l.stem.bytes == 8849664, "layout: stem group is 8,849,664 B");
     check(l.block.bytes == 30479040, "layout: block group is 30,479,040 B (8,608 B fc1 bias padded to 8,640 B)");

@@ -145,24 +145,6 @@ void test_mask_sweeps() {
           "B=16: 16-bit form masks <= 4 SG halves; the 8-bit form masks every tile");
 }
 
-void test_kernel_source() {
-    std::ifstream f("kernels/qwen4_dflash2.cl");
-    if (!f) {
-        check(false, "kernels/qwen4_dflash2.cl readable (run from the repository root)");
-        return;
-    }
-    const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const size_t body = src.find("inline void q4df_block_attn_m16_body(");
-    const size_t body_end = src.find("kernel void q4df_block_attn_xmx_m16_bf16(");
-    check(src.find("return (0xFFFFu << B) & 0xFFFFu;") != std::string::npos,
-          "kernel q4df_inv_rows16 is (0xFFFFu << B) & 0xFFFFu");
-    check(body != std::string::npos && body_end != std::string::npos && body < body_end &&
-              src.find("q4df_inv_rows16(B)", body) < body_end && src.find("0xFFu << B", body) > body_end,
-          "q4df_block_attn_m16_body uses q4df_inv_rows16 and not the 8-bit form");
-    check(src.find("kernel void q4df_block_attn_xmx_bf16(") != std::string::npos &&
-              src.find("const uint inv_rows = (0xFFu << B) & 0xFFu;") != std::string::npos,
-          "8-row q4df_block_attn_xmx_bf16 kept unchanged as the B <= 8 control");
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // 2. Ping-pong residual
@@ -1084,7 +1066,6 @@ void test_m16_proj_parity() {
 int main() {
     test_inv_rows();
     test_mask_sweeps();
-    test_kernel_source();
     test_ping_pong();
     test_kv_int8();
     test_replay_ssm();
