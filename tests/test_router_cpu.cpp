@@ -497,6 +497,11 @@ void test_catalog_validation_and_rewrites() {
     assert(profile_worker_plan_equal(*cat.find("m_a"), *cat_meta.find("m_a")));
 
     // 2. Fail-closed invalid catalogs & strict worker arg validation.
+#if !defined(XE_SERVE_REALTIME)
+    assert(!validate_worker_args({"--minicpm-realtime"}, err));
+    assert(!validate_worker_args({"--minicpm-voice", "voice"}, err));
+    assert(!validate_worker_args({"--minicpm-asr", "nano", "--minicpm-vad", "vad"}, err));
+#endif
     assert(!parse_router_catalog_json(R"({"unknown_top": 1, "profiles": [{"id":"a","model":"/m"}]})", cat, err));
     assert(!parse_router_catalog_json(R"({"profiles": [{"id":"a","model":"/m"},{"id":"a","model":"/m2"}]})", cat, err));
     assert(!parse_router_catalog_json(R"({"profiles": [{"id":"a","alias_of":"missing"}]})", cat, err));

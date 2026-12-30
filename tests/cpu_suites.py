@@ -306,6 +306,8 @@ SUITES = [
     cpp("test_launcher_catalog_cpu"),
     cpp("test_launcher_server_cpu", srcs=["src/launcher_server.cpp"], flags=PTHREAD),
     cpp("test_router_cpu", srcs=["src/router_server.cpp"], flags=PTHREAD),
+    cpp("test_router_realtime_cpu", srcs=["src/router_server.cpp"],
+        flags=PTHREAD + (["-DXE_SERVE_REALTIME=1"] if sys.platform == "linux" else [])),
     cpp("test_nemotron_h_dflash_cpu"),
     cpp("test_nemotron_h_cli_cpu"),
     cpp("test_nemotron_h_prefix_cache_cpu"),
