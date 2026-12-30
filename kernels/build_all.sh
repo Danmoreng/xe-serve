@@ -388,7 +388,7 @@ TARGETS = [
     # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
     ("minicpmo55_ops", "minicpmo55_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     21, True, None),
+     34, True, None),
     ("minicpmo55_ops_decode128", "minicpmo55_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMINICPMO55_DECODE128_ONLY",
      14, True, None),

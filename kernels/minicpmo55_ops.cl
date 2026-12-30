@@ -1311,4 +1311,6 @@ kernel void mcpo_sdpa_bf16_d64(
     out[qbase + (ulong)(lid + 48)] = mcpo_f2bf(o3 * inv);
 }
 
+#include "minicpmo55_voice.h"
+
 #endif // !MINICPMO55_DECODE128_ONLY
