@@ -101,17 +101,27 @@ enable `load_talker` and set `voice_file` to the prepared voice. The engine
 loads it into its existing Level Zero runtime and counts its allocations in
 `vram_bytes()`. A session owns exclusive use of the engine. Append a unique ID
 and at least one of RGB888, 16,000 normalized mono samples or ordinary text.
+A session accepts 16,384 unique units including those before a reset. Start
+a new session at that bound. The deduplication set does not grow indefinitely.
 A text-only append does not fabricate microphone frames. A listen decision
 may produce an empty answer. Continue sending units at the microphone cadence.
 
 The implementation reserves the complete unit before advancing streaming
 encoders. A full context starts a fresh system prefix and reports
-`context_reset`. Previous history is lost. At the Talker limit the turn
+`context_reset`. The language history is lost. The independent microphone
+timeline continues through rollover, including Whisper positions and mel
+normalization. A nonzero `aborted_turn` identifies a previous open turn to
+retire before processing the new result. Epoch and input counters are
+preserved. At the Talker limit the turn
 finishes with `turn_limit`. Interrupts are idempotent and take effect on a
 closed unit boundary. A failed device operation requires a fresh session.
 No partial GDN rollback or mid-token audio cancellation is attempted.
 The text sampler reads full FP32 logits for the untruncated EOS draw and
-uses a separate 512-token repetition window. Native RNG streams are
+uses a separate 512-token repetition window. A turn EOS contributes one
+hidden row. Only a chunk terminator may follow it. An unexpected extra
+draw is replaced by chunk EOS before it can enter KV, captions, speech or
+repetition history. This adds an explicit guard to the reference loop.
+Native RNG streams are
 deterministic for a given seed and build. They do not reproduce PyTorch RNG.
 
 ```sh
@@ -119,6 +129,11 @@ cmake --build build --target check_minicpmo55_session_gpu
 scripts/xe-exec --gpu-lock 0 --timeout 150 -- build/check_minicpmo55_session_gpu \
     "$MODEL" "$BASE" kernels voice.safetensors question.raw answer.f32
 ```
+
+Use `--stream-edges` in place of the output path to exercise the 384-row
+context and a multi-turn, 32-block replay. The first question should end
+before second four, with a response that spans more than one unit. This
+mode checks interruption, rollover, Whisper reset and a seeded restart.
 
 Provide a synthetic mono 16 kHz signed 16-bit little-endian fixture asking
 about a camera image. The test generates a red circle, checks a caption-only

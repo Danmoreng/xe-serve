@@ -29,6 +29,9 @@ class MiniCPMO55Voice {
     MiniCPMO55Voice(const MiniCPMO55Voice&) = delete;
     MiniCPMO55Voice& operator=(const MiniCPMO55Voice&) = delete;
 
+    // Cheap file/format check before uploading the backbone. The complete
+    // tensor inventory and shapes are revalidated on the actual load.
+    static void check_header(const std::string& path);
     void reset();
     // Return only the newly committed waveform, in mono sample order.
     // A turn boundary is a protocol event independent of the sample count.

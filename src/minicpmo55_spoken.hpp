@@ -8,9 +8,18 @@
 #include <cmath>
 #include <limits>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 namespace xe2::mcpo_live {
+
+// Validate the device result *before* inserting any -infinity masks.
+// The generic sampler also supports already-masked CPU test distributions.
+inline void check_raw_logits(std::span<const float> logits) {
+    if (logits.empty()) throw std::runtime_error("MiniCPM-o: missing device logits");
+    if (!std::all_of(logits.begin(), logits.end(), [](float f) { return std::isfinite(f); }))
+        throw std::runtime_error("MiniCPM-o: non-finite device logits");
+}
 
 // cap_duplex.py and utils.StreamDecoder.decode at 360ce87c. The decision
 // logits never pass through this sampler. draw() supplies a uniform on [0,1).
@@ -126,7 +135,10 @@ struct SpokenChunk {
 // Backend may be the native engine or a scripted CPU trace. Every token is
 // consumed exactly once, including turn_eos. Neither terminator owns a hidden row.
 template <class Backend, class Next>
-SpokenChunk spoken_track(Backend& engine, MiniCPMO55NoFcController& controller, Next&& next) {
+SpokenChunk spoken_track(Backend& engine, MiniCPMO55NoFcController& controller, Next&& next,
+                         std::vector<int>* history = nullptr) {
+    const int steps = controller.config().max_spoken_steps;
+    if (steps < 2) throw std::invalid_argument("MiniCPM-o: no space for decision and terminator");
     const auto& t = controller.tokens();
     auto [listen, speak] = engine.read_last_listen_speak_logits();
     SpokenChunk chunk;
@@ -137,9 +149,12 @@ SpokenChunk spoken_track(Backend& engine, MiniCPMO55NoFcController& controller, 
     }
     engine.step_token(t.speak);
     std::vector<uint16_t> row;
-    const int steps = controller.config().max_spoken_steps;
     for (int j = 1; j < steps; ++j) {
         int id = j == steps - 1 ? t.chunk_eos : next();
+        // Keep the sampled chunk terminator where possible. After turn_eos
+        // reject all further content, even if a damaged distribution would
+        // have started another slot. A discarded draw owns no KV/history.
+        if (chunk.end && id != t.chunk_eos && id != t.chunk_tts_eos) id = t.chunk_eos;
         bool done = false;
         controller.on_spoken_token(id, done, chunk.end);
         if (done) {
@@ -148,6 +163,10 @@ SpokenChunk spoken_track(Backend& engine, MiniCPMO55NoFcController& controller, 
         }
         if (!controller.is_speech_eligible(id)) throw std::runtime_error("MiniCPM-o: invalid spoken control");
         engine.step_token(id);
+        if (history && id < t.endoftext) {
+            if (history->size() >= 512) history->erase(history->begin(), history->end() - 511);
+            history->push_back(id);
+        }
         if (controller.config().generate_audio) {
             engine.read_final_hidden_bf16(row);
             if (row.size() != 2048) throw std::runtime_error("MiniCPM-o: missing speech conditioning row");

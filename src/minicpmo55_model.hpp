@@ -93,6 +93,9 @@ public:
     MiniCPMO55Voice* voice() noexcept { return voice_.get(); }
 
     void reset_state();
+    // Discard the language context and output turn while the microphone
+    // encoder continues its independent 30-second rolling timeline.
+    void rollover_conversation();
 
     using PrefillChunkCallback = std::function<bool(int done_tokens, int total_tokens)>;
 

@@ -5,7 +5,9 @@
 #include "minicpmo55_model.hpp"
 #include "minicpmo55_voice.hpp"
 #include "tokenizer.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 
@@ -26,28 +28,121 @@ void card(MiniCPMO55Input& in) {
             }
         }
 }
+// Deliberately small context exercises rollover while the microphone keeps
+// its own 30-second state. The seeded restart checks the Talker and voice too.
+void stream_edges(MiniCPMO55Engine& engine, const Tokenizer& tok, std::ifstream& input) {
+    std::vector<std::vector<float>> question;
+    for (int i = 0; i < 8; i++) {
+        std::vector<int16_t> pcm(16000);
+        input.read(reinterpret_cast<char*>(pcm.data()), 32000);
+        if (!i) require(input.gcount() > 0, "empty fixture");
+        auto& dst = question.emplace_back();
+        for (auto sample : pcm) dst.push_back(sample / 32768.f);
+    }
+    MiniCPMO55SessionOptions cfg;
+    cfg.seed = 123456;
+    cfg.force_listen_count = 3;
+    std::vector<float> first;
+    std::string first_text;
+    for (int pass = 0; pass < 2; pass++) {
+        MiniCPMO55Session session(engine, tok, cfg);
+        MiniCPMO55Input in;
+        card(in);
+        bool open = false, interrupted = false, after = false;
+        uint64_t turn = 0, epoch = 1;
+        int rolls = 0, aborts = 0;
+        for (int i = 0; i < (pass ? 4 : 32); ++i) {
+            in.id = std::to_string(i);
+            in.audio = question[i % 8];
+            auto out = session.append(in);
+            require(out.unit == uint64_t(i + 1) && out.epoch == epoch, "counter continuity");
+            require(out.aborted_turn == ((open && out.context_reset) ? turn : 0), "unreported open turn");
+            rolls += out.context_reset;
+            aborts += out.aborted_turn != 0;
+            const auto& mel = engine.audio()->rolling_mel();
+            require(mel.mic_block_count() == i + 1, "microphone reset at context limit");
+            require(mel.whisper_cached_pos() == engine.audio()->cached_whisper_positions(), "encoder cursor");
+            if (i >= 5) require(mel.norm_dynamic(), "lost mel normalization");
+            if (i == 29) require(mel.whisper_cached_pos() == 50, "Whisper reset at block 30");
+            if (i == 3) {
+                require(out.decision.speak && !out.turn_end && !out.pcm.empty(),
+                        "fixture must elicit speech in unit four");
+                if (pass)
+                    require(first == out.pcm && first_text == out.text, "seeded restart diverged");
+                else {
+                    first = out.pcm;
+                    first_text = out.text;
+                }
+            }
+            if (interrupted && !out.pcm.empty()) after = true;
+            turn = out.turn;
+            open = out.decision.speak && !out.turn_end;
+            if (!pass && i >= 4 && !interrupted && open && !out.pcm.empty()) {
+                const auto ack = session.interrupt(epoch);
+                require(ack.new_epoch == epoch + 1 && ack.last_committed_input_id == in.id,
+                        "interrupt lost input");
+                require(!engine.talker()->cursor(), "stale interrupted Talker");
+                require(session.interrupt(epoch).recovery == "already_retired", "duplicate interruption");
+                open = false;
+                interrupted = true;
+                ++epoch;
+            }
+        }
+        session.close();
+        require(!engine.audio()->rolling_mel().mic_block_count() && !engine.talker()->cursor() &&
+                    !engine.kv_pos(),
+                "stream residue");
+        if (!pass) {
+            require(rolls && aborts && interrupted && after,
+                    "missing rollover, interruption or resumed audio");
+            std::cerr << "PASS 32 blocks, rolls=" << rolls << " aborted=" << aborts
+                      << " interrupt, resume and Whisper reset\n";
+        } else
+            std::cerr << "PASS deterministic speech after close\n";
+    }
+    MiniCPMO55Voice::Batch last;
+    last.emit_codes = {314};
+    last.is_final = true;
+    std::vector<float> prior;
+    for (int i = 0; i < 2; ++i) {
+        auto rendered = engine.voice()->render({&last, 1});
+        require(rendered.size() == 960 &&
+                    std::all_of(rendered.begin(), rendered.end(), [](float f) { return std::isfinite(f); }),
+                "voice not reset");
+        if (i) require(prior == rendered, "voice replay changed across reset");
+        prior = std::move(rendered);
+        engine.reset_state();
+    }
+}
 } // namespace
 
 // Optional offline probe. Input is a synthetic spoken question about the
 // camera in mono LE s16 at 16 kHz. Rendered audio is mono LE f32 at 24 kHz.
 int main(int argc, char** argv) try {
     using namespace std::chrono;
+    const bool edges = argc == 7 && std::string(argv[6]) == "--stream-edges";
     if (argc != 7)
-        throw std::invalid_argument("model base kernels voice.safetensors question.raw answer.f32");
+        throw std::invalid_argument(
+            "model base kernels voice.safetensors question.raw {answer.f32|--stream-edges}");
     MiniCPMO55LoadOptions load;
     load.model_dir = argv[1];
     load.base_metadata_dir = argv[2];
     load.kernel_dir = argv[3];
-    load.max_seq = 32768;
+    load.max_seq = edges ? 384 : 32768;
     load.voice_file = argv[4];
     load.prefill_chunk = 192;
     load.load_vision = load.load_audio = load.load_talker = true;
     std::ifstream input(argv[5], std::ios::binary);
-    std::ofstream output(argv[6], std::ios::binary);
-    require(input && output, "missing input or output");
+    std::ofstream output;
+    if (!edges) output.open(argv[6], std::ios::binary);
+    require(input && (edges || output), "missing input or output");
     Tokenizer tok;
     require(tok.load(argv[2]), "missing tokenizer");
     MiniCPMO55Engine engine(load);
+    if (edges) {
+        stream_edges(engine, tok, input);
+        return 0;
+    }
 
     MiniCPMO55SessionOptions cfg;
     cfg.seed = 123456;

@@ -5,6 +5,7 @@
 
 #include "minicpmo55_duplex.hpp"
 #include <cstdint>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,11 +34,17 @@ struct MiniCPMO55Input {
 
 struct MiniCPMO55Output {
     std::string input_id;
+    // turn is the last allocated turn number, including while listening.
+    // Zero until first speech. Check speak to identify an active speech unit.
     uint64_t epoch = 0, unit = 0, turn = 0;
     MiniCPMO55LsDecision decision;
     std::string text;
     std::vector<float> pcm;
     bool turn_end = false, turn_limit = false, context_reset = false;
+    // On automatic context rollover, abandon this earlier open turn before
+    // handling the current unit. Zero means no turn was interrupted. The
+    // epoch stays live, and turn_end refers only to the current decision.
+    uint64_t aborted_turn = 0;
     int image_rows = 0, audio_rows = 0, kv = 0;
 };
 
@@ -47,6 +54,8 @@ struct MiniCPMO55Output {
 class MiniCPMO55Session {
   public:
     using Ack = MiniCPMO55NoFcController::InterruptAck;
+    // IDs remain unique across context rolls and explicit resets.
+    static constexpr std::size_t max_inputs = 16384;
     MiniCPMO55Session(MiniCPMO55Engine& engine, const Tokenizer& tok,
                       const MiniCPMO55SessionOptions& options);
     ~MiniCPMO55Session();

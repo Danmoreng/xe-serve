@@ -276,6 +276,7 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     manifest_ = validate_minicpmo55_manifest(cfg_, raw_map, opts.model_dir, base_meta);
     if (!opts.voice_file.empty() && (!opts.load_talker || !manifest_.has_tts))
         throw std::invalid_argument("MiniCPM-o: native voice requires Talker weights");
+    if (!opts.voice_file.empty()) MiniCPMO55Voice::check_header(opts.voice_file);
 
     l0_.allow_kernel_spills_ = opts.allow_spills;
 
@@ -539,6 +540,11 @@ MiniCPMO55Engine::~MiniCPMO55Engine() {
 }
 
 void MiniCPMO55Engine::reset_state() {
+    if (audio_) audio_->reset_stream();
+    rollover_conversation();
+}
+
+void MiniCPMO55Engine::rollover_conversation() {
     canvas_.reset();
     for (auto& lw : layers_) {
         if (!lw.is_full_attn) {
@@ -550,8 +556,8 @@ void MiniCPMO55Engine::reset_state() {
                             static_cast<size_t>(cfg_.gdn_head_dim) * sizeof(float));
         }
     }
-    if (audio_) audio_->reset_stream();
     if (talker_) talker_->reset_session();
+    if (voice_) voice_->reset();
     l0_.sync();
 }
 

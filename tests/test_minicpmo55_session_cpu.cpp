@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "minicpmo55_spoken.hpp"
+#include "minicpmo55_session_plan.hpp"
 #include <cassert>
 #include <limits>
 
@@ -111,8 +112,137 @@ void tracks() {
     auto caption = mcpo_live::spoken_track(e, silent, [] { return 1; });
     assert(caption.caption.size() == 18 && caption.speech.empty() && caption.hidden.empty());
 }
+void boundaries() {
+    // A turn terminal is the last eligible speech row. A subsequent
+    // unexpected text/control draw cannot advance KV or repetition history.
+    for (int extra : {97, t.turn_eos, t.unit_end, t.ai_spoken_slot_start, t.chunk_eos, t.chunk_tts_eos}) {
+        Controller c(t, {});
+        Trace e;
+        Ids draws{33, t.turn_eos, extra}, history(512, 32);
+        size_t i = 0;
+        auto out = mcpo_live::spoken_track(e, c, [&] { return draws.at(i++); }, &history);
+        int end = extra == t.chunk_tts_eos ? t.chunk_tts_eos : t.chunk_eos;
+        assert(e.consumed == Ids({t.speak, 33, t.turn_eos, end, t.ai_spoken_slot_end, t.unit_end}));
+        assert(out.end && !c.open_turn() && out.hidden.size() == 4096);
+        assert(out.caption == Ids({33}) && out.speech == Ids({33, t.turn_eos}));
+        assert(history.size() == 512 && history[510] == 32 && history[511] == 33);
+    }
+    Controller::Config bad;
+    bad.max_spoken_steps = 1;
+    Controller c(t, bad);
+    Trace e;
+    try {
+        mcpo_live::spoken_track(e, c, [] { return 0; });
+        assert(false);
+    } catch (const std::invalid_argument&) {
+    }
+    assert(e.consumed.empty() && !c.open_turn());
+    for (float f : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                    -std::numeric_limits<float>::infinity()}) {
+        float logits[] = {0.f, f, 1.f};
+        try {
+            mcpo_live::check_raw_logits(logits);
+            assert(false);
+        } catch (const std::runtime_error&) {
+        }
+    }
+    try {
+        mcpo_live::check_raw_logits({});
+        assert(false);
+    } catch (const std::runtime_error&) {
+    }
+    assert(!mcpo_live::must_finish(90, 18, 20));
+    assert(mcpo_live::must_finish(89, 18, 20));
+    assert(mcpo_live::must_finish(45, 18, 20));
+    try {
+        mcpo_live::must_finish(44, 18, 20);
+        assert(false);
+    } catch (const std::length_error&) {
+    }
+}
+
+void layout() {
+    Controller::Config opt;
+    opt.force_listen_count = 2;
+    Controller c(t, opt);
+    MiniCPMO55Config cfg;
+    std::unordered_set<std::string> seen;
+    MiniCPMO55Input in;
+    in.id = "u";
+    Ids text{18};
+    auto plan = [&](int kv, int n, bool camera = true) {
+        return mcpo_live::plan_unit(in, text, seen, c, cfg, camera, 10, kv, n);
+    };
+    auto reject = [&](bool camera = true) {
+        try {
+            plan(10, 512, camera);
+            assert(false);
+        } catch (const std::invalid_argument&) {
+        }
+    };
+    auto first = plan(10, 35);
+    assert(first.ids == Ids({t.unit_start, 18, t.ai_spoken_slot_start}) && !first.rollover);
+    assert(plan(11, 35).rollover);
+    try {
+        plan(10, 34);
+        assert(false);
+    } catch (const std::length_error&) {
+    }
+    assert(c.decide(0, 7).forced_listen);
+    assert(!mcpo_live::rollover_turn(c));
+    assert(c.decide(0, 7).forced_listen);
+    assert(c.decide(0, 7).speak);
+    c.commit_unit("prev");
+    assert(mcpo_live::rollover_turn(c) == 1);
+    assert(!c.open_turn() && c.epoch() == 1 && c.unit_index() == 1 && c.turn_id() == 1);
+    assert(c.snapshot().last_committed_input_id == "prev");
+    seen.insert(in.id);
+    reject();
+    seen.clear();
+    text.clear();
+    reject();
+    in.audio.resize(15999);
+    reject();
+    in.audio.resize(16000);
+    in.audio.back() = std::numeric_limits<float>::quiet_NaN();
+    reject();
+    in.audio.back() = 1.01f;
+    reject();
+    in.audio.back() = 0.f;
+    auto mic = plan(10, 512);
+    assert(mic.aud_start == 2 && mic.img_start == 0 && mic.audio_rows == 10);
+    for (int step : {0, -1, 51}) {
+        cfg.audio.pool_step = step;
+        reject();
+    }
+    cfg.audio.pool_step = 4;
+    assert(plan(10, 512).audio_rows == 12);
+    cfg.audio.pool_step = 5;
+    in.width = 512;
+    in.height = 384;
+    reject();
+    in.rgb.resize(in.width * in.height * 3);
+    reject(false);
+    text = {12, 13};
+    auto all = plan(10, 512);
+    assert(all.img_start == 3 && all.grid.num_vision_rows() == 63 && all.aud_start == 69);
+    Ids ids{t.unit_start, t.user_video_slot_start, t.image_start};
+    ids.insert(ids.end(), 63, t.unk_image_placeholder);
+    ids.insert(ids.end(), {t.image_end, t.user_video_slot_end, t.user_audio_slot_start});
+    ids.insert(ids.end(), 10, t.audio_placeholder);
+    ids.insert(ids.end(), {t.user_audio_slot_end, 12, 13, t.ai_spoken_slot_start});
+    assert(all.ids == ids);
+    for (size_t i = 0; i < MiniCPMO55Session::max_inputs; ++i) seen.insert(std::to_string(i));
+    try {
+        plan(10, 512);
+        assert(false);
+    } catch (const std::length_error&) {
+    }
+}
 } // namespace
 int main() {
     sampler();
     tracks();
+    boundaries();
+    layout();
 }
