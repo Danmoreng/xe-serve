@@ -247,21 +247,27 @@ struct Conversation {
         const bool ok = call.starts_with(key) && value(msg, "session_id", id) == id &&
                         session->submit(session_id, call.substr(key.size()), kind, content);
         if (!extended) {
-            if (!ok) throw ProtocolError{"invalid_request", "Stale, duplicate or invalid tool result"};
+            if (!ok) return {{"{\"type\":\"response.warning\",\"code\":\"rejected_tool_result\"}"}};
             return {};
         }
         return {{"{\"type\":\"xe.tool_result.ack\",\"tool_call_id\":" + json_escape(call) +
                  ",\"accepted\":" + (ok ? "true" : "false") + "}"}};
     }
 
-    void fc_events(Reply& events, const MiniCPMO55Output& result, const string& meta) {
+    void fc_events(Reply& events, const MiniCPMO55Output& result, const string& meta, bool typed) {
         string tools = "[";
         for (const auto& key : result.results) {
             if (tools.size() > 1) tools += ",";
             tools += "{\"tool_call_id\":" + json_escape(public_id(key)) + "}";
         }
+        string standalone = typed ? "[{\"event_id\":" + json_escape(result.input_id) + "}]" : "[]";
+        string reset;
+        if (result.context_reset) {
+            reset = ",\"context_reset\":true";
+            if (result.aborted_turn) reset += ",\"aborted_turn\":" + to_string(result.aborted_turn);
+        }
         events.push_back({"{\"type\":\"response.unit.started\",\"tool_events\":" + tools +
-                          "],\"standalone_events\":[]" + meta + "}"});
+                          "],\"standalone_events\":" + standalone + reset + meta + "}"});
         if (result.context_reset) {
             turn_text.clear();
             if (extended) events.push_back({"{\"type\":\"xe.context_reset\"" + meta + "}"});
@@ -278,16 +284,22 @@ struct Conversation {
             turn_text += result.text;
             if (turn_text.size() > 131072) throw std::length_error("MiniCPM-o: FC turn too long");
         }
-        const char* reason = !result.decision.speak ? "listen"
-                             : result.turn_end      ? "turn_eos"
-                             : result.pad           ? "tts_pad"
-                                                    : "slot_eos";
+        const char* reason = result.muted_close       ? "muted_close"
+                             : result.turn_limit      ? "turn_limit"
+                             : !result.decision.speak ? "listen"
+                             : result.turn_end        ? "turn_eos"
+                             : result.pad             ? "tts_pad"
+                                                      : "slot_eos";
         string full;
         if (result.turn_end && !result.muted_close) full = ",\"full_text\":" + json_escape(turn_text);
         if (result.turn_end || !result.decision.speak) turn_text.clear();
-        events.push_back(
-            {"{\"type\":\"response.spoken.end\",\"reason\":" + json_escape(reason) + full + meta + "}",
-             epoch});
+        // Keep the slot boundary in the FIFO even for an in-flight unit
+        // retired by barge-in. Never replay a stale caption in full_text.
+        const string boundary = "{\"type\":\"response.spoken.end\",\"reason\":" + json_escape(reason);
+        if (full.empty())
+            events.push_back({boundary + meta + "}"});
+        else
+            events.push_back({boundary + full + meta + "}", epoch, boundary + meta + "}"});
         // Only validated calls leave the model owner. They survive speech
         // interruption, never include generated XML, and are not executed here.
         for (const auto& call : result.calls)
@@ -325,7 +337,7 @@ struct Conversation {
                    ",\"unit_index\":" + to_string(result.unit - (fc ? 1 : 0));
         if (extended) meta += ",\"turn_id\":" + to_string(turn) + ",\"epoch\":" + to_string(epoch);
         if (fc) {
-            fc_events(events, result, meta);
+            fc_events(events, result, meta, !in.text.empty());
         } else {
             if (extended && result.context_reset)
                 events.push_back({"{\"type\":\"xe.context_reset\"" + meta + "}"});
@@ -350,9 +362,9 @@ struct Conversation {
             auto elapsed =
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
             string committed = fc ? "response.unit.committed" : "xe.unit.committed";
-            events.push_back({"{\"type\":" + json_escape(committed) + meta +
-                              ",\"speak\":" + (result.decision.speak ? "true" : "false") +
-                              ",\"turn_end\":" + (result.turn_end ? "true" : "false") +
+            events.push_back({"{\"type\":" + json_escape(committed) + meta + ",\"speak\":" +
+                              (result.decision.speak && !result.muted_close ? "true" : "false") +
+                              ",\"turn_end\":" + (result.turn_end && !result.muted_close ? "true" : "false") +
                               ",\"audio_rows\":" + to_string(result.audio_rows) +
                               ",\"image_rows\":" + to_string(result.image_rows) +
                               ",\"kv\":" + to_string(result.kv) + ",\"ms\":" + to_string(elapsed) + "}"});

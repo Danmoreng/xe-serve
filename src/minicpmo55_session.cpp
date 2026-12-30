@@ -55,12 +55,12 @@ struct MiniCPMO55Session::Impl {
             throw std::invalid_argument("MiniCPM-o: missing tokenizer or realtime weights");
         if (opt.fc_duplex) {
             if (opt.omni && !engine.has_vision()) throw std::invalid_argument("MiniCPM-o: FC needs vision");
-            fc.emplace(opt);
+            fc.emplace(opt, t);
             for (const auto& text : mcpo_live::fc_prefix(opt, fc->ctrl.has_tools())) {
-                auto ids = ordinary(text, 1024);
+                auto ids = ordinary(text, 3072);
                 prefix.insert(prefix.end(), ids.begin(), ids.end());
             }
-            if (prefix.size() > 2048) throw std::invalid_argument("MiniCPM-o: FC prefix too large");
+            if (prefix.size() > 4096) throw std::invalid_argument("MiniCPM-o: FC prefix too large");
         } else {
             if (opt.tools != "[]") throw std::invalid_argument("MiniCPM-o: tools require FC");
             prefix = ordinary("system\n" + opt.system_prompt, 1024);
@@ -70,6 +70,7 @@ struct MiniCPMO55Session::Impl {
         const int room = fc ? fc->ctrl.max_unit_rows(3) : ctrl.max_unit_rows(3);
         if (int(prefix.size()) + room > engine.max_seq())
             throw std::invalid_argument("MiniCPM-o: system prompt exceeds context");
+        flush.fc_mode = opt.fc_duplex;
         begin_context();
     }
 
@@ -147,7 +148,7 @@ struct MiniCPMO55Session::Impl {
         if (out.context_reset) {
             if (fc) {
                 if (fc->ctrl.open_turn()) out.aborted_turn = fc->ctrl.turn_id();
-                fc->retire(true);
+                fc->retire(true, true);
                 fc->ctrl.validate_media_geometry(bool(plan.img_start), plan.grid.out_h, plan.grid.out_w);
             } else {
                 out.aborted_turn = mcpo_live::rollover_turn(ctrl);
@@ -180,7 +181,7 @@ struct MiniCPMO55Session::Impl {
                 engine.read_logits(logits);
                 return allowed.sample(logits, t, recent, greedy, [this] { return text_rng() * 0x1p-32; });
             };
-            chunk = mcpo_live::fc_spoken(engine, *fc, out, voice != nullptr, next);
+            chunk = mcpo_live::fc_spoken(engine, *fc, out, voice != nullptr, history, next);
             mcpo_live::fc_non_spoken(engine, *fc, out, next,
                                      [this](int id) { return tok.decode_token_raw(id); });
             fc->commit(events, out);

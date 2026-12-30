@@ -184,7 +184,7 @@ public:
     };
 
     EventLease lease_pending_events(int other_rows = 0) const {
-        if (other_rows < 0 || other_rows > cfg_.max_event_rows_per_unit)
+        if (other_rows < 0 || (other_rows && other_rows > cfg_.max_event_rows_per_unit - kOuterEventSlotMarkerRows))
             throw std::invalid_argument("MiniCPM-o 5.5 FC: invalid standalone event size");
         EventLease lease;
         int rows = 0;
@@ -616,10 +616,10 @@ public:
     void discard_uncommitted() { uncommitted_calls_.clear(); }
     // A user reset discards the entire prefix and all in-flight tools.
     // Keep counters and call_seq_ monotone so stale callbacks stay invalid.
-    void reset_context() {
+    void reset_context(bool rollover = false) {
         const auto unit = unit_index_, turn = turn_id_;
         Snapshot fresh;
-        fresh.remaining_force_listen = cfg_.force_listen_count;
+        fresh.remaining_force_listen = rollover ? remaining_force_listen_ : cfg_.force_listen_count;
         fresh.unit_index = unit;
         fresh.turn_id = turn;
         restore(fresh);

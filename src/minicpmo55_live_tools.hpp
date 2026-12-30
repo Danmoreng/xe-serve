@@ -136,8 +136,8 @@ class LiveTools {
     bool close_speech = false, drain_partial = false;
     std::vector<int> reasoning; // only the bounded penalty window, never sent
 
-    explicit LiveTools(const MiniCPMO55SessionOptions& opt)
-        : ctrl(opt.session_id, {}, config(opt)), session_id(opt.session_id) {
+    explicit LiveTools(const MiniCPMO55SessionOptions& opt, const MiniCPMO55TokenTable& tokens = {})
+        : ctrl(opt.session_id, tokens, config(opt)), session_id(opt.session_id) {
         for (auto& def : definitions(opt.tools)) ctrl.register_tool_definition(std::move(def));
     }
 
@@ -219,9 +219,9 @@ class LiveTools {
         }
     }
 
-    void retire(bool reset) {
+    void retire(bool reset, bool rollover = false) {
         if (reset) {
-            ctrl.reset_context();
+            ctrl.reset_context(rollover);
             reasoning.clear();
             pending.clear();
             close_speech = drain_partial = false;

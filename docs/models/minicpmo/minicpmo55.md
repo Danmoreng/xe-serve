@@ -218,7 +218,7 @@ One conversation reserves the model. Ordinary generation gets HTTP 503
 during a call. A busy upgrade returns `worker_busy` and closes with 1013.
 The socket admits four queued inputs, two additional interrupt or reset
 commands (up to 4 KiB each) and a terminal close, up to 1 MiB per
-message, and 24 outbound events / 2 MiB. Overload terminates the connection.
+message, and 96 outbound events / 2 MiB. Overload terminates the connection.
 The initialization, subsequent input and write deadlines are 10, 35 and
 5 seconds. The client must continue reading while sending.
 
@@ -352,7 +352,11 @@ integer, number or boolean properties, optional descriptions, string
 `maxLength` and `required`. Names are 1–64 ASCII letters, digits,
 underscores or hyphens. Extra arguments are rejected. The server
 accepts up to eight definitions in 8,192 serialized bytes and rejects
-unsupported constraints. The controller validates the final XML and
+unsupported constraints. The serialized tools including their surrounding
+tags and the caller's system text must each fit 3,072 ordinary tokens.
+The combined FC prefix, including the built-in instructions, is limited
+to 4,096 tokens plus two framing markers. The configured context must
+also leave space for a complete unit. The controller validates the final XML and
 casts arguments before publishing a call. Treat every argument and
 external result as untrusted. Keep an independent allowlist, input
 validation and execution policy in the client. The engine has no shell,
@@ -366,13 +370,24 @@ unit. The non-spoken track may continue a call across units. A tool call
 never enters the Talker queue. A unit returns these events in order.
 
 1. `response.unit.started` identifies the zero-based unit and the
-   accepted `tool_events` entering this unit. Microphone transcripts
+   accepted `tool_events` entering this unit. Typed input is reported in
+   `standalone_events` with its `input_id` as `event_id`. An automatic
+   context reset sets `context_reset` and reports any `aborted_turn`,
+   including in base mode. Microphone transcripts
    can arrive separately. Continue sending `input.append` at 1 Hz.
 2. Append text in `response.spoken.delta.steps` in order. Play optional
    `audio` as in §7. A silent unit can omit the delta.
    `response.spoken.end` ends the spoken **slot**. Only `turn_eos`
    marks normal completion of an entire spoken turn. Other reasons
-   are `listen`, `tts_pad` and `slot_eos`.
+   are `listen`, `tts_pad` and `slot_eos`. The engine reports a forced
+   Talker capacity stop once as `turn_limit`. A subsequent silent closure
+   of the model track after a cutoff or interruption uses `muted_close`
+   with both `speak` and `turn_end` false. Every committed unit keeps its
+   slot boundary, even when the socket discards stale deltas and the
+   optional `full_text` snapshot. Ignore retired epochs for playback.
+   The FC renderer uses its own flush schedule without the No-FC early
+   flush or short-turn padding. Sampling keeps a separate rolling
+   512-token spoken history across unit boundaries.
 3. Dispatch each `response.tool_call.done` once, keyed by its opaque
    `tool_call_id`. Read `call.name` and the object `call.arguments`.
    No private reasoning or raw XML is returned. A rejected call may
@@ -390,7 +405,10 @@ The server also accepts string content, streamed text
 (`input.tool_result.delta` then `input.tool_result.done`) or
 `input.tool_result.cancel`. If supplied, `session_id` must match.
 Version 1 returns `xe.tool_result.ack` with `accepted` for each packet.
-An accepted terminal packet queues the result for a later input unit.
+Base clients receive `response.warning` with code `rejected_tool_result`
+for a stale, duplicate or invalid submission. An accepted terminal packet
+queues the result for a later input unit. If a streamed result is too
+large to finalize, cancel the pending ID so it cannot block later work.
 Use the `tool_events` IDs to see when it actually entered model context.
 A rejected packet does not execute or retry a tool. Clients should
 bound and summarize long results before sending. Maximums are 1,600
@@ -404,7 +422,8 @@ It preserves already committed calls and their results. A fresh
 `xe.reset` or new session retires outstanding calls. Never replay a
 side effect after a disconnect. Conversation reset cannot undo work
 already performed by a client. Stop client jobs and drop late callbacks
-when retiring a session.
+when retiring a session. Stop dispatching new calls as soon as the client
+requests a reset. Units already decoding may commit before its receipt.
 
 Run the native controller and socket fixtures in the CPU suite. For
 optional hardware validation use a 16 kHz mono s16le clip asking for a

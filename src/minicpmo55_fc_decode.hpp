@@ -68,7 +68,8 @@ inline FcChoices private_choices(const LiveTools& fc) {
 // The last prefill row is <ai_spoken_slot>. Leave the next set of
 // logits on the non-spoken opener, even when the decision was LISTEN.
 template <class Backend, class Next>
-SpokenChunk fc_spoken(Backend& engine, LiveTools& fc, MiniCPMO55Output& out, bool audio, Next&& next) {
+SpokenChunk fc_spoken(Backend& engine, LiveTools& fc, MiniCPMO55Output& out, bool audio,
+                      std::vector<int>& history, Next&& next) {
     auto& ctrl = fc.ctrl;
     const auto& t = ctrl.tokens();
     auto [listen, speak] = engine.read_last_listen_speak_logits();
@@ -96,7 +97,7 @@ SpokenChunk fc_spoken(Backend& engine, LiveTools& fc, MiniCPMO55Output& out, boo
     std::vector<uint16_t> row;
     for (int j = 1; j < ctrl.config().max_spoken_steps; ++j) {
         auto choices = spoken_choices(ctrl);
-        const int id = next(choices, chunk.caption);
+        const int id = next(choices, history);
         if (!choices.allows(id, t)) throw std::logic_error("MiniCPM-o: illegal FC speech choice");
         if (id == t.chunk_eos) break;
         ctrl.step_spoken(id, model);
@@ -116,6 +117,8 @@ SpokenChunk fc_spoken(Backend& engine, LiveTools& fc, MiniCPMO55Output& out, boo
             break;
         }
         chunk.caption.push_back(id);
+        if (history.size() >= 512) history.erase(history.begin(), history.end() - 511);
+        history.push_back(id);
     }
     // Sampled or runtime-supplied EOS has the same legal FSM role.
     ctrl.step_spoken(t.chunk_eos, model);

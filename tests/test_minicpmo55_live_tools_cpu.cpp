@@ -3,6 +3,9 @@
 
 // Raw model output and the tool callback are both scripted. Nothing
 // executes on a device and no tool accesses a file or the network.
+#ifdef NDEBUG
+#undef NDEBUG // Several checks drive the state machine.
+#endif
 #include "minicpmo55_fc_decode.hpp"
 
 #include <cassert>
@@ -26,6 +29,23 @@ template <class F> void reject(F&& f) {
         return;
     }
     throw std::runtime_error("expected invalid_argument");
+}
+
+void numbers() {
+    std::unordered_map<std::string, MiniCPMO55ToolDefinition> specs;
+    specs["amount"] = {"amount", {{"x", {"number"}}}, {"x"}};
+    auto parse = [&](const std::string& value) {
+        const auto xml = R"(<function name="amount"><param name="x">)" + value + "</param></function>";
+        std::string name, args, error;
+        if (!parse_minicpm4_xml_call_impl(xml, name, args, &error, &specs)) return false;
+        JsonVal object;
+        assert(JsonParser::try_parse_strict(args, object) && object.at("x").type == JsonVal::Number);
+        return true;
+    };
+    for (auto good : {"-0", "0.5", "-15.25e+02", "1E-4"}) assert(parse(good));
+    for (auto bad : {"+1", ".5", "1.", "010", "-01", "0x1p2", "NaN", "INF", "1e999", "true", "1 0"})
+        assert(!parse(bad));
+    assert(!parse(std::string("1\0", 2) + ",\"other\":2"));
 }
 
 void schemas() {
@@ -75,6 +95,8 @@ auto encode = [](const std::string& value, int max) {
 struct Trace {
     Engine engine;
     std::deque<int> script;
+    std::vector<int> history;
+    bool saw_previous_spoken = false;
     std::string payload = R"(<function name="show_note"><param name="text">käse😀</param></function>)";
     bool saw_private_history = false;
     LiveTools::Clock::time_point now{};
@@ -84,9 +106,10 @@ struct Trace {
         engine.rows.clear();
         script = std::move(picks);
         auto pick = [&](FcChoices allowed, std::span<const int> recent) {
+            if (recent.size() == 1 && recent.front() == 22) saw_previous_spoken = true;
             if (fc.ctrl.non_spoken_state() == Fc::NonSpokenState::InThink && !recent.empty())
                 saw_private_history = true;
-            if (fc.ctrl.open_tool_wrapper()) assert(recent.empty());
+            if (fc.ctrl.open_tool_wrapper() && recent.data() != history.data()) assert(recent.empty());
             assert(!script.empty());
             int id = script.front();
             script.pop_front();
@@ -94,7 +117,7 @@ struct Trace {
             return id;
         };
         MiniCPMO55Output out;
-        auto chunk = fc_spoken(engine, fc, out, true, pick);
+        auto chunk = fc_spoken(engine, fc, out, true, history, pick);
         out.turn_end = chunk.end;
         assert(chunk.hidden.size() == 2048 * chunk.speech.size());
         for (size_t i = 0; i < chunk.speech.size(); i++) {
@@ -134,7 +157,10 @@ void calls() {
     assert(first.calls[0].name == "show_note" && first.calls[0].arguments_json == R"({"text":"käse😀"})");
     auto a = first.calls[0].id, b = first.calls[1].id;
     assert(a != b && fc.ctrl.open_turn());
+    assert(trace.history == std::vector<int>{22});
+    trace.saw_previous_spoken = false;
     auto second = trace.unit(fc, false, {t.tts_pad, t.no_action});
+    assert(trace.saw_previous_spoken);
     assert(second.pad && !second.turn_end);
     assert(fc.ctrl.interrupt(1));
     fc.retire(false);
@@ -175,6 +201,20 @@ void calls() {
     auto bad = trace.unit(fc, false, {t.tool_call_start, 70, t.tool_call_end, t.non_spoken_eos});
     assert(bad.calls.empty() && bad.rejected_call);
 }
+void rollover() {
+    auto opt = options();
+    opt.force_listen_count = 2;
+    LiveTools fc(opt);
+    Trace trace;
+    trace.unit(fc, true, {t.no_action});
+    fc.retire(true, true);
+    assert(fc.ctrl.snapshot().remaining_force_listen == 1);
+    fc.retire(true);
+    assert(fc.ctrl.snapshot().remaining_force_listen == 2);
+    int limit = fc.ctrl.config().max_event_rows_per_unit;
+    reject([&] { fc.ctrl.lease_pending_events(limit - 1); });
+    assert(fc.ctrl.lease_pending_events(limit - 2).count == 0);
+}
 void budget() {
     auto opt = options();
     opt.spoken_steps = 2;
@@ -213,7 +253,9 @@ void budget() {
 }
 } // namespace
 int main() {
+    numbers();
     schemas();
+    rollover();
     calls();
     budget();
     std::puts("PASS FC masks, typed calls, interruption, result ordering, timeouts, resets and budget cuts");

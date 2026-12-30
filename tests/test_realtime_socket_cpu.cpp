@@ -99,7 +99,7 @@ int main() {
                 auto type = cmd.at("type").str;
                 if (type == "input.append") {
                     if (++units == 1) assert(allow.wait_for(4s) == std::future_status::ready);
-                    return {{"stale", 1}, {"receipt"}};
+                    return {{"stale", 1}, {"speech and full text", 1, "boundary"}, {"receipt"}};
                 }
                 return {{type}};
             },
@@ -129,7 +129,10 @@ int main() {
                     assert(receive(c, 10) == "barrier");
                     c.send(stop);
                     release.set_value();
-                    for (int i = 0; i < 5; ++i) assert(receive(c) == "receipt");
+                    for (int i = 0; i < 5; ++i) {
+                        assert(receive(c) == "boundary");
+                        assert(receive(c) == "receipt");
+                    }
                     for (int i = 0; i < 8; ++i) assert(receive(c) == "input.tool_result");
                     assert(receive(c) == "xe.interrupt");
                     assert(receive(c) == "xe.reset");

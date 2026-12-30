@@ -322,11 +322,12 @@ inline bool parse_minicpm4_xml_call_impl(
                 err = "invalid number literal";
                 return false;
             }
-            char* endp = nullptr;
-            errno = 0;
-            const double dv = std::strtod(s.c_str(), &endp);
-            if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(dv)) {
-                err = "invalid finite number literal '" + s + "'";
+            // The original literal is embedded verbatim in the result. A C
+            // conversion also accepts non-JSON forms and stops at NUL.
+            JsonVal number;
+            if (s.find('\0') != std::string::npos || !JsonParser::try_parse_strict(s, number) ||
+                number.type != JsonVal::Number || !std::isfinite(number.num)) {
+                err = "invalid finite number literal";
                 return false;
             }
             out_json = s;

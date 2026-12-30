@@ -119,7 +119,7 @@ class Connection {
             }
             ++write_generation;
             outgoing.cancel();
-            pending_bytes -= messages.front().json.size();
+            pending_bytes -= messages.front().bytes();
             messages.pop_front();
             writing = false;
             write_next();
@@ -127,12 +127,18 @@ class Connection {
     }
 
     void emit(Event e) {
-        if (stopped || ending || (e.epoch && e.epoch <= retired)) return;
-        if (messages.size() >= 24 || e.json.size() > max_output - pending_bytes) {
+        if (stopped || ending) return;
+        if (e.epoch && e.epoch <= retired) {
+            if (e.on_retire.empty()) return;
+            e.retire();
+        }
+        // Five media units can each produce several FC events plus captions,
+        // independent of queued callback receipts. Keep the 2 MiB byte cap.
+        if (messages.size() >= 96 || e.bytes() > max_output - pending_bytes) {
             stop();
             return;
         }
-        pending_bytes += e.json.size();
+        pending_bytes += e.bytes();
         messages.push_back(std::move(e));
         write_next();
     }
@@ -164,8 +170,14 @@ class Connection {
         if (writing) ++it;
         while (it != messages.end()) {
             if (it->epoch && it->epoch <= retired) {
-                pending_bytes -= it->json.size();
-                it = messages.erase(it);
+                pending_bytes -= it->bytes();
+                if (it->on_retire.empty()) {
+                    it = messages.erase(it);
+                } else {
+                    it->retire();
+                    pending_bytes += it->bytes();
+                    ++it;
+                }
             } else
                 ++it;
         }
