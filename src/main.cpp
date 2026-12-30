@@ -12679,7 +12679,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--version" || a == "-V") {
             // One line, stable token order; "xe-serve <semver>" stays the leading prefix for older scripts.
             std::printf("xe-serve %s (commit %s, kernel-pack %s/sha256 %.8s, pack-schema %d, api %s, features: %s)\n",
-                        XE_SERVE_VERSION, XE_SERVE_BUILD_COMMIT, XE_SERVE_KERNEL_PACK_VERSION,
+                        XE_SERVE_VERSION, xe_serve_build_commit(), XE_SERVE_KERNEL_PACK_VERSION,
                         XE_SERVE_KERNEL_PACK_SHA256, XE_SERVE_KERNEL_PACK_SCHEMA, XE_SERVE_API_VERSION,
                         XE_SERVE_FEATURES);
             return 0;
@@ -14543,7 +14543,7 @@ static int run_main(int argc, char** original_argv) {
         return xe2::q4_nvme_source_tag(
             {model_dir, ngram_table_path, env("XE_LORA"), env("XE_MTP_WEIGHTS"), loop_dir,
              vision_weights_path, dflash_dir, dflash_vocab_map, kernel_dir},
-            {XE_SERVE_VERSION, XE_SERVE_BUILD_COMMIT, env("XE_LORA_SCALE"), env("XE_LOOP_ZERO_GATES"),
+            {XE_SERVE_VERSION, xe_serve_build_commit(), env("XE_LORA_SCALE"), env("XE_LOOP_ZERO_GATES"),
              env("XE_MOE_CPU_COLD"), env("XE_DF_KV_INT8"), env("XE_DFLASH_TP"),
              env("XE_DFLASH_W4"), env("XE_DFLASH_BF16"), env("XE_DFLASH_INGEST_BF16"),
              std::to_string(tp_prefill_int8), std::to_string(force_spirv)});

@@ -3509,7 +3509,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"sessions\":false" +  // POST /v1/sessions/{id}/branches answers 501 until COW branching ships
            ",\"kernel_pack\":{\"version\":\"" XE_SERVE_KERNEL_PACK_VERSION "\",\"schema\":" +
            std::to_string(XE_SERVE_KERNEL_PACK_SCHEMA) + ",\"sha256\":\"" XE_SERVE_KERNEL_PACK_SHA256 "\"}" +
-           ",\"build\":{\"version\":\"" XE_SERVE_VERSION "\",\"commit\":\"" XE_SERVE_BUILD_COMMIT "\"}}";
+           ",\"build\":{\"version\":\"" XE_SERVE_VERSION "\",\"commit\":" + json_escape(xe_serve_build_commit()) + "}}";
 }
 
 } // namespace
