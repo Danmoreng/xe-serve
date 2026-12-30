@@ -581,6 +581,12 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
     }
     if (!use_tk && !use_nuc) return false;
 
+    // Defense-in-depth invariant: never mutate d_logits_ in place (grammar mask, penalties, logit_bias)
+    // while it holds a certified sparse row.  Restore the exact full BF16 row first so the mask is
+    // applied to complete logits and a later read_topk_logits cannot wipe an applied mask.
+    if constexpr (requires { engine.ensure_full_logits_if_certified_m1(); }) {
+        engine.ensure_full_logits_if_certified_m1();
+    }
     if constexpr (requires { engine.topk_ready_; }) engine.topk_ready_ = false;
     if constexpr (requires { engine.m1_topk_ready_; }) {
         engine.m1_topk_ready_ = false;

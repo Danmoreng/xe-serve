@@ -126,6 +126,7 @@ SUITES = [
     cpp("test_prompt_progress_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),
     cpp("test_protocols_and_agent"),
     cpp("test_anthropic_cache_control_cpu"),
+    cpp("test_certified_lm_head_cpu"),
     cpp("test_q4_asymmetric_kv_cpu"),
     cpp("test_qwen3_exl3_cpu", flags=PTHREAD),
     cpp("test_queue_wait_stats", flags=PTHREAD),

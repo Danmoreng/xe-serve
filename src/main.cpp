@@ -462,6 +462,26 @@ static bool prefill_aborted(const SessionIO& io, int pos, int n_prompt,
     return true;
 }
 
+// Fail-closed certified 2-stage lm_head sampling gate: disable certified BEFORE Stage 1 whenever
+// the request needs the full distribution or any pre-logit mask/penalty/bias (grammar, penalties,
+// logit_bias, suppressed token, logprobs, min_p, top_p < 1, unbounded/wider top_k, coupled Gumbel).
+template <typename EngineT>
+static void set_qwen4_cert_sampling(EngineT& engine, const xe2::SamplingParams& sp,
+                                    const xe2::StructuredOutput* so, bool coupled_gumbel = false) {
+    if constexpr (requires {
+                      engine.set_certified_lm_head_sampling_params(sp, so != nullptr, coupled_gumbel);
+                  }) {
+        engine.set_certified_lm_head_sampling_params(sp, so != nullptr, coupled_gumbel);
+    }
+}
+
+template <typename EngineT>
+static void set_qwen4_cert_full_distribution(EngineT& engine, bool full) {
+    if constexpr (requires { engine.set_certified_lm_head_full_distribution(full); }) {
+        engine.set_certified_lm_head_full_distribution(full);
+    }
+}
+
 // Drain any in-flight Qwen4 prefix snapshot before the next request can overwrite KV, then drop live
 // reuse of the cancelled prompt. Completed chunk snapshots may still be stored; a torn D2H is not.
 template <typename EngineT>
@@ -5799,6 +5819,7 @@ private:
                         }
                     }
                     if (!pp_pipelined) {
+                        set_qwen4_cert_sampling(engine_, j->req.sampling, j->req.structured.get());
                         engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                               is_last ? &out_tok : nullptr, is_last, nullptr, false);
                     }
@@ -5989,6 +6010,7 @@ private:
                             [&](const int* f_toks, const int* f_pos, int fm, float* out_last_logits) {
                                 engine_.drain_deferred();
                                 engine_.select_slot(j->slot_id);
+                                set_qwen4_cert_sampling(engine_, j->req.sampling, j->req.structured.get());
                                 if constexpr (!std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
                                     if (j->mtp_ready && !j->mtp_last_toks.empty()) {
                                         engine_.copy_slot_mtp_h(j->slot_id, (int)j->mtp_last_toks.size());
@@ -6095,6 +6117,7 @@ private:
                         engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
                                             (int)j->mtp_last_toks.size(), true, nullptr, false, false);
                     int next_tok = 0;
+                    set_qwen4_cert_sampling(engine_, j->req.sampling, j->req.structured.get());
                     engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false,
                                           /*compute_topk=*/do_sample && !j->full_vocab);
                     if (j->req.structured) {
@@ -6318,10 +6341,13 @@ private:
             }
             if (M == 1) {
                 // Single active user fallback (serial recorded-graph M=1 step)
+                const auto& jm = active[dec_indices[0]];
+                set_qwen4_cert_sampling(engine_, jm->req.sampling, jm->req.structured.get());
                 engine_.select_slot(slot_ids[0]);
                 engine_.forward_batch(&tok_ids[0], &cur_positions[0], 1, &next_toks[0], true, nullptr, false, need_topk);
             } else {
                 // Multi-user continuous batching: ALL weights shared across M concurrent users!
+                set_qwen4_cert_full_distribution(engine_, true);
                 engine_.forward_slots_batch(slot_ids.data(), tok_ids.data(), cur_positions.data(), M, next_toks.data(), need_topk);
             }
             if (need_topk) engine_.read_topk_logits(M, 64, topk_vals.data(), topk_idxs.data());
@@ -6476,6 +6502,7 @@ static int run_qwen4_session(EngineT& engine,
                              xe2::Eats64Dump* eats64 = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
+    set_qwen4_cert_sampling(engine, sp, io.structured);
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
                                                                  : std::span<const xe2::Qwen4ImageKey>{};
@@ -7487,6 +7514,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                      int prefill_layer_slice = 0,
                                      int dflash_k_full = 0) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
+    set_qwen4_cert_sampling(engine, sp, io.structured);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
                                                                  : std::span<const xe2::Qwen4ImageKey>{};
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;

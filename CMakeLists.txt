@@ -381,6 +381,7 @@ endforeach()
 foreach(q4_cpu_test
     test_bandwidth_drafting_cpu
     test_dspine_b16_cpu
+    test_certified_lm_head_cpu
     test_q4_asymmetric_kv_cpu
     test_qwen4_swarm_scheduler_cpu
     test_gdn_bf16_sstate_cpu
@@ -468,6 +469,15 @@ foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
         target_link_libraries(${nh_gpu} PRIVATE ze_loader Threads::Threads)
     endif()
 endforeach()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_certified_lm_head_gpu.cpp")
+    add_executable(bench_certified_lm_head_gpu EXCLUDE_FROM_ALL
+        tests/bench_certified_lm_head_gpu.cpp
+        src/l0_runtime.cpp
+    )
+    target_include_directories(bench_certified_lm_head_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(bench_certified_lm_head_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(bench_certified_lm_head_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_xefitq_v4_cpu.cpp")
     add_executable(test_xefitq_v4_cpu EXCLUDE_FROM_ALL tests/test_xefitq_v4_cpu.cpp src/safetensors.cpp)
     target_include_directories(test_xefitq_v4_cpu PRIVATE src)
