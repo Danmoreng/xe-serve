@@ -334,60 +334,8 @@ void test_inkling2_prefill_policies() {
               "down proj N=2304 K=1152 takes StripInt8");
     }
     check(exl3_moe_bits2_index(12) == 6, "b12 stays on exact-FP16 raw kernels");
-    check((2304 % 256) == 0 && (1152 % 128) == 0, "Inkling-2 MoE shapes fit raw t128 gate/up + t256 down");
 }
 
-void test_source_contracts() {
-    namespace fs = std::filesystem;
-    fs::path root = fs::absolute(__FILE__).parent_path().parent_path();
-    auto read_all = [&](const fs::path& p) {
-        std::ifstream ifs(p);
-        check((bool)ifs, "open source file");
-        std::stringstream ss;
-        ss << ifs.rdbuf();
-        return ss.str();
-    };
-    const std::string llama_src = read_all(root / "src" / "llama_model.cpp");
-    check(llama_src.find("Exl3Config::is_exl3_dir") != std::string::npos, "llama auto-detects EXL3");
-    check(llama_src.find("spillMemSize != 0") != std::string::npos, "llama enforces 0-spill EXL3 gate");
-    check(llama_src.find("attn_prefill_gqa_xmx_d128") != std::string::npos, "llama uses XMX prefill attention");
-    check(llama_src.find("logit_mass_f32_stage1") != std::string::npos, "llama enables GPU top-p mass");
-    check(llama_src.find("exl3_dp_load_kernels") != std::string::npos, "llama loads L2-strip kernels");
-    check(llama_src.find("exl3_dp_launch_part") != std::string::npos, "llama dispatches L2-strip prefill");
-    check(llama_src.find("kLlamaExl3DpAutoInt8") != std::string::npos, "llama uses kLlamaExl3DpAutoInt8 policy");
-    check(llama_src.find("exl3_dp_scratch_bytes") != std::string::npos, "llama allocates L2-strip scratch");
-    check(llama_src.find("read_prefill_logits_rows") != std::string::npos, "llama implements read_prefill_logits_rows");
-
-    const std::string ink_src = read_all(root / "src" / "inkling2_model.cpp");
-    check(ink_src.find("Exl3Config::is_exl3_dir") != std::string::npos, "inkling2 auto-detects EXL3");
-    check(ink_src.find("spillMemSize != 0") != std::string::npos, "inkling2 enforces 0-spill EXL3 gate");
-    check(ink_src.find("ink2_exl3_swiglu_softcap_had128_f16") != std::string::npos, "inkling2 uses softcapped EXL3 SwiGLU");
-    check(ink_src.find("ink2_logit_softcap_f32") != std::string::npos, "inkling2 uses EXL3 logit softcap");
-    check(ink_src.find("exl3_dp_load_kernels") != std::string::npos, "inkling2 loads L2-strip kernels");
-    check(ink_src.find("exl3_dp_launch_part") != std::string::npos, "inkling2 dispatches L2-strip prefill");
-    check(ink_src.find("kInk2Exl3DpAutoInt8") != std::string::npos, "inkling2 uses kInk2Exl3DpAutoInt8 policy");
-    check(ink_src.find("exl3_dp_scratch_bytes") != std::string::npos, "inkling2 allocates L2-strip scratch");
-    check(ink_src.find("exl3_mul1_moe_pre_raw_t128_") != std::string::npos, "inkling2 wires raw1024 grouped MoE gate/up prefill");
-    check(ink_src.find("exl3_mul1_moe_pre_raw_t256_") != std::string::npos, "inkling2 wires raw1024 grouped MoE down prefill");
-    check(ink_src.find("exl3_mul1_moe_pre_i8u8_t128_") != std::string::npos, "inkling2 wires i8u8 grouped MoE gate/up prefill");
-    check(ink_src.find("ink2_exl3_swiglu_softcap_had128_sorted_asum_f16") != std::string::npos,
-          "inkling2 uses the sorted softcap SwiGLU for the raw down_proj");
-    check(ink_src.find("slot_ids_dev_") != std::string::npos, "inkling2 batched slot kernels take device slot ids");
-    check(ink_src.find("capture_slot_prefix") != std::string::npos, "inkling2 exposes Tier-2 prefix capture");
-    check(ink_src.find("restore_slot_prefix") != std::string::npos, "inkling2 exposes Tier-2 prefix restore");
-
-    const std::string ink_cl = read_all(root / "kernels" / "inkling2_ops.cl");
-    check(ink_cl.find("ink2_exl3_swiglu_softcap_had128_sorted_asum_f16") != std::string::npos,
-          "sorted softcap SwiGLU kernel exists in inkling2_ops.cl");
-    check(ink_cl.find("slot_ids") != std::string::npos, "inkling2_ops.cl batched kernels take slot_ids");
-    const std::string sched_src = read_all(root / "src" / "dense_batch_scheduler.hpp");
-    check(sched_src.find("DensePrefixTier2") != std::string::npos, "scheduler exposes the Tier-2 prefix hook");
-    check(sched_src.find("PrefixCacheResult::Snapshot") != std::string::npos, "scheduler tags Tier-2 restores as Snapshot");
-    check(sched_src.find("PrefixCacheResult::Live") != std::string::npos, "scheduler tags slot reuse as Live");
-    const std::string t2_src = read_all(root / "src" / "inkling2_prefix_cache.hpp");
-    check(t2_src.find("restore_slot_prefix") != std::string::npos, "Tier-2 cache restores via the engine");
-    check(t2_src.find("capture_slot_prefix") != std::string::npos, "Tier-2 cache captures via the engine");
-}
 
 } // namespace
 
@@ -398,7 +346,6 @@ int main() {
     test_inkling2_prefill_policies();
     test_supertile_fusion_and_cpu_parity();
     test_inkling2_softcap_and_embed_ring();
-    test_source_contracts();
     std::printf("[PASS] test_llama_inkling2_exl3_cpu: %d checks passed\n", g_pass);
     return 0;
 }

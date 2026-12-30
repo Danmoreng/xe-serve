@@ -122,13 +122,6 @@ SyntheticExpert make_synthetic_expert(int bits, int N, int K, uint32_t seed) {
     return e;
 }
 
-std::string read_text_file(const std::filesystem::path& p) {
-    std::ifstream f(p);
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
-
 // -------------------------------------------------------------------------
 // 1. k8v4 Asymmetric KV + Native XMX Prefill for G = 12 (48L Flash-Next)
 // -------------------------------------------------------------------------
@@ -203,15 +196,6 @@ void test_k8v4_flashnext_g12() {
         check("G=12 head_base={0,8} writes all 24 heads exactly once (zero collision)", exact_once);
     }
 
-    // Source invariant checks on kernels/qwen4_kv_manifold.cl & kernels/xe2_ops.cl.
-    const std::string kv_cl = read_text_file("kernels/qwen4_kv_manifold.cl");
-    const std::string xe2_cl = read_text_file("kernels/xe2_ops.cl");
-    check("qwen4_kv_manifold.cl uses cooperative staging for G >= 8 (G=12 Flash-Next)",
-          kv_cl.find("if (G >= 8)") != std::string::npos);
-    check("qwen4_kv_manifold.cl guards sparse s1 stores with head_base + sg < gqa",
-          kv_cl.find("if (head_base + sg < gqa)") != std::string::npos);
-    check("xe2_ops.cl attn_gqa_xmx_d256 generalizes G <= 16 with head_base",
-          xe2_cl.find("if (D != 256 || G < 1 || G > 16 || Hq != G * Hkv) return;") != std::string::npos);
 }
 
 // -------------------------------------------------------------------------

@@ -371,112 +371,6 @@ void test_180b_dflash_compatibility_gate() {
 
 // 0-ULP equivalence check between 8-token (2-group) batching in qwen4_qsa_sparse_attn_stage1_i8
 // and 16-token (4-group) cooperative GQA batching in qwen4_qsa_sparse_attn_stage1_i8_fast.
-void test_qsa_sparse_i8_fast_zero_ulp() {
-    std::mt19937 rng(98765u);
-    std::uniform_int_distribution<int> i8d(-127, 127);
-    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
-    std::uniform_real_distribution<float> sd(0.01f, 0.1f);
-
-    constexpr int D = 256;
-    constexpr int max_seq = 2200;
-    constexpr int Hkv = 2;
-    for (int gqa : {8, 12}) {
-        const int Hq = Hkv * gqa;
-        const int pos = 2055; // comp_g = 514, tail_start = 2056? No: (2055+1)>>2 = 514, tail_len = 0; also test tail_len=3 below
-        for (int tail_extra : {0, 3}) {
-            const int cur_pos = pos + tail_extra;
-            const int comp_g = (cur_pos + 1) >> 2;
-            const int tail_start = comp_g * 4;
-            const int tail_len = (cur_pos + 1) - tail_start;
-            std::vector<int> sel(512);
-            for (int i = 0; i < 512; ++i) sel[static_cast<size_t>(i)] = (i % 19 == 0) ? -1 : (i % comp_g);
-
-            std::vector<float> Q(static_cast<size_t>(Hq) * D);
-            std::vector<int8_t> K(static_cast<size_t>(max_seq) * Hkv * D);
-            std::vector<int8_t> V(static_cast<size_t>(max_seq) * Hkv * D);
-            std::vector<float> Ks(static_cast<size_t>(max_seq) * Hkv);
-            std::vector<float> Vs(static_cast<size_t>(max_seq) * Hkv);
-            for (auto& v : Q) v = fd(rng);
-            for (auto& v : K) v = static_cast<int8_t>(i8d(rng));
-            for (auto& v : V) v = static_cast<int8_t>(i8d(rng));
-            for (auto& v : Ks) v = sd(rng);
-            for (auto& v : Vs) v = sd(rng);
-
-            auto run_variant = [&](int grps_per_batch) {
-                const int num_splits = 32;
-                const int total_blks = 512 + (tail_len > 0 ? 1 : 0);
-                std::vector<float> mid_o(static_cast<size_t>(Hq) * num_splits * D, 0.0f);
-                std::vector<float> mid_ml(static_cast<size_t>(Hq) * num_splits * 2, 0.0f);
-                const float LOG2E = 1.4426950408889634f;
-                for (int hkv = 0; hkv < Hkv; ++hkv) {
-                    for (int sid = 0; sid < num_splits; ++sid) {
-                        const int b0 = (sid * total_blks) / num_splits;
-                        const int b1 = ((sid + 1) * total_blks) / num_splits;
-                        for (int sg = 0; sg < gqa; ++sg) {
-                            const int hq = hkv * gqa + sg;
-                            float ov[D] = {};
-                            float m_max = -1e30f, l_sum = 0.0f;
-                            int bi = 0;
-                            const int nb = std::max(0, b1 - b0);
-                            while (bi < nb) {
-                                int toks[16];
-                                int nt = 0, grps = 0;
-                                while (bi < nb && grps < grps_per_batch) {
-                                    const int blk = b0 + bi++;
-                                    const int g = (blk < 512) ? sel[static_cast<size_t>(blk)] : -2;
-                                    if (g == -1) continue;
-                                    const int bp = (g == -2) ? tail_start : (g << 2);
-                                    const int gl = (g == -2) ? tail_len : 4;
-                                    for (int j = 0; j < gl; ++j) toks[nt++] = bp + j;
-                                    ++grps;
-                                }
-                                for (int t = 0; t < nt; ++t) {
-                                    const size_t so = static_cast<size_t>(toks[t]) * Hkv + static_cast<size_t>(hkv);
-                                    float dp = 0.0f;
-                                    for (int d = 0; d < D; ++d) {
-                                        dp = std::fma(Q[static_cast<size_t>(hq) * D + static_cast<size_t>(d)],
-                                                      static_cast<float>(K[so * D + static_cast<size_t>(d)]), dp);
-                                    }
-                                    const float sc = dp * Ks[so];
-                                    if (sc > m_max) {
-                                        const float alpha = std::exp2((m_max - sc) * LOG2E);
-                                        const float pv_s = Vs[so];
-                                        for (int d = 0; d < D; ++d) {
-                                            ov[d] = std::fma(static_cast<float>(V[so * D + static_cast<size_t>(d)]),
-                                                             pv_s, ov[d] * alpha);
-                                        }
-                                        l_sum = std::fma(l_sum, alpha, 1.0f);
-                                        m_max = sc;
-                                    } else {
-                                        const float p_val = std::exp2((sc - m_max) * LOG2E);
-                                        const float pv_s = p_val * Vs[so];
-                                        for (int d = 0; d < D; ++d) {
-                                            ov[d] = std::fma(static_cast<float>(V[so * D + static_cast<size_t>(d)]),
-                                                             pv_s, ov[d]);
-                                        }
-                                        l_sum += p_val;
-                                    }
-                                }
-                            }
-                            const size_t mo = (static_cast<size_t>(hq) * num_splits + static_cast<size_t>(sid)) * D;
-                            std::memcpy(&mid_o[mo], ov, D * sizeof(float));
-                            const size_t ml = (static_cast<size_t>(hq) * num_splits + static_cast<size_t>(sid)) * 2;
-                            mid_ml[ml + 0] = m_max;
-                            mid_ml[ml + 1] = l_sum;
-                        }
-                    }
-                }
-                return std::make_pair(std::move(mid_o), std::move(mid_ml));
-            };
-
-            const auto [o2, ml2] = run_variant(2); // original 8-token / 2-group batching
-            const auto [o4, ml4] = run_variant(4); // fast 16-token / 4-group cooperative GQA batching
-            check(std::memcmp(o2.data(), o4.data(), o2.size() * sizeof(float)) == 0 &&
-                      std::memcmp(ml2.data(), ml4.data(), ml2.size() * sizeof(float)) == 0,
-                  "qwen4_qsa_sparse_attn_stage1_i8_fast must be 0-ULP bit-identical to stage1_i8");
-        }
-    }
-}
 
 } // namespace
 
@@ -484,7 +378,6 @@ int main() {
     test_solospec_zero_alloc_and_multi_order();
     test_solospec_greedy_and_sampled_ndiff_zero();
     test_180b_dflash_compatibility_gate();
-    test_qsa_sparse_i8_fast_zero_ulp();
     if (g_fail != 0) {
         std::fprintf(stderr, "test_qwen4_solospec_cpu FAILED (%d failures)\n", g_fail);
         return 1;

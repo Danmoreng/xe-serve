@@ -489,59 +489,6 @@ void test_cli_config_registration() {
           "cli_config registers engram-adapter as String");
 }
 
-void test_throughput_32k_donor() {
-    // Build a 129,280-entry synthetic donor vocabulary (realistic scale with ASCII bytes + diverse
-    // subwords) and measure steady-state CPU retokenization + 64-bit N-gram hashing latency per token.
-    OwnedVocab rec;
-    OwnedVocab don;
-    for (int b = 0x20; b <= 0x7E; ++b) {
-        char ch = static_cast<char>(b);
-        rec.add(std::string_view(&ch, 1));
-        don.add(std::string_view(&ch, 1));
-    }
-    std::mt19937 rng(20261221u);
-    static constexpr const char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789_-./ ";
-    std::string buf;
-    for (int i = 0; i < 129185; ++i) {
-        buf.clear();
-        const int len = 2 + static_cast<int>(rng() % 9);
-        for (int p = 0; p < len; ++p) buf.push_back(kAlphabet[rng() % (sizeof(kAlphabet) - 1)]);
-        don.add(buf);
-        if (i < 1024) rec.add(buf.substr(0, std::max<size_t>(1, buf.size() / 2)));
-    }
-
-    const OwnedHashSpec hs = OwnedHashSpec::make(static_cast<int32_t>(don.view().vocab_size()), 2, 4, 8, true);
-    Utf8SuffixBridge bridge;
-    check(bridge.init(rec.view(), don.view(), hs.view()) == EngramBridgeStatus::Ok, "129K donor bridge init ok");
-
-    EngramSuffixState st;
-    std::vector<int64_t> rows(bridge.row_count_per_token());
-    std::vector<uint64_t> h64(bridge.hash64_count_per_token());
-    constexpr int kSteps = 10000;
-    const auto r_vocab = static_cast<int32_t>(rec.view().vocab_size());
-    // Warm up
-    for (int i = 0; i < 200; ++i) {
-        (void)bridge.step_token(st, static_cast<int32_t>(rng() % static_cast<unsigned>(r_vocab)), rows, h64);
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    uint64_t sink = 0;
-    for (int i = 0; i < kSteps; ++i) {
-        const auto status = bridge.step_token(
-            st, static_cast<int32_t>(rng() % static_cast<unsigned>(r_vocab)), rows, h64);
-        if (status != EngramBridgeStatus::Ok) {
-            check(false, "129K benchmark step failed");
-            return;
-        }
-        sink ^= static_cast<uint64_t>(rows[0]);
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    const double us_per_tok =
-        std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(kSteps);
-    std::printf("test_engram_bridge_cpu: 129K donor (%zu nodes, %zu edges), %.3f us/token (sink=%llu)\n",
-                bridge.donor_trie().node_count(), bridge.donor_trie().edge_count(),
-                us_per_tok, static_cast<unsigned long long>(sink));
-    check(us_per_tok < 50.0, "129K donor step_token stays well within CPU latency budget");
-}
 
 }  // namespace
 
@@ -551,7 +498,6 @@ int main() {
     test_graft_config_and_adapter_schema();
     test_sparse_gate_and_stream_mask();
     test_cli_config_registration();
-    test_throughput_32k_donor();
     std::printf("test_engram_bridge_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

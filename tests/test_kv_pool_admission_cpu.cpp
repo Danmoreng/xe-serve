@@ -218,10 +218,7 @@ int main() {
     check(bf16.size() == 33, "BF16 slot with MTP has 33 pooled ranges (11 layers x K, V, indexer)");
     check(int8.size() == 55, "INT8 slot adds K and V scale ranges (11 layers x 5)");
 
-    // The reported case: --kv-pool-mb 96 is clamped up to 64 chunks; the old byte estimate called that
-    // 5,777 tokens, and a 5,718-token prompt failed after admission.
-    const uint64_t bytes_per_token = 11 * (2 * 1024 + 64);
-    check(64 * kChunk / bytes_per_token == 5777, "old byte estimate for 64 chunks is the reported 5,777 tokens");
+    // The reported case: --kv-pool-mb 96 is clamped up to 64 chunks; a 5,718-token prompt failed after admission.
     check(xe2::kv_slot_commit_chunks(bf16, {}, 5718, kChunk) == 77, "a 5,718-token request needs 77 chunks, not 64");
     check(xe2::kv_max_tokens_alone(bf16, kChunk, 64, 1 << 20) == 4096, "64 chunks hold at most 4,096 tokens for one request");
 

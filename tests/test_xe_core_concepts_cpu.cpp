@@ -201,7 +201,6 @@ int main() {
     int out_tok = 0, out_idx = 0;
     float out_val = 0.0f, dst = 0.0f;
     invoke_serial_smoke(eng, &out_tok, &out_val, &out_idx, &dst);
-    check(true, "SerialEngineLike constrained helper compiles and runs");
 
     std::printf("test_xe_core_concepts_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

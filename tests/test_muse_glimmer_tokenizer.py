@@ -525,17 +525,15 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
-        dump_bin = Path(args.dump_bin) if args.dump_bin else td_path / "test_muse_glimmer_cpu"
+        dump_bin = Path(args.dump_bin) if args.dump_bin else td_path / "muse_template_dump"
         if not args.dump_bin:
             cxx = os.environ.get("CXX", "g++")
             subprocess.run(
                 [
-                    cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-Isrc",
+                    cxx, "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", "-Isrc",
                     "-DXE_SAFETENSORS_CPU_ONLY",
-                    "tests/test_muse_glimmer_cpu.cpp",
+                    "tests/muse_glimmer_template_dump.cpp",
                     "src/tokenizer.cpp",
-                    "src/checkpoint_inspect.cpp",
-                    "src/safetensors.cpp",
                     "-o", str(dump_bin),
                 ],
                 cwd=ROOT,

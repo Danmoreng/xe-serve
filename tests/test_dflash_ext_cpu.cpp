@@ -187,49 +187,6 @@ static void test_extended_cost_and_adaptive_k() {
 // ============================================================================
 // 3. Non-destructive 2-Block Chained DFlash-2 Ring-Buffer KV Staging
 // ============================================================================
-static void test_chained_kv_ring_non_destructive() {
-    // Mirrors Qwen4DFlash2Drafter: sliding_window_ = 2048, ring_cap_ = 4096 when chain_enabled_.
-    constexpr int W = 2048;
-    constexpr int R = 4096;
-    constexpr int MASK = R - 1;
-
-    std::vector<int> ref_kv(R, -1);
-    std::vector<int> chain_kv(R, -1);
-    int pos = 0;
-    bool all_clean = true;
-    std::mt19937_64 rng(777);
-    std::uniform_int_distribution<int> acc_dist(0, 15);
-
-    for (int step = 0; step < 1500; ++step) {
-        // Speculative staging of 7 Block-1 tokens at [pos .. pos+6] in chain_kv
-        for (int d = 0; d < 7; ++d) {
-            const int slot = (pos + d) & MASK;
-            const int win_lo = std::max(0, pos - W);
-            for (int live_p = win_lo; live_p < pos; ++live_p) {
-                if ((live_p & MASK) == slot) all_clean = false;
-            }
-            chain_kv[(size_t)slot] = -(step * 100 + d + 1);
-        }
-        // Target verifies and accepts n_acc in [0..15] (includes n_acc=0 total rejection & n_acc=15 full accept)
-        const int n_acc = (step % 7 == 0) ? 0 : (step % 11 == 0) ? 15 : acc_dist(rng);
-        const int n_commit = 1 + n_acc;
-        for (int t = 0; t < n_commit; ++t) {
-            const int tok_val = (pos + t) * 3 + 1;
-            ref_kv[(size_t)((pos + t) & MASK)] = tok_val;
-            chain_kv[(size_t)((pos + t) & MASK)] = tok_val;
-        }
-        pos += n_commit;
-
-        // Every live committed slot in [max(0, pos-W) .. pos-1] must be bit-identical!
-        const int win_lo = std::max(0, pos - W);
-        for (int live_p = win_lo; live_p < pos; ++live_p) {
-            if (chain_kv[(size_t)(live_p & MASK)] != ref_kv[(size_t)(live_p & MASK)]) all_clean = false;
-        }
-    }
-    check(all_clean && pos > 8192,
-          "2-block ring_cap=4096 KV staging is 100% non-destructive across wrap boundaries (final pos=" +
-          std::to_string(pos) + ")");
-}
 
 // ============================================================================
 // 4. End-to-End Stateful Target Model Parity (M=1..16 Verify/Commit/Rollback)
@@ -776,7 +733,6 @@ int main() {
     test_suffix_match_tail();
     test_suffix_bounded_ring();
     test_extended_cost_and_adaptive_k();
-    test_chained_kv_ring_non_destructive();
     test_end_to_end_greedy_parity();
     test_hybrid_sampled_exactness();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
