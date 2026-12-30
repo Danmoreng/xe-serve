@@ -66,6 +66,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - NemoChonk Nano aligns three-bit EXL3 expert windows at bit zero on the B70 small-row decode path.
 - NemoChonk Nano batches GDP and sparse attention across two speculative streams. Small FP8 projections and three-bit EXL3 expert kernels reduce decode time on Arc Pro B70. Older kernel packs retain the existing paths and report missing variants at load time.
 
+### Fixed
+- **Muse Glimmer 1.5 vision WebP decode (`src/muse_glimmer_vision.cpp`):** `probe_image` and `prepare_image` now route WebP (`RIFF…WEBP`) through the existing `webp_dynload.hpp` probe/decode helpers before the `stb_image` PNG/JPEG fallback, so `data:image/webp` vision inputs no longer return HTTP `400 Unsupported or corrupt image: unknown image type`. PNG/JPEG behavior is unchanged.
+
 ---
 
 ## [0.20.1] - 2026-12-29
