@@ -10,6 +10,7 @@
 #include "router_server.hpp"
 #include "router_realtime.hpp"
 #include "http_test_client.hpp"
+#include "json_mini.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -52,6 +53,14 @@ string check(int port, const string& wire, int expected) {
         std::abort();
     }
     return result;
+}
+
+int64_t active_voice_requests(int port) {
+    const auto response = check(port, string(http_test::health), 200);
+    const auto split = response.find("\r\n\r\n");
+    assert(split != string::npos);
+    const auto body = JsonParser::parse_document(response.substr(split + 4));
+    return body.at("profiles").at("voice").at("active_requests").req_int("active_requests");
 }
 
 struct Listener {
@@ -350,6 +359,7 @@ void exercise() {
         busy.send(ok);
         assert(second.response() == ok);
         check(port, ws, 503);
+        assert(active_voice_requests(port) >= 2);
         second.close();
         busy.eof();
         // Force many partial reads in both directions. Keep embedded NULs.
@@ -366,8 +376,11 @@ void exercise() {
         c.close();
         peer.eof();
     }
-    for (int n = 0; n < 100; n++) {
-        if (check(port, string(http_test::health), 200).find("\"active_requests\":1") == string::npos) break;
+    // A FIN closes one relay direction. Both upgrades can still pin the
+    // worker while the other direction drains, so wait for an explicit zero.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (active_voice_requests(port) != 0) {
+        assert(std::chrono::steady_clock::now() < deadline);
         std::this_thread::sleep_for(5ms);
     }
     check(port, control("unload"), 200);
