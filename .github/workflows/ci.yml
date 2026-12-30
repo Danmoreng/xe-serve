@@ -77,10 +77,11 @@ jobs:
             --mount "type=bind,source=$RUNNER_TEMP/webp-smoke,target=/webp-smoke,readonly" \
             --entrypoint /webp-smoke xe-serve:runtime-smoke --require-libwebp
 
-  static-and-cpu:
+  static-gates:
+    # Runs beside the sharded C++ suites instead of serializing in front of them.
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -102,22 +103,52 @@ jobs:
           python3 tests/test_ratchet.py
           python3 scripts/perf/scorecard.py --validate
 
+  cpp-suites:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Restore ccache
-        if: needs.changes.outputs.docs_only != 'true'
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/ccache
             ${{ env.CCACHE_DIR }}
-          key: ccache-static-cpu-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**', 'CMakeLists.txt') }}
+          key: ccache-cpp-shard${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**', 'CMakeLists.txt') }}
           restore-keys: |
-            ccache-static-cpu-${{ runner.os }}-
+            ccache-cpp-shard${{ matrix.shard }}-${{ runner.os }}-
 
-      - name: Build & run all C++20 CPU unit suites (-Werror)
-        if: needs.changes.outputs.docs_only != 'true'
+      - name: Install toolchain & Level-Zero headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
+
+      - name: Build & run C++20 CPU unit suites (-Werror, shard ${{ matrix.shard }})
         # The list of suites lives in tests/cpu_suites.py; audit_static.py enforces that every
         # tests/test_*.cpp and tests/test_*.py is in SUITES or EXCLUDED, so a new suite cannot be forgotten.
-        run: python3 tests/cpu_suites.py --group cpp --jobs "$(nproc)"
+        run: >-
+          python3 tests/cpu_suites.py --group cpp --jobs "$(nproc)"
+          --shard-index ${{ matrix.shard }} --shard-count 4
+
+      # A pull request cannot read another pull request's cache; saving on every PR only evicts
+      # main's entries from the repository's 10 GB cache quota.
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
   python-and-binary:
     needs: changes
@@ -285,7 +316,7 @@ jobs:
   ci-verdict:
     # The one check to require on main. Fails if any gate failed or if the classifier itself did.
     name: CI Verdict
-    needs: [changes, runtime-smoke, static-and-cpu, python-and-binary, sanitizers, python-torch-cpu, kernel-spill-gate, windows-msvc-build]
+    needs: [changes, runtime-smoke, static-gates, cpp-suites, python-and-binary, sanitizers, python-torch-cpu, kernel-spill-gate, windows-msvc-build]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -294,7 +325,8 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           RUNTIME_SMOKE: ${{ needs.runtime-smoke.result }}
-          STATIC_AND_CPU: ${{ needs.static-and-cpu.result }}
+          STATIC_GATES: ${{ needs.static-gates.result }}
+          CPP_SUITES: ${{ needs.cpp-suites.result }}
           PYTHON_AND_BINARY: ${{ needs.python-and-binary.result }}
           SANITIZERS: ${{ needs.sanitizers.result }}
           PYTHON_TORCH_CPU: ${{ needs.python-torch-cpu.result }}
@@ -306,7 +338,7 @@ jobs:
             echo "::error title=CI Verdict::changes job ended as $CHANGES"
             status=1
           fi
-          for gate in RUNTIME_SMOKE STATIC_AND_CPU PYTHON_AND_BINARY SANITIZERS PYTHON_TORCH_CPU KERNEL_SPILL_GATE WINDOWS_MSVC_BUILD; do
+          for gate in RUNTIME_SMOKE STATIC_GATES CPP_SUITES PYTHON_AND_BINARY SANITIZERS PYTHON_TORCH_CPU KERNEL_SPILL_GATE WINDOWS_MSVC_BUILD; do
             result="${!gate}"
             case "$result" in
               success) echo "::notice title=CI Verdict::$gate passed" ;;
