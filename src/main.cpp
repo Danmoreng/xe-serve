@@ -94,6 +94,7 @@
 #include "xefitq_v4_multigpu_plan.hpp"
 #include "qwen4_nvme_prefix_cache.hpp"
 #include "qwen4_nvme_idle_persist.hpp"
+#include "mtp_depth_gate.hpp"
 #include "host_prefix_nvme.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
@@ -7575,6 +7576,10 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<int> last_accepted_toks;
     std::vector<int> last_accepted_pos;
     xe2::SpecAdaptiveBackoff mtp_backoff;
+    // XE_MTP_DEPTH_GATE: stop drafting when the drafts made so far are no longer likely to be right together.
+    const bool depth_gate_on = use_mtp && !io.structured && xe2::env_flag_on("XE_MTP_DEPTH_GATE");
+    xe2::MtpDepthGate depth_gate;
+    const bool draft_topk = use_gpu_topk || (depth_gate_on && !do_sample);
 
     xe2::host_profile_reset();
     auto t_dec0 = std::chrono::steady_clock::now();
@@ -7972,7 +7977,19 @@ static int run_qwen4_session(EngineT& engine,
             int d0_greedy = 0;
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                (int)last_accepted_toks.size(), /*from_target_h=*/true,
-                               &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
+                               &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/draft_topk);
+            std::array<float, 16> gate_q{};
+            // Probability the drafter gave the token it just drew (greedy: over its top 64).
+            const auto drawn_prob = [&](int d) -> float {
+                if (!sample_draft) {
+                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                    return xe2::top1_softmax(topk_vals.data(), 64);
+                }
+                const auto& ids = q_ids[(size_t)d];
+                const auto it = std::find(ids.begin(), ids.end(), draft_toks[(size_t)d]);
+                return it == ids.end() ? 0.0f : q_probs[(size_t)d][(size_t)(it - ids.begin())];
+            };
+            depth_gate.begin();
             if (!sample_draft) {
                 draft_toks[0] = d0_greedy;
             } else if (use_gpu_topk) {
@@ -7996,7 +8013,8 @@ static int run_qwen4_session(EngineT& engine,
             if (mtp_suffix && k_ext_cap > 1) {
                 suffix = mtp_suffix->mtp_tail(draft_toks[0], k_ext_cap, suffix_k);
             }
-            const int k_ver = (suffix.num_draft > 0) ? std::max(k_want, 1 + suffix.num_draft) : k_want;
+            int k_ver = (suffix.num_draft > 0) ? std::max(k_want, 1 + suffix.num_draft) : k_want;
+            const bool gated = depth_gate_on && suffix.num_draft == 0;
             if (k_ver > k_want) {
                 draft_toks.resize((size_t)k_ver);
                 q_ids.resize((size_t)k_ver);
@@ -8008,6 +8026,10 @@ static int run_qwen4_session(EngineT& engine,
             // When suffix matching covers the entire remaining chain (suffix.num_draft >= k_ver - 1), all GPU MTP steps
             // are skipped: next round's from_target_h=true pass refills mtp_k_cache for all committed tokens from target state.
             for (int d = 1; d < k_ver; ++d) {
+                if (gated && !depth_gate.keep_going(gate_q[(size_t)(d - 1)] = drawn_prob(d - 1))) {
+                    k_ver = d;
+                    break;
+                }
                 const bool is_suf = (d <= suffix.num_draft);
                 const bool need_mtp_state = !is_suf || (suffix.num_draft < k_ver - 1);
                 if (need_mtp_state) {
@@ -8037,6 +8059,7 @@ static int run_qwen4_session(EngineT& engine,
                     draft_is_suffix[(size_t)d] = 1;
                 }
             }
+            if (gated && k_ver == k_want) gate_q[(size_t)(k_ver - 1)] = drawn_prob(k_ver - 1);
             auto td1 = std::chrono::steady_clock::now();
             draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
@@ -8096,6 +8119,7 @@ static int run_qwen4_session(EngineT& engine,
                                             (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
             if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
             mtp_backoff.on_round(k_ver, raw_acc);
+            if (gated) depth_gate.on_round(gate_q.data(), k_ver, raw_acc);
             const int n_commit = xe2::q4_spec_commit_count(
                 draft_toks.data(), n_acc, (int)gen.size(), max_tokens,
                 [&](int t) { return stop_on_eos && is_eos(t); });
