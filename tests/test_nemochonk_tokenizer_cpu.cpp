@@ -211,6 +211,24 @@ int main(int argc, char** argv) {
         "[INST]Thanks[/INST]";
     assert(rendered == expected);
 
+    // The shareable prefix covers the system prompt and the tools and settings behind it, up to the first [INST].
+    {
+        auto other = msgs;
+        other[1].content = "Something else";
+        int len = 0, len_other = 0;
+        const auto ids = tok.encode_chat_with_prefix("nemochonk", msgs, opt, 1, &len);
+        const auto ids_other = tok.encode_chat_with_prefix("nemochonk", other, opt, 1, &len_other);
+        const int inst = tok.token_to_id("[INST]");
+        assert(ids == tok.encode_chat("nemochonk", msgs, opt));
+        assert(len > 0 && len == len_other && ids[(size_t)len] == inst);
+        assert(std::find(ids.begin(), ids.begin() + len, inst) == ids.begin() + len);
+        assert(std::equal(ids.begin(), ids.begin() + len, ids_other.begin()));
+        // A later breakpoint keeps its own boundary.
+        int later = 0;
+        (void)tok.encode_chat_with_prefix("nemochonk", msgs, opt, 4, &later);
+        assert(later > len && ids[(size_t)later] == inst);
+    }
+
     {
         auto pictured = msgs;
         using Kind = ChatContentPart::Kind;

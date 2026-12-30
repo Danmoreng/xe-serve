@@ -9382,7 +9382,10 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     // Pure 2048-strip 3-tier scratch (+ extra s_wide_u/lat for 64K); L0Runtime's driver reserve is added
     // once from xe2::vram_reserve_bytes() alongside any caller-supplied extra reserve (e.g. vision).
     const uint64_t tier_scratch = (opt.max_seq_len > 36864) ? (1920ULL << 20) : (1344ULL << 20);
-    const uint64_t dense_scratch = (cfg.dim >= 4096) ? tier_scratch : (640ULL << 20);
+    // XE_NC_X3_SLOT_RESIDENT=1: several EXL3 slots keep every expert resident when they fit, as one slot does. Their
+    // scratch is allocated after the experts, so the larger tier share is reserved for it.
+    const bool x3_slot_resident = x3 && opt.slots > 1 && env_flag_on("XE_NC_X3_SLOT_RESIDENT");
+    const uint64_t dense_scratch = (cfg.dim >= 4096 || x3_slot_resident) ? tier_scratch : (640ULL << 20);
     const uint64_t runtime_reserve = xe2::vram_reserve_bytes();
     uint64_t scratch_reserve = xe2::nemochonk_effective_reserve_bytes(dense_scratch, runtime_reserve, opt.vram_reserve_bytes);
     // With several slots the scratch and the KV memory are already allocated (and in used_now): only the driver margin,
@@ -9476,8 +9479,9 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const uint64_t avail_vram = (rt.total_vram_bytes_ > used_now + scratch_reserve)
                                     ? (rt.total_vram_bytes_ - used_now - scratch_reserve) : 0ULL;
     // EXL3 experts without a RAM tier run like resident MXFP4 ones: GPU-planned groups, recorded decode steps, overlapped
-    // TP / PP prefill. XE_NC_X3_TIER=1 keeps the tier. Several slots still run on the tier.
-    const bool x3_can_reside = x3 && d.x3_has_resident_kernels() && opt.slots <= 1 && !env_flag_on("XE_NC_X3_TIER");
+    // TP / PP prefill. XE_NC_X3_TIER=1 keeps the tier. Several slots run on the tier unless XE_NC_X3_SLOT_RESIDENT=1.
+    const bool x3_can_reside = x3 && nc_exl3_can_reside(d.x3_has_resident_kernels(), opt.slots, x3_slot_resident,
+                                                         env_flag_on("XE_NC_X3_TIER"));
     const bool all_resident = (!x3 || x3_can_reside) && (opt.expert_vram_slots <= 0) && (avail_vram >= all_experts_bytes);
 
     {
@@ -9761,7 +9765,9 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     } else {
         d.ensure_scratch(NemoChonkModel::kMaxVerify);
     }
-    if (d.scratch_frozen && all_resident && rt.alloc_device_bytes_.load() > used_now + all_experts_bytes + slot_after_experts) {
+    // Resident EXL3 slots take their scratch after the experts, out of dense_scratch.
+    const uint64_t after_experts = x3_slot_resident ? dense_scratch : slot_after_experts;
+    if (d.scratch_frozen && all_resident && rt.alloc_device_bytes_.load() > used_now + all_experts_bytes + after_experts) {
         throw std::logic_error("NemoChonk: the slot-mode load allocated more device memory after the experts than its "
                                "reserve plans for (nc_slot_after_experts_bytes)");
     }
@@ -9898,6 +9904,7 @@ NemoChonkModel::StagePrefixSnap NemoChonkModel::capture_prefix_snapshot() {
             rt_->d2h(gs.state.data(), d.gdp_live_s(b.gdp), s_bytes);
             rt_->d2h(gs.conv_ring.data(), d.gdp_live_c(b.gdp), c_bytes);
         }
+        if (d.dflash) d.dflash->capture_prefix(snap.draft, snap.cur_pos);
         if (d.mtp.loaded && d.mtp.recent_h_count > 0) {
             const int last_idx = d.mtp.recent_h_count - 1;
             snap.mtp_last_h.resize((size_t)cfg_.dim * 2);
@@ -9916,6 +9923,8 @@ void NemoChonkModel::restore_prefix_snapshot(const StagePrefixSnap& snap) {
     if (snap.bb != bb_ || snap.be != be_) {
         throw std::runtime_error("NemoChonk: prefix snapshot stage range mismatch");
     }
+    if (bool(d.dflash) != (snap.draft.layout.pos >= 0))
+        throw std::invalid_argument("NemoChonk: prefix snapshot drafter mismatch");
     d.gdp_cur_slot = 0;
     d.verify_pending_commit = false;
     {
@@ -9930,6 +9939,7 @@ void NemoChonkModel::restore_prefix_snapshot(const StagePrefixSnap& snap) {
             rt_->h2d(b.gdp.s_state, sp, gs.state.size()); // h2d-batch-synced
             rt_->h2d(b.gdp.conv_ring, cp, gs.conv_ring.size()); // h2d-batch-synced
         }
+        if (d.dflash) d.dflash->restore_prefix(snap.draft, snap.cur_pos);
         if (d.mtp.loaded && !snap.mtp_last_h.empty()) {
             const uint8_t* mp = snap.mtp_last_h.data();
             rt_->h2d(d.mtp.recent_h_dev, mp, snap.mtp_last_h.size()); // h2d-batch-synced
@@ -11348,10 +11358,10 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
                                  frozen_rows == 0 && opt_.model.slots == 1 &&
                                  opt_.model.max_seq_len <= 270336 && !env_flag_on("XE_NC_NO_CHUNK6144");
     const int base_step = nc_prefill_step(env_chunk, chunk, is_3tier, tp_mode_, config().exl3_mul1);
-    const int max_step = has_dflash() ? 2048 : (allow_chunk6144 ? 6144 : 4096);
-    const int step = (allow_chunk6144 && env_chunk == 0 && chunk == 0)
-                         ? 6144
-                         : std::min(max_step, base_step);
+    const int max_step = allow_chunk6144 ? 6144 : 4096;
+    const int step = has_dflash() ? dflash_prefill_step(chunk)
+                   : (allow_chunk6144 && env_chunk == 0 && chunk == 0) ? 6144
+                   : std::min(max_step, base_step);
     check_scratch_rows(std::min(step, total - start_pos));
     int tok = -1;
 
@@ -11523,6 +11533,13 @@ void NemoChonkPipeline::reset() {
 const NemoChonkConfig& NemoChonkPipeline::config() const { return stages_.front()->config(); }
 int NemoChonkPipeline::max_seq_len() const { return stages_.front()->max_seq_len(); }
 bool NemoChonkPipeline::has_dflash() const { return stages_[0]->has_dflash(); }
+
+int NemoChonkPipeline::dflash_prefill_step(int chunk) const {
+    const bool tiered = !stages_.empty() &&
+                        std::all_of(stages_.begin(), stages_.end(),
+                                    [](const auto& s) { return s && s->is_3tier(); });
+    return std::min(2048, nc_prefill_step(nc_env_prefill_chunk(), chunk, tiered, tp_mode_, config().exl3_mul1));
+}
 
 void NemoChonkPipeline::dflash_sampling(float temperature, float min_p) {
     if (tp_mode_) {

@@ -9937,6 +9937,9 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     const bool spec_on = !(tools && df) && (mtp_k > 0) && (df || pipe.has_mtp()) &&
                          xe2::glm5_spec_request_ok(io.structured != nullptr, (bool)io.thinking_budget, sp.reports_logprobs());
     const bool want_mtp = spec_on && !df;
+    // Prompt checkpoints include the draft even for turns that decode without
+    // speculation. Generated rows may not have corresponding committed taps.
+    const bool need_spec_prefix = df || want_mtp;
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr || (tools && want_mtp);
     const bool want_logits = do_sample || tool_tail || !dump_logits_path.empty();
     xe2::Glm5SpecPlan plan;
@@ -9969,7 +9972,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     if (prefix_cache && prefix_cache->enabled()) {
         if (turn) turn->share_prefix(ckey, want_mtp, [&io] { return io.should_abort(); });
         std::shared_ptr<const xe2::NemoChonkPipeline::PrefixSnap> snap;
-        auto m = with_cache([&](NcLineageCache& c) { return c.match_and_prepare(ckey, want_mtp, &snap); });
+        auto m = with_cache([&](NcLineageCache& c) { return c.match_and_prepare(ckey, need_spec_prefix, &snap); });
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
         miss_reason = m.miss_reason;
@@ -9986,9 +9989,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());
     auto abort_cb = [&]() { return io.should_abort(); };
-    const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
+    xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
         ckey, cached_tokens, system_prefix_tokens, think_open_id,
         prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
+    if (df && prefix_cache && prefix_cache->enabled())
+        xe2::nc_align_draft_breakpoints(bp, n_prompt, pipe.dflash_prefill_step(prefill_chunk));
     int cur_pos = cached_tokens;
     const auto nc_prog = make_prefill_progress_cb(io, n_prompt, t0, cached_tokens);
     if (!report_prefill_progress(io, cur_pos, n_prompt, t0, cached_tokens)) {
@@ -10020,7 +10025,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         auto snap = std::make_shared<const xe2::NemoChonkPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
         const uint64_t sb = snap->bytes();
         with_cache([&](NcLineageCache& c) {
-            return c.record_checkpoint(std::vector<int>(ckey.begin(), ckey.begin() + len), want_mtp, sb, std::move(snap));
+            return c.record_checkpoint(std::vector<int>(ckey.begin(), ckey.begin() + len), need_spec_prefix, sb, std::move(snap));
         });
     };
     auto run_checkpoint_seg = [&](int target_pos) -> bool {
@@ -10120,7 +10125,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         return topk_row_is_exact(row);
     };
     const bool share_min_p = gpu_topk_eligible && sp.top_k == 0 && sp.min_p > 0.0f &&
-                             pipe.num_stages() == 1 && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
+                             (pipe.num_stages() == 1 || pipe.tp2()) && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
     // Unmasked nucleus masses do not certify a masked distribution.
     const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget && !(tools && want_mtp) &&
                              xe2::Sampler::nucleus_from_topk_ok(sp) && sp.min_p == 0.0f;
@@ -10128,17 +10133,18 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                                                : (gpu_nucleus || (!do_sample && !io.thinking_budget)));
     if (shares_steps) turn->start_writing();
     bool shared_round = false;  // this round computes its token together with other requests
+    NemoChonkSlotPool::StepOutput step_output;
     auto start_round = [&] {
-        // A shared step can discard the full logits once its unmasked top-k is
-        // certified. Hold our own slot during verification, retaining MTP.
-        if (tool_tail && shares_steps) {
+        // Inside a tool call the grammar masks the target rows, so a shared step keeps their full logits.
+        // Without compact sampling the call needs its own steps.
+        if (tool_tail && shares_steps && !gpu_topk_eligible) {
             turn->stop_writing();
             shares_steps = shared_round = false;
         }
         if (shares_steps) shared_round = !turn->alone();
         else if (turn) turn->yield();
+        step_output.keep_full = tools && tools->active();
     };
-    NemoChonkSlotPool::StepOutput step_output;
     if (gpu_topk_eligible) {
         step_output.top_k = sp.top_k;
         step_output.min_p = sp.min_p;
@@ -10163,6 +10169,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (gpu_nucleus && shared_has_picked) {
             shared_has_picked = false;
             return shared_picked;
+        }
+        if (tools && tools->active()) {
+            if (certify_target(shared_rows[0])) return pick_shared(shared_rows[0]);
+            auto& full = step_output.full[0];
+            if (full.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
+            tools->mask(full.data(), vocab, eos_ids);
+            ++tool_full;
+            return sampler.sample_one(full.data(), vocab, sp);
         }
         if (!step_output.full[0].empty()) return sampler.sample_one(step_output.full[0].data(), vocab, sp);
         return pick_shared(shared_rows[0]);
@@ -10592,7 +10606,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             start_round();
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
-            if (tool_tail) {
+            if (tool_tail && !shared_round) {
                 // Reacquire the slot through yield() above before reading full target logits.
                 pipe.forward({(int32_t)tok}, pos, &logits);
                 kv_tokens.push_back(prev);
@@ -10631,6 +10645,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                      sp.top_k, sp.min_p, step_output.shared, step_output.draft_rows, step_output.fallbacks, gen.size());
     }
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
+        // DFlash always requires a draft snapshot. Leave the live tail unmarked
+        // until all policies (tree, tool, early stop) can provide aligned rows.
         // Keep the MTP-ready prompt checkpoints. A tool turn may have hit
         // draft backoff or ended in a partially emitted verify block.
         with_cache([&](NcLineageCache& c) { c.set_live(std::move(kv_tokens), want_mtp && !tool_tail); });
@@ -12078,7 +12094,7 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
 static std::atomic<xe2::router::RouterServer*> g_active_router{nullptr};
 static void router_signal_handler(int) {
     if (auto* srv = g_active_router.load(std::memory_order_acquire)) {
-        srv->request_stop();
+        srv->request_stop_signal_safe();
     }
 }
 
@@ -13905,7 +13921,7 @@ static int run_main(int argc, char** original_argv) {
                     return 1;
                 }
             }
-            if (!set_dflash_k) dflash_k = muse_batch_mode ? 7 : 15;
+            if (!set_dflash_k) dflash_k = muse_batch_mode ? xe2::muse_batch::adaptive_draft_ceiling() : 15;
             if (muse_batch_mode && set_dflash_k && (dflash_k > 15 || (dflash_k + 1) * max_concurrent > 64))
                 throw std::runtime_error("Muse batching requires K <= 15 and (K+1) * max-concurrent <= 64");
             if (dflash_k < 1 || dflash_k > 15) {
@@ -15232,8 +15248,8 @@ static int run_main(int argc, char** original_argv) {
             if (!set_draft_k) draft_k = 7;
             po.model.dflash2_dir = dflash2_dir;
             po.model.verify_rows = draft_k + 1;
-            if (prefix_cache_enabled) {
-                std::fprintf(stderr, "[nc-dflash2] disabling prefix reuse until draft KV snapshots are available\n");
+            if (prefix_cache_enabled && tp_size != 1) {
+                std::fprintf(stderr, "[nc-dflash2] disabling prefix reuse for tensor-parallel draft KV\n");
                 prefix_cache_enabled = false;
             }
         }
@@ -16235,13 +16251,9 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Qwen4 MoE engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        if (moe_cache.enabled && prefill_chunk == 0) {
-            // Prefill scratch grows with the chunk; the cache wants the VRAM for expert slots instead.
-            // Unset or 0 means no cap (as in L0Runtime), so only a real cap of at most 10 GiB shrinks the chunk.
-            const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
-            chunk = (cap_gib > 0.0 && cap_gib <= 10.0) ? 512 : 1024;
-        }
+        const double cap_gib = (moe_cache.enabled && prefill_chunk == 0)
+            ? xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error) : 0.0;
+        int chunk = xe2::qwen4_auto_prefill_chunk_base(prefill_chunk, l0.is_integrated_, moe_cache.enabled, max_seq, cap_gib);
         if (moe_cache.enabled) {
             // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
             // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
@@ -16252,10 +16264,13 @@ static int run_main(int argc, char** original_argv) {
                     std::getenv("XE_DFLASH_W4"), std::getenv("XE_DFLASH_HOST_SEL"));
             }
         }
-        if (!kv_quant_explicit && kv_layout == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Bf16) && moe_cache.enabled && max_seq >= 32768 &&
-            (model_type == "qwen4_moe" || model_type == "qwen4_moe_text")) {
+        const bool is_qwen4_moe = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text");
+        if (xe2::q4_should_auto_int8_kv(kv_quant_explicit, kv_layout, moe_cache.enabled,
+                                        l0.is_integrated_, max_seq, is_qwen4_moe)) {
             kv_layout = xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8);
-            std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for low-VRAM MoE offload (pass --kv-quant bf16 to override)\n");
+            const char* reason = moe_cache.enabled ? "low-VRAM MoE offload" : "UMA integrated GPU";
+            std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for %s (pass --kv-quant bf16 to override)\n",
+                         reason);
         }
         // Demand-paged KV maps VRAM only as a slot's context grows. Older drivers without virtual memory fall back to
         // static KV inside Qwen4Engine. The loop adapter keeps static KV.
@@ -16327,7 +16342,7 @@ static int run_main(int argc, char** original_argv) {
                 req_decode_batch = std::max(req_decode_batch, std::min(xe2::kMaxMultiSlotVerifyM, max_concurrent * (std::min(dflash_k, 7) + 1)));
             }
         }
-        if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
+        if (xe2::qwen4_allow_large_prefill_upgrade(prefill_chunk, l0.is_integrated_, moe_cache.enabled, max_seq, l0.total_vram_bytes_)) {
             // Auto-upgrade to 4096-token prefill chunks when resident weights + KV + post-engine reserves
             // leave >= 3.5 GiB headroom (M=2048 -> M=4096 scratch delta is ~0.81 GiB).
             try {

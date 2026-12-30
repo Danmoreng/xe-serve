@@ -320,6 +320,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_nemochonk_pair_gpu.cpp")
     target_link_libraries(check_nemochonk_pair_gpu PRIVATE ${XE_LINK_LIBS})
 endif()
 
+# Optional single-GPU check of Nano DFlash2 prefix restoration after sliding KV wraparound.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_nemochonk_dflash_prefix_gpu.cpp")
+    add_executable(check_nemochonk_dflash_prefix_gpu EXCLUDE_FROM_ALL
+        tests/check_nemochonk_dflash_prefix_gpu.cpp
+        src/nemochonk_model.cpp
+        src/qwen4_model.cpp
+        src/l0_runtime.cpp
+        src/safetensors.cpp
+        src/xefitq_v4_runtime.cpp
+    )
+    target_include_directories(check_nemochonk_dflash_prefix_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(check_nemochonk_dflash_prefix_gpu PRIVATE ${XE_ENGINE_FLAGS})
+    target_link_libraries(check_nemochonk_dflash_prefix_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
+
 # GPU check of the NemoChonk Pixtral vision encoder against reference embeddings (no text model loaded).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_vision_gpu.cpp")
     add_executable(test_nemochonk_vision_gpu EXCLUDE_FROM_ALL

@@ -21,8 +21,13 @@ inline bool enable_vision_for_slots(int slots, bool requested, bool available,
     if (!requested) return false;
     if (slots > 4)
         throw std::runtime_error("NemoChonk vision supports at most four concurrent slots");
-    if (tp != 1 || ep != 1 || pp > 1 || devices != 1)
-        throw std::runtime_error("NemoChonk multi-slot vision requires a single GPU (no TP, EP or multi-stage PP)");
+    // Both ranks of --tp 2 receive the same per-segment embedding overrides and clear them before
+    // an engine hand-off; the encoder and its VRAM reserve stay on the primary GPU.
+    const bool single_gpu = tp == 1 && devices == 1;
+    const bool two_gpu_tp = tp == 2 && devices == 2;
+    if (ep != 1 || pp > 1 || (!single_gpu && !two_gpu_tp))
+        throw std::runtime_error("NemoChonk multi-slot vision requires one GPU or --tp 2 across two GPUs "
+                                 "(no EP or multi-stage PP)");
     if (!available)
         throw std::runtime_error("NemoChonk multi-slot vision requires a Pixtral encoder and the nemochonk_vision kernel module");
     return true;

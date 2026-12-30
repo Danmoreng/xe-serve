@@ -255,13 +255,23 @@ void check_vision_policy() {
     check(!enable_vision_for_slots(2, false, true, 2, 1, 1, 2), "TP text serving keeps its memory budget");
     check(enable_vision_for_slots(2, true, true, 1, 1, 0, 1), "one GPU with automatic PP");
     check(enable_vision_for_slots(4, true, true, 1, 1, 1, 1), "explicit single GPU");
+    check(enable_vision_for_slots(2, true, true, 2, 1, 1, 2), "explicit TP2 vision");
+    check(enable_vision_for_slots(4, true, true, 2, 1, 1, 2), "explicit TP2 vision with four slots");
     check(throws([] { enable_vision_for_slots(5, true, true, 1, 1, 1, 1); }), "reject more than four vision slots");
+    check(throws([] { enable_vision_for_slots(5, true, true, 2, 1, 1, 2); }), "reject more than four TP2 vision slots");
     check(!enable_vision_for_slots(5, false, true, 1, 1, 1, 1), "text-only servers can use more than four slots");
-    check(throws([] { enable_vision_for_slots(2, true, true, 2, 1, 1, 2); }), "reject TP vision");
+    check(!enable_vision_for_slots(2, false, true, 2, 1, 1, 2), "TP2 multi-slot vision is opt-in");
+    check(throws([] { enable_vision_for_slots(2, true, true, 2, 1, 1, 1); }), "reject TP2 with one selected GPU");
+    check(throws([] { enable_vision_for_slots(2, true, true, 2, 1, 1, 3); }), "reject TP2 with an extra selected GPU");
+    check(throws([] { enable_vision_for_slots(2, true, true, 2, 1, 0, 1); }), "reject TP2 with automatic PP on one GPU");
     check(throws([] { enable_vision_for_slots(2, true, true, 1, 2, 1, 2); }), "reject EP vision");
+    check(throws([] { enable_vision_for_slots(2, true, true, 2, 2, 1, 2); }), "reject TP2 with EP vision");
     check(throws([] { enable_vision_for_slots(2, true, true, 1, 1, 2, 2); }), "reject PP vision");
+    check(throws([] { enable_vision_for_slots(2, true, true, 2, 1, 2, 2); }), "reject TP2 with PP vision");
     check(throws([] { enable_vision_for_slots(2, true, true, 1, 1, 0, 2); }), "reject multi-GPU automatic PP");
+    check(throws([] { enable_vision_for_slots(2, true, true, 4, 1, 1, 4); }), "reject TP beyond two GPUs");
     check(throws([] { enable_vision_for_slots(2, true, false, 1, 1, 1, 1); }), "reject missing vision assets");
+    check(throws([] { enable_vision_for_slots(2, true, false, 2, 1, 1, 2); }), "reject missing TP2 vision assets");
 }
 
 // Two scheduler turns interleaved at a split image, using a one-image LRU to force eviction.

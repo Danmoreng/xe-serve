@@ -4,6 +4,7 @@
 #include <span>
 #include "muse_glimmer_model.hpp"
 #include "muse_lora.hpp"
+#include "muse_int4_defaults.hpp"
 #include "muse_q4_strip.hpp"
 #include "muse_dflash_l2_head.hpp"
 #include "muse_dflash_w4_head.hpp"
@@ -2098,6 +2099,7 @@ struct MuseGlimmerModel::Impl {
     int v_local = 0;
     int swa_ring_cap = 0; // sliding_window + kSwaPrefillMargin (guarantees 0-overwrite prefill + 0-copy rollback!)
     int prefill_chunk_cap = 1024;
+    bool prefill_chunk_settled = false;
     int cur_pos = 0;
     float last_argmax_v = -1e38f;
     size_t weight_vram_bytes = 0;
@@ -2423,10 +2425,13 @@ struct MuseGlimmerModel::Impl {
     }
 
     // Single-slot fractional_q4 projections use 16-row tiles (XE_MG_Q4_T16=0 keeps the row-major layout). Batched slots
-    // stay row-major for their split-K kernels, and so do the BF16-activation rollbacks and an explicit split-K choice.
+    // stay row-major for their split-K kernels unless XE_MG_Q4_T16=1: the tiled kernels round the same for every row
+    // count, so a greedy request gets the same text alone and next to others. The BF16-activation rollbacks and an
+    // explicit split-K choice always stay row-major.
     bool use_q4_t16() const {
         const char* e = std::getenv("XE_MG_Q4_T16");
-        return !(e && std::strcmp(e, "0") == 0) && slots == 1 && xmx_splitk_override <= 0 && !use_xmx_bf16 && !use_bf16_act &&
+        const bool on = e && *e ? std::strcmp(e, "0") != 0 : slots == 1;
+        return on && xmx_splitk_override <= 0 && !use_xmx_bf16 && !use_bf16_act &&
                k_q4_t16_repack && k_q4_t16_gemv_i8_bf16 && k_q4_t16_xmx_m8x2_i8_bf16 &&
                k_q4_t16_xmx_m16_i8_bf16 && k_q4_t16_strip_dequant_i8;
     }
@@ -2807,7 +2812,8 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
-    void ensure_scratch(int M) {
+    // `headroom`: bytes that must still fit after the allocation, otherwise it fails like one that is too large.
+    void ensure_scratch(int M, size_t headroom = 0) {
         if (M <= scratch_rows) return;
         const int cap = slots > 1 ? std::max(M, prefill_chunk_cap) : std::max(M, std::min(prefill_chunk_cap, std::max(64, M)));
         const int D = cfg.hidden_size;
@@ -2858,11 +2864,31 @@ struct MuseGlimmerModel::Impl {
         }
         try {
             alloc_scratch_rows(cap, max_k, fused_qkvg, xi8_bytes((size_t)cap));
+            if (headroom > 0) rt->check_vram_budget(headroom, "prefill scratch headroom");
         } catch (...) { // out of VRAM: leave no half-sized set behind, so that a smaller request still runs
             release((size_t)cap);
             throw;
         }
         scratch_rows = cap;
+    }
+
+    // Before the first long prompt: keep 8192-row chunks only if their scratch fits next to the KV cache.
+    int settle_prefill_chunk() {
+        if (prefill_chunk_settled || slots > 1) return prefill_chunk_cap;
+        const int want = prefill_chunk_cap;
+        prefill_chunk_cap = muse_settle_prefill_chunk(want, [&](int rows) {
+            try {
+                ensure_scratch(rows, kMusePrefillChunkHeadroomBytes);
+                return true;
+            } catch (const VramBudgetError&) {
+                return false;
+            }
+        });
+        prefill_chunk_settled = true;
+        if (prefill_chunk_cap != want)
+            std::fprintf(stderr, "[muse_glimmer] prefill chunk %d -> %d rows: the larger scratch does not fit next to the KV cache\n",
+                         want, prefill_chunk_cap);
+        return prefill_chunk_cap;
     }
 
     void ensure_batch_scratch(int need_rows) {
@@ -8584,6 +8610,8 @@ void MuseGlimmerModel::layout(std::vector<Span> spans) {
 
 int MuseGlimmerModel::chunk_limit() const { return impl_->prefill_chunk_cap; }
 
+int MuseGlimmerModel::settle_prefill_chunk() { return impl_->settle_prefill_chunk(); }
+
 bool MuseGlimmerModel::kv_zc_enabled() const { return impl_->zc != nullptr; }
 
 void MuseGlimmerModel::zc_prepare_slot_write(int slot, int start_pos, int end_pos) {
@@ -9294,9 +9322,9 @@ void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids,
         rows.clear();
         L0Runtime::DmaUnwindGuard guard(*rt_);
         forward(ids, part.position, nullptr, false, true, vision);
-        // No per-chunk rt_->sync(): run_layers uses an event-guarded rotating h_tok_ring for slots > 1.
-        // Guard only if h_tok_ring wasn't initialized for any reason.
-        if (d.h_tok_ring == nullptr || part.rows > d.h_tok_ring_stride) rt_->sync();
+        // Wait for the chunk, like the TP=2 path. Otherwise the scheduler queues a whole long prompt within milliseconds,
+        // and a short request, a decoder or a cancel then waits for all of it.
+        rt_->sync();
     }
     finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos);
 }
@@ -11119,6 +11147,8 @@ int MuseGlimmerPipeline::prefill_from(std::span<const int32_t> prompt, int start
             has_env_chunk = true;
         }
     }
+    if (!has_env_chunk && chunk <= 0 && !tp_mode_ && stages_.size() == 1 && rem_tot > kMusePrefillChunkFallback)
+        max_step = std::min(max_step, stages_[0]->settle_prefill_chunk());
     const int step = (chunk > 0) ? std::min(chunk, max_step) : max_step;
     int tok = -1;
 
@@ -11449,9 +11479,7 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     const bool penalized_topk = PenalizedTopK::eligible(sp);
     const bool force_serial = env_flag_on("XE_MUSE_DFLASH_SERIAL");
 
-    // Tree verify width default: 15 (M=16) on EXL3 so EXL3 stays on fused M<=16 decode kernels;
-    // 23 (M=24) on Q4/NVFP4/BF16 where XMX M=24 costs almost the same as M=16. 0 = linear chain.
-    const int default_tw = (config().quant_format == MuseQuantFormat::EXL3_MUL1) ? 15 : 23;
+    const int default_tw = muse_default_tree_width(config().quant_format);
     const int tw_cfg = (int)env_int("XE_MUSE_TREE_WIDTH", default_tw, 0, MuseGlimmerModel::kMaxVerify - 1);
     const bool coupled_gumbel_req = !greedy && !sp.has_penalties() && !sp.reports_logprobs() &&
                                     sp.suppressed_token_id < 0 && sp.temperature > 0.0f &&
