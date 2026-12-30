@@ -254,6 +254,8 @@ SUITES = [
     cpp("test_kv_pool_concurrency_cpu", srcs=["src/l0_runtime.cpp"], opt=["-O1", "-g", "-fsanitize=thread"],
         flags=GC + PTHREAD),
     cpp("test_dense_batch_scheduler_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
+    cpp("test_c16_swarm_batching_cpu", srcs=TOK + STRUCT,
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_runtime_controls_cpu", flags=PTHREAD),
     cpp("test_qwen4_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_muse_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),

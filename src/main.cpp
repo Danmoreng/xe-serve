@@ -4067,6 +4067,8 @@ public:
     std::atomic<uint64_t> swarm_dp_zero_capacity_{0};
     std::atomic<uint64_t> swarm_dp_invalid_telemetry_{0};
     bool swarm_dp_invalid_logged_ = false;
+    std::atomic<uint64_t> swarm_conf_invalid_telemetry_{0};
+    bool swarm_conf_invalid_logged_ = false;
     std::vector<xe2::Q4LiveSlotState> slot_live_;
     uint64_t slot_tick_ = 0;
     std::mutex mu_;
@@ -4132,6 +4134,7 @@ public:
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             adaptive_mtp_k_ = mtp_batch_k_ == 3 && xe2::env_flag_on("XE_MTP_ADAPTIVE_K");
         }
+        interleave_.adaptive_budget_enabled = xe2::env_flag_on("XE_ENABLE_ADAPTIVE_INTERLEAVE");
         if (stats) queue_stats_ = std::move(stats);
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
@@ -4446,44 +4449,48 @@ private:
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
                           std::vector<int>& free_slots) {
         const int input_slots = (int)indices.size();
-        if (input_slots < 1 || input_slots > xe2::kSwarmMaxSlots) return false;
-        static const bool force_swarm_m32 = [] {
-            const char* e = std::getenv("XE_DFLASH_SWARM_M32");
-            return e != nullptr && std::string(e) == "1";
-        }();
-        const bool exl3_exact16 = engine_.is_exl3() && input_slots >= 2 && !force_swarm_m32;
+        if (input_slots < 1 || input_slots > xe2::kMaxMultiSlotVerifyM) return false;
+        static const bool force_swarm_m32 = xe2::env_flag_on("XE_DFLASH_SWARM_M32");
+        static const bool disable_adaptive_m32 = !xe2::env_flag_on("XE_ENABLE_ADAPTIVE_SWARM_M32");
+        const auto budget_decision = xe2::resolve_swarm_verify_budget(xe2::SwarmVerifyBudgetPolicy{
+            engine_.is_exl3(),
+            engine_.max_decode_batch_,
+            input_slots,
+            swarm_row_alloc_dp_,
+            disable_adaptive_m32,
+            force_swarm_m32,
+        });
+        if (!budget_decision.allow_round) return false;
 
-        // EXL3 exact grouped verify is M <= 16.  Uniform mode keeps the legacy
-        // C > 8 fallback bit-for-bit.  The opt-in DP mode instead selects a
-        // priority/deficit-fair subset (8 lanes for a 16-row budget), leaving
-        // enough rows for foreground drafts while bypassed lanes age into later
-        // rounds rather than starving.
-        std::array<size_t, xe2::kSwarmMaxSlots> input_storage{};
+        // Default-ON adaptive M<=32 verify lifts EXL3 from 16 -> 32 rows (when engine_.max_decode_batch_ >= 32,
+        // failing closed to the engine's arena otherwise) so C=9..16 stay speculative instead of collapsing to
+        // plain decode. For C > participant_capacity (e.g. C=17..32 or 16-row arenas), select a priority/deficit-
+        // fair subset while bypassed lanes age into later rounds rather than starving.
+        std::array<size_t, xe2::kMaxMultiSlotVerifyM> input_storage{};
         std::array<size_t, xe2::kSwarmMaxSlots> participant_storage{};
-        size_t participant_count = (size_t)input_slots;
+        size_t participant_count = 0;
         for (int i = 0; i < input_slots; ++i) {
             input_storage[(size_t)i] = indices[(size_t)i];
-            participant_storage[(size_t)i] = indices[(size_t)i];
         }
-        if (exl3_exact16 && input_slots > 8) {
-            if (!swarm_row_alloc_dp_) return false;
-            const int effective_rows = std::min(engine_.max_decode_batch_, 16);
-            const int capacity = xe2::swarm_dp_participant_capacity(input_slots, effective_rows);
-            if (capacity < input_slots) {
-                std::array<xe2::SwarmParticipantCandidate, xe2::kSwarmMaxSlots> candidates{};
-                std::array<size_t, xe2::kSwarmMaxSlots> selected_lanes{};
-                for (int i = 0; i < input_slots; ++i) {
-                    const auto& j = *active[indices[(size_t)i]];
-                    candidates[(size_t)i] = xe2::SwarmParticipantCandidate{(size_t)i, j.slot_id, j.priority_weight};
-                }
-                participant_count = xe2::select_swarm_participants(
-                    std::span<const xe2::SwarmParticipantCandidate>(candidates.data(), (size_t)input_slots),
-                    swarm_lane_lag_, (size_t)capacity,
-                    std::span<size_t>(selected_lanes.data(), selected_lanes.size()));
-                if (participant_count == 0) return false;
-                for (size_t i = 0; i < participant_count; ++i) {
-                    participant_storage[i] = input_storage[selected_lanes[i]];
-                }
+        if (budget_decision.need_participant_selection) {
+            std::array<xe2::SwarmParticipantCandidate, xe2::kMaxMultiSlotVerifyM> candidates{};
+            std::array<size_t, xe2::kSwarmMaxSlots> selected_lanes{};
+            for (int i = 0; i < input_slots; ++i) {
+                const auto& j = *active[indices[(size_t)i]];
+                candidates[(size_t)i] = xe2::SwarmParticipantCandidate{(size_t)i, j.slot_id, j.priority_weight};
+            }
+            participant_count = xe2::select_swarm_participants(
+                std::span<const xe2::SwarmParticipantCandidate>(candidates.data(), (size_t)input_slots),
+                swarm_lane_lag_, (size_t)budget_decision.participant_capacity,
+                std::span<size_t>(selected_lanes.data(), selected_lanes.size()));
+            if (participant_count == 0) return false;
+            for (size_t i = 0; i < participant_count; ++i) {
+                participant_storage[i] = input_storage[selected_lanes[i]];
+            }
+        } else {
+            participant_count = (size_t)input_slots;
+            for (size_t i = 0; i < participant_count; ++i) {
+                participant_storage[i] = input_storage[i];
             }
         }
         const std::span<const size_t> round_indices(participant_storage.data(), participant_count);
@@ -4505,7 +4512,7 @@ private:
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
 
-        // Row budget: anchor per selected slot + k_i drafts, sum(1 + k_i) <= min(max_decode_batch_, 32).
+        // Row budget: anchor per selected slot + k_i drafts, sum(1 + k_i) <= min(max_decode_batch_, max_verify_rows).
         std::array<int8_t, max_lanes> k_want;
         k_want.fill(-1);
         for (int i = 0; i < slots; ++i) {
@@ -4518,16 +4525,13 @@ private:
             k_want[i] = (int8_t)std::max(0, k);
         }
         xe2::SwarmCaps swarm_caps{};
-        if (exl3_exact16) {
-            // Keep EXL3 multi-slot speculative verify within one exact grouped M <= 16 pass (avoids 2x slice reads).
-            swarm_caps.max_verify_rows = 16;
-        }
-        // --swarm-row-alloc dp (or the XE_SWARM_ROW_ALLOC_DP environment
-        // default) is the explicit experimental opt-in for the exact finite-DP
-        // row allocator.  The default tuning is uniform weight 1.0 plus per-job
-        // acceptance telemetry; the uniform mode keeps the legacy planner unchanged.
+        swarm_caps.max_verify_rows = budget_decision.max_verify_rows;
+        // --swarm-row-alloc dp (or XE_SWARM_ROW_ALLOC_DP) selects the exact finite-DP allocator;
+        // otherwise default-ON adaptive M<=32 enables confidence-weighted unequal-row allocation
+        // (`use_conf_rows`) when XE_ENABLE_ADAPTIVE_SWARM_M32=1 is set; default keeps the legacy uniform planner.
         xe2::SwarmRoundTuning swarm_tuning;
         swarm_tuning.use_finite_dp = swarm_row_alloc_dp_;
+        swarm_tuning.use_conf_rows = budget_decision.use_conf_rows;
         for (int i = 0; i < slots; ++i) {
             const auto& j = *active[round_indices[(size_t)i]];
             swarm_tuning.priority_weight[(size_t)i] = j.priority_weight;
@@ -4536,10 +4540,7 @@ private:
         const auto plan = xe2::plan_swarm_round(swarm_caps, engine_.max_decode_batch_,
                                                 (uint16_t)((1u << slots) - 1u), k_want, swarm_state_,
                                                 &swarm_tuning);
-        static const bool swarm_trace = [] {
-            const char* e = std::getenv("XE_SWARM_TRACE");
-            return e != nullptr && std::string(e) == "1";
-        }();
+        static const bool swarm_trace = xe2::env_flag_on("XE_SWARM_TRACE");
         if (swarm_row_alloc_dp_) {
             if (plan.status == xe2::PlanStatus::Ok && plan.rows > 0) {
                 swarm_dp_rounds_active_.fetch_add(1, std::memory_order_relaxed);
@@ -4574,6 +4575,14 @@ private:
                              (unsigned long long)swarm_dp_rounds_active_.load(std::memory_order_relaxed),
                              weights.c_str(), ks.c_str());
             }
+        } else if (swarm_tuning.use_conf_rows && plan.status == xe2::PlanStatus::InvalidTelemetry) {
+            const uint64_t n = swarm_conf_invalid_telemetry_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (!swarm_conf_invalid_logged_) {
+                swarm_conf_invalid_logged_ = true;
+                std::fprintf(stderr,
+                             "[swarm-conf] invalid telemetry: planner failed closed to plain decode (count=%llu); further occurrences are counted silently\n",
+                             (unsigned long long)n);
+            }
         }
         if (plan.rows == 0) return false;
         int rows = 0;
@@ -4582,8 +4591,7 @@ private:
         // Phase 1: check zero-GPU-cost suffix/prompt lookup first; pack remaining active drafting slots into
         // <= 16-row batched propose chunks (XE_DFLASH_BATCH_PROPOSE=1) so shared drafter weights + lm_head are
         // read once per chunk instead of C times; fall back to serial propose_submit when C == 1 or ineligible.
-        bool any_propose_ran = false;
-        bool any_async_propose = false;
+        xe2::Q4DFlashStageBankTracker stage_banks{};
         std::array<int, max_lanes> prop_k{};
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[round_indices[i]];
@@ -4621,31 +4629,32 @@ private:
                 auto& j = *active[round_indices[(size_t)idx]];
                 bslots[(size_t)s] = xe2::Q4DFlash2BatchSlot{j.dflash, j.cur_tok, j.cur_pos, ch.k[(size_t)s], nullptr};
             }
-            bool chunk_async = false;
             if (batch_leader != nullptr && batch_leader->can_batch_propose(bslots.data(), ch.n_slots)) {
-                any_propose_ran = true;
-                chunk_async = batch_leader->propose_batch_slots(bslots.data(), ch.n_slots);
+                if (stage_banks.need_wrap_sync(xe2::Qwen4DFlash2Drafter::kBatchStageBanks)) {
+                    // Wrap-around sync strictly before bank 0 is reused when > kBatchStageBanks (8)
+                    // async batched chunks are queued (C=16, K=7 packs 8 chunks => zero wrap syncs).
+                    engine_.sync_replay_queue();
+                    stage_banks.on_wrap_synced();
+                }
+                const int bank = stage_banks.next_bank();
+                const bool chunk_async = batch_leader->propose_batch_slots(bslots.data(), ch.n_slots, bank);
+                stage_banks.on_batched_submit(chunk_async);
             } else {
+                bool chunk_async = false;
                 for (int s = 0; s < ch.n_slots; ++s) {
-                    any_propose_ran = true;
                     if (bslots[(size_t)s].drafter->propose_submit(bslots[(size_t)s].anchor_tok,
                                                                   bslots[(size_t)s].anchor_pos,
                                                                   bslots[(size_t)s].k)) {
                         chunk_async = true;
                     }
                 }
-            }
-            if (chunk_async) any_async_propose = true;
-            if (ci + 1 < batch_chunks.size() && any_async_propose) {
-                // Multiple chunks (>16 rows, e.g. C=9..16 Swarm) reuse batch_leader's staging buffer.
-                engine_.sync_replay_queue();
-                any_async_propose = false;
+                stage_banks.on_serial_submit(chunk_async);
             }
         }
-        if (any_async_propose) {
+        if (stage_banks.any_async_propose) {
             // Completing all submitted propose graphs also completes any deferred commit/ingest ahead of them.
             engine_.sync_replay_queue();
-        } else if (!any_propose_ran) {
+        } else if (!stage_banks.any_propose_ran) {
             // No propose ran on the replay queue: drain any deferred commit/ingest before target verify.
             engine_.drain_deferred();
         }
@@ -4885,6 +4894,10 @@ private:
                     const double beta = swarm_tuning.allocator_config.ema_beta;
                     const double sample = (double)raw_accepted / (double)draft.k;
                     j.swarm_acceptance_ema = beta * j.swarm_acceptance_ema + (1.0 - beta) * sample;
+                } else if (budget_decision.use_conf_rows) {
+                    // Gently decay parked anchor-only lanes toward a neutral probe prior so they
+                    // re-enter speculation when their output transitions into an easier span.
+                    j.swarm_acceptance_ema = 0.90 * j.swarm_acceptance_ema + 0.10 * 0.35;
                 }
             }
             if (j.suffix != nullptr) {
@@ -5921,10 +5934,12 @@ private:
                 int ch = 0;
                 bool is_last = false;
                 int out_tok = 0;
+                const bool has_dflash = (j->dflash != nullptr);
+                const bool is_vision = j->vision.context.active() || !j->vision.keys.empty();
                 if (prefill_layer_slice_ > 0) {
                     if (!active_slice_.in_flight()) {
-                        // Keep DFlash prefill chunking stable across C=1 and C=2.
-                        eff_chunk = has_decoding && !j->dflash ? std::min(prefill_chunk_, 512) : prefill_chunk_;
+                        // Keep DFlash full-chunk & vision 512-cap shapes stable; adapt text prefill chunking to T*.
+                        eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, has_dflash, is_vision);
                         ch = (j->tier2.system_len > 0)
                             ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                             : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
@@ -5951,9 +5966,13 @@ private:
                     const xe2::LayerSlicePlan plan = active_slice_.next_slice();
                     for (int k = 0; k < ch; ++k) pos_buf[k] = plan.token_begin + k;
                     const bool want_lm = plan.is_last_slice && is_last;
+                    const auto t_slice0 = std::chrono::steady_clock::now();
                     engine_.prefill_chunk_layer_slice(&j->req.prompt_ids[plan.token_begin], pos_buf.data(), ch,
                                                       plan.layer_begin, plan.layer_end,
                                                       want_lm ? &out_tok : nullptr, want_lm, nullptr, true);
+                    const double slice_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_slice0).count();
+                    interleave_.observe_prefill_ms(ch, slice_ms, has_decoding);
                     active_slice_.complete_slice(plan);
                     if (!plan.is_last_slice) {
                         // Yield to decoding slots after this layer slice (~3.5 ms/layer) for <= 15 ms p99 TBT.
@@ -5961,9 +5980,8 @@ private:
                     }
                     sliced_job_.reset();
                 } else {
-                    // Keep DFlash prefill chunking stable across C=1 and C=2. Changing QSA
-                    // prefill shapes when the other slot starts decoding can change vision logits.
-                    eff_chunk = has_decoding && !j->dflash ? std::min(prefill_chunk_, 512) : prefill_chunk_;
+                    // Keep DFlash full-chunk & vision 512-cap shapes stable; adapt text prefill chunking to T*.
+                    eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, has_dflash, is_vision);
                     ch = (j->tier2.system_len > 0)
                         ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                         : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
@@ -6029,8 +6047,12 @@ private:
                     }
                     if (!pp_pipelined) {
                         set_qwen4_cert_sampling(engine_, j->req.sampling, j->req.structured.get());
+                        const auto t_pre0 = std::chrono::steady_clock::now();
                         engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                               is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                        const double pre_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_pre0).count();
+                        interleave_.observe_prefill_ms(ch, pre_ms, has_decoding);
                     }
                 }
                 if (auto* df = j->dflash) {
@@ -6197,6 +6219,14 @@ private:
                 cur_positions.push_back(active[i]->cur_pos);
             }
             interleave_.on_decode();
+            struct DecodeStepTimer {
+                xe2::Qwen4InterleavePolicy& policy;
+                std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+                ~DecodeStepTimer() {
+                    policy.observe_decode_ms(
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                }
+            } dec_step_timer{interleave_};
 
             int M = (int)dec_indices.size();
             // Agentic Turbo jump-forward (opt-in via XE_STRUCTURED_SPEC=1): batch-feed grammar-forced runs

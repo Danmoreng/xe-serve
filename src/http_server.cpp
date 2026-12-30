@@ -2940,6 +2940,7 @@ struct GenResult {
     std::string matched_stop; // stop string that ended generation, if any
     std::string full_reasoning;
     std::string full_content;
+    int reasoning_tokens = 0; // O(1) incrementally tracked reasoning tokens
     std::vector<ParsedToolCall> tool_calls;
     bool tool_call_cut = false; // a streamed call ended cut (output ended inside it, or its body did not parse)
 };
@@ -3090,18 +3091,19 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         }
         return !stop_filter.stopped();
     };
-    auto feed_visible = [&](int32_t tid, const std::string& text) -> bool {
+    auto feed_visible = [&](int32_t tid, const std::string& text, int token_units = 1) -> bool {
         if (text.empty()) return true;
         // The native opener ends reasoning. In the rest of the turn, literal
         // [THINK] text in JSON arguments must reach the tool parser verbatim.
         if (!is_chat || mistral_body) return feed_split(tid, ReasoningDelta{"", text});
-        const auto delta = rsplit.push(tid, text);
+        const auto delta = rsplit.push(tid, text, token_units);
         if (tools_enabled && tool_format == ToolFormat::MistralV15 &&
             tid >= 0 && tid == p.greq.thinking_tool_call_id && tok.is_special_token(tid)) mistral_body = true;
         return feed_split(tid, delta);
     };
 
     int cb_tok_count = 0;
+    int pending_sdec_tokens = 0;
     auto peer_disconnected = [&]() -> bool {
         struct pollfd pfd{};
         pfd.fd = cfd;
@@ -3149,16 +3151,24 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
                 // P2-9: Flush pending UTF-8 bytes from StreamDecoder BEFORE the control tag!
                 if (is_chat) {
                     std::string pre = sdec.finish();
-                    if (!pre.empty() && !feed_visible(-1, pre)) return false;
+                    const int pre_units = pending_sdec_tokens;
+                    pending_sdec_tokens = 0;
+                    if (!pre.empty() && !feed_visible(-1, pre, pre_units)) return false;
                     if (stop_reports) stop_reports->record(nullptr, raw_tok);
-                    if (!feed_visible(tid, raw_tok)) return false;
+                    if (!feed_visible(tid, raw_tok, /*token_units=*/0)) return false;
                 }
                 return true;
             }
             std::string piece = sdec.push(tid);
             if (stop_reports) stop_reports->record(info, raw_tok);
             else if (sink.logprobs) sink.logprobs->record(info, raw_tok);
-            return feed_visible(tid, piece);
+            if (piece.empty()) {
+                ++pending_sdec_tokens;
+                return true;
+            }
+            const int piece_units = 1 + pending_sdec_tokens;
+            pending_sdec_tokens = 0;
+            return feed_visible(tid, piece, piece_units);
         });
     } catch (const std::exception& ex) {
         p.greq.abort_probe = nullptr;
@@ -3174,8 +3184,10 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     if (!r.client_disconnected && !tool_loop_triggered) {
         std::string tail = sdec.finish();
+        const int tail_units = pending_sdec_tokens;
+        pending_sdec_tokens = 0;
         if (!tail.empty() && !stop_filter.stopped() && !tool_loop_triggered) {
-            feed_visible(-1, tail);
+            feed_visible(-1, tail, tail_units);
         }
         if (is_chat && !stop_filter.stopped() && !tool_loop_triggered) {
             feed_split(-1, rsplit.finish());
@@ -3211,6 +3223,11 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         }
     }
     if (r.stats.prompt_tokens <= 0) r.stats.prompt_tokens = (int)p.greq.prompt_ids.size();
+    if (!r.full_reasoning.empty()) {
+        r.reasoning_tokens = std::min(r.stats.completion_tokens, std::max(0, rsplit.reasoning_tokens()));
+    } else {
+        r.reasoning_tokens = 0;
+    }
     return r;
 }
 
@@ -3755,6 +3772,15 @@ int run_openai_http_server(
                     sse_started = true;
                 }
 
+                // Pre-format invariant SSE JSON prefix (req_id, created, model_id) once per streaming
+                // request and reuse a single frame buffer across tokens to avoid per-token re-escaping.
+                xe2::HttpSsePrefix sse_prefix;
+                std::string sse_buf;
+                if (stream) {
+                    sse_prefix = xe2::HttpSsePrefix::make(json_escape(req_id), created, json_escape(cfg.model_id));
+                    sse_buf.reserve(512);
+                }
+
                 // Defer the initial role chunk until the first generated token arrives (or finish
                 // on empty output) so streaming clients and benchmarks (e.g. llama-benchy ttfr)
                 // measure real post-prefill TTFT while SSE keepalive comments still cover prefill.
@@ -3762,12 +3788,8 @@ int run_openai_http_server(
                 auto emit_chat_init = [&](auto&& writer) -> bool {
                     if (chat_init_sent) return true;
                     chat_init_sent = true;
-                    std::string init_chunk =
-                        "data: {\"id\":" + json_escape(req_id) +
-                        ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-                        ",\"model\":" + json_escape(cfg.model_id) +
-                        ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
-                    return writer(init_chunk);
+                    sse_prefix.format_chat_init(sse_buf);
+                    return writer(sse_buf);
                 };
 
                 xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval);
@@ -3783,38 +3805,37 @@ int run_openai_http_server(
                 };
 
                 xe2::HttpLogprobReports token_reports;
-                auto chat_chunk = [&](const std::string& delta_obj) -> bool {
+                auto chat_field_chunk = [&](std::string_view field_prefix, const std::string& raw_val) -> bool {
                     if (!emit_chat_init(send_sse_frame)) return false;
                     const auto logprobs_field = token_reports.deliver(tok, true, true);
-                    return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
-                                          ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-                                          ",\"model\":" + json_escape(cfg.model_id) +
-                                          ",\"choices\":[{\"index\":0,\"delta\":" + delta_obj + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
+                    sse_prefix.format_chat_field_delta(sse_buf, field_prefix, json_escape(raw_val), logprobs_field);
+                    return send_sse_frame(sse_buf);
+                };
+                auto chat_chunk = [&](std::string_view delta_obj) -> bool {
+                    if (!emit_chat_init(send_sse_frame)) return false;
+                    const auto logprobs_field = token_reports.deliver(tok, true, true);
+                    sse_prefix.format_chat_delta(sse_buf, delta_obj, logprobs_field);
+                    return send_sse_frame(sse_buf);
                 };
                 auto text_chunk = [&](const std::string& txt) -> bool {
                     const auto logprobs_field = token_reports.deliver(tok, false, true);
-                    return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
-                                          ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
-                                          ",\"model\":" + json_escape(cfg.model_id) +
-                                          ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
+                    sse_prefix.format_text_delta(sse_buf, json_escape(txt), logprobs_field);
+                    return send_sse_frame(sse_buf);
                 };
                 GenSink sink;
                 if (prep.greq.sampling.reports_logprobs()) sink.logprobs = &token_reports;
                 if (stream) {
                     if (prep.return_progress) {
-                        const std::string req_id_json = json_escape(req_id);
-                        const std::string model_id_json = json_escape(cfg.model_id);
-                        sink.on_prompt_progress = [&, is_chat, req_id_json, created, model_id_json](
-                                                      const xe2::PromptProgress& prog) -> bool {
+                        sink.on_prompt_progress = [&, is_chat, created](const xe2::PromptProgress& prog) -> bool {
                             return send_sse_frame(xe2::build_prompt_progress_sse(
-                                is_chat, req_id_json, created, model_id_json, prog));
+                                is_chat, sse_prefix.req_id_json, created, sse_prefix.model_id_json, prog));
                         };
                     }
                     sink.on_reasoning = [&](const std::string& st) -> bool {
-                        return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
+                        return is_chat ? chat_field_chunk("\"reasoning_content\":", st) : text_chunk(st);
                     };
                     sink.on_content = [&](const std::string& st) -> bool {
-                        return is_chat ? chat_chunk("{\"content\":" + json_escape(st) + "}") : text_chunk(st);
+                        return is_chat ? chat_field_chunk("\"content\":", st) : text_chunk(st);
                     };
                     sink.on_tool_call = [&](const ParsedToolCall& tc) -> bool {
                         return chat_chunk("{\"tool_calls\":[" + format_tool_call_json(tc, /*include_index=*/true) + "]}");
@@ -3850,15 +3871,9 @@ int run_openai_http_server(
                 const std::string& full_content = gen.full_content;
                 const std::vector<ParsedToolCall>& all_tool_calls = gen.tool_calls;
 
-                // Reasoning-token count for usage.completion_tokens_details.reasoning_tokens
-                // (mirrors the /v1/responses path below): tokenize the reasoning block, capped at the
-                // completion total. Clients that read this field (Hermes usage accounting) otherwise
-                // leave the counter at 0 even when reasoning_content is full.
-                int reasoning_tokens = 0;
-                if (!full_reasoning.empty()) {
-                    reasoning_tokens = std::min(stats.completion_tokens,
-                        (int)tok.encode(full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
-                }
+                // O(1) incrementally tracked reasoning-token count from ReasoningSplitter
+                // (avoids full BPE re-tokenization of full_reasoning on the request thread).
+                const int reasoning_tokens = gen.reasoning_tokens;
 
                 if (is_chat && !all_tool_calls.empty() && stats.finish_reason == "stop") {
                     stats.finish_reason = "tool_calls";
@@ -3869,35 +3884,19 @@ int run_openai_http_server(
                         if (is_chat) {
                             emit_chat_init([&](const std::string& s) { return send_str(cfd, s); });
                         }
-                        std::string fin_chunk;
-                        if (is_chat) {
-                            fin_chunk = "data: {\"id\":" + json_escape(req_id) +
-                                        ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-                                        ",\"model\":" + json_escape(cfg.model_id) +
-                                        ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_escape(stats.finish_reason) + "}]}\n\n";
-                        } else {
-                            fin_chunk = "data: {\"id\":" + json_escape(req_id) +
-                                        ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
-                                        ",\"model\":" + json_escape(cfg.model_id) +
-                                        ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" + json_escape(stats.finish_reason) + "}]}\n\n";
-                        }
-                        send_str(cfd, fin_chunk);
-                        std::string uch =
-                            "data: {\"id\":" + json_escape(req_id) +
-                            ",\"object\":" + json_escape(is_chat ? "chat.completion.chunk" : "text_completion") +
-                            ",\"created\":" + std::to_string(created) +
-                            ",\"model\":" + json_escape(cfg.model_id) +
-                            ",\"choices\":[]";
+                        sse_prefix.format_finish(sse_buf, is_chat, json_escape(stats.finish_reason));
+                        send_str(cfd, sse_buf);
+                        sse_prefix.format_usage_prefix(sse_buf, is_chat);
                         if (prep.include_usage) {
-                            uch += ",\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
-                                   ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
-                                   ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
-                                   "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
-                                   "}}";
+                            sse_buf += ",\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
+                                       ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
+                                       ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
+                                       ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                                       "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                                       "}}";
                         }
-                        uch += ",\"timings\":" + build_timings_json(stats) + "}\n\n";
-                        send_str(cfd, uch);
+                        sse_buf += ",\"timings\":" + build_timings_json(stats) + "}\n\n";
+                        send_str(cfd, sse_buf);
                         send_str(cfd, "data: [DONE]\n\n");
                     }
                 } else {
@@ -4235,10 +4234,7 @@ int run_openai_http_server(
                 metric_request.reset();
                 if (gen.client_disconnected) return;
                 xe2::proto::UsageCounts usage = usage_from(gen.stats);
-                if (!gen.full_reasoning.empty()) {
-                    usage.reasoning_tokens = std::min(usage.completion_tokens,
-                        (int)tok.encode(gen.full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
-                }
+                usage.reasoning_tokens = gen.reasoning_tokens;
                 std::string inc_reason;
                 if (gen.stats.finish_reason == "length") inc_reason = "max_output_tokens";
                 else if (gen.stats.finish_reason == "tool_loop" || gen.stats.finish_reason == "repetition" ||
