@@ -114,14 +114,15 @@ Packed execution needs the updated `nemochonk_vision` module and
 `ONLY_STEMS=nemochonk_vision,exl3_dense_prefill_l2 bash kernels/build_all.sh`
 or set `XE_NC_VISION_EXL3=0` with an earlier Pixtral pack.
 
-For two to four NemoChonk slots on **one GPU or `--tp 2`**, pass `--max-concurrent 2`,
-`3` or `4` with `--vision` or an explicit `--vision-residency ram|vram`.
-Multi-slot serving stays text-only by default. Each request binds its own image
-rows during prefill. The encoder is shared and uses the existing image cache.
-Image encoding holds the engine lock, so several uncached images in one prefill
-segment can delay other requests' decode steps. Vision supports at most four
-slots. With `--tp 2` the encoder and its VRAM reserve stay on the first GPU.
-EP and multi-stage PP are unsupported in this mode.
+For NemoChonk slots on **one GPU or `--tp 2`**, pass `--max-concurrent 2..4`
+(one GPU) or `2..16` (`--tp 2`) with `--vision` or an explicit
+`--vision-residency ram|vram`. Multi-slot serving stays text-only by default.
+Each request binds its own image rows during prefill. The encoder is shared and
+uses the existing image cache. Image encoding holds the engine lock, so several
+uncached images in one prefill segment can delay other requests' decode steps.
+Vision supports at most four slots on one GPU and sixteen on `--tp 2`. With
+`--tp 2` the encoder and its VRAM reserve stay on the first GPU. EP and
+multi-stage PP are unsupported in this mode.
 
 ## Memory and cache
 
