@@ -202,6 +202,40 @@ int main() {
     CHECK(ex2.profile == "qwen38-flashnext-180b-2gpu-ep" && ex2.command.find("--ep 2 --devices all") != std::string::npos);
     CHECK(ex2.command.find("--pp auto") == std::string::npos && ex2.command.find("--moe-cache-slots") == std::string::npos);
 
+    // Issue #560: native exl3_ngram_trellis shard stubs in quantization_config.json (e.g. bpw=2.0625)
+    // must be skipped while real matrix tensors and lookalike names stay fail-closed.
+    {
+        Exl3Config ng = Exl3Config::parse_json(
+            R"({"quant_method":"exl3","version":"1.7.1","bits":4.04,"head_bits":6,"codebook":"mul1","tensor_storage":{)"
+            R"("model.language_model.layers.0.self_attn.q_proj":{"quant_format":"exl3","bits_per_weight":5,"stored_tensors":{"w.mul1":{}}},)"
+            R"("model.language_model.layers.1.ple.ple_embedding.ngram_embedding":{"quant_format":"exl3","bits_per_weight":2.0625,"stored_tensors":{}},)"
+            R"("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0":{"quant_format":"exl3","bits_per_weight":2.0625,"stored_tensors":{"w.mul1":{}}},)"
+            R"("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127":{"quant_format":"exl3","bits_per_weight":2.0625,"stored_tensors":{"w.mul1":{}}}}})");
+        CHECK(ng.tensors.size() == 1);
+        CHECK(ng.tensors.count("model.language_model.layers.0.self_attn.q_proj") == 1);
+        CHECK(ng.tensors.at("model.language_model.layers.0.self_attn.q_proj").bits2 == 10);
+        CHECK(ng.tensors.count("model.language_model.layers.1.ple.ple_embedding.ngram_embedding") == 0);
+        CHECK(ng.tensors.count("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0") == 0);
+        CHECK(ng.tensors.count("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127") == 0);
+        // Negative controls: real matrix tensor at bpw=2.0625 or non-half-bit 2.1 must fail closed.
+        CHECK(throws([&] {
+            (void)Exl3Config::parse_json(
+                R"({"quant_method":"exl3","codebook":"mul1","tensor_storage":{)"
+                R"("model.language_model.layers.0.self_attn.q_proj":{"quant_format":"exl3","bits_per_weight":2.0625,"stored_tensors":{"w.mul1":{}}}}})");
+        }));
+        CHECK(throws([&] {
+            (void)Exl3Config::parse_json(
+                R"({"quant_method":"exl3","codebook":"mul1","tensor_storage":{)"
+                R"("model.language_model.layers.0.mlp.down_proj":{"quant_format":"exl3","bits_per_weight":2.1,"stored_tensors":{"w.mul1":{}}}}})");
+        }));
+        // Adversarial negative control: lookalike suffix must NOT bypass validation.
+        CHECK(throws([&] {
+            (void)Exl3Config::parse_json(
+                R"({"quant_method":"exl3","codebook":"mul1","tensor_storage":{)"
+                R"("model.language_model.layers.1.ple.ple_embedding.ngram_embedding_proj":{"quant_format":"exl3","bits_per_weight":2.0625,"stored_tensors":{"w.mul1":{}}}}})");
+        }));
+    }
+
     std::printf("qwen38-180b-exl3-loader-cpu: PASS %d checks, FAIL %d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

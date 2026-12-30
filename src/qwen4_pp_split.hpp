@@ -81,6 +81,9 @@ inline std::vector<int> pp_balanced_bounds(const std::vector<uint64_t>& layer_by
 struct PPCensus {
     std::vector<uint64_t> layer_bytes;    // resident bytes per decoder layer (all tensors)
     std::vector<uint64_t> expert_bytes;   // routed-expert part of layer_bytes
+    // TP-sharded linear/state projections inside layer_bytes (Q/K/V/O, GDN in/out projections).
+    // Norms, HC, router, shared expert, indexer and PLE stay replicated under SP-MoE (#535 H1).
+    std::vector<uint64_t> layer_tp_shardable_bytes;
     uint64_t front_extra = 0;
     uint64_t back_extra = 0;
     uint64_t resident_total() const {
@@ -115,25 +118,88 @@ inline bool pp_census_direct_bf16_proj(const std::string& prefix) {
 
 inline uint64_t pp_census_align64(uint64_t n) { return (n + 63) & ~uint64_t{63}; }
 
+inline bool pp_census_is_kroq_header(const std::string& name) {
+    return pp_census_ends_with(name, ".kroq_v1.header") || pp_census_ends_with(name, ".kroq.header") ||
+           pp_census_ends_with(name, ".xefitq_v4p1.header") || pp_census_ends_with(name, ".xefitq_v4.header") ||
+           pp_census_ends_with(name, ".xefitq.header");
+}
+
+inline bool pp_census_is_kroq_zipf_header(const std::string& name) {
+    return pp_census_ends_with(name, ".kroq_v1_zipf.header") || pp_census_ends_with(name, ".kroq_zipf.header") ||
+           pp_census_ends_with(name, ".kroq.zipf.header") || pp_census_ends_with(name, ".krz1.header") ||
+           pp_census_ends_with(name, ".xefitq_v4p1_zipf.header") || pp_census_ends_with(name, ".xefitq_zipf.header") ||
+           pp_census_ends_with(name, ".xez4.header");
+}
+
+inline bool pp_census_is_kroq_meta_only(const std::string& name) {
+    return pp_census_is_kroq_header(name) || pp_census_is_kroq_zipf_header(name) ||
+           pp_census_ends_with(name, ".s_row") || pp_census_ends_with(name, ".g_scale") ||
+           pp_census_ends_with(name, ".warped_lut_s8") ||
+           pp_census_ends_with(name, ".tier_bpw_n16") || pp_census_ends_with(name, ".tier_offsets");
+}
+
+// Tensor names whose device weights are sliced across TP ranks in Qwen4Engine::load_weights (#535 H1).
+// Shared experts are replicated when SP-MoE is active, so they intentionally stay out of this list.
+inline bool pp_census_is_tp_sharded_tensor(const std::string& name) {
+    static constexpr const char* kMarkers[] = {
+        ".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj", ".self_attn.o_proj",
+        ".linear_attn.in_proj_qkv", ".linear_attn.in_proj_z", ".linear_attn.in_proj_a",
+        ".linear_attn.in_proj_b", ".linear_attn.out_proj", ".linear_attn.conv1d",
+        ".linear_attn.A_log", ".linear_attn.dt_bias",
+    };
+    for (const char* marker : kMarkers) {
+        if (name.find(marker) != std::string::npos) return true;
+    }
+    return false;
+}
+
 // Device-resident byte census used by explicit --pp and --pp auto. EXL3 needs its loader contract rather
 // than raw-file bytes: .mul1 is host-only metadata, scales are always uploaded as uint16, dense spine
 // projections with bits2 >= 12 can become int8_had128 under the default XE_EXL3_DENSE_I8 path, and the
 // small PLE/QSA-indexer side projections are unpacked to BF16. Routed experts repack bit-for-bit.
+// KroQ (KRQ1/KRZ1 + legacy XEV4/XEZ4) folds .s_row/.g_scale into FP16 .svh, drops host-only headers/
+// Zipf tables, expands linear .suh_bit1 to BF16 on device (16x), and counts tied Zipf lm_head + inv_perm.
 inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& infos, bool is_exl3,
                                             bool exl3_dense_i8, bool bf16_lm_head) {
     PPCensus c;
-    const std::string lp = "model.language_model.layers.";
-    int L = 0;
-    for (const auto& t : infos) {
-        if (t.name.compare(0, lp.size(), lp) != 0) continue;
-        const char* p = t.name.c_str() + lp.size();
+    bool is_kroq = false;
+    if (!is_exl3) {
+        for (const auto& t : infos) {
+            if (pp_census_is_kroq_header(t.name) || pp_census_is_kroq_zipf_header(t.name)) {
+                is_kroq = true;
+                break;
+            }
+        }
+    }
+    auto parse_layer_idx = [&](const std::string& name, const std::string& prefix, int& out_layer) -> bool {
+        if (name.compare(0, prefix.size(), prefix) != 0) return false;
+        const char* p = name.c_str() + prefix.size();
         int layer = 0;
         bool digits = false;
         while (*p >= '0' && *p <= '9') { layer = layer * 10 + (*p - '0'); digits = true; ++p; }
-        if (digits && *p == '.') L = std::max(L, layer + 1);
+        if (!digits || *p != '.') return false;
+        out_layer = layer;
+        return true;
+    };
+    std::string lp = "model.language_model.layers.";
+    int L = 0;
+    for (const auto& t : infos) {
+        int layer = 0;
+        if (parse_layer_idx(t.name, lp, layer)) L = std::max(L, layer + 1);
+    }
+    if (L == 0 && is_kroq) {
+        for (const char* alt : {"model.layers.", "backbone.layers.", "layers."}) {
+            int alt_l = 0;
+            for (const auto& t : infos) {
+                int layer = 0;
+                if (parse_layer_idx(t.name, alt, layer)) alt_l = std::max(alt_l, layer + 1);
+            }
+            if (alt_l > 0) { lp = alt; L = alt_l; break; }
+        }
     }
     c.layer_bytes.assign((size_t)L, 0);
     c.expert_bytes.assign((size_t)L, 0);
+    c.layer_tp_shardable_bytes.assign((size_t)L, 0);
 
     std::unordered_set<std::string> exl3_i8_dense;
     std::unordered_set<std::string> exl3_bf16_direct;
@@ -154,6 +220,16 @@ inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& i
     }
 
     auto census_bytes = [&](const PPCensusTensor& t) -> uint64_t {
+        if (is_kroq) {
+            if (pp_census_is_kroq_meta_only(t.name)) return 0;
+            const bool is_zipf = (t.name.find("zipf") != std::string::npos ||
+                                  t.name.find(".krz1.") != std::string::npos ||
+                                  t.name.find(".xez4.") != std::string::npos);
+            if (!is_zipf && pp_census_ends_with(t.name, ".suh_bit1")) {
+                return pp_census_align64(t.nbytes * 16ULL); // bit-1 suh expands to BF16 (2 B/elem) on device
+            }
+            return pp_census_align64(t.nbytes);
+        }
         if (!is_exl3) return pp_census_align64(t.nbytes);
         if (pp_census_ends_with(t.name, ".mul1")) return 0;
         if (pp_census_ends_with(t.name, ".suh") || pp_census_ends_with(t.name, ".svh")) {
@@ -173,25 +249,51 @@ inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& i
         return pp_census_align64(t.nbytes);
     };
 
+    bool saw_zipf_inv_perm = false;
+    bool has_explicit_lm_head = false;
+    if (is_kroq) {
+        for (const auto& t : infos) {
+            if (t.name.compare(0, 8, "lm_head.") == 0 || t.name.compare(0, 7, "output.") == 0 ||
+                t.name.compare(0, 5, "head.") == 0) {
+                has_explicit_lm_head = true;
+            }
+            if (pp_census_ends_with(t.name, ".inv_perm")) saw_zipf_inv_perm = true;
+        }
+    }
+
     for (const auto& t : infos) {
         const uint64_t bytes = census_bytes(t);
         if (bytes == 0) continue;
-        if (t.name.compare(0, lp.size(), lp) == 0) {
-            const char* p = t.name.c_str() + lp.size();
-            int layer = 0;
-            bool digits = false;
-            while (*p >= '0' && *p <= '9') { layer = layer * 10 + (*p - '0'); digits = true; ++p; }
-            if (digits && *p == '.' && layer >= 0 && layer < L) {
+        int layer = 0;
+        if (parse_layer_idx(t.name, lp, layer)) {
+            if (layer >= 0 && layer < L) {
                 c.layer_bytes[(size_t)layer] += bytes;
-                if (t.name.find(".mlp.experts.") != std::string::npos) c.expert_bytes[(size_t)layer] += bytes;
+                if (t.name.find(".mlp.experts.") != std::string::npos || t.name.find(".experts.") != std::string::npos) {
+                    c.expert_bytes[(size_t)layer] += bytes;
+                } else if (pp_census_is_tp_sharded_tensor(t.name)) {
+                    c.layer_tp_shardable_bytes[(size_t)layer] += bytes;
+                }
             }
             continue;
         }
-        // lm_head runs as per-row INT8 by default for dense checkpoints; EXL3 keeps its trellis layout.
-        if (!is_exl3 && t.name == "lm_head.weight") {
+        // lm_head runs as per-row INT8 by default for dense checkpoints; EXL3/KroQ keep compressed layout.
+        if (!is_exl3 && !is_kroq && t.name == "lm_head.weight") {
             c.back_extra += t.nbytes / (bf16_lm_head ? 1 : 2);
-        } else if (t.name.compare(0, 8, "lm_head.") == 0) {
+        } else if (t.name.compare(0, 8, "lm_head.") == 0 ||
+                   (is_kroq && (t.name.compare(0, 7, "output.") == 0 || t.name.compare(0, 5, "head.") == 0))) {
             c.back_extra += bytes;
+            if (is_kroq && !saw_zipf_inv_perm && pp_census_ends_with(t.name, ".row_scale")) {
+                c.back_extra += pp_census_align64(t.nbytes * 2ULL); // host-built uint32 inv_perm [V]
+            }
+        } else if (is_kroq && !has_explicit_lm_head &&
+                   (t.name.find("embed_tokens.") != std::string::npos ||
+                    t.name.find("tok_embeddings.") != std::string::npos) &&
+                   (t.name.find("zipf") != std::string::npos || t.name.find(".krz1.") != std::string::npos ||
+                    t.name.find(".xez4.") != std::string::npos)) {
+            c.back_extra += bytes;
+            if (!saw_zipf_inv_perm && pp_census_ends_with(t.name, ".row_scale")) {
+                c.back_extra += pp_census_align64(t.nbytes * 2ULL); // host-built uint32 inv_perm [V]
+            }
         }
     }
     return c;

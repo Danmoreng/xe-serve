@@ -2287,7 +2287,8 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
     if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
-    return model_family == "lfm3" || model_family == "hy_v4_flash" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
+    return model_family == "minicpmo" || model_family == "minicpmo55" ||
+           model_family == "lfm3" || model_family == "hy_v4_flash" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
            model_family == "glm5_next" || model_family == "glm5_next_text" ||
            model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
            model_family == "nemochonk" || model_family == "nemochonk_text" || model_family == "mistral5" || model_family == "mistral_large5" ||
@@ -4623,6 +4624,193 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         return;
     }
 
+    if (model_family == "minicpmo" || model_family == "minicpmo55") {
+        auto emit_mcpo_content = [&](const ChatMessage& msg) {
+            if (msg.parts.empty()) {
+                dt(msg.content);
+                return;
+            }
+            image_msgs.push_back(&msg);
+            const int32_t img_s = token_to_id("<image>");
+            const int32_t unk_id = token_to_id("<unk>");
+            const int32_t img_e = token_to_id("</image>");
+            for (size_t pi = 0; pi < msg.parts.size(); ++pi) {
+                if (pi > 0) sp("\n");
+                const auto& part = msg.parts[pi];
+                if (part.kind == ChatContentPart::Kind::Text) {
+                    dt(part.text);
+                } else if (part.kind == ChatContentPart::Kind::Image) {
+                    if (img_s >= 0 && unk_id >= 0 && img_e >= 0) {
+                        spans.push_back({"<image>", true, img_s, 1});
+                        if (part.num_image_tokens > 0) {
+                            spans.push_back({"<unk>", true, unk_id, part.num_image_tokens});
+                        }
+                        spans.push_back({"</image>", true, img_e, 1});
+                    } else {
+                        sp("<image>");
+                        for (int k = 0; k < part.num_image_tokens; ++k) sp("<unk>");
+                        sp("</image>");
+                    }
+                }
+            }
+        };
+        auto mcpo_preview_trimmed = [](const ChatMessage& msg) -> std::string {
+            if (msg.parts.empty()) return py_strip(msg.content);
+            std::string raw;
+            for (size_t pi = 0; pi < msg.parts.size(); ++pi) {
+                if (pi > 0) raw += "\n";
+                if (msg.parts[pi].kind == ChatContentPart::Kind::Text) raw += msg.parts[pi].text;
+            }
+            return py_strip(raw);
+        };
+
+        size_t num_sys = 0;
+        std::string merged_system;
+        while (num_sys < messages.size() &&
+               (messages[num_sys].role == "system" || messages[num_sys].role == "developer")) {
+            const std::string piece = py_strip(messages[num_sys].content);
+            if (!piece.empty()) {
+                if (!merged_system.empty()) merged_system += "\n\n";
+                merged_system += piece;
+            }
+            ++num_sys;
+        }
+
+        const bool has_tools = !opt.tools_json.empty();
+        if (has_tools) {
+            sp("<|im_start|>system\n");
+            sp("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+            for (const auto& tj : opt.tools_json) {
+                dt(tj + "\n");
+            }
+            std::string choice_note;
+            append_tool_choice_note(choice_note);
+            const std::string note_body = choice_note.empty() ? std::string() : choice_note.substr(2);
+            const std::string after_tools =
+                "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+                "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+                "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+                "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within "
+                "<tool_call></tool_call> XML tags\n"
+                "- Required parameters MUST be specified\n"
+                "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                "</IMPORTANT>";
+            if (!note_body.empty()) {
+                sp(after_tools + "\n\n");
+                dt(note_body + (!merged_system.empty() ? "\n\n" : ""));
+            } else {
+                sp(after_tools + (!merged_system.empty() ? "\n\n" : ""));
+            }
+            if (!merged_system.empty()) dt(merged_system);
+            sp("<|im_end|>\n");
+        } else if (num_sys > 0) {
+            sp("<|im_start|>system\n");
+            if (!merged_system.empty()) dt(merged_system);
+            sp("<|im_end|>\n");
+        }
+
+        int last_query_index = (int)messages.size() - 1;
+        for (size_t rev = messages.size(); rev-- > num_sys;) {
+            if (messages[rev].role == "user") {
+                const std::string c = mcpo_preview_trimmed(messages[rev]);
+                const bool is_tr = c.size() >= 31 &&
+                                   c.compare(0, 15, "<tool_response>") == 0 &&
+                                   c.compare(c.size() - 16, 16, "</tool_response>") == 0;
+                if (!is_tr) {
+                    last_query_index = (int)rev;
+                    break;
+                }
+            }
+        }
+
+        for (size_t i = num_sys; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            const std::string role = (m.role == "developer") ? "system" : m.role;
+            if (role == "user") {
+                sp("<|im_start|>user\n");
+                emit_mcpo_content(m);
+                sp("<|im_end|>\n");
+            } else if (role == "assistant") {
+                std::string reasoning = py_strip(m.reasoning);
+                std::string content = py_strip(m.content);
+                if (reasoning.empty()) {
+                    const size_t close = content.find("</think>");
+                    if (close != std::string::npos) {
+                        std::string head = content.substr(0, close);
+                        const size_t open = head.rfind("<think>");
+                        if (open != std::string::npos) head = head.substr(open + 7);
+                        reasoning = py_strip(head);
+                        content = py_strip(content.substr(close + 8));
+                    }
+                }
+                if ((int)i > last_query_index && !reasoning.empty()) {
+                    sp("<|im_start|>assistant\n<think>\n");
+                    dt(reasoning + "\n");
+                    sp("</think>\n\n");
+                } else {
+                    sp("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+                }
+                if (!content.empty()) {
+                    dt(content);
+                    if (!m.tool_calls.empty()) sp("\n\n");
+                }
+                for (size_t tci = 0; tci < m.tool_calls.size(); ++tci) {
+                    const auto& tc = m.tool_calls[tci];
+                    if (tc.name.empty()) {
+                        throw std::invalid_argument("Tool call is missing a function name.");
+                    }
+                    sp(tci == 0 ? "<tool_call>\n" : "\n<tool_call>\n");
+                    std::string body = "<function=" + tc.name + ">\n";
+                    body += tc.arguments_raw.empty()
+                                ? render_o11y_json_arguments(tc.arguments_json, tc.name, false)
+                                : render_o11y_json_arguments(tc.arguments_raw, tc.name, true);
+                    body += "</function>\n";
+                    dt(body);
+                    sp("</tool_call>");
+                }
+                sp("<|im_end|>\n");
+            } else if (role == "tool") {
+                if (i == num_sys || messages[i - 1].role != "tool") {
+                    sp("<|im_start|>user");
+                }
+                const std::string c = py_strip(m.content);
+                if (c.empty()) {
+                    sp("\n<tool_response>\n\n</tool_response>");
+                } else {
+                    sp("\n<tool_response>\n");
+                    dt(c);
+                    sp("\n</tool_response>");
+                }
+                if (i + 1 == messages.size() || messages[i + 1].role != "tool") {
+                    sp("<|im_end|>\n");
+                }
+            } else {
+                sp("<|im_start|>" + role + "\n");
+                dt(m.content);
+                sp("<|im_end|>\n");
+            }
+        }
+        if (add_gen) {
+            sp("<|im_start|>assistant\n");
+            if (thinking) {
+                sp("<think>\n");
+            } else {
+                sp("<think>\n\n</think>\n\n");
+                if (has_tools) {
+                    if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+                        sp("<tool_call>\n");
+                        dt("<function=" + opt.tool_choice_name + ">\n");
+                    } else if (opt.tool_choice_mode == "required") {
+                        sp("<tool_call>\n");
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     // Generic Llama / Qwen2 / Qwen3 / Nanbeige / Mistral
     if (token_to_id("<|im_start|>") >= 0) {
         bool has_sys = false;
@@ -4832,6 +5020,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         return prefix;
     }
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4" ||
+        model_family == "minicpmo" || model_family == "minicpmo55" ||
         model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
         (is_o11y_flash_ && (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next"))) {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
@@ -4950,6 +5139,18 @@ std::vector<int32_t> Tokenizer::encode_chat_with_prefix(
                 }
             }
         }
+    }
+
+    // NemoChonk renders the tools and model settings after the system prompt, right before the first user turn. They
+    // are the same for every conversation of a client, so they belong to the shareable prefix.
+    if (prefix_matches_spans &&
+        (model_family == "nemochonk" || model_family == "nemochonk_text" ||
+         model_family == "mistral5" || model_family == "mistral_large5") &&
+        messages[prefix_msg_count].role == "user" &&
+        std::none_of(messages.begin(), messages.begin() + (ptrdiff_t)prefix_msg_count,
+                     [](const ChatMessage& m) { return m.role == "user"; })) {
+        for (size_t i = head_spans.size(); i < spans.size() && !(spans[i].scaffold && spans[i].text == "[INST]"); ++i)
+            head_spans.push_back(spans[i]);
     }
 
     size_t approx_bytes = 0;
@@ -5083,15 +5284,19 @@ size_t partial_tag_suffix(const std::string& text, const std::string& tag) {
 // Gemma-4 thought channels are structural control tokens, not literal text. Unlike the Qwen/DeepSeek
 // <think> contract, a later <|channel>thought block is a new reasoning block even after one has closed,
 // and orphaned <channel|> markers (including empty repeated blocks) must never reach content.
-ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::string& piece) {
+ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::string& piece, int token_units) {
     ReasoningDelta d;
     if (piece.empty()) return d;
+    const int units = std::max(0, token_units);
 
     if (in_thinking_ && tool_call_id_ >= 0 && id == tool_call_id_) {
         std::string reasoning = std::move(hold_);
         hold_.clear();
-        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) {
+            if (!reasoning.empty()) reasoning_tokens_ += held_reasoning_tokens_;
             d.reasoning = std::move(reasoning);
+        }
+        held_reasoning_tokens_ = 0;
         d.content = piece;
         in_thinking_ = false;
         ended_by_tool_call_ = true;
@@ -5099,6 +5304,11 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
         return d;
     }
 
+    const bool started_thinking = in_thinking_;
+    const size_t prev_size = hold_.size();
+    size_t think_prev_size = started_thinking ? prev_size : 0;
+    bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
     if (trim_nl_after_end_) {
         const size_t nz = hold_.find_first_not_of("\r\n");
@@ -5131,6 +5341,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
             if (is_start) {
                 hold_.erase(0, start_tag_.size());
                 in_thinking_ = true;
+                think_prev_size = 0;
+                held_reasoning_tokens_ = 0;
+                if (!hold_.empty() && units > 0 && !piece_credited) {
+                    held_reasoning_tokens_ += units;
+                    credited_now = units;
+                    piece_credited = true;
+                }
                 continue;
             }
             // An unmatched close marker is structural noise (commonly an empty repeated block), not text.
@@ -5140,18 +5357,39 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
 
         const size_t end = hold_.find(end_tag_);
         if (end == std::string::npos) {
+            if (started_thinking && !piece_credited && units > 0) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
+            }
             if (!hold_block_) {
                 const size_t keep = partial_tag_suffix(hold_, end_tag_);
                 if (hold_.size() > keep) {
-                    d.reasoning += hold_.substr(0, hold_.size() - keep);
-                    hold_.erase(0, hold_.size() - keep);
+                    const size_t emit_n = hold_.size() - keep;
+                    d.reasoning += hold_.substr(0, emit_n);
+                    hold_.erase(0, emit_n);
+                    if (keep == 0 || emit_n > think_prev_size) {
+                        reasoning_tokens_ += held_reasoning_tokens_;
+                        held_reasoning_tokens_ = 0;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
+                    }
                 }
             }
             break;
         }
+        if (started_thinking && !piece_credited && units > 0 && end > prev_size && piece != end_tag_) {
+            held_reasoning_tokens_ += units;
+            piece_credited = true;
+        }
         const std::string reasoning = hold_.substr(0, end);
-        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) {
+            if (!reasoning.empty()) reasoning_tokens_ += held_reasoning_tokens_;
             d.reasoning += reasoning;
+        }
+        held_reasoning_tokens_ = 0;
         hold_.erase(0, end + end_tag_.size());
         in_thinking_ = false;
         const size_t nz = hold_.find_first_not_of("\r\n");
@@ -5172,7 +5410,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
 //   - to=commentary  -> d.content
 //   - to=user        -> d.content
 //   - to=<tool_name> -> d.content (carries <atem:function_calls> for downstream ATEM parser)
-ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, const std::string& piece) {
+ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, const std::string& piece, int token_units) {
     static const std::string kMsg = "<|message|>";
     static const std::string kEom = "<|eom|>";
     static const std::string kEot = "<|eot|>";
@@ -5180,6 +5418,12 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
 
     ReasoningDelta d;
     if (piece.empty()) return d;
+    const int units = std::max(0, token_units);
+    const bool started_self = (muse_state_ == MuseState::BodySelf);
+    const size_t prev_size = hold_.size();
+    size_t self_prev_size = started_self ? prev_size : 0;
+    bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
 
     for (;;) {
@@ -5231,6 +5475,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
             if (recipient == "self") {
                 muse_state_ = MuseState::BodySelf;
                 in_thinking_ = true;
+                self_prev_size = 0;
+                held_reasoning_tokens_ = 0;
+                if (!hold_.empty() && units > 0 && !piece_credited) {
+                    held_reasoning_tokens_ += units;
+                    credited_now = units;
+                    piece_credited = true;
+                }
             } else {
                 muse_state_ = MuseState::BodyContent;
                 in_thinking_ = false;
@@ -5244,20 +5495,45 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
         const size_t p_start = hold_.find(kStart);
         const size_t cut = std::min({p_eom, p_eot, p_start});
         if (cut == std::string::npos) {
+            if (muse_state_ == MuseState::BodySelf && started_self && !piece_credited && units > 0) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
+            }
             const size_t keep = std::max({partial_tag_suffix(hold_, kEom),
                                           partial_tag_suffix(hold_, kEot),
                                           partial_tag_suffix(hold_, kStart)});
             if (hold_.size() > keep) {
                 const size_t emit_n = hold_.size() - keep;
-                if (muse_state_ == MuseState::BodySelf) d.reasoning.append(hold_, 0, emit_n);
-                else d.content.append(hold_, 0, emit_n);
+                if (muse_state_ == MuseState::BodySelf) {
+                    d.reasoning.append(hold_, 0, emit_n);
+                    if (keep == 0 || emit_n > self_prev_size) {
+                        reasoning_tokens_ += held_reasoning_tokens_;
+                        held_reasoning_tokens_ = 0;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
+                    }
+                } else {
+                    d.content.append(hold_, 0, emit_n);
+                }
                 hold_.erase(0, emit_n);
             }
             break;
         }
-        if (cut > 0) {
-            if (muse_state_ == MuseState::BodySelf) d.reasoning.append(hold_, 0, cut);
-            else d.content.append(hold_, 0, cut);
+        if (muse_state_ == MuseState::BodySelf) {
+            if (started_self && !piece_credited && units > 0 && cut > prev_size) {
+                held_reasoning_tokens_ += units;
+                piece_credited = true;
+            }
+            if (cut > 0) {
+                d.reasoning.append(hold_, 0, cut);
+                reasoning_tokens_ += held_reasoning_tokens_;
+            }
+            held_reasoning_tokens_ = 0;
+        } else if (cut > 0) {
+            d.content.append(hold_, 0, cut);
         }
         if (cut == p_eom) {
             hold_.erase(0, cut + kEom.size());
@@ -5273,11 +5549,12 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
     return d;
 }
 
-ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string& piece) {
-    if (family_ == "gemma4") return push_gemma4(id, piece);
-    if (family_ == "muse_glimmer" || family_ == "muse_glimmer_text") return push_muse_glimmer(id, piece);
+ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string& piece, int token_units) {
+    if (family_ == "gemma4") return push_gemma4(id, piece, token_units);
+    if (family_ == "muse_glimmer" || family_ == "muse_glimmer_text") return push_muse_glimmer(id, piece, token_units);
     ReasoningDelta d;
     if (piece.empty()) return d;
+    const int units = std::max(0, token_units);
     if (seen_end_) {
         // The block already ended at a tool call; a close tag the model still emits is not content.
         if (ended_by_tool_call_ && piece == end_tag_) return d;
@@ -5299,8 +5576,11 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
         std::string reasoning = std::move(hold_);
         hold_.clear();
         // A held block that was blank ("<think>\n\n") carries no reasoning.
-        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) {
+            if (!reasoning.empty()) reasoning_tokens_ += held_reasoning_tokens_;
             d.reasoning = std::move(reasoning);
+        }
+        held_reasoning_tokens_ = 0;
         d.content = piece;
         in_thinking_ = false;
         seen_end_ = true;
@@ -5309,6 +5589,9 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
     }
     const bool was_thinking = in_thinking_;
     const size_t prev_size = hold_.size();
+    size_t think_prev_size = was_thinking ? prev_size : 0;
+    bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
 
     if (!in_thinking_) {
@@ -5317,6 +5600,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
             d.content += hold_.substr(0, pos);
             hold_.erase(0, pos + start_tag_.size());
             in_thinking_ = true;
+            think_prev_size = 0;
+            held_reasoning_tokens_ = 0;
+            if (!hold_.empty() && units > 0) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
+            }
         } else {
             // Check if hold_ ends with a prefix of start_tag_
             size_t keep = 0;
@@ -5351,9 +5641,19 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
             }
         }
         if (pos != std::string::npos) {
+            if (was_thinking && !piece_credited && units > 0 && pos > prev_size &&
+                !(id >= 0 && id == end_tag_id_) && piece != end_tag_) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
+            }
             std::string reasoning = hold_.substr(0, pos);
             // A held block that closed empty ("<think>\n\n</think>") carries no reasoning.
-            if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) d.reasoning += reasoning;
+            if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) {
+                if (!reasoning.empty()) reasoning_tokens_ += held_reasoning_tokens_;
+                d.reasoning += reasoning;
+            }
+            held_reasoning_tokens_ = 0;
             std::string after = hold_.substr(pos + end_tag_.size());
             size_t nz = 0;
             while (nz < after.size() && (after[nz] == '\n' || after[nz] == '\r')) ++nz;
@@ -5363,15 +5663,31 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
             in_thinking_ = false;
             seen_end_ = true;
             trim_nl_after_end_ = rem.empty();
-        } else if (!hold_block_) {
-            size_t keep = 0;
-            for (size_t k = std::min(hold_.size(), end_tag_.size() - 1); k > 0; --k) {
-                if (hold_.compare(hold_.size() - k, k, end_tag_, 0, k) == 0) { keep = k; break; }
+        } else {
+            if (was_thinking && !piece_credited && units > 0) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
             }
-            if (hold_.size() > keep) {
-                d.reasoning += hold_.substr(0, hold_.size() - keep);
-                last_out_ = hold_[hold_.size() - keep - 1];
-                hold_.erase(0, hold_.size() - keep);
+            if (!hold_block_) {
+                size_t keep = 0;
+                for (size_t k = std::min(hold_.size(), end_tag_.size() - 1); k > 0; --k) {
+                    if (hold_.compare(hold_.size() - k, k, end_tag_, 0, k) == 0) { keep = k; break; }
+                }
+                if (hold_.size() > keep) {
+                    const size_t emit_n = hold_.size() - keep;
+                    d.reasoning += hold_.substr(0, emit_n);
+                    last_out_ = hold_[emit_n - 1];
+                    hold_.erase(0, emit_n);
+                    if (keep == 0 || emit_n > think_prev_size) {
+                        reasoning_tokens_ += held_reasoning_tokens_;
+                        held_reasoning_tokens_ = 0;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
+                    }
+                }
             }
         }
     }
@@ -5384,6 +5700,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
         if (family_ == "muse_glimmer" || family_ == "muse_glimmer_text") {
             if (muse_state_ == MuseState::BodySelf) {
                 d.reasoning = std::move(hold_);
+                reasoning_tokens_ += held_reasoning_tokens_;
             } else if (muse_state_ == MuseState::BodyContent) {
                 d.content = std::move(hold_);
             } else {
@@ -5396,11 +5713,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
                                           trimmed == "assistant";
                 if (!looks_header) d.content = std::move(hold_);
             }
+            held_reasoning_tokens_ = 0;
             hold_.clear();
             return d;
         }
         if (in_thinking_ && !hold_block_) {
             d.reasoning = std::move(hold_);
+            reasoning_tokens_ += held_reasoning_tokens_;
         } else if (in_thinking_) {
             // The model opened a block after the prompt closed reasoning and never closed it: with
             // reasoning off, this text is the answer.
@@ -5409,6 +5728,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
         } else {
             d.content = std::move(hold_);
         }
+        held_reasoning_tokens_ = 0;
         hold_.clear();
     }
     return d;

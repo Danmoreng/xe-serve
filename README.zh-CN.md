@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/SergiioB/xe-serve/releases/latest"><img src="https://img.shields.io/github/v/release/SergiioB/xe-serve?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
-  <a href="docs/AGENT-UPGRADE-v0.19.0.md"><img src="https://img.shields.io/badge/upgrade-v0.19.0%20Guide-6366F1?style=flat-square" alt="v0.19.0 Upgrade Guide" /></a>
+  <a href="docs/AGENT-UPGRADE-v0.20.0.md"><img src="https://img.shields.io/badge/upgrade-v0.20.0%20Guide-6366F1?style=flat-square" alt="v0.20.0 Upgrade Guide" /></a>
   <a href="docs/HARDWARE-SETUP-GUIDE.md"><img src="https://img.shields.io/badge/setup-Hardware%20Guide-10B981?style=flat-square" alt="Hardware Setup Guide" /></a>
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/benchmarks-Verified%20Receipts-2563EB?style=flat-square" alt="Verified Benchmarks" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
@@ -90,7 +90,7 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
 | 按显卡查阅开箱配置（B570 到 2x B70 / 16 GB RAM） | [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) |
 | 查阅全部 CLI 参数、环境变量与 HTTP 接口 | [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) |
 | 查看完整实测曲线、社区结果与质量门禁 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md) |
-| 升级指南与版本变更记录 | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
+| 升级指南与版本变更记录 | [`docs/AGENT-UPGRADE-v0.20.0.md`](docs/AGENT-UPGRADE-v0.20.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
 
 ---
 

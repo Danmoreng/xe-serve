@@ -93,8 +93,11 @@ public:
 
     ze_command_list_handle_t graph_propose_ = nullptr;
     bool use_graph_ = true;
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
 
     Lfm3DFlash2Drafter(Lfm3Engine& target, const std::string& kernel_dir, const std::string& draft_dir);
+    ~Lfm3DFlash2Drafter();
     int max_draft() const { return cfg_.block_size - 1; }
     void reset_state();
     void ingest_context(int pos0, int n_ctx);

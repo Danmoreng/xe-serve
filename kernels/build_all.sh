@@ -77,10 +77,10 @@ TARGETS = [
      12, True, None),
     ("lfm3_ops", "lfm3_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     5, True, None),
+     12, True, None),
     ("hy41_ops", "hy41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     48, True, None),
+     50, True, None),
     ("hy41_ops_decode128", "hy41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DHY41_DECODE128_ONLY",
      46, True, None),
@@ -162,13 +162,19 @@ TARGETS = [
     # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
     # 152 = 147 + 5 (qwen4_ep_* pure Expert Parallelism helpers).
     # 153 = 152 + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
+    # 166 = 157 + 9 (Wave 10B: qwen4_hc_comb_norm_i8only_pre_bf16, qwen4_hc_down_w8g32_a8_pre_m16_n256, qwen4_hc_up_w8g32_a8_i8hn_pre_m64, qwen4_gdn_conv_silu_prefill_qkab, qwen4_gdn_wy_prep_c64_kbf16, qwen4_gdn_wy_recur_c64{_bf16s}_v2_4v, qwen4_qsa_xmx_prefill_{dense,sparse}_2d_bf16).
+    # 167 = 166 + 1 (Wave 11A: qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256 fused HC Part1+Part2).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     156, True, None),
-    # 137 = 136 (main #324) + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
+     171, True, None),
+    # Provably lossless 2-stage certified lm_head (INT6-g128 bounds + compaction + BF16 rescore):
+    # SIMD16 decode M=1, pure 256-GRF, 0-spill gated on bmg_g21 & bmg_g31, zero FP64.
+    ("xe_certified_lm_head", "xe_certified_lm_head.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     3, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     137, False, (
+     139, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -182,21 +188,21 @@ TARGETS = [
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
          "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",
      )),
-    # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill from the 256-GRF build, store/decode from 128-GRF.
+    # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill + split-K verify from 256-GRF, store/decode from 128-GRF.
     ("qwen4_kv_int4", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     5, True, None),
+     6, True, None),
     ("qwen4_kv_int4_decode128", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_INT4_DECODE128_ONLY",
      4, False, (
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
-    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/multislot from 128-GRF (#99).
-    # 51 = 47 + 4 (qwen4_qsa_sparse_s1_ki8_vmf4_g12_{lut256,h2}, qwen4_qsa_tile16_union, qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g4_m16).
+    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill + split-K verify from 256-GRF, store/decode/multislot from 128-GRF (#99).
+    # 57 = 51 + 6 (qwen4_qsa_sparse_verify_xmx_s1_m{2,s4d2,3,4,5} + qwen4_qsa_sparse_verify_xmx_s1_ki8_vmf4).
     ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     51, True, None),
+     57, True, None),
     ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_MANIFOLD_DECODE128_ONLY",
      42, False, (
@@ -287,9 +293,11 @@ TARGETS = [
     # 98 = 95 + 3 (exl3_mul1_moe_dec_slab_{b4,b5,b7}_ha256_fast).
     # 102 = 98 + 4 (exl3_quad_rot_asum_mwg + exl3_quad_dec_b{6,8,10}).
     # 103 = 102 + 1 (exl3_input_had128_silu_mul_actq_row_reg 1-pass reg-only SwiGLU+H128+INT8 row prep).
+    # 106 = 103 + 3 (exl3_input_had128_{actq_row_reg,gdn_norm_sig_actq_row,silu_gu_actq_row_reg}).
+    # 110 = 106 + 4 (NemoChonk EXL3 three-bit expert decode).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     103, False, (
+     110, False, (
          "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
@@ -308,24 +316,24 @@ TARGETS = [
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     116, True, None),
+     120, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     78, False, ("nc_",)),
+     91, False, ("nc_",)),  # 82 + paired GDP, grouped scoring, 4 full-tile FP8 GEMVs
     # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
-    # 7 = 1 + 6 (nc_exl3_plan_small, nc_exl3_plan_m16, nc_exl3_pair_slots, nc_exl3_expert_rot_f16, nc_exl3_expert_rot_f16_asum, nc_exl3_expert_rot_i8_g128).
+    # 8 = 1 + 7 (nc_exl3_plan_small, nc_exl3_plan_m16, nc_exl3_pair_slots, nc_exl3_expert_rot_f16, nc_exl3_expert_rot_f16_wg, nc_exl3_expert_rot_f16_asum, nc_exl3_expert_rot_i8_g128).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
      "-cl-std=CL3.0",
-     7, True, None),
+     8, True, None),
     # Muse Glimmer 1.5 (30B) + DFlash-2 Assistant + Native ViT-G/14 Vision Encoder: fractional_q4 (gs=256), NVFP4 (gs=16),
     # BF16, int4_affine/int8_symmetric (gs=32) vision, centered sandwich RMSNorm, QAT fractional_q4 (gs=32) global KV,
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     142, True, None),  # 141 + fused BF16 vision FC1 (bias + exact GELU)
+     143, True, None),  # 142 + INT4 m16 verify on tiles with inline scales
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     112, False, ("mg_",)),
+     113, False, ("mg_",)),
     # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
     # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",
@@ -349,6 +357,44 @@ TARGETS = [
      4, True, None),
     # Optional XeDraft-v2 L2-resident 16K INT4 g128 shortlist draft head (kernels/xedraft_v2_l2_head.cl): pure 128-GRF, 0-spill gated.
     ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     5, True, None),
+    # Optional XeFITQ v4.1 decode, speculative verify, Zipf-MCKP embed gather & rotated LoRA merge
+    # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    ("xefitq_v4_decode", "xefitq_v4_decode.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     73, True, None),
+    # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 fallback + 1/8 bpw Bresenham strips)
+    # (kernels/xefitq_v4_prefill.cl): auto-large-GRF (eu=8 ActQ/Strip, eu=4 XMX GEMM), 0-spill gated on bmg_g21 & bmg_g31.
+    # 57 = 52 + 5 (Wave 11A: multi2/multi3 g128 ActQ + fused GDN norm-sig / Attn gate / SiLU-mul g128 ActQ).
+    ("xefitq_v4_prefill", "xefitq_v4_prefill.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-enable-auto-large-GRF-mode",
+     57, True, None),
+    # Optional KroQ / XeFITQ v4.1 single-pass direct-register INT8 XMX batch/spec-verify (M=2..32, H_128_out)
+    # (kernels/xefitq_v4_batch_xmx.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    ("xefitq_v4_batch_xmx", "xefitq_v4_batch_xmx.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     23, True, None),
+    # Optional KroQ / XeFITQ v4.1 GPU-driven grouped MoE kernels (256-GRF M=128 + M=64 g128 + W10B M192 g128 + bucketed XMX)
+    # (kernels/xefitq_v4_moe.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    ("xefitq_v4_moe", "xefitq_v4_moe.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     66, True, None),
+    # Optional 128-GRF companion for decode / small-batch / bucket-actq (row + g128 + tile_g128) / fused-actq kernels in kernels/xefitq_v4_moe.cl (2x thread occupancy).
+    ("xefitq_v4_moe_decode128", "xefitq_v4_moe.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXF_MOE_DECODE128_ONLY",
+     32, True, None),
+    # Optional MiniCPM-o 5.5 kernels (device-indexed INT4 g128 & BF16 MoE, 32M x 64N XMX worklist prefill,
+    # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
+    ("minicpmo55_ops", "minicpmo55_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     21, True, None),
+    ("minicpmo55_ops_decode128", "minicpmo55_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMINICPMO55_DECODE128_ONLY",
+     14, True, None),
+    # Optional in-graph 64B-coalesced posted-P2P / Host-USM mailbox & experimental INT32 ring collectives
+    # (kernels/xe_p2p_mailbox.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31, 0 FP64.
+    ("xe_p2p_mailbox", "xe_p2p_mailbox.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      5, True, None),
 ]
@@ -448,23 +494,41 @@ if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
 selected = [t for t in TARGETS if not only or t[0] in only]
 
-def memtotal_gb():
+def mem_available_gb():
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) / (1024.0 * 1024.0)
+        info = Path("/proc/meminfo").read_text()
+        for prefix in ("MemAvailable:", "MemTotal:"):
+            for line in info.splitlines():
+                if line.startswith(prefix):
+                    return int(line.split()[1]) / (1024.0 * 1024.0)
     except OSError:
         pass
     return 0.0
 
 def default_jobs():
     cpus = os.cpu_count() or 4
-    mem_gb = memtotal_gb()
+    mem_gb = mem_available_gb()
     mem_cap = int(mem_gb // 2) if mem_gb else cpus
-    return max(1, min(cpus, 32, max(2, mem_cap)))
+    return max(1, min(cpus, 32, max(1, mem_cap)))
+
+def default_cache_root():
+    env_dir = os.environ.get("XE_KERNEL_BUILD_CACHE", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    home = os.environ.get("HOME", "").strip()
+    base = Path(xdg) if xdg else (Path(home) / ".cache" if home else None)
+    if base is not None:
+        shared = base / "xe-serve" / "kernel-build-cache"
+        try:
+            shared.mkdir(parents=True, exist_ok=True)
+            return shared
+        except OSError:
+            pass
+    return outdir / "cache"
 
 max_jobs = int(os.environ.get("BUILD_ALL_JOBS", str(default_jobs())))
-cache_root = Path(os.environ.get("XE_KERNEL_BUILD_CACHE", str(outdir / "cache")))
+cache_root = default_cache_root()
 cache_root.mkdir(parents=True, exist_ok=True)
 (cache_root / "locks").mkdir(parents=True, exist_ok=True)
 (cache_root / "tmp").mkdir(parents=True, exist_ok=True)
@@ -832,7 +896,7 @@ print(
     f"({cache_hits} cache hits, {cache_misses} compiled)"
 )
 if FORCE:
-    print("CACHE: --force used; every selected module/target pair was recompiled and re-gated")
+    print("CACHE: --force used; every selected module/target pair was recompiled and re-gated (note: cache key already hashes source, includes, flags, and ocloc version)")
 if skipped_igpu:
     print(f"SKIPPED iGPU TARGET(S): {', '.join(skipped_igpu)} (unsupported by host ocloc; portable SPIR-V JIT available)")
 if missing:

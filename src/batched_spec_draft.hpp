@@ -104,6 +104,49 @@ constexpr bool q4_dflash_batch_chunk_eligible(int chunk_slots, int m_tot, int tp
            m_tot <= scratch_rows && tp_size == 1;
 }
 
+// Pinned host staging bank count for multi-chunk batched DFlash propose.
+// C=16 at K=7 packs 16 x (1 + 7) = 128 rows into 8 <=16-row chunks, so 8 banks pipeline the entire
+// C=16 K=7 round onto the replay queue with zero inter-chunk sync_replay_queue() stalls.
+// Any round queuing more than kQ4DFlashBatchStageBanks async batched chunks triggers a wrap-around
+// sync_replay_queue() strictly before bank 0 is reused.
+inline constexpr int kQ4DFlashBatchStageBanks = 8;
+
+// Pure-CPU state tracker for batched propose staging-bank rotation and wrap-around sync.
+// Shared between Qwen4BatchScheduler::run_dflash_round() and CPU unit tests so wrap-around DMA
+// invariants are verified directly against the production transition rules.
+struct Q4DFlashStageBankTracker {
+    int banks_in_flight = 0;
+    bool any_async_propose = false;
+    bool any_propose_ran = false;
+
+    // True when every staging bank is held by an in-flight async batched chunk and the caller MUST
+    // sync_replay_queue() before writing bank 0 for the next batched chunk.
+    bool need_wrap_sync(int max_banks = kQ4DFlashBatchStageBanks) const noexcept {
+        return banks_in_flight >= max_banks && any_async_propose;
+    }
+
+    void on_wrap_synced() noexcept {
+        any_async_propose = false;
+        banks_in_flight = 0;
+    }
+
+    // Bank index [0, max_banks) to pass to propose_batch_slots() after checking need_wrap_sync().
+    int next_bank() const noexcept { return banks_in_flight; }
+
+    void on_batched_submit(bool chunk_async) noexcept {
+        any_propose_ran = true;
+        if (chunk_async) {
+            ++banks_in_flight;
+            any_async_propose = true;
+        }
+    }
+
+    void on_serial_submit(bool chunk_async) noexcept {
+        any_propose_ran = true;
+        if (chunk_async) any_async_propose = true;
+    }
+};
+
 // CompactInt8 lm_head split between shared static rows [0, shared_rows) (aligned to 128 rows =
 // 8 SGs x 16 VNNI rows for q4df_i8_lm_head_inplace_m8/m16) and per-slot tail/ring rows [shared_rows, head_v).
 struct Q4CompactHeadSplit {

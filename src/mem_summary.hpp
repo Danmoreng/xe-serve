@@ -74,7 +74,7 @@ inline HostMemInfo read_host_meminfo_from_text(const std::string& meminfo_text) 
     HostMemInfo info;
     std::istringstream iss(meminfo_text);
     std::string key;
-    uint64_t val_kb = 0;
+    uint64_t val_kb = 0, gpu_pool = 0;
     std::string unit;
     while (iss >> key >> val_kb) {
         std::getline(iss, unit);
@@ -82,8 +82,11 @@ inline HostMemInfo read_host_meminfo_from_text(const std::string& meminfo_text) 
             info.total_bytes = val_kb * 1024ULL;
         } else if (key == "MemAvailable:") {
             info.available_bytes = val_kb * 1024ULL;
+        } else if (key == "GPUReclaim:") {
+            gpu_pool = val_kb * 1024ULL;
         }
     }
+    if (info.available_bytes > 0) info.available_bytes += gpu_pool; // reclaimable, see mem_available_from_meminfo (host_util.hpp)
     return info;
 }
 

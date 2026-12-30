@@ -12,10 +12,26 @@
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace xe2 {
+
+inline bool dense_batch_model(std::string_view type) noexcept {
+    return type == "llama" || type == "qwen3" || type == "qwen3_5" || type == "qwen3_5_text" ||
+           type == "inkling2_loop" || type == "gemma4";
+}
+
+// Optional Tier-2 prefix store behind the scheduler: host snapshots of a slot's restoreable state,
+// so a conversation whose slot was reused can resume without re-prefilling (Inkling-2 today).
+struct DensePrefixTier2 {
+    virtual ~DensePrefixTier2() = default;
+    virtual int restore(int slot, const std::vector<int32_t>& prompt, double* restore_ms = nullptr) = 0;
+    virtual int64_t capture(int slot, int n_tokens, const std::vector<int32_t>& tokens, double* capture_ms = nullptr) = 0;
+    virtual size_t entries() const = 0;
+    virtual size_t bytes() const = 0;
+};
 
 template <class Engine>
 inline constexpr bool dense_has_planned_v = requires(Engine& e, int n, const int* s, const int* t,

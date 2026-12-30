@@ -187,6 +187,8 @@ static void test_detect_cpu_and_memory() {
         check(m.cgroup_limit == (48ULL << 30) && m.budget == (40ULL << 30), "cgroup v2 limit minus usage caps the budget");
         write_file(f.sys / "fs" / "cgroup" / "memory.max", "max\n");
         check(detect_host_memory(f.proc.string(), f.sys.string()).budget == (100ULL << 30), "cgroup 'max' leaves MemAvailable as the budget");
+        write_file(f.proc / "meminfo", "MemTotal: 33554432 kB\nMemAvailable: 8388608 kB\nGPUReclaim: 15728640 kB\n");
+        check(detect_host_memory(f.proc.string(), f.sys.string()).available == (23ULL << 30), "the reclaimable GPU page pool counts as available");
     }
 }
 

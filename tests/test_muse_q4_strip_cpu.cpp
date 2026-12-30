@@ -34,6 +34,19 @@ int main() {
     check(muse_q4_strip_columns(1165, 6656, 19968, 32, size_t(20) << 20) == 768, "B70 mlp_down");
     check(muse_q4_strip_columns(1165, 6656, 19968, 20, size_t(15) << 20) == 512, "B580 mlp_down");
     check(muse_q4_strip_small_groups(128, 1024, 32) && !muse_q4_strip_small_groups(1165, 768, 32), "group size");
+    // Weights and scales share one buffer: 33/32 of the weight budget covers every strip that fits the budget, and a tile
+    // set is exactly as large as the 4-bit weights plus the two half scale tensors it replaces.
+    for (const auto& s : shapes) {
+        const size_t K = (size_t)s[1];
+        for (size_t cap : {size_t(2) << 20, size_t(14) << 20, size_t(20) << 20}) {
+            const size_t columns = std::max<size_t>(cap / K / 128, 1) * 128;
+            if (columns * K <= cap)
+                check(columns / 16 * (K / 256) * 4224 <= muse_q4_strip_buffer_bytes(cap), "scales fit behind the weights");
+        }
+        if (s[0] % 16 == 0)
+            check(muse_q4_tiled_bytes(s[0], s[1]) == (size_t)s[0] * K / 2 + 2 * (size_t)s[0] * (K / 256) * 2, "tile bytes");
+    }
+    check(muse_q4_strip_buffer_bytes(1) == 2 && muse_q4_strip_buffer_bytes(4096) == 4224, "buffer size rounds up");
     if (failed) return 1;
     std::printf("[PASS] muse_q4_strip_columns: valid, cheapest and as measured\n");
     return 0;

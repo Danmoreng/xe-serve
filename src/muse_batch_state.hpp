@@ -110,6 +110,16 @@ inline PrefillPlan plan_prefill(const vector<int>& ids, int system, int start_id
     return plan;
 }
 
+inline int env_k(const char* nm, int dflt) {
+    const char* s = getenv(nm);
+    return (s && s[0]) ? max(0, atoi(s)) : dflt;
+}
+
+// Longest draft of the adaptive mode: 7, or more if XE_MUSE_C1_K / XE_MUSE_C2_K ask for it.
+inline int adaptive_draft_ceiling() {
+    return clamp(max(env_k("XE_MUSE_C1_K", 7), env_k("XE_MUSE_C2_K", 7)), 7, 15);
+}
+
 struct Job {
     const GenerateRequest &req;
     mutex output_mu;
@@ -261,10 +271,6 @@ struct Job {
         int cap = K;
         if (adaptive) {
             const int max_row_k = max(0, (64 / max(1, active)) - 1);
-            auto env_k = [](const char* nm, int dflt) {
-                const char* s = getenv(nm);
-                return (s && s[0]) ? max(0, atoi(s)) : dflt;
-            };
             static const int c1_k  = env_k("XE_MUSE_C1_K", 7);
             static const int c2_k  = env_k("XE_MUSE_C2_K", 7);
             static const int c4_k  = env_k("XE_MUSE_C4_K", 3);
@@ -297,6 +303,58 @@ struct Job {
     }
 };
 
+// Presence, frequency and repetition penalties the scheduler can apply: the top-64 list of the raw row
+// usually proves the penalized decision (PenalizedTopK). Logit bias may raise an unlisted token.
+inline bool penalties_supported(const SamplingParams& p) {
+    return !p.has_penalties() || PenalizedTopK::eligible(p);
+}
+
+// Target decisions for one row of the last forward or prefill call. `row` is its index in that call.
+// With penalties, a row the top-64 list cannot prove is read back in full.
+template<class Device>
+struct TargetRows {
+    Device& model;
+    const vector<MuseGlimmerTopKRow>& rows;
+    vector<float> full{};
+
+    int sample(Job& j, int row) {
+        const auto& r = rows.at(size_t(row));
+        const auto& sp = j.req.sampling;
+        if (!sp.has_penalties()) return j.sampler.sample_from_topk(r.val, r.idx, r.count, sp);
+        int tok = 0;
+        if (!j.sampler.sample_penalized_topk(r.val, r.idx, r.count, r.tail_bound, sp, tok)) {
+            model.read_last_logits_row(row, full);
+            tok = j.sampler.sample_one(full.data(), int(full.size()), sp);
+        }
+        return tok;
+    }
+    // Draft `d` of the job against `row`. On rejection `bonus` holds the replacement token.
+    bool verify(Job& j, int row, int d, int& bonus) {
+        const auto& r = rows.at(size_t(row));
+        const auto& sp = j.req.sampling;
+        const int draft = j.drafts.at(size_t(d));
+        if (sp.temperature <= 0) { // greedy, with or without penalties: the draft must be the argmax
+            const int want = sp.has_penalties() ? sample(j, row) : r.idx[0];
+            if (want == draft) return true;
+            bonus = want;
+            return false;
+        }
+        const auto& q_ids = j.ids.at(size_t(d));
+        const auto& q = j.probs.at(size_t(d));
+        if (!sp.has_penalties())
+            return j.sampler.verify_draft_token_dist_topk(r.val, r.idx, r.count, draft, q_ids.data(), q.data(),
+                                                          int(q_ids.size()), sp, bonus);
+        bool ok = false;
+        if (!j.sampler.verify_penalized_topk(r.val, r.idx, r.count, r.tail_bound, draft, q_ids.data(), q.data(),
+                                             int(q_ids.size()), sp, ok, bonus)) {
+            model.read_last_logits_row(row, full);
+            ok = j.sampler.verify_draft_token_dist(full.data(), int(full.size()), draft, q_ids.data(), q.data(),
+                                                   int(q_ids.size()), sp, bonus);
+        }
+        return ok;
+    }
+};
+
 // Give a long-context decoder a head start when the queued prefill work
 // dwarfs its remaining output budget. At roughly 1k prefill vs 30-45 decode
 // tokens/s on B70, 128 input tokens cost several times one decode token.
@@ -317,11 +375,14 @@ struct DecodeWindow {
     static bool under_pressure(int64_t pending_rows, int remaining) {
         return remaining > 0 && pending_rows >= int64_t(remaining) * 128;
     }
-    void after_chunk(bool large, bool last, bool pressure, Clock::time_point now) {
+    // `chunk` is how long the chunk ran. Decoders get about as long before the next one, so that an answer keeps moving
+    // next to a long prompt.
+    void after_chunk(bool large, bool last, bool pressure, Clock::time_point now, Clock::duration chunk = {}) {
         if (!large) return;
         granted = pressure && last;
-        until = now + (pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
-                                : chrono::milliseconds(100));
+        const Clock::duration gap = pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
+                                             : chrono::milliseconds(100);
+        until = now + max(gap, min<Clock::duration>(chunk, chrono::seconds(1)));
     }
     bool defer(bool large, bool has_decoder, Clock::time_point now) {
         if (!has_decoder) {
@@ -341,6 +402,9 @@ struct NoEvents {
     void stalled() const noexcept {}
     void pending_pushed() const noexcept {}
 };
+
+// A cached conversation shorter than this is given up before any longer one.
+inline constexpr int kCheapLineage = 1024;
 
 struct PrefixCacheOptions {
     bool enabled = false;
@@ -629,5 +693,29 @@ struct RamSlotManager {
         }
     }
 };
+
+inline void try_propose_spec_copy(Job& j, int& k, int rem_toks, int& extra_copy_budget) {
+    j.drafts.clear();
+    j.ids.clear();
+    j.probs.clear();
+    j.spec_copy_active = false;
+    if (!j.spec_policy_on || rem_toks <= 0) return;
+    const int copy_cap = (k > 0) ? std::min(k, rem_toks)
+                                 : std::min({extra_copy_budget, 4, rem_toks});
+    if (copy_cap <= 0) return;
+    j.spec_policy.propose_copy(copy_cap, j.drafts);
+    if (j.drafts.empty()) return;
+    j.spec_copy_active = true;
+    if (k == 0) extra_copy_budget -= (int)j.drafts.size();
+    k = (int)j.drafts.size();
+    if (j.req.sampling.temperature > 0) {
+        j.ids.reserve((size_t)k);
+        j.probs.reserve((size_t)k);
+        for (int d = 0; d < k; ++d) {
+            j.ids.push_back({j.drafts[(size_t)d]});
+            j.probs.push_back({1.0f});
+        }
+    }
+}
 
 } // namespace xe2::muse_batch
