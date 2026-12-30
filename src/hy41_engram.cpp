@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "hy41_engram.hpp"
+#include "host_util.hpp"
 #ifndef XE_HY41_ENGRAM_HASH_ONLY
 #include "qwen4_ngram_exl3_lru.hpp"
 #endif
@@ -261,23 +262,7 @@ inline void decode_exl3_engram_row(const uint8_t* raw, const Hy41EngramStore::Ta
 #endif
 }
 
-inline uint64_t read_mem_available_bytes() noexcept {
-    uint64_t mem_avail_bytes = 0;
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            const char* p = line.c_str() + 13;
-            char* endp = nullptr;
-            const unsigned long long kb = std::strtoull(p, &endp, 10);
-            if (endp != p && kb > 0) {
-                mem_avail_bytes = (uint64_t)kb * 1024ULL;
-            }
-            break;
-        }
-    }
-    return mem_avail_bytes;
-}
+inline uint64_t read_mem_available_bytes() noexcept { return xe2::mem_available_bytes(); }
 
 }  // namespace
 
