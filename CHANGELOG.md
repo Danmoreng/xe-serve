@@ -77,6 +77,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **Muse Glimmer 1.5 vision WebP decode (`src/muse_glimmer_vision.cpp`):** `probe_image` and `prepare_image` now route WebP (`RIFF…WEBP`) through the existing `webp_dynload.hpp` probe/decode helpers before the `stb_image` PNG/JPEG fallback, so `data:image/webp` vision inputs no longer return HTTP `400 Unsupported or corrupt image: unknown image type`. PNG/JPEG behavior is unchanged.
 
+### Fixed
+- **EXL3 `exl3_ngram_trellis` shard stub parsing (`#560`, `src/qwen4_exl3.hpp`, `tests/test_qwen38_180b_exl3_loader_cpu.cpp`):** `Exl3Config::parse_json` now skips `.ple_embedding.ngram_embedding` shard metadata stubs (e.g., `bits_per_weight=2.0625` in Mia-AiLab EXL3 v3 checkpoints) validated directly by the `exl3_ngram_trellis` sidecar loader, while keeping real matrix tensors and lookalike names fail-closed.
+
 ---
 
 ## [0.20.1] - 2026-12-29
