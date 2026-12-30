@@ -321,7 +321,7 @@ jobs:
       # Only main populates the shared cache; a PR run cannot read another PR's cache and
       # saving on every PR only evicts main's entry from the repository's 10 GB cache quota.
       - name: Save ccache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
