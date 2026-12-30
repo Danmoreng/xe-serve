@@ -341,10 +341,31 @@ def test_igpu_targets_and_messages():
                   f"install.sh report_gpu_detection() prints helpful output for {label}")
 
 
+def test_dual_os_release_bundle_contract():
+    rel_wf = (ROOT / ".github" / "workflows" / "release-bundle.yml").read_text()
+    ci_wf = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    ps_packer = ROOT / "tools" / "package_release_bundle.ps1"
+    check(ps_packer.is_file(), "tools/package_release_bundle.ps1 exists")
+    ps_text = ps_packer.read_text() if ps_packer.is_file() else ""
+    check("prebuilt-linux-x86_64:" in rel_wf, "release-bundle.yml defines prebuilt-linux-x86_64 job")
+    check("prebuilt-windows-x86_64:" in rel_wf, "release-bundle.yml defines prebuilt-windows-x86_64 job")
+    check("tools/package_release_bundle.sh" in rel_wf, "release-bundle.yml invokes Linux bundle packer")
+    check("tools/package_release_bundle.ps1" in rel_wf, "release-bundle.yml invokes Windows bundle packer")
+    check("-windows-x86_64.zip" in rel_wf and "-windows-x86_64.zip.sha256" in rel_wf,
+          "release-bundle.yml uploads Windows x86_64 zip and .sha256")
+    check(re.search(r'LEVEL_ZERO_WIN_SDK_SHA256:\s*"[0-9a-f]{64}"', rel_wf) is not None,
+          "release-bundle.yml pins 64-hex LEVEL_ZERO_WIN_SDK_SHA256")
+    check("KERNEL_STEMS" in ps_text and "OPTIONAL_KERNEL_STEMS" in ps_text and "SHA256SUMS" in ps_text,
+          "package_release_bundle.ps1 verifies install.sh stems and SHA256SUMS")
+    check("windows-msvc-build:" in ci_wf and "WINDOWS_MSVC_BUILD" in ci_wf,
+          "ci.yml gates windows-msvc-build inside CI Verdict")
+
+
 test_symbol_gate()
 test_docker_uses_shared_gate()
 test_spv_selection_helper()
 test_igpu_targets_and_messages()
+test_dual_os_release_bundle_contract()
 
 print()
 if failures:

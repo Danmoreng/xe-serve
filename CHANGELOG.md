@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Automated Windows x86_64 prebuilt release bundles & MSVC CI gate (`.github/workflows/release-bundle.yml`, `.github/workflows/ci.yml`, `tools/package_release_bundle.ps1`, `src/nvme_parallel_io.hpp`, `src/platform_compat.hpp`, `docs/RELEASE-CONDITIONS.md`, `.github/RELEASE_TEMPLATE.md`, `skills/xe-serve-contracts/SKILL.md`, `tests/test_install_pack_pin.py`):** every GitHub Release now builds and attaches both `xe-serve-vX.Y.Z-linux-x86_64.tar.gz` and `xe-serve-vX.Y.Z-windows-x86_64.zip` (+ `.sha256`, pinned Intel Level Zero Windows SDK `1.37.0`), gated on every code PR by `windows-msvc-build` in `CI Verdict` and enforced statically by `tests/test_install_pack_pin.py`. Fixes MSVC `_aligned_malloc`/`_aligned_free` in `src/nvme_parallel_io.hpp` and implements `readlink("/proc/self/exe")` via `GetModuleFileNameA` in `src/platform_compat.hpp` so `bin\xe-serve.exe` auto-discovers `..\kernels` from any working directory.
+
 ---
 
 ## [0.20.1] - 2026-12-29
