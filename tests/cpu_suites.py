@@ -319,6 +319,7 @@ SUITES = [
     cpp("test_muse_glimmer_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + TOK,
         flags=CPU_ONLY + ["-ffp-contract=off"]),
     cpp("test_muse_batch_cpu", flags=PTHREAD),
+    cpp("test_muse_adaptive_k_cpu"),
     cpp("test_muse_glimmer_vision_cpu", srcs=["src/muse_glimmer_vision.cpp", "src/qwen4_vision.cpp", "src/vision_sidecar.cpp", "src/safetensors.cpp"],
         flags=CPU_ONLY + GC + PTHREAD),
     py("test_muse_glimmer_tokenizer"),
