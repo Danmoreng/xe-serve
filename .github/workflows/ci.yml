@@ -16,7 +16,7 @@ concurrency:
 
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
-  CCACHE_MAXSIZE: 1G
+  CCACHE_MAXSIZE: 2G
   CCACHE_COMPRESS: "1"
 
 jobs:
@@ -273,14 +273,47 @@ jobs:
     env:
       LEVEL_ZERO_WIN_SDK_VERSION: "1.37.0"
       LEVEL_ZERO_WIN_SDK_SHA256: "2a8c1b8c1de476c61954f688a39cbe6c97fb71a5f569721993b45300f1e70752"
+      CCACHE_WIN_VERSION: "4.14.4"
+      CCACHE_WIN_SHA256: "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ccache-windows-${{ runner.os }}-${{ hashFiles('src/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            ccache-windows-${{ runner.os }}-
 
       - name: Set up MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Install ccache for MSVC (pinned, SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:CCACHE_WIN_VERSION
+          $expected = $env:CCACHE_WIN_SHA256.ToLowerInvariant()
+          $zipPath = Join-Path $env:RUNNER_TEMP "ccache-$ver-windows-x86_64.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "ccache"
+          $url = "https://github.com/ccache/ccache/releases/download/v$ver/ccache-$ver-windows-x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $expected) {
+            throw "ccache SHA-256 mismatch (got $got, expected $expected)"
+          }
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          Expand-Archive -Path $zipPath -DestinationPath $dir -Force
+          $exe = (Get-ChildItem -Path $dir -Recurse -Filter ccache.exe | Select-Object -First 1).FullName
+          "CCACHE_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $exe --version
 
       - name: Download & SHA-256 verify Intel Level Zero Windows SDK
         shell: pwsh
@@ -306,12 +339,26 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $inc = (Join-Path $env:L0_SDK_DIR "include").Replace('\', '/')
           $lib = (Join-Path $env:L0_SDK_DIR "lib\ze_loader.lib").Replace('\', '/')
+          $cc = $env:CCACHE_EXE.Replace('\', '/')
           cmake -G Ninja -S . -B build `
             -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=$cc" `
             "-DXE_LEVEL_ZERO_INCLUDE_DIR=$inc" `
             "-DXE_LEVEL_ZERO_LIB=$lib"
           cmake --build build --parallel --target xe-serve
+          & $env:CCACHE_EXE -s
           .\build\xe-serve.exe --version
+
+      # Only main populates the shared cache; a PR run cannot read another PR's cache and
+      # saving on every PR only evicts main's entry from the repository's 10 GB cache quota.
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
   ci-verdict:
     # The one check to require on main. Fails if any gate failed or if the classifier itself did.
