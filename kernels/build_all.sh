@@ -166,7 +166,12 @@ TARGETS = [
     # 167 = 166 + 1 (Wave 11A: qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256 fused HC Part1+Part2).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     167, True, None),
+     171, True, None),
+    # Provably lossless 2-stage certified lm_head (INT6-g128 bounds + compaction + BF16 rescore):
+    # SIMD16 decode M=1, pure 256-GRF, 0-spill gated on bmg_g21 & bmg_g31, zero FP64.
+    ("xe_certified_lm_head", "xe_certified_lm_head.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     3, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
      139, False, (
@@ -183,21 +188,21 @@ TARGETS = [
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
          "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",
      )),
-    # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill from the 256-GRF build, store/decode from 128-GRF.
+    # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill + split-K verify from 256-GRF, store/decode from 128-GRF.
     ("qwen4_kv_int4", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     5, True, None),
+     6, True, None),
     ("qwen4_kv_int4_decode128", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_INT4_DECODE128_ONLY",
      4, False, (
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
-    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/multislot from 128-GRF (#99).
-    # 51 = 47 + 4 (qwen4_qsa_sparse_s1_ki8_vmf4_g12_{lut256,h2}, qwen4_qsa_tile16_union, qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g4_m16).
+    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill + split-K verify from 256-GRF, store/decode/multislot from 128-GRF (#99).
+    # 57 = 51 + 6 (qwen4_qsa_sparse_verify_xmx_s1_m{2,s4d2,3,4,5} + qwen4_qsa_sparse_verify_xmx_s1_ki8_vmf4).
     ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     51, True, None),
+     57, True, None),
     ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_MANIFOLD_DECODE128_ONLY",
      42, False, (
@@ -289,9 +294,10 @@ TARGETS = [
     # 102 = 98 + 4 (exl3_quad_rot_asum_mwg + exl3_quad_dec_b{6,8,10}).
     # 103 = 102 + 1 (exl3_input_had128_silu_mul_actq_row_reg 1-pass reg-only SwiGLU+H128+INT8 row prep).
     # 106 = 103 + 3 (exl3_input_had128_{actq_row_reg,gdn_norm_sig_actq_row,silu_gu_actq_row_reg}).
+    # 110 = 106 + 4 (NemoChonk EXL3 three-bit expert decode).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     106, False, (
+     110, False, (
          "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
@@ -313,7 +319,7 @@ TARGETS = [
      120, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     82, False, ("nc_",)),
+     91, False, ("nc_",)),  # 82 + paired GDP, grouped scoring, 4 full-tile FP8 GEMVs
     # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
     # 8 = 1 + 7 (nc_exl3_plan_small, nc_exl3_plan_m16, nc_exl3_pair_slots, nc_exl3_expert_rot_f16, nc_exl3_expert_rot_f16_wg, nc_exl3_expert_rot_f16_asum, nc_exl3_expert_rot_i8_g128).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
@@ -357,7 +363,7 @@ TARGETS = [
     # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_decode", "xefitq_v4_decode.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     69, True, None),
+     73, True, None),
     # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 fallback + 1/8 bpw Bresenham strips)
     # (kernels/xefitq_v4_prefill.cl): auto-large-GRF (eu=8 ActQ/Strip, eu=4 XMX GEMM), 0-spill gated on bmg_g21 & bmg_g31.
     # 57 = 52 + 5 (Wave 11A: multi2/multi3 g128 ActQ + fused GDN norm-sig / Attn gate / SiLU-mul g128 ActQ).
@@ -373,11 +379,24 @@ TARGETS = [
     # (kernels/xefitq_v4_moe.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_moe", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     59, True, None),
+     66, True, None),
     # Optional 128-GRF companion for decode / small-batch / bucket-actq (row + g128 + tile_g128) / fused-actq kernels in kernels/xefitq_v4_moe.cl (2x thread occupancy).
     ("xefitq_v4_moe_decode128", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXF_MOE_DECODE128_ONLY",
-     25, True, None),
+     32, True, None),
+    # Optional MiniCPM-o 5.5 kernels (device-indexed INT4 g128 & BF16 MoE, 32M x 64N XMX worklist prefill,
+    # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
+    ("minicpmo55_ops", "minicpmo55_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     21, True, None),
+    ("minicpmo55_ops_decode128", "minicpmo55_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMINICPMO55_DECODE128_ONLY",
+     14, True, None),
+    # Optional in-graph 64B-coalesced posted-P2P / Host-USM mailbox & experimental INT32 ring collectives
+    # (kernels/xe_p2p_mailbox.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31, 0 FP64.
+    ("xe_p2p_mailbox", "xe_p2p_mailbox.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     5, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

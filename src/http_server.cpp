@@ -1120,6 +1120,7 @@ public:
     void use_control_token_ids(int32_t open_id, int32_t close_id) { open_id_ = open_id; close_id_ = close_id; }
 
     bool invalid_call() const { return invalid_call_; }
+    const std::string& invalid_call_text() const { return invalid_call_text_; }
 
     // Report Qwen XML calls while they decode, as ToolParseOut::events: Start once <function=NAME> names a known tool,
     // an Args piece each time a parameter is delimited, End at </tool_call>. Other formats, and Qwen calls with a Hermes
@@ -1143,7 +1144,9 @@ public:
 
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
-        if (text.empty() || invalid_call_) return out;
+        // A leading malformed Mistral call stays fail-closed; once a valid call has been parsed,
+        // malformed siblings are recovered instead of latching and dropping later calls.
+        if (text.empty() || (invalid_call_ && next_index_ == 0)) return out;
         if (format_ == ToolFormat::MuseAtem) {
             auto mo = muse_parser_->push(text);
             out.content = std::move(mo.content);
@@ -1589,6 +1592,74 @@ private:
         return std::string::npos;
     }
 
+    // Non-consuming lookahead for the next opener inside the current hold buffer.
+    size_t peek_mistral_opener(size_t min_pos, size_t max_pos = std::string::npos) const {
+        if (open_id_ >= 0) {
+            const size_t base = received_bytes_ - hold_.size();
+            const std::string_view text(hold_);
+            for (size_t i = next_control_; i < control_ends_.size(); ++i) {
+                const size_t end = control_ends_[i];
+                if (end > received_bytes_) break;
+                if (end < base + open_.size()) continue;
+                if (text.substr(0, end - base).ends_with(open_)) {
+                    const size_t pos = end - base - open_.size();
+                    if (pos < min_pos) continue;
+                    if (max_pos != std::string::npos && pos >= max_pos) break;
+                    return pos;
+                }
+            }
+            return std::string::npos;
+        }
+        const size_t pos = hold_.find(open_, min_pos);
+        if (pos == std::string::npos) return pos;
+        if (max_pos != std::string::npos && pos >= max_pos) return std::string::npos;
+        return pos;
+    }
+
+    // Plain-text Mistral opener scan starting at a JSON argument payload: ignore literal
+    // "[TOOL_CALLS]" sequences inside JSON string values while streaming so split chunks
+    // never abort a valid call mid-string (control-token mode is already unambiguous).
+    size_t peek_mistral_opener_in_json(size_t json_start, size_t max_pos = std::string::npos) const {
+        if (open_id_ >= 0) return peek_mistral_opener(json_start, max_pos);
+        const size_t limit = max_pos == std::string::npos ? hold_.size() : std::min(hold_.size(), max_pos);
+        bool in_str = false;
+        bool esc = false;
+        for (size_t i = json_start; i < limit; ++i) {
+            const char c = hold_[i];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') { in_str = true; continue; }
+            if (i + open_.size() <= limit && hold_.compare(i, open_.size(), open_) == 0) return i;
+        }
+        return std::string::npos;
+    }
+
+    void record_invalid_mistral(size_t raw_len) {
+        if (raw_len == std::string::npos || raw_len > hold_.size()) raw_len = hold_.size();
+        invalid_call_text_ += open_ + hold_.substr(0, raw_len);
+        invalid_call_ = true;
+    }
+
+    // Discard the malformed in-flight call before NEXT_POS and start a fresh call at the
+    // next opener so a later valid sibling is never swallowed. Returns false when the
+    // malformed call leads the turn (fail-closed, no valid sibling to preserve).
+    bool resume_mistral_call_at(size_t next_pos) {
+        record_invalid_mistral(next_pos);
+        if (next_index_ == 0) {
+            hold_.clear();
+            in_call_ = false;
+            return false;
+        }
+        if (open_id_ >= 0) (void)find_control(open_, next_pos);
+        hold_.erase(0, next_pos + open_.size());
+        in_call_ = true;
+        return true;
+    }
+
     void push_mistral_v15(ToolParseOut& out) {
         const std::string_view kCalls = open_;
         static constexpr std::string_view kArgs = "[ARGS]";
@@ -1614,10 +1685,30 @@ private:
                 break;
             }
             size_t args_pos = hold_.find(kArgs);
-            if (args_pos == std::string::npos) break;
+            if (args_pos == std::string::npos) {
+                const size_t next_open = peek_mistral_opener(0);
+                if (next_open != std::string::npos) {
+                    if (!resume_mistral_call_at(next_open)) return;
+                    continue;
+                }
+                break;
+            }
+            const size_t early_open = peek_mistral_opener(0, args_pos);
+            if (early_open != std::string::npos) {
+                if (!resume_mistral_call_at(early_open)) return;
+                continue;
+            }
             size_t json_start = args_pos + kArgs.size();
             size_t json_end = find_complete_json_object_end(hold_, json_start);
-            if (json_end == std::string::npos) break;
+            if (json_end == std::string::npos) {
+                const size_t next_open = peek_mistral_opener_in_json(json_start);
+                if (next_open != std::string::npos) {
+                    if (!resume_mistral_call_at(next_open)) return;
+                    continue;
+                }
+                break;
+            }
+            const size_t inside_open = peek_mistral_opener_in_json(json_start, json_end);
             std::string name_raw = ascii_trim(hold_.substr(0, args_pos));
             // A second opener cannot supply a missing [ARGS] for the first call, even
             // if it would otherwise be consumed as part of an optional call ID.
@@ -1641,14 +1732,20 @@ private:
                 tc.name = std::move(name_raw);
                 tc.arguments_json = json_stringify_ordered(parsed);
                 out.calls.push_back(std::move(tc));
-            } else {
-                invalid_call_ = true;
-                hold_.clear();
+                hold_.erase(0, json_end);
                 in_call_ = false;
-                return;
+                continue;
             }
+            if (inside_open != std::string::npos) {
+                // The candidate merged a truncated call with the next valid call. Resync there.
+                if (!resume_mistral_call_at(inside_open)) return;
+                continue;
+            }
+            record_invalid_mistral(json_end);
             hold_.erase(0, json_end);
             in_call_ = false;
+            if (next_index_ == 0) { hold_.clear(); return; }
+            continue;
         }
     }
 
@@ -1658,9 +1755,18 @@ private:
         const bool cut_opener = next_control_ < control_ends_.size() &&
                                 control_ends_[next_control_] > received_bytes_ &&
                                 control_ends_[next_control_] - received_bytes_ < open_.size();
-        if (in_call_ || cut_opener) {
+        while (in_call_ && next_index_ > 0) {
+            const size_t next_open = peek_mistral_opener(0);
+            if (next_open == std::string::npos) break;
+            if (!resume_mistral_call_at(next_open)) break;
+            push_mistral_v15(out);
+        }
+        if (in_call_) {
             // Once the control token opens a call, its body is never assistant prose.
-            invalid_call_ = true;
+            record_invalid_mistral(hold_.size());
+        } else if (cut_opener) {
+            // A stop sequence cut the next opener mid-control-token: drop the partial prefix
+            // instead of surfacing raw [TOOL_CALLS]/[ARGS] control tokens or duplicating open_.
         } else if (!hold_.empty() && !(next_index_ > 0 && is_all_ascii_ws(hold_))) {
             out.content += hold_;
         }
@@ -1712,6 +1818,7 @@ private:
     bool in_call_ = false;
     bool literal_call_ = false; // control mode: the open call was framed by literal <tool_call> text, not a control token
     bool invalid_call_ = false;
+    std::string invalid_call_text_; // raw malformed call fragment, surfaced only when valid siblings exist
     std::string hold_;
     size_t qwen_close_scan_ = 0; // Qwen control mode: marks below this offset in hold_ were consumed
     size_t pending_end_ = 0;     // Qwen control mode: byte past the last parseable, uncommitted close
@@ -2888,11 +2995,12 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             e.message = "Muse batching does not support repetition_guard or max_generation_seconds";
             return false;
         }
-        if (greq.structured || sampling.has_penalties() || sampling.reports_logprobs() ||
+        const bool penalties_ok = !sampling.has_penalties() || xe2::PenalizedTopK::eligible(sampling);
+        if (greq.structured || !penalties_ok || sampling.reports_logprobs() ||
             sampling.suppressed_token_id >= 0 ||
             (sampling.temperature > 0 && (sampling.top_k <= 0 || sampling.top_k > 64))) {
-            e.message = "Muse EXL3 batching supports greedy or top_k 1..64, "
-                        "without penalties, logit bias, structured output or logprobs";
+            e.message = "Muse batching supports greedy or top_k 1..64, without negative penalties, "
+                        "repetition_penalty below 1, logit bias, structured output or logprobs";
             return false;
         }
         if (!greq.images.empty()) {
@@ -2940,6 +3048,7 @@ struct GenResult {
     std::string matched_stop; // stop string that ended generation, if any
     std::string full_reasoning;
     std::string full_content;
+    int reasoning_tokens = 0; // O(1) incrementally tracked reasoning tokens
     std::vector<ParsedToolCall> tool_calls;
     bool tool_call_cut = false; // a streamed call ended cut (output ended inside it, or its body did not parse)
 };
@@ -3006,7 +3115,6 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     // it is whole, so a call the guard refuses never reaches the client, as when calls arrive whole.
     std::vector<ToolStreamEvent> held;
     auto emit_tool_out = [&](const ToolParseOut& out) -> bool {
-        if (tool_parser.invalid_call()) return false;
         if (!tool_parser.streams_calls()) {
             if (!mistral_following_text.empty()) mistral_following_text.back() += out.content;
             else if (!out.content.empty() && !emit_delta(ReasoningDelta{"", out.content})) return false;
@@ -3062,7 +3170,9 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             const ToolParseOut opened = tool_parser.push(tc_prefill);
             if (tool_parser.streams_calls()) emit_tool_out(opened);
         }
-        if (cfg.model_family.starts_with("qwen4") || tool_format == ToolFormat::MistralV15)
+        if (cfg.model_family.starts_with("qwen4") ||
+            cfg.model_family == "minicpmo" || cfg.model_family == "minicpmo55" ||
+            tool_format == ToolFormat::MistralV15)
             tool_parser.use_control_tokens(tok);
     }
 
@@ -3090,18 +3200,19 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         }
         return !stop_filter.stopped();
     };
-    auto feed_visible = [&](int32_t tid, const std::string& text) -> bool {
+    auto feed_visible = [&](int32_t tid, const std::string& text, int token_units = 1) -> bool {
         if (text.empty()) return true;
         // The native opener ends reasoning. In the rest of the turn, literal
         // [THINK] text in JSON arguments must reach the tool parser verbatim.
         if (!is_chat || mistral_body) return feed_split(tid, ReasoningDelta{"", text});
-        const auto delta = rsplit.push(tid, text);
+        const auto delta = rsplit.push(tid, text, token_units);
         if (tools_enabled && tool_format == ToolFormat::MistralV15 &&
             tid >= 0 && tid == p.greq.thinking_tool_call_id && tok.is_special_token(tid)) mistral_body = true;
         return feed_split(tid, delta);
     };
 
     int cb_tok_count = 0;
+    int pending_sdec_tokens = 0;
     auto peer_disconnected = [&]() -> bool {
         struct pollfd pfd{};
         pfd.fd = cfd;
@@ -3149,16 +3260,24 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
                 // P2-9: Flush pending UTF-8 bytes from StreamDecoder BEFORE the control tag!
                 if (is_chat) {
                     std::string pre = sdec.finish();
-                    if (!pre.empty() && !feed_visible(-1, pre)) return false;
+                    const int pre_units = pending_sdec_tokens;
+                    pending_sdec_tokens = 0;
+                    if (!pre.empty() && !feed_visible(-1, pre, pre_units)) return false;
                     if (stop_reports) stop_reports->record(nullptr, raw_tok);
-                    if (!feed_visible(tid, raw_tok)) return false;
+                    if (!feed_visible(tid, raw_tok, /*token_units=*/0)) return false;
                 }
                 return true;
             }
             std::string piece = sdec.push(tid);
             if (stop_reports) stop_reports->record(info, raw_tok);
             else if (sink.logprobs) sink.logprobs->record(info, raw_tok);
-            return feed_visible(tid, piece);
+            if (piece.empty()) {
+                ++pending_sdec_tokens;
+                return true;
+            }
+            const int piece_units = 1 + pending_sdec_tokens;
+            pending_sdec_tokens = 0;
+            return feed_visible(tid, piece, piece_units);
         });
     } catch (const std::exception& ex) {
         p.greq.abort_probe = nullptr;
@@ -3174,8 +3293,10 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     if (!r.client_disconnected && !tool_loop_triggered) {
         std::string tail = sdec.finish();
+        const int tail_units = pending_sdec_tokens;
+        pending_sdec_tokens = 0;
         if (!tail.empty() && !stop_filter.stopped() && !tool_loop_triggered) {
-            feed_visible(-1, tail);
+            feed_visible(-1, tail, tail_units);
         }
         if (is_chat && !stop_filter.stopped() && !tool_loop_triggered) {
             feed_split(-1, rsplit.finish());
@@ -3191,7 +3312,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     }
     if (tool_loop_triggered) r.stats.finish_reason = "tool_loop";
     if (stop_filter.stopped()) r.matched_stop = stop_filter.matched();
-    if (tool_parser.invalid_call()) {
+    if (tool_parser.invalid_call() && r.tool_calls.empty()) {
         r.tool_calls.clear();
         r.tool_call_cut = true;
         // Preserve actual output limits and user stop sequences. A natural stop with a broken
@@ -3202,6 +3323,16 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             r.error = "Model produced a malformed or incomplete tool call.";
         }
     } else if (!r.client_disconnected) {
+        if (tool_parser.invalid_call() && !mistral_following_text.empty()) {
+            // A malformed Mistral sibling never wipes already-parsed valid calls. Surface its
+            // fragment in assistant content without raw [TOOL_CALLS]/[ARGS]/[CALL_ID] control tags.
+            std::string recovered = tool_parser.invalid_call_text();
+            for (const char* tag : {"[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"}) {
+                const size_t tlen = std::strlen(tag);
+                for (size_t p; (p = recovered.find(tag)) != std::string::npos;) recovered.erase(p, tlen);
+            }
+            mistral_following_text.back() += recovered;
+        }
         for (size_t i = 0; i < mistral_following_text.size(); ++i) {
             if (sink.on_tool_call && !sink.on_tool_call(r.tool_calls[i])) {
                 r.client_disconnected = true;
@@ -3211,6 +3342,11 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         }
     }
     if (r.stats.prompt_tokens <= 0) r.stats.prompt_tokens = (int)p.greq.prompt_ids.size();
+    if (!r.full_reasoning.empty()) {
+        r.reasoning_tokens = std::min(r.stats.completion_tokens, std::max(0, rsplit.reasoning_tokens()));
+    } else {
+        r.reasoning_tokens = 0;
+    }
     return r;
 }
 
@@ -3755,6 +3891,15 @@ int run_openai_http_server(
                     sse_started = true;
                 }
 
+                // Pre-format invariant SSE JSON prefix (req_id, created, model_id) once per streaming
+                // request and reuse a single frame buffer across tokens to avoid per-token re-escaping.
+                xe2::HttpSsePrefix sse_prefix;
+                std::string sse_buf;
+                if (stream) {
+                    sse_prefix = xe2::HttpSsePrefix::make(json_escape(req_id), created, json_escape(cfg.model_id));
+                    sse_buf.reserve(512);
+                }
+
                 // Defer the initial role chunk until the first generated token arrives (or finish
                 // on empty output) so streaming clients and benchmarks (e.g. llama-benchy ttfr)
                 // measure real post-prefill TTFT while SSE keepalive comments still cover prefill.
@@ -3762,12 +3907,8 @@ int run_openai_http_server(
                 auto emit_chat_init = [&](auto&& writer) -> bool {
                     if (chat_init_sent) return true;
                     chat_init_sent = true;
-                    std::string init_chunk =
-                        "data: {\"id\":" + json_escape(req_id) +
-                        ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-                        ",\"model\":" + json_escape(cfg.model_id) +
-                        ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
-                    return writer(init_chunk);
+                    sse_prefix.format_chat_init(sse_buf);
+                    return writer(sse_buf);
                 };
 
                 xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval);
@@ -3783,38 +3924,37 @@ int run_openai_http_server(
                 };
 
                 xe2::HttpLogprobReports token_reports;
-                auto chat_chunk = [&](const std::string& delta_obj) -> bool {
+                auto chat_field_chunk = [&](std::string_view field_prefix, const std::string& raw_val) -> bool {
                     if (!emit_chat_init(send_sse_frame)) return false;
                     const auto logprobs_field = token_reports.deliver(tok, true, true);
-                    return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
-                                          ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-                                          ",\"model\":" + json_escape(cfg.model_id) +
-                                          ",\"choices\":[{\"index\":0,\"delta\":" + delta_obj + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
+                    sse_prefix.format_chat_field_delta(sse_buf, field_prefix, json_escape(raw_val), logprobs_field);
+                    return send_sse_frame(sse_buf);
+                };
+                auto chat_chunk = [&](std::string_view delta_obj) -> bool {
+                    if (!emit_chat_init(send_sse_frame)) return false;
+                    const auto logprobs_field = token_reports.deliver(tok, true, true);
+                    sse_prefix.format_chat_delta(sse_buf, delta_obj, logprobs_field);
+                    return send_sse_frame(sse_buf);
                 };
                 auto text_chunk = [&](const std::string& txt) -> bool {
                     const auto logprobs_field = token_reports.deliver(tok, false, true);
-                    return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
-                                          ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
-                                          ",\"model\":" + json_escape(cfg.model_id) +
-                                          ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
+                    sse_prefix.format_text_delta(sse_buf, json_escape(txt), logprobs_field);
+                    return send_sse_frame(sse_buf);
                 };
                 GenSink sink;
                 if (prep.greq.sampling.reports_logprobs()) sink.logprobs = &token_reports;
                 if (stream) {
                     if (prep.return_progress) {
-                        const std::string req_id_json = json_escape(req_id);
-                        const std::string model_id_json = json_escape(cfg.model_id);
-                        sink.on_prompt_progress = [&, is_chat, req_id_json, created, model_id_json](
-                                                      const xe2::PromptProgress& prog) -> bool {
+                        sink.on_prompt_progress = [&, is_chat, created](const xe2::PromptProgress& prog) -> bool {
                             return send_sse_frame(xe2::build_prompt_progress_sse(
-                                is_chat, req_id_json, created, model_id_json, prog));
+                                is_chat, sse_prefix.req_id_json, created, sse_prefix.model_id_json, prog));
                         };
                     }
                     sink.on_reasoning = [&](const std::string& st) -> bool {
-                        return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
+                        return is_chat ? chat_field_chunk("\"reasoning_content\":", st) : text_chunk(st);
                     };
                     sink.on_content = [&](const std::string& st) -> bool {
-                        return is_chat ? chat_chunk("{\"content\":" + json_escape(st) + "}") : text_chunk(st);
+                        return is_chat ? chat_field_chunk("\"content\":", st) : text_chunk(st);
                     };
                     sink.on_tool_call = [&](const ParsedToolCall& tc) -> bool {
                         return chat_chunk("{\"tool_calls\":[" + format_tool_call_json(tc, /*include_index=*/true) + "]}");
@@ -3850,15 +3990,9 @@ int run_openai_http_server(
                 const std::string& full_content = gen.full_content;
                 const std::vector<ParsedToolCall>& all_tool_calls = gen.tool_calls;
 
-                // Reasoning-token count for usage.completion_tokens_details.reasoning_tokens
-                // (mirrors the /v1/responses path below): tokenize the reasoning block, capped at the
-                // completion total. Clients that read this field (Hermes usage accounting) otherwise
-                // leave the counter at 0 even when reasoning_content is full.
-                int reasoning_tokens = 0;
-                if (!full_reasoning.empty()) {
-                    reasoning_tokens = std::min(stats.completion_tokens,
-                        (int)tok.encode(full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
-                }
+                // O(1) incrementally tracked reasoning-token count from ReasoningSplitter
+                // (avoids full BPE re-tokenization of full_reasoning on the request thread).
+                const int reasoning_tokens = gen.reasoning_tokens;
 
                 if (is_chat && !all_tool_calls.empty() && stats.finish_reason == "stop") {
                     stats.finish_reason = "tool_calls";
@@ -3869,35 +4003,19 @@ int run_openai_http_server(
                         if (is_chat) {
                             emit_chat_init([&](const std::string& s) { return send_str(cfd, s); });
                         }
-                        std::string fin_chunk;
-                        if (is_chat) {
-                            fin_chunk = "data: {\"id\":" + json_escape(req_id) +
-                                        ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-                                        ",\"model\":" + json_escape(cfg.model_id) +
-                                        ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_escape(stats.finish_reason) + "}]}\n\n";
-                        } else {
-                            fin_chunk = "data: {\"id\":" + json_escape(req_id) +
-                                        ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
-                                        ",\"model\":" + json_escape(cfg.model_id) +
-                                        ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" + json_escape(stats.finish_reason) + "}]}\n\n";
-                        }
-                        send_str(cfd, fin_chunk);
-                        std::string uch =
-                            "data: {\"id\":" + json_escape(req_id) +
-                            ",\"object\":" + json_escape(is_chat ? "chat.completion.chunk" : "text_completion") +
-                            ",\"created\":" + std::to_string(created) +
-                            ",\"model\":" + json_escape(cfg.model_id) +
-                            ",\"choices\":[]";
+                        sse_prefix.format_finish(sse_buf, is_chat, json_escape(stats.finish_reason));
+                        send_str(cfd, sse_buf);
+                        sse_prefix.format_usage_prefix(sse_buf, is_chat);
                         if (prep.include_usage) {
-                            uch += ",\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
-                                   ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
-                                   ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
-                                   "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
-                                   "}}";
+                            sse_buf += ",\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
+                                       ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
+                                       ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
+                                       ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                                       "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                                       "}}";
                         }
-                        uch += ",\"timings\":" + build_timings_json(stats) + "}\n\n";
-                        send_str(cfd, uch);
+                        sse_buf += ",\"timings\":" + build_timings_json(stats) + "}\n\n";
+                        send_str(cfd, sse_buf);
                         send_str(cfd, "data: [DONE]\n\n");
                     }
                 } else {
@@ -4235,10 +4353,7 @@ int run_openai_http_server(
                 metric_request.reset();
                 if (gen.client_disconnected) return;
                 xe2::proto::UsageCounts usage = usage_from(gen.stats);
-                if (!gen.full_reasoning.empty()) {
-                    usage.reasoning_tokens = std::min(usage.completion_tokens,
-                        (int)tok.encode(gen.full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
-                }
+                usage.reasoning_tokens = gen.reasoning_tokens;
                 std::string inc_reason;
                 if (gen.stats.finish_reason == "length") inc_reason = "max_output_tokens";
                 else if (gen.stats.finish_reason == "tool_loop" || gen.stats.finish_reason == "repetition" ||

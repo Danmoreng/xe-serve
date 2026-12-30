@@ -81,6 +81,9 @@ inline std::vector<int> pp_balanced_bounds(const std::vector<uint64_t>& layer_by
 struct PPCensus {
     std::vector<uint64_t> layer_bytes;    // resident bytes per decoder layer (all tensors)
     std::vector<uint64_t> expert_bytes;   // routed-expert part of layer_bytes
+    // TP-sharded linear/state projections inside layer_bytes (Q/K/V/O, GDN in/out projections).
+    // Norms, HC, router, shared expert, indexer and PLE stay replicated under SP-MoE (#535 H1).
+    std::vector<uint64_t> layer_tp_shardable_bytes;
     uint64_t front_extra = 0;
     uint64_t back_extra = 0;
     uint64_t resident_total() const {
@@ -135,6 +138,21 @@ inline bool pp_census_is_kroq_meta_only(const std::string& name) {
            pp_census_ends_with(name, ".tier_bpw_n16") || pp_census_ends_with(name, ".tier_offsets");
 }
 
+// Tensor names whose device weights are sliced across TP ranks in Qwen4Engine::load_weights (#535 H1).
+// Shared experts are replicated when SP-MoE is active, so they intentionally stay out of this list.
+inline bool pp_census_is_tp_sharded_tensor(const std::string& name) {
+    static constexpr const char* kMarkers[] = {
+        ".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj", ".self_attn.o_proj",
+        ".linear_attn.in_proj_qkv", ".linear_attn.in_proj_z", ".linear_attn.in_proj_a",
+        ".linear_attn.in_proj_b", ".linear_attn.out_proj", ".linear_attn.conv1d",
+        ".linear_attn.A_log", ".linear_attn.dt_bias",
+    };
+    for (const char* marker : kMarkers) {
+        if (name.find(marker) != std::string::npos) return true;
+    }
+    return false;
+}
+
 // Device-resident byte census used by explicit --pp and --pp auto. EXL3 needs its loader contract rather
 // than raw-file bytes: .mul1 is host-only metadata, scales are always uploaded as uint16, dense spine
 // projections with bits2 >= 12 can become int8_had128 under the default XE_EXL3_DENSE_I8 path, and the
@@ -181,6 +199,7 @@ inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& i
     }
     c.layer_bytes.assign((size_t)L, 0);
     c.expert_bytes.assign((size_t)L, 0);
+    c.layer_tp_shardable_bytes.assign((size_t)L, 0);
 
     std::unordered_set<std::string> exl3_i8_dense;
     std::unordered_set<std::string> exl3_bf16_direct;
@@ -251,6 +270,8 @@ inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& i
                 c.layer_bytes[(size_t)layer] += bytes;
                 if (t.name.find(".mlp.experts.") != std::string::npos || t.name.find(".experts.") != std::string::npos) {
                     c.expert_bytes[(size_t)layer] += bytes;
+                } else if (pp_census_is_tp_sharded_tensor(t.name)) {
+                    c.layer_tp_shardable_bytes[(size_t)layer] += bytes;
                 }
             }
             continue;

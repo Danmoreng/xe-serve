@@ -23,6 +23,7 @@ DEFAULT_REPO = "SergiioB/xe-serve"
 BILLBOARD_URL = "https://sergiiob.github.io/xe-serve/"
 LABEL = "active-workstream"
 DEFAULT_TTL_HOURS = 24
+DEFAULT_ACTIVITY_TTL_SECONDS = 120
 VALID_STATUSES = ("active", "review", "blocked")
 ALLOWED_STATUS_TEXT = {
     "active": "active",
@@ -552,8 +553,67 @@ def overlap_shared(areas_a: Iterable[str], areas_b: Iterable[str]) -> list[str]:
     return sorted(badges | filtered_tokens)
 
 
-def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, repo: str = DEFAULT_REPO) -> dict[str, Any]:
-    """Turn raw GitHub issues into the public ``active.json`` board document."""
+def _activity_entry(pulse: dict[str, Any], now: datetime, repo: str) -> dict[str, Any] | None:
+    if not isinstance(pulse, dict):
+        return None
+    key = str(pulse.get("key") or "").strip()
+    expires_dt = parse_ts(pulse.get("expires_at"))
+    if not key or expires_dt is None or expires_dt <= now:
+        return None
+    updated_dt = parse_ts(pulse.get("updated_at")) or now
+    ttl_seconds = max(1, int(pulse.get("ttl_seconds") or DEFAULT_ACTIVITY_TTL_SECONDS))
+    areas = [redact_public_text(a) for a in parse_areas(pulse.get("areas")) if a]
+    pr = parse_pr(pulse.get("pr"))
+    url = str(pulse.get("url") or "").strip()
+    if not re.match(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/", url):
+        url = f"https://github.com/{repo}" + (f"/pull/{pr}" if pr else "")
+    source = str(pulse.get("source") or "commit").strip().lower()
+    if source not in ("commit", "pr", "heartbeat"):
+        source = "commit"
+    commits = int(pulse.get("commits") or 0)
+    default_note = {
+        "commit": f"Pushed {commits} {plural(commits, 'commit', 'commits')}" if commits else "Branch pushed",
+        "pr": "Pull request updated",
+        "heartbeat": "Live agent heartbeat",
+    }[source]
+    return {
+        "kind": "activity",
+        "key": key,
+        "number": None,
+        "url": url,
+        "topic": redact_public_text(str(pulse.get("topic") or "Live activity")),
+        "agent": redact_public_text(str(pulse.get("agent") or "unknown")),
+        "author": redact_public_text(str(pulse.get("author") or "")),
+        "status": "active",
+        "source": source,
+        "areas": areas,
+        "branch": redact_public_text(str(pulse.get("branch") or "")),
+        "pr": pr,
+        "pr_url": f"https://github.com/{repo}/pull/{pr}" if pr else None,
+        "gpu": "",
+        "note": redact_public_text(str(pulse.get("note") or default_note)),
+        "ttl_hours": None,
+        "lease_seconds": ttl_seconds,
+        "created_at": iso(updated_dt),
+        "updated_at": iso(updated_dt),
+        "expires_at": iso(expires_dt),
+        "closed_at": None,
+        "age_seconds": max(0, int((now - updated_dt).total_seconds())),
+        "idle_seconds": max(0, int((now - updated_dt).total_seconds())),
+        "expires_in_seconds": int((expires_dt - now).total_seconds()),
+        "stale": False,
+        "overlaps": [],
+    }
+
+
+def build_board(
+    issues: Iterable[dict[str, Any]],
+    now: datetime | None = None,
+    repo: str = DEFAULT_REPO,
+    activity: Iterable[dict[str, Any]] | None = None,
+    activity_ttl_seconds: int = DEFAULT_ACTIVITY_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Turn raw GitHub issues + automatic activity pulses into ``active.json``."""
     now = now or utcnow()
     parsed: list[dict[str, Any]] = []
     seen_numbers: set[int] = set()
@@ -577,6 +637,8 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
         pr_url = f"https://github.com/{repo}/pull/{pr}" if pr else None
         safe_areas = [a for a in (redact_public_text(x) for x in item["areas"]) if a]
         public = {
+            "kind": "claim",
+            "key": f"claim:{item['number']}",
             "number": item["number"],
             "url": item["url"],
             "topic": redact_public_text(item["topic"]),
@@ -590,6 +652,7 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
             "gpu": redact_public_text(item["gpu"]),
             "note": redact_public_text(item["notes"]),
             "ttl_hours": ttl_hours,
+            "lease_seconds": ttl_hours * 3600,
             "created_at": iso(created_dt),
             "updated_at": iso(updated_dt),
             "expires_at": iso(expires_dt),
@@ -620,21 +683,35 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
                 })
 
     fresh = [e for e in open_entries if not e["stale"]]
-    for i, left in enumerate(fresh):
-        for right in fresh[i + 1:]:
+    activity_entries: list[dict[str, Any]] = []
+    for pulse in activity or []:
+        entry = _activity_entry(pulse, now, repo)
+        if entry is not None:
+            activity_entries.append(entry)
+    activity_entries.sort(key=lambda e: (
+        -int(parse_ts(e["updated_at"]).timestamp()) if parse_ts(e["updated_at"]) else 0,
+        e["key"],
+    ))
+    active_entries = activity_entries + fresh
+    for i, left in enumerate(active_entries):
+        for right in active_entries[i + 1:]:
             shared = overlap_shared(left["areas"], right["areas"])
             if not shared:
                 continue
             left["overlaps"].append({
+                "key": right["key"],
                 "number": right["number"],
                 "topic": right["topic"],
                 "agent": right["agent"],
+                "url": right["url"],
                 "shared": shared,
             })
             right["overlaps"].append({
+                "key": left["key"],
                 "number": left["number"],
                 "topic": left["topic"],
                 "agent": left["agent"],
+                "url": left["url"],
                 "shared": shared,
             })
 
@@ -647,16 +724,19 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
     ))
     closed_items.sort(key=lambda e: int(parse_ts(e["closed_at"]).timestamp()) if parse_ts(e["closed_at"]) else 0, reverse=True)
 
-    agents = {e["agent"].strip().lower() for e in fresh if e["agent"].strip()}
-    unique_areas = {_norm_area(a) for e in fresh for a in e["areas"] if _norm_area(a)}
-    overlap_pairs = sum(len(e["overlaps"]) for e in fresh) // 2
+    agents = {e["agent"].strip().lower() for e in active_entries if e["agent"].strip()}
+    unique_areas = {_norm_area(a) for e in active_entries for a in e["areas"] if _norm_area(a)}
+    overlap_pairs = sum(len(e["overlaps"]) for e in active_entries) // 2
     return {
         "schema": 1,
         "generated_at": iso(now),
         "repo": repo,
         "billboard_url": BILLBOARD_URL,
+        "activity_ttl_seconds": max(1, int(activity_ttl_seconds)),
         "counts": {
-            "active": len(fresh),
+            "active": len(active_entries),
+            "activity": len(activity_entries),
+            "claims": len(fresh),
             "stale": len(open_entries) - len(fresh),
             "blocked": sum(1 for e in fresh if e["status"] == "blocked"),
             "review": sum(1 for e in fresh if e["status"] == "review"),
@@ -664,9 +744,13 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
             "areas": len(unique_areas),
             "overlap_pairs": overlap_pairs,
         },
-        "entries": open_entries,
+        "entries": activity_entries + open_entries,
         "recently_closed": closed_items[:12],
     }
+
+
+def plural(count: int, one: str, many: str) -> str:
+    return one if count == 1 else many
 
 
 def short_age(seconds: int) -> str:

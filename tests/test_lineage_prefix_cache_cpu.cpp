@@ -169,6 +169,28 @@ int main() {
         c.invalidate_all();
         assert(!c.live_valid() && c.num_checkpoints() == 0 && c.cur_bytes() == 0);
 
+        // #536: aborting the in-flight request drops only live state; previously committed host
+        // checkpoints survive and remain matchable, while stale live tokens are never reused.
+        assert(c.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 24), true, 80, FakeSnap{20, 24}));
+        assert(c.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 40), true, 80, FakeSnap{21, 40}));
+        c.set_live(std::vector<int>(p.begin(), p.begin() + 48), true);
+        c.invalidate_live();
+        assert(!c.live_valid() && c.live_len() == 0);
+        assert(c.num_checkpoints() == 2 && c.cur_bytes() == 160);
+        FakeSnap out_live{};
+        auto continued_abort = p; // seq(64): strict prefix of live/checkpoints must hit deepest valid checkpoint
+        auto m_after_abort = c.match_and_prepare(continued_abort, true, &out_live);
+        assert(m_after_abort.kind == Cache::MatchKind::Snapshot && m_after_abort.matched_len == 40 && out_live.id == 21);
+        assert(c.num_checkpoints() == 2); // both keep prefix invariant <= 40
+        // The next abort after extending snapshot 40 again preserves the same checkpoints (#536).
+        c.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 44), true, 80, FakeSnap{22, 44});
+        c.set_live(std::vector<int>(p.begin(), p.begin() + 52), true);
+        c.invalidate_live();
+        assert(!c.live_valid() && c.num_checkpoints() == 3 && c.cur_bytes() == 240);
+        // A full reset still drops checkpoints and live state.
+        c.invalidate_all();
+        assert(!c.live_valid() && c.num_checkpoints() == 0 && c.cur_bytes() == 0);
+
         // Cancelled long prompt: a mid-prefill abort must not leave a live or incomplete
         // checkpoint, and the next completed turn must be able to record and match again.
         auto cancelled = seq(4096);

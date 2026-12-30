@@ -13,6 +13,7 @@
     query: "",
     guide: "humans",
     settled: false,
+    expiredSig: "",
     shownCounts: {},
   };
   let toastTimer = 0;
@@ -158,6 +159,106 @@
     return "active";
   }
 
+  function isActivity(entry) {
+    return Boolean(entry) && entry.kind === "activity";
+  }
+
+  function entryKey(entry) {
+    if (!entry) return "";
+    return entry.key || (isActivity(entry) ? `activity:${entry.url || entry.topic}` : `claim:${entry.number}`);
+  }
+
+  function overlapKey(overlap) {
+    if (!overlap) return "";
+    if (overlap.key) return overlap.key;
+    const num = safeNumber(overlap.number);
+    return num ? `claim:${num}` : "";
+  }
+
+  function overlapLabel(overlap) {
+    const num = safeNumber(overlap && overlap.number);
+    if (num) return `#${num}`;
+    const m = /^pr:(\d+)$/.exec(String(overlap && overlap.key || ""));
+    if (m) return `PR #${m[1]}`;
+    if (String(overlap && overlap.key || "").startsWith("heartbeat:")) return "heartbeat";
+    return "commit";
+  }
+
+  function safeGithubUrl(url, fallback) {
+    if (typeof url === "string" && /^https:\/\/github\.com\//.test(url)) return url;
+    return fallback;
+  }
+
+  function safeEntryUrl(entry) {
+    if (isActivity(entry)) {
+      return safeGithubUrl(entry && entry.url, `https://github.com/${repoSlug()}`);
+    }
+    return safeIssueUrl(entry);
+  }
+
+  function safeOverlapUrl(overlap) {
+    const num = safeNumber(overlap && overlap.number);
+    const fallback = num
+      ? `https://github.com/${repoSlug()}/issues/${num}`
+      : `https://github.com/${repoSlug()}`;
+    return safeGithubUrl(overlap && overlap.url, fallback);
+  }
+
+  function isExpiredEntry(entry) {
+    return isActivity(entry) && Date.now() >= (entry._expiresAtLocal || Infinity);
+  }
+
+  function prepareActivity(data) {
+    if (!data || !Array.isArray(data.entries)) return;
+    const now = Date.now();
+    const generatedMs = (parseDateSafe(data.generated_at) || new Date(now)).getTime();
+    const snapshotAgeSeconds = Math.max(0, (now - generatedMs) / 1000);
+    for (const entry of data.entries) {
+      if (!isActivity(entry)) continue;
+      if (!entry.key) entry.key = entryKey(entry);
+      const secs = Number(entry.expires_in_seconds);
+      const remaining = Math.max(0, (Number.isFinite(secs) ? secs : 0) - snapshotAgeSeconds);
+      entry._expiresAtLocal = now + remaining * 1000;
+      const updated = parseDateSafe(entry.updated_at);
+      entry._updatedMs = updated ? updated.getTime() : now;
+    }
+  }
+
+  function liveEntries() {
+    const all = state.data && Array.isArray(state.data.entries) ? state.data.entries : [];
+    const present = all.filter((entry) => entry.stale || !isExpiredEntry(entry));
+    const liveKeys = new Set(present.filter((entry) => !entry.stale).map(entryKey));
+    return present.map((entry) => ({
+      ...entry,
+      overlaps: (entry.overlaps || []).filter((overlap) => liveKeys.has(overlapKey(overlap))),
+    }));
+  }
+
+  function deriveCounts(entries) {
+    const fresh = entries.filter((entry) => !entry.stale);
+    const claims = fresh.filter((entry) => !isActivity(entry));
+    const activity = fresh.filter(isActivity);
+    const pairKeys = new Set();
+    for (const entry of fresh) {
+      for (const overlap of entry.overlaps || []) {
+        const other = overlapKey(overlap);
+        if (!other) continue;
+        pairKeys.add([entryKey(entry), other].sort().join("|"));
+      }
+    }
+    return {
+      active: fresh.length,
+      activity: activity.length,
+      claims: claims.length,
+      stale: entries.filter((entry) => entry.stale).length,
+      blocked: claims.filter((entry) => entry.status === "blocked").length,
+      review: claims.filter((entry) => entry.status === "review").length,
+      agents: new Set(fresh.map((entry) => String(entry.agent || "").trim().toLowerCase()).filter(Boolean)).size,
+      areas: new Set(fresh.flatMap((entry) => entry.areas || []).map((area) => String(area).trim().toLowerCase()).filter(Boolean)).size,
+      overlap_pairs: pairKeys.size,
+    };
+  }
+
   function syncUrlState() {
     if (!window.history || !window.history.replaceState) return;
     try {
@@ -195,7 +296,10 @@
       entry.branch,
       entry.gpu,
       entry.note,
-      `#${entry.number}`,
+      entry.source,
+      entry.kind,
+      entry.number ? `#${entry.number}` : "",
+      entry.pr ? `PR #${entry.pr}` : "",
       ...(entry.areas || []),
     ].filter(Boolean).join(" ").toLowerCase();
     return haystack.includes(query);
@@ -285,14 +389,14 @@
     const counts = data.counts || {};
     const stamp = formatUtcStamp(data.generated_at, false);
     const items = [
-      `${counts.active || 0} active ${plural(counts.active || 0, "claim", "claims")}`,
+      `${counts.activity || 0} live now`,
+      `${counts.claims || 0} pinned ${plural(counts.claims || 0, "claim", "claims")}`,
       `${counts.overlap_pairs || 0} overlap ${plural(counts.overlap_pairs || 0, "alert", "alerts")}`,
-      counts.stale ? `${counts.stale} stale ${plural(counts.stale, "lease", "leases")}` : "No stale leases",
+      counts.stale ? `${counts.stale} stale ${plural(counts.stale, "claim", "claims")}` : "No stale claims",
       `Snapshot ${stamp}`,
-      "GitHub Issues registry",
-      "No repo write access",
-      "TTL leases",
-      "15 min refresh",
+      "Auto from commits & PRs",
+      "2 min presence",
+      "Push or pulse to renew",
     ];
     track.replaceChildren();
     const copies = reducedMotion ? 1 : 2;
@@ -304,7 +408,7 @@
   }
 
   function renderStats(data) {
-    const counts = data.counts || {};
+    const counts = deriveCounts(liveEntries());
     animateNumber("stat-active", counts.active);
     animateNumber("stat-agents", counts.agents);
     animateNumber("stat-areas", counts.areas);
@@ -312,9 +416,12 @@
     $("stat-overlap-wrap").classList.toggle("is-warn", (counts.overlap_pairs || 0) > 0);
 
     const bits = [];
+    if (counts.activity) bits.push(`${counts.activity} live now`);
+    if (counts.claims) bits.push(`${counts.claims} pinned ${plural(counts.claims, "claim", "claims")}`);
     if (counts.review) bits.push(`${counts.review} in review`);
     if (counts.blocked) bits.push(`${counts.blocked} blocked`);
-    if (counts.stale) bits.push(`${counts.stale} stale ${plural(counts.stale, "lease", "leases")}`);
+    if (counts.stale) bits.push(`${counts.stale} stale ${plural(counts.stale, "claim", "claims")}`);
+    bits.push("2 min auto-presence");
     const generated = parseDateSafe(data.generated_at);
     if (generated) {
       const ageMs = Date.now() - generated.getTime();
@@ -322,7 +429,7 @@
       bits.push(`snapshot ${formatUtcStamp(generated, showDate)}`);
     }
     $("board-meta").textContent = bits.join(" / ");
-    updateTicker(data);
+    updateTicker({ ...data, counts });
   }
 
   function updateFilterCounts(entries) {
@@ -361,29 +468,32 @@
     const pairs = new Map();
     for (const entry of entries) {
       if (entry.stale) continue;
-      const entryNum = safeNumber(entry.number);
-      if (!entryNum) continue;
+      const entryId = entryKey(entry);
+      if (!entryId) continue;
       for (const overlap of entry.overlaps || []) {
-        const otherNum = safeNumber(overlap && overlap.number);
-        if (!otherNum) continue;
-        const a = Math.min(entryNum, otherNum);
-        const b = Math.max(entryNum, otherNum);
-        const key = `${a}:${b}`;
+        const otherKey = overlapKey(overlap);
+        if (!otherKey || otherKey === entryId) continue;
+        const key = [entryId, otherKey].sort().join("|");
         if (pairs.has(key)) {
           const existing = pairs.get(key);
           for (const shared of overlap.shared || []) {
             if (!existing.shared.includes(shared)) existing.shared.push(shared);
           }
         } else {
-          const entryFirst = entryNum <= otherNum;
-          const otherUrl = `https://github.com/${repoSlug()}/issues/${otherNum}`;
+          const entryFirst = entryId <= otherKey;
+          const self = {
+            label: overlapLabel(entry),
+            topic: entry.topic,
+            url: safeEntryUrl(entry),
+          };
+          const other = {
+            label: overlapLabel(overlap),
+            topic: overlap.topic,
+            url: safeOverlapUrl(overlap),
+          };
           pairs.set(key, {
-            a: entryFirst
-              ? { number: entryNum, topic: entry.topic, url: safeIssueUrl(entry) }
-              : { number: otherNum, topic: overlap.topic, url: otherUrl },
-            b: entryFirst
-              ? { number: otherNum, topic: overlap.topic, url: otherUrl }
-              : { number: entryNum, topic: entry.topic, url: safeIssueUrl(entry) },
+            a: entryFirst ? self : other,
+            b: entryFirst ? other : self,
             shared: [...(overlap.shared || [])],
           });
         }
@@ -401,9 +511,9 @@
     for (const pair of pairs.values()) {
       const li = el("li");
       li.append(
-        el("a", { href: pair.a.url, target: "_blank", rel: "noopener noreferrer", text: `#${pair.a.number}` }),
+        el("a", { href: pair.a.url, target: "_blank", rel: "noopener noreferrer", text: pair.a.label }),
         document.createTextNode(` ${pair.a.topic} / `),
-        el("a", { href: pair.b.url, target: "_blank", rel: "noopener noreferrer", text: `#${pair.b.number}` }),
+        el("a", { href: pair.b.url, target: "_blank", rel: "noopener noreferrer", text: pair.b.label }),
         document.createTextNode(` ${pair.b.topic} share `),
         el("strong", { text: pair.shared.join(", ") }),
       );
@@ -469,26 +579,42 @@
   }
 
   function renderEntry(entry, index) {
+    const activity = isActivity(entry);
+    const key = entryKey(entry);
     const classes = ["entry"];
     if (entry.stale) classes.push("is-stale");
+    if (activity) classes.push("is-activity");
     if ((entry.overlaps || []).length) classes.push("has-overlap");
-    const row = el("article", { class: classes.join(" "), "data-status": statusLabel(entry.status) });
+    const row = el("article", {
+      class: classes.join(" "),
+      "data-status": activity ? "live" : statusLabel(entry.status),
+      "data-key": key,
+    });
     row.style.setProperty("--i", String(index || 0));
-    const issueUrl = safeIssueUrl(entry);
+    const issueUrl = safeEntryUrl(entry);
     const author = safeLogin(entry.author);
     const num = safeNumber(entry.number) || entry.number;
 
-    row.append(el("div", { class: "entry-index", text: `#${num}` }));
+    const indexText = activity ? (entry.pr ? `PR ${safeNumber(entry.pr)}` : "commit") : `#${num}`;
+    row.append(el("div", { class: "entry-index", text: indexText }));
 
     const main = el("div", { class: "entry-main" });
 
     const issueRef = el("span", { class: "issue-ref" });
-    if (author) {
+    if (activity) {
+      const sourceLabel = entry.source === "pr" ? "PR sync" : entry.source === "heartbeat" ? "heartbeat" : "push";
+      if (author) {
+        issueRef.append(el("span", { class: "author", text: `@${author}` }), document.createTextNode(` / ${sourceLabel}`));
+      } else {
+        issueRef.textContent = sourceLabel;
+      }
+    } else if (author) {
       issueRef.append(el("span", { class: "author", text: `@${author}` }), document.createTextNode(` / claim #${num}`));
     } else {
       issueRef.textContent = `claim #${num}`;
     }
 
+    const status = activity ? "live" : statusLabel(entry.status);
     const head = el("div", { class: "entry-head" }, [
       el("div", { class: "entry-who" }, [
         el("span", { class: "avatar", "aria-hidden": "true", text: initials(entry.agent) }),
@@ -497,11 +623,11 @@
           issueRef,
         ]),
       ]),
-      el("span", { class: `status status-${statusLabel(entry.status)}`, text: statusLabel(entry.status) }),
+      el("span", { class: `status status-${status}`, text: status }),
     ]);
     main.append(head);
 
-    main.append(el("h3", { class: "topic", text: entry.topic || `Workstream #${num}` }));
+    main.append(el("h3", { class: "topic", text: entry.topic || (activity ? "Live activity" : `Workstream #${num}`) }));
 
     if (Array.isArray(entry.areas) && entry.areas.length) {
       main.append(renderAreas(entry.areas));
@@ -527,47 +653,63 @@
     if ((entry.overlaps || []).length) {
       const box = el("div", { class: "overlap-box" });
       box.append(el("strong", { text: "Overlap" }));
-      for (let i = 0; i < entry.overlaps.length; i += 1) {
-        const overlap = entry.overlaps[i];
-        const otherNum = safeNumber(overlap && overlap.number);
-        if (!otherNum) continue;
-        if (i) box.append(el("span", { ariaHidden: "true", text: "/" }));
+      let printed = 0;
+      for (const overlap of entry.overlaps) {
+        const targetKey = overlapKey(overlap);
+        if (!targetKey) continue;
+        if (printed) box.append(el("span", { ariaHidden: "true", text: "/" }));
+        printed += 1;
         box.append(
           el("a", {
-            href: `https://github.com/${repoSlug()}/issues/${otherNum}`,
+            href: safeOverlapUrl(overlap),
             target: "_blank",
             rel: "noopener noreferrer",
-            text: `#${otherNum}`,
+            text: overlapLabel(overlap),
           }),
-          el("span", { text: overlap.topic }),
+          el("span", { text: ` ${overlap.topic}` }),
         );
       }
-      const sharedAll = [...new Set(entry.overlaps.flatMap((o) => o.shared || []))].join(", ");
-      box.append(document.createTextNode(` share ${sharedAll}`));
-      main.append(box);
+      if (printed) {
+        const sharedAll = [...new Set(entry.overlaps.flatMap((o) => o.shared || []))].join(", ");
+        box.append(document.createTextNode(` share ${sharedAll}`));
+        main.append(box);
+      }
     }
     row.append(main);
 
-    const ttlSeconds = Math.max(1, (entry.ttl_hours || 24) * 3600);
-    const ratio = Math.max(0, Math.min(1, (entry.expires_in_seconds || 0) / ttlSeconds));
+    const leaseSeconds = Math.max(1, Number(entry.lease_seconds) || (entry.ttl_hours || 24) * 3600);
+    const remaining = activity
+      ? Math.max(0, ((entry._expiresAtLocal || Date.now()) - Date.now()) / 1000)
+      : Math.max(0, Number(entry.expires_in_seconds) || 0);
+    const ratio = Math.max(0, Math.min(1, remaining / leaseSeconds));
     const fillClass = ["lease-fill"];
     if (entry.stale) fillClass.push("is-expired");
     else if (ratio < 0.15) fillClass.push("is-critical");
     else if (ratio < 0.35) fillClass.push("is-low");
     const fill = el("span", { class: fillClass.join(" ") });
     fill.style.width = `${Math.round((entry.stale ? 0 : Math.max(0.03, ratio)) * 100)}%`;
-    const leaseText = entry.stale
+    if (activity) fill.setAttribute("data-lease-key", key);
+    const idleSeconds = activity
+      ? Math.max(0, (Date.now() - (entry._updatedMs || Date.now())) / 1000)
+      : (entry.idle_seconds || 0);
+    const leaseTextValue = entry.stale
       ? `lease expired ${duration(-(entry.expires_in_seconds || 0))} ago / renew or release`
-      : `updated ${formatAge(entry.idle_seconds || 0)} / ${formatLeft(entry.expires_in_seconds || 0)}`;
+      : `updated ${formatAge(idleSeconds)} / ${formatLeft(remaining)}`;
+    const leaseText = el("div", { class: "lease-text", text: leaseTextValue });
+    if (activity) leaseText.setAttribute("data-lease-key", key);
 
+    const linkLabel = activity
+      ? (entry.pr ? `Open PR #${safeNumber(entry.pr)} ↗` : "View commit ↗")
+      : `Open claim #${num} ↗`;
+    const copyTitle = activity ? "Copy link to live activity" : `Copy link to claim #${num}`;
     const copyBtn = el("button", {
       type: "button",
       class: "icon-btn",
-      title: `Copy link to claim #${num}`,
-      "aria-label": `Copy link to claim #${num}`,
+      title: copyTitle,
+      "aria-label": copyTitle,
     }, copyIcon());
     copyBtn.addEventListener("click", async () => {
-      const ok = await copyText(issueUrl, `Copied link to claim #${num}`);
+      const ok = await copyText(issueUrl, activity ? "Copied link to live activity" : `Copied link to claim #${num}`);
       if (!ok) return;
       copyBtn.classList.add("is-copied");
       window.setTimeout(() => copyBtn.classList.remove("is-copied"), 1400);
@@ -576,10 +718,10 @@
     row.append(el("div", { class: "entry-side" }, [
       el("div", { class: "lease" }, [
         el("div", { class: "lease-bar", role: "presentation" }, fill),
-        el("div", { class: "lease-text", text: leaseText }),
+        leaseText,
       ]),
       el("div", { class: "entry-actions" }, [
-        el("a", { class: "entry-link", href: issueUrl, target: "_blank", rel: "noopener noreferrer", text: `Open claim #${num} ↗` }),
+        el("a", { class: "entry-link", href: issueUrl, target: "_blank", rel: "noopener noreferrer", text: linkLabel }),
         copyBtn,
       ]),
     ]));
@@ -596,7 +738,7 @@
 
   function renderBoard() {
     if (!state.data) return;
-    const entries = Array.isArray(state.data.entries) ? state.data.entries : [];
+    const entries = liveEntries();
     updateFilterCounts(entries);
 
     const fresh = entries.filter((e) => entryMatches(e, false));
@@ -613,20 +755,18 @@
       empty.hidden = false;
       $("empty-reset").hidden = !hasFilter;
       if (totalFresh === 0 && !hasFilter) {
-        $("empty-title").textContent = "Board is clear";
-        $("empty-text").textContent = "No active workstreams right now. Claim one before you branch so others can see it.";
+        $("empty-title").textContent = "No live activity";
+        $("empty-text").textContent = "No pushes or PR updates in the last 2 minutes. Push a commit, run active_agents.py pulse, or pin a claim for long local work.";
       } else {
         $("empty-title").textContent = "Nothing matches this view";
-        $("empty-text").textContent = "Try another filter or clear the search to see every active claim.";
+        $("empty-text").textContent = "Try another filter or clear the search to see who is active right now.";
       }
     } else {
       empty.hidden = true;
       grid.hidden = false;
       fresh.forEach((entry, index) => grid.append(renderEntry(entry, index)));
     }
-    $("board-count").textContent = totalFresh
-      ? `${fresh.length}/${totalFresh} ${plural(totalFresh, "claim", "claims")}`
-      : "0 claims";
+    $("board-count").textContent = totalFresh ? `${fresh.length}/${totalFresh} active` : "0 active";
 
     const staleSection = $("stale-section");
     const staleBoard = $("stale-board");
@@ -745,6 +885,8 @@
       if (!data || !Array.isArray(data.entries)) throw new Error("invalid active.json");
       state.lastPayloadText = rawText;
       state.data = data;
+      state.expiredSig = "";
+      prepareActivity(data);
       renderStats(data);
       renderBoard();
       renderRecent(data);
@@ -892,6 +1034,34 @@
     }
   }
 
+  function tickPresence() {
+    if (!state.data) return;
+    const entries = state.data.entries || [];
+    const activity = entries.filter(isActivity);
+    if (!activity.length) return;
+    const expiredSig = activity.filter(isExpiredEntry).map(entryKey).join("|");
+    if (expiredSig !== state.expiredSig) {
+      state.expiredSig = expiredSig;
+      renderStats(state.data);
+      renderBoard();
+      return;
+    }
+    for (const node of document.querySelectorAll("[data-lease-key]")) {
+      const key = node.dataset.leaseKey;
+      const entry = activity.find((item) => entryKey(item) === key);
+      if (!entry) continue;
+      const remaining = Math.max(0, (entry._expiresAtLocal - Date.now()) / 1000);
+      if (node.classList.contains("lease-fill")) {
+        const leaseSeconds = Math.max(1, Number(entry.lease_seconds) || 120);
+        const ratio = Math.max(0, Math.min(1, remaining / leaseSeconds));
+        node.style.width = `${Math.round((remaining > 0 ? Math.max(0.03, ratio) : 0) * 100)}%`;
+      } else {
+        const idleSeconds = Math.max(0, (Date.now() - (entry._updatedMs || Date.now())) / 1000);
+        node.textContent = `updated ${formatAge(idleSeconds)} / ${formatLeft(remaining)}`;
+      }
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     bindReveals();
     bindControls();
@@ -900,5 +1070,8 @@
     window.setInterval(() => {
       if (!document.hidden) loadBoard();
     }, REFRESH_MS);
+    window.setInterval(() => {
+      if (!document.hidden) tickPresence();
+    }, 1000);
   });
 })();

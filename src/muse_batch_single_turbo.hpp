@@ -8,6 +8,7 @@
 // Context-Copy + async post-verify pipeline on that slot, switching seamlessly to batched
 // verify as soon as a second slot becomes ready to decode.
 #include "muse_batch_state.hpp"
+#include "muse_int4_defaults.hpp"
 
 namespace xe2::muse_batch {
 
@@ -46,7 +47,7 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
         const auto& sp = r.sampling;
         const bool greedy = !sp.needs_cpu_selection() && sp.suppressed_token_id < 0;
         const bool force_serial = env_flag_on("XE_MUSE_DFLASH_SERIAL");
-        const int default_tw = (model.config().quant_format == MuseQuantFormat::EXL3_MUL1) ? 15 : 23;
+        const int default_tw = muse_default_tree_width(model.config().quant_format);
         const int tw_cfg = (int)env_int("XE_MUSE_TREE_WIDTH", default_tw, 0,
                                         MuseGlimmerModel::kMaxVerify - 1);
         const bool coupled_gumbel_req =

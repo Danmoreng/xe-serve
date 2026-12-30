@@ -5,8 +5,9 @@
 //   1. Glm5Top64Packed (516 B layout), glm5_topk64_mass_s1/s2 exact CPU oracle (tie-break by lower token ID,
 //      NaNs last + row_has_nan flag, non-finite dropped, certified exp-mass within logit_mass_rel_bound(V)),
 //      glm5_can_use_gpu_topk64, and RNG-exact parity with Sampler::sample_one (including overflow/NaN fallback).
-//   2. Default-ON M=1..16 absorbed-MLA XMX dispatch planner (kGlm5MlaXmxDefaultMinM == 1, 8-row slices) and
-//      exact BF16 DPAS row-invariance proof across M = 1, 3, 8, 11, 16 (zero cross-row contamination, ndiff = 0).
+//   2. Absorbed-MLA XMX dispatch planner: #199 default parity (kGlm5MlaXmxDefaultMinM == 17 keeps
+//      M=1 Serial / M=2..16 MTP / SoloSpec on identical non-XMX arithmetic), opt-in XE_GLM5_MLA_XMX_MIN_M=1
+//      sliced XMX planner, and exact BF16 DPAS row-invariance proof across M = 1, 3, 8, 11, 16.
 
 #include "glm5_next_model.hpp"
 
@@ -318,7 +319,7 @@ void test_topk64_tie_nan_mass_and_rng_parity() {
 std::vector<uint16_t> run_mla_xmx_sliced_ref(const std::vector<uint16_t>& x_all,
                                              const std::vector<uint16_t>& w_nk, // [N, K] row-major BF16
                                              int M, int N, int K) {
-    const auto plan = xe2::glm5_plan_mla_xmx(M, xe2::kGlm5MlaXmxDefaultMinM, 16, true, true);
+    const auto plan = xe2::glm5_plan_mla_xmx(M, /*min_m=*/1, 16, true, true);
     check(plan.use_xmx && plan.sliced, "M=1..16 must select sliced MLA XMX");
     std::vector<uint16_t> out(static_cast<size_t>(M) * static_cast<size_t>(N), 0u);
     for (int si = 0; si < plan.n_slices; ++si) {
@@ -353,7 +354,17 @@ std::vector<uint16_t> run_mla_xmx_sliced_ref(const std::vector<uint16_t>& x_all,
 }
 
 void test_mla_xmx_plan_and_invariance() {
-    check(xe2::kGlm5MlaXmxDefaultMinM == 1, "MLA XMX default min_m must be 1 (ON by default)");
+    check(xe2::kGlm5MlaXmxDefaultMinM == 17, "#199: MLA XMX default min_m must be 17 (serial/MTP parity ON by default)");
+    for (int M = 1; M <= 16; ++M) {
+        check(!xe2::glm5_plan_mla_xmx(M, xe2::kGlm5MlaXmxDefaultMinM, 16, true, true).use_xmx &&
+                  !xe2::glm5_plan_mla_xmx(M, xe2::kGlm5MlaXmxDefaultMinM, 16, true, true, true).use_xmx,
+              "default min_m=17 keeps M=1..16 off MLA XMX (serial/MTP/SoloSpec identical arithmetic)");
+    }
+    check(xe2::glm5_plan_mla_xmx(17, xe2::kGlm5MlaXmxDefaultMinM, 16, true, true).use_xmx,
+          "default min_m=17 still selects wide XMX at M=17");
+    // Diagnostic override XE_GLM5_MLA_XMX_MIN_M=1 restores the opt-in M=1..16 XMX path.
+    check(xe2::glm5_plan_mla_xmx(1, 1, 16, true, true).use_xmx, "min_m=1 override opts into M=1-specific XMX");
+    check(xe2::glm5_plan_mla_xmx(3, 1, 16, true, true).use_xmx, "min_m=1 override opts into M=3 MTP verify XMX");
 
     // Verify slice plans for M = 1, 3, 8, 11, 16 and wide prefill M = 17, 64.
     const auto p1 = xe2::glm5_plan_mla_xmx(1, 1, 16, true, true);

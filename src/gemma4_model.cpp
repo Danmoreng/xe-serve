@@ -3781,7 +3781,7 @@ void Gemma4Engine::decode_slots(int num_active, const int* slot_ids, const int* 
     }
     const int bucket = decode_bucket(max_pos);
     if (use_graph_replay_ && dump_all_logits == nullptr) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        l0_.sync_before_recorded_replay(imm_dirty_);
         ze_command_list_handle_t cl = (num_active == 1 && slot_ids[0] == 0)
                                           ? graph_m1_[bucket]
                                           : get_or_record_slots_graph(num_active, slot_ids, bucket);
@@ -3868,6 +3868,8 @@ void Gemma4Engine::enable_dflash_taps(const std::vector<int>& layer_ids) {
     graph_m1_mass_temp_ = 0.0f;
     for (auto& row : graph_verify_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
     for (auto& row : graph_verify_inv_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& row : graph_verify_topk_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& row : graph_verify_topk_inv_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
     if (use_graph_replay_) record_m1_graphs();
     l0_.sync();
     imm_dirty_ = false;
@@ -3959,7 +3961,7 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     // ULTRA-FAST PATH: M=1 decode via pre-recorded Level-Zero Graph Replay (ZERO CPU kernel dispatch!)
     const bool bypass_graph_for_ts = (l0_.ts_enabled_ && ts_decode_);
     if (use_graph_replay_ && !bypass_graph_for_ts && M == 1 && compute_lm_head && !force_prefill_w4a8) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        l0_.sync_before_recorded_replay(imm_dirty_);
         int p = positions[0];
         int b = decode_bucket(p);
         h_graph_tok_[0] = tok_ids[0];
@@ -3999,16 +4001,30 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
         return;
     }
     if (use_graph_replay_ && !bypass_graph_for_ts && M >= 2 && M <= max_decode_batch_ && compute_lm_head && !force_prefill_w4a8) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        l0_.sync_before_recorded_replay(imm_dirty_);
         int pmax = positions[M - 1];
         int b = decode_bucket(pmax);
-        ze_command_list_handle_t cl = get_or_record_verify_graph(M, b, m_invariant);
+        // T > 0 GPU top-K verify: fold topk_s1/s2 (K = 64, every row) into the replay so read_topk_logits()
+        // is served from pinned memory (one host wait per round instead of two). Top-1 is the argmax token.
+        const bool fold_topk = (compute_topk || verify_topk_hint_.want) && dump_last_logits == nullptr &&
+                               cfg_.vocab_size <= 128 * 256 * 12 && M <= decode_rows_;
+        ze_command_list_handle_t cl =
+            fold_topk ? get_or_record_verify_topk_graph(M, b, m_invariant) : get_or_record_verify_graph(M, b, m_invariant);
         for (int i = 0; i < M; ++i) {
             h_graph_tok_[i] = tok_ids[i];
             h_graph_pos_[i] = positions[i];
         }
         if (embed_tokens_ == nullptr) fill_host_embed_rows(tok_ids, M, h_graph_embed_);
         l0_.execute_recorded(cl);
+        if (fold_topk) {
+            constexpr int K = GpuTop64Mass::K;
+            verify_topk_cache_.arm(M, K);
+            verify_topk_hint_.on_folded_replay();
+            if (out_next_tokens) {
+                for (int i = 0; i < M; ++i) out_next_tokens[i] = h_topk_idx_[(size_t)i * K];
+            }
+            return;
+        }
         if (out_next_tokens) {
             for (int i = 0; i < M; ++i) out_next_tokens[i] = h_graph_out_[i];
         }
@@ -4144,6 +4160,32 @@ ze_command_list_handle_t Gemma4Engine::get_or_record_verify_graph(int M, int buc
     return cl;
 }
 
+ze_command_list_handle_t Gemma4Engine::get_or_record_verify_topk_graph(int M, int bucket, bool m_inv) {
+    ze_command_list_handle_t& slot = m_inv ? graph_verify_topk_inv_[M][bucket] : graph_verify_topk_[M][bucket];
+    if (slot != nullptr) return slot;
+    const auto shape = gemma4_decode_split_shape_for_bucket(bucket);
+    constexpr int K = GpuTop64Mass::K;
+    auto cl = l0_.begin_record();
+    try {
+        if (embed_tokens_ == nullptr) {
+            l0_.h2d(d_hidden_, h_graph_embed_, (size_t)M * (size_t)cfg_.hidden_size * sizeof(uint16_t));
+            if (cfg_.per_layer_input) l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)M * sizeof(int));
+        } else {
+            l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)M * sizeof(int));
+        }
+        l0_.h2d(d_positions_, h_graph_pos_, (size_t)M * sizeof(int));
+        enqueue_step_body(M, shape.ns_sliding, shape.ns_full, true, d_logits_, false, m_inv, /*out_mode=*/1, 0.0f);
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)M * (size_t)K * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)M * (size_t)K * sizeof(int));
+        l0_.end_record(cl);
+    } catch (...) {
+        l0_.abort_record(cl);
+        throw;
+    }
+    slot = cl;
+    return cl;
+}
+
 void Gemma4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
     if (rows < 1 || rows > decode_rows_ || K < 1 || K > 64) {
         throw std::runtime_error("Gemma4 read_topk_logits invalid rows/K");
@@ -4160,8 +4202,18 @@ void Gemma4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_id
         }
         return;
     }
+    if (verify_topk_cache_.can_serve(rows, K)) {
+        verify_topk_hint_.on_served();
+        core::verify_topk_copy_prefix(h_topk_val_, h_topk_idx_, rows, verify_topk_cache_.k_ready, K, out_val, out_idx);
+        if (exl3_deferred_softcap()) {
+            gemma4_apply_logit_softcap(out_val, (size_t)rows * (size_t)K, cfg_.final_logit_softcapping);
+        }
+        return;
+    }
     if (rows == 1 && use_graph_replay_) {
         m1_sample_hint_ = 1;
+    } else if (rows >= 2) {
+        verify_topk_hint_.on_immediate_read(rows, use_graph_replay_);
     }
     const int num_wg = 128;
     l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)rows, 1, 256, 1, 1,

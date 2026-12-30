@@ -209,6 +209,18 @@ public:
     }
     void read_all_logits(float* dst, int rows) { ranks_[0]->read_all_logits(dst, rows); }
     void read_logits_row(int row, float* dst) { ranks_[0]->read_logits_row(row, dst); }
+    bool zero_wait_device_ready() const noexcept {
+        return !ranks_.empty() && ranks_[0] && ranks_[0]->d_logits_ != nullptr &&
+               ranks_[0]->vocab_local_ == cfg_.vocab_size;
+    }
+    L0Runtime& zero_wait_l0() { return ranks_[0]->l0_; }
+    ze_module_handle_t zero_wait_mod_ops() const { return ranks_[0]->mod_ops_; }
+    ze_module_handle_t zero_wait_mod_ops_128() const { return ranks_[0]->mod_ops_128_; }
+    const void* zero_wait_device_logits(int rows) const noexcept {
+        if (!zero_wait_device_ready() || rows < 1 || rows > max_decode_batch_) return nullptr;
+        if (last_was_mtp_ && ranks_[0]->mtp_draft_vocab() != cfg_.vocab_size) return nullptr;
+        return ranks_[0]->d_logits_;
+    }
 
 private:
     struct PendingGroupSnap {

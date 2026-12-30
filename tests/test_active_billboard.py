@@ -402,6 +402,217 @@ class BuilderTests(unittest.TestCase):
                 ab.build_site(site, site, board)
 
 
+class ActivityTests(unittest.TestCase):
+    def test_areas_from_files_filters_plumbing_and_caps(self) -> None:
+        self.assertEqual(
+            ab.areas_from_files(["CHANGELOG.md", "CMakeLists.txt", "src/qwen4_model.cpp", "docs/CLI-REFERENCE.md"]),
+            ["src/qwen4_model.cpp"],
+        )
+        many = [f"src/mod{i}.cpp" for i in range(15)]
+        self.assertEqual(len(ab.areas_from_files(many)), 12)
+
+    def test_push_event_pulse(self) -> None:
+        payload = {
+            "ref": "refs/heads/feat/foo",
+            "after": "a" * 40,
+            "sender": {"login": "alice"},
+            "commits": [{"message": "fix: thing\n\nbody", "modified": ["src/qwen4_model.cpp", "CHANGELOG.md"]}],
+        }
+        pulses = ab.extract_event_pulses("push", payload, "SergiioB/xe-serve", NOW, ttl_seconds=120)
+        self.assertEqual(len(pulses), 1)
+        p = pulses[0]
+        self.assertEqual(p["key"], "branch:feat/foo")
+        self.assertEqual(p["source"], "commit")
+        self.assertEqual(p["agent"], "@alice")
+        self.assertEqual(p["branch"], "feat/foo")
+        self.assertEqual(p["topic"], "fix: thing")
+        self.assertEqual(p["areas"], ["src/qwen4_model.cpp"])
+        self.assertEqual(p["expires_at"], aw.iso(NOW + timedelta(seconds=120)))
+        self.assertIn("/commit/" + "a" * 40, p["url"])
+        self.assertEqual(ab.extract_event_pulses("push", {**payload, "deleted": True}, "r/r", NOW), [])
+        self.assertEqual(ab.extract_event_pulses("push", {**payload, "ref": "refs/tags/v1"}, "r/r", NOW), [])
+
+    def test_pr_event_pulse_with_files(self) -> None:
+        payload = {
+            "action": "synchronize",
+            "number": 544,
+            "pull_request": {
+                "number": 544,
+                "title": "perf(nemochonk): batched decode",
+                "html_url": "https://github.com/SergiioB/xe-serve/pull/544",
+                "user": {"login": "bob"},
+                "head": {"ref": "perf/nemochonk", "sha": "b" * 40},
+            },
+        }
+        seen = []
+
+        def api_get(path: str):
+            seen.append(path)
+            return [{"filename": "src/nemochonk_model.cpp"}, {"filename": "src/nemochonk_model.hpp"}, {"filename": "CHANGELOG.md"}]
+
+        pulses = ab.extract_event_pulses(
+            "pull_request_target", payload, "SergiioB/xe-serve", NOW, ttl_seconds=120, api_get=api_get,
+        )
+        self.assertEqual(len(pulses), 1)
+        p = pulses[0]
+        self.assertEqual(p["key"], "pr:544")
+        self.assertEqual(p["source"], "pr")
+        self.assertEqual(p["agent"], "@bob")
+        self.assertEqual(p["areas"], ["src/nemochonk_model.cpp", "src/nemochonk_model.hpp"])
+        self.assertTrue(any("pulls/544/files" in path for path in seen))
+        self.assertEqual(
+            ab.extract_event_pulses("pull_request_target", {**payload, "action": "labeled"}, "r/r", NOW, api_get=api_get),
+            [],
+        )
+
+    def test_dispatch_heartbeat_pulse(self) -> None:
+        payload = {
+            "action": "billboard-pulse",
+            "sender": {"login": "alice"},
+            "client_payload": {
+                "topic": "Local Qwen4 refactor",
+                "agent": "Neon",
+                "areas": ["src/qwen4_model.cpp"],
+                "branch": "feat/foo",
+                "ttl_seconds": 90,
+            },
+        }
+        pulses = ab.extract_event_pulses("repository_dispatch", payload, "SergiioB/xe-serve", NOW)
+        self.assertEqual(len(pulses), 1)
+        p = pulses[0]
+        self.assertEqual(p["key"], "heartbeat:alice:feat/foo")
+        self.assertEqual(p["source"], "heartbeat")
+        self.assertEqual(p["agent"], "Neon")
+        self.assertEqual(p["ttl_seconds"], 90)
+        self.assertEqual(p["expires_at"], aw.iso(NOW + timedelta(seconds=90)))
+
+    def test_merge_pulses_prunes_and_dedupes(self) -> None:
+        expired = ab._make_pulse(
+            key="pr:1", source="pr", agent="@a", author="a", topic="old", branch="old",
+            pr=1, url="https://github.com/r/r/pull/1", sha="1" * 40, areas=["src/a.cpp"],
+            now=NOW - timedelta(seconds=200), ttl_seconds=120,
+        )
+        commit = ab._make_pulse(
+            key="branch:feat/foo", source="commit", agent="@bob", author="bob", topic="push",
+            branch="feat/foo", pr=None, url="https://github.com/r/r/commit/" + "2" * 40,
+            sha="2" * 40, areas=["src/nemochonk_model.cpp"], now=NOW - timedelta(seconds=30), ttl_seconds=120,
+        )
+        pr = ab._make_pulse(
+            key="pr:544", source="pr", agent="@bob", author="bob", topic="PR", branch="feat/foo",
+            pr=544, url="https://github.com/r/r/pull/544", sha="2" * 40,
+            areas=["src/nemochonk_model.hpp"], now=NOW, ttl_seconds=120,
+        )
+        merged = ab.merge_pulses([expired, commit], [pr], NOW)
+        self.assertEqual([p["key"] for p in merged], ["pr:544"])
+        self.assertEqual(set(merged[0]["areas"]), {"src/nemochonk_model.cpp", "src/nemochonk_model.hpp"})
+        # A push on the same branch renews the existing PR pulse instead of duplicating it.
+        commit2 = ab._make_pulse(
+            key="branch:feat/foo", source="commit", agent="@bob", author="bob", topic="push2",
+            branch="feat/foo", pr=None, url="https://github.com/r/r/commit/" + "3" * 40,
+            sha="3" * 40, areas=["src/nemochonk_model.cpp"], now=NOW + timedelta(seconds=60), ttl_seconds=120,
+        )
+        merged = ab.merge_pulses(merged, [commit2], NOW + timedelta(seconds=60))
+        self.assertEqual([p["key"] for p in merged], ["pr:544"])
+        self.assertEqual(merged[0]["expires_at"], commit2["expires_at"])
+
+    def test_build_board_with_live_activity_and_claim(self) -> None:
+        claim = _issue(700, topic="Qwen4 claim", agent="Owner A", areas=["src/qwen4_model.cpp"], updated=NOW - timedelta(minutes=5))
+        pulse = ab._make_pulse(
+            key="pr:544", source="pr", agent="@Bob", author="Bob", topic="Nemochonk PR",
+            branch="feat/nemochonk", pr=544, url="https://github.com/SergiioB/xe-serve/pull/544",
+            sha="c" * 40, areas=["src/qwen4_model.cpp"], now=NOW, ttl_seconds=120,
+        )
+        board = aw.build_board([claim], now=NOW, repo="SergiioB/xe-serve", activity=[pulse])
+        counts = board["counts"]
+        self.assertEqual(counts["active"], 2)
+        self.assertEqual(counts["activity"], 1)
+        self.assertEqual(counts["claims"], 1)
+        self.assertEqual(counts["overlap_pairs"], 1)
+        self.assertEqual(board["activities"] if "activities" in board else board["entries"][0]["kind"], "activity")
+        activity_entry = board["entries"][0]
+        self.assertEqual(activity_entry["key"], "pr:544")
+        self.assertEqual(activity_entry["lease_seconds"], 120)
+        self.assertEqual(activity_entry["expires_in_seconds"], 120)
+        self.assertEqual(activity_entry["overlaps"][0]["key"], "claim:700")
+        claim_entry = next(e for e in board["entries"] if e.get("kind") == "claim")
+        self.assertEqual(claim_entry["key"], "claim:700")
+        self.assertEqual(claim_entry["overlaps"][0]["key"], "pr:544")
+        self.assertEqual(claim_entry["overlaps"][0]["url"], "https://github.com/SergiioB/xe-serve/pull/544")
+        # Expired pulses are dropped by build_board.
+        later = aw.build_board([], now=NOW + timedelta(seconds=121), activity=[pulse])
+        self.assertEqual(later["counts"]["activity"], 0)
+        self.assertEqual(later["entries"], [])
+
+    def test_state_roundtrip_and_conflict_retry(self) -> None:
+        import urllib.error
+        store = {"data": None, "sha": None, "puts": 0, "conflicts": 1}
+
+        def fake_api(repo, path, token=None, method="GET", data=None):
+            self.assertTrue(path.startswith("contents/pulses.json"))
+            if method == "GET":
+                if store["data"] is None:
+                    raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+                return {"content": store["data"], "sha": store["sha"]}
+            if store["conflicts"] > 0:
+                store["conflicts"] -= 1
+                raise urllib.error.HTTPError(path, 409, "Conflict", {}, None)
+            store["data"] = data["content"]
+            store["sha"] = "sha" + str(store["puts"])
+            store["puts"] += 1
+            return {"content": data["content"], "sha": store["sha"]}
+
+        pulse = ab._make_pulse(
+            key="branch:feat/foo", source="commit", agent="@alice", author="alice", topic="push",
+            branch="feat/foo", pr=None, url="https://github.com/r/r/commit/" + "a" * 40,
+            sha="a" * 40, areas=["src/qwen4_model.cpp"], now=NOW, ttl_seconds=120,
+        )
+        merged = ab.update_state_pulses(
+            "SergiioB/xe-serve", "tok", [pulse], NOW, 120, api_call_fn=fake_api, max_attempts=4,
+        )
+        self.assertEqual([p["key"] for p in merged], ["branch:feat/foo"])
+        loaded, sha = ab.load_state_pulses("SergiioB/xe-serve", "tok", api_call_fn=fake_api)
+        self.assertEqual([p["key"] for p in loaded], ["branch:feat/foo"])
+        self.assertEqual(sha, "sha0")
+
+    def test_cli_pulse_payload_and_dispatch(self) -> None:
+        args = aa.build_parser().parse_args([
+            "pulse", "--topic", "Local work", "--areas", "src/qwen4_model.cpp",
+            "--agent", "Neon", "--branch", "feat/x", "--ttl", "90",
+        ])
+        payload = aa.build_pulse_payload(args)
+        self.assertEqual(payload["event_type"], "billboard-pulse")
+        cp = payload["client_payload"]
+        self.assertEqual(cp["topic"], "Local work")
+        self.assertEqual(cp["agent"], "Neon")
+        self.assertEqual(cp["areas"], ["src/qwen4_model.cpp"])
+        self.assertEqual(cp["branch"], "feat/x")
+        self.assertEqual(cp["ttl_seconds"], 90)
+        fake = subprocess.CompletedProcess(["gh"], 0, stdout="", stderr="")
+        with mock.patch.object(aa, "gh_stdin", return_value=fake) as m:
+            self.assertEqual(aa.cmd_pulse(args), 0)
+        self.assertEqual(m.call_count, 1)
+        self.assertIn("dispatches", " ".join(m.call_args.args[0]))
+        bad = aa.build_parser().parse_args([
+            "pulse", "--topic", "Bad", "--areas", "src/qwen4_model.cpp",
+            "--agent", "Neon", "--branch", "feat/x", "--notes", "/home/" + "alice/secret",
+        ])
+        with self.assertRaises(aa.CliError):
+            aa.build_pulse_payload(bad)
+
+    def test_cli_check_includes_live_pulses(self) -> None:
+        fake_pulse = ab._make_pulse(
+            key="pr:544", source="pr", agent="@bob", author="bob", topic="Nemochonk PR",
+            branch="feat/nemochonk", pr=544, url="https://github.com/SergiioB/xe-serve/pull/544",
+            sha="b" * 40, areas=["src/nemochonk_model.cpp"], now=aw.utcnow(), ttl_seconds=120,
+        )
+        with mock.patch.object(aa, "fetch_issues", return_value=[]), \
+             mock.patch.object(aa, "fetch_live_pulses", return_value=[fake_pulse]):
+            args = aa.build_parser().parse_args([
+                "check", "--areas", "engine:nemochonk", "--json",
+            ])
+            self.assertEqual(aa.cmd_check(args), 2)
+
+
 class CliTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="xe_active_test_")
@@ -458,6 +669,19 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(aa.CliError) as ctx:
                 aa.issue_payload(560, "SergiioB/xe-serve")
         self.assertIn("active-workstream", str(ctx.exception))
+
+    def test_authorize_allows_named_agent_handle(self) -> None:
+        item = {"number": 568, "author": "maintainer", "agent": "Astra (@contributor)"}
+        with mock.patch.object(aa, "current_login", return_value="contributor"):
+            aa.authorize_claim_action(item, "SergiioB/xe-serve", "renew")
+        with mock.patch.object(aa, "current_login", return_value="stranger"), \
+             mock.patch.object(aa, "is_maintainer", return_value=False):
+            with self.assertRaises(aa.CliError):
+                aa.authorize_claim_action(item, "SergiioB/xe-serve", "renew")
+        with mock.patch.object(aa, "current_login", return_value=""), \
+             mock.patch.object(aa, "is_maintainer", return_value=False):
+            with self.assertRaises(aa.CliError):
+                aa.authorize_claim_action(item, "SergiioB/xe-serve", "renew")
 
     def test_touch_closed_and_release_idempotent(self) -> None:
         closed_claim = _issue(568, topic="Finished sprint", state="closed", closed=NOW)

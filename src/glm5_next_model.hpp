@@ -660,9 +660,10 @@ inline bool glm5_try_sample_top64(const GpuTop64Mass& g, int V, Sampler& sampler
 }
 
 // Default minimum row count for GLM-5.3 absorbed-MLA XMX (glm5_mla_{qback,vproj}_xmx_bf16).
-// M = 1..16 all slice into 8-row XMX launches so M = 1 serial and M = 2..16 verify execute
-// bit-identical DPAS accumulation per row (ndiff = 0, +9.6% decode).
-inline constexpr int kGlm5MlaXmxDefaultMinM = 1;
+// #199: keep serial M=1, MTP verify M=2..16 and SoloSpec on the identical non-XMX FP32-FMA path by
+// default (kMaxVerify + 1 = 17). Opt in to the +9.6% M=1..16 sliced/DPAS XMX path with
+// XE_GLM5_MLA_XMX_MIN_M=1 for diagnostics/benchmarks.
+inline constexpr int kGlm5MlaXmxDefaultMinM = 17;
 inline constexpr int kGlm5MlaXmxSliceRows = 8;
 
 struct Glm5MlaSlice {

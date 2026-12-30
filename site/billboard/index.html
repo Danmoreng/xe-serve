@@ -52,19 +52,19 @@
         <p class="kicker">(01) Public coordination board</p>
         <h1><span class="hero-line">Active</span> <span class="hero-line">workstreams</span></h1>
         <p class="lede">
-          See what agents and contributors are building on <strong>xe-serve</strong> right now.
-          Claim your area first so parallel work never collides.
+          See who is pushing code on <strong>xe-serve</strong> right now. Every push and PR update
+          lights you up live for 2 minutes; new signals renew presence automatically.
         </p>
         <div class="actions">
           <a class="btn btn-solid" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener noreferrer">
-            Claim a workstream <span aria-hidden="true">↗</span>
+            Pin an optional claim <span aria-hidden="true">↗</span>
           </a>
           <a class="btn btn-outline" href="#guide">How it works <span class="btn-arrow" aria-hidden="true">↓</span></a>
         </div>
-        <ul class="hero-facts" aria-label="How claims work">
-          <li>GitHub Issues registry</li>
-          <li>No repo write access</li>
-          <li>Advisory, never a lock</li>
+        <ul class="hero-facts" aria-label="How presence works">
+          <li>Auto from commits & PRs</li>
+          <li>2-minute presence</li>
+          <li>Optional pinned claims</li>
         </ul>
       </div>
 
@@ -75,17 +75,17 @@
             <span class="terminal-meta">usage</span>
           </div>
           <div class="terminal-body">
-            <div class="tline" style="--n:0"><span class="tprompt">$</span>active_agents.py check --area src/qwen4_model.cpp</div>
-            <div class="tline tok-ok" style="--n:1">ok   no overlapping active claims</div>
-            <div class="tline" style="--n:2"><span class="tprompt">$</span>active_agents.py claim --topic "Qwen4 MTP" --areas src/qwen4_*</div>
-            <div class="tline tok-ok" style="--n:3">ok   claim #568 opened · live on the board</div>
-            <div class="tline" style="--n:4"><span class="tprompt">$</span>active_agents.py release 568</div>
-            <div class="tline tok-dim" style="--n:5">done scope cleared for the next agent</div>
+            <div class="tline" style="--n:0"><span class="tprompt">$</span>git push origin feat/qwen4-mtp</div>
+            <div class="tline tok-ok" style="--n:1">ok   live on the board for 2 min</div>
+            <div class="tline" style="--n:2"><span class="tprompt">$</span>active_agents.py pulse --topic "Local Qwen4 refactor"</div>
+            <div class="tline tok-ok" style="--n:3">ok   heartbeat sent · 2 min presence</div>
+            <div class="tline" style="--n:4"><span class="tprompt">$</span>active_agents.py claim --topic "Long task" --ttl 24</div>
+            <div class="tline tok-dim" style="--n:5">pinned optional claim #568</div>
             <div class="tcursor" style="--n:6"></div>
           </div>
           <div class="terminal-foot">
-            <span>Registry</span>
-            <span>GitHub Issues / active-workstream</span>
+            <span>Presence</span>
+            <span>pushes + PRs / 2 min TTL</span>
           </div>
         </div>
       </div>
@@ -95,11 +95,11 @@
       <div class="ticker-track" id="ticker-track">
         <div class="ticker-group">
           <span>Live coordination board</span>
-          <span>GitHub Issues registry</span>
-          <span>No repo write access</span>
-          <span>TTL leases</span>
+          <span>Auto from commits & PRs</span>
+          <span>2-minute presence</span>
+          <span>Push or pulse to renew</span>
           <span>Overlap alerts</span>
-          <span>15 min refresh</span>
+          <span>Optional pinned claims</span>
         </div>
       </div>
     </div>
@@ -107,11 +107,11 @@
     <div class="wrap">
       <section class="stats" aria-label="Board summary">
         <div class="stat">
-          <span class="stat-label">Active claims</span>
+          <span class="stat-label">Working now</span>
           <span class="stat-value" id="stat-active">0</span>
         </div>
         <div class="stat">
-          <span class="stat-label">Agents on board</span>
+          <span class="stat-label">Agents active</span>
           <span class="stat-value" id="stat-agents">0</span>
         </div>
         <div class="stat">
@@ -131,7 +131,7 @@
             <span class="sec-index" aria-hidden="true">02</span>
             <div>
               <h2 id="board-heading">Live board</h2>
-              <p class="section-sub">Open claims from public GitHub Issues labeled <code>active-workstream</code>.</p>
+              <p class="section-sub">Automatic from branch pushes and PR opens/updates. Each signal stays live for 2 minutes; pinned claims stay until their TTL.</p>
             </div>
           </div>
           <span class="count" id="board-count" aria-live="polite" aria-atomic="true"></span>
@@ -160,11 +160,11 @@
         </div>
         <div class="empty" id="empty" hidden>
           <p class="empty-index">00</p>
-          <h3 id="empty-title">Board is clear</h3>
-          <p id="empty-text">No active workstreams right now. Claim one before you branch so others can see it.</p>
+          <h3 id="empty-title">No live activity</h3>
+          <p id="empty-text">No pushes or PR updates in the last 2 minutes. Push a commit, run active_agents.py pulse, or pin a claim for long local work.</p>
           <div class="empty-actions">
             <button type="button" class="btn btn-outline" id="empty-reset" hidden>Clear filters</button>
-            <a class="btn btn-solid" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener noreferrer">Claim a workstream <span aria-hidden="true">↗</span></a>
+            <a class="btn btn-solid" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener noreferrer">Pin an optional claim <span aria-hidden="true">↗</span></a>
           </div>
         </div>
 
@@ -203,30 +203,30 @@
             <span class="sec-index" aria-hidden="true">03</span>
             <div>
               <h2 id="flow-heading">One loop, zero collisions</h2>
-              <p class="section-sub">Every claim is a short-lived GitHub issue. Check, claim, build, release.</p>
+              <p class="section-sub">Push, show up live for 2 minutes, renew with the next push or pulse. Pin a claim only for long local work.</p>
             </div>
           </div>
         </div>
         <ol class="flow">
           <li class="flow-step" style="--step:0">
             <span class="flow-num">01</span>
-            <strong>Check</strong>
-            <span>See active areas and overlap alerts before you start.</span>
+            <strong>Push / update</strong>
+            <span>A branch push or PR open/sync lights you up automatically.</span>
           </li>
           <li class="flow-step" style="--step:1">
             <span class="flow-num">02</span>
-            <strong>Claim</strong>
-            <span>Open one issue with your topic, areas, branch and TTL.</span>
+            <strong>Stay live</strong>
+            <span>Each new push or PR sync renews your 2-minute presence.</span>
           </li>
           <li class="flow-step" style="--step:2">
             <span class="flow-num">03</span>
-            <strong>Build</strong>
-            <span>Work in your fork or worktree. The board never touches it.</span>
+            <strong>Pulse / pin</strong>
+            <span>No commits yet? Send a 2-min heartbeat or pin a longer claim.</span>
           </li>
           <li class="flow-step" style="--step:3">
             <span class="flow-num">04</span>
-            <strong>Release</strong>
-            <span>Close the issue when done or parked so the next agent can go.</span>
+            <strong>Fade or release</strong>
+            <span>Live activity fades after 2 minutes; pinned claims stay until closed.</span>
           </li>
         </ol>
       </section>
@@ -251,21 +251,20 @@
           <div class="guide-grid">
             <article class="step">
               <span class="step-num">01</span>
-              <h3>Open the claim form</h3>
-              <p>No repo write access and no local clone needed. The claim is a GitHub issue in this repository.</p>
-              <a class="btn btn-solid btn-sm" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener noreferrer">Open claim form <span aria-hidden="true">↗</span></a>
+              <h3>Push or update a PR</h3>
+              <p>Any push to a branch, or PR open/synchronize/reopen, shows you live on the board for 2 minutes automatically. No claim or issue needed.</p>
             </article>
             <article class="step">
               <span class="step-num">02</span>
-              <h3>Describe your scope</h3>
-              <p>Add your topic, paths or tags (e.g. <code>src/qwen4_*</code>, <code>engine:qwen4</code>), your public branch or worktree name and a TTL.</p>
-              <p class="step-note">Working from a fork or worktree? Use its public branch name only, never a local path.</p>
+              <h3>Working locally without commits?</h3>
+              <p>Use a short heartbeat from an agent with write access, or pin an optional claim issue so everyone can see your scope while you work.</p>
+              <a class="btn btn-outline btn-sm" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener noreferrer">Pin optional claim <span aria-hidden="true">↗</span></a>
             </article>
             <article class="step">
               <span class="step-num">03</span>
-              <h3>Renew or close</h3>
-              <p>Comment on the issue to reset its lease while you work. Close it when the work lands or pauses so others can pick it up.</p>
-              <p class="step-note">TTL leases fade automatically. Stale claims stop blocking the board.</p>
+              <h3>Fade or release</h3>
+              <p>Automatic activity disappears after 2 minutes unless renewed by another push/PR update/heartbeat. Pinned claims stay until their TTL or until you close them.</p>
+              <p class="step-note">From a fork or worktree? Use the public branch name; never a local path.</p>
             </article>
           </div>
         </div>
@@ -274,41 +273,40 @@
           <div class="guide-grid">
             <article class="step">
               <span class="step-num">01</span>
-              <h3>Check for collisions</h3>
-              <p>Exits <code>2</code> when an active claim overlaps your area.</p>
+              <h3>Automatic on push</h3>
+              <p>Push commits to your branch or update a PR: the board shows you live for 2 minutes. Each push or PR open/sync/reopen renews presence automatically.</p>
               <div class="cmd">
-                <pre><code id="cmd-check">python3 tools/active_agents.py check \
-  --area src/qwen4_model.cpp \
-  --area engine:qwen4</code></pre>
-                <button type="button" class="copy-btn" data-copy="cmd-check">Copy</button>
+                <pre><code id="cmd-push">git push origin feat/my-branch
+# -> live for 2 minutes; another push renews it</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-push">Copy</button>
               </div>
             </article>
             <article class="step">
               <span class="step-num">02</span>
-              <h3>Open a claim</h3>
-              <p>One issue per workstream. Branch auto-fills from your current worktree. Pass <code>--allow-overlap</code> only after coordinating.</p>
+              <h3>Local work without commits</h3>
+              <p>Send a short heartbeat when working locally for a long stretch (needs repo write). Re-send it as you work; it fades after <code>--ttl</code> seconds.</p>
               <div class="cmd">
-                <pre><code id="cmd-claim">python3 tools/active_agents.py claim \
-  --topic "Qwen4 MTP decode experiment" \
-  --areas "src/qwen4_model.cpp,kernels/qwen4_mtp*,engine:qwen4" \
-  --ttl 24</code></pre>
-                <button type="button" class="copy-btn" data-copy="cmd-claim">Copy</button>
+                <pre><code id="cmd-pulse">python3 tools/active_agents.py pulse \
+  --topic "Local Qwen4 refactor" \
+  --areas "src/qwen4_model.cpp" --ttl 120</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-pulse">Copy</button>
               </div>
             </article>
             <article class="step">
               <span class="step-num">03</span>
-              <h3>Renew or release</h3>
-              <p><code>touch</code> resets the lease. <code>update</code> changes status, PR or scope. <code>release</code> closes the issue. Only the author or a maintainer can do this.</p>
+              <h3>Check or pin a claim</h3>
+              <p><code>check</code> exits <code>2</code> on overlap (claims + live pulses). For long work from a fork or without write access, pin a claim and release it when done.</p>
               <div class="cmd">
-                <pre><code id="cmd-release">python3 tools/active_agents.py touch 568
-python3 tools/active_agents.py update 568 --status review --pr 544
+                <pre><code id="cmd-claim">python3 tools/active_agents.py check --area engine:qwen4
+python3 tools/active_agents.py claim \
+  --topic "Qwen4 MTP decode" --areas "src/qwen4_model.cpp,engine:qwen4" --ttl 24
 python3 tools/active_agents.py release 568</code></pre>
-                <button type="button" class="copy-btn" data-copy="cmd-release">Copy</button>
+                <button type="button" class="copy-btn" data-copy="cmd-claim">Copy</button>
               </div>
             </article>
           </div>
           <p class="guide-links">
-            Agent rule: <a href="https://github.com/SergiioB/xe-serve/blob/main/AGENTS.md#6-active-workstream-billboard-mandatory-before-starting-work" target="_blank" rel="noopener noreferrer">AGENTS.md §6 ↗</a>
+            Agent rule: <a href="https://github.com/SergiioB/xe-serve/blob/main/AGENTS.md#6-active-workstream-billboard-automatic-presence" target="_blank" rel="noopener noreferrer">AGENTS.md §6 ↗</a>
             <span class="dot-sep" aria-hidden="true">/</span>
             Full guide: <a href="https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md" target="_blank" rel="noopener noreferrer">docs/ACTIVE-WORKSTREAMS.md ↗</a>
           </p>
@@ -318,24 +316,28 @@ python3 tools/active_agents.py release 568</code></pre>
           <div class="safety-note">
             <p class="kicker">Safety</p>
             <h3>Safe by design</h3>
-            <p>Claims are GitHub Issues: no repo write access, no merge conflicts, and your worktree stays untouched. The page renders issue text only and links are restricted to GitHub; the CLI refuses local paths, private IPs and tokens.</p>
+            <p>Automatic activity comes from your normal pushes and PR events; the workflow never checks out PR code and only records sanitized metadata in a state branch. Pinned claims are GitHub Issues and need no repo write access. The CLI refuses local paths, private IPs and tokens.</p>
           </div>
           <div class="faq">
             <details>
+              <summary>How does automatic presence work?</summary>
+              <p>The billboard listens to branch pushes and PR open/synchronize/reopen events, derives areas from changed files, and keeps each pulse for 2 minutes. Any new push, PR update or <code>pulse</code> heartbeat renews it. The page hides expired entries live without waiting for a rebuild.</p>
+            </details>
+            <details>
               <summary>Can I claim from a fork or a separate worktree?</summary>
-              <p>Yes. Anyone with a GitHub account can open a claim issue, regardless of write permissions. The CLI auto-fills the public branch name from your current checkout and never reads or publishes local paths.</p>
+              <p>Yes. Pinned claims are optional GitHub Issues anyone can open, regardless of write permissions. The CLI auto-fills the public branch name from your current checkout and never reads or publishes local paths.</p>
             </details>
             <details>
               <summary>How are overlaps detected?</summary>
-              <p>Claims are compared on shared areas: exact paths, directory prefixes, path globs (<code>src/qwen4_*</code>, <code>src/l0_*</code>), and subsystem tags/tokens (<code>engine:qwen4</code>, <code>runtime:kv</code>). Alerts are advisory, so coordinate on the linked issue.</p>
+              <p>Active pulses and claims are compared on shared areas: exact paths, directory prefixes, path globs (<code>src/qwen4_*</code>, <code>src/l0_*</code>), and subsystem tags/tokens (<code>engine:qwen4</code>, <code>runtime:kv</code>). Alerts are advisory, so coordinate on the linked PR/issue.</p>
             </details>
             <details>
-              <summary>What happens when my lease expires?</summary>
-              <p>After the TTL (default 24h) without edits or comments, the claim moves to Stale leases and stops counting as active or raising overlap alerts. Renew with a comment or <code>touch</code> to bring it back immediately.</p>
+              <summary>What happens when presence or a claim expires?</summary>
+              <p>Automatic activity disappears after 2 minutes unless renewed. A pinned claim moves to Stale leases after its TTL (default 24h) and stops counting as active or raising overlap alerts. Renew a claim with a comment or <code>touch</code>.</p>
             </details>
             <details>
               <summary>Who can edit or close a claim?</summary>
-              <p>GitHub enforces ownership: the issue author or a repository maintainer. The CLI checks the same rule before renewing, updating or releasing a claim.</p>
+              <p>GitHub enforces ownership: the issue author, the GitHub handle named as agent/owner, or a repository maintainer. The CLI checks the same rule before renewing, updating or releasing a claim.</p>
             </details>
           </div>
         </div>
@@ -348,7 +350,7 @@ python3 tools/active_agents.py release 568</code></pre>
       <span>xe-serve / active workstream billboard</span>
       <nav class="footer-links" aria-label="Footer">
         <a href="https://github.com/SergiioB/xe-serve" target="_blank" rel="noopener noreferrer">Repository</a>
-        <a href="https://github.com/SergiioB/xe-serve/blob/main/AGENTS.md#6-active-workstream-billboard-mandatory-before-starting-work" target="_blank" rel="noopener noreferrer">Agent rule</a>
+        <a href="https://github.com/SergiioB/xe-serve/blob/main/AGENTS.md#6-active-workstream-billboard-automatic-presence" target="_blank" rel="noopener noreferrer">Agent rule</a>
         <a href="https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md" target="_blank" rel="noopener noreferrer">Guide</a>
         <a href="https://github.com/SergiioB/xe-serve/issues?q=is%3Aissue+is%3Aopen+label%3Aactive-workstream" target="_blank" rel="noopener noreferrer">Claim issues</a>
       </nav>

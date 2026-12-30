@@ -141,6 +141,97 @@ inline void xefitq_v4_launch_moe_grouped_m1_down(
               static_cast<unsigned long>(expert_stride_bytes), suh_stride, svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size);
 }
 
+inline void xefitq_v4_launch_moe_prerot_m1(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_exp_meta, const void* d_suh_all, const void* d_topk_ids,
+    const void* d_x_bf16, void* d_x_rot,
+    const void* d_sh_suh_g, const void* d_sh_suh_u,
+    uint32_t suh_stride, int H, int P_loc, int E_total, int E_loc,
+    int ep_rank, int ep_size, int top_k, int has_sh,
+    uint32_t sh_g_flags, uint32_t sh_u_flags) {
+    const int n_slots = P_loc + ((has_sh != 0) ? 1 : 0);
+    if (n_slots <= 0 || H <= 0) return;
+    if (!k.k_moe_prerot_m1) throw std::runtime_error("missing xefitq_v4_moe_prerot_m1");
+    l0.launch(k.k_moe_prerot_m1, static_cast<uint32_t>(n_slots), 1u, 1u, 256u, 1u, 1u,
+              d_exp_meta, d_suh_all, d_topk_ids, d_x_bf16, d_x_rot,
+              d_sh_suh_g, d_sh_suh_u,
+              suh_stride, H, P_loc, E_total, E_loc, ep_rank, ep_size,
+              top_k, has_sh, sh_g_flags, sh_u_flags);
+}
+
+inline void xefitq_v4_launch_moe_grouped_m1_gateup_silu_sh(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
+    const void* d_topk_ids, const void* d_x_rot, void* d_exp_act,
+    const void* d_sh_w_gate, const void* d_sh_w_up,
+    const void* d_sh_svh_g, const void* d_sh_svh_u, void* d_sh_act,
+    uint64_t expert_stride_bytes, uint32_t svh_stride,
+    int H, int I_local, int P_loc, int E_total, int E_loc,
+    int ep_rank, int ep_size, int has_sh,
+    uint32_t sh_g_n16, uint32_t sh_u_n16,
+    uint32_t sh_g_flags, uint32_t sh_u_flags,
+    float sh_g_g, float sh_u_g) {
+    const int n_slots = P_loc + ((has_sh != 0) ? 1 : 0);
+    if (n_slots <= 0 || I_local <= 0 || H <= 0) return;
+    if (!k.k_moe_grouped_m1_gateup_silu_sh) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_gateup_silu_sh");
+    l0.launch(k.k_moe_grouped_m1_gateup_silu_sh,
+              static_cast<uint32_t>((I_local + 127) / 128), static_cast<uint32_t>(n_slots), 1u, 1024u, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_topk_ids, d_x_rot, d_exp_act,
+              d_sh_w_gate, d_sh_w_up, d_sh_svh_g, d_sh_svh_u, d_sh_act,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride,
+              H, I_local, P_loc, E_total, E_loc, ep_rank, ep_size, has_sh,
+              sh_g_n16, sh_u_n16, sh_g_flags, sh_u_flags, sh_g_g, sh_u_g);
+}
+
+inline void xefitq_v4_launch_moe_grouped_m1_down_sh(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_slab, const void* d_exp_meta, const void* d_suh_all, const void* d_svh_all,
+    const void* d_topk_ids, const void* d_exp_act, void* d_exp_out,
+    const void* d_sh_w_down, const void* d_sh_suh_d, const void* d_sh_svh_d,
+    const void* d_sh_act, void* d_sh_out,
+    uint64_t expert_stride_bytes, uint32_t suh_stride, uint32_t svh_stride,
+    int H, int I_local, int P_loc, int E_total, int E_loc,
+    int ep_rank, int ep_size, int has_sh,
+    uint32_t sh_d_n16, uint32_t sh_d_flags, float sh_d_g) {
+    const int n_slots = P_loc + ((has_sh != 0) ? 1 : 0);
+    if (n_slots <= 0 || I_local <= 0 || H <= 0) return;
+    if (!k.k_moe_grouped_m1_down_sh) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_down_sh");
+    l0.launch(k.k_moe_grouped_m1_down_sh,
+              static_cast<uint32_t>((H + 127) / 128), static_cast<uint32_t>(n_slots), 1u, 256u, 1u, 1u,
+              d_slab, d_exp_meta, d_suh_all, d_svh_all, d_topk_ids, d_exp_act, d_exp_out,
+              d_sh_w_down, d_sh_suh_d, d_sh_svh_d, d_sh_act, d_sh_out,
+              static_cast<unsigned long>(expert_stride_bytes), suh_stride, svh_stride,
+              H, I_local, P_loc, E_total, E_loc, ep_rank, ep_size, has_sh,
+              sh_d_n16, sh_d_flags, sh_d_g);
+}
+
+inline void xefitq_v4_launch_moe_verify_m16_gusu(
+    L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k,
+    const void* d_slab, const void* d_exp_meta, const void* d_svh_all, const void* d_suh_all,
+    const void* d_tiles, const void* d_ntiles,
+    const void* d_a8_g, const void* d_sx_g, const void* d_a8_u, const void* d_sx_u,
+    void* d_out_a8, void* d_out_sx,
+    uint64_t expert_stride_bytes, uint32_t svh_stride, uint32_t suh_stride,
+    int P, int max_tiles, int K, int I_local,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || max_tiles <= 0 || K <= 0 || I_local <= 0) return;
+    ze_kernel_handle_t kern = nullptr;
+    uint32_t lx = 0u;
+    if (I_local == 512) {
+        kern = (eff_k == 4) ? k.k_moe_verify_m16_gusu_t512_k4 : ((eff_k == 3) ? k.k_moe_verify_m16_gusu_t512_k3 : nullptr);
+        lx = 512u;
+    } else if (I_local == 256) {
+        kern = (eff_k == 4) ? k.k_moe_verify_m16_gusu_t256_k4 : ((eff_k == 3) ? k.k_moe_verify_m16_gusu_t256_k3 : nullptr);
+        lx = 256u;
+    }
+    if (!kern) throw std::runtime_error("missing xefitq_v4_moe_verify_m16_gusu kernel");
+    l0.launch(kern, static_cast<uint32_t>(max_tiles), 1u, 1u, lx, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_suh_all, d_tiles, d_ntiles,
+              d_a8_g, d_sx_g, d_a8_u, d_sx_u, d_out_a8, d_out_sx,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride, suh_stride,
+              P, K, I_local, E_total, E_loc, ep_rank, ep_size);
+}
+
 inline void xefitq_v4_launch_moe_repack_silu_mul(
     L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_gate, const void* d_up, void* d_act, int n_rows, int I_local) {
     if (n_rows <= 0 || I_local <= 0) return;

@@ -53,6 +53,20 @@ inline constexpr int tp_pipe_row_n(int m, int tp_size, int rank, int half) noexc
     return half * (m / 2) + rank * (m / (2 * tp_size));
 }
 
+struct TpPipeTileRange { int row = 0, rows = 0; };
+// Arbitrary-M tile planner (lifts M % 512 == 0 cliff for N = 2..8 with zero overlap/gap).
+inline constexpr TpPipeTileRange tp_pipe_half_range(int m, int half) noexcept {
+    const int h0 = (m + 1) / 2; return (half == 0) ? TpPipeTileRange{0, h0} : TpPipeTileRange{h0, m - h0};
+}
+inline constexpr TpPipeTileRange tp_pipe_tile_range_n(int m, int tp_size, int rank, int half) noexcept {
+    const TpPipeTileRange hr = tp_pipe_half_range(m, half);
+    const int base = hr.rows / tp_size, rem = hr.rows % tp_size;
+    return {hr.row + rank * base + (rank < rem ? rank : rem), base + (rank < rem ? 1 : 0)};
+}
+inline constexpr bool tp_overlap_full_shape_ok(int m, int tp_size = 2, int min_m = 256, int max_m = 8192) noexcept {
+    return tp_size >= 2 && tp_size <= kMaxTpPipeRanks && m >= min_m && m <= max_m;
+}
+
 // Per-phase event budget for arbitrary tp_size in [2, kMaxTpPipeRanks]:
 // per half t in {0, 1}:
 //   0             : HC(r, phase, t)
@@ -726,6 +740,17 @@ inline TpBcsSplitPlan tp_bcs_plan_split_unpack(const TpSliceRec* recs, int n_sli
     return sp;
 }
 
+// GPU-only CCS<->BCS handoff event `i`: the runtime's device-only bank when it has one (no host-visible
+// pool, and host waits on it fail closed), else the shared host-visible copy_event(i).
+template <XeTpBcsRuntimeLike Runtime>
+inline XeEventHandle tp_bcs_handoff_event(Runtime& rt, uint32_t i) {
+    if constexpr (requires { { rt.copy_handoff_event(i) } -> std::same_as<XeEventHandle>; }) {
+        return rt.copy_handoff_event(i);
+    } else {
+        return rt.copy_event(i);
+    }
+}
+
 // CCS -> BCS zero-wait handoff for N = 2..8 ranks (fans out copy_bcs to n_peers = tp_size - 1 peers
 // on an IN_ORDER BCS list, signaling ev_done on the final peer copy).
 template <XeTpBcsRuntimeLike Runtime>
@@ -801,8 +826,8 @@ public:
              bool cache_invalidate = true) const {
         if (n_slices <= 0 || n_peers_ <= 0) return;
         const TpBcsSplitPlan sp = tp_bcs_plan_split_unpack(recs, n_slices, pack_bytes_fn);
-        const XeEventHandle ev_early = (sp.split_si >= 0) ? rt_->copy_event(ev_early_idx_) : nullptr;
-        const XeEventHandle ev_done = rt_->copy_event(ev_done_idx_);
+        const XeEventHandle ev_early = (sp.split_si >= 0) ? tp_bcs_handoff_event(*rt_, ev_early_idx_) : nullptr;
+        const XeEventHandle ev_done = tp_bcs_handoff_event(*rt_, ev_done_idx_);
 
         void* peer_slice_dsts[kMaxTpPipeRanks - 1]{};
         for (int si = 0; si < n_slices; ++si) {
@@ -814,7 +839,7 @@ public:
             for (int p = 0; p < n_peers_; ++p) {
                 peer_slice_dsts[p] = static_cast<uint8_t*>(peer_recv_bases[p]) + rec.byte_off;
             }
-            const XeEventHandle ev_p = rt_->copy_event(ev_slice_base_ + static_cast<uint32_t>(si));
+            const XeEventHandle ev_p = tp_bcs_handoff_event(*rt_, ev_slice_base_ + static_cast<uint32_t>(si));
             const XeEventHandle ev_sig = is_last ? ev_done : ((si == sp.split_si) ? ev_early : nullptr);
             tp_bcs_handoff_copy_n(*rt_, ev_p, peer_slice_dsts, n_peers_, pack_src, pack_bytes_fn(rec.nr), ev_sig);
         }
@@ -836,6 +861,30 @@ public:
                 }
             }
         }
+    }
+};
+
+// Pre-allocated GPU-only event ring helper for overlapped prefill phases (zero zeEventHostReset).
+template <uint32_t Capacity = 64>
+struct TpOverlapEventRing {
+    static_assert(Capacity >= 2 && (Capacity & (Capacity - 1u)) == 0u, "Capacity must be power-of-two >= 2");
+    std::array<XeEventHandle, Capacity> slots_{};
+    uint32_t head_ = 0u, count_ = 0u;
+    constexpr void bind(uint32_t idx, XeEventHandle ev) noexcept {
+        if (idx < Capacity) { slots_[idx] = ev; if (idx + 1u > count_) count_ = idx + 1u; }
+    }
+    constexpr uint32_t size() const noexcept { return count_; }
+    constexpr XeEventHandle acquire() noexcept {
+        for (uint32_t tries = 0u; tries < count_; ++tries) {
+            const uint32_t idx = head_ % count_; head_ = (head_ + 1u) % count_;
+            if (slots_[idx] != nullptr) return slots_[idx];
+        }
+        return nullptr;
+    }
+    template <XeTpBcsRuntimeLike Runtime>
+    void recycle_all_on_ccs(Runtime& rt) noexcept {
+        for (uint32_t i = 0u; i < count_; ++i) if (slots_[i]) rt.ccs_reset_event(slots_[i]);
+        head_ = 0u;
     }
 };
 

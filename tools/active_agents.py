@@ -3,11 +3,16 @@
 # Copyright 2026 xe-serve contributors
 """Agent CLI for the xe-serve active-workstream billboard.
 
-Before branching, starting a GPU run, or opening a PR:
+The billboard is automatic by default: pushes/commits and PR opens/updates
+appear live for 2 minutes and each new signal renews presence. Use ``pulse``
+for long uncommitted local work when you have repo write access, and the
+optional ``claim`` issue for pinned/long-running work visible to everyone.
 
     python3 tools/active_agents.py check --area src/qwen4_model.cpp --area engine:qwen4
     python3 tools/active_agents.py claim --topic "Qwen4 MTP decode experiment" \
         --areas "src/qwen4_model.cpp,kernels/qwen4_mtp*" --branch perf/qwen4-mtp --ttl 24
+    python3 tools/active_agents.py pulse --topic "Local Qwen4 refactor" \
+        --areas "src/qwen4_model.cpp" --ttl 120
 
 While working:
 
@@ -28,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -77,6 +83,17 @@ def gh(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
     return r
 
 
+def gh_stdin(args: list[str], input_text: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    try:
+        r = subprocess.run(["gh", *args], input=input_text, capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise CliError("the GitHub CLI (`gh`) is not installed or not on PATH") from exc
+    if check and r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip() or f"exit {r.returncode}"
+        raise CliError(f"gh {' '.join(args[:2])} failed: {detail}")
+    return r
+
+
 def current_login() -> str:
     r = gh(["api", "user", "--jq", ".login"], check=False)
     return r.stdout.strip() if r.returncode == 0 else ""
@@ -93,16 +110,31 @@ def is_maintainer(repo: str) -> bool:
     return r.returncode == 0 and r.stdout.strip().lower() == "true"
 
 
+def _agent_handles(agent: str) -> set[str]:
+    """Extract explicit @handles (or a bare handle) from an Agent / owner field."""
+    text = str(agent or "").strip()
+    handles = {match.lower() for match in re.findall(r"@([A-Za-z0-9-]{1,39})", text)}
+    bare = text.lstrip("@")
+    if re.fullmatch(r"[A-Za-z0-9-]{1,39}", bare):
+        handles.add(bare.lower())
+    return handles
+
+
 def authorize_claim_action(item: dict, repo: str, action: str) -> None:
-    """Only the issue author or a repo maintainer may renew/update/release a claim."""
+    """Issue author, named agent/owner handle, or maintainer may mutate a claim."""
     login = current_login().lower()
     author = str(item.get("author") or "").lower()
     if login and author and login == author:
         return
+    if login and login in _agent_handles(item.get("agent", "")):
+        return
     if is_maintainer(repo):
         return
     who = f"@{author}" if author else "its author"
-    raise CliError(f"only {who} or a repo maintainer can {action} claim #{item['number']} (you are @{login or 'unknown'})")
+    raise CliError(
+        f"only {who}, the agent/owner handle named in the claim, or a repo maintainer can {action} "
+        f"claim #{item['number']} (you are @{login or 'unknown'})"
+    )
 
 
 def detect_current_branch() -> str:
@@ -234,6 +266,23 @@ def print_board(board: dict) -> None:
         print(f"\n⚠ {counts['overlap_pairs']} overlapping pair(s) — coordinate before branching.")
 
 
+def fetch_live_pulses(repo: str) -> list[dict]:
+    """Read current automatic activity pulses from the public state branch via gh."""
+    r = gh(
+        ["api", "-H", "Accept: application/vnd.github.raw",
+         f"repos/{repo}/contents/pulses.json?ref=billboard-state"],
+        check=False,
+    )
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        return []
+    try:
+        data = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return []
+    pulses = data.get("pulses") if isinstance(data, dict) else data
+    return [p for p in (pulses or []) if isinstance(p, dict)]
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     areas = collect_areas(args.areas)
     if not areas:
@@ -241,7 +290,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     now = resolve_now(getattr(args, "now", None))
     exclude = getattr(args, "exclude", None)
     issues = load_fixture(args.fixture) if args.fixture else fetch_issues(args.repo, state="open")
-    board = build_board(issues, now=now, repo=args.repo)
+    activity = [] if args.fixture else fetch_live_pulses(args.repo)
+    board = build_board(issues, now=now, repo=args.repo, activity=activity)
     fresh = [e for e in board["entries"] if not e["stale"]]
     hits = []
     for entry in fresh:
@@ -258,7 +308,9 @@ def cmd_check(args: argparse.Namespace) -> int:
             "clear": not hits,
             "overlaps": [
                 {
-                    "number": entry["number"],
+                    "key": entry.get("key"),
+                    "kind": entry.get("kind", "claim"),
+                    "number": entry.get("number"),
                     "status": entry["status"],
                     "agent": entry["agent"],
                     "topic": entry["topic"],
@@ -278,13 +330,19 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 0
     print(f"⚠ {len(hits)} active workstream(s) overlap {', '.join(areas)}:")
     for entry, shared in hits:
-        pr = f" · PR #{entry['pr']}" if entry["pr"] else ""
+        if entry.get("kind") == "activity":
+            ident = f"PR #{entry['pr']}" if entry.get("pr") else "live"
+            label = f"[live/{entry.get('source', 'activity')}]"
+        else:
+            ident = f"#{entry['number']}"
+            label = f"[{entry['status']}]"
+        pr = f" · PR #{entry['pr']}" if entry.get("pr") else ""
         print(
-            f"  #{entry['number']} [{entry['status']}] {entry['agent']} · {entry['topic']}\n"
+            f"  {ident} {label} {entry['agent']} · {entry['topic']}\n"
             f"      shared: {', '.join(shared)} · branch: {entry['branch'] or '—'}{pr}\n"
             f"      {entry['url']}"
         )
-    print("Coordinate on the issue (or pick a non-overlapping scope) before starting.")
+    print("Coordinate on the issue/PR (or pick a non-overlapping scope) before starting.")
     return 2
 
 
@@ -461,6 +519,72 @@ def cmd_board(_args: argparse.Namespace) -> int:
     return 0
 
 
+def parse_pulse_ttl(raw: str | int | None) -> int:
+    if raw is None:
+        return 120
+    m = re.search(r"(\d+)", str(raw))
+    if not m:
+        return 120
+    return max(30, min(900, int(m.group(1))))
+
+
+def build_pulse_payload(args: argparse.Namespace) -> dict:
+    topic = args.topic.strip()
+    if not topic:
+        raise CliError("--topic is required")
+    areas = collect_areas(args.areas)
+    if not areas:
+        raise CliError("provide at least one --areas/--area pattern (e.g. src/qwen4_model.cpp or engine:qwen4)")
+    login = current_login()
+    agent = (args.agent or os.environ.get("XE_AGENT_NAME") or (f"@{login}" if login else "")).strip()
+    if not agent:
+        raise CliError("could not determine agent; pass --agent or authenticate gh")
+    branch = args.branch.strip() if args.branch is not None else detect_current_branch()
+    ttl = parse_pulse_ttl(args.ttl)
+    fields = {
+        "topic": topic,
+        "agent": agent,
+        "areas": areas,
+        "branch": branch,
+        "notes": (args.notes or "").strip(),
+    }
+    enforce_public_safety(fields)
+    client_payload = {
+        "topic": topic,
+        "agent": agent,
+        "areas": areas,
+        "branch": branch,
+        "ttl_seconds": ttl,
+    }
+    if fields["notes"]:
+        client_payload["notes"] = fields["notes"]
+    return {"event_type": "billboard-pulse", "client_payload": client_payload}
+
+
+def cmd_pulse(args: argparse.Namespace) -> int:
+    payload = build_pulse_payload(args)
+    r = gh_stdin(
+        ["api", "-X", "POST", f"repos/{args.repo}/dispatches", "--input", "-"],
+        json.dumps(payload),
+        check=False,
+    )
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip() or f"exit {r.returncode}"
+        lower = detail.lower()
+        if any(tok in lower for tok in ("403", "404", "not found", "permission", "forbidden", "resource not accessible")):
+            raise CliError(
+                "sending a live pulse needs write access to the repository (repository_dispatch). "
+                "From a fork or without write access, open an optional pinned claim via the web form: "
+                f"https://github.com/{args.repo}/issues/new?template=active-workstream.yml "
+                f"(detail: {detail})"
+            )
+        raise CliError(f"gh api dispatches failed: {detail}")
+    ttl = payload["client_payload"]["ttl_seconds"]
+    print(f"Pulse sent; live on the board for ~{ttl}s (renew by pushing a commit or pulsing again).")
+    print(f"Board: {BILLBOARD_URL}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Check, claim, renew, and release xe-serve active workstreams on the public billboard.",
@@ -523,6 +647,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_board = sub.add_parser("board", help="print the billboard URL")
     p_board.set_defaults(func=cmd_board)
+
+    p_pulse = sub.add_parser("pulse", help="send a short live heartbeat for local uncommitted work (needs repo write)")
+    p_pulse.add_argument("--topic", required=True)
+    p_pulse.add_argument("--areas", "--area", dest="areas", action="append", default=[],
+                         help="path/glob or tag (repeatable, comma-separated allowed)")
+    p_pulse.add_argument("--agent", default=None, help="display name/owner (default: XE_AGENT_NAME or @gh login)")
+    p_pulse.add_argument("--branch", default=None,
+                         help="public branch/worktree name (default: auto-detected; pass '' to omit)")
+    p_pulse.add_argument("--ttl", default="120", help="presence TTL in seconds (30-900, default: 120)")
+    p_pulse.add_argument("--notes", default="")
+    p_pulse.set_defaults(func=cmd_pulse)
     return parser
 
 
