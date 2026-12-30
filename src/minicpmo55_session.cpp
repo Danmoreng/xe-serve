@@ -182,7 +182,6 @@ struct MiniCPMO55Session::Impl {
         auto ack = ctrl.interrupt(epoch);
         if (ack.recovery == "closed_unit") {
             failed = true;
-            discard_turn();
             if (reset_context) {
                 begin_context();
                 auto state = ctrl.snapshot();
@@ -190,6 +189,8 @@ struct MiniCPMO55Session::Impl {
                 state.turn_interrupted = false;
                 ctrl.restore(state);
                 ack.recovery = "fresh_context";
+            } else {
+                discard_turn();
             }
             failed = false;
         }
