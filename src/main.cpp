@@ -16259,10 +16259,13 @@ static int run_main(int argc, char** original_argv) {
                     std::getenv("XE_DFLASH_W4"), std::getenv("XE_DFLASH_HOST_SEL"));
             }
         }
-        if (!kv_quant_explicit && kv_layout == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Bf16) && moe_cache.enabled && max_seq >= 32768 &&
-            (model_type == "qwen4_moe" || model_type == "qwen4_moe_text")) {
+        const bool is_qwen4_moe = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text");
+        if (xe2::q4_should_auto_int8_kv(kv_quant_explicit, kv_layout, moe_cache.enabled,
+                                        l0.is_integrated_, max_seq, is_qwen4_moe)) {
             kv_layout = xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8);
-            std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for low-VRAM MoE offload (pass --kv-quant bf16 to override)\n");
+            const char* reason = moe_cache.enabled ? "low-VRAM MoE offload" : "UMA integrated GPU";
+            std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for %s (pass --kv-quant bf16 to override)\n",
+                         reason);
         }
         // Demand-paged KV maps VRAM only as a slot's context grows. Older drivers without virtual memory fall back to
         // static KV inside Qwen4Engine. The loop adapter keeps static KV.

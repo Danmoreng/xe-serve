@@ -562,4 +562,19 @@ inline float score_quest_block_upper_bound(const float* q, const uint16_t* mn, c
     return f;
 }
 
+// Auto-select INT8 KV on Qwen4 MoE when the user did not specify --kv-quant explicitly:
+//   - integrated UMA GPUs share system RAM with the OS and host LRU prefix cache (saves ~1.34 GiB at 131K),
+//   - discrete GPUs keep BF16 by default except under low-VRAM MoE offload at max_seq >= 32768.
+constexpr bool q4_should_auto_int8_kv(bool kv_quant_explicit,
+                                      Q4KvLayout current_layout,
+                                      bool moe_cache_enabled,
+                                      bool is_integrated_gpu,
+                                      int max_seq,
+                                      bool is_qwen4_moe) {
+    return !kv_quant_explicit &&
+           current_layout == Q4KvLayout::symmetric(Q4KvQuant::Bf16) &&
+           is_qwen4_moe &&
+           (is_integrated_gpu || (moe_cache_enabled && max_seq >= 32768));
+}
+
 } // namespace xe2
