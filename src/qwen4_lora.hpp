@@ -10,6 +10,7 @@
 
 #include "json_mini.hpp"
 #include "safetensors.hpp"
+#include "xefitq_v4_lora.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -671,6 +672,64 @@ inline Qwen4LoraAdapter load_qwen4_lora_adapter(const std::string& adapter_dir,
         out.has_lm_head = true;
     }
     return out;
+}
+
+// XeFITQ v4.1 LoRA bridge: selects DoubleFused vs InputOnly and precomputes rotated
+// A_rot / B_rot factors for any Qwen4LoraProjection targeting an XeFITQ v4.1 weight.
+struct Qwen4XeFitqLoraPlan {
+    XeFitqLoraMode mode = XeFitqLoraMode::Disabled;
+    int h_out_mode = 0; // 0 = post-H_out, 1 = H16, 2 = H128
+    int rank = 0;
+    int in_dim = 0;
+    int out_dim = 0;
+    float scale = 0.0f;
+    std::vector<float> a_rot; // [rank, in_dim]
+    std::vector<float> b_rot; // [out_dim, rank] (rotated when mode == DoubleFused, else raw B)
+};
+
+inline bool qwen4_xefitq_can_fuse_silu_down(bool has_down_lora,
+                                            const XeFitqV4EnvFlags& env = read_xefitq_v4_env_flags()) noexcept {
+    return xefitq_can_fuse_silu_down(has_down_lora, env);
+}
+
+inline Qwen4XeFitqLoraPlan qwen4_lora_prepare_xefitq(const Qwen4LoraProjection& proj,
+                                                     float adapter_scale,
+                                                     std::span<const float> suh_f32,
+                                                     std::span<const uint8_t> suh_bit1,
+                                                     std::span<const float> svh_f32,
+                                                     uint32_t in_hadamard_dim,
+                                                     uint8_t out_hadamard_dim,
+                                                     const XeFitqV4EnvFlags& env = read_xefitq_v4_env_flags()) {
+    Qwen4XeFitqLoraPlan plan;
+    plan.rank = proj.rank;
+    plan.in_dim = proj.in_dim;
+    plan.out_dim = proj.out_dim;
+    plan.scale = adapter_scale;
+    bool svh_has_zero = false;
+    for (float v : svh_f32) {
+        if (v == 0.0f) { svh_has_zero = true; break; }
+    }
+    plan.mode = select_xefitq_lora_mode((uint32_t)std::max(0, proj.rank), adapter_scale,
+                                        out_hadamard_dim, svh_has_zero, env);
+    plan.h_out_mode = xefitq_lora_h_mode(plan.mode, out_hadamard_dim);
+    if (plan.mode == XeFitqLoraMode::Disabled) return plan;
+
+    if (!suh_bit1.empty()) {
+        plan.a_rot = precompute_xefitq_lora_a_rot_bit1(proj.a, (uint32_t)proj.rank, (uint32_t)proj.in_dim,
+                                                      1.0f, in_hadamard_dim, suh_bit1);
+    } else if (!suh_f32.empty()) {
+        plan.a_rot = precompute_xefitq_lora_a_rot(proj.a, (uint32_t)proj.rank, (uint32_t)proj.in_dim,
+                                                 1.0f, in_hadamard_dim, suh_f32);
+    } else {
+        plan.a_rot = proj.a;
+    }
+    if (plan.mode == XeFitqLoraMode::DoubleFused && !svh_f32.empty()) {
+        plan.b_rot = precompute_xefitq_lora_b_rot(proj.b, (uint32_t)proj.out_dim, (uint32_t)proj.rank,
+                                                 (uint32_t)out_hadamard_dim, svh_f32);
+    } else {
+        plan.b_rot = proj.b;
+    }
+    return plan;
 }
 
 } // namespace xe2

@@ -31,27 +31,49 @@ struct SuffixCascadeConfig {
 };
 
 // Range of XE_DFLASH_SUFFIX_SKIP: the session's SuffixDrafter indexes n-grams of 3..8 tokens
-// (2..8 tokens when opt-in XE_DFLASH_SUFFIX_LOOKUP=1 is enabled).
+// (2..8 tokens when XE_DFLASH_SUFFIX_LOOKUP is enabled and XE_DFLASH_SUFFIX_SKIP=2 is requested).
 inline constexpr int kSuffixSkipMin = 3, kSuffixSkipMax = 8, kSuffixSkipDefault = 4;
-inline constexpr int kSuffixLookupMinMatch = 2, kSuffixLookupMinDraft = 2;
+inline constexpr int kSuffixLookupMinMatch = 2, kSuffixLookupDefaultSkip = 3, kSuffixLookupMinDraft = 2;
+inline constexpr int kSuffixLookupShortMatchMaxDraft = 4;
+inline constexpr int kSuffixLookupPromptCap = 65536;
+inline constexpr int kSuffixExtDefault = 8;
 
-// Opt-in suffix-first cascade before DFlash-2 (XE_DFLASH_SUFFIX_LOOKUP=1).
+// Opt-in suffix-first bypass cascade (XE_DFLASH_SUFFIX_LOOKUP=1; default OFF because Glimpse AR32 already fuses
+// a 16K hash suffix matcher with target-aware neural logits, so blind short-gram bypass hurts code-edit accuracy).
 // Fails closed on unrecognized values via env_bool().
 inline bool suffix_lookup_enabled() {
     return env_bool("XE_DFLASH_SUFFIX_LOOKUP");
 }
 
+// Default-ON zero-GPU suffix extension beyond the drafter block (K=7 -> up to K=15 when Block-1 reaches k_df_cap).
+// Disabled by XE_DFLASH_SUFFIX=0.
+inline bool suffix_ext_enabled() {
+    return env_bool_default("XE_DFLASH_SUFFIX", true);
+}
+
+// Cap weak 3-gram (or shorter) suffix matches to <= 4 draft tokens so speculative verify stays in the
+// cheap M <= 5 regime, while >= 4-gram exact code/context copies draft up to the full k_cap.
+inline int cap_suffix_draft_len(const SuffixMatch& m, int k_cap) {
+    if (m.num_draft <= 0 || k_cap <= 0) return 0;
+    const int raw = std::min(m.num_draft, k_cap);
+    if (m.match_len <= kSuffixLookupDefaultSkip) {
+        return std::min(raw, kSuffixLookupShortMatchMaxDraft);
+    }
+    return raw;
+}
+
 // suffix_k: --suffix-draft (0 = not given). legacy_first: the session already runs the suffix-first fast path
-// (k_max above the drafter block and XE_DFLASH_NO_SUFFIX_FIRST unset); it keeps its 6-gram / 8-token gate.
+// (explicit k_max above the drafter block and XE_DFLASH_NO_SUFFIX_FIRST unset); it keeps its 6-gram / 8-token gate.
 // --suffix-draft turns the cascade on with K_skip = XE_DFLASH_SUFFIX_SKIP (default 4) for both thresholds and the
-// backoff. suffix_lookup (XE_DFLASH_SUFFIX_LOOKUP=1) enables the cascade even without --suffix-draft and lowers the
-// minimum exact match / continuation threshold to 2 tokens (with backoff). XE_DFLASH_NO_SUFFIX_FIRST=1 turns all off.
+// backoff. suffix_lookup (opt-in XE_DFLASH_SUFFIX_LOOKUP=1) enables the cascade even without
+// --suffix-draft using K_skip = XE_DFLASH_SUFFIX_SKIP (default 3, range [2, 8]) and >=2 continuation tokens
+// (with EMA backoff). XE_DFLASH_NO_SUFFIX_FIRST=1 turns all suffix-first bypasses off.
 inline SuffixCascadeConfig suffix_cascade_config(int suffix_k, bool legacy_first, bool no_suffix_first,
                                                  bool suffix_lookup = false) {
     SuffixCascadeConfig c;
     if (no_suffix_first) return c;
     if (suffix_lookup) {
-        const int skip = (int)env_int("XE_DFLASH_SUFFIX_SKIP", kSuffixLookupMinMatch,
+        const int skip = (int)env_int("XE_DFLASH_SUFFIX_SKIP", kSuffixLookupDefaultSkip,
                                       kSuffixLookupMinMatch, kSuffixSkipMax);
         c.enabled = true;
         c.min_match_n = skip;

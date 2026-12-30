@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -90,17 +91,32 @@ if shutil.which("gcc"):
     for _stem, cl_file, opts, *_ in targets:
         defs = tuple(tok for tok in opts.split() if tok.startswith("-D"))
         cl_flags.setdefault(cl_file, set()).add(defs)
+    cl_paths = sorted((ROOT / "kernels").glob("*.cl"))
+    jobs = [
+        (cl_path, defs)
+        for cl_path in cl_paths
+        for defs in sorted(cl_flags.get(cl_path.name, {()}))
+    ]
+    kernel_re = re.compile(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(")
+
+    def _preprocess_one(item):
+        cl_path, defs = item
+        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, str(cl_path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            return cl_path.name, f"gcc -E failed for kernels/{cl_path.name}: {r.stderr[-200:]}", ()
+        return cl_path.name, None, tuple(m.group(1) for m in kernel_re.finditer(r.stdout))
+
+    workers = max(1, min(8, os.cpu_count() or 2))
+    by_file = {p.name: set() for p in cl_paths}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for name, err, syms in pool.map(_preprocess_one, jobs):
+            if err:
+                failures.append(err)
+            else:
+                by_file[name].update(syms)
     seen = {}
-    for cl_path in sorted((ROOT / "kernels").glob("*.cl")):
-        file_kernels = set()
-        for defs in sorted(cl_flags.get(cl_path.name, {()})):
-            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, str(cl_path)], capture_output=True, text=True)
-            if r.returncode != 0:
-                failures.append(f"gcc -E failed for kernels/{cl_path.name}: {r.stderr[-200:]}")
-                continue
-            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(", r.stdout):
-                file_kernels.add(m.group(1))
-        for kn in sorted(file_kernels):
+    for cl_path in cl_paths:
+        for kn in sorted(by_file[cl_path.name]):
             if kn in seen and seen[kn] != cl_path.name:
                 failures.append(f"duplicate preprocessed __kernel symbol {kn!r} in {seen[kn]} and {cl_path.name}")
             else:

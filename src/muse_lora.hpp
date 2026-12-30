@@ -8,6 +8,7 @@
 // are rejected cleanly.
 
 #include "qwen4_lora.hpp"
+#include "xefitq_v4_lora.hpp"
 
 #include <array>
 #include <cmath>
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -379,6 +381,61 @@ inline MuseLoraAdapter load_muse_lora_adapter(const std::string& adapter_dir,
         out.lm_head.b = std::move(lmh_pair.b);
     }
     return out;
+}
+
+// Guard for fused pair_dec_gateup_silu / silu_down on Muse-30B (#431/#435):
+// disabled whenever mlp.down_proj carries an active LoRA adapter or XE_XEFITQ_NO_FUSE=1.
+inline constexpr bool muse_xefitq_can_fuse_mlp_down(bool has_down_lora,
+                                                    const XeFitqV4EnvFlags& env) noexcept {
+    return xefitq_can_fuse_silu_down(has_down_lora, env);
+}
+
+// Load-time rotated XeFITQ v4 LoRA plan for one Muse projection.
+struct MuseXeFitqLoraPlan {
+    XeFitqLoraMode mode = XeFitqLoraMode::Disabled;
+    int h_mode = 0;
+    uint32_t rank = 0;
+    uint32_t in_dim = 0;
+    uint32_t out_dim = 0;
+    std::vector<float> a_rot; // [rank, in_dim] = H_in(A * suh_inv)
+    std::vector<float> b_rot; // [out_dim, rank] = H_out(B / svh) when DoubleFused, else empty
+    std::vector<float> b_raw; // [out_dim, rank] unrotated B for post-H_out merge (h_mode == 0)
+
+    bool active() const noexcept { return mode != XeFitqLoraMode::Disabled && rank > 0; }
+};
+
+inline MuseXeFitqLoraPlan prepare_muse_xefitq_lora(
+    const MuseLoraProjection& proj,
+    float lora_scale,
+    uint32_t in_hadamard_dim,
+    uint8_t out_hadamard_dim,
+    std::span<const float> suh_f32,
+    std::span<const float> svh_f32,
+    const XeFitqV4EnvFlags& env = read_xefitq_v4_env_flags()) {
+    MuseXeFitqLoraPlan plan;
+    bool svh_has_zero = false;
+    for (float v : svh_f32) {
+        if (v == 0.0f) { svh_has_zero = true; break; }
+    }
+    const uint32_t r = (proj.rank > 0) ? static_cast<uint32_t>(proj.rank) : 0u;
+    plan.mode = select_xefitq_lora_mode(r, lora_scale, out_hadamard_dim, svh_has_zero, env);
+    plan.h_mode = xefitq_lora_h_mode(plan.mode, out_hadamard_dim);
+    if (plan.mode == XeFitqLoraMode::Disabled) return plan;
+
+    plan.rank = r;
+    plan.in_dim = static_cast<uint32_t>(proj.in_dim);
+    plan.out_dim = static_cast<uint32_t>(proj.out_dim);
+    const std::span<const float> suh_in =
+        (suh_f32.size() >= plan.in_dim) ? suh_f32.first(plan.in_dim) : std::span<const float>{};
+    const std::span<const float> svh_out =
+        (svh_f32.size() >= plan.out_dim) ? svh_f32.first(plan.out_dim) : std::span<const float>{};
+    plan.a_rot = precompute_xefitq_lora_a_rot(proj.a, plan.rank, plan.in_dim, 1.0f, in_hadamard_dim, suh_in);
+    plan.b_raw = proj.b;
+    if (plan.mode == XeFitqLoraMode::DoubleFused && out_hadamard_dim != 0u &&
+        (plan.out_dim % out_hadamard_dim) == 0u) {
+        plan.b_rot = precompute_xefitq_lora_b_rot(proj.b, plan.out_dim, plan.rank, out_hadamard_dim, svh_out);
+    }
+    return plan;
 }
 
 } // namespace xe2

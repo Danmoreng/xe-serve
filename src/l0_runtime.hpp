@@ -7,6 +7,7 @@
 #include "host_profile.hpp"
 #include "prefill_abort_gate.hpp"
 #include "ts_mbu.hpp"
+#include "xe_core/zero_wait_policy.hpp"
 #include <level_zero/ze_api.h>
 #include <array>
 #include <atomic>
@@ -48,6 +49,11 @@ struct MoeCacheOptions {
     double host_share = 1.0;      // fraction of --moe-host-gb that host_gb is (--pp splits it by routed bytes)
     bool kv_lend = false;         // --moe-kv-lend: borrow unmapped unified-KV pages for extra expert slots (Qwen4)
     std::string hot_profile;      // --moe-hot-profile <path>: persistent hot-expert ranking (XEH1); empty = off
+};
+
+// Thrown by check_vram_budget(): the allocation was refused before it reached the driver.
+struct VramBudgetError : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 class L0Runtime {
@@ -146,11 +152,32 @@ public:
     std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
     bool                     copy_probed_ = false;
     bool                     copy_pool_all_devices_ = false;
+    // Device-only (flags = 0, DEVICE scope) CCS<->BCS hand-off events: signalled, waited and reset only by
+    // the GPU (ccs_barrier_signal / bcs_wait / ccs_wait / ccs_reset_event / bcs_reset_event). The host never
+    // waits on or resets them; event_host_sync()/event_host_reset() fail closed if asked to.
+    std::vector<EventPoolHandle>   copy_gpu_pools_;
+    std::vector<ze_event_handle_t> copy_gpu_events_;
+    core::DeviceOnlyEventSet<ze_event_handle_t> device_only_events_;
+
+    // zeCommandListImmediateAppendCommandListsExp (ZE_experimental_immediate_command_list_append), resolved
+    // at init through zeDriverGetExtensionFunctionAddress. With XE_L0_IMM_APPEND=1 and the extension present,
+    // submit_recorded_batch() appends recorded graphs onto the in-order immediate list: one ordered stream,
+    // no drain_before_imm_append(), and sync_queue()/wait_submission() retire it with a list host sync.
+    using ImmAppendCommandListsFn = ze_result_t (*)(ze_command_list_handle_t, uint32_t, ze_command_list_handle_t*,
+                                                    ze_event_handle_t, uint32_t, ze_event_handle_t*);
+    ImmAppendCommandListsFn imm_append_fn_ = nullptr;
+    core::ImmAppendCaps imm_append_caps_{};
+    bool recorded_on_imm_ = false;
 
     static constexpr size_t kQueueFences = 8;
     std::array<ze_fence_handle_t, kQueueFences> queue_fences_{};
     std::array<uint64_t, kQueueFences>          fence_seq_{};
     bool                                        use_queue_fences_ = true;
+    std::array<ze_fence_handle_t, kQueueFences> copy_queue_fences_{};
+    std::array<uint64_t, kQueueFences>          copy_fence_seq_{};
+    uint64_t                                    copy_submit_seq_ = 0;
+    uint64_t                                    copy_synced_seq_ = 0;
+    bool                                        use_copy_queue_fences_ = false;
 
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
@@ -382,6 +409,10 @@ public:
     ze_kernel_handle_t clone_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
+    // Stable M=1 KroQ H_128 FP32 dot scratch (never relocated after first alloc so graphs stay valid).
+    void* xefitq_h128_dots_ = nullptr;
+    size_t xefitq_h128_dots_bytes_ = 0;
+    void* ensure_xefitq_h128_dots(int n_rows);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
     void* alloc_host_cached(size_t bytes, size_t align = 64);
@@ -421,6 +452,32 @@ public:
     void submit_recorded_bcs(ze_command_list_handle_t cl);
     void destroy_recorded_bcs(ze_command_list_handle_t cl);
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
+    // Device-only CCS<->BCS hand-off bank (EventScope::DeviceOnly; XE_L0_HOST_VISIBLE_EVENTS=1 rolls it back to
+    // host-visible). Grows on demand; independent of init_copy_engine()'s host-visible copy_event(i) bank.
+    bool init_copy_gpu_events(uint32_t n_events);
+    size_t copy_gpu_event_count() const noexcept { return copy_gpu_events_.size(); }
+    ze_event_handle_t copy_gpu_event(uint32_t i) const { return copy_gpu_events_.at(i); }
+    // GPU-only hand-off event for slot `i`: fails closed if slot `i` was not initialized via init_copy_gpu_events().
+    ze_event_handle_t copy_handoff_event(uint32_t i) const {
+        if (!core::device_only_index_ok(i, copy_gpu_events_.size())) {
+            throw std::out_of_range("L0Runtime::copy_handoff_event index " + std::to_string(i) +
+                                    " out of range (initialized " + std::to_string(copy_gpu_events_.size()) + ")");
+        }
+        return copy_gpu_events_[i];
+    }
+    bool is_device_only_event(ze_event_handle_t ev) const noexcept { return device_only_events_.contains(ev); }
+    // Immediate-append (zeCommandListImmediateAppendCommandListsExp) capability and routing state.
+    bool imm_append_available() const noexcept { return core::imm_append_usable(imm_append_caps_); }
+    bool recorded_ordered_with_imm() const noexcept { return recorded_on_imm_; }
+    // Syncs the immediate list before a recorded replay only when replays run on a separate queue.
+    // With recorded_on_imm_, the in-order immediate list already orders the replay after prior work.
+    void sync_before_recorded_replay(bool& imm_dirty) {
+        if (core::needs_replay_host_sync(imm_dirty, recorded_on_imm_)) sync();
+        imm_dirty = false;
+    }
+    // Appends closed recorded lists onto the immediate list (ordered with every earlier immediate append).
+    // Falls back to submit_recorded_batch() when the extension is unavailable. Returns the submission number.
+    uint64_t append_recorded_to_imm(const ze_command_list_handle_t* cls, uint32_t count);
     // Scoped event pool allocation (DeviceOnly uses flags=0 & DEVICE scope unless XE_L0_HOST_VISIBLE_EVENTS=1).
     EventPoolHandle create_event_pool(uint32_t count, EventScope scope = EventScope::DeviceOnly);
     void destroy_event_pool(EventPoolHandle& handle) noexcept;
@@ -447,6 +504,7 @@ public:
     void destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept;
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
+    void ccs_wait_many(const ze_event_handle_t* evs, uint32_t count);
     void ccs_barrier_signal(ze_event_handle_t ev);
     void sync_bcs();
     // One more in-order immediate list on the copy-only queue group, for a thread of its own (null: no copy engine). The caller destroys it.
@@ -486,6 +544,7 @@ public:
     uint32_t spin_us_ = 200;
     uint32_t yield_limit_us_ = 2000;
     bool force_host_visible_events_ = false; // XE_L0_HOST_VISIBLE_EVENTS=1 rollback switch
+    bool ccs_signal_barrier_ = false; // XE_L0_CCS_SIGNAL_BARRIER=1 rollback switch (default: IN_ORDER AppendSignalEvent)
     bool host_profile_enabled_ = HostProfile::enabled();
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
@@ -653,8 +712,16 @@ private:
     void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
     template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
+    void wait_bcs_submission(uint64_t seq);
+    // One host-visible copy-event pool (+ events) with init_copy_engine()'s scope rules; false on failure.
+    bool create_copy_event_bank(uint32_t count, bool all_devices, ze_event_pool_handle_t& pool_out,
+                                std::vector<ze_event_handle_t>& events_out);
+    void init_imm_append_ext();
+    void sync_imm_routed();
+    // Throws std::logic_error when `ev` is in the device-only copy bank (host waits/resets would hang or fault).
+    void require_host_visible(ze_event_handle_t ev, const char* op) const;
     void drain_before_imm_append() {
-        if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) [[unlikely]] {
+        if (core::needs_imm_drain(deferred_seq_, synced_seq_, active_cl_ == cmdlist_, recorded_on_imm_)) [[unlikely]] {
             ++rt_implicit_drains_;
             if (host_profile_enabled_) [[unlikely]] HostProfile::note_implicit_drain();
             sync_queue();

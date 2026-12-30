@@ -229,13 +229,18 @@ struct Dsv41EpPeer {
                 barrier_calls.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            if (spin_gen.load(std::memory_order_acquire) != gen) {
+                return;
+            }
             const bool aggressive = (barrier_mode == Dsv41EpBarrierMode::Spin);
             const auto spin_lim = std::chrono::microseconds(aggressive ? 200 : 50);
             const auto yield_lim = std::chrono::microseconds(aggressive ? 2000 : 200);
             const auto t0 = std::chrono::steady_clock::now();
             bool woke = false;
+            bool yielding = false;
             for (;;) {
-                for (int i = 0; i < 32; ++i) {
+                const int iters = yielding ? 1 : 32;
+                for (int i = 0; i < iters; ++i) {
                     if (spin_abort.load(std::memory_order_acquire)) {
                         throw std::runtime_error("Fail-closed: EP peer rank aborted");
                     }
@@ -243,14 +248,23 @@ struct Dsv41EpPeer {
                         woke = true;
                         break;
                     }
+                    if (!yielding && i + 1 < iters) {
 #if defined(__x86_64__) || defined(_M_X64)
-                    __builtin_ia32_pause();
+                        __builtin_ia32_pause();
 #endif
+                    }
                 }
                 if (woke) break;
                 const auto waited = std::chrono::steady_clock::now() - t0;
                 if (waited >= yield_lim) break;
-                if (waited >= spin_lim) std::this_thread::yield();
+                if (waited >= spin_lim) {
+                    yielding = true;
+                    std::this_thread::yield();
+                } else {
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#endif
+                }
             }
             if (!woke) {
                 std::unique_lock<std::mutex> lk(mu);

@@ -119,6 +119,18 @@ inline constexpr bool gemma4_exl3_dense_prefill_uses_int8(Exl3PrefillDtype polic
 // prefill, DFlash K=4 ndiff=0) and --prefill-chunk 2048 enables exact FP16 L2-strip (+14%..16% prefill, 3.7x closer to M=1 decode).
 inline constexpr bool kGemma4Exl3DpAutoInt8 = false;
 
+// Gemma-4 12B (48 dense layers, no PLE, no MoE) amplifies INT8 prefill noise across its 48-layer BF16 residual
+// and final logit softcap; under --prefill-precision/--exl3-prefill-dtype auto, XeFITQ v4.1 forces exact FP16
+// prefill on Gemma-4 12B via xefitq_prefill_uses_int8(policy, is_gemma4_12b).
+inline constexpr bool gemma4_is_12b_sensitive_prefill(const Gemma4Config& cfg) noexcept {
+    return !cfg.enable_moe && cfg.per_layer_input == 0 && cfg.num_layers == 48;
+}
+
+inline constexpr bool gemma4_xefitq_prefill_uses_int8(Exl3PrefillDtype policy,
+                                                      const Gemma4Config& cfg) noexcept {
+    return xefitq_prefill_uses_int8(policy, gemma4_is_12b_sensitive_prefill(cfg));
+}
+
 // Estimates device VRAM bytes required for Gemma-4 EXL3 decoder weights + lm_head/embed_tokens.
 inline uint64_t gemma4_exl3_weight_bytes(const Gemma4Config& c, const Exl3Config& ecfg,
                                          const std::string& pfx, bool has_drafter) {

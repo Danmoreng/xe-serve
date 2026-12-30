@@ -380,8 +380,12 @@ private:
             struct stat fst{};
             int64_t mtime_ns = 0;
             if (::stat(full.c_str(), &fst) == 0) {
+#if defined(_WIN32)
+                mtime_ns = static_cast<int64_t>(fst.st_mtime) * 1000000000LL;
+#else
                 mtime_ns = static_cast<int64_t>(fst.st_mtim.tv_sec) * 1000000000LL +
                            static_cast<int64_t>(fst.st_mtim.tv_nsec);
+#endif
             }
             IndexEntry ie;
             ie.key = name.substr(0, name.size() - 5);

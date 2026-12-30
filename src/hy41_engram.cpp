@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "hy41_engram.hpp"
+#include "host_util.hpp"
 #ifndef XE_HY41_ENGRAM_HASH_ONLY
 #include "qwen4_ngram_exl3_lru.hpp"
 #endif
@@ -23,11 +24,40 @@ namespace xe2 {
 
 namespace {
 
+struct U128 {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+
+    static constexpr U128 make(uint64_t h, uint64_t l) noexcept { return {h, l}; }
+
+    static U128 add(U128 a, U128 b) noexcept {
+        const uint64_t lo = a.lo + b.lo;
+        const uint64_t carry = (lo < a.lo) ? 1ull : 0ull;
+        return {a.hi + b.hi + carry, lo};
+    }
+
+    static U128 mul_u64(uint64_t a, uint64_t b) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+        unsigned __int64 hi = 0;
+        const uint64_t lo = _umul128(a, b, &hi);
+        return {static_cast<uint64_t>(hi), lo};
+#else
+        const unsigned __int128 p = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
+        return {static_cast<uint64_t>(p >> 64), static_cast<uint64_t>(p)};
+#endif
+    }
+
+    static U128 mul(U128 a, U128 b) noexcept {
+        const U128 p = mul_u64(a.lo, b.lo);
+        return {p.hi + a.hi * b.lo + a.lo * b.hi, p.lo};
+    }
+};
+
 // Exact replica of NumPy's SeedSequence(entropy).generate_state(4, dtype=uint32) + PCG64 (XSL-RR)
 // and Generator.integers(0, high, dtype=int64) (Lemire's method with 64-bit rng_next).
 struct NumpyPcg64 {
-    unsigned __int128 state = 0;
-    unsigned __int128 inc = 0;
+    U128 state{};
+    U128 inc{};
 
     static uint32_t hashmix(uint32_t value, uint32_t& hash_const) {
         value ^= hash_const;
@@ -75,25 +105,24 @@ struct NumpyPcg64 {
         auto u64 = [&](int idx) -> uint64_t {
             return (uint64_t)words[idx] | ((uint64_t)words[idx + 1] << 32);
         };
-        const unsigned __int128 init_state = ((unsigned __int128)u64(0) << 64) | (unsigned __int128)u64(2);
-        const unsigned __int128 init_seq = ((unsigned __int128)u64(4) << 64) | (unsigned __int128)u64(6);
+        const U128 init_state = U128::make(u64(0), u64(2));
+        const U128 init_seq = U128::make(u64(4), u64(6));
 
-        state = 0;
-        inc = (init_seq << 1) | 1u;
+        state = {0, 0};
+        inc = U128::make((init_seq.hi << 1) | (init_seq.lo >> 63), (init_seq.lo << 1) | 1ull);
         step();
-        state += init_state;
+        state = U128::add(state, init_state);
         step();
     }
 
-    static constexpr unsigned __int128 kMult =
-        ((unsigned __int128)2549297995355413924ull << 64) | (unsigned __int128)4865540595714422341ull;
+    static constexpr U128 kMult = U128::make(2549297995355413924ull, 4865540595714422341ull);
 
-    void step() { state = state * kMult + inc; }
+    void step() { state = U128::add(U128::mul(state, kMult), inc); }
 
     uint64_t next_u64() {
         step();
-        uint64_t xored = (uint64_t)(state >> 64) ^ (uint64_t)state;
-        unsigned int rot = (unsigned int)(state >> 122);
+        uint64_t xored = state.hi ^ state.lo;
+        unsigned int rot = (unsigned int)(state.hi >> 58);
         return rot == 0 ? xored : ((xored >> rot) | (xored << (64 - rot)));
     }
 
@@ -101,16 +130,16 @@ struct NumpyPcg64 {
     uint64_t bounded_u64(uint64_t rng) {
         if (rng == 0) return 0;
         const uint64_t count = rng + 1;
-        unsigned __int128 m = (unsigned __int128)next_u64() * (unsigned __int128)count;
-        uint64_t leftover = (uint64_t)m;
+        U128 m = U128::mul_u64(next_u64(), count);
+        uint64_t leftover = m.lo;
         if (leftover < count) {
             const uint64_t threshold = (uint64_t)(0ull - count) % count;
             while (leftover < threshold) {
-                m = (unsigned __int128)next_u64() * (unsigned __int128)count;
-                leftover = (uint64_t)m;
+                m = U128::mul_u64(next_u64(), count);
+                leftover = m.lo;
             }
         }
-        return (uint64_t)(m >> 64);
+        return m.hi;
     }
 };
 
@@ -233,23 +262,7 @@ inline void decode_exl3_engram_row(const uint8_t* raw, const Hy41EngramStore::Ta
 #endif
 }
 
-inline uint64_t read_mem_available_bytes() noexcept {
-    uint64_t mem_avail_bytes = 0;
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            const char* p = line.c_str() + 13;
-            char* endp = nullptr;
-            const unsigned long long kb = std::strtoull(p, &endp, 10);
-            if (endp != p && kb > 0) {
-                mem_avail_bytes = (uint64_t)kb * 1024ULL;
-            }
-            break;
-        }
-    }
-    return mem_avail_bytes;
-}
+inline uint64_t read_mem_available_bytes() noexcept { return xe2::mem_available_bytes(); }
 
 }  // namespace
 

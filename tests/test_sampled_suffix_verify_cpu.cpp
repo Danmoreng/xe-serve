@@ -19,6 +19,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -297,10 +298,47 @@ static void test_greedy_ndiff_zero_and_mixed_chain() {
     check(chi0 <= max_chi && chi1 <= max_chi, "mixed MTP+Suffix chain distribution mismatch");
 }
 
+// Vary only the proposal law. One target token is missing from q, one
+// proposed token is vetoed by the target, and one candidate has zero mass.
+static void test_proposal_temperature() {
+    SamplingParams sp;
+    sp.temperature = 1.0f;
+    sp.top_k = 3;
+    sp.top_p = 1.0f;
+    const int pi[] = {3, 7, 9}, qi[] = {7, 3, 11, 9};
+    const float pv[] = {std::log(0.72f), std::log(0.25f), std::log(0.03f)};
+    const float qv[] = {0.0f, 0.7f, 0.3f, -std::numeric_limits<float>::infinity()};
+    constexpr int draws = 100000;
+    for (float temp : {0.25f, 0.7f, 1.0f, 2.0f}) {
+        Sampler sampler(10091);
+        int counts[3]{}, accepted = 0;
+        float q[4]{};
+        for (int i = 0; i < draws; ++i) {
+            const int d = qi[sampler.sample_small_logits(qv, 4, temp, q)];
+            int r = -1;
+            const bool ok = sampler.verify_draft_token_dist_topk(pv, pi, 3, d, qi, q, 4, sp, r);
+            accepted += ok;
+            const int tok = ok ? d : r;
+            check(tok == 3 || tok == 7 || tok == 9, "no token outside target support");
+            ++counts[tok == 3 ? 0 : tok == 7 ? 1 : 2];
+        }
+        check(q[3] == 0.0f && std::abs(q[1] / q[0] - std::exp(0.7f / temp)) < 1e-5f,
+              "exported probabilities use the requested proposal temperature");
+        auto within = [](int n, double p) {
+            return std::abs(n - draws * p) < 6.0 * std::sqrt(draws * p * (1.0 - p)) + 1.0;
+        };
+        for (int j = 0; j < 3; ++j)
+            check(within(counts[j], std::exp(pv[j])), "proposal temperature preserves target distribution");
+        check(within(accepted, std::min(q[0], 0.25f) + std::min(q[1], 0.72f)),
+              "acceptance follows proposal and target overlap");
+    }
+}
+
 int main() {
     std::printf("== test_sampled_suffix_verify_cpu\n");
     test_m8_pair_constants();
     test_sampled_delta_distribution();
+    test_proposal_temperature();
     test_greedy_ndiff_zero_and_mixed_chain();
     if (g_failures != 0) {
         std::printf("SAMPLED-SUFFIX-VERIFY-FAIL (%d failures)\n", g_failures);

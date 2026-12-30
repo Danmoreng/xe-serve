@@ -112,6 +112,17 @@ inline PrefillPlan plan_prefill(const vector<int>& ids, int system, int start_id
     return plan;
 }
 
+inline int env_k(const char* nm, int dflt) {
+    const char* s = getenv(nm);
+    return (s && s[0]) ? max(0, atoi(s)) : dflt;
+}
+
+// Longest draft of the adaptive mode: 7, or more if XE_MUSE_C1_K / XE_MUSE_C2_K ask for it.
+inline int adaptive_draft_ceiling() {
+    return clamp(max(env_k("XE_MUSE_C1_K", 7), env_k("XE_MUSE_C2_K", 7)), 7, 15);
+}
+
+
 // XE_MUSE_ADAPTIVE_K=1: the adaptive-K stopping rule (Qwen4AdaptiveK) chooses how many
 // of the k_cap drafts each step verifies, from the drafter's own per-step confidence
 // (top_prob_t1) and a machine-level verify-cost model (Qwen4VerifyCost). Off by default;
@@ -153,7 +164,7 @@ struct AdaptiveKState {
     bool adaptive_k = false;
     bool joint_admit = false;
     MuseVerifyCost verify_cost;
-    Qwen4AdaptiveK adaptive_policy;
+    MuseAdaptiveK adaptive_policy;
     FILE* telemetry = nullptr;
     uint64_t telemetry_step = 0;
 
@@ -208,16 +219,31 @@ struct AdaptiveKState {
         fflush(telemetry); // line-buffered visibility: analysis reads this live
     }
 
+    void on_verified(int slot, int k, int accepted, size_t m_ver, const vector<float>& conf) {
+        if (adaptive_k) {
+            if (joint_admit) adaptive_policy.observe_full(k, accepted);
+            else adaptive_policy.observe(k, accepted);
+        }
+        write_telemetry(slot, k, accepted, m_ver, conf);
+    }
+
     // XE_MUSE_ADAPTIVE_K: override the static cap with the exact stopping
     // rule. conf[] is the PREVIOUS step's confidence (history-only, so the
     // rule stays exact); the selector walk refills j.conf via Proposal::conf
     // for the next step. Depth adapts WITHIN [1, K], never above the ceiling.
     // Skipped on the spec-copy path: the copy depth is the policy's own.
-    int choose_depth(int k, const vector<float>& conf, int K, const vector<int>& joint_k, size_t di) {
-        if (!adaptive_k || k <= 0) return k;
-        if (!joint_k.empty()) return joint_k[di]; // batched ratio-optimal allocation (Option C)
+    int choose_depth(int k, int rem_cap, bool backoff_blocked, const vector<float>& conf,
+                     int K, const vector<int>& joint_k, size_t di) {
+        if (!adaptive_k) return k;
+        if (!joint_k.empty()) {
+            // Joint admission already budgets total rows <= 64 across all decoding slots;
+            // still clamp to remaining max_tokens and respect backoff so we never over-draft.
+            if (rem_cap <= 0 || backoff_blocked) return 0;
+            return min(joint_k[di], rem_cap);
+        }
+        if (k <= 0) return k;
         verify_cost.note_submit();
-        return adaptive_policy.choose(conf, K, verify_cost);
+        return min(k, adaptive_policy.choose(conf, min(K, k), verify_cost));
     }
 
     // Time one verify forward so the cost model can learn the real
@@ -417,10 +443,6 @@ struct Job {
         int cap = K;
         if (adaptive) {
             const int max_row_k = max(0, (64 / max(1, active)) - 1);
-            auto env_k = [](const char* nm, int dflt) {
-                const char* s = getenv(nm);
-                return (s && s[0]) ? max(0, atoi(s)) : dflt;
-            };
             static const int c1_k  = env_k("XE_MUSE_C1_K", 7);
             static const int c2_k  = env_k("XE_MUSE_C2_K", 7);
             static const int c4_k  = env_k("XE_MUSE_C4_K", 3);
@@ -453,6 +475,58 @@ struct Job {
     }
 };
 
+// Presence, frequency and repetition penalties the scheduler can apply: the top-64 list of the raw row
+// usually proves the penalized decision (PenalizedTopK). Logit bias may raise an unlisted token.
+inline bool penalties_supported(const SamplingParams& p) {
+    return !p.has_penalties() || PenalizedTopK::eligible(p);
+}
+
+// Target decisions for one row of the last forward or prefill call. `row` is its index in that call.
+// With penalties, a row the top-64 list cannot prove is read back in full.
+template<class Device>
+struct TargetRows {
+    Device& model;
+    const vector<MuseGlimmerTopKRow>& rows;
+    vector<float> full{};
+
+    int sample(Job& j, int row) {
+        const auto& r = rows.at(size_t(row));
+        const auto& sp = j.req.sampling;
+        if (!sp.has_penalties()) return j.sampler.sample_from_topk(r.val, r.idx, r.count, sp);
+        int tok = 0;
+        if (!j.sampler.sample_penalized_topk(r.val, r.idx, r.count, r.tail_bound, sp, tok)) {
+            model.read_last_logits_row(row, full);
+            tok = j.sampler.sample_one(full.data(), int(full.size()), sp);
+        }
+        return tok;
+    }
+    // Draft `d` of the job against `row`. On rejection `bonus` holds the replacement token.
+    bool verify(Job& j, int row, int d, int& bonus) {
+        const auto& r = rows.at(size_t(row));
+        const auto& sp = j.req.sampling;
+        const int draft = j.drafts.at(size_t(d));
+        if (sp.temperature <= 0) { // greedy, with or without penalties: the draft must be the argmax
+            const int want = sp.has_penalties() ? sample(j, row) : r.idx[0];
+            if (want == draft) return true;
+            bonus = want;
+            return false;
+        }
+        const auto& q_ids = j.ids.at(size_t(d));
+        const auto& q = j.probs.at(size_t(d));
+        if (!sp.has_penalties())
+            return j.sampler.verify_draft_token_dist_topk(r.val, r.idx, r.count, draft, q_ids.data(), q.data(),
+                                                          int(q_ids.size()), sp, bonus);
+        bool ok = false;
+        if (!j.sampler.verify_penalized_topk(r.val, r.idx, r.count, r.tail_bound, draft, q_ids.data(), q.data(),
+                                             int(q_ids.size()), sp, ok, bonus)) {
+            model.read_last_logits_row(row, full);
+            ok = j.sampler.verify_draft_token_dist(full.data(), int(full.size()), draft, q_ids.data(), q.data(),
+                                                   int(q_ids.size()), sp, bonus);
+        }
+        return ok;
+    }
+};
+
 // Give a long-context decoder a head start when the queued prefill work
 // dwarfs its remaining output budget. At roughly 1k prefill vs 30-45 decode
 // tokens/s on B70, 128 input tokens cost several times one decode token.
@@ -473,11 +547,14 @@ struct DecodeWindow {
     static bool under_pressure(int64_t pending_rows, int remaining) {
         return remaining > 0 && pending_rows >= int64_t(remaining) * 128;
     }
-    void after_chunk(bool large, bool last, bool pressure, Clock::time_point now) {
+    // `chunk` is how long the chunk ran. Decoders get about as long before the next one, so that an answer keeps moving
+    // next to a long prompt.
+    void after_chunk(bool large, bool last, bool pressure, Clock::time_point now, Clock::duration chunk = {}) {
         if (!large) return;
         granted = pressure && last;
-        until = now + (pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
-                                : chrono::milliseconds(100));
+        const Clock::duration gap = pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
+                                             : chrono::milliseconds(100);
+        until = now + max(gap, min<Clock::duration>(chunk, chrono::seconds(1)));
     }
     bool defer(bool large, bool has_decoder, Clock::time_point now) {
         if (!has_decoder) {
@@ -497,6 +574,9 @@ struct NoEvents {
     void stalled() const noexcept {}
     void pending_pushed() const noexcept {}
 };
+
+// A cached conversation shorter than this is given up before any longer one.
+inline constexpr int kCheapLineage = 1024;
 
 struct PrefixCacheOptions {
     bool enabled = false;

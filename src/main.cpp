@@ -13,6 +13,7 @@
 #include "gemma4_mtp.hpp"
 #include "gemma4_model.hpp"
 #include "gpu_sampler_filter.hpp"
+#include "gpu_zero_wait_sampling.hpp"
 #include "hardware_doctor.hpp"
 #include "host_pin_budget.hpp"
 #include "host_util.hpp"
@@ -44,6 +45,7 @@
 #include "launcher_catalog.hpp"
 #include "launcher_server.hpp"
 #include "launcher_ui_asset.hpp"
+#include "router_server.hpp"
 #include "nemotron_h_cli.hpp"
 #include "nemotron_h_dflash.hpp"
 #include "nemotron_h_model.hpp"
@@ -80,6 +82,7 @@
 #include "muse_glimmer_model.hpp"
 #include "muse_batch.hpp"
 #include "muse_glimmer_vision.hpp"
+#include "minicpmo55_model.hpp"
 #include "glm5_spec.hpp"
 #include "lineage_parking.hpp"
 #include "lineage_prefix_cache.hpp"
@@ -88,8 +91,10 @@
 #include "env_num.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_moe_kv_lend.hpp"
+#include "xefitq_v4_multigpu_plan.hpp"
 #include "qwen4_nvme_prefix_cache.hpp"
 #include "qwen4_nvme_idle_persist.hpp"
+#include "mtp_depth_gate.hpp"
 #include "host_prefix_nvme.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
@@ -232,7 +237,8 @@ static std::string detect_model_type(const std::string& model_dir, int& n_ctx_tr
     if (!j.has("model_type") || j.at("model_type").type != JsonVal::String) {
         throw std::runtime_error("Missing string model_type in " + cfg_path);
     }
-    const JsonVal& text = j.has("text_config") ? j.at("text_config") : j;
+    const JsonVal& text = j.has("text_config") ? j.at("text_config")
+                        : (j.has("llm_config") ? j.at("llm_config") : j);
     if (text.has("max_position_embeddings")) {
         const auto& n = text.at("max_position_embeddings");
         if (n.type == JsonVal::Number && n.num > 0 && n.num <= std::numeric_limits<int>::max() &&
@@ -461,6 +467,26 @@ static bool prefill_aborted(const SessionIO& io, int pos, int n_prompt,
     return true;
 }
 
+// Fail-closed certified 2-stage lm_head sampling gate: disable certified BEFORE Stage 1 whenever
+// the request needs the full distribution or any pre-logit mask/penalty/bias (grammar, penalties,
+// logit_bias, suppressed token, logprobs, min_p, top_p < 1, unbounded/wider top_k, coupled Gumbel).
+template <typename EngineT>
+static void set_qwen4_cert_sampling(EngineT& engine, const xe2::SamplingParams& sp,
+                                    const xe2::StructuredOutput* so, bool coupled_gumbel = false) {
+    if constexpr (requires {
+                      engine.set_certified_lm_head_sampling_params(sp, so != nullptr, coupled_gumbel);
+                  }) {
+        engine.set_certified_lm_head_sampling_params(sp, so != nullptr, coupled_gumbel);
+    }
+}
+
+template <typename EngineT>
+static void set_qwen4_cert_full_distribution(EngineT& engine, bool full) {
+    if constexpr (requires { engine.set_certified_lm_head_full_distribution(full); }) {
+        engine.set_certified_lm_head_full_distribution(full);
+    }
+}
+
 // Drain any in-flight Qwen4 prefix snapshot before the next request can overwrite KV, then drop live
 // reuse of the cancelled prompt. Completed chunk snapshots may still be stored; a torn D2H is not.
 template <typename EngineT>
@@ -484,7 +510,7 @@ struct Qwen3LineageCacheGuard {
     Qwen3LineageCache* cache = nullptr;
     bool* committed = nullptr;
     ~Qwen3LineageCacheGuard() {
-        if (cache && committed && !*committed) cache->invalidate_all();
+        if (cache && committed && !*committed) cache->invalidate_live();
     }
 };
 
@@ -520,8 +546,19 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     SessionIO io = with_session_guard(io_in, sp, t_pre0);
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
+    engine.clear_verify_topk_hint();
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
+    const bool zw_unfiltered = do_sample && !sp.uses_gpu_topk() &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, suffix_k + 1));
+    }
     xe2::Sampler sampler(sp, prompt);
 
     std::vector<float> logits_host;
@@ -583,6 +620,10 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         }
         if (is_last) {
             first_tok = budgeted_token(io, [&] {
+                if (zw_unfiltered) {
+                    return xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                      xe2::zero_wait_first_token_pos(n_prompt));
+                }
                 return do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                  : prefill_out_toks[chunk - 1];
             });
@@ -649,7 +690,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 v_pos[1 + i] = pos + 1 + i;
             }
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
-                                 /*m_invariant=*/io.structured != nullptr);
+                                 /*m_invariant=*/io.structured != nullptr,
+                                 /*compute_topk=*/sp.uses_gpu_topk() && !io.structured);
             int n_acc = 0;
             int bonus = 0;
             if (io.structured) {
@@ -666,6 +708,13 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 int   tk_i[8 * 64];
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
                 const auto vr = xe2::core::xe_verify_topk_rows(sampler, tk_v, tk_i, sp.top_k, tree.tokens.data() + 1, k, sp);
+                n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered) {
+                std::vector<int> zw_toks((size_t)(1 + k));
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), 1 + k, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), tree.tokens.data() + 1, k);
                 n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), 1 + k);
@@ -711,7 +760,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !gpu_tk && !gpu_filtered) ? logits_host.data() : nullptr, false);
+                                 (do_sample && !gpu_tk && !gpu_filtered && !zw_unfiltered) ? logits_host.data() : nullptr, false);
             if (live) {
                 live->note_kv_write(pos + 1);
                 live->tokens.push_back(cur_tok);
@@ -734,6 +783,13 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                     }
                     if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
                     engine.read_all_logits(logits_host.data(), 1);
+                }
+                if (zw_unfiltered) {
+                    int picked = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                                       zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                                       logits_host, &zw_stats);
+                    gpu_filter_plan.push_generated(picked);
+                    return picked;
                 }
                 if (do_sample) {
                     int picked = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
@@ -795,9 +851,20 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     constexpr bool dflash = std::is_same_v<Drafter, xe2::Gemma4DFlashDrafter>;
     const int vocab_size = engine.cfg_.vocab_size;
+    engine.clear_verify_topk_hint();
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool q_topk = sp.uses_gpu_topk() && !io.structured;
     const int q_top_k = q_topk ? sp.top_k : 0;
+    const bool zw_unfiltered = do_sample && !q_topk &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, draft_k + 1));
+    }
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits_host;
     if (do_sample && !q_topk) logits_host.resize((size_t)(draft_k + 1) * vocab_size);
@@ -863,8 +930,13 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         }
         if (is_last) {
-            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
-                                  : prefill_out_toks[chunk - 1];
+            if (zw_unfiltered) {
+                first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                       xe2::zero_wait_first_token_pos(n_prompt));
+            } else {
+                first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
+                                      : prefill_out_toks[chunk - 1];
+            }
         }
         pos += chunk;
     }
@@ -916,10 +988,15 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
         int bonus = 0;
         if (k <= 0) {
             auto tv = now();
-            engine.forward_batch(&cur_tok, &pos, 1, &next_toks[0], true, (do_sample && !q_topk) ? logits_host.data() : nullptr, false);
+            engine.forward_batch(&cur_tok, &pos, 1, &next_toks[0], true,
+                                 (do_sample && !q_topk && !zw_unfiltered) ? logits_host.data() : nullptr, false);
             if (q_topk) {
                 engine.read_topk_logits(1, q_top_k, tk_v, tk_i);
                 bonus = sampler.sample_from_topk(tk_v, tk_i, q_top_k, sp);
+            } else if (zw_unfiltered) {
+                bonus = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                              zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                              logits_host, &zw_stats);
             } else if (do_sample) {
                 bonus = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             } else {
@@ -943,7 +1020,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             static const bool g4df_batch_verify = (std::getenv("XE_G4DF_BATCH_VERIFY") != nullptr &&
                                                    std::string(std::getenv("XE_G4DF_BATCH_VERIFY")) == "1");
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
-                                 /*m_invariant=*/!dflash || !g4df_batch_verify);
+                                 /*m_invariant=*/!dflash || !g4df_batch_verify, /*compute_topk=*/q_topk);
             if (dflash && g4df_batch_verify && io.stats) io.stats->inexact_reason = "g4df_batch_verify";
             if (io.structured) {
                 engine.read_all_logits(logits_host.data(), 1 + k);
@@ -959,6 +1036,13 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
                 const auto vr = dflash
                     ? xe2::core::xe_verify_dist_or_point_topk(sampler, tk_v, tk_i, q_top_k, drafts.data(), q_ids, q_probs, k, sp, true)
                     : xe2::core::xe_verify_topk_rows(sampler, tk_v, tk_i, q_top_k, drafts.data(), k, sp);
+                n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered) {
+                std::vector<int> zw_toks((size_t)(1 + k));
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), 1 + k, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), drafts.data(), k);
                 n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), 1 + k);
@@ -1047,6 +1131,16 @@ static int run_llama_session(SerialEngine& engine,
     const int vocab_size = engine.cfg_.vocab_size;
     if (io.structured || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
+    const bool zw_unfiltered_cfg = do_sample && !sp.uses_gpu_topk() &&
+                                   xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                                   xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered_cfg) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, suffix_k + 1));
+    }
     xe2::Sampler sampler(sp, prompt);
 
     std::vector<float> logits_host;
@@ -1087,10 +1181,18 @@ static int run_llama_session(SerialEngine& engine,
     constexpr bool is_nemotron_h = std::is_same_v<SerialEngine, xe2::NemotronHEngine>;
     struct NhRollback {
         xe2::NemotronHCache* p = nullptr;
-        ~NhRollback() { if (p) p->invalidate_all(); }
+        xe2::NemotronHEngine* engine = nullptr;
+        ~NhRollback() {
+            if (!p) return;
+            // #536: committed checkpoints are immutable host snapshots; only drop the in-flight live
+            // state. Mid-verify aborts can leave recurrent state inconsistent with checkpoints -> wipe all.
+            if (engine && engine->verify_pending()) p->invalidate_all();
+            else p->invalidate_live();
+        }
     } nh_rollback;
     bool nh_pc = false;
     if constexpr (is_nemotron_h) {
+        nh_rollback.engine = &engine;
         nh_pc = nh_cache && nh_cache->enabled();
         nh_rollback.p = nh_pc ? nh_cache : nullptr;
         if (nh_pc) {
@@ -1137,6 +1239,10 @@ static int run_llama_session(SerialEngine& engine,
                              need_logits ? logits_host.data() : nullptr);
         if (is_last) {
             first_tok = budgeted_token(io, [&] {
+                if (zw_unfiltered_cfg) {
+                    return xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                      xe2::zero_wait_first_token_pos(n_prompt));
+                }
                 return do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                  : prefill_out_toks[chunk - 1];
             });
@@ -1223,6 +1329,13 @@ static int run_llama_session(SerialEngine& engine,
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
                 const auto vr = xe2::core::xe_verify_topk_rows(sampler, tk_v, tk_i, sp.top_k, tree.tokens.data() + 1, k, sp);
                 n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered_cfg) {
+                std::vector<int> zw_toks((size_t)(1 + k));
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), 1 + k, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), tree.tokens.data() + 1, k);
+                n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), 1 + k);
                 const auto vr = xe2::core::xe_verify_full_logits_rows(sampler, logits_host.data(), vocab_size, tree.tokens.data() + 1, k, sp);
@@ -1269,8 +1382,9 @@ static int run_llama_session(SerialEngine& engine,
             const bool gpu_filtered = !gpu_tk && !gpu_nucleus && gpu_filter_dev &&
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
+            const bool zw_unfiltered = zw_unfiltered_cfg && !gpu_tk && !gpu_nucleus && !gpu_filtered;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !gpu_tk && !gpu_nucleus && !gpu_filtered) ? logits_host.data() : nullptr);
+                                 (do_sample && !gpu_tk && !gpu_nucleus && !gpu_filtered && !zw_unfiltered) ? logits_host.data() : nullptr);
             next_tok = budgeted_token(io, [&] {
                 int picked = next_tok;
                 if (gpu_tk) {
@@ -1302,6 +1416,13 @@ static int run_llama_session(SerialEngine& engine,
                     }
                     if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
                     engine.read_all_logits(logits_host.data(), 1);
+                }
+                if (zw_unfiltered) {
+                    picked = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                                   zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                                   logits_host, &zw_stats);
+                    gpu_filter_plan.push_generated(picked);
+                    return picked;
                 }
                 if (do_sample) {
                     picked = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
@@ -1392,8 +1513,19 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     const bool do_sample = sp.needs_cpu_selection();
     const bool gpu_tk = sp.uses_gpu_topk();
     const bool gpu_nucleus = !gpu_tk && xe2::Sampler::nucleus_from_topk_ok(sp);
+    const bool zw_unfiltered = do_sample && !gpu_tk && !gpu_nucleus &&
+                               xe2::zero_wait_unfiltered_eligible(sp, false) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    const int k_max = std::min(draft_k, drafter.max_draft());
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, k_max + 1));
+    }
     xe2::Sampler sampler(sp, prompt);
-    std::vector<float> logits_host(do_sample ? (size_t)vocab_size : 0);
+    std::vector<float> logits_host(do_sample ? (size_t)std::max(1, k_max + 1) * (size_t)vocab_size : 0);
     auto now = [] { return std::chrono::steady_clock::now(); };
     auto ms_since = [](std::chrono::steady_clock::time_point t) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -1406,9 +1538,17 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     PrefixCacheResult pc_res = PrefixCacheResult::Miss;
     struct NhRollback {
         xe2::NemotronHCache* p = nullptr;
-        ~NhRollback() { if (p) p->invalidate_all(); }
+        xe2::NemotronHEngine* engine = nullptr;
+        ~NhRollback() {
+            if (!p) return;
+            // #536: keep committed host checkpoints on client disconnect; fall back to a full wipe only
+            // if the request aborted mid-verify with verify_m_ != 0.
+            if (engine && engine->verify_pending()) p->invalidate_all();
+            else p->invalidate_live();
+        }
     } nh_rollback;
     const bool nh_pc = nh_cache && nh_cache->enabled();
+    nh_rollback.engine = &engine;
     nh_rollback.p = nh_pc ? nh_cache : nullptr;
     if (nh_pc) {  // target and drafter continue together at the matched position (0 on a miss)
         const auto m = xe2::NemotronHPrefixAccess::restore_for_dflash(engine, drafter, *nh_cache, prompt);
@@ -1437,8 +1577,13 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
                              (is_last && do_sample) ? logits_host.data() : nullptr);
         drafter.ingest_context(pos, chunk, 0);
         if (is_last) {
-            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids)
-                                  : prefill_out[(size_t)chunk - 1];
+            if (zw_unfiltered) {
+                first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                       xe2::zero_wait_first_token_pos(n_prompt));
+            } else {
+                first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids)
+                                      : prefill_out[(size_t)chunk - 1];
+            }
         }
         pos += chunk;
         if (nh_pc && (pos == system_prefix_tokens || pos == n_prompt) &&
@@ -1469,10 +1614,10 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     // The target's token at verify row r, chosen exactly as serial decode chooses it at that position.
     // Batched top-k / top-64 readbacks collapse up to (1 + k) sequential l0_.sync() waits into one sync per round.
     int nucleus_fallbacks = 0;
-    const int k_max = std::min(draft_k, drafter.max_draft());
     std::vector<float> batch_tk_v((size_t)(k_max + 1) * 64u);
     std::vector<int> batch_tk_i((size_t)(k_max + 1) * 64u);
     std::vector<xe2::GpuTop64Mass> batch_nuc((size_t)(k_max + 1));
+    std::vector<int> batch_zw_toks((size_t)(k_max + 1));
     bool batch_ready = false;
     auto target_choice = [&](int r, const int* greedy_rows) -> int {
         if (!do_sample) return greedy_rows[r];
@@ -1493,6 +1638,9 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
             nucleus_fallbacks += 1;
             engine.read_verify_logits(r, logits_host.data());
             return sampler.sample_one(logits_host.data(), vocab_size, sp);
+        }
+        if (zw_unfiltered) {
+            return batch_zw_toks[(size_t)r];
         }
         engine.read_verify_logits(r, logits_host.data());
         return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids);
@@ -1526,6 +1674,17 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
             batch_ready = true;
         } else if (do_sample && gpu_nucleus) {
             engine.read_verify_top64_and_mass_batch(1 + k, sp.temperature, batch_nuc.data());
+            batch_ready = true;
+        } else if (zw_unfiltered) {
+            auto read_verify_rows = [&](std::vector<float>& dst, int rows) {
+                for (int m = 0; m < rows; ++m) {
+                    engine.read_verify_logits(m, dst.data() + (size_t)m * (size_t)vocab_size);
+                }
+            };
+            xe2::zero_wait_sample_unfiltered_rows(
+                zw_dev.get(), engine.verify_logits_device(), 1 + k, vocab_size, vocab_size, sp.temperature, zw_key,
+                xe2::zero_wait_gen_pos_from_input(pos), [&] { engine.l0_.sync(); }, read_verify_rows,
+                logits_host, batch_zw_toks.data(), &zw_stats);
             batch_ready = true;
         }
         const auto vr = xe2::core::xe_verify_choice_match(
@@ -1666,6 +1825,16 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     if (use_mtp && (io.structured || (sp.needs_cpu_selection() && sampled_suffix_off_q3))) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     const bool use_gpu_topk = use_mtp && sp.uses_gpu_topk() && !io.structured;
+    const bool zw_unfiltered_cfg = do_sample && !sp.uses_gpu_topk() &&
+                                   xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                                   xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered_cfg) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max({1, suffix_k + 1, mtp_k + 1}));
+    }
     xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -1716,6 +1885,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 if (use_gpu_topk) {
                     engine.read_topk_logits(1, sp.top_k, tk_vals.data(), tk_idxs.data());
                     return sampler.sample_from_topk(tk_vals.data(), tk_idxs.data(), sp.top_k, sp);
+                }
+                if (zw_unfiltered_cfg) {
+                    return xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                      xe2::zero_wait_first_token_pos(n_prompt));
                 }
                 return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             });
@@ -1798,11 +1971,15 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     have_prefill_mtp_h = false;
                     int next_tok = 0;
                     engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                         (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, false);
+                                         (do_sample && !use_gpu_topk && !zw_unfiltered_cfg) ? logits_host.data() : nullptr, false);
                     if (do_sample) {
                         if (use_gpu_topk) {
                             engine.read_topk_logits(1, sp.top_k, tk_vals.data(), tk_idxs.data());
                             next_tok = sampler.sample_from_topk(tk_vals.data(), tk_idxs.data(), sp.top_k, sp);
+                        } else if (zw_unfiltered_cfg) {
+                            next_tok = xe2::engine_zero_wait_sample_last_row(
+                                engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                                xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
                         } else {
                             next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                         }
@@ -1834,6 +2011,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
                     draft_toks[0] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
                                                                    q_ids[0], q_probs[0]);
+                } else if (zw_unfiltered_cfg) {
+                    draft_toks[0] = xe2::engine_zero_wait_sample_last_row(
+                        engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                        xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
                 } else {
                     engine.read_all_logits(logits_host.data(), 1);
                     draft_toks[0] = sampler.sample_with_probs(logits_host.data(), vocab_size, sp,
@@ -1863,6 +2044,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                                 engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
                                 draft_toks[d] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
                                                                                q_ids[d], q_probs[d]);
+                            } else if (zw_unfiltered_cfg) {
+                                draft_toks[d] = xe2::engine_zero_wait_sample_last_row(
+                                    engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                                    xe2::zero_wait_gen_pos_from_input(pos + d), logits_host, &zw_stats);
                             } else {
                                 engine.read_all_logits(logits_host.data(), 1);
                                 draft_toks[d] = sampler.sample_with_probs(logits_host.data(), vocab_size, sp,
@@ -1888,7 +2073,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     v_pos[1 + d] = pos + 1 + d;
                 }
                 engine.forward_batch(v_toks.data(), v_pos.data(), M_ver, next_toks.data(), true,
-                                     (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, true);
+                                     (do_sample && !use_gpu_topk && !zw_unfiltered_cfg) ? logits_host.data() : nullptr, true);
 
                 int n_acc = 0;
                 int bonus = 0;
@@ -1909,6 +2094,13 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     const auto vr = xe2::core::xe_verify_dist_or_point_topk(
                         sampler, tk_vals.data(), tk_idxs.data(), 64, draft_toks.data(), q_ids, q_probs, k_want, sp,
                         sample_draft, draft_is_suffix.data());
+                    n_acc = vr.accepted; bonus = vr.bonus;
+                } else if (zw_unfiltered_cfg) {
+                    std::vector<int> zw_toks((size_t)M_ver);
+                    xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), M_ver, vocab_size, sp.temperature,
+                                                      zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                      zw_toks.data(), &zw_stats);
+                    const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), draft_toks.data(), k_want);
                     n_acc = vr.accepted; bonus = vr.bonus;
                 } else {
                     engine.read_all_logits(logits_host.data(), M_ver);
@@ -1997,6 +2189,13 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
                 const auto vr = xe2::core::xe_verify_topk_rows(sampler, tk_v, tk_i, sp.top_k, tree.tokens.data() + 1, k, sp);
                 n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered_cfg) {
+                std::vector<int> zw_toks((size_t)(1 + k));
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), 1 + k, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), tree.tokens.data() + 1, k);
+                n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), 1 + k);
                 const auto vr = xe2::core::xe_verify_full_logits_rows(sampler, logits_host.data(), vocab_size, tree.tokens.data() + 1, k, sp);
@@ -2040,8 +2239,9 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
             const bool gpu_filtered = !gpu_tk && !gpu_nucleus && gpu_filter_dev &&
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
+            const bool zw_unfiltered = zw_unfiltered_cfg && !gpu_tk && !gpu_nucleus && !gpu_filtered;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !gpu_tk && !gpu_nucleus && !gpu_filtered) ? logits_host.data() : nullptr, false);
+                                 (do_sample && !gpu_tk && !gpu_nucleus && !gpu_filtered && !zw_unfiltered) ? logits_host.data() : nullptr, false);
             if (live) live->tokens.push_back(cur_tok);
             next_tok = budgeted_token(io, [&] {
                 if (gpu_tk) {
@@ -2073,6 +2273,13 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     }
                     if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
                     engine.read_all_logits(logits_host.data(), 1);
+                }
+                if (zw_unfiltered) {
+                    int picked = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                                       zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                                       logits_host, &zw_stats);
+                    gpu_filter_plan.push_generated(picked);
+                    return picked;
                 }
                 if (do_sample) {
                     int picked = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
@@ -2211,7 +2418,18 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
-    const xe2::SamplingParams draft_sp = xe2::structured_draft_sampling(sp, io.structured);
+    const bool zw_unfiltered = do_sample && !use_gpu_topk &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats{};
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, draft_k + 1));
+    }
+    const xe2::SamplingParams draft_sp = zw_unfiltered ? xe2::SamplingParams{}
+                                                       : xe2::structured_draft_sampling(sp, io.structured);
     const int top_k_df = dflash2.cfg_.selector_top_k;
     xe2::Sampler sampler(sp, prompt);
 
@@ -2267,6 +2485,9 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, sp.top_k, tk_val.data(), tk_idx.data());
                 first_tok = sampler.sample_from_topk(tk_val.data(), tk_idx.data(), sp.top_k, sp);
+            } else if (zw_unfiltered) {
+                first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                       xe2::zero_wait_first_token_pos(n_prompt));
             } else {
                 first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
@@ -2339,13 +2560,17 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
             auto tv0 = std::chrono::steady_clock::now();
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, false);
+                                 (do_sample && !use_gpu_topk && !zw_unfiltered) ? logits_host.data() : nullptr, false);
             auto tv1 = std::chrono::steady_clock::now();
             verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
             if (do_sample) {
                 if (use_gpu_topk) {
                     engine.read_topk_logits(1, sp.top_k, tk_val.data(), tk_idx.data());
                     next_tok = sampler.sample_from_topk(tk_val.data(), tk_idx.data(), sp.top_k, sp);
+                } else if (zw_unfiltered) {
+                    next_tok = xe2::engine_zero_wait_sample_last_row(
+                        engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                        xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
                 } else {
                     next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                 }
@@ -2367,14 +2592,14 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         const uint64_t rec0 = adaptive ? graph_records(engine) : 0;
         auto td0 = std::chrono::steady_clock::now();
         dflash2.propose(cur_tok, pos, k_cap, draft_sp, sampler, draft_toks,
-                        do_sample ? q_ids.data() : nullptr,
-                        do_sample ? q_probs.data() : nullptr,
+                        (do_sample && !zw_unfiltered) ? q_ids.data() : nullptr,
+                        (do_sample && !zw_unfiltered) ? q_probs.data() : nullptr,
                         adaptive ? conf : nullptr);
         auto td1 = std::chrono::steady_clock::now();
         const double ms_d = std::chrono::duration<double, std::milli>(td1 - td0).count();
         draft_ms += ms_d;
 
-        const int k = adaptive ? policy.choose(std::span<const float>(conf), k_cap, cost) : k_cap;
+        const int k = adaptive ? policy.choose(conf, k_cap, cost) : k_cap;
         const int m_ver = 1 + k;
 
         verify_toks[0] = cur_tok;
@@ -2386,7 +2611,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
 
         auto tv0 = std::chrono::steady_clock::now();
         engine.forward_batch(verify_toks, verify_pos, m_ver, next_toks, true,
-                             (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, true);
+                             (do_sample && !use_gpu_topk && !zw_unfiltered) ? logits_host.data() : nullptr, true);
 
         int n_acc = 0;
         int bonus = 0;
@@ -2399,6 +2624,15 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         } else if (!do_sample) {
             const auto vr = xe2::core::xe_verify_greedy_rows(next_toks, draft_toks, k);
             n_acc = vr.accepted; bonus = vr.bonus;
+        } else if (zw_unfiltered) {
+            auto ts0 = std::chrono::steady_clock::now();
+            int zw_toks[xe2::kQ3MaxVerifyRows];
+            xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), m_ver, vocab_size, sp.temperature,
+                                              zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                              zw_toks, &zw_stats);
+            const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks, draft_toks, k);
+            n_acc = vr.accepted; bonus = vr.bonus;
+            sample_ms += xe2::core::xe_ms_since(ts0);
         } else {
             auto ts0 = std::chrono::steady_clock::now();
             xe2::core::XeSpecVerifyResult vr;
@@ -2663,6 +2897,451 @@ static int run_hy41_session(xe2::Hy41Pipeline& engine,
                          (unsigned long long)engine.moe_ram_hits(),
                          (unsigned long long)engine.moe_nvme_reads());
         }
+    }
+    return 0;
+}
+
+static std::vector<xe2::MiniCPMO55MediaRowSpan> align_minicpmo55_vision_spans(
+    int img_start_id, int unk_id, int img_end_id,
+    const std::vector<int>& prompt,
+    const std::vector<xe2::MiniCPMO55EncodedImage>& encoded) {
+    std::vector<xe2::MiniCPMO55MediaRowSpan> spans;
+    if (encoded.empty()) return spans;
+    if (img_start_id < 0 || unk_id < 0 || img_end_id < 0) {
+        throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 tokenizer missing <image>/<unk>/</image> token IDs");
+    }
+    spans.reserve(encoded.size());
+    size_t pos = 0;
+    for (size_t idx = 0; idx < encoded.size(); ++idx) {
+        const auto& enc = encoded[idx];
+        while (pos < prompt.size() && prompt[pos] != img_start_id) ++pos;
+        if (pos >= prompt.size()) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision alignment found fewer <image> blocks than images");
+        }
+        const size_t start = pos + 1;
+        size_t end = start;
+        while (end < prompt.size() && prompt[end] == unk_id) ++end;
+        const int run_len = (int)(end - start);
+        if (run_len != enc.num_tokens || end >= prompt.size() || prompt[end] != img_end_id) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision placeholder mismatch (got " +
+                                     std::to_string(run_len) + " <unk> tokens, expected " +
+                                     std::to_string(enc.num_tokens) + ")");
+        }
+        xe2::MiniCPMO55MediaRowSpan span;
+        span.start_index = (int)start;
+        span.embeds_bf16 = enc.embeds_bf16.data();
+        span.num_tokens = enc.num_tokens;
+        span.grid_h = enc.grid_h;
+        span.grid_w = enc.grid_w;
+        spans.push_back(span);
+        pos = end + 1;
+    }
+    return spans;
+}
+
+struct MiniCPMO55ImageSig {
+    int start_index = 0; // first <unk> token index (immediately after <image>)
+    int end_index = 0;   // </image> token index
+    int num_tokens = 0;  // count of <unk> tokens
+    uint64_t hash = 0;   // 64-bit FNV-1a hash of raw image bytes
+};
+
+static uint64_t mcpo_fnv1a_bytes(const uint8_t* data, size_t n) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::vector<MiniCPMO55ImageSig> locate_minicpmo55_image_sigs(
+    int img_start_id, int unk_id, int img_end_id,
+    const std::vector<int>& prompt,
+    const std::vector<RequestImage>& images) {
+    std::vector<MiniCPMO55ImageSig> sigs;
+    if (images.empty()) return sigs;
+    if (img_start_id < 0 || unk_id < 0 || img_end_id < 0) {
+        throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 tokenizer missing <image>/<unk>/</image> token IDs");
+    }
+    sigs.reserve(images.size());
+    size_t pos = 0;
+    for (size_t idx = 0; idx < images.size(); ++idx) {
+        while (pos < prompt.size() && prompt[pos] != img_start_id) ++pos;
+        if (pos >= prompt.size()) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision alignment found fewer <image> blocks than images");
+        }
+        const size_t start = pos + 1;
+        size_t end = start;
+        while (end < prompt.size() && prompt[end] == unk_id) ++end;
+        if (end >= prompt.size() || prompt[end] != img_end_id) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision placeholder block missing </image>");
+        }
+        MiniCPMO55ImageSig sig;
+        sig.start_index = (int)start;
+        sig.end_index = (int)end;
+        sig.num_tokens = (int)(end - start);
+        sig.hash = mcpo_fnv1a_bytes(images[idx].bytes.data(), images[idx].bytes.size());
+        sigs.push_back(sig);
+        pos = end + 1;
+    }
+    return sigs;
+}
+
+class MiniCPMO55PrefixCache {
+public:
+    MiniCPMO55PrefixCache(bool enabled, uint64_t max_bytes, int im_end_id)
+        : enabled_(enabled), max_bytes_(max_bytes), im_end_id_(im_end_id) {}
+
+    bool enabled() const noexcept { return enabled_; }
+    int im_end_id() const noexcept { return im_end_id_; }
+
+    void clear_live() noexcept {
+        live_tokens_.clear();
+        live_imgs_.clear();
+    }
+
+    static bool imgs_match_prefix(const std::vector<MiniCPMO55ImageSig>& cached,
+                                  const std::vector<MiniCPMO55ImageSig>& cur,
+                                  int prefix_len) noexcept {
+        std::vector<MiniCPMO55ImageSig> a, b;
+        for (const auto& s : cached) {
+            if (s.end_index < prefix_len) a.push_back(s);
+        }
+        for (const auto& s : cur) {
+            const int grp_start = std::max(0, s.start_index - 1);
+            if (grp_start < prefix_len && s.end_index >= prefix_len) return false; // straddles boundary
+            if (s.end_index < prefix_len) b.push_back(s);
+        }
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].start_index != b[i].start_index || a[i].end_index != b[i].end_index ||
+                a[i].num_tokens != b[i].num_tokens || a[i].hash != b[i].hash) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool tokens_match_prefix(const std::vector<int>& prefix, const std::vector<int>& prompt) noexcept {
+        if (prefix.empty() || prefix.size() >= prompt.size()) return false;
+        return std::equal(prefix.begin(), prefix.end(), prompt.begin());
+    }
+
+    int peek_match_len(const std::vector<int>& prompt,
+                       const std::vector<MiniCPMO55ImageSig>& cur_imgs) const noexcept {
+        if (!enabled_) return 0;
+        if (tokens_match_prefix(live_tokens_, prompt) &&
+            imgs_match_prefix(live_imgs_, cur_imgs, (int)live_tokens_.size())) {
+            return (int)live_tokens_.size();
+        }
+        int best = 0;
+        for (const auto& e : entries_) {
+            if ((int)e.tokens.size() > best && tokens_match_prefix(e.tokens, prompt) &&
+                imgs_match_prefix(e.imgs, cur_imgs, (int)e.tokens.size())) {
+                best = (int)e.tokens.size();
+            }
+        }
+        return best;
+    }
+
+    int restore_or_reset(xe2::MiniCPMO55Engine& engine,
+                         const std::vector<int>& prompt,
+                         const std::vector<MiniCPMO55ImageSig>& cur_imgs,
+                         bool& is_live_out) {
+        is_live_out = false;
+        if (!enabled_) {
+            engine.reset_state();
+            clear_live();
+            return 0;
+        }
+        if (tokens_match_prefix(live_tokens_, prompt) &&
+            imgs_match_prefix(live_imgs_, cur_imgs, (int)live_tokens_.size())) {
+            is_live_out = true;
+            return (int)live_tokens_.size();
+        }
+        size_t best_idx = entries_.size();
+        size_t best_len = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            if (e.tokens.size() > best_len && tokens_match_prefix(e.tokens, prompt) &&
+                imgs_match_prefix(e.imgs, cur_imgs, (int)e.tokens.size())) {
+                best_len = e.tokens.size();
+                best_idx = i;
+            }
+        }
+        if (best_idx < entries_.size()) {
+            auto& e = entries_[best_idx];
+            engine.restore_kv_snapshot(e.snap);
+            e.last_use = ++clock_;
+            live_tokens_ = e.tokens;
+            live_imgs_ = e.imgs;
+            return (int)e.tokens.size();
+        }
+        engine.reset_state();
+        clear_live();
+        return 0;
+    }
+
+    void append_live_segment(const int* toks, size_t n,
+                             const std::vector<MiniCPMO55ImageSig>& all_imgs,
+                             int seg_start, int seg_end) {
+        if (!enabled_) return;
+        live_tokens_.insert(live_tokens_.end(), toks, toks + n);
+        for (const auto& s : all_imgs) {
+            if (s.start_index >= seg_start && s.end_index < seg_end) {
+                live_imgs_.push_back(s);
+            }
+        }
+    }
+
+    void append_live_token(int tid) {
+        if (!enabled_) return;
+        live_tokens_.push_back(tid);
+    }
+
+    void store_checkpoint(xe2::MiniCPMO55Engine& engine) {
+        if (!enabled_ || max_bytes_ == 0 || live_tokens_.size() < 32) return;
+        for (auto& e : entries_) {
+            if (e.tokens == live_tokens_ &&
+                imgs_match_prefix(e.imgs, live_imgs_, (int)live_tokens_.size()) &&
+                e.imgs.size() == live_imgs_.size()) {
+                e.last_use = ++clock_;
+                return;
+            }
+        }
+        const uint64_t est_bytes = engine.estimated_kv_snapshot_bytes();
+        if (est_bytes == 0 || est_bytes > max_bytes_) return;
+        xe2::MiniCPMO55KvSnapshot snap = engine.capture_kv_snapshot();
+        uint64_t bytes = 0;
+        for (const auto& v : snap.k_caches)   bytes += v.size() * sizeof(uint16_t);
+        for (const auto& v : snap.v_caches)   bytes += v.size() * sizeof(uint16_t);
+        for (const auto& v : snap.conv_rings) bytes += v.size() * sizeof(uint16_t);
+        for (const auto& v : snap.s_states)   bytes += v.size() * sizeof(float);
+        if (bytes == 0 || bytes > max_bytes_) return;
+
+        while (used_bytes_ + bytes > max_bytes_ && !entries_.empty()) {
+            size_t victim = 0;
+            for (size_t i = 1; i < entries_.size(); ++i) {
+                if (entries_[i].last_use < entries_[victim].last_use) victim = i;
+            }
+            used_bytes_ -= entries_[victim].bytes;
+            entries_.erase(entries_.begin() + (ptrdiff_t)victim);
+        }
+        Entry e;
+        e.tokens = live_tokens_;
+        e.imgs = live_imgs_;
+        e.snap = std::move(snap);
+        e.bytes = bytes;
+        e.last_use = ++clock_;
+        used_bytes_ += bytes;
+        entries_.push_back(std::move(e));
+    }
+
+private:
+    struct Entry {
+        std::vector<int> tokens;
+        std::vector<MiniCPMO55ImageSig> imgs;
+        xe2::MiniCPMO55KvSnapshot snap;
+        uint64_t bytes = 0;
+        uint64_t last_use = 0;
+    };
+
+    bool enabled_ = false;
+    uint64_t max_bytes_ = 0;
+    uint64_t used_bytes_ = 0;
+    uint64_t clock_ = 0;
+    int im_end_id_ = -1;
+    std::vector<int> live_tokens_;
+    std::vector<MiniCPMO55ImageSig> live_imgs_;
+    std::vector<Entry> entries_;
+};
+
+static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
+                                  const std::vector<int>& prompt,
+                                  const std::vector<xe2::MiniCPMO55MediaRowSpan>& media_spans,
+                                  int max_tokens,
+                                  bool stop_on_eos,
+                                  const std::set<int>& eos_ids,
+                                  const xe2::SamplingParams& sp,
+                                  const std::string& dump_logits_path,
+                                  const SessionIO& io_in = {},
+                                  MiniCPMO55PrefixCache* prefix_cache = nullptr,
+                                  const std::vector<MiniCPMO55ImageSig>* img_sigs = nullptr) {
+    if (prompt.empty() || (int)prompt.size() >= engine.max_seq()) {
+        throw std::runtime_error("minicpmo: prompt must be 1.." + std::to_string(engine.max_seq() - 1) + " tokens");
+    }
+    SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
+    auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
+    const int vocab_size = engine.config().vocab_size;
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool gpu_tk = sp.uses_gpu_topk() && !io.structured && !sp.reports_logprobs();
+    const bool gpu_nucleus = !gpu_tk && !io.structured && !sp.reports_logprobs() &&
+                             xe2::Sampler::nucleus_from_topk_ok(sp);
+    xe2::Sampler sampler(sp, prompt);
+    std::vector<float> logits_host;
+
+    struct LiveGuard {
+        MiniCPMO55PrefixCache* pc = nullptr;
+        bool ok = false;
+        ~LiveGuard() { if (pc && !ok) pc->clear_live(); }
+    } live_guard{prefix_cache, false};
+
+    auto select_next = [&](int argmax_tok, bool is_prefill_step) -> int {
+        if (!dump_logits_path.empty() && is_prefill_step) {
+            engine.read_logits(logits_host);
+            std::ofstream lf(dump_logits_path, std::ios::binary);
+            lf.write(reinterpret_cast<const char*>(logits_host.data()),
+                     (std::streamsize)(logits_host.size() * sizeof(float)));
+        }
+        if (!do_sample) return argmax_tok;
+        if (gpu_tk) {
+            xe2::GpuTop64Mass top{};
+            engine.read_top64_and_mass(sp.temperature, top);
+            return sampler.sample_from_topk(top.val, top.idx, std::min(sp.top_k, 64), sp);
+        }
+        if (gpu_nucleus) {
+            xe2::GpuTop64Mass top{};
+            engine.read_top64_and_mass(sp.temperature, top);
+            int picked = argmax_tok;
+            if (sampler.sample_nucleus_from_topk(top, vocab_size, sp, picked)) return picked;
+        }
+        if (logits_host.empty() || !is_prefill_step || dump_logits_path.empty()) {
+            engine.read_logits(logits_host);
+        }
+        return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+    };
+
+    const std::vector<MiniCPMO55ImageSig> empty_sigs;
+    const auto& cur_sigs = img_sigs ? *img_sigs : empty_sigs;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    bool is_live_hit = false;
+    const int cached_tokens = (prefix_cache && prefix_cache->enabled())
+                                  ? prefix_cache->restore_or_reset(engine, prompt, cur_sigs, is_live_hit)
+                                  : (engine.reset_state(), 0);
+    (void)is_live_hit;
+
+    if (io.cache_read_tokens && cached_tokens > 0) {
+        io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
+    }
+    if (!report_prefill_progress(io, cached_tokens, (int)prompt.size(), t0, cached_tokens)) {
+        prefill_aborted(io, cached_tokens, (int)prompt.size(), t0, cached_tokens);
+        return 0;
+    }
+
+    // Build segment boundaries: capture host snapshots at the first and last <|im_end|>
+    // boundaries so multi-turn chats & shared system/tools prompts hit the cache even when
+    // trailing <think>...</think> tags change between turns.
+    std::vector<int> seg_ends;
+    if (prefix_cache && prefix_cache->enabled() && prefix_cache->im_end_id() >= 0) {
+        const int im_end = prefix_cache->im_end_id();
+        auto inside_media = [&](int split_pos) {
+            for (const auto& sp_m : media_spans) {
+                const int grp_s = std::max(0, sp_m.start_index - 1);
+                const int grp_e = sp_m.start_index + sp_m.num_tokens + 1;
+                if (split_pos > grp_s && split_pos < grp_e) return true;
+            }
+            for (const auto& sig : cur_sigs) {
+                const int grp_s = std::max(0, sig.start_index - 1);
+                const int grp_e = sig.end_index + 1;
+                if (split_pos > grp_s && split_pos < grp_e) return true;
+            }
+            return false;
+        };
+        int first_split = -1;
+        int last_split = -1;
+        for (int idx = std::max(31, cached_tokens); idx + 1 < (int)prompt.size(); ++idx) {
+            if (prompt[(size_t)idx] == im_end) {
+                const int s = idx + 1;
+                if (!inside_media(s)) {
+                    if (first_split < 0) first_split = s;
+                    last_split = s;
+                }
+            }
+        }
+        if (first_split > cached_tokens) seg_ends.push_back(first_split);
+        if (last_split > cached_tokens && last_split != first_split) seg_ends.push_back(last_split);
+    }
+    seg_ends.push_back((int)prompt.size());
+
+    int seg_start = cached_tokens;
+    int pre_argmax = 0;
+    for (int seg_end : seg_ends) {
+        if (prefill_aborted(io, seg_start, (int)prompt.size(), t0, cached_tokens)) {
+            return 0;
+        }
+        std::vector<int> delta(prompt.begin() + seg_start, prompt.begin() + seg_end);
+        std::vector<xe2::MiniCPMO55MediaRowSpan> seg_spans;
+        for (const auto& sp_m : media_spans) {
+            if (sp_m.start_index >= seg_start && sp_m.start_index < seg_end) {
+                auto shifted = sp_m;
+                shifted.start_index -= seg_start;
+                seg_spans.push_back(shifted);
+            }
+        }
+        int last_done_in_seg = 0;
+        auto on_chunk = [&](int done_in_seg, int /*seg_total*/) -> bool {
+            last_done_in_seg = done_in_seg;
+            return !io.should_abort() &&
+                   report_prefill_progress(io, seg_start + done_in_seg, (int)prompt.size(), t0, cached_tokens);
+        };
+        pre_argmax = seg_spans.empty()
+                         ? engine.prefill_tokens(delta, on_chunk)
+                         : engine.prefill_multimodal(delta, seg_spans, nullptr, on_chunk);
+        if (pre_argmax < 0) {
+            prefill_aborted(io, seg_start + last_done_in_seg, (int)prompt.size(), t0, cached_tokens);
+            return 0;
+        }
+        if (prefix_cache && prefix_cache->enabled()) {
+            prefix_cache->append_live_segment(delta.data(), delta.size(), cur_sigs, seg_start, seg_end);
+            if (seg_end < (int)prompt.size()) {
+                prefix_cache->store_checkpoint(engine);
+            }
+        }
+        seg_start = seg_end;
+        if (!report_prefill_progress(io, seg_start, (int)prompt.size(), t0, cached_tokens)) {
+            prefill_aborted(io, seg_start, (int)prompt.size(), t0, cached_tokens);
+            return 0;
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    int next_tok = select_next(pre_argmax, true);
+    int gen = 0;
+    bool hit_eos = false;
+    if (max_tokens > 0) {
+        if (io.should_abort()) {
+            hit_eos = true;
+        } else {
+            ++gen;
+            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
+        }
+    }
+    const auto td0 = std::chrono::steady_clock::now();
+    while (!hit_eos && gen < max_tokens && engine.kv_pos() < engine.max_seq()) {
+        if (io.should_abort()) { hit_eos = true; break; }
+        const int step_argmax = engine.step_token(next_tok);
+        if (prefix_cache && prefix_cache->enabled()) {
+            prefix_cache->append_live_token(next_tok);
+        }
+        next_tok = select_next(step_argmax, false);
+        ++gen;
+        emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
+    }
+    const auto td1 = std::chrono::steady_clock::now();
+    const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    live_guard.ok = true;
+
+    fill_stats(io, (int)prompt.size(), gen, prefill_ms, decode_ms, hit_eos, 0, 0, cached_tokens);
+    if (!io.stats && !io.quiet) {
+        const int pre_toks = (int)prompt.size() - cached_tokens;
+        std::fprintf(stderr, "\n[MiniCPM-o 5.5] prompt=%zu cached=%d prefill=%d (%.1f tok/s) gen=%d (%.2f tok/s) | kv_pos=%d canvas_pos=%d\n",
+                     prompt.size(), cached_tokens, pre_toks,
+                     prefill_ms > 0 ? pre_toks * 1000.0 / prefill_ms : 0.0,
+                     gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
+                     engine.kv_pos(), engine.canvas_pos());
     }
     return 0;
 }
@@ -3700,6 +4379,8 @@ public:
         int spec_rounds = 0;
         xe2::Qwen4DFlash2Drafter* dflash = nullptr;
         xe2::Qwen4AdaptiveK dflash_policy;
+        std::unique_ptr<xe2::SuffixDrafter> suffix;
+        xe2::SuffixCascade suffix_cascade{xe2::SuffixCascadeConfig{}};
         double priority_weight = 1.0;       // x_priority hint consumed only by opt-in DP swarm allocation
         double swarm_acceptance_ema = 0.5;  // opt-in exact row allocator telemetry
         bool prefilling = true;
@@ -3835,6 +4516,8 @@ public:
     std::atomic<uint64_t> swarm_dp_zero_capacity_{0};
     std::atomic<uint64_t> swarm_dp_invalid_telemetry_{0};
     bool swarm_dp_invalid_logged_ = false;
+    std::atomic<uint64_t> swarm_conf_invalid_telemetry_{0};
+    bool swarm_conf_invalid_logged_ = false;
     std::vector<xe2::Q4LiveSlotState> slot_live_;
     uint64_t slot_tick_ = 0;
     std::mutex mu_;
@@ -3900,6 +4583,7 @@ public:
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             adaptive_mtp_k_ = mtp_batch_k_ == 3 && xe2::env_flag_on("XE_MTP_ADAPTIVE_K");
         }
+        interleave_.adaptive_budget_enabled = xe2::env_flag_on("XE_ENABLE_ADAPTIVE_INTERLEAVE");
         if (stats) queue_stats_ = std::move(stats);
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
@@ -4202,7 +4886,10 @@ private:
         int row = 0;
         int k = 0;
         int k_prop = 0;
+        int k_df = 0;
         int selector_k = 0;
+        bool is_suffix = false;
+        std::array<int, xe2::kSwarmMaxDraftK> suffix_toks{};
         std::array<int, xe2::kSwarmMaxDraftK * 64> ids;
         std::array<float, xe2::kSwarmMaxDraftK * 64> probs;
     };
@@ -4211,44 +4898,48 @@ private:
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
                           std::vector<int>& free_slots) {
         const int input_slots = (int)indices.size();
-        if (input_slots < 1 || input_slots > xe2::kSwarmMaxSlots) return false;
-        static const bool force_swarm_m32 = [] {
-            const char* e = std::getenv("XE_DFLASH_SWARM_M32");
-            return e != nullptr && std::string(e) == "1";
-        }();
-        const bool exl3_exact16 = engine_.is_exl3() && input_slots >= 2 && !force_swarm_m32;
+        if (input_slots < 1 || input_slots > xe2::kMaxMultiSlotVerifyM) return false;
+        static const bool force_swarm_m32 = xe2::env_flag_on("XE_DFLASH_SWARM_M32");
+        static const bool disable_adaptive_m32 = !xe2::env_flag_on("XE_ENABLE_ADAPTIVE_SWARM_M32");
+        const auto budget_decision = xe2::resolve_swarm_verify_budget(xe2::SwarmVerifyBudgetPolicy{
+            engine_.is_exl3(),
+            engine_.max_decode_batch_,
+            input_slots,
+            swarm_row_alloc_dp_,
+            disable_adaptive_m32,
+            force_swarm_m32,
+        });
+        if (!budget_decision.allow_round) return false;
 
-        // EXL3 exact grouped verify is M <= 16.  Uniform mode keeps the legacy
-        // C > 8 fallback bit-for-bit.  The opt-in DP mode instead selects a
-        // priority/deficit-fair subset (8 lanes for a 16-row budget), leaving
-        // enough rows for foreground drafts while bypassed lanes age into later
-        // rounds rather than starving.
-        std::array<size_t, xe2::kSwarmMaxSlots> input_storage{};
+        // Default-ON adaptive M<=32 verify lifts EXL3 from 16 -> 32 rows (when engine_.max_decode_batch_ >= 32,
+        // failing closed to the engine's arena otherwise) so C=9..16 stay speculative instead of collapsing to
+        // plain decode. For C > participant_capacity (e.g. C=17..32 or 16-row arenas), select a priority/deficit-
+        // fair subset while bypassed lanes age into later rounds rather than starving.
+        std::array<size_t, xe2::kMaxMultiSlotVerifyM> input_storage{};
         std::array<size_t, xe2::kSwarmMaxSlots> participant_storage{};
-        size_t participant_count = (size_t)input_slots;
+        size_t participant_count = 0;
         for (int i = 0; i < input_slots; ++i) {
             input_storage[(size_t)i] = indices[(size_t)i];
-            participant_storage[(size_t)i] = indices[(size_t)i];
         }
-        if (exl3_exact16 && input_slots > 8) {
-            if (!swarm_row_alloc_dp_) return false;
-            const int effective_rows = std::min(engine_.max_decode_batch_, 16);
-            const int capacity = xe2::swarm_dp_participant_capacity(input_slots, effective_rows);
-            if (capacity < input_slots) {
-                std::array<xe2::SwarmParticipantCandidate, xe2::kSwarmMaxSlots> candidates{};
-                std::array<size_t, xe2::kSwarmMaxSlots> selected_lanes{};
-                for (int i = 0; i < input_slots; ++i) {
-                    const auto& j = *active[indices[(size_t)i]];
-                    candidates[(size_t)i] = xe2::SwarmParticipantCandidate{(size_t)i, j.slot_id, j.priority_weight};
-                }
-                participant_count = xe2::select_swarm_participants(
-                    std::span<const xe2::SwarmParticipantCandidate>(candidates.data(), (size_t)input_slots),
-                    swarm_lane_lag_, (size_t)capacity,
-                    std::span<size_t>(selected_lanes.data(), selected_lanes.size()));
-                if (participant_count == 0) return false;
-                for (size_t i = 0; i < participant_count; ++i) {
-                    participant_storage[i] = input_storage[selected_lanes[i]];
-                }
+        if (budget_decision.need_participant_selection) {
+            std::array<xe2::SwarmParticipantCandidate, xe2::kMaxMultiSlotVerifyM> candidates{};
+            std::array<size_t, xe2::kSwarmMaxSlots> selected_lanes{};
+            for (int i = 0; i < input_slots; ++i) {
+                const auto& j = *active[indices[(size_t)i]];
+                candidates[(size_t)i] = xe2::SwarmParticipantCandidate{(size_t)i, j.slot_id, j.priority_weight};
+            }
+            participant_count = xe2::select_swarm_participants(
+                std::span<const xe2::SwarmParticipantCandidate>(candidates.data(), (size_t)input_slots),
+                swarm_lane_lag_, (size_t)budget_decision.participant_capacity,
+                std::span<size_t>(selected_lanes.data(), selected_lanes.size()));
+            if (participant_count == 0) return false;
+            for (size_t i = 0; i < participant_count; ++i) {
+                participant_storage[i] = input_storage[selected_lanes[i]];
+            }
+        } else {
+            participant_count = (size_t)input_slots;
+            for (size_t i = 0; i < participant_count; ++i) {
+                participant_storage[i] = input_storage[i];
             }
         }
         const std::span<const size_t> round_indices(participant_storage.data(), participant_count);
@@ -4270,7 +4961,7 @@ private:
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
 
-        // Row budget: anchor per selected slot + k_i drafts, sum(1 + k_i) <= min(max_decode_batch_, 32).
+        // Row budget: anchor per selected slot + k_i drafts, sum(1 + k_i) <= min(max_decode_batch_, max_verify_rows).
         std::array<int8_t, max_lanes> k_want;
         k_want.fill(-1);
         for (int i = 0; i < slots; ++i) {
@@ -4283,16 +4974,13 @@ private:
             k_want[i] = (int8_t)std::max(0, k);
         }
         xe2::SwarmCaps swarm_caps{};
-        if (exl3_exact16) {
-            // Keep EXL3 multi-slot speculative verify within one exact grouped M <= 16 pass (avoids 2x slice reads).
-            swarm_caps.max_verify_rows = 16;
-        }
-        // --swarm-row-alloc dp (or the XE_SWARM_ROW_ALLOC_DP environment
-        // default) is the explicit experimental opt-in for the exact finite-DP
-        // row allocator.  The default tuning is uniform weight 1.0 plus per-job
-        // acceptance telemetry; the uniform mode keeps the legacy planner unchanged.
+        swarm_caps.max_verify_rows = budget_decision.max_verify_rows;
+        // --swarm-row-alloc dp (or XE_SWARM_ROW_ALLOC_DP) selects the exact finite-DP allocator;
+        // otherwise default-ON adaptive M<=32 enables confidence-weighted unequal-row allocation
+        // (`use_conf_rows`) when XE_ENABLE_ADAPTIVE_SWARM_M32=1 is set; default keeps the legacy uniform planner.
         xe2::SwarmRoundTuning swarm_tuning;
         swarm_tuning.use_finite_dp = swarm_row_alloc_dp_;
+        swarm_tuning.use_conf_rows = budget_decision.use_conf_rows;
         for (int i = 0; i < slots; ++i) {
             const auto& j = *active[round_indices[(size_t)i]];
             swarm_tuning.priority_weight[(size_t)i] = j.priority_weight;
@@ -4301,10 +4989,7 @@ private:
         const auto plan = xe2::plan_swarm_round(swarm_caps, engine_.max_decode_batch_,
                                                 (uint16_t)((1u << slots) - 1u), k_want, swarm_state_,
                                                 &swarm_tuning);
-        static const bool swarm_trace = [] {
-            const char* e = std::getenv("XE_SWARM_TRACE");
-            return e != nullptr && std::string(e) == "1";
-        }();
+        static const bool swarm_trace = xe2::env_flag_on("XE_SWARM_TRACE");
         if (swarm_row_alloc_dp_) {
             if (plan.status == xe2::PlanStatus::Ok && plan.rows > 0) {
                 swarm_dp_rounds_active_.fetch_add(1, std::memory_order_relaxed);
@@ -4339,16 +5024,23 @@ private:
                              (unsigned long long)swarm_dp_rounds_active_.load(std::memory_order_relaxed),
                              weights.c_str(), ks.c_str());
             }
+        } else if (swarm_tuning.use_conf_rows && plan.status == xe2::PlanStatus::InvalidTelemetry) {
+            const uint64_t n = swarm_conf_invalid_telemetry_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (!swarm_conf_invalid_logged_) {
+                swarm_conf_invalid_logged_ = true;
+                std::fprintf(stderr,
+                             "[swarm-conf] invalid telemetry: planner failed closed to plain decode (count=%llu); further occurrences are counted silently\n",
+                             (unsigned long long)n);
+            }
         }
         if (plan.rows == 0) return false;
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
-        // Phase 1: pack active drafting slots into <= 16-row batched propose chunks (XE_DFLASH_BATCH_PROPOSE=1)
-        // so shared drafter weights + lm_head are read once per chunk instead of C times; fall back to serial
-        // propose_submit when C == 1, ineligible, or XE_DFLASH_BATCH_PROPOSE=0.
-        bool any_propose_ran = false;
-        bool any_async_propose = false;
+        // Phase 1: check zero-GPU-cost suffix/prompt lookup first; pack remaining active drafting slots into
+        // <= 16-row batched propose chunks (XE_DFLASH_BATCH_PROPOSE=1) so shared drafter weights + lm_head are
+        // read once per chunk instead of C times; fall back to serial propose_submit when C == 1 or ineligible.
+        xe2::Q4DFlashStageBankTracker stage_banks{};
         std::array<int, max_lanes> prop_k{};
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[round_indices[i]];
@@ -4356,6 +5048,20 @@ private:
             if (auto* df = j.dflash) {
                 const int k = plan.k_plan[i];
                 if (k > 0) {
+                    if (j.suffix != nullptr && !j.req.structured) {
+                        if (const int sb = j.suffix_cascade.budget(k, k); sb > 0) {
+                            const auto sm = j.suffix->match_tail(nullptr, 0, sb, j.suffix_cascade.config().min_match_n);
+                            if (j.suffix_cascade.take(sm)) {
+                                const int take = xe2::cap_suffix_draft_len(sm, k);
+                                if (take > 0) {
+                                    draft.is_suffix = true;
+                                    draft.k = take;
+                                    for (int d = 0; d < take; ++d) draft.suffix_toks[(size_t)d] = sm.tokens[(size_t)d];
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     draft.k_prop = k;
                     draft.selector_k = df->cfg().selector_top_k;
                     prop_k[i] = k;
@@ -4372,31 +5078,32 @@ private:
                 auto& j = *active[round_indices[(size_t)idx]];
                 bslots[(size_t)s] = xe2::Q4DFlash2BatchSlot{j.dflash, j.cur_tok, j.cur_pos, ch.k[(size_t)s], nullptr};
             }
-            bool chunk_async = false;
             if (batch_leader != nullptr && batch_leader->can_batch_propose(bslots.data(), ch.n_slots)) {
-                any_propose_ran = true;
-                chunk_async = batch_leader->propose_batch_slots(bslots.data(), ch.n_slots);
+                if (stage_banks.need_wrap_sync(xe2::Qwen4DFlash2Drafter::kBatchStageBanks)) {
+                    // Wrap-around sync strictly before bank 0 is reused when > kBatchStageBanks (8)
+                    // async batched chunks are queued (C=16, K=7 packs 8 chunks => zero wrap syncs).
+                    engine_.sync_replay_queue();
+                    stage_banks.on_wrap_synced();
+                }
+                const int bank = stage_banks.next_bank();
+                const bool chunk_async = batch_leader->propose_batch_slots(bslots.data(), ch.n_slots, bank);
+                stage_banks.on_batched_submit(chunk_async);
             } else {
+                bool chunk_async = false;
                 for (int s = 0; s < ch.n_slots; ++s) {
-                    any_propose_ran = true;
                     if (bslots[(size_t)s].drafter->propose_submit(bslots[(size_t)s].anchor_tok,
                                                                   bslots[(size_t)s].anchor_pos,
                                                                   bslots[(size_t)s].k)) {
                         chunk_async = true;
                     }
                 }
-            }
-            if (chunk_async) any_async_propose = true;
-            if (ci + 1 < batch_chunks.size() && any_async_propose) {
-                // Multiple chunks (>16 rows, e.g. C=9..16 Swarm) reuse batch_leader's staging buffer.
-                engine_.sync_replay_queue();
-                any_async_propose = false;
+                stage_banks.on_serial_submit(chunk_async);
             }
         }
-        if (any_async_propose) {
+        if (stage_banks.any_async_propose) {
             // Completing all submitted propose graphs also completes any deferred commit/ingest ahead of them.
             engine_.sync_replay_queue();
-        } else if (!any_propose_ran) {
+        } else if (!stage_banks.any_propose_ran) {
             // No propose ran on the replay queue: drain any deferred commit/ingest before target verify.
             engine_.drain_deferred();
         }
@@ -4439,11 +5146,14 @@ private:
                 auto& draft = drafts[i];
                 draft.row = rows;
                 tokens[rows] = j.cur_tok;
-                if (draft.k_prop > 0) {
+                if (draft.is_suffix) {
+                    std::memcpy(tokens.data() + rows + 1, draft.suffix_toks.data(), (size_t)draft.k * sizeof(int));
+                } else if (draft.k_prop > 0) {
                     auto* df = j.dflash;
                     df->note_propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()));
-                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(std::span<const float>(confs[(size_t)i]), draft.k_prop, df->verify_cost())
+                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(confs[(size_t)i].data(), draft.k_prop, df->verify_cost())
                                                : draft.k_prop;
+                    draft.k_df = draft.k;
                     std::memcpy(tokens.data() + rows + 1, draft_toks[(size_t)i].data(), (size_t)draft.k * sizeof(int));
                 }
                 for (int d = 0; d <= draft.k; ++d) {
@@ -4460,14 +5170,45 @@ private:
                 auto& draft = drafts[i];
                 draft.row = rows;
                 tokens[rows] = j.cur_tok;
-                if (draft.k_prop > 0) {
+                if (draft.is_suffix) {
+                    std::memcpy(tokens.data() + rows + 1, draft.suffix_toks.data(), (size_t)draft.k * sizeof(int));
+                } else if (draft.k_prop > 0) {
                     auto* df = j.dflash;
                     std::array<float, max_draft_k> confidence{};
+                    int chosen_k = draft.k_prop;
                     df->propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()),
                                        j.sampler, tokens.data() + rows + 1,
-                                       draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
-                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(std::span<const float>(confidence), draft.k_prop, df->verify_cost())
-                                               : draft.k_prop;
+                                       draft.ids.data(), draft.probs.data(),
+                                       df->adaptive_k() ? confidence.data() : nullptr,
+                                       /*record_finish=*/true,
+                                       df->adaptive_k() ? &j.dflash_policy : nullptr,
+                                       df->adaptive_k() ? &chosen_k : nullptr);
+                    draft.k = chosen_k;
+                    draft.k_df = chosen_k;
+                    if (slots == 1 && j.suffix != nullptr && !j.req.structured &&
+                        draft.k == draft.k_prop && draft.k_prop == df->max_draft()) {
+                        const int k_ext_cap = std::min({
+                            engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, xe2::Qwen4AdaptiveK::kMaxK),
+                            engine_.max_decode_batch_ - 1,
+                            xe2::Qwen4Engine::kMaxSingleVerifyM - 1,
+                            xe2::Qwen4AdaptiveK::kMaxK,
+                            max_rows - 1,
+                            j.req.max_tokens - j.completion_tokens - 1,
+                            engine_.max_seq_ - j.cur_pos - 2});
+                        if (draft.k < k_ext_cap) {
+                            const int s_budget = std::min(xe2::kSuffixExtDefault, k_ext_cap - draft.k);
+                            auto sm = j.suffix->match_tail(tokens.data() + rows + 1, draft.k, s_budget, /*min_match_n=*/3);
+                            if (sm.num_draft > 0) {
+                                const int s_take = df->adaptive_k()
+                                    ? j.dflash_policy.choose_suffix_ext(confidence.data(), draft.k, sm.num_draft, sm.match_len, df->verify_cost())
+                                    : sm.num_draft;
+                                for (int e = 0; e < s_take; ++e) {
+                                    tokens[rows + 1 + draft.k + e] = sm.tokens[(size_t)e];
+                                }
+                                draft.k += s_take;
+                            }
+                        }
+                    }
                 }
                 for (int d = 0; d <= draft.k; ++d) {
                     slot_ids[rows + d] = j.slot_id;
@@ -4496,6 +5237,9 @@ private:
         const bool shared_verify = (slots >= 2 && active_drafting >= 2);
         std::array<bool, max_lanes> finished{};
         std::array<std::exception_ptr, max_lanes> errors{};
+        std::array<int, max_lanes> accepted_arr{};
+        std::array<int, max_lanes> bonus_arr{};
+        std::array<int, max_lanes> n_commit_arr{};
         std::array<xe2::Qwen4Engine::CommitSlot, max_lanes> pending_commits{};
         int n_pending_commits = 0;
         bool commit_defer = true;
@@ -4525,6 +5269,15 @@ private:
                         if (!sp.needs_cpu_selection()) {
                             bonus = next[row];
                             match = bonus == candidate;
+                        } else if (draft.is_suffix || accepted >= draft.k_df) {
+                            if (j.full_vocab) {
+                                match = j.sampler.verify_draft_token(logits + (size_t)row * vocab, vocab,
+                                                                     candidate, sp, bonus);
+                            } else {
+                                match = j.sampler.verify_draft_token_topk(topk_vals.data() + (size_t)row * 64,
+                                                                          topk_ids.data() + (size_t)row * 64, 64,
+                                                                          candidate, sp, bonus);
+                            }
                         } else if (j.full_vocab) {
                             match = j.sampler.verify_draft_token_dist(logits + (size_t)row * vocab,
                                 vocab, candidate, draft.ids.data() + q, draft.probs.data() + q, draft.selector_k, sp, bonus);
@@ -4568,6 +5321,9 @@ private:
             if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
             auto& live = slot_live_[j.slot_id];
             const int n_commit = 1 + accepted;
+            accepted_arr[(size_t)i] = accepted;
+            bonus_arr[(size_t)i] = bonus;
+            n_commit_arr[(size_t)i] = n_commit;
             const bool defer = j.dflash && j.dflash->async_commit();
             pending_commits[(size_t)n_pending_commits++] = xe2::Qwen4Engine::CommitSlot{
                 j.slot_id, tokens.data() + draft.row, j.cur_pos, n_commit, draft.row};
@@ -4577,12 +5333,25 @@ private:
                     j.dflash, j.cur_pos, n_commit, draft.row, j.slot_id};
                 ingest_defer = ingest_defer && defer;
                 j.dflash->commit_xedraft_history(j.cur_pos, tokens.data() + draft.row, n_commit);
-                j.dflash_policy.observe(draft.k, raw_accepted);
+                if (draft.is_suffix) {
+                    j.suffix_cascade.observe_bypass(draft.k, raw_accepted);
+                } else {
+                    j.suffix_cascade.observe_gpu_step();
+                    j.dflash_policy.observe(draft.k, raw_accepted);
+                }
                 if (draft.k > 0) {
                     const double beta = swarm_tuning.allocator_config.ema_beta;
                     const double sample = (double)raw_accepted / (double)draft.k;
                     j.swarm_acceptance_ema = beta * j.swarm_acceptance_ema + (1.0 - beta) * sample;
+                } else if (budget_decision.use_conf_rows) {
+                    // Gently decay parked anchor-only lanes toward a neutral probe prior so they
+                    // re-enter speculation when their output transitions into an easier span.
+                    j.swarm_acceptance_ema = 0.90 * j.swarm_acceptance_ema + 0.10 * 0.35;
                 }
+            }
+            if (j.suffix != nullptr) {
+                if (accepted > 0) j.suffix->ingest(tokens.data() + draft.row + 1, (size_t)accepted);
+                j.suffix->ingest(&bonus, 1);
             }
             if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
                                                tokens.data() + draft.row + n_commit);
@@ -4592,24 +5361,8 @@ private:
             j.spec_accepted += accepted;
             j.spec_batched_steps += shared_verify;
             if (draft.k > 0) j.spec_rounds += 1;
-            for (int d = 0; d <= accepted; ++d) {
-                const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
-                j.record_generated_token();
-                const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
-                const bool keep = !eos && j.enqueue_token(token);
-                const bool length = j.completion_tokens >= j.req.max_tokens ||
-                                    (d == accepted && j.cur_pos >= engine_.max_seq_);
-                if (eos || !keep || length) {
-                    // A client may stop in the middle of a verified span. Never reuse its undelivered suffix.
-                    // Committed (fed) tokens are the emitted ones before index n_commit - 1; reuse is safe when
-                    // nothing past the final emitted token was fed.
-                    if (n_commit > d + 1 || (!keep && !eos)) live.invalidate();
-                    j.finish_reason = !j.guard_stop.empty() ? j.guard_stop : (!eos && length ? "length" : "stop");
-                    finished[i] = true;
-                    break;
-                }
-            }
         }
+        // Submit commit_verify + ingest_context BEFORE SSE enqueue_token so GPU work overlaps host token streaming.
         if (n_pending_commits > 0) {
             if (n_pending_commits >= 2) {
                 engine_.commit_verify_batch(pending_commits.data(), n_pending_commits, commit_defer);
@@ -4631,6 +5384,32 @@ private:
                 }
             }
         }
+        for (int i = 0; i < slots; ++i) {
+            if (finished[i]) continue;
+            auto& j = *active[round_indices[i]];
+            const auto& draft = drafts[i];
+            auto& live = slot_live_[j.slot_id];
+            const int accepted = accepted_arr[(size_t)i];
+            const int bonus = bonus_arr[(size_t)i];
+            const int n_commit = n_commit_arr[(size_t)i];
+            for (int d = 0; d <= accepted; ++d) {
+                const int token = d < accepted ? tokens[draft.row + d + 1] : bonus;
+                j.record_generated_token();
+                const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
+                const bool keep = !eos && j.enqueue_token(token);
+                const bool length = j.completion_tokens >= j.req.max_tokens ||
+                                    (d == accepted && j.cur_pos >= engine_.max_seq_);
+                if (eos || !keep || length) {
+                    // A client may stop in the middle of a verified span. Never reuse its undelivered suffix.
+                    // Committed (fed) tokens are the emitted ones before index n_commit - 1; reuse is safe when
+                    // nothing past the final emitted token was fed.
+                    if (n_commit > d + 1 || (!keep && !eos)) live.invalidate();
+                    j.finish_reason = !j.guard_stop.empty() ? j.guard_stop : (!eos && length ? "length" : "stop");
+                    finished[i] = true;
+                    break;
+                }
+            }
+        }
         const auto t_round1 = std::chrono::steady_clock::now();
         static const bool dflash_prof = [] {
             const char* e = std::getenv("XE_DFLASH_PROF");
@@ -4648,7 +5427,9 @@ private:
         }
         if (slots == 1 && drafts[0].k > 0 && active[round_indices[0]]->dflash && !finished[0]) {
             const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
-            const double fixed_ms = std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
+            const double fixed_ms = drafts[0].is_suffix
+                                        ? -1.0
+                                        : std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
             // A step that recorded a command list is not a timing sample.
             if (engine_.graph_records() == rec0) active[round_indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
         }
@@ -5109,6 +5890,7 @@ private:
         auto park_decoder = [&](std::shared_ptr<Job>& j) {
             j->mtp_ready = false;
             j->dflash = nullptr;
+            j->suffix.reset();
             j->mtp_last_toks.clear();
             j->mtp_last_pos.clear();
             try {
@@ -5601,10 +6383,12 @@ private:
                 int ch = 0;
                 bool is_last = false;
                 int out_tok = 0;
+                const bool has_dflash = (j->dflash != nullptr);
+                const bool is_vision = j->vision.context.active() || !j->vision.keys.empty();
                 if (prefill_layer_slice_ > 0) {
                     if (!active_slice_.in_flight()) {
-                        // Keep DFlash prefill chunking stable across C=1 and C=2.
-                        eff_chunk = has_decoding && !j->dflash ? std::min(prefill_chunk_, 512) : prefill_chunk_;
+                        // Keep DFlash full-chunk & vision 512-cap shapes stable; adapt text prefill chunking to T*.
+                        eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, has_dflash, is_vision);
                         ch = (j->tier2.system_len > 0)
                             ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                             : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
@@ -5631,9 +6415,13 @@ private:
                     const xe2::LayerSlicePlan plan = active_slice_.next_slice();
                     for (int k = 0; k < ch; ++k) pos_buf[k] = plan.token_begin + k;
                     const bool want_lm = plan.is_last_slice && is_last;
+                    const auto t_slice0 = std::chrono::steady_clock::now();
                     engine_.prefill_chunk_layer_slice(&j->req.prompt_ids[plan.token_begin], pos_buf.data(), ch,
                                                       plan.layer_begin, plan.layer_end,
                                                       want_lm ? &out_tok : nullptr, want_lm, nullptr, true);
+                    const double slice_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_slice0).count();
+                    interleave_.observe_prefill_ms(ch, slice_ms, has_decoding);
                     active_slice_.complete_slice(plan);
                     if (!plan.is_last_slice) {
                         // Yield to decoding slots after this layer slice (~3.5 ms/layer) for <= 15 ms p99 TBT.
@@ -5641,9 +6429,8 @@ private:
                     }
                     sliced_job_.reset();
                 } else {
-                    // Keep DFlash prefill chunking stable across C=1 and C=2. Changing QSA
-                    // prefill shapes when the other slot starts decoding can change vision logits.
-                    eff_chunk = has_decoding && !j->dflash ? std::min(prefill_chunk_, 512) : prefill_chunk_;
+                    // Keep DFlash full-chunk & vision 512-cap shapes stable; adapt text prefill chunking to T*.
+                    eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, has_dflash, is_vision);
                     ch = (j->tier2.system_len > 0)
                         ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                         : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
@@ -5708,8 +6495,13 @@ private:
                         }
                     }
                     if (!pp_pipelined) {
+                        set_qwen4_cert_sampling(engine_, j->req.sampling, j->req.structured.get());
+                        const auto t_pre0 = std::chrono::steady_clock::now();
                         engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                               is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                        const double pre_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_pre0).count();
+                        interleave_.observe_prefill_ms(ch, pre_ms, has_decoding);
                     }
                 }
                 if (auto* df = j->dflash) {
@@ -5760,6 +6552,22 @@ private:
                     j->cur_tok = first_tok;
                     j->cur_pos = n_prompt;
                     j->prefilling = false;
+                    if (j->dflash != nullptr && !j->req.structured && !j->req.sampling.reports_logprobs()) {
+                        static const bool sched_suffix_ext = xe2::suffix_ext_enabled();
+                        static const bool sched_no_suffix_first = xe2::env_bool("XE_DFLASH_NO_SUFFIX_FIRST");
+                        static const bool sched_suffix_lookup =
+                            sched_suffix_ext && !sched_no_suffix_first && xe2::suffix_lookup_enabled();
+                        static const xe2::SuffixCascadeConfig sched_suffix_cfg =
+                            xe2::suffix_cascade_config(0, false, sched_no_suffix_first, sched_suffix_lookup);
+                        if (sched_suffix_ext || sched_suffix_cfg.enabled) {
+                            const int suf_min_n = sched_suffix_cfg.enabled ? std::min(3, sched_suffix_cfg.min_match_n) : 3;
+                            j->suffix = std::make_unique<xe2::SuffixDrafter>(suf_min_n, 8);
+                            j->suffix_cascade = xe2::SuffixCascade(sched_suffix_cfg);
+                            const int idx_start = std::max(0, n_prompt - xe2::kSuffixLookupPromptCap);
+                            j->suffix->ingest(j->req.prompt_ids.data() + idx_start, (size_t)(n_prompt - idx_start));
+                            j->suffix->ingest(&first_tok, 1);
+                        }
+                    }
                     j->publish_progress(j->prefill_pos, (int64_t)std::llround(j->prefill_ms));
                     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                         if (!engine_.test_prefill_paths_.empty()) {
@@ -5860,6 +6668,14 @@ private:
                 cur_positions.push_back(active[i]->cur_pos);
             }
             interleave_.on_decode();
+            struct DecodeStepTimer {
+                xe2::Qwen4InterleavePolicy& policy;
+                std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+                ~DecodeStepTimer() {
+                    policy.observe_decode_ms(
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                }
+            } dec_step_timer{interleave_};
 
             int M = (int)dec_indices.size();
             // Agentic Turbo jump-forward (opt-in via XE_STRUCTURED_SPEC=1): batch-feed grammar-forced runs
@@ -5882,6 +6698,7 @@ private:
                             [&](const int* f_toks, const int* f_pos, int fm, float* out_last_logits) {
                                 engine_.drain_deferred();
                                 engine_.select_slot(j->slot_id);
+                                set_qwen4_cert_sampling(engine_, j->req.sampling, j->req.structured.get());
                                 if constexpr (!std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
                                     if (j->mtp_ready && !j->mtp_last_toks.empty()) {
                                         engine_.copy_slot_mtp_h(j->slot_id, (int)j->mtp_last_toks.size());
@@ -5988,6 +6805,7 @@ private:
                         engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
                                             (int)j->mtp_last_toks.size(), true, nullptr, false, false);
                     int next_tok = 0;
+                    set_qwen4_cert_sampling(engine_, j->req.sampling, j->req.structured.get());
                     engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false,
                                           /*compute_topk=*/do_sample && !j->full_vocab);
                     if (j->req.structured) {
@@ -6211,10 +7029,13 @@ private:
             }
             if (M == 1) {
                 // Single active user fallback (serial recorded-graph M=1 step)
+                const auto& jm = active[dec_indices[0]];
+                set_qwen4_cert_sampling(engine_, jm->req.sampling, jm->req.structured.get());
                 engine_.select_slot(slot_ids[0]);
                 engine_.forward_batch(&tok_ids[0], &cur_positions[0], 1, &next_toks[0], true, nullptr, false, need_topk);
             } else {
                 // Multi-user continuous batching: ALL weights shared across M concurrent users!
+                set_qwen4_cert_full_distribution(engine_, true);
                 engine_.forward_slots_batch(slot_ids.data(), tok_ids.data(), cur_positions.data(), M, next_toks.data(), need_topk);
             }
             if (need_topk) engine_.read_topk_logits(M, 64, topk_vals.data(), topk_idxs.data());
@@ -6369,6 +7190,7 @@ static int run_qwen4_session(EngineT& engine,
                              xe2::Eats64Dump* eats64 = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
+    set_qwen4_cert_sampling(engine, sp, io.structured);
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
                                                                  : std::span<const xe2::Qwen4ImageKey>{};
@@ -6449,6 +7271,18 @@ static int run_qwen4_session(EngineT& engine,
     xe2::host_profile_reset();
     auto t_pre0 = std::chrono::steady_clock::now();
     const int max_spec_k = std::min(15, std::max({mtp_k + (suffix_k > 0 ? suffix_k : 0), solospec_k, suffix_k, 1}));
+    // Unfiltered T>0 (top_k=0, top_p=1, min_p=0): position-keyed Coupled Gumbel-Max across first-token,
+    // serial decode, and all speculative verify/bonus paths (64 B D2H/row on device). XE_ZERO_WAIT_SAMPLER=0
+    // or XE_DISABLE_ZERO_WAIT_SAMPLER=1 restores the legacy draw across the entire session.
+    const bool zw_unfiltered = do_sample && !use_gpu_topk && !gpu_nucleus &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats{};
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(engine, 1 + max_spec_k);
+    }
     std::vector<float> logits_host;
     if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()) {
         logits_host.resize((size_t)(1 + max_spec_k) * vocab_size);
@@ -6523,6 +7357,9 @@ static int run_qwen4_session(EngineT& engine,
                     } else if (use_gpu_topk) {
                         engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                         first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                    } else if (zw_unfiltered) {
+                        first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                               xe2::zero_wait_first_token_pos(n_prompt));
                     } else {
                         first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                     }
@@ -6635,6 +7472,9 @@ static int run_qwen4_session(EngineT& engine,
                 } else if (use_gpu_topk) {
                     engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                     first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                } else if (zw_unfiltered) {
+                    first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                           xe2::zero_wait_first_token_pos(n_prompt));
                 } else {
                     first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                 }
@@ -6681,6 +7521,9 @@ static int run_qwen4_session(EngineT& engine,
         scfg.sampled_mode = do_sample;
         solospec.emplace(scfg);
         solospec->ingest_prompt(prompt.data(), n_prompt);
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            (void)engine.init_sam_tree_session(prompt.data(), n_prompt);
+        }
     }
     const bool sampled_suffix_off = xe2::env_flag_on("XE_NO_SAMPLED_SUFFIX");
     const bool allow_suffix = suffix_k > 0 && (!do_sample || !sampled_suffix_off) &&
@@ -6733,6 +7576,10 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<int> last_accepted_toks;
     std::vector<int> last_accepted_pos;
     xe2::SpecAdaptiveBackoff mtp_backoff;
+    // XE_MTP_DEPTH_GATE: stop drafting when the drafts made so far are no longer likely to be right together.
+    const bool depth_gate_on = use_mtp && !io.structured && xe2::env_flag_on("XE_MTP_DEPTH_GATE");
+    xe2::MtpDepthGate depth_gate;
+    const bool draft_topk = use_gpu_topk || (depth_gate_on && !do_sample);
 
     xe2::host_profile_reset();
     auto t_dec0 = std::chrono::steady_clock::now();
@@ -6797,6 +7644,65 @@ static int run_qwen4_session(EngineT& engine,
             const int k_solo_cap = std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, solospec_k),
                                              remaining - 1, engine.max_seq_ - pos - 2,
                                              engine.max_decode_batch_ - 1});
+            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                if (k_solo_cap > 0 && !io.thinking_budget && engine.sam_tree_active()) {
+                    int sam_acc_toks[xe2::kQ4SoloSpecMaxDraft]{};
+                    int sam_v_toks[xe2::kQ4SoloSpecMaxDraft + 1]{};
+                    int sam_drafted = 0, n_acc = 0, bonus = 0, n_commit = 0;
+                    bool logits_loaded = false;
+                    auto sample_row_fn = [&](int r, int m_ver) -> int {
+                        if (!logits_loaded) {
+                            if (use_gpu_topk) engine.read_topk_logits(m_ver, 64, topk_vals.data(), topk_idxs.data());
+                            else engine.read_all_logits(logits_host.data(), m_ver);
+                            logits_loaded = true;
+                        }
+                        if (use_gpu_topk) {
+                            return sampler.sample_from_topk(topk_vals.data() + (size_t)r * 64,
+                                                            topk_idxs.data() + (size_t)r * 64, 64, sp);
+                        }
+                        return sampler.sample_one(logits_host.data() + (size_t)r * vocab_size, vocab_size, sp);
+                    };
+                    if (engine.sam_tree_verify_step(cur_tok, pos, k_solo_cap, (int)gen.size(), max_tokens,
+                                                    stop_on_eos, eos_ids, do_sample, use_gpu_topk, sample_row_fn,
+                                                    sam_acc_toks, sam_v_toks, sam_drafted, n_acc, bonus, n_commit)) {
+                        if (n_commit > 0) {
+                            solospec->observe_token(cur_tok);
+                            for (int d = 0; d < n_acc; ++d) solospec->observe_token(sam_acc_toks[d]);
+                            if (live_state && live_state->valid) {
+                                for (int cc = 0; cc < n_commit; ++cc) live_state->tokens.push_back(sam_v_toks[cc]);
+                            }
+                        }
+                        decode_steps += 1;
+                        total_drafted += sam_drafted;
+                        spec_rounds += 1;
+                        total_accepted += n_acc;
+                        for (int d = 0; d < n_acc && (int)gen.size() < max_tokens; ++d) {
+                            const int tok = sam_acc_toks[d];
+                            gen.push_back(tok);
+                            gpu_filter_plan.push_generated(tok);
+                            const bool eos_tok = stop_on_eos && is_eos(tok);
+                            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos);
+                            if (hit_eos || (int)gen.size() >= max_tokens) {
+                                if (live_state && live_state->valid &&
+                                    xe2::q4_spec_live_slot_invalidate(n_commit, d, eos_tok, hit_eos && !eos_tok)) {
+                                    live_state->invalidate();
+                                }
+                                break;
+                            }
+                        }
+                        if (!hit_eos && (int)gen.size() < max_tokens) {
+                            gen.push_back(bonus);
+                            gpu_filter_plan.push_generated(bonus);
+                            const bool eos_tok = stop_on_eos && is_eos(bonus);
+                            emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
+                            if (hit_eos && !eos_tok && live_state && live_state->valid) live_state->invalidate();
+                        }
+                        pos += n_commit;
+                        cur_tok = bonus;
+                        continue;
+                    }
+                }
+            }
             const auto solo_draft = solospec->propose(cur_tok, k_solo_cap);
             if (solo_draft.count > 0) {
                 const int M_ver = 1 + solo_draft.count;
@@ -6822,6 +7728,15 @@ static int run_qwen4_session(EngineT& engine,
                                                             topk_idxs.data() + (size_t)r * 64, 64, sp);
                         },
                         (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+                } else if (zw_unfiltered) {
+                    int zw_toks[16]{};
+                    xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), M_ver, vocab_size, sp.temperature,
+                                                      zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                      zw_toks, &zw_stats);
+                    vr = solospec->verify_and_clamp_sampled(
+                        cur_tok, solo_draft,
+                        [&](int r) { return zw_toks[r]; },
+                        (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
                 } else {
                     engine.read_all_logits(logits_host.data(), M_ver);
                     vr = solospec->verify_and_clamp_sampled(
@@ -6840,6 +7755,9 @@ static int run_qwen4_session(EngineT& engine,
                     draft_ints, n_acc, (int)gen.size(), max_tokens,
                     [&](int t) { return stop_on_eos && is_eos(t); });
                 engine.commit_verify(v_toks, pos, n_commit, /*defer=*/false);
+                if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                    if (n_commit > 0) engine.observe_sam_tree_committed(cur_tok, draft_ints, n_acc);
+                }
                 if (live_state && live_state->valid) {
                     for (int cc = 0; cc < n_commit; ++cc) live_state->tokens.push_back(v_toks[cc]);
                 }
@@ -6920,6 +7838,14 @@ static int run_qwen4_session(EngineT& engine,
                         bonus = sampler.sample_from_topk(topk_vals.data() + (size_t)k_suf * 64,
                                                          topk_idxs.data() + (size_t)k_suf * 64, 64, sp);
                     }
+                } else if (zw_unfiltered) {
+                    int zw_toks[16]{};
+                    xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), M_ver, vocab_size, sp.temperature,
+                                                      zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                      zw_toks, &zw_stats);
+                    const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks, draft_ints, k_suf);
+                    n_acc = vr.accepted;
+                    bonus = vr.bonus;
                 } else {
                     engine.read_all_logits(logits_host.data(), M_ver);
                     bool rejected = false;
@@ -7003,7 +7929,7 @@ static int run_qwen4_session(EngineT& engine,
                 have_prefill_mtp_h = false;
                 int next_tok = 0;
                 engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                     (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
+                                     (do_sample && !use_gpu_topk && !zw_unfiltered) ? logits_host.data() : nullptr,
                                      /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
                 bool forced_budget = false;
                 if (io.thinking_budget && io.thinking_budget->must_force_close()) {
@@ -7015,6 +7941,10 @@ static int run_qwen4_session(EngineT& engine,
                         if (use_gpu_topk) {
                             engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                             next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                        } else if (zw_unfiltered) {
+                            next_tok = xe2::engine_zero_wait_sample_last_row(
+                                engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                                xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
                         } else {
                             next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                         }
@@ -7035,16 +7965,39 @@ static int run_qwen4_session(EngineT& engine,
 
             // Produce draft_toks[0] from target's d_h_pre_mixer_[0..n_feed-1] + last_accepted_toks
             const bool sample_draft = do_sample && !io.structured;
+            auto sample_mtp_zw = [&](int draft_d) -> int {
+                const uint64_t gen_pos = xe2::zero_wait_gen_pos_from_input(pos + draft_d);
+                if (engine.mtp_draft_vocab() == vocab_size && zw_dev && zw_dev->available()) {
+                    return xe2::engine_zero_wait_sample_last_row(
+                        engine, zw_dev.get(), vocab_size, sp.temperature, zw_key, gen_pos, logits_host, &zw_stats);
+                }
+                const int draft_vocab = engine.read_mtp_logits(logits_host.data());
+                return xe2::zero_wait_gumbel_host(logits_host.data(), draft_vocab, sp.temperature, zw_key, gen_pos);
+            };
             int d0_greedy = 0;
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                (int)last_accepted_toks.size(), /*from_target_h=*/true,
-                               &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
+                               &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/draft_topk);
+            std::array<float, 16> gate_q{};
+            // Probability the drafter gave the token it just drew (greedy: over its top 64).
+            const auto drawn_prob = [&](int d) -> float {
+                if (!sample_draft) {
+                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                    return xe2::top1_softmax(topk_vals.data(), 64);
+                }
+                const auto& ids = q_ids[(size_t)d];
+                const auto it = std::find(ids.begin(), ids.end(), draft_toks[(size_t)d]);
+                return it == ids.end() ? 0.0f : q_probs[(size_t)d][(size_t)(it - ids.begin())];
+            };
+            depth_gate.begin();
             if (!sample_draft) {
                 draft_toks[0] = d0_greedy;
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 draft_toks[0] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
                                                                q_ids[0], q_probs[0]);
+            } else if (zw_unfiltered) {
+                draft_toks[0] = sample_mtp_zw(0);
             } else {
                 const int draft_vocab = engine.read_mtp_logits(logits_host.data());
                 draft_toks[0] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
@@ -7060,7 +8013,8 @@ static int run_qwen4_session(EngineT& engine,
             if (mtp_suffix && k_ext_cap > 1) {
                 suffix = mtp_suffix->mtp_tail(draft_toks[0], k_ext_cap, suffix_k);
             }
-            const int k_ver = (suffix.num_draft > 0) ? std::max(k_want, 1 + suffix.num_draft) : k_want;
+            int k_ver = (suffix.num_draft > 0) ? std::max(k_want, 1 + suffix.num_draft) : k_want;
+            const bool gated = depth_gate_on && suffix.num_draft == 0;
             if (k_ver > k_want) {
                 draft_toks.resize((size_t)k_ver);
                 q_ids.resize((size_t)k_ver);
@@ -7072,6 +8026,10 @@ static int run_qwen4_session(EngineT& engine,
             // When suffix matching covers the entire remaining chain (suffix.num_draft >= k_ver - 1), all GPU MTP steps
             // are skipped: next round's from_target_h=true pass refills mtp_k_cache for all committed tokens from target state.
             for (int d = 1; d < k_ver; ++d) {
+                if (gated && !depth_gate.keep_going(gate_q[(size_t)(d - 1)] = drawn_prob(d - 1))) {
+                    k_ver = d;
+                    break;
+                }
                 const bool is_suf = (d <= suffix.num_draft);
                 const bool need_mtp_state = !is_suf || (suffix.num_draft < k_ver - 1);
                 if (need_mtp_state) {
@@ -7087,6 +8045,8 @@ static int run_qwen4_session(EngineT& engine,
                             engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                             draft_toks[d] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
                                                                            q_ids[d], q_probs[d]);
+                        } else if (zw_unfiltered) {
+                            draft_toks[d] = sample_mtp_zw(d);
                         } else {
                             const int draft_vocab = engine.read_mtp_logits(logits_host.data());
                             draft_toks[d] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
@@ -7099,6 +8059,7 @@ static int run_qwen4_session(EngineT& engine,
                     draft_is_suffix[(size_t)d] = 1;
                 }
             }
+            if (gated && k_ver == k_want) gate_q[(size_t)(k_ver - 1)] = drawn_prob(k_ver - 1);
             auto td1 = std::chrono::steady_clock::now();
             draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
@@ -7133,6 +8094,13 @@ static int run_qwen4_session(EngineT& engine,
                     sampler, topk_vals.data(), topk_idxs.data(), 64, draft_toks.data(), q_ids, q_probs, k_ver, sp,
                     sample_draft, draft_is_suffix.data());
                 n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered) {
+                std::vector<int> zw_toks((size_t)M_ver);
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), M_ver, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), draft_toks.data(), k_ver);
+                n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), M_ver);
                 const auto vr = xe2::core::xe_verify_dist_or_point_full(
@@ -7151,6 +8119,7 @@ static int run_qwen4_session(EngineT& engine,
                                             (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
             if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
             mtp_backoff.on_round(k_ver, raw_acc);
+            if (gated) depth_gate.on_round(gate_q.data(), k_ver, raw_acc);
             const int n_commit = xe2::q4_spec_commit_count(
                 draft_toks.data(), n_acc, (int)gen.size(), max_tokens,
                 [&](int t) { return stop_on_eos && is_eos(t); });
@@ -7212,12 +8181,14 @@ static int run_qwen4_session(EngineT& engine,
                 engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                    (int)last_accepted_toks.size(), true, nullptr, false, false);
             int next_tok = 0;
+            const auto t_ser0 = solospec ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const bool think_topk = io.structured && io.structured->is_thinking() && sp.uses_gpu_topk();
             const bool gpu_filtered = !use_gpu_topk && !gpu_nucleus && !think_topk && gpu_filter_dev &&
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !use_gpu_topk && !gpu_nucleus && !think_topk && !gpu_filtered) ? logits_host.data() : nullptr,
+                                 (do_sample && !use_gpu_topk && !gpu_nucleus && !think_topk && !gpu_filtered &&
+                                  !zw_unfiltered) ? logits_host.data() : nullptr,
                                  /*is_verify=*/false, /*compute_topk=*/use_gpu_topk || gpu_nucleus || think_topk);
             if (eats64 != nullptr) {
                 if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
@@ -7264,6 +8235,10 @@ static int run_qwen4_session(EngineT& engine,
                             next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                             gpu_filter_plan.push_generated(next_tok);
                         }
+                    } else if (zw_unfiltered) {
+                        next_tok = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                                         zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                                         logits_host, &zw_stats);
                     } else {
                         next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                     }
@@ -7272,7 +8247,14 @@ static int run_qwen4_session(EngineT& engine,
                 if (io.thinking_budget) io.thinking_budget->on_token(next_tok);
             }
             if (eats64 != nullptr) eats64->set_last_target((uint32_t)next_tok);
-            if (solospec) solospec->record_serial_step(cur_tok);
+            if (solospec) {
+                solospec->record_serial_step(cur_tok);
+                if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                    const double ser_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_ser0).count();
+                    engine.observe_sam_tree_serial(cur_tok, ser_ms);
+                }
+            }
             if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
             if (use_mtp) {
                 have_prefill_mtp_h = false;
@@ -7380,12 +8362,18 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                      int prefill_layer_slice = 0,
                                      int dflash_k_full = 0) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
+    set_qwen4_cert_sampling(engine, sp, io.structured);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
                                                                  : std::span<const xe2::Qwen4ImageKey>{};
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
-    const xe2::SamplingParams draft_sp = xe2::structured_draft_sampling(sp, io.structured);
-    if (!io.quiet && !io.structured && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64)) {
+    const bool zw_unfiltered = do_sample && !use_gpu_topk &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const xe2::SamplingParams draft_sp = zw_unfiltered ? xe2::SamplingParams{}
+                                                       : xe2::structured_draft_sampling(sp, io.structured);
+    if (!io.quiet && !io.structured && !zw_unfiltered && sp.temperature > 0.0f && !sp.has_penalties() &&
+        (sp.top_k < 1 || sp.top_k > 64)) {
         throw std::runtime_error("DFlash-2 sampled decoding needs top_k in 1..64 (got " + std::to_string(sp.top_k) +
                                  "): drafts are verified against the exact GPU top-64 list. Use greedy or set top_k");
     }
@@ -7440,18 +8428,27 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     xe2::Sampler sampler(sp, prompt);
     const int sel_k = df.cfg().selector_top_k;
     const int k_blk = df.max_draft();
-    const bool env_suffix_off = (std::getenv("XE_DFLASH_SUFFIX") != nullptr &&
-                                 std::string(std::getenv("XE_DFLASH_SUFFIX")) == "0");
+    const bool env_suffix_ext = xe2::suffix_ext_enabled();
+    const bool env_suffix_off = !env_suffix_ext;
     const bool env_suffix_on  = (std::getenv("XE_DFLASH_SUFFIX") != nullptr &&
                                  std::string(std::getenv("XE_DFLASH_SUFFIX")) == "1");
     // dflash_k_full > dflash_k: the C = 1 locality ceiling (plan_locality_k) may lift the per-step draft count from
     // dflash_k up to dflash_k_full while the request's experts repeat and drafts keep being accepted.
     const int dflash_k_req = std::max(dflash_k, dflash_k_full);
-    const int req_k_total = (dflash_k_req > k_blk) ? std::max(dflash_k_req, suffix_k) : (dflash_k_req + suffix_k);
+    // Default-ON zero-GPU suffix extension (K=7 -> up to K=15) when full-block DFlash is active and not disabled.
+    const int auto_suffix_ext = (env_suffix_ext && suffix_k == 0 && dflash_k_req == k_blk) ? xe2::kSuffixExtDefault : 0;
+    const int eff_suffix_ext = (suffix_k > 0) ? suffix_k : auto_suffix_ext;
+    const int req_k_total = (dflash_k_req > k_blk) ? std::max(dflash_k_req, suffix_k) : (dflash_k_req + eff_suffix_ext);
     const int k_max = std::clamp(std::min({req_k_total, engine.max_decode_batch_ - 1,
                                            xe2::Qwen4Engine::kMaxSingleVerifyM - 1,
                                            xe2::Qwen4AdaptiveK::kMaxK}),
                                  1, xe2::Qwen4AdaptiveK::kMaxK);
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats{};
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(engine, 1 + k_max);
+    }
     const int k_df_max = std::clamp(dflash_k, 1, std::min(k_blk, k_max));
     const int k_df_full = std::clamp(dflash_k_req, k_df_max, std::max(k_df_max, std::min(k_blk, k_max)));
     xe2::Qwen4LocalityKCeiling k_ceiling(k_df_max, k_df_full);
@@ -7459,17 +8456,18 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                  std::string(std::getenv("XE_DFLASH_NO_SUFFIX_FIRST")) == "1";
     const bool env_suffix_lookup = xe2::suffix_lookup_enabled();
     const bool suffix_lookup = !env_suffix_off && !no_suffix_first && env_suffix_lookup;
-    const bool use_suffix = !env_suffix_off && (suffix_k > 0 || env_suffix_on || suffix_lookup || k_max > k_blk);
+    const bool use_suffix = !env_suffix_off && (eff_suffix_ext > 0 || env_suffix_on || suffix_lookup || k_max > k_blk);
     const int suffix_ext_cap = use_suffix
-        ? (suffix_k > 0 ? std::min(suffix_k, k_max) : k_max)
+        ? (eff_suffix_ext > 0 ? std::min(eff_suffix_ext, k_max) : k_max)
         : 0;
-    const bool use_chain = df.chain_enabled() && (k_max > k_blk);
+    const bool explicit_k_above_blk = (dflash_k_req > k_blk) || (suffix_k > 0 && k_max > k_blk);
+    const bool use_chain = df.chain_enabled() && explicit_k_above_blk;
     const bool force_chain = (std::getenv("XE_DFLASH_CHAIN_FORCE") != nullptr &&
                               std::string(std::getenv("XE_DFLASH_CHAIN_FORCE")) == "1");
     // Suffix-first steps verify a suffix match instead of a GPU draft: the 6-gram / 8-token fast path when K runs
-    // past the drafter block, the --suffix-draft cascade (K_skip = XE_DFLASH_SUFFIX_SKIP, with backoff), or the
-    // opt-in XE_DFLASH_SUFFIX_LOOKUP=1 cascade (>=2-token match, with backoff).
-    xe2::SuffixCascade cascade(xe2::suffix_cascade_config(use_suffix ? suffix_k : 0, use_suffix && (k_max > k_blk),
+    // explicitly past the drafter block, the --suffix-draft cascade (K_skip = XE_DFLASH_SUFFIX_SKIP, with backoff), or
+    // the opt-in XE_DFLASH_SUFFIX_LOOKUP=1 cascade (with backoff). Default auto_suffix_ext runs Stage-A extension only.
+    xe2::SuffixCascade cascade(xe2::suffix_cascade_config(use_suffix ? suffix_k : 0, use_suffix && explicit_k_above_blk,
                                                           no_suffix_first, suffix_lookup));
 
     xe2::host_profile_reset();
@@ -7575,6 +8573,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+            } else if (zw_unfiltered) {
+                first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                       xe2::zero_wait_first_token_pos(n_prompt));
             } else {
                 first_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             }
@@ -7653,9 +8654,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         } catch (...) {}
     }
 
-    xe2::SuffixDrafter suffix(suffix_lookup ? xe2::kSuffixLookupMinMatch : 3, 8);
+    const int suf_min_n = cascade.config().enabled ? std::min(3, cascade.config().min_match_n) : 3;
+    xe2::SuffixDrafter suffix(suf_min_n, 8);
     if (use_suffix) {
-        const int idx_start = std::max(0, n_prompt - 32768);
+        const int idx_start = std::max(0, n_prompt - xe2::kSuffixLookupPromptCap);
         suffix.ingest(prompt.data() + idx_start, (size_t)(n_prompt - idx_start));
         suffix.ingest(&first_tok, 1);
     }
@@ -7665,6 +8667,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     std::vector<uint8_t> draft_is_suffix((size_t)k_max, 0);
     std::vector<int> v_toks((size_t)k_max + 1), v_pos((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     const bool adaptive = df.adaptive_k();
+    const bool rate_k = df.rate_k() && use_gpu_topk && !io.thinking_budget && !use_chain;
     xe2::Qwen4AdaptiveK policy;
     // XE_ADAPTIVE_K_U=1: price verify rows at the request's expert locality (VerifyFeedback::unique_experts).
     static const bool adaptive_u = xe2::adaptive_k_u_enabled();
@@ -7751,6 +8754,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+            } else if (zw_unfiltered) {
+                next_tok = xe2::engine_zero_wait_sample_last_row(
+                    engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                    xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
             } else if (do_sample) {
                 engine.read_all_logits(logits_host.data(), 1);
                 next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
@@ -7775,8 +8782,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         bool used_suffix_first_step = false;
         bool used_chain_step = false;
         if (prefetched_suffix_first.num_draft > 0) {
-            // Zero-GPU-draft Suffix-First fast path: exact >=6-gram match directly supplies 8..15 draft tokens!
-            k = std::min(prefetched_suffix_first.num_draft, k_cap);
+            // Zero-GPU-draft Suffix-First fast path: cap weak 3-gram hits to <=4 tokens, full k_cap on >=4-gram copies!
+            k = xe2::cap_suffix_draft_len(prefetched_suffix_first, k_cap);
             for (int d = 0; d < k; ++d) {
                 draft_toks[(size_t)d] = prefetched_suffix_first.tokens[(size_t)d];
                 draft_is_suffix[(size_t)d] = 1;
@@ -7787,17 +8794,30 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             suffix_first_toks  += k;
         } else {
             const bool need_conf = adaptive || use_chain || use_suffix;
+            const bool use_early_k = adaptive && !rate_k;
+            int k1 = k_df_cap;
             if (prefetched_propose) {
                 if (!prefetched_eager) df.sync_propose();
+                const bool early_ok = use_early_k && (prefetched_k == k_df_cap);
                 df.propose_finish(prefetched_k, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
-                                  need_conf ? conf.data() : nullptr);
+                                  need_conf ? conf.data() : nullptr, /*record_finish=*/true,
+                                  early_ok ? &policy : nullptr, early_ok ? &k1 : nullptr);
                 prefetched_propose = false;
+                if (adaptive && !early_ok) {
+                    const xe2::Qwen4DraftRanks prefix{q_ids.data(), q_probs.data(), draft_toks.data()};
+                    k1 = policy.choose(conf.data(), k_df_cap, cost, rate_k ? &prefix : nullptr);
+                }
             } else {
                 // Always the k_df_cap-draft graph; adaptive K then verifies a prefix of the drafts.
                 df.propose(cur_tok, pos, k_df_cap, draft_sp, sampler, draft_toks.data(), q_ids.data(), q_probs.data(),
-                           need_conf ? conf.data() : nullptr);
+                           need_conf ? conf.data() : nullptr,
+                           use_early_k ? &policy : nullptr, use_early_k ? &k1 : nullptr);
+                if (adaptive && rate_k) {
+                    const xe2::Qwen4DraftRanks prefix{q_ids.data(), q_probs.data(), draft_toks.data()};
+                    k1 = policy.choose(conf.data(), k_df_cap, cost, &prefix);
+                }
             }
-            const int k1 = adaptive ? policy.choose(std::span<const float>(conf), k_df_cap, cost) : k_df_cap;
+
             for (int d = 0; d < k1; ++d) draft_is_suffix[(size_t)d] = 0;
             k = k1;
 
@@ -7915,29 +8935,42 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         } else if (!do_sample) {
             if (use_tree_step) {
                 const int spine_k = fork_idx - 1;
-                if (next_toks[0] == draft_toks[0]) {
-                    while (n_acc < spine_k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
-                    bonus = next_toks[n_acc];
-                } else if (next_toks[0] == df.tree_d0_r2_) {
-                    draft_toks[0] = df.tree_d0_r2_;
-                    v_toks[1] = df.tree_d0_r2_;
-                    n_acc = 1;
-                    bonus = next_toks[fork_idx];
-                    if (next_toks[fork_idx] == df.tree_d1_cond_) {
-                        draft_toks[1] = df.tree_d1_cond_;
-                        v_toks[2] = df.tree_d1_cond_;
-                        n_acc = 2;
-                        bonus = next_toks[fork_idx + 1];
+                xe2::core::XeTreePlan q4_tree;
+                q4_tree.init_root(static_cast<int32_t>(cur_tok));
+                int32_t p_node = 0;
+                for (int d = 0; d < spine_k; ++d) {
+                    p_node = q4_tree.add_child(p_node, static_cast<int32_t>(draft_toks[d]));
+                }
+                const int32_t f0 = q4_tree.add_child(0, static_cast<int32_t>(df.tree_d0_r2_));
+                q4_tree.add_child(f0, static_cast<int32_t>(df.tree_d1_cond_));
+                std::array<int32_t, 16> next_toks32{};
+                const int n_copy = std::min(m_ver, (int)next_toks32.size());
+                for (int i = 0; i < n_copy; ++i) next_toks32[(size_t)i] = static_cast<int32_t>(next_toks[(size_t)i]);
+                const auto tvr = xe2::core::TreeVerifyDriver::verify_greedy(
+                    q4_tree, static_cast<int32_t>(pos), next_toks32.data(),
+                    static_cast<int32_t>(gen.size()), static_cast<int32_t>(max_tokens),
+                    stop_on_eos, [&](int32_t tid) { return eos_ids.count(static_cast<int>(tid)) > 0; });
+                n_acc = tvr.accepted;
+                bonus = tvr.bonus_token;
+                if (n_acc > 0 && tvr.accepted_node_indices[1] == fork_idx) {
+                    for (int d = 0; d < n_acc; ++d) {
+                        draft_toks[(size_t)d] = tvr.accepted_tokens[(size_t)d];
+                        v_toks[(size_t)(1 + d)] = tvr.accepted_tokens[(size_t)d];
                     }
                     engine.promote_tree_fork(pos, fork_idx, n_acc);
-                } else {
-                    n_acc = 0;
-                    bonus = next_toks[0];
                 }
             } else {
                 while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
                 bonus = next_toks[n_acc];
             }
+        } else if (zw_unfiltered) {
+            std::vector<int> zw_toks((size_t)m_ver);
+            xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), m_ver, vocab_size, sp.temperature,
+                                              zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                              zw_toks.data(), &zw_stats);
+            const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), draft_toks.data(), k);
+            n_acc = vr.accepted;
+            bonus = vr.bonus;
         } else {
             if (use_gpu_topk) engine.read_topk_logits(m_ver, 64, topk_vals.data(), topk_idxs.data());
             else engine.read_all_logits(logits_host.data(), m_ver);
@@ -7993,6 +9026,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         // the next step's propose or suffix lookup is submitted below.
         double step_rho = 0.0;
         if (adaptive) {
+            if (rate_k && !used_suffix_first_step) policy.observe_rate(k, n_acc, cost);
             policy.observe(k, n_acc);
             // 0 unless XE_ADAPTIVE_K_U=1 and the step has telemetry: then cost.observe sees the sample at rho = 1.
             step_rho = policy.observe_experts(m_ver, feedback.unique_experts);
@@ -8405,6 +9439,60 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         },
         [&](int row0, int rows, float* dst) { engine.read_prefill_logits_rows(row0, rows, dst); },
         [] {});
+}
+
+static int run_muse_glimmer_eval_prefill_logits(xe2::MuseGlimmerPipeline& pipe,
+                                                const std::string& in_path,
+                                                const std::string& out_path,
+                                                int prefill_chunk) {
+    std::ifstream ifs(in_path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open --eval-prefill-logits input: " + in_path);
+    int32_t hdr[2] = {0, 0};
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    const int S = hdr[0], L = hdr[1];
+    if (S <= 0 || L <= 0) throw std::runtime_error("--eval-prefill-logits invalid shape");
+    if (L > pipe.max_seq_len()) {
+        throw std::runtime_error("--eval-prefill-logits sequence length " + std::to_string(L) +
+                                 " exceeds max_seq " + std::to_string(pipe.max_seq_len()));
+    }
+    std::vector<int32_t> ids((size_t)S * (size_t)L);
+    ifs.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(ids.size() * sizeof(int32_t)));
+    if (!ifs) throw std::runtime_error("--eval-prefill-logits truncated input");
+    const int V = pipe.config().vocab_size;
+    const int max_ch = xe2::MuseGlimmerModel::kMaxVerify;
+    const int req_ch = (prefill_chunk > 0) ? prefill_chunk : max_ch;
+    const int eff_chunk = std::min(req_ch, max_ch);
+    if (req_ch > max_ch) {
+        std::printf("[eval-prefill-logits] muse_glimmer clamping chunk %d -> %d (MuseGlimmerModel::kMaxVerify)\n",
+                    req_ch, eff_chunk);
+    }
+    std::ofstream ofs(out_path, std::ios::binary);
+    if (!ofs) throw std::runtime_error("Cannot open --eval-prefill-logits output: " + out_path);
+    int32_t ohdr[3] = {S, L, V};
+    ofs.write(reinterpret_cast<const char*>(ohdr), sizeof(ohdr));
+
+    std::vector<int32_t> chunk_toks;
+    chunk_toks.reserve((size_t)eff_chunk);
+    std::vector<float> lg_f32;
+    std::vector<uint16_t> lg_f16((size_t)eff_chunk * (size_t)V);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < S; ++s) {
+        pipe.reset_kv();
+        const int* seq = ids.data() + (size_t)s * (size_t)L;
+        for (int p0 = 0; p0 < L; p0 += eff_chunk) {
+            const int ch = std::min(eff_chunk, L - p0);
+            chunk_toks.assign(seq + p0, seq + p0 + ch);
+            (void)pipe.forward(chunk_toks, p0, &lg_f32, /*all_logits=*/true, /*skip_logits=*/false);
+            eval_write_f16_rows(ofs, lg_f32.data(), lg_f16, (size_t)ch * (size_t)V);
+            if (!ofs) throw std::runtime_error("--eval-prefill-logits write failed: " + out_path);
+        }
+    }
+    ofs.flush();
+    if (!ofs) throw std::runtime_error("--eval-prefill-logits flush failed: " + out_path);
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[eval-prefill-logits] S=%d L=%d V=%d chunk=%d -> %s in %.2fs\n",
+                S, L, V, eff_chunk, out_path.c_str(), dt);
+    return 0;
 }
 
 using Glm5LineageCache = xe2::LineagePrefixCache<xe2::Glm5NextPipeline::PrefixSnap>;
@@ -8850,6 +9938,9 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     const bool spec_on = !(tools && df) && (mtp_k > 0) && (df || pipe.has_mtp()) &&
                          xe2::glm5_spec_request_ok(io.structured != nullptr, (bool)io.thinking_budget, sp.reports_logprobs());
     const bool want_mtp = spec_on && !df;
+    // Prompt checkpoints include the draft even for turns that decode without
+    // speculation. Generated rows may not have corresponding committed taps.
+    const bool need_spec_prefix = df || want_mtp;
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr || (tools && want_mtp);
     const bool want_logits = do_sample || tool_tail || !dump_logits_path.empty();
     xe2::Glm5SpecPlan plan;
@@ -8874,15 +9965,15 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         NemoChonkSlotPool::Turn* turn;
         ~CacheFailClosed() {
             if (!pc || *ok) return;
-            if (turn) turn->with_cache([](NcLineageCache& c) { c.invalidate_all(); });
-            else pc->invalidate_all();
+            if (turn) turn->with_cache([](NcLineageCache& c) { c.invalidate_live(); });
+            else pc->invalidate_live();
         }
     } cache_guard{prefix_cache, &cache_committed, turn};
 
     if (prefix_cache && prefix_cache->enabled()) {
         if (turn) turn->share_prefix(ckey, want_mtp, [&io] { return io.should_abort(); });
         std::shared_ptr<const xe2::NemoChonkPipeline::PrefixSnap> snap;
-        auto m = with_cache([&](NcLineageCache& c) { return c.match_and_prepare(ckey, want_mtp, &snap); });
+        auto m = with_cache([&](NcLineageCache& c) { return c.match_and_prepare(ckey, need_spec_prefix, &snap); });
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
         miss_reason = m.miss_reason;
@@ -8899,9 +9990,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());
     auto abort_cb = [&]() { return io.should_abort(); };
-    const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
+    xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
         ckey, cached_tokens, system_prefix_tokens, think_open_id,
         prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
+    if (df && prefix_cache && prefix_cache->enabled())
+        xe2::nc_align_draft_breakpoints(bp, n_prompt, pipe.dflash_prefill_step(prefill_chunk));
     int cur_pos = cached_tokens;
     const auto nc_prog = make_prefill_progress_cb(io, n_prompt, t0, cached_tokens);
     if (!report_prefill_progress(io, cur_pos, n_prompt, t0, cached_tokens)) {
@@ -8933,7 +10026,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         auto snap = std::make_shared<const xe2::NemoChonkPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
         const uint64_t sb = snap->bytes();
         with_cache([&](NcLineageCache& c) {
-            return c.record_checkpoint(std::vector<int>(ckey.begin(), ckey.begin() + len), want_mtp, sb, std::move(snap));
+            return c.record_checkpoint(std::vector<int>(ckey.begin(), ckey.begin() + len), need_spec_prefix, sb, std::move(snap));
         });
     };
     auto run_checkpoint_seg = [&](int target_pos) -> bool {
@@ -9033,7 +10126,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         return topk_row_is_exact(row);
     };
     const bool share_min_p = gpu_topk_eligible && sp.top_k == 0 && sp.min_p > 0.0f &&
-                             pipe.num_stages() == 1 && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
+                             (pipe.num_stages() == 1 || pipe.tp2()) && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
     // Unmasked nucleus masses do not certify a masked distribution.
     const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget && !(tools && want_mtp) &&
                              xe2::Sampler::nucleus_from_topk_ok(sp) && sp.min_p == 0.0f;
@@ -9041,17 +10134,18 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                                                : (gpu_nucleus || (!do_sample && !io.thinking_budget)));
     if (shares_steps) turn->start_writing();
     bool shared_round = false;  // this round computes its token together with other requests
+    NemoChonkSlotPool::StepOutput step_output;
     auto start_round = [&] {
-        // A shared step can discard the full logits once its unmasked top-k is
-        // certified. Hold our own slot during verification, retaining MTP.
-        if (tool_tail && shares_steps) {
+        // Inside a tool call the grammar masks the target rows, so a shared step keeps their full logits.
+        // Without compact sampling the call needs its own steps.
+        if (tool_tail && shares_steps && !gpu_topk_eligible) {
             turn->stop_writing();
             shares_steps = shared_round = false;
         }
         if (shares_steps) shared_round = !turn->alone();
         else if (turn) turn->yield();
+        step_output.keep_full = tools && tools->active();
     };
-    NemoChonkSlotPool::StepOutput step_output;
     if (gpu_topk_eligible) {
         step_output.top_k = sp.top_k;
         step_output.min_p = sp.min_p;
@@ -9076,6 +10170,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (gpu_nucleus && shared_has_picked) {
             shared_has_picked = false;
             return shared_picked;
+        }
+        if (tools && tools->active()) {
+            if (certify_target(shared_rows[0])) return pick_shared(shared_rows[0]);
+            auto& full = step_output.full[0];
+            if (full.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
+            tools->mask(full.data(), vocab, eos_ids);
+            ++tool_full;
+            return sampler.sample_one(full.data(), vocab, sp);
         }
         if (!step_output.full[0].empty()) return sampler.sample_one(step_output.full[0].data(), vocab, sp);
         return pick_shared(shared_rows[0]);
@@ -9505,7 +10607,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             start_round();
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
-            if (tool_tail) {
+            if (tool_tail && !shared_round) {
                 // Reacquire the slot through yield() above before reading full target logits.
                 pipe.forward({(int32_t)tok}, pos, &logits);
                 kv_tokens.push_back(prev);
@@ -9544,6 +10646,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                      sp.top_k, sp.min_p, step_output.shared, step_output.draft_rows, step_output.fallbacks, gen.size());
     }
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
+        // DFlash always requires a draft snapshot. Leave the live tail unmarked
+        // until all policies (tree, tool, early stop) can provide aligned rows.
         // Keep the MTP-ready prompt checkpoints. A tool turn may have hit
         // draft backoff or ended in a partially emitted verify block.
         with_cache([&](NcLineageCache& c) { c.set_live(std::move(kv_tokens), want_mtp && !tool_tail); });
@@ -9681,9 +10785,19 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     }
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool want_logits = do_sample || !dump_logits_path.empty();
-    const bool spec_on = (dflash_k > 0) && pipe.has_dflash() &&
-                         !io.structured && !io.thinking_budget &&
-                         !sp.reports_logprobs() && sp.suppressed_token_id < 0;
+    const bool dflash_on = (dflash_k > 0) && pipe.has_dflash() &&
+                           !io.structured && !io.thinking_budget &&
+                           !sp.reports_logprobs() && sp.suppressed_token_id < 0;
+    const bool sam_tree_sampling_ok =
+        !do_sample || (!sp.has_penalties() && !sp.reports_logprobs() &&
+                       sp.suppressed_token_id < 0 && sp.temperature > 0.0f &&
+                       sp.top_k > 0 && sp.top_k <= xe2::MuseGlimmerTopKRow::kShardK &&
+                       xe2::env_int("XE_MUSE_COUPLED_GUMBEL", 1, 0, 1) != 0);
+    const bool sam_tree_on = !dflash_on && !pipe.has_dflash() && pipe.can_sam_tree() &&
+                             xe2::MuseSpecPolicy::sam_tree_enabled() && sam_tree_sampling_ok &&
+                             !io.structured && !io.thinking_budget &&
+                             !sp.reports_logprobs() && sp.suppressed_token_id < 0;
+    const bool spec_on = dflash_on || sam_tree_on;
 
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
@@ -9698,7 +10812,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         MuseLineageCache* pc;
         bool* ok;
         ~CacheFailClosed() {
-            if (pc && !(*ok)) pc->invalidate_all();
+            if (pc && !(*ok)) pc->invalidate_live();
         }
     } cache_guard{prefix_cache, &cache_committed};
 
@@ -9706,9 +10820,9 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         prompt, system_prefix_tokens, think_open_id, assistant_id,
         xe2::muse_batch::strict_prefix_replay_enabled());
     if (prefix_cache && prefix_cache->enabled()) {
-        if (parking) parking->select(*prefix_cache, cache_key, spec_on);
+        if (parking) parking->select(*prefix_cache, cache_key, dflash_on);
         MuseSnapPtr snap;
-        auto m = prefix_cache->match_and_prepare(cache_key, spec_on, &snap,
+        auto m = prefix_cache->match_and_prepare(cache_key, dflash_on, &snap,
                                                  [&](int len) { return plan.can_resume(len); });
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
@@ -9748,7 +10862,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     }
     for (int end : plan.ends) {
         if (end <= cur_pos) continue;
-        const int rc = pipe.prefill_from(p32.first(end), cur_pos, prefill_chunk, nullptr, spec_on,
+        const int rc = pipe.prefill_from(p32.first(end), cur_pos, prefill_chunk, nullptr, dflash_on,
                                         abort_cb, /*skip_output=*/true, has_vision ? vision : nullptr, mg_prog);
         if (rc < 0 && io.should_abort()) {
             prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
@@ -9758,12 +10872,12 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
             const uint64_t sb = snap->bytes();
             prefix_cache->record_checkpoint(std::vector<int>(cache_key.begin(), cache_key.begin() + end),
-                                            spec_on, sb, std::move(snap));
+                                            dflash_on, sb, std::move(snap));
         }
         cur_pos = end;
     }
     int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr,
-                                spec_on, abort_cb, /*skip_output=*/false,
+                                dflash_on, abort_cb, /*skip_output=*/false,
                                 has_vision ? vision : nullptr, mg_prog);
     if (tok < 0 && io.should_abort()) {
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
@@ -9795,7 +10909,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     if (save_checkpoints && plan.bp.capture_prompt_end) {
         auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
         const uint64_t sb = snap->bytes();
-        prefix_cache->record_checkpoint(cache_key, spec_on, sb, std::move(snap));
+        prefix_cache->record_checkpoint(cache_key, dflash_on, sb, std::move(snap));
     }
     if (parking) parking->settle(*prefix_cache);
     int steps = 0;
@@ -9820,12 +10934,14 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     };
 
     if (spec_on) {
+        const int spec_k_max = dflash_on ? dflash_k : xe2::MuseSpecPolicy::kMaxDraft;
         // 1x B70, INT4: a serial step takes 27.7 ms, a draft + verify round 35.6 ms at K=4 and 36.5 ms at K=15.
-        xe2::SpecAdaptiveBackoff backoff(dflash_k >= 4 ? xe2::break_even_backoff_config(dflash_k, 0.35)
-                                                       : xe2::SpecAdaptiveBackoff::default_config());
+        xe2::SpecAdaptiveBackoff backoff((dflash_on && dflash_k >= 4)
+                                             ? xe2::break_even_backoff_config(dflash_k, 0.35)
+                                             : xe2::SpecAdaptiveBackoff::default_config());
         std::optional<xe2::MuseSpecPolicy> policy;
         if (xe2::MuseSpecPolicy::env_enabled()) {
-            policy.emplace(dflash_k);
+            policy.emplace(spec_k_max);
             policy->observe(prompt.data(), prompt.size());
             policy->observe(tok);
         }
@@ -9833,7 +10949,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             if (io.should_abort()) { hit_eos = true; break; }
             reserve_rows(pos + xe2::MuseGlimmerModel::kMaxVerify + 1);
             const int prev_tok = tok;
-            const int k_cap = std::min({dflash_k, max_tokens - (int)gen.size() - 1, max_seq - pos - 1});
+            const int k_cap = std::min({spec_k_max, max_tokens - (int)gen.size() - 1, max_seq - pos - 1});
             xe2::MuseSpecStepResult step = pipe.dflash_spec_step(
                 prev_tok, pos, std::max(0, k_cap), (int)gen.size(), max_tokens,
                 stop_on_eos, eos_ids, sp, sampler, backoff, policy ? &*policy : nullptr);
@@ -9889,7 +11005,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         }
     }
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
-        prefix_cache->set_live(std::move(kv_tokens), spec_on);
+        prefix_cache->set_live(std::move(kv_tokens), dflash_on);
         cache_committed = true;
     }
     const double dec_ms = xe2::core::xe_ms_since(t1);
@@ -9908,8 +11024,13 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         if (spec_on && spec_rounds > 0) {
             const double acc_pct = spec_drafted > 0 ? 100.0 * (double)spec_accepted / (double)spec_drafted : 0.0;
             const double avg_len = 1.0 + (double)spec_accepted / (double)spec_rounds;
-            std::printf("[dflash-2] rounds=%d drafted=%d accepted=%d (%.1f%%, %.2f tok/step) | %s\n",
-                        spec_rounds, spec_drafted, spec_accepted, acc_pct, avg_len, pipe.dflash_stats().c_str());
+            if (dflash_on) {
+                std::printf("[dflash-2] rounds=%d drafted=%d accepted=%d (%.1f%%, %.2f tok/step) | %s\n",
+                            spec_rounds, spec_drafted, spec_accepted, acc_pct, avg_len, pipe.dflash_stats().c_str());
+            } else {
+                std::printf("[sam-tree] rounds=%d drafted=%d accepted=%d (%.1f%%, %.2f tok/step)\n",
+                            spec_rounds, spec_drafted, spec_accepted, acc_pct, avg_len);
+            }
         }
         if (io.print_tokens) xe2::core::xe_print_token_ids(gen.data(), gen.size());
     }
@@ -9967,7 +11088,7 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         Glm5LineageCache* pc;
         bool* ok;
         ~CacheFailClosed() {
-            if (pc && !(*ok)) pc->invalidate_all();
+            if (pc && !(*ok)) pc->invalidate_live();
         }
     } cache_guard{prefix_cache, &cache_committed};
 
@@ -10224,7 +11345,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         DsLineageCache* pc;
         bool* ok;
         ~CacheFailClosed() {
-            if (pc && !(*ok)) pc->invalidate_all();
+            if (pc && !(*ok)) pc->invalidate_live();
         }
     } cache_guard{pc_active ? prefix_cache : nullptr, &cache_committed};
 
@@ -10636,6 +11757,7 @@ static void print_usage() {
         "  xe-serve update [--check] [--prebuilt] [--pre] [--json]\n"
         "  xe-serve run --model <dir> [--port 8000] [overrides...]   (alias for 'serve --auto': maps GPU/RAM and applies optimal flags)\n"
         "  xe-serve launcher|ui [--host 127.0.0.1] [--port 8080] [--serve-port 8000] [--models-dir DIR] [--api-key KEY] [--open]\n"
+        "  xe-serve router --profiles <file.json> [--host 127.0.0.1] [--port 8000] [--api-key KEY] [--allow-control] [--control-api-key KEY] [--default-model ID] [--max-queue N] [--load-timeout-s N] [--idle-timeout-s N] [--kernels DIR]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve bench [--endpoint http://127.0.0.1:8000/v1] [--concurrency c1,c8] [--prompt-tokens 4096] [--output-tokens 128] [--submit]\n"
         "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
@@ -10647,7 +11769,7 @@ static void print_usage() {
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
-        "           [--vision <file_or_dir> | --no-vision] [--vision-residency auto|vram|ram] [--image <path>] (Native Qwen4 Vision)\n"
+        "           [--vision <file_or_dir> | --no-vision] [--vision-residency auto|vram|ram] [--image <path>] [--base-metadata <dir>]\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all|auto]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
@@ -10729,7 +11851,7 @@ static void print_usage() {
         "                                Requires --dflash for tap geometry; incompatible with serve/TP/PP/structured output.\n"
         "  --eval-seq-logits IN OUT     Write teacher-forced decode/verify row logits as [S,L,V] FP16.\n"
         "  --eval-prefill-logits IN OUT Write row logits scored after the real chunked prefill path as [S,L,V] FP16\n"
-        "                                (single-GPU Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense; unsupported shapes fail closed).\n"
+        "                                (single-GPU Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense, Muse Glimmer; unsupported shapes fail closed).\n"
         "  --eval-prefill-split P       With --eval-seq-logits: prefill [0,P), score [P,L) as [S,L-P,V] FP16.\n"
         "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
         "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
@@ -10970,6 +12092,60 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
     return 0;
 }
 
+static std::atomic<xe2::router::RouterServer*> g_active_router{nullptr};
+static void router_signal_handler(int) {
+    if (auto* srv = g_active_router.load(std::memory_order_acquire)) {
+        srv->request_stop_signal_safe();
+    }
+}
+
+static int run_router_subcommand(int argc, char** original_argv, int arg_offset = 2) {
+    using namespace xe2::router;
+    RouterServerConfig rcfg;
+    std::string err;
+    const int pr = parse_router_args(argc - arg_offset, original_argv + arg_offset, rcfg, err);
+    if (pr == 1) {
+        std::fputs(router_usage().c_str(), stdout);
+        return 0;
+    }
+    if (pr != 0) {
+        std::fprintf(stderr, "Error: %s\n\n%s", err.c_str(), router_usage().c_str());
+        return 2;
+    }
+    xe2::mask_secret_argv(argc, original_argv);
+
+    char exe_buf[PATH_MAX] = {};
+    const ssize_t exe_len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (exe_len > 0) {
+        exe_buf[exe_len] = '\0';
+        rcfg.xe_serve_exe = exe_buf;
+    } else if (argc > 0 && original_argv[0]) {
+        rcfg.xe_serve_exe = original_argv[0];
+    }
+
+    RouterCatalog catalog;
+    if (!load_router_catalog_file(rcfg.profiles_path, catalog, err, 1)) {
+        std::fprintf(stderr, "Error: %s\n", err.c_str());
+        return 2;
+    }
+
+    const std::string listen_host = rcfg.host;
+    RouterServer server(std::move(rcfg), std::move(catalog));
+    if (!server.start(err)) {
+        std::fprintf(stderr, "Error: %s\n", err.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[router] Listening on http://%s:%d (Design-C multi-process router)\n",
+                 listen_host.c_str(), server.bound_port());
+    g_active_router.store(&server, std::memory_order_release);
+    std::signal(SIGINT, router_signal_handler);
+    std::signal(SIGTERM, router_signal_handler);
+    server.wait();
+    g_active_router.store(nullptr, std::memory_order_release);
+    server.stop();
+    return 0;
+}
+
 struct MainTopologyDevice {
     xe2::TopologyGpu topo;
     uint32_t device_id = 0;
@@ -11109,6 +12285,15 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         if (cmd == "launcher" || cmd == "ui") return run_launcher_subcommand(argc, original_argv);
+        if (cmd == "router") return run_router_subcommand(argc, original_argv, 2);
+        if (cmd == "serve") {
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view arg(original_argv[i]);
+                if (arg == "--profiles" || arg.rfind("--profiles=", 0) == 0) {
+                    return run_router_subcommand(argc, original_argv, 2);
+                }
+            }
+        }
         if (cmd == "doctor") {
             return xe2::doctor::run_doctor_subcommand(argc, original_argv, [] {
                 int battlemage_visible = 0;
@@ -11295,6 +12480,7 @@ static int run_main(int argc, char** original_argv) {
     int vision_gpu_idx = -1; // --vision-gpu <idx>: optional dedicated GPU ordinal for asymmetric ViT/ingest offload
     std::string frame_socket_path; // --frame-socket <path>: optional AF_UNIX XEF1 binary frame ingest socket
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
+    std::string base_metadata_dir;            // --base-metadata <dir> (base metadata overlay for W4 bundles e.g. MiniCPM-o 5.5)
     std::string verify_vision_png;
     std::string verify_vision_ref;
     std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head: raw int32 path, "auto", or "" (sidecar)
@@ -11439,6 +12625,7 @@ static int run_main(int argc, char** original_argv) {
     int cli_top_k = 0;
     uint64_t seed = 42;
     xe2::SamplingParams cli_sampling;
+    uint32_t cli_sampling_explicit = 0; // bitmask of sampling filters actually passed on the CLI (#575)
 
     auto parse_int = [](const std::string& flag, const std::string& s) -> int {
         size_t idx = 0;
@@ -11493,7 +12680,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--version" || a == "-V") {
             // One line, stable token order; "xe-serve <semver>" stays the leading prefix for older scripts.
             std::printf("xe-serve %s (commit %s, kernel-pack %s/sha256 %.8s, pack-schema %d, api %s, features: %s)\n",
-                        XE_SERVE_VERSION, XE_SERVE_BUILD_COMMIT, XE_SERVE_KERNEL_PACK_VERSION,
+                        XE_SERVE_VERSION, xe_serve_build_commit(), XE_SERVE_KERNEL_PACK_VERSION,
                         XE_SERVE_KERNEL_PACK_SHA256, XE_SERVE_KERNEL_PACK_SCHEMA, XE_SERVE_API_VERSION,
                         XE_SERVE_FEATURES);
             return 0;
@@ -11514,6 +12701,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--port") port = parse_int(a, next_val(a, i));
         else if (a == "--served-model-name") served_model_name = next_val(a, i);
         else if (a == "--model") model_dir = next_val(a, i);
+        else if (a == "--base-metadata") base_metadata_dir = next_val(a, i);
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
         else if (a == "--device") { device_idx = parse_int(a, next_val(a, i)); device_set = true; }
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
@@ -11795,24 +12983,34 @@ static int run_main(int argc, char** original_argv) {
             cli_sampling.penalty_last_n = parse_int(a, next_val(a, i));
             if (cli_sampling.penalty_last_n < 0)
                 throw std::runtime_error("--penalty-last-n requires a nonnegative integer");
+            cli_sampling_explicit |= xe2::kSamplingFilterPenaltyLastN;
         }
-        else if (a == "--no-repetition-guard") cli_sampling.repetition_guard = false;
-        else if (a == "--repetition-guard") cli_sampling.repetition_guard = true;
+        else if (a == "--no-repetition-guard") {
+            cli_sampling.repetition_guard = false;
+            cli_sampling_explicit |= xe2::kSamplingFilterRepetitionGuard;
+        }
+        else if (a == "--repetition-guard") {
+            cli_sampling.repetition_guard = true;
+            cli_sampling_explicit |= xe2::kSamplingFilterRepetitionGuard;
+        }
         else if (a == "--repetition-guard-window") {
             cli_sampling.repetition_guard_window = parse_int(a, next_val(a, i));
             if (cli_sampling.repetition_guard_window < 16)
                 throw std::runtime_error("--repetition-guard-window requires an integer >= 16");
+            cli_sampling_explicit |= xe2::kSamplingFilterRepetitionGuardWindow;
         }
         else if (a == "--max-generation-seconds") {
             const float value = parse_f32(a, next_val(a, i));
             if (!(value >= 0.0f))
                 throw std::runtime_error("--max-generation-seconds requires a nonnegative number");
             cli_sampling.max_generation_seconds = value;
+            cli_sampling_explicit |= xe2::kSamplingFilterMaxGenerationSeconds;
         }
         else if (const auto* option = xe2::sampling_filter_for_flag(a)) {
             const float value = parse_f32(a, next_val(a, i));
             if (!option->accepts(value)) throw std::runtime_error(a + " must be in " + option->interval);
             cli_sampling.*option->field = value;
+            cli_sampling_explicit |= option->explicit_bit;
         }
         else throw std::runtime_error("Unknown CLI flag: " + a);
     }
@@ -12121,8 +13319,9 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_dense_type = (model_type == "qwen4" || model_type == "qwen4_text");
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
-    const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4" ||
-                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text"); // --tp, --max-concurrent, --dflash
+    const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
+                                  model_type == "qwen4" || model_type == "qwen4_exp" ||
+                                  model_type == "qwen4_exp_text"); // --tp, --max-concurrent, --dflash
     std::string residency_key;
     if (const char* key = std::getenv("XE_SERVE_RESIDENCY_KEY")) {
         residency_key = key;
@@ -12136,6 +13335,15 @@ static int run_main(int argc, char** original_argv) {
     const bool nemochonk_type = (model_type == "nemochonk");
     const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
     const bool hy41_type = (model_type == "hy_v4_flash");
+    const bool minicpmo_type = (model_type == "minicpmo");
+    if (!base_metadata_dir.empty()) {
+        if (!minicpmo_type) {
+            throw std::runtime_error("Fail-closed: --base-metadata is only supported on minicpmo checkpoints (got model_type=" + model_type + ")");
+        }
+        if (!fs::is_directory(base_metadata_dir)) {
+            throw std::runtime_error("Fail-closed: --base-metadata path is not a directory: " + base_metadata_dir);
+        }
+    }
     // XE_GLM5_EP: GLM-5.3's env alias for --ep (XE_DSV41_EP still accepted; --ep flag wins over both).
     if (glm5_type && ep_arg.empty()) {
         const char* ge = std::getenv("XE_GLM5_EP");
@@ -12608,10 +13816,13 @@ static int run_main(int argc, char** original_argv) {
     if (muse_glimmer_type && prefill_chunk > 4096) {
         throw std::runtime_error("--prefill-chunk must be in 0..4096 on muse_glimmer (got " + std::to_string(prefill_chunk) + ")");
     }
+    if (model_type == "minicpmo" && prefill_chunk > 2048) {
+        throw std::runtime_error("--prefill-chunk must be in 0..2048 on minicpmo (got " + std::to_string(prefill_chunk) + ")");
+    }
     if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && !muse_glimmer_type && !hy41_type &&
-        model_type != "nemotron_h" && model_type != "inkling2_loop" && model_type != "lfm3" && prefill_chunk > 128) {
-        // Gemma-4, Llama/Qwen3 and LFM3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3/LFM3 up to 2048).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk, muse_glimmer and lfm3");
+        model_type != "nemotron_h" && model_type != "inkling2_loop" && model_type != "lfm3" && model_type != "minicpmo" && prefill_chunk > 128) {
+        // Gemma-4, Llama/Qwen3, LFM3 and MiniCPM-o validate the chunk in the engine.
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk, muse_glimmer, lfm3 and minicpmo");
     }
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
@@ -12657,12 +13868,12 @@ static int run_main(int argc, char** original_argv) {
     }
     const bool gemma4_type = (model_type == "gemma4" || model_type == "gemma4_text");
     const bool eval_seq_supported = qwen4_moe_type || qwen3_hybrid_type || gemma4_type;
-    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type;
+    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type || muse_glimmer_type;
     if (!eval_seq_in.empty() && !eval_seq_supported) {
         throw std::runtime_error("Fail-closed: --eval-seq-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, and Gemma-4 only (got model_type=" + model_type + ")");
     }
     if (!eval_prefill_in.empty() && !eval_prefill_supported) {
-        throw std::runtime_error("Fail-closed: --eval-prefill-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, and Llama/Qwen3 dense only (got model_type=" + model_type + ")");
+        throw std::runtime_error("Fail-closed: --eval-prefill-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense, and Muse Glimmer only (got model_type=" + model_type + ")");
     }
     if (want_dflash && qwen3_hybrid_type) {
         if (!dflash2_dir.empty()) {
@@ -12711,12 +13922,13 @@ static int run_main(int argc, char** original_argv) {
                     return 1;
                 }
             }
-            if (!set_dflash_k) dflash_k = muse_batch_mode ? 7 : 15;
-            // XE_MUSE_ADAPTIVE_K=1: adaptive-K policy adapts depth within [1, K], so the
-            // (K+1)*C <= 64 constraint (which assumes every slot drafts K every step) is
-            // relaxed — the policy keeps M bounded by admitting only ratio-optimal depths.
+            if (!set_dflash_k) dflash_k = muse_batch_mode ? xe2::muse_batch::adaptive_draft_ceiling() : 15;
+            // XE_MUSE_ADAPTIVE_K=1 + XE_MUSE_JOINT_ADMIT=1: joint admission caps sum(k_s + 1) <= 64
+            // across all decoding slots, so the static (K+1)*C <= 64 startup check is relaxed while
+            // still enforcing K <= 15 below.
             const bool adaptive_k_relaxed = muse_batch_mode && set_dflash_k &&
-                xe2::muse_batch::muse_adaptive_k_enabled();
+                xe2::muse_batch::muse_adaptive_k_enabled() &&
+                xe2::muse_batch::muse_joint_admit_enabled();
             if (muse_batch_mode && set_dflash_k && !adaptive_k_relaxed &&
                 (dflash_k > 15 || (dflash_k + 1) * max_concurrent > 64))
                 throw std::runtime_error("Muse batching requires K <= 15 and (K+1) * max-concurrent <= 64");
@@ -12906,8 +14118,11 @@ static int run_main(int argc, char** original_argv) {
         return 1;
     }
     const int df_block = (qwen4_moe_type && !dflash_dir.empty()) ? xe2::peek_dflash2_block_size(dflash_dir) : 0;
+    const int q4_auto_suf_ext = (df_block > 0 && suffix_k == 0 && dflash_k == df_block - 1 && xe2::suffix_ext_enabled())
+        ? xe2::kSuffixExtDefault : 0;
+    const int q4_eff_suf_k = (suffix_k > 0) ? suffix_k : q4_auto_suf_ext;
     const int q4_ext_k = df_block > 0
-        ? std::min(15, (dflash_k >= df_block) ? std::max(dflash_k, suffix_k) : (dflash_k + suffix_k))
+        ? std::min(15, (dflash_k >= df_block) ? std::max(dflash_k, suffix_k) : (dflash_k + q4_eff_suf_k))
         : 0;
     const auto q4_chain_default = [&](int verify_rows) {
         return !(serve_mode && max_concurrent > 1) &&
@@ -12949,12 +14164,15 @@ static int run_main(int argc, char** original_argv) {
     }
 
     // Load native C++ tokenizer when needed (--serve, --chat, --prompt, or a budget: its reasoning tags)
+    const std::string resolved_mcpo_meta =
+        minicpmo_type ? xe2::resolve_minicpmo55_base_metadata_dir(model_dir, base_metadata_dir) : std::string{};
+    const std::string meta_dir = !resolved_mcpo_meta.empty() ? resolved_mcpo_meta : model_dir;
     Tokenizer tok;
     const bool text_mode = !chat_text.empty() || !prompt_text.empty();
     if (serve_mode || text_mode || thinking_token_budget >= 0) {
         auto tt0 = std::chrono::steady_clock::now();
-        if (!tok.load(model_dir)) {
-            std::fprintf(stderr, "Error: failed to load %s/tokenizer.json\n", model_dir.c_str());
+        if (!tok.load(meta_dir)) {
+            std::fprintf(stderr, "Error: failed to load %s/tokenizer.json\n", meta_dir.c_str());
             return 1;
         }
         auto tt1 = std::chrono::steady_clock::now();
@@ -13006,7 +14224,7 @@ static int run_main(int argc, char** original_argv) {
                     cli_images.push_back(std::move(rimg));
                 }
                 umsg.parts.push_back({ChatContentPart::Kind::Text, chat_text, 0});
-            } else if (!cli_image_paths.empty() && !muse_glimmer_type) {
+            } else if (!cli_image_paths.empty() && !muse_glimmer_type && !minicpmo_type) {
                 xe2::Qwen4VisionConfig vcfg;
                 xe2::vision::load_vision_config_from_dir(model_dir, vcfg);
                 for (const auto& ipath : cli_image_paths) {
@@ -13064,10 +14282,10 @@ static int run_main(int argc, char** original_argv) {
         }
     }
 
-    xe2::SamplingParams sp = load_model_card_sampling(model_dir);
+    xe2::SamplingParams sp = load_model_card_sampling(meta_dir);
     const int model_card_top_k = sp.top_k;
     sp.seed = seed;
-    xe2::copy_sampling_filters(cli_sampling, sp);
+    xe2::copy_sampling_filters(cli_sampling, sp, cli_sampling_explicit);
     if (force_greedy) { sp.temperature = 0.0f; sp.top_p = 1.0f; sp.top_k = 0; }
     else {
         if (set_temp) sp.temperature = cli_temp;
@@ -13085,7 +14303,7 @@ static int run_main(int argc, char** original_argv) {
 
     // EOS ids: generation_config.json, else config.json / tokenizer_config.json (src/eos_ids.hpp).
     // Fail closed when nothing names one: generating until EOS with another family's ids never stops.
-    const xe2::EosIds eos_info = xe2::load_eos_ids(model_dir, model_type, [&](const std::string& t) -> int {
+    const xe2::EosIds eos_info = xe2::load_eos_ids(meta_dir, model_type, [&](const std::string& t) -> int {
         return tok.is_loaded() ? (int)tok.token_to_id(t) : -1;
     });
     if (eos_info.ids.empty() && (serve_mode || stop_on_eos)) {
@@ -13235,8 +14453,46 @@ static int run_main(int argc, char** original_argv) {
         selected = std::move(glm_selected);
     }
 
+    auto log_pp_auto_plan = [&](const std::vector<int>& candidate_ids, const xe2::PPPlan& plan,
+                                xe2::PPCacheMode mode, const char* fmt_tag, const char* cache_note) {
+        auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
+        std::string gpus, stages;
+        for (size_t i = 0; i < candidate_ids.size(); ++i) {
+            const auto& d = topology_devices[(size_t)candidate_ids[i]];
+            gpus += (i ? ", " : "") + std::to_string(candidate_ids[i]) + ":" + g(stage_fit_vram(d.topo.vram_bytes)) + " GiB " + d.arch_tag;
+        }
+        for (int k = 0; k < plan.pp(); ++k)
+            stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
+                      std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
+        const char* experts = cache_note ? cache_note
+                            : plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
+                                                                             : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
+                                             : "experts: resident in VRAM";
+        std::fprintf(stderr, "[xe-serve] topology (--pp auto%s): %zu GPU%s [%s] -> pp=%d | %s | %s\n",
+                     fmt_tag ? fmt_tag : "", candidate_ids.size(), candidate_ids.size() == 1 ? "" : "s",
+                     gpus.c_str(), plan.pp(), stages.c_str(), experts);
+    };
+
+    const bool dir_is_kroq = xe2::hwpolicy::dir_has_kroq_safetensors_header(model_dir);
     if (pp_auto && !qwen4_moe_type && !moe_pp_family && !muse_glimmer_type) {
-        std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+        if (dir_is_kroq) {
+            try {
+                bool is_kroq = false;
+                const xe2::PPCensus kc = xe2::kroq_pp_census_dir(model_dir, &is_kroq);
+                if (is_kroq && !kc.layer_bytes.empty()) {
+                    std::fprintf(stderr,
+                                 "[xe-serve] --pp auto (format=kroq, exact census=%.2f GiB): model_type=%s runs on one GPU "
+                                 "(pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n",
+                                 (double)kc.resident_total() / 1073741824.0, model_type.c_str());
+                } else {
+                    std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+                }
+            } catch (...) {
+                std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
+        }
         pp_auto = false;
         pp_size = 1;
         selected = explicit_topology_ids.empty() ? choose_topology(1, false) : std::vector<int>{explicit_topology_ids.front()};
@@ -13258,20 +14514,28 @@ static int run_main(int argc, char** original_argv) {
         if (pp_size > 1 && !hy41_type) {
             pp_split_arg = xe2::topology_ids(std::vector<int>(plan.bounds.begin() + 1, plan.bounds.end() - 1));
         }
-        auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
-        std::string gpus, stages;
-        for (size_t i = 0; i < candidate_ids.size(); ++i) {
-            const auto& d = topology_devices[(size_t)candidate_ids[i]];
-            gpus += (i ? ", " : "") + std::to_string(candidate_ids[i]) + ":" + g(stage_fit_vram(d.topo.vram_bytes)) + " GiB " + d.arch_tag;
+        log_pp_auto_plan(candidate_ids, plan, mode, dir_is_kroq ? ", format=kroq" : "", nullptr);
+    } else if (pp_auto && dir_is_kroq && (muse_glimmer_type || nemochonk_type)) {
+        bool is_kroq = false;
+        const xe2::PPCensus kc = xe2::kroq_pp_census_dir(model_dir, &is_kroq);
+        if (is_kroq && !kc.layer_bytes.empty()) {
+            std::vector<xe2::PPDevice> cand;
+            cand.reserve(selected.size());
+            for (int id : selected) {
+                const auto& d = topology_devices[(size_t)id];
+                cand.push_back({id, stage_fit_vram(d.topo.vram_bytes), d.topo.bandwidth_gbps});
+            }
+            const std::vector<int> candidate_ids = selected;
+            const xe2::PPCacheMode mode = muse_glimmer_type ? xe2::PPCacheMode::Off : xe2::PPCacheMode::Auto;
+            const xe2::PPPlan plan = xe2::pp_auto_plan(kc, cand, mode);
+            pp_size = plan.pp();
+            pp_auto = false;
+            pp_set = true;
+            selected = plan.devices;
+            const char* note = muse_glimmer_type ? "dense: resident in VRAM"
+                             : plan.moe_cache ? "experts: streamed via engine tiering" : "experts: resident in VRAM";
+            log_pp_auto_plan(candidate_ids, plan, mode, ", format=kroq", note);
         }
-        for (int k = 0; k < plan.pp(); ++k)
-            stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
-                      std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
-        const char* experts = plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
-                                                                             : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
-                                             : "experts: resident in VRAM";
-        std::fprintf(stderr, "[xe-serve] topology (--pp auto): %zu GPU%s [%s] -> pp=%d | %s | %s\n", candidate_ids.size(), candidate_ids.size() == 1 ? "" : "s",
-                     gpus.c_str(), pp_size, stages.c_str(), experts);
     }
     if (selected.empty()) throw std::runtime_error("Fail-closed: GPU topology selection produced no device");
     device_idx = selected.front();
@@ -13287,7 +14551,7 @@ static int run_main(int argc, char** original_argv) {
         return xe2::q4_nvme_source_tag(
             {model_dir, ngram_table_path, env("XE_LORA"), env("XE_MTP_WEIGHTS"), loop_dir,
              vision_weights_path, dflash_dir, dflash_vocab_map, kernel_dir},
-            {XE_SERVE_VERSION, XE_SERVE_BUILD_COMMIT, env("XE_LORA_SCALE"), env("XE_LOOP_ZERO_GATES"),
+            {XE_SERVE_VERSION, xe_serve_build_commit(), env("XE_LORA_SCALE"), env("XE_LOOP_ZERO_GATES"),
              env("XE_MOE_CPU_COLD"), env("XE_DF_KV_INT8"), env("XE_DFLASH_TP"),
              env("XE_DFLASH_W4"), env("XE_DFLASH_BF16"), env("XE_DFLASH_INGEST_BF16"),
              std::to_string(tp_prefill_int8), std::to_string(force_spirv)});
@@ -13384,6 +14648,18 @@ static int run_main(int argc, char** original_argv) {
     // serving templates use (forward_batch, slots, prefix snapshots, logits readback).
     auto serve_qwen4_group = [&](auto& tp_engine, int chunk, const char* par_label, int par_size) -> int {
         using GroupT = std::remove_reference_t<decltype(tp_engine)>;
+        if (!tp_engine.ranks_.empty()) {
+            int min_rank_batch = tp_engine.ranks_[0]->max_batch_;
+            for (size_t r = 1; r < tp_engine.ranks_.size(); ++r)
+                min_rank_batch = std::min(min_rank_batch, tp_engine.ranks_[r]->max_batch_);
+            if (min_rank_batch < chunk) {
+                // Engine construction may auto-reduce the cold prefill chunk to fit deferred TP MoE
+                // weights + scratch + reserve (#535); every scheduler chunk must match the smallest arena.
+                std::fprintf(stderr, "[Qwen4-%s] using prefill chunk %d (auto-reduced from %d to fit VRAM)\n",
+                             par_label, min_rank_batch, chunk);
+                chunk = min_rank_batch;
+            }
+        }
         if (!tp_engine.l0s_.empty()) {
             apply_vision_auto_decision(tp_engine.l0s_[0]->total_vram_bytes_);
             recalc_vision_reserve();
@@ -13651,6 +14927,177 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     };
 
+    if (minicpmo_type) {
+        if (tp_size != 1 || pp_size != 1 || pp_auto || ep_size > 1) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 currently runs on a single GPU (--tp/--pp/--ep are unsupported)");
+        }
+        if (max_concurrent != 1) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 currently supports --max-concurrent 1 only");
+        }
+        if (kv_dtype_str != "bf16" || (kv_quant_explicit && kv_quant != xe2::Q4KvQuant::Bf16)) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 supports BF16 KV only");
+        }
+        if (want_dflash || !dflash_dir.empty() || !dflash2_dir.empty() || dspark_k > 0 || mtp_k > 0 || suffix_k > 0 || want_loop) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 does not ship MTP/drafter/loop tensors");
+        }
+        if (!vision_path.empty()) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 loads embedded vision weights from --model; separate --vision <path> is not supported");
+        }
+        xe2::MiniCPMO55LoadOptions mopt;
+        mopt.model_dir = model_dir;
+        mopt.base_metadata_dir = base_metadata_dir;
+        mopt.kernel_dir = kernel_dir;
+        mopt.device_idx = selected.empty() ? device_idx : selected[0];
+        mopt.max_seq = max_seq;
+        if (prefill_chunk > 0) mopt.prefill_chunk = prefill_chunk;
+        mopt.load_vision = !no_vision;
+        mopt.load_audio = xe2::env_flag_on("XE_MCPO_AUDIO");
+        mopt.load_talker = xe2::env_flag_on("XE_MCPO_TALKER");
+        xe2::MiniCPMO55Engine engine(mopt);
+        if (!cli_image_paths.empty() && !engine.has_vision()) {
+            throw std::runtime_error("Fail-closed: --image on MiniCPM-o 5.5 requires vision weights (remove --no-vision)");
+        }
+        const int mcpo_img_s = tok.is_loaded() ? tok.token_to_id("<image>") : 248078;
+        const int mcpo_unk   = tok.is_loaded() ? tok.token_to_id("<unk>")   : 248077;
+        const int mcpo_img_e = tok.is_loaded() ? tok.token_to_id("</image>") : 248079;
+        const int mcpo_im_end = tok.is_loaded() ? tok.token_to_id("<|im_end|>") : 248046;
+        if (serve_mode) {
+            const uint64_t mcpo_pc_budget =
+                (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
+            MiniCPMO55PrefixCache mcpo_pc(prefix_cache_enabled, mcpo_pc_budget, mcpo_im_end);
+            HttpServerConfig hc;
+            hc.host = host;
+            hc.port = port;
+            hc.cors_origin = cors_origin;
+            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
+            hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
+            hc.device_name = engine.runtime().device_name_;
+            hc.vram_gib = (double)engine.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+            hc.vram_bytes = [&engine] { return engine.vram_bytes(); };
+            hc.max_seq = engine.max_seq();
+            hc.default_max_tokens = default_max_tokens;
+            hc.compact_threshold = compact_threshold;
+            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hc.sse_keep_alive_interval = sse_keep_alive_interval;
+            hc.header_timeout_seconds = header_timeout_s;
+            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
+            hc.request_timeout_seconds = request_timeout_s;
+            hc.default_sampling = sp;
+            hc.model_card_top_k = model_card_top_k;
+            hc.default_thinking = enable_thinking;
+            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            hc.default_effort_explicit = hc.default_thinking && cli_effort_explicit;
+            hc.default_effort_medium = hc.default_thinking && cli_effort_medium;
+            hc.default_thinking_token_budget = thinking_token_budget;
+            hc.default_thinking_budget_message = thinking_budget_message;
+            hc.thinking_budget_enforced = false;
+            hc.api_key = api_key;
+            hc.idle_exit_seconds = idle_exit_seconds;
+            hc.version = XE_SERVE_VERSION;
+            hc.drafter = "none";
+            hc.prefix_cache = prefix_cache_enabled;
+            hc.vision = engine.has_vision();
+            if (engine.has_vision()) {
+                hc.vision_vram_mib = (int)std::lround((double)engine.vision()->vram_bytes() / (1024.0 * 1024.0));
+                const auto vcfg = engine.config().vision;
+                hc.vision_probe = [vcfg](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) -> bool {
+                    int w = 0, h = 0;
+                    std::vector<uint8_t> rgb;
+                    if (!xe2::vision::decode_image_rgb(b, n, w, h, rgb, e)) return false;
+                    const auto g = xe2::compute_minicpmo55_vision_grid(
+                        w, h, vcfg.scale_resolution, vcfg.patch_size, vcfg.downsample_16x);
+                    gh = g.out_h;
+                    gw = g.out_w;
+                    nt = g.num_vision_rows();
+                    return true;
+                };
+            }
+            return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                std::vector<MiniCPMO55ImageSig> img_sigs;
+                std::vector<xe2::MiniCPMO55EncodedImage> enc_imgs;
+                std::vector<xe2::MiniCPMO55MediaRowSpan> media_spans;
+                if (!req.images.empty()) {
+                    if (!engine.has_vision()) {
+                        throw std::runtime_error("Fail-closed: image request received on MiniCPM-o 5.5 with vision disabled");
+                    }
+                    img_sigs = locate_minicpmo55_image_sigs(mcpo_img_s, mcpo_unk, mcpo_img_e, req.prompt_ids, req.images);
+                    const int cached_len = mcpo_pc.peek_match_len(req.prompt_ids, img_sigs);
+                    enc_imgs.reserve(req.images.size());
+                    const int max_px = engine.config().vision.scale_resolution * engine.config().vision.scale_resolution;
+                    for (size_t i = 0; i < req.images.size(); ++i) {
+                        // Skip SigLIP encoding for images completely covered by the prefix cache hit.
+                        if (img_sigs[i].end_index + 1 <= cached_len) continue;
+                        auto enc = engine.vision()->encode_image_bytes(
+                            req.images[i].bytes.data(), req.images[i].bytes.size(), max_px);
+                        if (enc.num_tokens != img_sigs[i].num_tokens) {
+                            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision placeholder mismatch (got " +
+                                                     std::to_string(img_sigs[i].num_tokens) + " <unk> tokens, expected " +
+                                                     std::to_string(enc.num_tokens) + ")");
+                        }
+                        enc_imgs.push_back(std::move(enc));
+                        xe2::MiniCPMO55MediaRowSpan span;
+                        span.start_index = img_sigs[i].start_index;
+                        span.embeds_bf16 = enc_imgs.back().embeds_bf16.data();
+                        span.num_tokens = enc_imgs.back().num_tokens;
+                        span.grid_h = enc_imgs.back().grid_h;
+                        span.grid_w = enc_imgs.back().grid_w;
+                        media_spans.push_back(span);
+                    }
+                }
+                run_minicpmo55_session(engine, req.prompt_ids, media_spans, req.max_tokens,
+                                       req.stop_on_eos, eos_ids, req.sampling, "", io,
+                                       &mcpo_pc, &img_sigs);
+                return st;
+            });
+        }
+        std::vector<xe2::MiniCPMO55EncodedImage> cli_enc;
+        std::vector<xe2::MiniCPMO55MediaRowSpan> cli_spans;
+        if (!cli_image_paths.empty()) {
+            if (chat_text.empty()) {
+                throw std::runtime_error("Fail-closed: --image on MiniCPM-o 5.5 requires --chat <text>");
+            }
+            std::vector<ChatMessage> msgs;
+            if (!system_text.empty()) msgs.push_back({"system", system_text, ""});
+            ChatMessage umsg;
+            umsg.role = "user";
+            umsg.content = chat_text;
+            cli_enc.reserve(cli_image_paths.size());
+            const int max_px = engine.config().vision.scale_resolution * engine.config().vision.scale_resolution;
+            for (const auto& ipath : cli_image_paths) {
+                std::ifstream ifs(ipath, std::ios::binary);
+                if (!ifs) throw std::runtime_error("Cannot open --image file: " + ipath);
+                std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                auto enc = engine.vision()->encode_image_bytes(bytes.data(), bytes.size(), max_px);
+                umsg.parts.push_back({ChatContentPart::Kind::Image, "", enc.num_tokens});
+                cli_enc.push_back(std::move(enc));
+            }
+            umsg.parts.push_back({ChatContentPart::Kind::Text, chat_text, 0});
+            msgs.push_back(std::move(umsg));
+            ChatTemplateOptions copt;
+            copt.add_generation_prompt = true;
+            copt.enable_thinking = enable_thinking;
+            copt.effort = copt.enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            copt.effort_explicit = copt.enable_thinking && cli_effort_explicit;
+            copt.is_medium_effort = copt.enable_thinking && cli_effort_medium;
+            prompt = tok.encode_chat(model_type, msgs, copt);
+            stop_on_eos = true;
+            if ((int)prompt.size() >= max_seq) {
+                throw std::runtime_error("Prompt length " + std::to_string(prompt.size()) +
+                                         " >= max_seq " + std::to_string(max_seq));
+            }
+            cli_spans = align_minicpmo55_vision_spans(mcpo_img_s, mcpo_unk, mcpo_img_e, prompt, cli_enc);
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_minicpmo55_session(engine, prompt, cli_spans, max_tokens, stop_on_eos, eos_ids, sp,
+                                        dump_logits_path, io);
+        finish_cli_io(dec);
+        return rc;
+    }
+
     if (dsv41_type) {
         xe2::DeepseekV41PipelineOptions po;
         po.force_spirv = force_spirv;
@@ -13788,12 +15235,7 @@ static int run_main(int argc, char** original_argv) {
         po.force_spirv = force_spirv;
         po.ep = ep_size;
         po.tp = tp_size;
-        if (tp_size > 1 || ep_size > 1) {
-            po.pp = 1;
-        } else {
-            if (pp_auto || implicit_moe_pp) po.pp = 0;
-            else po.pp = pp_size;
-        }
+        po.pp = xe2::resolve_nemochonk_pp(tp_size, ep_size, pp_size, pp_auto, implicit_moe_pp);
         po.devices = selected;
         po.host_tier_disabled = moe_host_off;
         if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
@@ -13814,8 +15256,8 @@ static int run_main(int argc, char** original_argv) {
             if (!set_draft_k) draft_k = 7;
             po.model.dflash2_dir = dflash2_dir;
             po.model.verify_rows = draft_k + 1;
-            if (prefix_cache_enabled) {
-                std::fprintf(stderr, "[nc-dflash2] disabling prefix reuse until draft KV snapshots are available\n");
+            if (prefix_cache_enabled && tp_size != 1) {
+                std::fprintf(stderr, "[nc-dflash2] disabling prefix reuse for tensor-parallel draft KV\n");
                 prefix_cache_enabled = false;
             }
         }
@@ -13899,6 +15341,7 @@ static int run_main(int argc, char** original_argv) {
             hc.default_thinking = enable_thinking;
             hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
             hc.default_thinking_token_budget = thinking_token_budget;
+            hc.default_thinking_budget_message = thinking_budget_message;
             hc.thinking_budget_enforced = true;
             hc.api_key = api_key;
             hc.idle_exit_seconds = idle_exit_seconds;
@@ -13991,6 +15434,12 @@ static int run_main(int argc, char** original_argv) {
         xe2::MuseGlimmerPipeline pipe(model_dir, po);
         const int eff_dflash_k = pipe.has_dflash() ? std::min(dflash_k, pipe.dflash_max_k()) : 0;
         std::printf("[muse_glimmer] %s | dflash_k=%d\n", pipe.describe().c_str(), eff_dflash_k);
+        if (!eval_prefill_in.empty()) {
+            if (!vision_path.empty() || want_vision || !cli_image_paths.empty()) {
+                throw std::runtime_error("Fail-closed: --eval-prefill-logits on muse_glimmer is text-only (omit --vision/--image)");
+            }
+            return run_muse_glimmer_eval_prefill_logits(pipe, eval_prefill_in, eval_prefill_out, prefill_chunk);
+        }
         if (!vision_path.empty()) {
             throw std::runtime_error("Fail-closed: muse_glimmer loads embedded vision weights from --model; separate --vision <path> is not supported");
         }
@@ -14051,7 +15500,10 @@ static int run_main(int argc, char** original_argv) {
             hc.api_key = api_key;
             hc.idle_exit_seconds = idle_exit_seconds;
             hc.version = XE_SERVE_VERSION;
-            hc.drafter = eff_dflash_k > 0 ? "dflash2" : "none";
+            hc.drafter = eff_dflash_k > 0
+                ? "dflash2"
+                : ((!muse_batch_mode && pipe.can_sam_tree() && xe2::MuseSpecPolicy::sam_tree_enabled())
+                       ? "sam-tree" : "none");
             hc.vision = (mg_vision != nullptr);
             hc.vision_vram_mib = mg_vision_vram_mib;
             if (mg_vision) {
@@ -14814,13 +16266,9 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Qwen4 MoE engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        if (moe_cache.enabled && prefill_chunk == 0) {
-            // Prefill scratch grows with the chunk; the cache wants the VRAM for expert slots instead.
-            // Unset or 0 means no cap (as in L0Runtime), so only a real cap of at most 10 GiB shrinks the chunk.
-            const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
-            chunk = (cap_gib > 0.0 && cap_gib <= 10.0) ? 512 : 1024;
-        }
+        const double cap_gib = (moe_cache.enabled && prefill_chunk == 0)
+            ? xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error) : 0.0;
+        int chunk = xe2::qwen4_auto_prefill_chunk_base(prefill_chunk, l0.is_integrated_, moe_cache.enabled, max_seq, cap_gib);
         if (moe_cache.enabled) {
             // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
             // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
@@ -14831,10 +16279,13 @@ static int run_main(int argc, char** original_argv) {
                     std::getenv("XE_DFLASH_W4"), std::getenv("XE_DFLASH_HOST_SEL"));
             }
         }
-        if (!kv_quant_explicit && kv_layout == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Bf16) && moe_cache.enabled && max_seq >= 32768 &&
-            (model_type == "qwen4_moe" || model_type == "qwen4_moe_text")) {
+        const bool is_qwen4_moe = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text");
+        if (xe2::q4_should_auto_int8_kv(kv_quant_explicit, kv_layout, moe_cache.enabled,
+                                        l0.is_integrated_, max_seq, is_qwen4_moe)) {
             kv_layout = xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8);
-            std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for low-VRAM MoE offload (pass --kv-quant bf16 to override)\n");
+            const char* reason = moe_cache.enabled ? "low-VRAM MoE offload" : "UMA integrated GPU";
+            std::fprintf(stderr, "[Qwen4] Auto-enabling --kv-quant int8 for %s (pass --kv-quant bf16 to override)\n",
+                         reason);
         }
         // Demand-paged KV maps VRAM only as a slot's context grows. Older drivers without virtual memory fall back to
         // static KV inside Qwen4Engine. The loop adapter keeps static KV.
@@ -14906,7 +16357,7 @@ static int run_main(int argc, char** original_argv) {
                 req_decode_batch = std::max(req_decode_batch, std::min(xe2::kMaxMultiSlotVerifyM, max_concurrent * (std::min(dflash_k, 7) + 1)));
             }
         }
-        if (prefill_chunk == 0 && !moe_cache.enabled && max_seq >= 4096 && l0.total_vram_bytes_ >= (20ULL << 30)) {
+        if (xe2::qwen4_allow_large_prefill_upgrade(prefill_chunk, l0.is_integrated_, moe_cache.enabled, max_seq, l0.total_vram_bytes_)) {
             // Auto-upgrade to 4096-token prefill chunks when resident weights + KV + post-engine reserves
             // leave >= 3.5 GiB headroom (M=2048 -> M=4096 scratch delta is ~0.81 GiB).
             try {

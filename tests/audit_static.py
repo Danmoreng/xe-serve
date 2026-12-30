@@ -27,7 +27,9 @@ Catches:
 20. Raw host sleep gate across src/** (sleep_for/sleep_until/usleep/nanosleep outside the audited pidfd fallback).
 21. Raw zeMemFree / zeMemAllocDevice gate across src/** (must route through L0Runtime so kernel_dispatch_cache_ is always invalidated).
 """
+import argparse
 import ast
+import concurrent.futures
 import glob
 import os
 import re
@@ -40,14 +42,95 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import add_spdx_headers  # noqa: E402
 
+_AUDIT_JOBS = None
+_GCC_E_CACHE = {}
+
+
+def _mem_avail_gb():
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            info = fh.read()
+        for key in ("MemAvailable:", "MemTotal:"):
+            m = re.search(rf"^{key}\s+(\d+)\s+kB$", info, re.M)
+            if m:
+                return int(m.group(1)) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return 0.0
+
+
+def _default_jobs(mem_gb_per_job=2.0):
+    if _AUDIT_JOBS is not None and _AUDIT_JOBS > 0:
+        return _AUDIT_JOBS
+    cpus = os.cpu_count() or 2
+    avail = _mem_avail_gb()
+    if avail > 0 and mem_gb_per_job > 0:
+        mem_cap = max(1, int(avail // mem_gb_per_job))
+        return max(1, min(cpus, mem_cap))
+    return max(1, cpus)
+
+
+def _gcc_e_key(path, defs=()):
+    return (os.path.abspath(path), tuple(defs))
+
+
+def _run_gcc_e(path, defs=()):
+    r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, path], capture_output=True, text=True)
+    return r.returncode, r.stdout, r.stderr
+
+
+def _warm_gcc_e(pairs, jobs=None):
+    todo = []
+    seen = set()
+    for path, defs in pairs:
+        key = _gcc_e_key(path, defs)
+        if key not in _GCC_E_CACHE and key not in seen:
+            seen.add(key)
+            todo.append((key, path, tuple(defs)))
+    if not todo:
+        return
+    workers = max(1, min(len(todo), jobs or _default_jobs(mem_gb_per_job=0.25)))
+    if workers == 1:
+        for key, path, defs in todo:
+            _GCC_E_CACHE[key] = _run_gcc_e(path, defs)
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(_run_gcc_e, path, defs): key for key, path, defs in todo}
+        for fut in concurrent.futures.as_completed(futs):
+            _GCC_E_CACHE[futs[fut]] = fut.result()
+
+
+def _gcc_e(path, defs=()):
+    key = _gcc_e_key(path, defs)
+    if key not in _GCC_E_CACHE:
+        _GCC_E_CACHE[key] = _run_gcc_e(path, tuple(defs))
+    return _GCC_E_CACHE[key]
+
+
+def _all_cl_preprocess_pairs():
+    cl_paths = sorted(glob.glob(f"{ROOT}/kernels/*.cl"))
+    cl_flags = {}
+    for _stem, cl_file, opts, *_ in _parse_build_all_targets():
+        defs = tuple(tok for tok in opts.split() if tok.startswith("-D"))
+        cl_flags.setdefault(cl_file, set()).add(defs)
+    pairs = []
+    for path in cl_paths:
+        bn = os.path.basename(path)
+        pairs.append((path, ()))
+        for defs in sorted(cl_flags.get(bn, {()})):
+            pairs.append((path, defs))
+    return pairs
+
 
 def check_macro_self_shadowing():
+    cl_paths = sorted(glob.glob(f"{ROOT}/kernels/*.cl"))
+    _warm_gcc_e([(p, ()) for p in cl_paths])
     bad = []
-    for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
-        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", path], capture_output=True, text=True)
+    for path in cl_paths:
+        _rc, stdout, _stderr = _gcc_e(path, ())
         hits = re.findall(
             r"\b(?:const\s+)?(?:int|uint|long|ulong|float|ushort|short|char|uchar|half|bool)\s+([A-Za-z_]\w*)\s*=\s*\(?\s*\1\s*\)?\s*[;,]",
-            r.stdout,
+            stdout,
         )
         if hits:
             bad.append((os.path.basename(path), hits))
@@ -70,14 +153,18 @@ def _collect_cl_kernels():
     for _stem, cl_file, opts, *_ in _parse_build_all_targets():
         defs = [tok for tok in opts.split() if tok.startswith("-D")]
         cl_flags.setdefault(cl_file, set()).add(tuple(defs))
-    for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
+    cl_paths = sorted(glob.glob(f"{ROOT}/kernels/*.cl"))
+    _warm_gcc_e(
+        [(path, defs) for path in cl_paths for defs in sorted(cl_flags.get(os.path.basename(path), {()}))]
+    )
+    for path in cl_paths:
         bn = os.path.basename(path)
         file_kernels = set()
         for defs in sorted(cl_flags.get(bn, {()})):
-            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, path], capture_output=True, text=True)
-            if r.returncode != 0:
-                raise AssertionError(f"gcc preprocessing failed for {bn} ({defs}): {r.stderr[-500:]}")
-            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
+            rc, stdout, stderr = _gcc_e(path, defs)
+            if rc != 0:
+                raise AssertionError(f"gcc preprocessing failed for {bn} ({defs}): {stderr[-500:]}")
+            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", stdout):
                 args = [a.strip() for a in m.group(2).split(",") if a.strip()]
                 k_sigs[m.group(1)] = (bn, len(args))
                 file_kernels.add(m.group(1))
@@ -582,10 +669,10 @@ def _parse_build_all_targets():
 
 
 def _preprocessed_kernel_names(cl_path):
-    r = subprocess.run(["gcc", "-E", "-P", "-x", "c", cl_path], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise AssertionError(f"gcc preprocessing failed for {cl_path}: {r.stderr[-500:]}")
-    return sorted(set(re.findall(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(", r.stdout)))
+    rc, stdout, stderr = _gcc_e(cl_path, ())
+    if rc != 0:
+        raise AssertionError(f"gcc preprocessing failed for {cl_path}: {stderr[-500:]}")
+    return sorted(set(re.findall(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(", stdout)))
 
 
 def check_decode128_spill_coverage():
@@ -598,6 +685,9 @@ def check_decode128_spill_coverage():
         for stem, _cl, _opts, _n, check_all, pref in targets
         if not check_all
     }
+    _warm_gcc_e(
+        [(os.path.join(ROOT, "kernels", cl_file), ()) for _s, cl_file, _o, _n, check_all, pref in targets if not check_all and pref]
+    )
     preprocessed = {}
     bad = []
     for stem, cl_file, _opts, _expected_n, check_all, prefixes in targets:
@@ -641,16 +731,41 @@ def check_decode128_spill_coverage():
     print(f"[PASS] VER-019 _decode128 spill-coverage gate ({len(prefixes_by_stem)} filtered builds, {dispatched_checked} dispatched _decode128 lookups covered)")
 
 
-def check_cpp_warnings():
+def _check_single_cpp_warnings(cpp_path):
+    cxx = os.environ.get("CXX") or "g++"
     r = subprocess.run(
-        [os.environ.get("CXX") or "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized",
-         "-Wno-unused-parameter", "-Isrc", "-fsyntax-only", *sorted(glob.glob(f"{ROOT}/src/*.cpp"))],
+        [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized",
+         "-Wno-unused-parameter", "-Isrc", "-fsyntax-only", cpp_path],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     bad = [l for l in r.stdout.splitlines() if "warning:" in l or "error:" in l]
-    if r.returncode != 0 or bad:
+    return cpp_path, r.returncode, bad
+
+
+def check_cpp_warnings(jobs=None):
+    cpp_files = sorted(glob.glob(f"{ROOT}/src/*.cpp"))
+    workers = max(1, min(len(cpp_files), jobs or _default_jobs(mem_gb_per_job=2.0)))
+    # Run largest TUs first so long engine files start at t=0 and don't create a straggler tail.
+    ordered = sorted(cpp_files, key=lambda p: os.path.getsize(p), reverse=True)
+    results = {}
+    if workers == 1:
+        for p in ordered:
+            path, rc, lines = _check_single_cpp_warnings(p)
+            results[path] = (rc, lines)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for path, rc, lines in pool.map(_check_single_cpp_warnings, ordered):
+                results[path] = (rc, lines)
+    bad = []
+    failed = False
+    for p in cpp_files:
+        rc, lines = results[p]
+        if rc != 0:
+            failed = True
+        bad.extend(lines)
+    if failed or bad:
         raise AssertionError("C++ warnings/errors:\n" + "\n".join(bad[:30]))
-    print("[PASS] C++ -Wall -Wextra -Wuninitialized check (0 warnings)")
+    print(f"[PASS] C++ -Wall -Wextra -Wuninitialized check (0 warnings, {len(cpp_files)} files, jobs={workers})")
 
 
 def check_install_sh():
@@ -1744,14 +1859,121 @@ def check_subgroup_reqd_size():
     print(f"[PASS] Subgroup intel_reqd_sub_group_size gate ({len(cl_files)} .cl files, 0 unannotated subgroup kernels)")
 
 
+
+
+def check_math_family_consistency(kernels_dir=None):
+    """Enforce consistent fast-math & FP_CONTRACT semantics within each // @parity-family: <name>."""
+    kdir = kernels_dir or os.path.join(ROOT, "kernels")
+    families = {}
+    for path in sorted(glob.glob(os.path.join(kdir, "*.cl"))):
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+        m = re.search(r"//\s*@parity-family:\s*([A-Za-z0-9_.-]+)", text)
+        if not m:
+            continue
+        fam = m.group(1)
+        # Strip line comments before checking math primitives.
+        code = re.sub(r"//.*", "", text)
+        uses_native_exp = bool(re.search(r"\bnative_exp\s*\(", code))
+        uses_std_exp = bool(re.search(r"(?<![A-Za-z0-9_])exp\s*\(", code))
+        uses_native_recip = bool(re.search(r"\bnative_recip\s*\(", code))
+        uses_std_div = bool(re.search(r"\b1\.0f\s*/\s*[A-Za-z_(]", code))
+        fp_contract_off = bool(re.search(r"#\s*pragma\s+OPENCL\s+FP_CONTRACT\s+OFF\b", text))
+        families.setdefault(fam, []).append(
+            {
+                "file": os.path.basename(path),
+                "native_exp": uses_native_exp,
+                "std_exp": uses_std_exp,
+                "native_recip": uses_native_recip,
+                "std_div": uses_std_div,
+                "fp_contract_off": fp_contract_off,
+            }
+        )
+
+    errors = []
+    for fam, members in sorted(families.items()):
+        if len(members) < 2:
+            continue
+        if any(m["native_exp"] for m in members) and any(m["std_exp"] for m in members):
+            errors.append(
+                f"parity-family '{fam}' mixes native_exp() and exp(): "
+                + ", ".join(f"{m['file']}(native={m['native_exp']},std={m['std_exp']})" for m in members)
+            )
+        if any(m["native_recip"] for m in members) and any(m["std_div"] for m in members):
+            errors.append(
+                f"parity-family '{fam}' mixes native_recip() and 1.0f/: "
+                + ", ".join(f"{m['file']}(native_recip={m['native_recip']},std_div={m['std_div']})" for m in members)
+            )
+        contracts = {m["fp_contract_off"] for m in members}
+        if len(contracts) > 1:
+            errors.append(
+                f"parity-family '{fam}' mismatches '#pragma OPENCL FP_CONTRACT OFF': "
+                + ", ".join(f"{m['file']}(off={m['fp_contract_off']})" for m in members)
+            )
+    if errors:
+        raise AssertionError("OpenCL parity-family math drift detected:\n  " + "\n  ".join(errors))
+    print(f"[PASS] OpenCL parity-family math consistency ({len(families)} tagged families, 0 mismatches)")
+
+
+def check_skill_budget(skills_dir=None, max_kb=None):
+    """Enforce active skills/**/*.md stays compact and all 3 elemental skills exist."""
+    import json
+
+    sdir = skills_dir or os.path.join(ROOT, "skills")
+    if max_kb is None:
+        goals_path = os.path.join(ROOT, "perf", "goals.json")
+        if os.path.exists(goals_path):
+            with open(goals_path, encoding="utf-8") as f:
+                max_kb = float(json.load(f)["global_invariants"]["skills_markdown_budget_kb"])
+        else:
+            max_kb = 95.0
+
+    required = [
+        os.path.join("design-principles", "SKILL.md"),
+        os.path.join("project-goals", "SKILL.md"),
+        os.path.join("empirical-research", "SKILL.md"),
+    ]
+    missing = [r for r in required if not os.path.isfile(os.path.join(sdir, r)) or os.path.getsize(os.path.join(sdir, r)) == 0]
+    if missing:
+        raise AssertionError(f"Missing or empty elemental skills under {sdir}: {missing}")
+
+    md_files = []
+    for dirpath, _dirnames, filenames in os.walk(sdir):
+        for fn in filenames:
+            if fn.endswith(".md"):
+                md_files.append(os.path.join(dirpath, fn))
+    total_bytes = sum(os.path.getsize(p) for p in md_files)
+    total_kb = total_bytes / 1024.0
+    if total_kb > max_kb:
+        raise AssertionError(
+            f"Active skills/**/*.md budget exceeded: {total_kb:.1f} KB > {max_kb:.1f} KB across {len(md_files)} files. "
+            "Move reference material to docs/reference/ or docs/models/."
+        )
+    print(f"[PASS] Active skills budget ({len(md_files)} files, {total_kb:.1f}/{max_kb:.1f} KB, 3 elemental skills present)")
+
+
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Permanent static reliability, ABI, modularity & hygiene gates for xe-serve.")
+    ap.add_argument("-j", "--jobs", type=int, default=None,
+                    help="Max parallel workers for gcc -E and g++ -fsyntax-only (default: RAM-aware CPU count)")
+    ap.add_argument("--skip-cpp", action="store_true",
+                    help="Skip the C++ -O2 -fsyntax-only warning check (for docs-only or rapid inner-loop runs; never in CI)")
+    args = ap.parse_args()
+    if args.jobs is not None:
+        if args.jobs < 1:
+            ap.error("--jobs must be >= 1")
+        _AUDIT_JOBS = args.jobs
+    _warm_gcc_e(_all_cl_preprocess_pairs())
     check_macro_self_shadowing()
     check_kernel_abi()
     check_qwen38_gpu_test_abi()
     check_duplicate_cl_kernels()
     check_decode128_spill_coverage()
     check_subgroup_reqd_size()
-    check_cpp_warnings()
+    if args.skip_cpp:
+        print("[SKIP] C++ -Wall -Wextra -Wuninitialized check (--skip-cpp)")
+    else:
+        check_cpp_warnings()
     check_install_sh()
     check_privacy()
     check_h2d_lifetimes()
@@ -1770,4 +1992,6 @@ if __name__ == "__main__":
     check_igc_2d_block_vector_ptr_bug()
     check_slm_reduction_result_slot()
     check_qwen4_slot_tables_sized()
+    check_math_family_consistency()
+    check_skill_budget()
     print("ALL STATIC STABILITY GATES PASSED!")

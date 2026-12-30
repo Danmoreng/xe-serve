@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
+// @parity-family: dflash_xmx_verify
 //
 // XeDraft-v2 L2-resident shortlist LM head (H22):
 //   12,288 static DPAS-aligned hot rows (12.75 MiB @ H=2048, INT4 g128)

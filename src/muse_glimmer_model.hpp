@@ -176,11 +176,13 @@ public:
                            uint64_t* out_h2d_bytes = nullptr,
                            std::string* out_why = nullptr);
     int chunk_limit() const;
+    int settle_prefill_chunk(); // chunk_limit(), lowered once if its scratch does not fit (single GPU, one slot)
     int slot_pos(int slot) const;
     void reset_slot_kv(int slot);
 
     // Single-active-slot turbo API for batched models (slots >= 1, non-ZC):
     // unlocks per-slot L0 recorded graphs, DFlash-2 tree verify, and async post-verify commit.
+    bool can_sam_tree() const;
     bool can_spec_tree() const;
     void dflash_propose_shard_slot(int slot, int anchor_tok, int anchor_pos, int k_depth,
                                    std::vector<MuseGlimmerTopKRow>& out_unary_shards,
@@ -429,6 +431,7 @@ public:
                              std::vector<MuseGlimmerTopKRow>& fin_rows, std::vector<int>& fin_indices);
     void propose_batch(const std::vector<Proposal>& jobs);
     void commit_batch(const std::vector<int>& counts);
+    bool can_sam_tree() const;
     bool can_spec_tree() const;
     int dflash_propose_tree_slot(int slot, int anchor_tok, int anchor_pos, int k_depth, int tree_width,
                                  const SamplingParams& sp, float tree_temp, bool use_tree_noise,

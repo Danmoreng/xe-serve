@@ -12,19 +12,20 @@
 // kernel is then compared bitwise with plain reference math written from its specification:
 //   1. Emulator fidelity on kernels that are unchanged and verified on hardware: qwen4_moe_w4a8_dpas_tile128_bf16,
 //      qwen4_moe_silu_actq8_had128, qwen4_moe_gather_i8, qwen4_moe_reduce_add_shared_inv_bf16,
-//      qwen4_moe_bucket_slm, qwen4_hc_down_w8a16_pre_s16.
+//      qwen4_hc_down_w8a16_pre_s16.
 //   2. Fused W4A8 gate_up + SiLU + FWHT128 + actq8 at I = 128 / 256 / 384 / 512 (every I % 128 == 0 the dispatch
 //      accepts) == tile128 + silu_actq8_had128 == reference, over tile lengths up to 128, invalid-expert tiles, idle
 //      work-groups, with and without bias, and the scattered (Perm) unfused store path.
 //   3. Token-major qwen4_moe_gather_i8_tok == qwen4_moe_gather_i8 == reference.
 //   4. Wide qwen4_moe_reduce_add_shared_inv_w_bf16 == qwen4_moe_reduce_add_shared_inv_bf16 == reference, with the
 //      per-element FP32 fma chain in k order.
-//   5. qwen4_moe_bucket_slm_inv: same tile table as qwen4_moe_bucket_slm, Perm / InvPerm are inverses and every
-//      (token, k) lands inside its expert's slot range.
+//   5. qwen4_moe_bucket_slm_hist + _scatter: tile tables and stable order match the reference with or without
+//      InvPerm. Exercise uneven chunks and expert IDs routed into the overflow bucket.
 //   6. HC prefill: qwen4_hc_down_w8a16_pre == _s16 == reference, qwen4_hc_up_w8a16_pre == _v2 == reference; the
 //      opt-in W8A8 trio (qwen4_hc_norm_actq8_pre, qwen4_hc_down_w8a8_pre, qwen4_hc_up_w8a8_pre) == reference, and
 //      == the W8A16 kernels on int8-exact activations and unit scales (to within one BF16 ulp: the two paths sum in
 //      different FP32 orders).
+//   7. Four-row W8A16 decode, comparing split and unsplit kernels to the corresponding FP32 reduction orders.
 //
 // What the emulator does not model: register pressure / spills (the 0-spill gate stays with kernels/build_all.sh),
 // timing, L1 prefetches (no-ops here), the exact GPU `exp` / `native_exp` (both use the host expf in every kernel
@@ -102,11 +103,13 @@ int   emu_atomic_add(void* p, int nbytes, int add);
 EMU_OVLD EMU_CONV int8   intel_sub_group_i8_i8_matrix_mad_k32(short8 a, int8 b, int8 c);
 EMU_OVLD EMU_CONV int8   intel_sub_group_bf16_bf16_matrix_mad_k16(short8 a, int8 b, int8 c);
 EMU_OVLD EMU_CONV float8 intel_sub_group_bf16_bf16_matrix_mad_k16(short8 a, int8 b, float8 c);
+EMU_OVLD EMU_CONV float4 intel_sub_group_bf16_bf16_matrix_mad_k16(short4 a, int8 b, float4 c);
 EMU_OVLD EMU_CONV float  intel_sub_group_bf16_bf16_matrix_mad_k16(short a, int8 b, float c);
 // ---- IGC BF16 conversion ----
 ushort  intel_convert_bfloat16_as_ushort(float f);
 float   intel_convert_as_bfloat16_float(ushort u);
 ushort8 intel_convert_bfloat168_as_ushort8(float8 v);
+ushort16 intel_convert_bfloat1616_as_ushort16(float16 v);
 
 // ---- Intel 2D block IO, pointer forms (width / pitch in bytes, height in rows, coordinates in elements) ----
 #define EMU_2D_DECL_READ(NAME, T)                                                                        \
@@ -116,7 +119,9 @@ ushort8 intel_convert_bfloat168_as_ushort8(float8 v);
     void intel_sub_group_2d_block_write_##NAME(global void* b, int w, int h, int p, int2 c, const T* s);
 EMU_2D_DECL_READ(16b_32r16x2c, ushort)
 EMU_2D_DECL_READ(16b_16r16x1c, ushort)
+EMU_2D_DECL_READ(16b_16r16x2c, ushort)
 EMU_2D_DECL_READ(16b_8r16x2c, ushort)
+EMU_2D_DECL_READ(16b_4r16x2c, ushort)
 EMU_2D_DECL_READ(16b_8r16x1c, ushort)
 EMU_2D_DECL_READ(16b_2r16x1c, ushort)
 EMU_2D_DECL_READ(32b_16r16x1c, uint)
@@ -167,6 +172,21 @@ EMU_OVLD int  atomic_inc(volatile global int* p)  { return (*p)++; }
 EMU_OVLD uint atomic_inc(volatile global uint* p) { return (*p)++; }
 EMU_OVLD int  atomic_inc(volatile local int* p)   { return (*p)++; }
 EMU_OVLD uint atomic_inc(volatile local uint* p)  { return (*p)++; }
+// Only one host fiber executes at a time. These operations do not yield.
+EMU_OVLD int atomic_fetch_min_explicit(volatile generic atomic_int* p, int v, memory_order o, memory_scope s) {
+    (void)o; (void)s;
+    volatile generic int* q = (volatile generic int*)p;
+    const int old = *q;
+    if (v < old) *q = v;
+    return old;
+}
+EMU_OVLD uint atomic_fetch_or_explicit(volatile generic atomic_uint* p, uint v, memory_order o, memory_scope s) {
+    (void)o; (void)s;
+    volatile generic uint* q = (volatile generic uint*)p;
+    const uint old = *q;
+    *q = old | v;
+    return old;
+}
 EMU_OVLD uint atomic_fetch_add_explicit(volatile generic atomic_uint* p, uint v, memory_order o, memory_scope s) {
     (void)o; (void)s; return (uint)emu_atomic_add((void*)p, 4, (int)v);
 }
@@ -236,6 +256,11 @@ EMU_OVLD EMU_CONSTFN float fmin(float a, float b) { return fminf(a, b); }
 EMU_OVLD EMU_CONSTFN float8 fmax(float8 a, float8 b) { EMU_UNROLL for (int i = 0; i < 8; ++i) a[i] = fmaxf(a[i], b[i]); return a; }
 EMU_OVLD EMU_CONSTFN float8 fmin(float8 a, float8 b) { EMU_UNROLL for (int i = 0; i < 8; ++i) a[i] = fminf(a[i], b[i]); return a; }
 EMU_OVLD EMU_CONSTFN float fma(float a, float b, float c) { return fmaf(a, b, c); }
+EMU_OVLD EMU_CONSTFN float native_recip(float x) { return 1.0f / x; }
+EMU_OVLD EMU_CONSTFN float8 native_recip(float8 x) { return (float8)1.0f / x; }
+EMU_OVLD EMU_CONSTFN float native_divide(float x, float y) { return x / y; }
+EMU_OVLD EMU_CONSTFN float4 fma(float4 a, float4 b, float4 c) {
+    EMU_UNROLL for (int i = 0; i < 4; ++i) a[i] = fmaf(a[i], b[i], c[i]); return a; }
 EMU_OVLD EMU_CONSTFN float8 fma(float8 a, float8 b, float8 c) { \
     EMU_UNROLL for (int i = 0; i < 8; ++i) a[i] = fmaf(a[i], b[i], c[i]); return a; }
 EMU_OVLD EMU_CONSTFN float clamp(float x, float lo, float hi) { return fminf(fmaxf(x, lo), hi); }
@@ -245,6 +270,11 @@ EMU_OVLD EMU_CONSTFN int   max(int a, int b)   { return a > b ? a : b; }
 EMU_OVLD EMU_CONSTFN uint  max(uint a, uint b) { return a > b ? a : b; }
 EMU_OVLD EMU_CONSTFN uint  bitselect(uint a, uint b, uint c) { return (a & ~c) | (b & c); }
 EMU_OVLD EMU_CONSTFN float8 convert_float8(int8 v) { float8 r; EMU_UNROLL for (int i = 0; i < 8; ++i) r[i] = (float)v[i]; return r; }
+
+EMU_OVLD EMU_CONSTFN float8 convert_float8(char8 v) {
+    float8 r; EMU_UNROLL for (int i = 0; i < 8; ++i) r[i] = (float)v[i]; return r; }
+EMU_OVLD EMU_CONSTFN float16 convert_float16(char16 v) {
+    return (float16)(convert_float8(v.lo), convert_float8(v.hi)); }
 
 // ---- IGC BF16 conversion (round to nearest even) ----
 float   intel_convert_as_bfloat16_float(ushort u) { return as_float((uint)u << 16); }
@@ -259,6 +289,10 @@ ushort8 intel_convert_bfloat168_as_ushort8(float8 v) {
                      intel_convert_bfloat16_as_ushort(v.s6), intel_convert_bfloat16_as_ushort(v.s7));
 }
 
+ushort16 intel_convert_bfloat1616_as_ushort16(float16 v) {
+    return (ushort16)(intel_convert_bfloat168_as_ushort8(v.lo), intel_convert_bfloat168_as_ushort8(v.hi));
+}
+
 // ---- IGC DPAS. C lane l holds column l (c[r] = row r); B lane l holds column l (b[j] = k j for 8-bit, two BF16
 //      per element for 16-bit); A is transposed: lane k holds k pair k of the 8 rows, element r of lane k is A[r][k]
 //      (bf16: lane k holds A[r][k] in element r). Exact INT32 for INT8; one FP32 fma per k, ascending, for BF16. ----
@@ -270,6 +304,9 @@ EMU_OVLD EMU_CONV int8 intel_sub_group_bf16_bf16_matrix_mad_k16(short8 a, int8 b
 }
 EMU_OVLD EMU_CONV float8 intel_sub_group_bf16_bf16_matrix_mad_k16(short8 a, int8 b, float8 c) {
     float8 r = c; (void)emu_dpas(3, &a, &b, &r); return r;
+}
+EMU_OVLD EMU_CONV float4 intel_sub_group_bf16_bf16_matrix_mad_k16(short4 a, int8 b, float4 c) {
+    float4 r = c; (void)emu_dpas(5, &a, &b, &r); return r;
 }
 EMU_OVLD EMU_CONV float intel_sub_group_bf16_bf16_matrix_mad_k16(short a, int8 b, float c) {
     float r = c; (void)emu_dpas(4, &a, &b, &r); return r;
@@ -353,6 +390,7 @@ EMU_VLS_T(long) EMU_VLS_T(ulong)
         } \
     }
 EMU_2D_RD(16b_32r16x2c, 32, 2, ushort, 2) EMU_2D_RD(16b_16r16x1c, 16, 1, ushort, 2) EMU_2D_RD(16b_8r16x2c, 8, 2, ushort, 2)
+EMU_2D_RD(16b_16r16x2c, 16, 2, ushort, 2) EMU_2D_RD(16b_4r16x2c, 4, 2, ushort, 2)
 EMU_2D_RD(16b_8r16x1c, 8, 1, ushort, 2) EMU_2D_RD(16b_2r16x1c, 2, 1, ushort, 2)
 EMU_2D_RD(32b_16r16x1c, 16, 1, uint, 4) EMU_2D_RD(32b_8r16x1c, 8, 1, uint, 4) EMU_2D_RD(32b_4r16x1c, 4, 1, uint, 4)
 EMU_2D_WR(16b_8r16x1c, 8, 1, ushort, 2) EMU_2D_WR(32b_8r16x1c, 8, 1, uint, 4)
@@ -360,6 +398,18 @@ EMU_2D_WR(16b_8r16x1c, 8, 1, ushort, 2) EMU_2D_WR(32b_8r16x1c, 8, 1, uint, 4)
 // ---- IGC flat 2D block reads: address as an integer, width / height / pitch as max - 1, coordinates in elements,
 //      out-of-bounds elements 0. Same transposed register layout as the 2D block reads: 32r16x2c -> 64 ushorts,
 //      element 32 * h + i is row i of column chunk h; 8r16x1c -> 8 uints, element i is row i. ----
+typedef ushort emu_ushort32 __attribute__((ext_vector_type(32)));
+emu_ushort32 __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord) {
+    const global char* b = (const global char*)(intptr_t)(base);
+    emu_ushort32 r;
+    const long x = (long)coord.x + emu_sub_group_local_id();
+    for (int i = 0; i < 32; ++i) {
+        const long y = (long)coord.y + i;
+        r[i] = (y >= 0 && y <= height_m1 && x >= 0 && 2 * x + 1 <= width_m1)
+            ? *(const global ushort*)(b + y * ((long)pitch_m1 + 1) + 2 * x) : (ushort)0;
+    }
+    return r;
+}
 typedef ushort emu_ushort64 __attribute__((ext_vector_type(64)));
 emu_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord) {
     const global char* b = (const global char*)(intptr_t)(base);
@@ -538,9 +588,10 @@ static void run_dpas(SgState& s) {
                 }
                 c[r] = acc;
             }
-        } else if (kind == 3) {                            // bf16 x bf16, K = 16, 8 fp32 accumulators
+        } else if (kind == 3 || kind == 5) {               // bf16 x bf16, K = 16, 8 or 4 fp32 accumulators
             float* c = (float*)e[lc].c;
-            for (int r = 0; r < 8; ++r) {
+            const int rows = kind == 3 ? 8 : 4;
+            for (int r = 0; r < rows; ++r) {
                 float acc = c[r];
                 for (int k = 0; k < 16; ++k) acc = fmaf(bfh(a[k][r]), bf(b[lc][k >> 1], k & 1), acc);
                 c[r] = acc;
@@ -934,13 +985,19 @@ void* build_and_load(const std::string& root) {
     const std::string moe = root + "/kernels/qwen4_moe_kernels.cl";
     const std::string tiers = root + "/kernels/qwen4_i8_tiers.cl";
     const std::string ops = root + "/kernels/qwen4_ops.cl";
+    const std::string io = root + "/kernels/dg2_block_io.h";
+    const std::string dpas = root + "/kernels/dg2_dpas.h";
     int rc = 0;
     const std::string clang_ver = capture("clang --version", &rc);
     const std::string stamp = "v1\n" + std::string(kClFlags) + "\n" + clang_ver +
                               std::to_string(fnv1a(kPrelude)) + " " + std::to_string(fnv1a(kPostlude)) + "\n" +
-                              file_stamp(moe) + file_stamp(tiers) + file_stamp(ops);
+                              file_stamp(moe) + file_stamp(tiers) + file_stamp(ops) + file_stamp(io) + file_stamp(dpas);
     const std::string so = cache + "/kernels.so";
     if (!exists(so) || !exists(cache + "/stamp") || slurp(cache + "/stamp") != stamp) {
+        // The generated translation units live outside kernels/. Keep their
+        // quoted includes adjacent to them, including when root contains spaces.
+        spill(cache + "/dg2_block_io.h", slurp(io));
+        spill(cache + "/dg2_dpas.h", slurp(dpas));
         const std::string ops_src = slurp(ops);
         spill(cache + "/tu_shim.cl", std::string(kPrelude) + kPostlude);
         spill(cache + "/tu_moe.cl", std::string(kPrelude) + slurp(moe));
@@ -977,8 +1034,10 @@ using FnFused = void (*)(const char*, const float*, const uint32_t*, const uint1
 using FnGather = void (*)(const char*, const float*, const int32_t*, char*, float*, int32_t, int32_t);
 using FnReduce = void (*)(const uint16_t*, const int32_t*, const float*, const uint16_t*, const float*, uint16_t*, int32_t, int32_t);
 using FnReduceW = void (*)(const uint16_t*, const int32_t*, const float*, const uint16_t*, const float*, uint16_t*, int32_t, int32_t, int32_t);
-using FnBucket = void (*)(const int32_t*, int32_t*, int32_t*, int32_t*, int32_t, int32_t, int32_t);
-using FnBucketInv = void (*)(const int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t, int32_t, int32_t);
+using FnM4 = void (*)(const uint16_t*, const uint32_t*, const float*, uint16_t*, int32_t, int32_t, int32_t);
+using FnHistogram = void (*)(const int32_t*, int32_t*, int32_t, int32_t);
+using FnScatter = void (*)(const int32_t*, const int32_t*, int32_t*, int32_t*, int32_t*, int32_t*,
+                           int32_t, int32_t, int32_t);
 using FnHcDown16 = void (*)(const uint16_t*, const uint32_t*, const float*, const float*, uint16_t*, float*, int32_t, int32_t, int32_t, int32_t);
 using FnHcUp16 = void (*)(const uint16_t*, const uint32_t*, const float*, const uint16_t*, uint16_t*, int32_t, int32_t, int32_t);
 using FnHcNorm = void (*)(const uint16_t*, char*, float*, int32_t);
@@ -992,8 +1051,9 @@ struct Kernels {
     FnGather gather, gather_tok;
     FnReduce reduce_old;
     FnReduceW reduce_w;
-    FnBucket bucket;
-    FnBucketInv bucket_inv;
+    FnM4 split, unsplit;
+    FnHistogram hist;
+    FnScatter scatter;
     FnHcDown16 hc_down16, hc_down16_s16;
     FnHcUp16 hc_up16, hc_up16_v2;
     FnHcNorm hc_norm_q8;
@@ -1013,8 +1073,10 @@ Kernels load_kernels(void* h) {
     k.gather_tok = ksym<FnGather>(h, "qwen4_moe_gather_i8_tok");
     k.reduce_old = ksym<FnReduce>(h, "qwen4_moe_reduce_add_shared_inv_bf16");
     k.reduce_w = ksym<FnReduceW>(h, "qwen4_moe_reduce_add_shared_inv_w_bf16");
-    k.bucket = ksym<FnBucket>(h, "qwen4_moe_bucket_slm");
-    k.bucket_inv = ksym<FnBucketInv>(h, "qwen4_moe_bucket_slm_inv");
+    k.split = ksym<FnM4>(h, "qwen4_i8_row_decode_m4");
+    k.unsplit = ksym<FnM4>(h, "qwen4_i8_row_decode_nosplit_m4");
+    k.hist = ksym<FnHistogram>(h, "qwen4_moe_bucket_slm_hist");
+    k.scatter = ksym<FnScatter>(h, "qwen4_moe_bucket_slm_scatter");
     k.hc_down16 = ksym<FnHcDown16>(h, "qwen4_hc_down_w8a16_pre");
     k.hc_down16_s16 = ksym<FnHcDown16>(h, "qwen4_hc_down_w8a16_pre_s16");
     k.hc_up16 = ksym<FnHcUp16>(h, "qwen4_hc_up_w8a16_pre");
@@ -1499,10 +1561,11 @@ void test_reduce(const Kernels& K) {
     free_bufs();
 }
 
-// Bucketing: the former kernel's tile table, inverse permutations, and every (token, k) inside its expert's range.
+// Bucketing across chunk boundaries, with and without the inverse permutation.
 void test_bucket(const Kernels& K) {
-    printf("[....] qwen4_moe_bucket_slm_inv: tiles == qwen4_moe_bucket_slm, Perm / InvPerm valid\n");
-    struct { int E, P; } cases[] = {{256, 1500}, {512, 3000}, {8, 1}, {8, 63}, {8, 64}, {8, 65}, {8, 1000}};
+    printf("[....] qwen4_moe_bucket_slm_hist + _scatter: counts, tiles and stable permutations\n");
+    struct { int E, P; } cases[] = {{256, 1500}, {512, 3000}, {8, 1}, {8, 63}, {8, 64}, {8, 65}, {8, 1000},
+                                  {8, 2047}, {8, 2048}, {8, 2049}, {512, 4097}};
     for (const auto& c : cases) {
         free_bufs();
         const int E = c.E, P = c.P, TILE = 128;
@@ -1516,20 +1579,37 @@ void test_bucket(const Kernels& K) {
         int32_t *Ta = dbuf<int32_t>(3 * MAXT, 0x5A5A5A5A), *Tb = dbuf<int32_t>(3 * MAXT, 0x5A5A5A5A);
         int32_t *NTa = dbuf<int32_t>(1, 0x5A5A5A5A), *NTb = dbuf<int32_t>(1, 0x5A5A5A5A);
         int32_t *Pa = dbuf<int32_t>(P, 0x5A5A5A5A), *Pb = dbuf<int32_t>(P, 0x5A5A5A5A), *Ib = dbuf<int32_t>(P, 0x5A5A5A5A);
-        launch("qwen4_moe_bucket_slm", K.bucket, {1}, {256}, ids, Ta, NTa, Pa, E, P, TILE);
-        launch("qwen4_moe_bucket_slm_inv", K.bucket_inv, {1}, {256}, ids, Tb, NTb, Pb, Ib, E, P, TILE);
-        const BucketRef ref = ref_bucket(ids, P, E, TILE);
+        constexpr int Chunk = 8 * 256; // Q4_BUCKET_CHUNK
+        const size_t groups = (P + Chunk - 1) / Chunk;
+        std::vector<int32_t> counts(groups * (E + 1), 0);
+        int32_t* hist = dbuf<int32_t>(counts.size(), 0x5A5A5A5A);
+        for (int p = 0; p < P; ++p) {
+            const int e = ids[p] >= 0 && ids[p] < E ? ids[p] : E;
+            ++counts[(p / Chunk) * (E + 1) + e];
+        }
+        launch("qwen4_moe_bucket_slm_hist", K.hist, {groups}, {256}, ids, hist, E, P);
         Cmp m;
+        m.eq("Counts", hist, counts.data(), counts.size());
+        if (!m.ok) {
+            check(false, "bad chunk histogram: " + m.why);
+            continue;
+        }
+        launch("qwen4_moe_bucket_slm_scatter", K.scatter, {groups}, {256}, ids, hist, Ta, NTa, Pa, nullptr, E, P, TILE);
+        launch("qwen4_moe_bucket_slm_scatter", K.scatter, {groups}, {256}, ids, hist, Tb, NTb, Pb, Ib, E, P, TILE);
+        const BucketRef ref = ref_bucket(ids, P, E, TILE);
         m.eq("NTiles", NTb, NTa, (size_t)1);
+        m.eq("Perm with and without InvPerm", Pb, Pa, (size_t)P);
         m.eq("Tiles vs reference", Tb, ref.tiles.data(), ref.tiles.size());
-        m.eq("Tiles vs qwen4_moe_bucket_slm", Tb, Ta, ref.tiles.size());
+        m.eq("Tiles with and without InvPerm", Tb, Ta, ref.tiles.size());
         m.eq("NTiles vs reference", NTb, &ref.ntiles, (size_t)1);
+        auto next = ref.off;
         std::vector<int> seen(P, 0);
         for (int p = 0; p < P && m.ok; ++p) {
             const int dst = Ib[p];
             if (dst < 0 || dst >= P || seen[dst]) { m.note("InvPerm[" + std::to_string(p) + "] = " + std::to_string(dst) + " is not a free slot"); break; }
             seen[dst] = 1;
             const int e = (ids[p] >= 0 && ids[p] < E) ? ids[p] : E;
+            if (dst != next[e]++) m.note("unstable expert order for pair " + std::to_string(p));
             if (dst < ref.off[e] || dst >= ref.off[e] + ref.cnt[e]) {
                 m.note("token-slot " + std::to_string(p) + " (expert " + std::to_string(e) + ") landed in slot " + std::to_string(dst) +
                        ", range [" + std::to_string(ref.off[e]) + ", " + std::to_string(ref.off[e] + ref.cnt[e]) + ")");
@@ -1538,8 +1618,52 @@ void test_bucket(const Kernels& K) {
         }
         for (int p = 0; p < P && m.ok; ++p)
             if (Pb[Ib[p]] != p) m.note("Perm / InvPerm are not inverses at " + std::to_string(p));
-        check(m.ok, "E=" + std::to_string(E) + " P=" + std::to_string(P) + ": tiles == former == reference, Perm / InvPerm valid" +
+        check(m.ok, "E=" + std::to_string(E) + " P=" + std::to_string(P) + ": histogram and tiles match, Perm / InvPerm valid and stable" +
                         (m.ok ? std::string() : "  << " + m.why));
+    }
+    free_bufs();
+}
+
+// Exercise the four-row BF16 DPAS and 4x32 block read on arbitrary packed
+// signed bytes, including -128. The reduction order is kernel-specific.
+void test_m4(const Kernels& K) {
+    constexpr int M = 4;
+    struct { int N, width; } cases[] = {{16, 64}, {48, 512}, {144, 1088}, {32, 2048}};
+    for (const auto& test : cases) {
+        free_bufs();
+        const int N = test.N, width = test.width;
+        const size_t blocks = (size_t)N / 16;
+        Rng rng(6061 + width);
+        auto* x = dbuf<uint16_t>(M * width);
+        auto* w = dbuf<uint32_t>(N * width / 4);
+        auto* scale = dbuf<float>(N);
+        for (int i = 0; i < M * width; ++i) x[i] = f32_to_bf16(rng.uniform(-2.0f, 2.0f));
+        for (int i = 0; i < N * width / 4; ++i) w[i] = rng.u32();
+        w[0] = 0x7f0080ffu;
+        for (int i = 0; i < N; ++i) scale[i] = rng.uniform(0.001f, 0.02f);
+        for (const bool split : {false, true}) {
+            const char* name = split ? "qwen4_i8_row_decode_m4" : "qwen4_i8_row_decode_nosplit_m4";
+            auto* y = dbuf<uint16_t>(M * N, 0x7fff);
+            std::vector<uint16_t> ref(M * N);
+            launch(name, split ? K.split : K.unsplit, {split ? blocks : (blocks + 7) / 8}, {128}, x, w, scale, y, M, N, width);
+            for (int row = 0; row < M; ++row) {
+                for (int col = 0; col < N; ++col) {
+                    float partial[8]{};
+                    for (int k = 0; k < width; ++k) {
+                        const int lane = split ? (k / 64) % 8 : 0;
+                        const float weight = w_vnni(w, width / 32, col / 16, col % 16, k);
+                        partial[lane] = fmaf(bf16_to_f32(x[row * width + k]), weight, partial[lane]);
+                    }
+                    float sum = partial[0];
+                    if (split) for (int i = 1; i < 8; ++i) sum += partial[i];
+                    ref[row * N + col] = f32_to_bf16(sum * scale[col]);
+                }
+            }
+            Cmp m;
+            m.eq("Y", y, ref.data(), ref.size());
+            check(m.ok, std::string(name) + " N=" + std::to_string(N) + " K=" + std::to_string(width) +
+                        (m.ok ? " equals reference" : " << " + m.why));
+        }
     }
     free_bufs();
 }
@@ -1769,6 +1893,7 @@ int main(int argc, char** argv) {
         run_test("gather", [&] { test_gather(K); });
         run_test("reduce", [&] { test_reduce(K); });
         run_test("bucket", [&] { test_bucket(K); });
+        run_test("four-row decode", [&] { test_m4(K); });
         run_test("HC W8A16", [&] { test_hc_w8a16(K); });
         run_test("HC W8A8", [&] { test_hc_w8a8(K); });
     } catch (const std::exception& e) {

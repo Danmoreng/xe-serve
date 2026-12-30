@@ -14,7 +14,7 @@ Risk is a property of the change, never the author.
 
 ## 2. Merge Blockers (`blocking`)
 
-1. **Missing long-context `ndiff = 0` receipt (`XS-PAR-01`):** Any PR touching `src/` or `kernels/` that can affect logits, tokens, KV cache, attention, MoE routing, speculation, or batch/TP execution **must** include a `## Long-Context Lossless Parity (ndiff = 0)` receipt from `tests/xe_exact_parity_harness.py --long-context` (covering `8K -> 128K+`, greedy + real `T>0` sampled, thinking OFF & ON) or an explicit `N/A: <reason>`. Short 64-token greedy checks never clear this blocker.
+1. **Missing long-context `ndiff = 0` receipt (`XS-PAR-01`):** Any PR touching `src/` or `kernels/` that can affect logits, tokens, KV cache, attention, MoE routing, speculation, or batch/TP execution **must** include a `## Long-Context Lossless Parity (ndiff = 0)` receipt from `tests/xe_exact_parity_harness.py --long-context` (covering `8K -> 128K+`, greedy + real `T>0` sampled, thinking OFF & ON) or an explicit `N/A: <reason>`. Short 64-token greedy checks never clear this blocker. **Linear rejection-sampling clause:** For uncoupled Leviathan/Chen rejection sampling (`min(1, p/q)`) where a change alters proposal `q` or adaptive-`K` draw counts (unlike position-keyed Coupled Gumbel-Max), trajectory `ndiff = 0` vs serial at `T > 0` is waived provided: (a) greedy `ndiff = 0` passes `100%` across `8K -> 128K+` (thinking OFF & ON) on all axes, (b) exact rejection/residual law (`min(1, p/q)`, `(p - q)_+`) and KV/state rollback invariants are verified unchanged, and (c) the full `8K -> 128K+` `T > 0` run receipts (every mismatch published, zero hangs/corruption, plus real `T > 0` acceptance rate & AB/BA `tok/s` vs `main`) are included.
 2. **Kernel register spill or unverified pack (`XS-KRN-01`):** Any kernel change must compile with `0 B` spill on both `bmg_g21` and `bmg_g31` under the pinned release toolchain (`docker build --target kernels --build-arg BUILD_KERNELS=local`).
 3. **Silent fallback off XMX or fail-open config (`XS-FBK-01`, `XS-ENV-01`):** New `try_get_kernel(...)` sites that fall back to scalar/non-XMX paths silently, or raw `getenv(...)` sites that fail open on invalid values, are blocked (also ratcheted by `tests/test_ratchet.py`).
 4. **Quality-degraded or opt-in speed claims (`XS-BENCH-01`):** No `--greedy` (`temp=0`) speed headlines, no uncalibrated `W4A4` / lower-precision activation cheats, no `--vram-cap` runs passed off as native silicon, and no opt-in-only flags marketed as default breakthroughs.
@@ -25,7 +25,7 @@ Risk is a property of the change, never the author.
 ## 3. Severity Policy & Convergence
 
 - Label findings **`blocking`** (violates §2 or breaks behaviour), **`important`** (missing test, canonical-source violation, unclear revert), or **`nit`** (style only — never blocks).
-- **Three rounds maximum.** From round two, review only the new diff. Report the **class** of bug once so every instance is fixed in one pass. Never re-report a resolved finding.
+- **One to two rounds maximum** (three hard cap). Split build and review (no self-review on `high` tier). From round two, review only the new diff. Report the **class** of bug once so every instance is fixed in one pass. Never re-report a resolved finding.
 - An agent approval is not a human approval and covers one commit SHA only.
 - **Same correction twice -> add a check, not a sentence.**
 
@@ -35,7 +35,7 @@ Risk is a property of the change, never the author.
 
 ## 5. Ignored Paths (Low Reviewer Signal)
 
-- `CHANGELOG.md` formatting nits, generated `.bin`/`.spv` blobs (verified by SHA-256 and `Kernel 0-spill gate`), and vendored `skills/intel-xpu-inference-optimisation/` (verified by `./tools/sync_xpu_skill.sh --check`).
+- `CHANGELOG.md` formatting nits, generated `.bin`/`.spv` blobs (verified by SHA-256 and `Kernel 0-spill gate`), and vendored `docs/reference/intel-xpu-inference-optimisation/` (verified by `./tools/sync_xpu_skill.sh --check`).
 
 ## 6. Recurring-Issues Log (Seeded from Repo Audit)
 
