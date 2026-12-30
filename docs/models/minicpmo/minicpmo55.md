@@ -2,6 +2,9 @@
 
 > **Jump:** §1 Architecture invariants · §2 Checkpoint & W4 manifest contract · §3 Current status & components · §4 Kernels & verified B70 receipts
 
+For a browser client with microphone, camera, typed messages and optional
+client tools, see [MiniCPM Live](../../../examples/minicpm-live/README.md).
+
 ## 1. Architecture invariants
 
 - **Backbone (`llm.model.*` / `qwen3_5_moe_text`, `40L`):** `30` Gated DeltaNet (`linear_attention`, `conv_kernel=4`, `num_k_heads=16`, `num_v_heads=32`, `key_head_dim=128`, `value_head_dim=128`) + `10` Full GQA (`full_attention`, `Hq=16`, `Hkv=2`, `D=256`, `partial_rotary_factor=0.25`, `rope_theta=10000000`, `mrope_section=[11, 11, 10]`, `mrope_interleaved=true`, `mrope_mode="canvas"`), `256` routed experts (`top-8`, `moe_intermediate_size=512`, `norm_topk_prob=true`) + 1 sigmoid-gated shared expert (`512`), `hidden_size=2048`, `vocab_size=248168`, `max_position_embeddings=262144`.
