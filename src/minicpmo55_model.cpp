@@ -265,7 +265,13 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     std::unordered_map<std::string, MiniCPMO55TensorDesc> raw_map;
     raw_map.reserve(st_.tensors().size());
     for (const auto& [name, info] : st_.tensors()) {
-        raw_map.emplace(name, MiniCPMO55TensorDesc{info.dtype, info.shape, info.nbytes});
+        MiniCPMO55TensorDesc desc{info.dtype, info.shape, info.nbytes, std::nullopt};
+        if (name.ends_with(".weight_shape") && info.dtype == "I64" && info.nbytes == 2 * sizeof(int64_t)) {
+            std::array<int64_t, 2> ws{};
+            st_.read_tensor(info, ws.data());
+            desc.weight_shape_vals = ws;
+        }
+        raw_map.emplace(name, std::move(desc));
     }
     manifest_ = validate_minicpmo55_manifest(cfg_, raw_map, opts.model_dir, base_meta);
 
@@ -495,21 +501,18 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     d_mass_            = alloc_dev(2u * sizeof(float));
     d_dummy_           = alloc_dev(256u);
 
-    // Optional native GPU modality encoders/decoders
+    // Optional native GPU modality encoders/decoders (their live vram_bytes() is summed dynamically by vram_bytes())
     if (opts.load_vision && manifest_.has_vision) {
         vision_ = std::make_unique<MiniCPMO55VisionEncoder>(
             l0_, cfg_, st_, manifest_, mod_vis_, mod_mcpo_, mod_ops_);
-        vram_bytes_ += vision_->vram_bytes();
     }
     if (opts.load_audio && manifest_.has_audio) {
         audio_ = std::make_unique<MiniCPMO55AudioEncoder>(
             l0_, cfg_, st_, manifest_, mod_vis_, mod_mcpo_, mod_ops_);
-        vram_bytes_ += audio_->vram_bytes();
     }
     if (opts.load_talker && manifest_.has_tts) {
         talker_ = std::make_unique<MiniCPMO55Talker>(
             l0_, cfg_, st_, manifest_, mod_vis_, mod_q4_, mod_q4_128_, mod_mcpo_, mod_ops_);
-        vram_bytes_ += talker_->vram_bytes();
     }
 
     reset_state();
@@ -517,7 +520,7 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     if (opts.verbose) {
         std::fprintf(stderr, "[minicpmo55] ready on %s (VRAM=%.2f GiB, 0-spill gated)\n",
                      l0_.device_name_.c_str(),
-                     static_cast<double>(vram_bytes_) / (1024.0 * 1024.0 * 1024.0));
+                     static_cast<double>(vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
     }
 }
 
@@ -931,28 +934,39 @@ int MiniCPMO55Engine::run_forward_chunk(const int* tok_ids,
     return next_tok;
 }
 
-int MiniCPMO55Engine::prefill_tokens(const std::vector<int>& token_ids) {
-    return prefill_multimodal(token_ids, {}, nullptr);
+int MiniCPMO55Engine::prefill_tokens(const std::vector<int>& token_ids,
+                                     const PrefillChunkCallback& on_chunk_done) {
+    return prefill_multimodal(token_ids, {}, nullptr, on_chunk_done);
 }
 
 int MiniCPMO55Engine::prefill_multimodal(const std::vector<int>& token_ids,
                                          const std::vector<MiniCPMO55MediaRowSpan>& media_spans,
-                                         const std::vector<std::array<int, 3>>* explicit_mrope) {
+                                         const std::vector<std::array<int, 3>>* explicit_mrope,
+                                         const PrefillChunkCallback& on_chunk_done) {
     const int total = static_cast<int>(token_ids.size());
     if (total <= 0) {
         throw std::runtime_error("MiniCPMO55Engine::prefill_multimodal: empty token_ids");
     }
+    // Reserve the whole unit before advancing canvas_ or GPU KV/GDN state.
+    if (canvas_.kv_cursor() + total > max_seq_) {
+        throw std::runtime_error("MiniCPMO55Engine::prefill_multimodal: unit requires " +
+                                 std::to_string(total) + " positions from kv_cursor=" +
+                                 std::to_string(canvas_.kv_cursor()) + ", exceeds max_seq=" +
+                                 std::to_string(max_seq_));
+    }
 
-    // Build physical kv_pos and 3D M-RoPE coordinates using CanvasStreamPositions
+    // Build physical kv_pos and 3D M-RoPE coordinates against a staged copy of CanvasStreamPositions
+    // so validation errors never mutate engine state.
     std::vector<int> kv_pos(static_cast<size_t>(total));
     std::vector<int> mrope_flat(static_cast<size_t>(total) * 3u);
+    CanvasStreamPositions next_canvas = canvas_;
 
     if (explicit_mrope != nullptr) {
         if (static_cast<int>(explicit_mrope->size()) != total) {
             throw std::runtime_error("MiniCPMO55Engine::prefill_multimodal: explicit_mrope length mismatch");
         }
-        int base_kv = canvas_.kv_cursor();
-        int max_c = canvas_.canvas_cursor();
+        int base_kv = next_canvas.kv_cursor();
+        int max_c = next_canvas.canvas_cursor();
         for (int i = 0; i < total; ++i) {
             kv_pos[static_cast<size_t>(i)] = base_kv + i;
             const auto& tri = (*explicit_mrope)[static_cast<size_t>(i)];
@@ -961,7 +975,7 @@ int MiniCPMO55Engine::prefill_multimodal(const std::vector<int>& token_ids,
             mrope_flat[static_cast<size_t>(i) * 3u + 2u] = tri[2];
             max_c = std::max(max_c, std::max({tri[0], tri[1], tri[2]}) + 1);
         }
-        canvas_.restore(CanvasStreamPositions::Snapshot{base_kv + total, max_c});
+        next_canvas.restore(CanvasStreamPositions::Snapshot{base_kv + total, max_c});
     } else {
         // Index media spans by start_index so vision grids & audio segments advance CanvasStreamPositions
         std::vector<int> span_at(static_cast<size_t>(total), -1);
@@ -989,7 +1003,7 @@ int MiniCPMO55Engine::prefill_multimodal(const std::vector<int>& token_ids,
                             throw std::runtime_error("MiniCPMO55Engine: vision grid_h*grid_w != num_tokens");
                         }
                         rows.clear();
-                        canvas_.append_unsliced_image_group(sp.grid_h, sp.grid_w, rows);
+                        next_canvas.append_unsliced_image_group(sp.grid_h, sp.grid_w, rows);
                         const int n_grp = static_cast<int>(rows.size()); // num_tokens + 2
                         for (int k = 0; k < n_grp; ++k) {
                             kv_pos[static_cast<size_t>(i + k)] = rows[static_cast<size_t>(k)].kv;
@@ -1011,8 +1025,8 @@ int MiniCPMO55Engine::prefill_multimodal(const std::vector<int>& token_ids,
                         throw std::runtime_error("MiniCPMO55Engine: vision grid_h*grid_w != num_tokens");
                     }
                     // Unflanked vision span fallback: assign (p, p+r, p+c) and advance canvas cursor
-                    const int p = canvas_.canvas_cursor();
-                    int kv0 = canvas_.kv_cursor();
+                    const int p = next_canvas.canvas_cursor();
+                    int kv0 = next_canvas.kv_cursor();
                     for (int r = 0; r < sp.grid_h; ++r) {
                         for (int c = 0; c < sp.grid_w; ++c) {
                             const int k = r * sp.grid_w + c;
@@ -1022,10 +1036,10 @@ int MiniCPMO55Engine::prefill_multimodal(const std::vector<int>& token_ids,
                             mrope_flat[static_cast<size_t>(i + k) * 3u + 2u] = p + c;
                         }
                     }
-                    canvas_.restore(CanvasStreamPositions::Snapshot{kv0, p + std::max(sp.grid_h, sp.grid_w) + 1});
+                    next_canvas.restore(CanvasStreamPositions::Snapshot{kv0, p + std::max(sp.grid_h, sp.grid_w) + 1});
                 } else {
                     for (int k = 0; k < sp.num_tokens; ++k) {
-                        const auto pos = canvas_.next_scalar();
+                        const auto pos = next_canvas.next_scalar();
                         kv_pos[static_cast<size_t>(i + k)] = pos.kv;
                         mrope_flat[static_cast<size_t>(i + k) * 3u + 0u] = pos.t;
                         mrope_flat[static_cast<size_t>(i + k) * 3u + 1u] = pos.h;
@@ -1034,7 +1048,7 @@ int MiniCPMO55Engine::prefill_multimodal(const std::vector<int>& token_ids,
                 }
                 i += sp.num_tokens;
             } else {
-                const auto pos = canvas_.next_scalar();
+                const auto pos = next_canvas.next_scalar();
                 kv_pos[static_cast<size_t>(i)] = pos.kv;
                 mrope_flat[static_cast<size_t>(i) * 3u + 0u] = pos.t;
                 mrope_flat[static_cast<size_t>(i) * 3u + 1u] = pos.h;
@@ -1045,7 +1059,20 @@ int MiniCPMO55Engine::prefill_multimodal(const std::vector<int>& token_ids,
     }
 
     int next_tok = 0;
+    int executed = 0;
     for (int off = 0; off < total; off += prefill_chunk_) {
+        if (on_chunk_done && !on_chunk_done(off, total)) {
+            if (executed > 0) {
+                int max_c = canvas_.canvas_cursor();
+                for (int k = 0; k < executed; ++k) {
+                    max_c = std::max(max_c, std::max({mrope_flat[static_cast<size_t>(k) * 3u + 0u],
+                                                      mrope_flat[static_cast<size_t>(k) * 3u + 1u],
+                                                      mrope_flat[static_cast<size_t>(k) * 3u + 2u]}) + 1);
+                }
+                canvas_.restore(CanvasStreamPositions::Snapshot{kv_pos[static_cast<size_t>(executed - 1)] + 1, max_c});
+            }
+            return -1;
+        }
         const int M = std::min(prefill_chunk_, total - off);
         const bool is_last = (off + M == total);
         next_tok = run_forward_chunk(token_ids.data() + off,
@@ -1055,11 +1082,18 @@ int MiniCPMO55Engine::prefill_multimodal(const std::vector<int>& token_ids,
                                      media_spans.empty() ? nullptr : &media_spans,
                                      off,
                                      is_last);
+        executed = off + M;
     }
+    canvas_ = next_canvas;
     return next_tok;
 }
 
 int MiniCPMO55Engine::step_token(int token_id) {
+    if (canvas_.kv_cursor() + 1 > max_seq_) {
+        throw std::runtime_error("MiniCPMO55Engine::step_token: kv_cursor=" +
+                                 std::to_string(canvas_.kv_cursor()) + " reached max_seq=" +
+                                 std::to_string(max_seq_));
+    }
     const auto pos = canvas_.next_scalar();
     const int mrope[3] = {pos.t, pos.h, pos.w};
     return run_forward_chunk(&token_id, &pos.kv, mrope, 1, nullptr, 0, true);
@@ -1112,7 +1146,7 @@ void MiniCPMO55Engine::read_final_hidden_bf16(std::vector<uint16_t>& out_bf16) {
     l0_.sync();
 }
 
-MiniCPMO55LsDecision MiniCPMO55Engine::eval_last_listen_speak_decision(double threshold) {
+std::pair<float, float> MiniCPMO55Engine::read_last_listen_speak_logits() {
     float listen_logit = 0.0f;
     float speak_logit = 0.0f;
     const auto* logits_ptr = static_cast<const float*>(d_logits_);
@@ -1122,8 +1156,36 @@ MiniCPMO55LsDecision MiniCPMO55Engine::eval_last_listen_speak_decision(double th
         l0_.d2h(&speak_logit,  logits_ptr + manifest_.tokens.speak,  sizeof(float));
         l0_.sync();
     }
+    return {listen_logit, speak_logit};
+}
+
+MiniCPMO55LsDecision MiniCPMO55Engine::eval_last_listen_speak_decision(double threshold,
+                                                                       bool open_turn,
+                                                                       bool turn_interrupted,
+                                                                       int remaining_force_listen,
+                                                                       bool revised_open_turn_priority) {
+    const auto [listen_logit, speak_logit] = read_last_listen_speak_logits();
     return evaluate_minicpmo55_ls_decision(listen_logit, speak_logit, threshold,
-                                           false, false, 0, false, manifest_.tokens);
+                                           open_turn, turn_interrupted,
+                                           remaining_force_listen, revised_open_turn_priority,
+                                           manifest_.tokens);
+}
+
+size_t MiniCPMO55Engine::estimated_kv_snapshot_bytes() const noexcept {
+    const size_t kv_elems = static_cast<size_t>(canvas_.kv_cursor()) *
+                            static_cast<size_t>(cfg_.num_kv_heads) *
+                            static_cast<size_t>(cfg_.head_dim);
+    const size_t conv_elems = 16u * static_cast<size_t>(cfg_.gdn_c_qkv());
+    const size_t s_elems = static_cast<size_t>(cfg_.gdn_num_v_heads) *
+                           static_cast<size_t>(cfg_.gdn_head_dim) *
+                           static_cast<size_t>(cfg_.gdn_head_dim);
+    size_t n_fa = 0, n_gdn = 0;
+    for (const auto& lw : layers_) {
+        if (lw.is_full_attn) ++n_fa;
+        else ++n_gdn;
+    }
+    return n_fa * 2u * kv_elems * sizeof(uint16_t) +
+           n_gdn * (conv_elems * sizeof(uint16_t) + s_elems * sizeof(float));
 }
 
 MiniCPMO55KvSnapshot MiniCPMO55Engine::capture_kv_snapshot() {

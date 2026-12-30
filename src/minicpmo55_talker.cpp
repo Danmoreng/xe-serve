@@ -140,15 +140,21 @@ MiniCPMO55Talker::MiniCPMO55Talker(L0Runtime& l0,
 
     d_final_norm_w_ = upload_bf16(st, "tts.model.norm.weight");
 
-    d_sem_ln_w_ = upload_bf16(st, "tts.projector_semantic_norm.weight");
-    d_sem_ln_b_ = upload_bf16(st, "tts.projector_semantic_norm.bias");
+    const bool need_proj_ln =
+        cfg_.tts.normalize_projected_hidden && cfg_.tts.normalize_projected_hidden_type == "layer_norm";
+    if (need_proj_ln || (st.has("tts.projector_semantic_norm.weight") && st.has("tts.projector_semantic_norm.bias"))) {
+        d_sem_ln_w_ = upload_bf16(st, "tts.projector_semantic_norm.weight");
+        d_sem_ln_b_ = upload_bf16(st, "tts.projector_semantic_norm.bias");
+    }
     d_sem_l1_w_ = upload_bf16(st, "tts.projector_semantic.linear1.weight");
     d_sem_l1_b_ = upload_bf16(st, "tts.projector_semantic.linear1.bias");
     d_sem_l2_w_ = upload_bf16(st, "tts.projector_semantic.linear2.weight");
     d_sem_l2_b_ = upload_bf16(st, "tts.projector_semantic.linear2.bias");
 
-    d_spk_ln_w_ = upload_bf16(st, "tts.projector_spk_norm.weight");
-    d_spk_ln_b_ = upload_bf16(st, "tts.projector_spk_norm.bias");
+    if (need_proj_ln || (st.has("tts.projector_spk_norm.weight") && st.has("tts.projector_spk_norm.bias"))) {
+        d_spk_ln_w_ = upload_bf16(st, "tts.projector_spk_norm.weight");
+        d_spk_ln_b_ = upload_bf16(st, "tts.projector_spk_norm.bias");
+    }
     d_spk_l1_w_ = upload_bf16(st, "tts.projector_spk.linear1.weight");
     d_spk_l1_b_ = upload_bf16(st, "tts.projector_spk.linear1.bias");
     d_spk_l2_w_ = upload_bf16(st, "tts.projector_spk.linear2.weight");
@@ -284,73 +290,152 @@ void MiniCPMO55Talker::run_backbone_rows(const uint16_t* row_embeds_bf16, int M,
     }
 }
 
-void MiniCPMO55Talker::feed_text_condition(const std::vector<int>& text_ids,
-                                           const uint16_t* llm_hidden_bf16,
-                                           bool is_spk_prompt) {
-    const int N = static_cast<int>(text_ids.size());
+void MiniCPMO55Talker::feed_plain_text_tokens(const std::vector<int>& token_ids) {
+    const int N = static_cast<int>(token_ids.size());
     if (N <= 0) return;
     if (N > kMaxBatch) {
-        throw std::runtime_error("MiniCPMO55Talker::feed_text_condition: N exceeds kMaxBatch");
+        throw std::runtime_error("MiniCPMO55Talker::feed_plain_text_tokens: N exceeds kMaxBatch");
     }
     const int D = cfg_.tts.hidden_size; // 768
-    const int H_llm = cfg_.hidden_size; // 2048
-
-    // Fail-closed guard: tts.emb_text has exactly 248,144 rows (IDs 248144..248167 must never enter)
     const TensorView& emb_tv = st_.get("tts.emb_text.weight");
+    if (emb_tv.data == nullptr) {
+        throw std::runtime_error("MiniCPMO55Talker: tts.emb_text.weight is not memory-mapped");
+    }
     const size_t row_bytes = static_cast<size_t>(D) * sizeof(uint16_t);
-    std::vector<uint16_t> txt_rows(static_cast<size_t>(N) * D, 0);
+    std::vector<uint16_t> rows(static_cast<size_t>(N) * D, 0);
     for (int i = 0; i < N; ++i) {
-        const int tid = text_ids[static_cast<size_t>(i)];
+        const int tid = token_ids[static_cast<size_t>(i)];
         if (tid < 0 || tid >= cfg_.tts.num_text_tokens) {
             throw std::runtime_error("MiniCPMO55Talker: token id " + std::to_string(tid) +
                                      " out of tts.emb_text range [0, " +
                                      std::to_string(cfg_.tts.num_text_tokens) + ")");
         }
-        if (emb_tv.data != nullptr) {
-            std::memcpy(txt_rows.data() + static_cast<size_t>(i) * D,
-                        emb_tv.data + static_cast<size_t>(tid) * row_bytes, row_bytes);
-        } else {
-            throw std::runtime_error("MiniCPMO55Talker: tts.emb_text.weight is not memory-mapped");
-        }
+        std::memcpy(rows.data() + static_cast<size_t>(i) * D,
+                    emb_tv.data + static_cast<size_t>(tid) * row_bytes, row_bytes);
     }
+    run_backbone_rows(rows.data(), N, &last_logits_);
+    have_last_logits_ = true;
+}
+
+void MiniCPMO55Talker::feed_text_condition(const std::vector<int>& text_ids,
+                                           const uint16_t* llm_hidden_bf16,
+                                           bool is_spk_prompt,
+                                           bool append_text_eos,
+                                           bool append_audio_bos) {
+    const int N = static_cast<int>(text_ids.size());
+    std::vector<int> tail_ids;
+    if (append_text_eos) tail_ids.push_back(cfg_.tts.text_eos_token_id);
+    if (append_audio_bos) tail_ids.push_back(cfg_.tts.audio_bos_token_id);
+    const int M_tail = static_cast<int>(tail_ids.size());
+    const int total_rows = N + M_tail;
+    if (total_rows <= 0) return;
+    if (total_rows > kMaxBatch) {
+        throw std::runtime_error("MiniCPMO55Talker::feed_text_condition: rows exceed kMaxBatch");
+    }
+    if (N > 0 && llm_hidden_bf16 == nullptr) {
+        throw std::runtime_error("MiniCPMO55Talker::feed_text_condition: null llm_hidden_bf16 for non-empty text_ids");
+    }
+
+    const int D = cfg_.tts.hidden_size; // 768
+    const int H_llm = cfg_.hidden_size; // 2048
+
+    // Fail-closed guard: tts.emb_text has exactly 248,144 rows (IDs 248144..248167 must never enter)
+    const TensorView& emb_tv = st_.get("tts.emb_text.weight");
+    if (emb_tv.data == nullptr) {
+        throw std::runtime_error("MiniCPMO55Talker: tts.emb_text.weight is not memory-mapped");
+    }
+    const size_t row_bytes = static_cast<size_t>(D) * sizeof(uint16_t);
+    auto gather_emb_rows = [&](const std::vector<int>& ids, std::vector<uint16_t>& out) {
+        out.assign(ids.size() * static_cast<size_t>(D), 0);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int tid = ids[i];
+            if (tid < 0 || tid >= cfg_.tts.num_text_tokens) {
+                throw std::runtime_error("MiniCPMO55Talker: token id " + std::to_string(tid) +
+                                         " out of tts.emb_text range [0, " +
+                                         std::to_string(cfg_.tts.num_text_tokens) + ")");
+            }
+            std::memcpy(out.data() + i * static_cast<size_t>(D),
+                        emb_tv.data + static_cast<size_t>(tid) * row_bytes, row_bytes);
+        }
+    };
+
+    std::vector<uint16_t> txt_rows;
+    if (N > 0) gather_emb_rows(text_ids, txt_rows);
+    std::vector<uint16_t> tail_rows;
+    if (M_tail > 0) gather_emb_rows(tail_ids, tail_rows);
 
     {
         L0Runtime::DmaUnwindGuard guard(l0_);
-        l0_.h2d(d_cond_txt_, txt_rows.data(), txt_rows.size() * sizeof(uint16_t));
-        l0_.h2d(d_cond_llm_, llm_hidden_bf16, static_cast<size_t>(N) * H_llm * sizeof(uint16_t));
-        l0_.sync();
+        if (N > 0) {
+            l0_.h2d(d_cond_txt_, txt_rows.data(), txt_rows.size() * sizeof(uint16_t));
+            l0_.h2d(d_cond_llm_, llm_hidden_bf16, static_cast<size_t>(N) * H_llm * sizeof(uint16_t));
+            l0_.sync();
 
-        void* l1_w = is_spk_prompt ? d_spk_l1_w_ : d_sem_l1_w_;
-        void* l1_b = is_spk_prompt ? d_spk_l1_b_ : d_sem_l1_b_;
-        void* l2_w = is_spk_prompt ? d_spk_l2_w_ : d_sem_l2_w_;
-        void* l2_b = is_spk_prompt ? d_spk_l2_b_ : d_sem_l2_b_;
-        void* ln_w = is_spk_prompt ? d_spk_ln_w_ : d_sem_ln_w_;
-        void* ln_b = is_spk_prompt ? d_spk_ln_b_ : d_sem_ln_b_;
+            void* l1_w = is_spk_prompt ? d_spk_l1_w_ : d_sem_l1_w_;
+            void* l1_b = is_spk_prompt ? d_spk_l1_b_ : d_sem_l1_b_;
+            void* l2_w = is_spk_prompt ? d_spk_l2_w_ : d_sem_l2_w_;
+            void* l2_b = is_spk_prompt ? d_spk_l2_b_ : d_sem_l2_b_;
+            void* ln_w = is_spk_prompt ? d_spk_ln_w_ : d_sem_ln_w_;
+            void* ln_b = is_spk_prompt ? d_spk_ln_b_ : d_sem_ln_b_;
 
-        launch_bias_linear(d_cond_llm_, l1_w, l1_b, d_cond_p1_, N, D, H_llm, 2); // GELU
-        launch_bias_linear(d_cond_p1_, l2_w, l2_b, d_cond_p2_, N, D, D, 0);
-        l0_.launch(k_layernorm_, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
-                   d_cond_p2_, ln_w, ln_b, d_cond_p1_, N, D, 1e-5f);
-        const int do_l2 = cfg_.tts.normalize_projected_hidden ? 1 : 0;
-        l0_.launch(k_cond_merge_, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
-                   d_cond_txt_, d_cond_p1_, d_hidden_, N, D, do_l2);
-        l0_.sync();
+            // OpenBMB MultiModalProjector: linear1 -> ReLU -> linear2.
+            launch_bias_linear(d_cond_llm_, l1_w, l1_b, d_cond_p1_, N, D, H_llm, 0);
+            std::vector<uint16_t> p1_h(static_cast<size_t>(N) * D);
+            l0_.d2h(p1_h.data(), d_cond_p1_, p1_h.size() * sizeof(uint16_t));
+            l0_.sync();
+            for (uint16_t& v : p1_h) {
+                if (v & 0x8000u) v = 0; // BF16 exact ReLU
+            }
+            l0_.h2d(d_cond_p1_, p1_h.data(), p1_h.size() * sizeof(uint16_t));
+            l0_.sync();
+            launch_bias_linear(d_cond_p1_, l2_w, l2_b, d_cond_p2_, N, D, D, 0);
+
+            // Mirror OpenBMB _normalize_projected: L2 norm alone when type=="l2_norm" (default on 5.5),
+            // or learned LayerNorm alone when type=="layer_norm".
+            const bool use_ln =
+                cfg_.tts.normalize_projected_hidden && cfg_.tts.normalize_projected_hidden_type == "layer_norm";
+            if (use_ln) {
+                if (!ln_w || !ln_b) {
+                    throw std::runtime_error("MiniCPMO55Talker: projector LayerNorm weights missing for layer_norm mode");
+                }
+                l0_.launch(k_layernorm_, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
+                           d_cond_p2_, ln_w, ln_b, d_cond_p1_, N, D, 1e-5f);
+                l0_.launch(k_cond_merge_, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
+                           d_cond_txt_, d_cond_p1_, d_hidden_, N, D, 0);
+            } else {
+                const int do_l2 = cfg_.tts.normalize_projected_hidden ? 1 : 0;
+                l0_.launch(k_cond_merge_, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
+                           d_cond_txt_, d_cond_p2_, d_hidden_, N, D, do_l2);
+            }
+            l0_.sync();
+        }
+        if (M_tail > 0) {
+            uint16_t* d_tail = static_cast<uint16_t*>(d_hidden_) + static_cast<size_t>(N) * D;
+            l0_.h2d(d_tail, tail_rows.data(), tail_rows.size() * sizeof(uint16_t));
+            l0_.sync();
+        }
     }
 
-    run_backbone_rows(nullptr, N, &last_logits_);
+    run_backbone_rows(nullptr, total_rows, &last_logits_);
     have_last_logits_ = true;
 }
 
 MiniCPMO55TalkerChunkResult MiniCPMO55Talker::generate_chunk(uint64_t& rng_state,
                                                              float temperature,
-                                                             int max_codes) {
+                                                             int max_codes,
+                                                             int min_new_tokens,
+                                                             bool force_no_stop) {
     MiniCPMO55TalkerChunkResult res;
     if (!have_last_logits_) {
         throw std::runtime_error("MiniCPMO55Talker::generate_chunk called before conditioning");
     }
+    if (max_codes < 0) {
+        throw std::invalid_argument("MiniCPMO55Talker::generate_chunk: max_codes must be >= 0");
+    }
     const int D = cfg_.tts.hidden_size; // 768
     const int eos_id = cfg_.tts.num_audio_tokens - 1; // 6561
     const int max_draws = max_codes + 1;              // 26 draws for up to 25 codes
+    const int effective_min_new = force_no_stop ? max_draws : std::max(0, min_new_tokens);
 
     std::vector<int32_t> chunk_history;
     chunk_history.reserve(static_cast<size_t>(max_codes));
@@ -360,19 +445,29 @@ MiniCPMO55TalkerChunkResult MiniCPMO55Talker::generate_chunk(uint64_t& rng_state
     sp.acoustic_eos_id = eos_id;
     std::mt19937_64 rng(rng_state);
 
+    // Match OpenBMB generate_chunk (modeling_minicpmo.py:2352-2379, 2440-2453):
+    //   draw == 0 samples directly from the conditioning last_logits_ (no extra KV step);
+    //   draw > 0 feeds prev_code into the backbone first (advancing KV by 1), then samples.
+    //   The final (26th) draw is either EOS or discarded and is NEVER fed into KV, so
+    //   KV advances by exactly L_cond + emitted_codes.
+    int prev_code = -1;
     for (int draw = 0; draw < max_draws; ++draw) {
+        if (draw > 0) {
+            const uint16_t* emb_row = emb_code_host_.data() + static_cast<size_t>(prev_code) * D;
+            run_backbone_rows(emb_row, 1, &last_logits_);
+        }
         res.draws_performed = draw + 1;
-        const int code = sample_talker_step(last_logits_.data(), chunk_history, draw, 0, sp, rng);
+        const int code = sample_talker_step(last_logits_.data(), chunk_history, draw, effective_min_new, sp, rng);
         if (code == eos_id) {
             res.reached_eos = true;
             break;
         }
-        if (static_cast<int>(res.audio_codes.size()) < max_codes) {
+        if (draw < max_codes) {
             res.audio_codes.push_back(code);
             chunk_history.push_back(code);
+            prev_code = code;
         }
-        const uint16_t* emb_row = emb_code_host_.data() + static_cast<size_t>(code) * D;
-        run_backbone_rows(emb_row, 1, &last_logits_);
+        // When draw == max_codes (26th draw, non-EOS), intentionally discard without feeding KV.
     }
     rng_state = rng();
     return res;

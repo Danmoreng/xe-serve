@@ -178,86 +178,211 @@ inline int32_t sample_talker_step(const float* raw_logits,
     return last_valid;
 }
 
-// Distinct No-FC vs FC Token2wav streaming flush policy (Section 8.2 table).
+// Pure-CPU Talker 26-draw chunk driver matching OpenBMB modeling_minicpmo.py:2352-2453.
+// draw 0 uses conditioning logits (L rows already in KV). Each draw t >= 1 feeds the previous
+// drawn code into KV (+1) and commits it to audio_codes. The final (max_codes + 1)-th draw is
+// discarded and NEVER fed into KV, so kv_delta == cond_rows + audio_codes.size() (L + 25 for
+// 26 ordinary draws, L + k if EOS drawn at step k).
+struct MiniCPMO55TalkerChunkTrace {
+    std::vector<int32_t> audio_codes;
+    int kv_delta = 0;
+    int draws_performed = 0;
+    bool reached_eos = false;
+};
+
+template <typename DrawFn>
+inline MiniCPMO55TalkerChunkTrace run_minicpmo55_talker_chunk_driver(
+    int cond_rows,
+    int max_codes,
+    int min_new_tokens,
+    bool force_no_stop,
+    int acoustic_eos_id,
+    DrawFn&& draw_next_code) {
+    if (cond_rows < 0 || max_codes < 0) {
+        throw std::invalid_argument("run_minicpmo55_talker_chunk_driver: negative cond_rows or max_codes");
+    }
+    MiniCPMO55TalkerChunkTrace tr;
+    tr.kv_delta = cond_rows;
+    const int max_draws = max_codes + 1;
+    const int effective_min = force_no_stop ? max_draws : std::max(0, min_new_tokens);
+    std::vector<int32_t> history;
+    history.reserve(static_cast<size_t>(max_codes));
+
+    int32_t prev_code = -1;
+    for (int draw = 0; draw < max_draws; ++draw) {
+        if (draw > 0) {
+            ++tr.kv_delta;
+            tr.audio_codes.push_back(prev_code);
+            history.push_back(prev_code);
+        }
+        tr.draws_performed = draw + 1;
+        const bool mask_eos = (draw < effective_min);
+        const int32_t code = draw_next_code(draw, mask_eos, history);
+        if (code == acoustic_eos_id) {
+            if (mask_eos) {
+                throw std::logic_error("Talker draw returned masked acoustic EOS while draw < min_new_tokens");
+            }
+            tr.reached_eos = true;
+            break;
+        }
+        prev_code = code;
+    }
+    return tr;
+}
+
+// Distinct No-FC vs FC Token2wav streaming flush policy matching OpenBMB utils.py & cap_duplex.py / cap_fc_duplex.py.
+// - No-FC defaults: silence_prefix=3, first_flush_min=10 (3 silence + 7 generated -> early flush retaining 3 lookahead),
+//   short_turn_pad_to=8, mel_flat_prefix=true, mel_flat_frames=2, seam_notch_half_ms=30.0,
+//   left_pad_non_final_to_1s=true, flush_empty_final_chunk=true.
+// - FC defaults: first_flush_min disabled (streams only at chunk_size + prelook_size = 28),
+//   short_turn_pad_to=0, left_pad_non_final_to_1s=false, flush_empty_final_chunk=false.
 struct MiniCPMO55Token2WavFlushPolicy {
     bool fc_mode = false;
     int chunk_size = 25;
     int prelook_size = 3;
     int silence_code = 4218;
     int silence_prefix_count = 3;
+    int first_flush_min = 10;          // No-FC early flush threshold (ignored when fc_mode == true)
+    int short_turn_pad_to = 8;         // No-FC short turn pad (ignored when fc_mode == true)
+    bool mel_flat_prefix = true;
+    int mel_flat_frames = 2;           // 0 means full 2 * silence_prefix_count
+    float seam_notch_half_ms = 30.0f;
+    bool left_pad_non_final_to_1s = true;
+    bool flush_empty_final_chunk = true;
 
+    bool turn_initialized = false;
     bool first_flush_done = false;
-    bool initial_mel_floor_armed = true;
+    bool pending_first_flush = false;
+    bool tail_drained = false;
+    bool seam_notch_pending = false;
+    int mel_floor_frames_remaining = 0;
     std::vector<int32_t> buffered_codes;
 
+    void validate() const {
+        if (chunk_size <= 0 || prelook_size < 0) {
+            throw std::invalid_argument("MiniCPMO55Token2WavFlushPolicy: invalid chunk_size/prelook_size");
+        }
+        if (mel_flat_frames < 0 || seam_notch_half_ms < 0.0f ||
+            silence_prefix_count < 0 || short_turn_pad_to < 0) {
+            throw std::invalid_argument("MiniCPMO55Token2WavFlushPolicy: negative policy parameter");
+        }
+        const float prefix_ms = static_cast<float>(silence_prefix_count) * 40.0f;
+        if (silence_prefix_count > 0 && seam_notch_half_ms > prefix_ms) {
+            throw std::invalid_argument("MiniCPMO55Token2WavFlushPolicy: seam_notch_half_ms exceeds silence prefix duration");
+        }
+        if (!fc_mode && first_flush_min > 0 && first_flush_min <= prelook_size) {
+            throw std::invalid_argument("MiniCPMO55Token2WavFlushPolicy: first_flush_min must exceed prelook_size");
+        }
+    }
+
+    int compute_initial_mel_floor_budget() const {
+        if (!mel_flat_prefix || silence_prefix_count <= 0) return 0;
+        const int max_prefix_mel = 2 * silence_prefix_count;
+        return (mel_flat_frames > 0) ? std::min(mel_flat_frames, max_prefix_mel) : max_prefix_mel;
+    }
+
     void reset_turn() {
+        validate();
+        turn_initialized = true;
         first_flush_done = false;
-        initial_mel_floor_armed = true;
-        buffered_codes.clear();
+        pending_first_flush = !fc_mode;
+        tail_drained = false;
+        seam_notch_pending = (silence_prefix_count > 0 && seam_notch_half_ms > 0.0f);
+        mel_floor_frames_remaining = compute_initial_mel_floor_budget();
         buffered_codes.assign(static_cast<size_t>(silence_prefix_count), silence_code);
+    }
+
+    // Optional feedback hook for the real Token2wav vocoder to write back exact remaining mel-floor frames.
+    void set_mel_floor_frames_remaining(int remaining) {
+        mel_floor_frames_remaining = std::max(0, remaining);
     }
 
     struct FlushBatch {
         std::vector<int32_t> emit_codes;
+        int consumed_codes = 0;            // codes removed from buffer (emit_codes.size() - prelook_size, or all on final)
         bool is_final = false;
         bool pad_audio_left_to_1s = false;
-        bool apply_initial_mel_floor = false;
+        int mel_floor_frames_budget = 0;   // carried-in mel-floor budget for this vocoder call
+        bool apply_turn_start_seam_notch = false; // true at most once per turn (first emitted batch)
+        int seam_notch_mel_frame = 0;      // 2 * silence_prefix_count when apply_turn_start_seam_notch is true
+        float seam_notch_half_ms = 0.0f;
     };
 
-    // Push newly generated S3 codes from Talker and return zero or one flush batch.
-    std::optional<FlushBatch> push_codes(const std::vector<int32_t>& new_codes, bool is_turn_end) {
-        if (buffered_codes.empty() && !first_flush_done) {
-            buffered_codes.assign(static_cast<size_t>(silence_prefix_count), silence_code);
+    // Push newly generated S3 codes from Talker and return zero, one, or multiple flush batches.
+    // Pass force_flush_override explicitly (e.g. pending_first_flush && !is_turn_end in No-FC mode);
+    // when omitted, No-FC mode uses OpenBMB's cap_duplex default (pending_first_flush && !is_turn_end).
+    // Never scans acoustic codes for LLM terminator IDs.
+    std::vector<FlushBatch> push_codes(const std::vector<int32_t>& new_codes,
+                                       bool is_turn_end,
+                                       std::optional<bool> force_flush_override = std::nullopt) {
+        if (!turn_initialized) {
+            reset_turn();
+        }
+        std::vector<FlushBatch> batches;
+        if (tail_drained) {
+            return batches;
         }
         buffered_codes.insert(buffered_codes.end(), new_codes.begin(), new_codes.end());
 
-        const int min_first = fc_mode ? 0 : 10;
+        auto emit_one = [&](std::vector<int32_t> codes, int consumed, bool final_batch) {
+            FlushBatch b;
+            b.emit_codes = std::move(codes);
+            b.consumed_codes = consumed;
+            b.is_final = final_batch;
+            b.pad_audio_left_to_1s = (!fc_mode) && left_pad_non_final_to_1s && (!is_turn_end);
+            b.mel_floor_frames_budget = mel_floor_frames_remaining;
+            // Each S3 acoustic token yields 2 mel frames in StepAudio2 flow; carry any remaining floor across calls.
+            const int mel_produced = std::max(0, consumed) * 2;
+            mel_floor_frames_remaining = std::max(0, mel_floor_frames_remaining - mel_produced);
+            if (seam_notch_pending) {
+                b.apply_turn_start_seam_notch = true;
+                b.seam_notch_mel_frame = 2 * silence_prefix_count;
+                b.seam_notch_half_ms = seam_notch_half_ms;
+                seam_notch_pending = false;
+            }
+            batches.push_back(std::move(b));
+            first_flush_done = true;
+            pending_first_flush = false;
+        };
+
         const int need_for_stream = chunk_size + prelook_size; // 28 codes (25 + 3 lookahead)
+        const bool use_early_flush =
+            (!fc_mode) && (first_flush_min > 0) &&
+            (force_flush_override.has_value() ? *force_flush_override : (pending_first_flush && !is_turn_end));
 
-        if (!is_turn_end) {
-            if (!first_flush_done && !fc_mode && static_cast<int>(buffered_codes.size()) < min_first) {
-                return std::nullopt;
+        if (use_early_flush) {
+            while (static_cast<int>(buffered_codes.size()) >= first_flush_min) {
+                const int chunk_to_process =
+                    std::min(need_for_stream, static_cast<int>(buffered_codes.size()));
+                const int step = std::min(chunk_size, chunk_to_process - prelook_size);
+                std::vector<int32_t> slice(buffered_codes.begin(), buffered_codes.begin() + chunk_to_process);
+                buffered_codes.erase(buffered_codes.begin(), buffered_codes.begin() + step);
+                emit_one(std::move(slice), step, false);
             }
-            if (static_cast<int>(buffered_codes.size()) >= need_for_stream) {
-                FlushBatch b;
-                b.emit_codes.assign(buffered_codes.begin(), buffered_codes.begin() + need_for_stream);
-                b.is_final = false;
-                b.pad_audio_left_to_1s = (!fc_mode);
-                b.apply_initial_mel_floor = fc_mode ? initial_mel_floor_armed : true;
-                initial_mel_floor_armed = false;
-                // Keep lookahead codes across calls!
+        } else {
+            while (static_cast<int>(buffered_codes.size()) >= need_for_stream) {
+                std::vector<int32_t> slice(buffered_codes.begin(), buffered_codes.begin() + need_for_stream);
                 buffered_codes.erase(buffered_codes.begin(), buffered_codes.begin() + chunk_size);
-                first_flush_done = true;
-                return b;
+                emit_one(std::move(slice), chunk_size, false);
             }
-            return std::nullopt;
         }
 
-        // Final turn flush
-        if (buffered_codes.empty()) {
-            if (!fc_mode) {
-                FlushBatch b;
-                b.is_final = true;
-                b.apply_initial_mel_floor = true;
-                first_flush_done = true;
-                return b;
+        if (is_turn_end) {
+            pending_first_flush = false;
+            const int pad_to = fc_mode ? 0 : short_turn_pad_to;
+            if (pad_to > 0 && !first_flush_done && static_cast<int>(buffered_codes.size()) < pad_to) {
+                buffered_codes.resize(static_cast<size_t>(pad_to), silence_code);
             }
-            return std::nullopt;
-        }
-        if (!fc_mode && !first_flush_done && static_cast<int>(buffered_codes.size()) < 8) {
-            while (static_cast<int>(buffered_codes.size()) < 8) {
-                buffered_codes.push_back(silence_code);
+            const bool flush_empty = fc_mode ? false : flush_empty_final_chunk;
+            if (!buffered_codes.empty() || flush_empty) {
+                const int consumed = static_cast<int>(buffered_codes.size());
+                std::vector<int32_t> tail = std::move(buffered_codes);
+                buffered_codes.clear();
+                emit_one(std::move(tail), consumed, true);
             }
+            tail_drained = true;
         }
-        FlushBatch b;
-        b.emit_codes = std::move(buffered_codes);
-        buffered_codes.clear();
-        b.is_final = true;
-        b.pad_audio_left_to_1s = false;
-        b.apply_initial_mel_floor = fc_mode ? initial_mel_floor_armed : true;
-        initial_mel_floor_armed = false;
-        first_flush_done = true;
-        return b;
+        return batches;
     }
 };
 
@@ -385,10 +510,16 @@ public:
         last_committed_input_id_ = input_id;
     }
 
-    // Idempotent xe.interrupt handling (Appendix F.4): stale epochs never cancel a newer turn.
+    // Idempotent xe.interrupt handling (Appendix F.4): stale epochs never cancel a newer turn,
+    // and future epochs (> current epoch_) fail closed instead of retiring the active turn.
     InterruptAck interrupt(uint64_t target_epoch) {
         if (target_epoch < epoch_) {
             return {target_epoch, epoch_, last_committed_input_id_, "already_retired"};
+        }
+        if (target_epoch > epoch_) {
+            throw std::invalid_argument("MiniCPMO55NoFcController::interrupt: future target_epoch " +
+                                        std::to_string(target_epoch) + " > current epoch " +
+                                        std::to_string(epoch_));
         }
         const uint64_t retired = epoch_;
         ++epoch_;

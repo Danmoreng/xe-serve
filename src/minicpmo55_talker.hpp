@@ -42,18 +42,30 @@ public:
 
     void reset_session();
 
-    // Condition the Talker on a batch of eligible speech text tokens (< 248144) and their
-    // corresponding post-final-norm LLM hidden states [N, 2048] BF16.
+    // Condition the Talker on eligible speech text tokens (< 248144) and their
+    // corresponding post-final-norm LLM hidden states [N, 2048] BF16, then optionally append
+    // plain emb_text rows for text_eos (248101) and audio_bos (248100), matching OpenBMB
+    // build_tts_condition(). Works even when text_ids is empty (e.g. audio_bos-only turn).
     // Fails closed if any token_id >= cfg.tts.num_text_tokens (248144).
     void feed_text_condition(const std::vector<int>& text_ids,
                              const uint16_t* llm_hidden_bf16,
-                             bool is_spk_prompt = false);
+                             bool is_spk_prompt = false,
+                             bool append_text_eos = false,
+                             bool append_audio_bos = true);
 
-    // Run up to 26 autoregressive Talker draws (max 25 emitted codes) using the exact
-    // MiniCPM-o-5.5 full-vocab temperature=0.8 + per-chunk 16-code 1.05**count repeat penalty.
+    // Feed plain emb_text rows without hidden-state projection (e.g. text_eos / audio_bos).
+    void feed_plain_text_tokens(const std::vector<int>& token_ids);
+
+    // Run up to (max_codes + 1) autoregressive Talker draws (26 draws -> max 25 emitted codes)
+    // using MiniCPM-o-5.5 full-vocab temperature=0.8 + per-chunk 16-code 1.05**count repeat penalty.
+    // Matches OpenBMB generate_chunk: the final (26th) draw is discarded and never fed into KV,
+    // so KV advances by exactly L + emitted_codes. Pass min_new_tokens = max_codes + 1 on
+    // continuing non-final chunks to mask acoustic EOS across all 26 draws.
     MiniCPMO55TalkerChunkResult generate_chunk(uint64_t& rng_state,
                                                float temperature = 0.8f,
-                                               int max_codes = 25);
+                                               int max_codes = 25,
+                                               int min_new_tokens = 0,
+                                               bool force_no_stop = false);
 
     int cursor() const noexcept { return cursor_; }
     size_t vram_bytes() const noexcept { return vram_bytes_; }

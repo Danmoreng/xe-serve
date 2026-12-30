@@ -17,8 +17,10 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace xe2 {
@@ -72,7 +74,12 @@ public:
     int kv_pos() const noexcept { return canvas_.kv_cursor(); }
     int canvas_pos() const noexcept { return canvas_.canvas_cursor(); }
     const CanvasStreamPositions& canvas_positions() const noexcept { return canvas_; }
-    size_t vram_bytes() const noexcept { return vram_bytes_; }
+    size_t vram_bytes() const noexcept {
+        return vram_bytes_ +
+               (vision_ ? vision_->vram_bytes() : 0u) +
+               (audio_ ? audio_->vram_bytes() : 0u) +
+               (talker_ ? talker_->vram_bytes() : 0u);
+    }
     bool has_vision() const noexcept { return vision_ != nullptr; }
     bool has_audio() const noexcept { return audio_ != nullptr; }
     bool has_talker() const noexcept { return talker_ != nullptr; }
@@ -83,14 +90,19 @@ public:
 
     void reset_state();
 
-    // Pure text prefill (1D causal positions [kv, kv, kv]) -> returns argmax next token ID.
-    int prefill_tokens(const std::vector<int>& token_ids);
+    using PrefillChunkCallback = std::function<bool(int done_tokens, int total_tokens)>;
 
-    // Multimodal prefill: scatters media spans into embeddings and computes exact 3D M-RoPE
-    // coordinates via CanvasStreamPositions -> returns argmax next token ID.
+    // Pure text prefill (1D causal positions [kv, kv, kv]) -> returns argmax next token ID (or -1 if cancelled).
+    int prefill_tokens(const std::vector<int>& token_ids,
+                       const PrefillChunkCallback& on_chunk_done = {});
+
+    // Multimodal prefill: reserves full unit capacity before mutating state, scatters media spans
+    // into embeddings, and computes exact 3D M-RoPE coordinates via CanvasStreamPositions.
+    // Returns argmax next token ID, or -1 if cancelled by on_chunk_done.
     int prefill_multimodal(const std::vector<int>& token_ids,
                            const std::vector<MiniCPMO55MediaRowSpan>& media_spans,
-                           const std::vector<std::array<int, 3>>* explicit_mrope = nullptr);
+                           const std::vector<std::array<int, 3>>* explicit_mrope = nullptr,
+                           const PrefillChunkCallback& on_chunk_done = {});
 
     // Single-token autoregressive decode step -> returns argmax next token ID.
     int step_token(int token_id);
@@ -106,8 +118,18 @@ public:
     // (feeds directly into MiniCPMO55Talker::feed_text_condition).
     void read_final_hidden_bf16(std::vector<uint16_t>& out_bf16);
 
+    // Read raw FP32 {listen_logit, speak_logit} from the last logits row for duplex controllers.
+    std::pair<float, float> read_last_listen_speak_logits();
+
     // Binary listen/speak decision over the last logits row (exact FP32 softmax, p_speak > threshold).
-    MiniCPMO55LsDecision eval_last_listen_speak_decision(double threshold = 0.3);
+    MiniCPMO55LsDecision eval_last_listen_speak_decision(double threshold = 0.3,
+                                                         bool open_turn = false,
+                                                         bool turn_interrupted = false,
+                                                         int remaining_force_listen = 0,
+                                                         bool revised_open_turn_priority = false);
+
+    // Exact host byte size of capture_kv_snapshot() at the current kv_cursor (checked before D2H).
+    size_t estimated_kv_snapshot_bytes() const noexcept;
 
     // Lossless snapshot/restore of all 10 full-attention KV caches, 30 GDN states, and CanvasStreamPositions.
     MiniCPMO55KvSnapshot capture_kv_snapshot();

@@ -15,8 +15,8 @@
 namespace xe2 {
 
 struct MiniCPMO55EncodedAudio {
-    int num_tokens = 0;                 // pooled audio tokens (ceil(conv2_frames / audio_pool_step))
-    int whisper_frames = 0;             // conv2 output frames produced for this chunk
+    int num_tokens = 0;                 // pooled audio tokens (valid_cnn_frames / audio_pool_step, floor AvgPool1d)
+    int whisper_frames = 0;             // post-trim valid Conv2 frames fed into Whisper KV for this chunk
     bool whisper_cache_reset = false;   // true if 1500-pos reset occurred before this chunk
     std::vector<uint16_t> embeds_bf16;  // [num_tokens, llm_hidden_size] BF16
 };
@@ -38,11 +38,15 @@ public:
 
     void reset_stream();
 
-    // Feed 16 kHz mono PCM through MiniCPMO55RollingMel -> conv1/conv2 -> 24L Whisper -> projection -> AvgPool1d(5).
+    // Feed 16 kHz mono PCM through MiniCPMO55RollingMel -> conv1/conv2 -> post-Conv2 trim -> 24L Whisper -> projection -> AvgPool1d(5).
     MiniCPMO55EncodedAudio encode_pcm_chunk(const float* pcm_16k, size_t count);
 
-    // Directly encode a precomputed [80, mel_frames] log-mel tensor (resetting stream if needed).
-    MiniCPMO55EncodedAudio encode_mel_frames(const float* mel_80xT, int mel_frames, bool reset_before = false);
+    // Directly encode a precomputed [80, mel_frames] log-mel tensor with optional post-Conv2 trim and reset.
+    MiniCPMO55EncodedAudio encode_mel_frames(const float* mel_80xT,
+                                             int mel_frames,
+                                             bool reset_before = false,
+                                             int left_trim_cnn = 0,
+                                             int right_trim_cnn = 0);
 
     const MiniCPMO55RollingMel& rolling_mel() const noexcept { return mel_; }
     int cached_whisper_positions() const noexcept { return cached_pos_; }

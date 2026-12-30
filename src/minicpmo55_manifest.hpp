@@ -295,6 +295,7 @@ struct MiniCPMO55TensorDesc {
     std::string dtype;
     std::vector<int64_t> shape;
     uint64_t nbytes = 0;
+    std::optional<std::array<int64_t, 2>> weight_shape_vals;
 };
 
 struct MiniCPMO55ManifestReport {
@@ -305,6 +306,7 @@ struct MiniCPMO55ManifestReport {
     bool has_tts = false;
     bool has_mtp = false;
     bool has_vocoder_assets = false;
+    bool tokenizer_validated = false;
     bool remapped_w4_layout = false;
     int remapped_count = 0;
     int discarded_obsolete_tensors = 0;
@@ -318,6 +320,7 @@ struct MiniCPMO55ManifestReport {
     std::unordered_map<std::string, std::string> canonical_to_raw;
     std::string base_metadata_dir;
     std::string vocoder_dir;
+    std::string tokenizer_status = "skipped (no model_dir)";
     MiniCPMO55TokenTable tokens;
 };
 
@@ -363,6 +366,10 @@ inline MiniCPMO55ManifestReport validate_minicpmo55_manifest(
                                 ? resolve_minicpmo55_base_metadata_dir(model_dir, explicit_base_meta)
                                 : explicit_base_meta;
 
+    bool any_vision = false;
+    bool any_audio = false;
+    bool any_tts = false;
+
     // Canonicalize names, discard ONLY the 6 documented obsolete W4 names, reject collisions.
     for (const auto& [raw_name, desc] : raw_tensors) {
         if (raw_name.rfind("mtp.", 0) == 0 || raw_name.find(".mtp.") != std::string::npos) {
@@ -390,14 +397,21 @@ inline MiniCPMO55ManifestReport validate_minicpmo55_manifest(
         } else {
             ++rep.canonical_non_routed_tensors;
             if (canon->rfind("llm.", 0) == 0) rep.language_bf16_bytes += desc.nbytes;
-            else if (canon->rfind("vpm.", 0) == 0 || canon->rfind("resampler.", 0) == 0) rep.vision_bytes += desc.nbytes;
-            else if (canon->rfind("apm.", 0) == 0 || canon->rfind("audio_projection_layer.", 0) == 0) rep.audio_bytes += desc.nbytes;
-            else if (canon->rfind("tts.", 0) == 0) rep.tts_bytes += desc.nbytes;
+            else if (canon->rfind("vpm.", 0) == 0 || canon->rfind("resampler.", 0) == 0) {
+                any_vision = true;
+                rep.vision_bytes += desc.nbytes;
+            } else if (canon->rfind("apm.", 0) == 0 || canon->rfind("audio_projection_layer.", 0) == 0) {
+                any_audio = true;
+                rep.audio_bytes += desc.nbytes;
+            } else if (canon->rfind("tts.", 0) == 0) {
+                any_tts = true;
+                rep.tts_bytes += desc.nbytes;
+            }
         }
     }
 
     auto require_tensor = [&](const std::string& cname, const std::string& expected_dtype,
-                              const std::vector<int64_t>& expected_shape) {
+                              const std::vector<int64_t>& expected_shape) -> const MiniCPMO55TensorDesc& {
         auto it = rep.canonical_to_raw.find(cname);
         if (it == rep.canonical_to_raw.end()) {
             throw std::runtime_error("MiniCPM-o 5.5 manifest: missing required tensor '" + cname + "'");
@@ -409,6 +423,20 @@ inline MiniCPMO55ManifestReport validate_minicpmo55_manifest(
         }
         if (!expected_shape.empty() && d.shape != expected_shape) {
             throw std::runtime_error("MiniCPM-o 5.5 manifest: tensor '" + cname + "' shape mismatch");
+        }
+        return d;
+    };
+
+    auto require_weight_shape = [&](const std::string& cname, int64_t expected_rows, int64_t expected_cols) {
+        const auto& d = require_tensor(cname, "I64", {2});
+        if (d.weight_shape_vals.has_value()) {
+            const auto vals = *d.weight_shape_vals;
+            if (vals[0] != expected_rows || vals[1] != expected_cols) {
+                throw std::runtime_error("MiniCPM-o 5.5 manifest: tensor '" + cname + "' logical shape [" +
+                                         std::to_string(vals[0]) + ", " + std::to_string(vals[1]) +
+                                         "] != expected [" + std::to_string(expected_rows) + ", " +
+                                         std::to_string(expected_cols) + "]");
+            }
         }
     };
 
@@ -461,13 +489,13 @@ inline MiniCPMO55ManifestReport validate_minicpmo55_manifest(
                 }
                 require_tensor(ep + "gate_proj.weight_packed", "I32", {cfg.moe_intermediate_size, cfg.hidden_size / 8});
                 require_tensor(ep + "gate_proj.weight_scale", "BF16", {cfg.moe_intermediate_size, cfg.hidden_size / 128});
-                require_tensor(ep + "gate_proj.weight_shape", "I64", {2});
+                require_weight_shape(ep + "gate_proj.weight_shape", cfg.moe_intermediate_size, cfg.hidden_size);
                 require_tensor(ep + "up_proj.weight_packed", "I32", {cfg.moe_intermediate_size, cfg.hidden_size / 8});
                 require_tensor(ep + "up_proj.weight_scale", "BF16", {cfg.moe_intermediate_size, cfg.hidden_size / 128});
-                require_tensor(ep + "up_proj.weight_shape", "I64", {2});
+                require_weight_shape(ep + "up_proj.weight_shape", cfg.moe_intermediate_size, cfg.hidden_size);
                 require_tensor(ep + "down_proj.weight_packed", "I32", {cfg.hidden_size, cfg.moe_intermediate_size / 8});
                 require_tensor(ep + "down_proj.weight_scale", "BF16", {cfg.hidden_size, cfg.moe_intermediate_size / 128});
-                require_tensor(ep + "down_proj.weight_shape", "I64", {2});
+                require_weight_shape(ep + "down_proj.weight_shape", cfg.hidden_size, cfg.moe_intermediate_size);
                 rep.w4_expert_projections += 3;
             }
         } else {
@@ -478,20 +506,126 @@ inline MiniCPMO55ManifestReport validate_minicpmo55_manifest(
         }
     }
 
-    // Optional modality presence detection (validated when present)
-    rep.has_vision = rep.canonical_to_raw.count("vpm.embeddings.patch_embedding.weight") > 0 &&
-                     rep.canonical_to_raw.count("resampler.mlp.0.linear_1.weight") > 0;
-    rep.has_audio = rep.canonical_to_raw.count("apm.conv1.weight") > 0 &&
-                    rep.canonical_to_raw.count("audio_projection_layer.linear1.weight") > 0;
-    rep.has_tts = rep.canonical_to_raw.count("tts.emb_text.weight") > 0 &&
-                  rep.canonical_to_raw.count("tts.head_code.0.parametrizations.weight.original0") > 0 &&
-                  rep.canonical_to_raw.count("tts.head_code.0.parametrizations.weight.original1") > 0;
+    // Full modality inventory validation whenever a modality is present in the checkpoint.
+    rep.has_vision = any_vision;
+    if (rep.has_vision) {
+        const int64_t Dv = cfg.vision.hidden_size;       // 1152
+        const int64_t Iv = cfg.vision.intermediate_size; // 4304
+        const int64_t P = cfg.vision.patch_size;         // 14
+        const int64_t pos_side = cfg.vision.image_size / std::max<int64_t>(1, P);
+        require_tensor("vpm.embeddings.patch_embedding.weight", "BF16", {Dv, 3, P, P});
+        require_tensor("vpm.embeddings.patch_embedding.bias", "BF16", {Dv});
+        require_tensor("vpm.embeddings.position_embedding.weight", "BF16", {pos_side * pos_side, Dv});
+        for (int l = 0; l < cfg.vision.num_hidden_layers; ++l) {
+            const std::string vp = "vpm.encoder.layers." + std::to_string(l) + ".";
+            require_tensor(vp + "layer_norm1.weight", "BF16", {Dv});
+            require_tensor(vp + "layer_norm1.bias", "BF16", {Dv});
+            for (const char* p : {"q_proj", "k_proj", "v_proj", "out_proj"}) {
+                require_tensor(vp + "self_attn." + p + ".weight", "BF16", {Dv, Dv});
+                require_tensor(vp + "self_attn." + p + ".bias", "BF16", {Dv});
+            }
+            require_tensor(vp + "layer_norm2.weight", "BF16", {Dv});
+            require_tensor(vp + "layer_norm2.bias", "BF16", {Dv});
+            require_tensor(vp + "mlp.fc1.weight", "BF16", {Iv, Dv});
+            require_tensor(vp + "mlp.fc1.bias", "BF16", {Iv});
+            require_tensor(vp + "mlp.fc2.weight", "BF16", {Dv, Iv});
+            require_tensor(vp + "mlp.fc2.bias", "BF16", {Dv});
+        }
+        require_tensor("vpm.vit_merger.layer_norm1.weight", "BF16", {Dv});
+        require_tensor("vpm.vit_merger.layer_norm1.bias", "BF16", {Dv});
+        for (const char* p : {"q_proj", "k_proj", "v_proj", "out_proj"}) {
+            require_tensor(std::string("vpm.vit_merger.self_attn.") + p + ".weight", "BF16", {Dv, Dv});
+            require_tensor(std::string("vpm.vit_merger.self_attn.") + p + ".bias", "BF16", {Dv});
+        }
+        require_tensor("vpm.vit_merger.pre_norm.weight", "BF16", {4 * Dv});
+        require_tensor("vpm.vit_merger.pre_norm.bias", "BF16", {4 * Dv});
+        require_tensor("vpm.vit_merger.linear_1.weight", "BF16", {4 * Iv, 4 * Dv});
+        require_tensor("vpm.vit_merger.linear_1.bias", "BF16", {4 * Iv});
+        require_tensor("vpm.vit_merger.linear_2.weight", "BF16", {Dv, 4 * Iv});
+        require_tensor("vpm.vit_merger.linear_2.bias", "BF16", {Dv});
+        require_tensor("vpm.post_layernorm.weight", "BF16", {Dv});
+        require_tensor("vpm.post_layernorm.bias", "BF16", {Dv});
+        require_tensor("resampler.mlp.0.pre_norm.weight", "BF16", {4 * Dv});
+        require_tensor("resampler.mlp.0.pre_norm.bias", "BF16", {4 * Dv});
+        require_tensor("resampler.mlp.0.linear_1.weight", "BF16", {4 * Dv, 4 * Dv});
+        require_tensor("resampler.mlp.0.linear_1.bias", "BF16", {4 * Dv});
+        require_tensor("resampler.mlp.0.linear_2.weight", "BF16", {cfg.hidden_size, 4 * Dv});
+        require_tensor("resampler.mlp.0.linear_2.bias", "BF16", {cfg.hidden_size});
+    }
+
+    rep.has_audio = any_audio;
+    if (rep.has_audio) {
+        const int64_t Da = cfg.audio.d_model;         // 1024
+        const int64_t Fa = cfg.audio.encoder_ffn_dim; // 4096
+        require_tensor("apm.conv1.weight", "BF16", {Da, cfg.audio.num_mel_bins, 3});
+        require_tensor("apm.conv1.bias", "BF16", {Da});
+        require_tensor("apm.conv2.weight", "BF16", {Da, Da, 3});
+        require_tensor("apm.conv2.bias", "BF16", {Da});
+        require_tensor("apm.embed_positions.weight", "BF16", {cfg.audio.max_source_positions, Da});
+        for (int l = 0; l < cfg.audio.encoder_layers; ++l) {
+            const std::string ap = "apm.layers." + std::to_string(l) + ".";
+            require_tensor(ap + "self_attn_layer_norm.weight", "BF16", {Da});
+            require_tensor(ap + "self_attn_layer_norm.bias", "BF16", {Da});
+            require_tensor(ap + "self_attn.q_proj.weight", "BF16", {Da, Da});
+            require_tensor(ap + "self_attn.q_proj.bias", "BF16", {Da});
+            require_tensor(ap + "self_attn.k_proj.weight", "BF16", {Da, Da});
+            require_tensor(ap + "self_attn.v_proj.weight", "BF16", {Da, Da});
+            require_tensor(ap + "self_attn.v_proj.bias", "BF16", {Da});
+            require_tensor(ap + "self_attn.out_proj.weight", "BF16", {Da, Da});
+            require_tensor(ap + "self_attn.out_proj.bias", "BF16", {Da});
+            require_tensor(ap + "final_layer_norm.weight", "BF16", {Da});
+            require_tensor(ap + "final_layer_norm.bias", "BF16", {Da});
+            require_tensor(ap + "fc1.weight", "BF16", {Fa, Da});
+            require_tensor(ap + "fc1.bias", "BF16", {Fa});
+            require_tensor(ap + "fc2.weight", "BF16", {Da, Fa});
+            require_tensor(ap + "fc2.bias", "BF16", {Da});
+        }
+        require_tensor("apm.layer_norm.weight", "BF16", {Da});
+        require_tensor("apm.layer_norm.bias", "BF16", {Da});
+        require_tensor("audio_projection_layer.linear1.weight", "BF16", {cfg.hidden_size, Da});
+        require_tensor("audio_projection_layer.linear1.bias", "BF16", {cfg.hidden_size});
+        require_tensor("audio_projection_layer.linear2.weight", "BF16", {cfg.hidden_size, cfg.hidden_size});
+        require_tensor("audio_projection_layer.linear2.bias", "BF16", {cfg.hidden_size});
+    }
+
+    rep.has_tts = any_tts;
     if (rep.has_tts) {
+        const int64_t Dt = cfg.tts.hidden_size;       // 768
+        const int64_t It = cfg.tts.intermediate_size; // 3072
+        const int64_t Vt = cfg.tts.num_audio_tokens;  // 6562
+        const int64_t kv_dim = static_cast<int64_t>(cfg.tts.num_key_value_heads) * cfg.tts.head_dim;
         // Enforce intentional 248,144-row TTS table (must NEVER be resized to 248,168).
-        require_tensor("tts.emb_text.weight", "BF16", {MiniCPMO55TokenTable::kTtsTextVocabLimit, cfg.tts.hidden_size});
-        require_tensor("tts.head_code.0.parametrizations.weight.original0", "BF16", {cfg.tts.num_audio_tokens, 1});
-        require_tensor("tts.head_code.0.parametrizations.weight.original1", "BF16",
-                       {cfg.tts.num_audio_tokens, cfg.tts.hidden_size});
+        require_tensor("tts.emb_text.weight", "BF16", {MiniCPMO55TokenTable::kTtsTextVocabLimit, Dt});
+        require_tensor("tts.emb_code.0.weight", "BF16", {Vt, Dt});
+        require_tensor("tts.head_code.0.parametrizations.weight.original0", "BF16", {Vt, 1});
+        require_tensor("tts.head_code.0.parametrizations.weight.original1", "BF16", {Vt, Dt});
+        for (int l = 0; l < cfg.tts.num_hidden_layers; ++l) {
+            const std::string tp = "tts.model.layers." + std::to_string(l) + ".";
+            require_tensor(tp + "input_layernorm.weight", "BF16", {Dt});
+            require_tensor(tp + "self_attn.q_proj.weight", "BF16", {Dt, Dt});
+            require_tensor(tp + "self_attn.k_proj.weight", "BF16", {kv_dim, Dt});
+            require_tensor(tp + "self_attn.v_proj.weight", "BF16", {kv_dim, Dt});
+            require_tensor(tp + "self_attn.o_proj.weight", "BF16", {Dt, Dt});
+            require_tensor(tp + "post_attention_layernorm.weight", "BF16", {Dt});
+            require_tensor(tp + "mlp.gate_proj.weight", "BF16", {It, Dt});
+            require_tensor(tp + "mlp.up_proj.weight", "BF16", {It, Dt});
+            require_tensor(tp + "mlp.down_proj.weight", "BF16", {Dt, It});
+        }
+        require_tensor("tts.model.norm.weight", "BF16", {Dt});
+        require_tensor("tts.projector_semantic.linear1.weight", "BF16", {Dt, cfg.hidden_size});
+        require_tensor("tts.projector_semantic.linear1.bias", "BF16", {Dt});
+        require_tensor("tts.projector_semantic.linear2.weight", "BF16", {Dt, Dt});
+        require_tensor("tts.projector_semantic.linear2.bias", "BF16", {Dt});
+        require_tensor("tts.projector_spk.linear1.weight", "BF16", {Dt, cfg.hidden_size});
+        require_tensor("tts.projector_spk.linear1.bias", "BF16", {Dt});
+        require_tensor("tts.projector_spk.linear2.weight", "BF16", {Dt, Dt});
+        require_tensor("tts.projector_spk.linear2.bias", "BF16", {Dt});
+        if (cfg.tts.normalize_projected_hidden && cfg.tts.normalize_projected_hidden_type == "layer_norm") {
+            require_tensor("tts.projector_semantic_norm.weight", "BF16", {Dt});
+            require_tensor("tts.projector_semantic_norm.bias", "BF16", {Dt});
+            require_tensor("tts.projector_spk_norm.weight", "BF16", {Dt});
+            require_tensor("tts.projector_spk_norm.bias", "BF16", {Dt});
+        }
     }
 
     // Validate tokenizer JSON & vocoder assets if model_dir is supplied
@@ -505,6 +639,11 @@ inline MiniCPMO55ManifestReport validate_minicpmo55_manifest(
             std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
             const JsonVal tok_root = JsonParser::parse(txt);
             rep.tokens = MiniCPMO55TokenTable::validate_from_tokenizer_json(tok_root);
+            rep.tokenizer_validated = true;
+            rep.tokenizer_status = "validated";
+        } else {
+            rep.tokenizer_validated = false;
+            rep.tokenizer_status = "incomplete (tokenizer.json not found)";
         }
         const std::array<std::filesystem::path, 2> voc_cands = {
             std::filesystem::path(model_dir) / "assets" / "token2wav_causal_vocoder",

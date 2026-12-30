@@ -3109,6 +3109,8 @@ public:
                 return;
             }
         }
+        const uint64_t est_bytes = engine.estimated_kv_snapshot_bytes();
+        if (est_bytes == 0 || est_bytes > max_bytes_) return;
         xe2::MiniCPMO55KvSnapshot snap = engine.capture_kv_snapshot();
         uint64_t bytes = 0;
         for (const auto& v : snap.k_caches)   bytes += v.size() * sizeof(uint16_t);
@@ -3169,6 +3171,7 @@ static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
         throw std::runtime_error("minicpmo: prompt must be 1.." + std::to_string(engine.max_seq() - 1) + " tokens");
     }
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
+    auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.config().vocab_size;
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool gpu_tk = sp.uses_gpu_topk() && !io.structured && !sp.reports_logprobs();
@@ -3276,9 +3279,19 @@ static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
                 seg_spans.push_back(shifted);
             }
         }
+        int last_done_in_seg = 0;
+        auto on_chunk = [&](int done_in_seg, int /*seg_total*/) -> bool {
+            last_done_in_seg = done_in_seg;
+            return !io.should_abort() &&
+                   report_prefill_progress(io, seg_start + done_in_seg, (int)prompt.size(), t0, cached_tokens);
+        };
         pre_argmax = seg_spans.empty()
-                         ? engine.prefill_tokens(delta)
-                         : engine.prefill_multimodal(delta, seg_spans);
+                         ? engine.prefill_tokens(delta, on_chunk)
+                         : engine.prefill_multimodal(delta, seg_spans, nullptr, on_chunk);
+        if (pre_argmax < 0) {
+            prefill_aborted(io, seg_start + last_done_in_seg, (int)prompt.size(), t0, cached_tokens);
+            return 0;
+        }
         if (prefix_cache && prefix_cache->enabled()) {
             prefix_cache->append_live_segment(delta.data(), delta.size(), cur_sigs, seg_start, seg_end);
             if (seg_end < (int)prompt.size()) {
@@ -3297,19 +3310,24 @@ static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
     int next_tok = select_next(pre_argmax, true);
     int gen = 0;
     bool hit_eos = false;
+    if (max_tokens > 0) {
+        if (io.should_abort()) {
+            hit_eos = true;
+        } else {
+            ++gen;
+            emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
+        }
+    }
     const auto td0 = std::chrono::steady_clock::now();
-    while (gen < max_tokens && engine.kv_pos() < engine.max_seq()) {
-        if (stop_on_eos && eos_ids.count(next_tok)) { hit_eos = true; break; }
+    while (!hit_eos && gen < max_tokens && engine.kv_pos() < engine.max_seq()) {
         if (io.should_abort()) { hit_eos = true; break; }
-        ++gen;
-        sampler.record_penalties(next_tok, sp);
-        if (io.on_token && !io.on_token(next_tok, nullptr)) { hit_eos = true; break; }
-        if (gen >= max_tokens || engine.kv_pos() >= engine.max_seq()) break;
         const int step_argmax = engine.step_token(next_tok);
         if (prefix_cache && prefix_cache->enabled()) {
             prefix_cache->append_live_token(next_tok);
         }
         next_tok = select_next(step_argmax, false);
+        ++gen;
+        emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
     }
     const auto td1 = std::chrono::steady_clock::now();
     const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();

@@ -63,6 +63,7 @@ struct MiniCPMO55TtsConfig {
     int s3_stream_chunk_size = 25;
     int s3_stream_prelook_size = 3;
     bool normalize_projected_hidden = true;
+    std::string normalize_projected_hidden_type = "l2_norm"; // "l2_norm" or "layer_norm"
     float rms_norm_eps = 1e-6f;
     double rope_theta = 10000.0;
 };
@@ -219,35 +220,50 @@ inline void parse_mcpo_quant_config(const JsonVal& root, MiniCPMO55Config& cfg) 
         qc.at("config_groups").obj.empty()) {
         throw std::runtime_error("MiniCPM-o 5.5: compressed-tensors quantization_config missing config_groups");
     }
-    const JsonVal& grp = qc.at("config_groups").obj.begin()->second;
-    if (grp.has("input_activations") && grp.at("input_activations").type != JsonVal::Null) {
-        throw std::runtime_error("MiniCPM-o 5.5: activation quantization is not supported (expected weight-only W4A16)");
-    }
-    if (!grp.has("weights") || grp.at("weights").type != JsonVal::Object) {
-        throw std::runtime_error("MiniCPM-o 5.5: compressed-tensors config_group missing weights spec");
-    }
-    const JsonVal& w = grp.at("weights");
-    cfg.quant_bits = mcpo_jint(w, "num_bits", 0);
-    cfg.quant_group_size = mcpo_jint(w, "group_size", 0);
-    cfg.quant_symmetric = mcpo_jbool(w, "symmetric", false);
-    if (w.has("actorder") && w.at("actorder").type == JsonVal::String) {
-        cfg.quant_actorder = w.at("actorder").as_str();
-    } else if (w.has("actorder") && w.at("actorder").type == JsonVal::Null) {
-        cfg.quant_actorder = "null";
-    }
-    const std::string strategy = mcpo_jstr(w, "strategy");
-    const std::string wtype = mcpo_jstr(w, "type");
-    if (cfg.quant_bits != 4 || cfg.quant_group_size != 128 || !cfg.quant_symmetric ||
-        strategy != "group" || wtype != "int") {
-        throw std::runtime_error("MiniCPM-o 5.5: unsupported W4 recipe (bits=" + std::to_string(cfg.quant_bits) +
-                                 ", group_size=" + std::to_string(cfg.quant_group_size) +
-                                 ", symmetric=" + std::to_string(cfg.quant_symmetric) +
-                                 ", strategy=" + strategy + ", type=" + wtype +
-                                 "; expected symmetric INT4 group_size=128)");
-    }
-    if (!cfg.quant_actorder.empty() && cfg.quant_actorder != "static" && cfg.quant_actorder != "null") {
-        throw std::runtime_error("MiniCPM-o 5.5: unsupported actorder='" + cfg.quant_actorder +
-                                 "' (only 'static' GPTQ or null AWQ without permutation tables is supported)");
+    bool first_group = true;
+    for (const auto& [grp_name, grp] : qc.at("config_groups").obj) {
+        if (grp.type != JsonVal::Object) {
+            throw std::runtime_error("MiniCPM-o 5.5: compressed-tensors config_group '" + grp_name + "' must be an object");
+        }
+        if (grp.has("input_activations") && grp.at("input_activations").type != JsonVal::Null) {
+            throw std::runtime_error("MiniCPM-o 5.5: activation quantization in config_group '" + grp_name +
+                                     "' is not supported (expected weight-only W4A16)");
+        }
+        if (!grp.has("weights") || grp.at("weights").type != JsonVal::Object) {
+            throw std::runtime_error("MiniCPM-o 5.5: compressed-tensors config_group '" + grp_name + "' missing weights spec");
+        }
+        const JsonVal& w = grp.at("weights");
+        const int bits = mcpo_jint(w, "num_bits", 0);
+        const int group_size = mcpo_jint(w, "group_size", 0);
+        const bool symmetric = mcpo_jbool(w, "symmetric", false);
+        std::string actorder;
+        if (w.has("actorder") && w.at("actorder").type == JsonVal::String) {
+            actorder = w.at("actorder").as_str();
+        } else if (w.has("actorder") && w.at("actorder").type == JsonVal::Null) {
+            actorder = "null";
+        }
+        const std::string strategy = mcpo_jstr(w, "strategy");
+        const std::string wtype = mcpo_jstr(w, "type");
+        if (bits != 4 || group_size != 128 || !symmetric || strategy != "group" || wtype != "int") {
+            throw std::runtime_error("MiniCPM-o 5.5: unsupported W4 recipe in config_group '" + grp_name +
+                                     "' (bits=" + std::to_string(bits) +
+                                     ", group_size=" + std::to_string(group_size) +
+                                     ", symmetric=" + std::to_string(symmetric) +
+                                     ", strategy=" + strategy + ", type=" + wtype +
+                                     "; expected symmetric INT4 group_size=128)");
+        }
+        if (!actorder.empty() && actorder != "static" && actorder != "null") {
+            throw std::runtime_error("MiniCPM-o 5.5: unsupported actorder='" + actorder +
+                                     "' in config_group '" + grp_name +
+                                     "' (only 'static' GPTQ or null AWQ without permutation tables is supported)");
+        }
+        if (first_group) {
+            cfg.quant_bits = bits;
+            cfg.quant_group_size = group_size;
+            cfg.quant_symmetric = symmetric;
+            cfg.quant_actorder = actorder;
+            first_group = false;
+        }
     }
     cfg.expert_format = MiniCPMO55ExpertFormat::CompressedInt4G128;
 }
@@ -418,6 +434,13 @@ inline MiniCPMO55Config parse_minicpmo55_config(const JsonVal& root,
         cfg.tts.s3_stream_chunk_size = detail::mcpo_jint(tt, "s3_stream_chunk_size", 25);
         cfg.tts.s3_stream_prelook_size = detail::mcpo_jint(tt, "s3_stream_prelook_size", 3);
         cfg.tts.normalize_projected_hidden = detail::mcpo_jbool(tt, "normalize_projected_hidden", true);
+        cfg.tts.normalize_projected_hidden_type =
+            detail::mcpo_jstr(tt, "normalize_projected_hidden_type", "l2_norm");
+        if (cfg.tts.normalize_projected_hidden_type != "l2_norm" &&
+            cfg.tts.normalize_projected_hidden_type != "layer_norm") {
+            throw std::runtime_error("MiniCPM-o 5.5: unsupported tts.normalize_projected_hidden_type='" +
+                                     cfg.tts.normalize_projected_hidden_type + "'");
+        }
     }
 
     // Quantization recipe ALWAYS comes from the weights checkpoint (root), never the base metadata overlay!
