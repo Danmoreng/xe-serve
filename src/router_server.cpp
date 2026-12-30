@@ -6,6 +6,7 @@
 #include "platform_compat.hpp"
 #include "platform_process.hpp"
 #include "version.hpp"
+#include "web_ui_asset.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <sstream>
 
@@ -32,6 +34,7 @@ namespace {
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 32 * 1024 * 1024;
+constexpr size_t kMaxCapturedResponseBytes = 16 * 1024 * 1024;
 constexpr size_t kWorkerLogLines = 250;
 constexpr size_t kMaxLogLineBytes = 4096;
 constexpr int kHealthProbeTimeoutMs = 300;
@@ -93,6 +96,18 @@ std::string fnv1a_scope_tag(const std::string& key) {
     return std::string(buf, 16);
 }
 
+std::string escape_prom_label(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else out.push_back(c);
+    }
+    return out;
+}
+
 struct SocketGuard {
     int fd = -1;
     ~SocketGuard() {
@@ -140,11 +155,12 @@ const char* http_reason(int status) noexcept {
     }
 }
 
-void send_json_response(int fd, int status, const std::string& body,
-                        const std::string& cors_origin,
-                        const std::string& extra_headers = {}) noexcept {
+void send_raw_response(int fd, int status, const char* content_type,
+                       std::string_view body,
+                       const std::string& cors_origin,
+                       const std::string& extra_headers = {}) noexcept {
     std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + http_reason(status) + "\r\n";
-    resp += "Content-Type: application/json\r\n";
+    resp += "Content-Type: " + std::string(content_type) + "\r\n";
     resp += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     resp += "Connection: close\r\n";
     if (!cors_origin.empty()) {
@@ -153,8 +169,14 @@ void send_json_response(int fd, int status, const std::string& body,
     resp += extra_headers;
     resp += "\r\n";
     if (send_str_sock(fd, resp) && !body.empty()) {
-        send_str_sock(fd, body);
+        send_all_sock(fd, body.data(), body.size());
     }
+}
+
+void send_json_response(int fd, int status, const std::string& body,
+                        const std::string& cors_origin,
+                        const std::string& extra_headers = {}) noexcept {
+    send_raw_response(fd, status, "application/json", body, cors_origin, extra_headers);
 }
 
 std::string make_api_error_body(bool anthropic_style, const std::string& code, const std::string& msg) {
@@ -582,9 +604,15 @@ bool proxy_http_request(int client_fd,
 
     std::string header_accum;
     std::string sse_line_buf;
+    std::string chunk_raw_buf;
     bool headers_parsed = false;
     bool capture_json = (capture_response_body != nullptr);
     bool capture_sse = false;
+    bool capture_chunked = false;
+    bool capture_overflow = false;
+    bool chunk_done = false;
+    size_t chunk_rem = 0;
+    bool chunk_need_crlf = false;
     bool sent_any = false;
     char buf[8192];
 
@@ -598,22 +626,92 @@ bool proxy_http_request(int client_fd,
             std::string_view line(sse_line_buf.data() + pos, nl - pos);
             if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
             pos = nl + 1;
-            if (line.size() > 6 && line.substr(0, 6) == "data: " &&
-                line.find("\"response.completed\"") != std::string_view::npos) {
-                try {
-                    const JsonVal ev = JsonParser::parse(std::string(line.substr(6)));
-                    if (ev.type == JsonVal::Object && ev.has("type") &&
-                        ev.at("type").type == JsonVal::String &&
-                        ev.at("type").str == "response.completed" &&
-                        ev.has("response") && ev.at("response").type == JsonVal::Object) {
-                        *capture_response_body = json_stringify(ev.at("response"));
+            if (line.size() > 5 && line.substr(0, 5) == "data:") {
+                std::string_view payload = line.substr(5);
+                if (!payload.empty() && payload.front() == ' ') payload.remove_prefix(1);
+                if (payload.find("\"response.completed\"") != std::string_view::npos) {
+                    try {
+                        const JsonVal ev = JsonParser::parse_document(
+                            std::string(payload), false, JsonParser::Order::Arguments);
+                        if (ev.type == JsonVal::Object && ev.has("type") &&
+                            ev.at("type").type == JsonVal::String &&
+                            ev.at("type").str == "response.completed" &&
+                            ev.has("response") && ev.at("response").type == JsonVal::Object) {
+                            *capture_response_body = json_stringify_ordered(ev.at("response"));
+                        }
+                    } catch (...) {
                     }
-                } catch (...) {
                 }
             }
         }
         if (pos > 0) sse_line_buf.erase(0, pos);
-        if (sse_line_buf.size() > 4 * 1024 * 1024) sse_line_buf.clear();
+        if (sse_line_buf.size() > kMaxCapturedResponseBytes) sse_line_buf.clear();
+    };
+
+    auto append_json_capture = [&](const char* data, size_t len) {
+        if (!capture_json || !capture_response_body || capture_overflow) return;
+        if (capture_response_body->size() + len > kMaxCapturedResponseBytes) {
+            capture_response_body->clear();
+            capture_overflow = true;
+            capture_json = false;
+            return;
+        }
+        capture_response_body->append(data, len);
+    };
+
+    auto feed_decoded_body = [&](const char* data, size_t len) {
+        if (len == 0) return;
+        if (!capture_chunked) {
+            if (capture_sse) scan_sse_chunk(data, len);
+            else if (capture_json) append_json_capture(data, len);
+            return;
+        }
+        if (chunk_done || capture_overflow) return;
+        chunk_raw_buf.append(data, len);
+        size_t off = 0;
+        while (off < chunk_raw_buf.size() && !chunk_done && !capture_overflow) {
+            if (chunk_need_crlf) {
+                if (chunk_raw_buf.size() - off < 2) break;
+                off += 2;
+                chunk_need_crlf = false;
+                continue;
+            }
+            if (chunk_rem > 0) {
+                const size_t avail = std::min(chunk_rem, chunk_raw_buf.size() - off);
+                if (capture_sse) scan_sse_chunk(chunk_raw_buf.data() + off, avail);
+                else if (capture_json) append_json_capture(chunk_raw_buf.data() + off, avail);
+                off += avail;
+                chunk_rem -= avail;
+                if (chunk_rem == 0) chunk_need_crlf = true;
+                continue;
+            }
+            const size_t crlf = chunk_raw_buf.find("\r\n", off);
+            if (crlf == std::string::npos) break;
+            std::string sz_s = trim_ascii(std::string_view(chunk_raw_buf.data() + off, crlf - off));
+            if (const size_t semi = sz_s.find(';'); semi != std::string::npos) sz_s.resize(semi);
+            try {
+                chunk_rem = std::stoull(sz_s, nullptr, 16);
+            } catch (...) {
+                capture_overflow = true;
+                if (capture_response_body) capture_response_body->clear();
+                capture_json = false;
+                capture_sse = false;
+                break;
+            }
+            off = crlf + 2;
+            if (chunk_rem == 0) {
+                chunk_done = true;
+                break;
+            }
+        }
+        if (off > 0) chunk_raw_buf.erase(0, off);
+        if (chunk_raw_buf.size() > kMaxCapturedResponseBytes) {
+            chunk_raw_buf.clear();
+            capture_overflow = true;
+            if (capture_response_body) capture_response_body->clear();
+            capture_json = false;
+            capture_sse = false;
+        }
     };
 
     while (!stop_flag.load(std::memory_order_acquire)) {
@@ -647,30 +745,26 @@ bool proxy_http_request(int client_fd,
                     const size_t ok_pos = header_accum.find(" 200 ");
                     const bool is_200 = ok_pos != std::string::npos && ok_pos < eol;
                     const bool is_sse = hdr_l.find("text/event-stream") != std::string::npos;
-                    const bool is_chunked = hdr_l.find("transfer-encoding: chunked") != std::string::npos;
+                    capture_chunked = hdr_l.find("transfer-encoding: chunked") != std::string::npos;
                     if (!is_200) {
                         capture_json = false;
                         capture_sse = false;
-                    } else if (is_sse) {
-                        capture_json = false;
-                        capture_sse = true;
+                    } else {
+                        if (is_sse) {
+                            capture_json = false;
+                            capture_sse = true;
+                        }
                         const size_t body_off = hend + 4;
                         if (body_off < header_accum.size()) {
-                            scan_sse_chunk(header_accum.data() + body_off, header_accum.size() - body_off);
+                            feed_decoded_body(header_accum.data() + body_off, header_accum.size() - body_off);
                         }
-                    } else if (is_chunked) {
-                        capture_json = false;
-                    } else {
-                        capture_response_body->assign(header_accum.substr(hend + 4));
                     }
                 } else if (header_accum.size() > 16384) {
                     capture_json = false;
                     capture_sse = false;
                 }
-            } else if (capture_json && headers_parsed && capture_response_body->size() < 4 * 1024 * 1024) {
-                capture_response_body->append(buf, static_cast<size_t>(n));
-            } else if (capture_sse && headers_parsed) {
-                scan_sse_chunk(buf, static_cast<size_t>(n));
+            } else if ((capture_json || capture_sse) && headers_parsed) {
+                feed_decoded_body(buf, static_cast<size_t>(n));
             }
             if (!send_all_sock(client_fd, buf, static_cast<size_t>(n))) {
                 return true;
@@ -723,6 +817,56 @@ struct ProcessOpaque {
 
 class ProcessWorkerSpawner final : public WorkerSpawner {
 public:
+    bool validate_profile(const ProfileSpec& canonical,
+                          const RouterServerConfig& cfg,
+                          std::string& error) const override {
+        (void)cfg;
+        if (!validate_worker_args(canonical.args, error)) {
+            error = "profile '" + canonical.id + "': " + error;
+            return false;
+        }
+        std::error_code ec;
+        const std::filesystem::path model_path(canonical.model);
+        if (!std::filesystem::exists(model_path, ec) || ec) {
+            error = "profile '" + canonical.id + "' model directory not found: " + canonical.model;
+            return false;
+        }
+        if (!std::filesystem::is_directory(model_path, ec) || ec) {
+            error = "profile '" + canonical.id + "' model path is not a directory: " + canonical.model;
+            return false;
+        }
+        (void)std::filesystem::directory_iterator(model_path, ec);
+        if (ec) {
+            error = "profile '" + canonical.id + "' model directory is not readable: " + canonical.model;
+            return false;
+        }
+
+        std::string base_meta_dir;
+        for (size_t i = 0; i + 1 < canonical.args.size(); ++i) {
+            if (canonical.args[i] == "--base-metadata") {
+                base_meta_dir = canonical.args[i + 1];
+            } else if (canonical.args[i] == "--config") {
+                std::error_code cec;
+                if (!std::filesystem::is_regular_file(canonical.args[i + 1], cec) || cec) {
+                    error = "profile '" + canonical.id + "' --config file not found: " + canonical.args[i + 1];
+                    return false;
+                }
+            }
+        }
+        auto has_checkpoint_meta = [](const std::filesystem::path& dir) {
+            std::error_code mec;
+            return (std::filesystem::is_regular_file(dir / "config.json", mec) && !mec) ||
+                   (std::filesystem::is_regular_file(dir / "params.json", mec) && !mec);
+        };
+        if (!has_checkpoint_meta(model_path) &&
+            (base_meta_dir.empty() || !has_checkpoint_meta(std::filesystem::path(base_meta_dir)))) {
+            error = "profile '" + canonical.id +
+                    "' model directory missing config.json or params.json: " + canonical.model;
+            return false;
+        }
+        return true;
+    }
+
     bool start(const ProfileSpec& canonical,
                const RouterServerConfig& cfg,
                int timeout_ms,
@@ -885,6 +1029,7 @@ std::string router_usage() {
         "  --max-queue <N>              Override max queued waiting requests (1..4096)\n"
         "  --load-timeout-s <N>         Override worker load timeout seconds (1..3600)\n"
         "  --idle-timeout-s <N>         Override idle worker unload timeout seconds (0=off)\n"
+        "  --response-history-mb <N>    Max router Responses store budget in MiB (default: 128, 0=off)\n"
         "  --cors-origin <origin>       Access-Control-Allow-Origin header value\n"
         "  --kernels <dir>              Kernel pack directory forwarded to workers\n";
 }
@@ -930,6 +1075,7 @@ int parse_router_args(int argc, char** argv, RouterServerConfig& out, std::strin
         };
 
         std::string v;
+        int mb = 0;
         if (!has_inline && (a == "-h" || a == "--help")) return 1;
         else if (a == "--profiles") { if (!need_val("--profiles", out.profiles_path)) return 2; }
         else if (a == "--host") { if (!need_val("--host", out.host)) return 2; }
@@ -941,6 +1087,10 @@ int parse_router_args(int argc, char** argv, RouterServerConfig& out, std::strin
         else if (a == "--max-queue") { if (!need_val("--max-queue", v) || !parse_int(v, 1, 4096, "--max-queue", out.max_queue_override)) return 2; }
         else if (a == "--load-timeout-s") { if (!need_val("--load-timeout-s", v) || !parse_int(v, 1, 3600, "--load-timeout-s", out.load_timeout_s_override)) return 2; }
         else if (a == "--idle-timeout-s") { if (!need_val("--idle-timeout-s", v) || !parse_int(v, 0, 86400 * 30, "--idle-timeout-s", out.idle_timeout_s_override)) return 2; }
+        else if (a == "--response-history-mb") {
+            if (!need_val("--response-history-mb", v) || !parse_int(v, 0, 1048576, "--response-history-mb", mb)) return 2;
+            out.max_stored_response_bytes = static_cast<size_t>(mb) * (1024ULL * 1024ULL);
+        }
         else if (a == "--cors-origin") { if (!need_val("--cors-origin", out.cors_origin)) return 2; }
         else if (a == "--kernels") { if (!need_val("--kernels", out.kernels_dir)) return 2; }
         else if (!has_inline && a == "--serve") { /* accepted no-op when invoked via `xe-serve serve --profiles` */ }
@@ -958,6 +1108,53 @@ int parse_router_args(int argc, char** argv, RouterServerConfig& out, std::strin
 
 // ---- RouterServer -------------------------------------------------------------------------------
 
+namespace {
+
+// RAII ownership guard for per-device transition serialization. Prevents circular waits when
+// multiple competing profiles target overlapping GPU indices concurrently (Issue #525).
+struct DeviceTransitionGuard {
+    std::mutex& mu;
+    std::condition_variable& cv;
+    std::unordered_map<int, std::string>& owners;
+    std::vector<int> devices;
+    std::string owner;
+    bool active = false;
+
+    DeviceTransitionGuard(std::mutex& m,
+                          std::condition_variable& c,
+                          std::unordered_map<int, std::string>& o)
+        : mu(m), cv(c), owners(o) {}
+
+    void claim_locked(const std::vector<int>& devs, const std::string& id) {
+        devices = devs;
+        owner = id;
+        for (int d : devices) owners[d] = owner;
+        active = true;
+    }
+
+    void release_locked() {
+        if (!active) return;
+        for (int d : devices) {
+            auto it = owners.find(d);
+            if (it != owners.end() && it->second == owner) owners.erase(it);
+        }
+        active = false;
+    }
+
+    void release() {
+        if (!active) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_locked();
+        }
+        cv.notify_all();
+    }
+
+    ~DeviceTransitionGuard() { release(); }
+};
+
+} // namespace
+
 void RouterServer::apply_cli_overrides_locked() {
     if (!cfg_.default_model_override.empty()) catalog_.default_model = cfg_.default_model_override;
     if (cfg_.max_queue_override > 0) catalog_.max_queue = cfg_.max_queue_override;
@@ -965,12 +1162,40 @@ void RouterServer::apply_cli_overrides_locked() {
     if (cfg_.idle_timeout_s_override >= 0) catalog_.idle_timeout_s = cfg_.idle_timeout_s_override;
 }
 
+bool RouterServer::validate_catalog_profiles(const RouterCatalog& cat, std::string& err_out) const {
+    for (const auto& p : cat.profiles) {
+        if (p.is_alias()) continue;
+        if (!spawner_->validate_profile(p, cfg_, err_out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RouterServer::devices_transition_busy_locked(const std::vector<int>& devs,
+                                                  const std::string& self_id) const {
+    for (int d : devs) {
+        auto oit = device_transition_owner_.find(d);
+        if (oit != device_transition_owner_.end()) {
+            return true;
+        }
+    }
+    for (const auto& [id, slot] : workers_) {
+        if (id == self_id) continue;
+        if ((slot.phase == WorkerPhase::Starting || slot.phase == WorkerPhase::Draining) &&
+            devices_overlap(devs, slot.spec.devices)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 RouterServer::RouterServer(RouterServerConfig cfg,
                            RouterCatalog initial_catalog,
                            std::unique_ptr<WorkerSpawner> spawner)
     : cfg_(std::move(cfg)),
       spawner_(spawner ? std::move(spawner) : make_process_worker_spawner()),
-      responses_(cfg_.max_stored_responses, cfg_.response_ttl_s),
+      responses_(cfg_.max_stored_responses, cfg_.response_ttl_s, cfg_.max_stored_response_bytes),
       created_epoch_s_(std::chrono::duration_cast<std::chrono::seconds>(
                            std::chrono::system_clock::now().time_since_epoch()).count()),
       catalog_(std::move(initial_catalog)) {
@@ -993,6 +1218,17 @@ RouterServer::~RouterServer() {
 bool RouterServer::start(std::string& error) {
     if (running_.load(std::memory_order_acquire)) return true;
     stop_flag_.store(false, std::memory_order_release);
+
+    {
+        RouterCatalog initial_copy;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            initial_copy = catalog_;
+        }
+        if (!validate_catalog_profiles(initial_copy, error)) {
+            return false;
+        }
+    }
 #if defined(_WIN32)
     xe_winsock_ensure();
 #endif
@@ -1038,7 +1274,7 @@ bool RouterServer::start(std::string& error) {
         return false;
     }
 
-    listen_fd_ = fd;
+    listen_fd_.store(fd, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     preload_configured_profiles();
     accept_thread_ = std::thread(&RouterServer::accept_loop, this);
@@ -1063,6 +1299,7 @@ void RouterServer::preload_configured_profiles() {
         return;
     }
     // Load disjoint-GPU preloads in parallel waves so multi-GPU rigs boot at 1x load time.
+    // Keep `claimed_devices` sorted because `devices_overlap()` uses sorted two-pointer merge.
     std::vector<bool> done(to_preload.size(), false);
     for (;;) {
         std::vector<std::string> wave;
@@ -1074,6 +1311,9 @@ void RouterServer::preload_configured_profiles() {
                 wave.push_back(to_preload[i].id);
                 claimed_devices.insert(claimed_devices.end(),
                                        to_preload[i].devices.begin(), to_preload[i].devices.end());
+                std::sort(claimed_devices.begin(), claimed_devices.end());
+                claimed_devices.erase(std::unique(claimed_devices.begin(), claimed_devices.end()),
+                                      claimed_devices.end());
             }
         }
         if (wave.empty()) break;
@@ -1102,22 +1342,26 @@ void RouterServer::wait() {
     if (accept_thread_.joinable()) accept_thread_.join();
 }
 
-void RouterServer::request_stop() {
+void RouterServer::request_stop_signal_safe() noexcept {
     stop_flag_.store(true, std::memory_order_release);
-    cv_.notify_all();
-    const int fd = listen_fd_;
+    const int fd = listen_fd_.load(std::memory_order_acquire);
     if (fd >= 0) {
         ::shutdown(fd, SHUT_RDWR);
     }
+}
+
+void RouterServer::request_stop() {
+    request_stop_signal_safe();
+    cv_.notify_all();
 }
 
 void RouterServer::stop() {
     request_stop();
     if (accept_thread_.joinable()) accept_thread_.join();
     if (reaper_thread_.joinable()) reaper_thread_.join();
-    if (listen_fd_ >= 0) {
-        xe_close_socket(listen_fd_);
-        listen_fd_ = -1;
+    const int fd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (fd >= 0) {
+        xe_close_socket(fd);
     }
     {
         std::unique_lock<std::mutex> lk(conn_mu_);
@@ -1129,12 +1373,14 @@ void RouterServer::stop() {
 
 void RouterServer::accept_loop() {
     while (!stop_flag_.load(std::memory_order_acquire)) {
-        pollfd p{listen_fd_, POLLIN, 0};
+        const int lfd = listen_fd_.load(std::memory_order_acquire);
+        if (lfd < 0) break;
+        pollfd p{lfd, POLLIN, 0};
         const int pr = ::poll(&p, 1, 200);
         if (pr <= 0) continue;
         sockaddr_storage ss{};
         socklen_t slen = sizeof(ss);
-        const int cfd = ::accept4(listen_fd_, reinterpret_cast<sockaddr*>(&ss), &slen, SOCK_CLOEXEC);
+        const int cfd = ::accept4(lfd, reinterpret_cast<sockaddr*>(&ss), &slen, SOCK_CLOEXEC);
         if (cfd < 0) continue;
         int one = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1206,8 +1452,15 @@ void RouterServer::reaper_loop() {
     }
 }
 
-bool RouterServer::stop_conflicting_workers(const ProfileSpec& target, std::string& err_out) {
-    // Collect conflicting workers sorted by LRU (`last_used_ms` ascending) and drain/stop each one.
+bool RouterServer::stop_conflicting_workers(const ProfileSpec& target,
+                                            int client_fd,
+                                            int64_t deadline_ms,
+                                            std::string& err_out,
+                                            bool& client_cancelled_out) {
+    client_cancelled_out = false;
+    // Caller holds `DeviceTransitionGuard` for `target.devices`, so no other profile can enter
+    // `Starting` on any overlapping GPU. Collect overlapping `Ready` workers in LRU order and
+    // drain active streams before stopping each one.
     for (;;) {
         std::string victim_id;
         int64_t oldest_used = INT64_MAX;
@@ -1235,20 +1488,48 @@ bool RouterServer::stop_conflicting_workers(const ProfileSpec& target, std::stri
                     err_out = "router stopping during device release";
                     return false;
                 }
+                if (client_fd >= 0 && client_disconnected(client_fd)) {
+                    client_cancelled_out = true;
+                    err_out = "client disconnected while waiting for device release";
+                    return false;
+                }
+                if (now_ms() >= deadline_ms) {
+                    err_out = "timed out waiting for overlapping worker transition to finish";
+                    return false;
+                }
                 continue;
             }
             if (victim_id.empty()) return true;
 
             auto& victim = workers_.at(victim_id);
             victim.phase = WorkerPhase::Draining;
-            cv_.wait(lk, [&] {
+            while (true) {
                 auto vit = workers_.find(victim_id);
-                return vit == workers_.end() || vit->second.active_requests == 0 ||
-                       stop_flag_.load(std::memory_order_acquire);
-            });
-            if (stop_flag_.load(std::memory_order_acquire)) {
-                err_out = "router stopping while draining conflicting worker";
-                return false;
+                if (vit == workers_.end() || vit->second.active_requests == 0) break;
+                if (stop_flag_.load(std::memory_order_acquire)) {
+                    err_out = "router stopping while draining conflicting worker";
+                    return false;
+                }
+                if (client_fd >= 0 && client_disconnected(client_fd)) {
+                    if (!vit->second.removed && !vit->second.stale_spec &&
+                        vit->second.phase == WorkerPhase::Draining) {
+                        vit->second.phase = WorkerPhase::Ready;
+                    }
+                    cv_.notify_all();
+                    client_cancelled_out = true;
+                    err_out = "client disconnected while draining conflicting worker";
+                    return false;
+                }
+                if (now_ms() >= deadline_ms) {
+                    if (!vit->second.removed && !vit->second.stale_spec &&
+                        vit->second.phase == WorkerPhase::Draining) {
+                        vit->second.phase = WorkerPhase::Ready;
+                    }
+                    cv_.notify_all();
+                    err_out = "timed out waiting for active requests on '" + victim_id + "' to drain";
+                    return false;
+                }
+                cv_.wait_for(lk, std::chrono::milliseconds(kWaitPollSliceMs));
             }
             auto vit = workers_.find(victim_id);
             if (vit == workers_.end()) continue;
@@ -1258,6 +1539,9 @@ bool RouterServer::stop_conflicting_workers(const ProfileSpec& target, std::stri
 
         std::string stop_err;
         const bool ok = spawner_->stop(handle_to_stop, cfg_.stop_grace_ms, stop_err);
+        if (ok) {
+            evictions_total_.fetch_add(1, std::memory_order_relaxed);
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = workers_.find(victim_id);
@@ -1290,6 +1574,7 @@ void RouterServer::stop_all_workers() {
             }
             slot.phase = WorkerPhase::Stopped;
         }
+        device_transition_owner_.clear();
     }
     for (auto& [id, handle] : to_stop) {
         (void)id;
@@ -1319,15 +1604,22 @@ bool RouterServer::acquire_worker(const std::string& canonical_id,
         }
     } qguard{this, &queued};
 
+    const int64_t enter_ms = now_ms();
+    int64_t deadline_ms = 0;
+    uint64_t waited_epoch = 0;
+
     for (;;) {
         ProfileSpec spec_copy;
-        int load_timeout_s = 180;
-        bool should_start = false;
+        bool need_validate = false;
         bool should_stop_stale = false;
         WorkerHandle stale_handle;
+        DeviceTransitionGuard dev_guard{mu_, cv_, device_transition_owner_};
 
         {
             std::unique_lock<std::mutex> lk(mu_);
+            if (deadline_ms == 0) {
+                deadline_ms = enter_ms + static_cast<int64_t>(std::max(1, catalog_.load_timeout_s)) * 1000;
+            }
             auto it = workers_.find(canonical_id);
             if (it == workers_.end() || it->second.removed) {
                 http_status_out = 404;
@@ -1353,84 +1645,92 @@ bool RouterServer::acquire_worker(const std::string& canonical_id,
                 return true;
             }
 
-            if (slot.phase == WorkerPhase::Ready && slot.stale_spec) {
-                if (!queued) {
-                    if (waiting_requests_ >= catalog_.max_queue) {
-                        http_status_out = 429;
-                        error_code_out = "queue_full";
-                        error_msg_out = "router load queue is full (max_queue=" +
-                                        std::to_string(catalog_.max_queue) + ")";
-                        return false;
-                    }
-                    ++waiting_requests_;
-                    queued = true;
+            // Single-flight failure sharing: if we joined an in-flight start attempt that just
+            // failed, return the shared failure immediately instead of stampeding retries.
+            if (waited_epoch != 0 && slot.attempt_epoch == waited_epoch &&
+                slot.phase == WorkerPhase::Error) {
+                http_status_out = 503;
+                error_code_out = "worker_load_failed";
+                error_msg_out = "failed to load profile '" + canonical_id + "': " + slot.last_error;
+                return false;
+            }
+
+            auto ensure_queued = [&]() -> bool {
+                if (queued) return true;
+                if (waiting_requests_ >= catalog_.max_queue) {
+                    http_status_out = 429;
+                    error_code_out = "queue_full";
+                    error_msg_out = "router load queue is full (max_queue=" +
+                                    std::to_string(catalog_.max_queue) + ")";
+                    return false;
                 }
-                if (slot.active_requests > 0) {
-                    cv_.wait_for(lk, std::chrono::milliseconds(kWaitPollSliceMs));
-                    if (stop_flag_.load(std::memory_order_acquire)) {
-                        http_status_out = 503;
-                        error_code_out = "router_stopping";
-                        error_msg_out = "router is shutting down";
-                        return false;
-                    }
-                    if (client_disconnected(client_fd)) {
-                        http_status_out = 499;
-                        error_code_out = "client_disconnected";
-                        error_msg_out = "client disconnected while waiting for worker reload";
-                        return false;
-                    }
+                ++waiting_requests_;
+                queued = true;
+                return true;
+            };
+
+            auto wait_one_slice = [&](const char* wait_ctx) -> bool {
+                cv_.wait_for(lk, std::chrono::milliseconds(kWaitPollSliceMs));
+                if (stop_flag_.load(std::memory_order_acquire)) {
+                    http_status_out = 503;
+                    error_code_out = "router_stopping";
+                    error_msg_out = "router is shutting down";
+                    return false;
+                }
+                if (client_disconnected(client_fd)) {
+                    http_status_out = 499;
+                    error_code_out = "client_disconnected";
+                    error_msg_out = std::string("client disconnected while ") + wait_ctx;
+                    return false;
+                }
+                if (now_ms() >= deadline_ms) {
+                    http_status_out = 503;
+                    error_code_out = "load_timeout";
+                    error_msg_out = std::string("timed out while ") + wait_ctx + " for profile '" +
+                                    canonical_id + "'";
+                    return false;
+                }
+                return true;
+            };
+
+            if (slot.phase == WorkerPhase::Ready && slot.stale_spec) {
+                if (!ensure_queued()) return false;
+                if (slot.active_requests > 0 ||
+                    devices_transition_busy_locked(slot.spec.devices, canonical_id)) {
+                    if (!wait_one_slice("waiting for stale worker reload")) return false;
                     continue;
                 }
+                dev_guard.claim_locked(slot.spec.devices, canonical_id);
                 slot.phase = WorkerPhase::Draining;
                 stale_handle = std::move(slot.handle);
                 slot.handle = WorkerHandle{};
                 should_stop_stale = true;
-            }
-
-            if (!should_stop_stale) {
+            } else {
                 if (!allow_lazy_load) {
                     http_status_out = 409;
                     error_code_out = "model_not_active";
                     error_msg_out = "profile '" + canonical_id + "' is not loaded (activation=explicit)";
                     return false;
                 }
-
-                if (!queued) {
-                    if (waiting_requests_ >= catalog_.max_queue) {
-                        http_status_out = 429;
-                        error_code_out = "queue_full";
-                        error_msg_out = "router load queue is full (max_queue=" +
-                                        std::to_string(catalog_.max_queue) + ")";
-                        return false;
-                    }
-                    ++waiting_requests_;
-                    queued = true;
-                }
+                if (!ensure_queued()) return false;
 
                 if (slot.phase == WorkerPhase::Starting || slot.phase == WorkerPhase::Draining) {
-                    cv_.wait_for(lk, std::chrono::milliseconds(kWaitPollSliceMs));
-                    if (stop_flag_.load(std::memory_order_acquire)) {
-                        http_status_out = 503;
-                        error_code_out = "router_stopping";
-                        error_msg_out = "router is shutting down";
-                        return false;
+                    if (slot.phase == WorkerPhase::Starting && waited_epoch == 0) {
+                        waited_epoch = slot.attempt_epoch;
                     }
-                    if (client_disconnected(client_fd)) {
-                        http_status_out = 499;
-                        error_code_out = "client_disconnected";
-                        error_msg_out = "client disconnected while waiting for worker";
-                        return false;
-                    }
+                    if (!wait_one_slice("waiting for worker startup")) return false;
                     continue;
                 }
 
-                // Claim single-flight startup ownership.
-                slot.phase = WorkerPhase::Starting;
-                slot.stale_spec = false;
-                slot.last_error.clear();
+                // Serialize transitions across overlapping GPUs BEFORE entering `Starting`
+                // so two competing targets on the same GPU can never mutually deadlock.
+                if (devices_transition_busy_locked(slot.spec.devices, canonical_id)) {
+                    if (!wait_one_slice("waiting for overlapping GPU transition")) return false;
+                    continue;
+                }
+
                 spec_copy = slot.spec;
-                load_timeout_s = catalog_.load_timeout_s;
-                should_start = true;
+                need_validate = true;
             }
         }
 
@@ -1445,6 +1745,7 @@ bool RouterServer::acquire_worker(const std::string& canonical_id,
                     it->second.last_error = ok ? std::string{} : stop_err;
                 }
                 if (!ok) last_transition_error_ = stop_err;
+                dev_guard.release_locked();
             }
             cv_.notify_all();
             if (!ok) {
@@ -1456,51 +1757,166 @@ bool RouterServer::acquire_worker(const std::string& canonical_id,
             continue;
         }
 
-        if (should_start) {
-            std::string evict_err;
-            if (!stop_conflicting_workers(spec_copy, evict_err)) {
-                std::lock_guard<std::mutex> lk(mu_);
-                auto it = workers_.find(canonical_id);
-                if (it != workers_.end()) {
-                    it->second.phase = WorkerPhase::Error;
-                    it->second.last_error = evict_err;
+        if (need_validate) {
+            // Pre-eviction validation: broken model paths or bad flags fail BEFORE evicting any
+            // healthy worker on overlapping GPUs.
+            std::string val_err;
+            if (!spawner_->validate_profile(spec_copy, cfg_, val_err)) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (auto it = workers_.find(canonical_id); it != workers_.end()) {
+                        it->second.last_error = val_err;
+                    }
+                    last_transition_error_ = val_err;
                 }
-                last_transition_error_ = evict_err;
-                cv_.notify_all();
                 http_status_out = 503;
-                error_code_out = "device_release_unconfirmed";
-                error_msg_out = evict_err;
+                error_code_out = "profile_invalid";
+                error_msg_out = val_err;
                 return false;
             }
 
-            WorkerHandle started;
-            std::string start_err;
-            const bool ok = spawner_->start(spec_copy, cfg_, load_timeout_s * 1000,
-                                            stop_flag_, started, start_err);
+            // Re-lock and atomically claim device transition ownership + single-flight startup.
+            bool claimed = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto it = workers_.find(canonical_id);
-                if (it != workers_.end()) {
-                    if (ok) {
-                        started.generation = next_generation_++;
-                        it->second.handle = std::move(started);
-                        it->second.phase = WorkerPhase::Ready;
-                        it->second.last_used_ms = now_ms();
-                        it->second.last_error.clear();
-                    } else {
-                        it->second.phase = WorkerPhase::Error;
-                        it->second.last_error = start_err;
-                        last_transition_error_ = start_err;
-                    }
+                if (it == workers_.end() || it->second.removed) {
+                    http_status_out = 404;
+                    error_code_out = "model_not_found";
+                    error_msg_out = "unknown model profile '" + canonical_id + "'";
+                    return false;
+                }
+                auto& slot = it->second;
+                if (slot.phase == WorkerPhase::Ready && !slot.stale_spec &&
+                    spawner_->is_alive(slot.handle)) {
+                    ++slot.active_requests;
+                    slot.last_used_ms = now_ms();
+                    handle_out = slot.handle;
+                    revision_out = slot.catalog_revision;
+                    return true;
+                }
+                if (!profile_worker_plan_equal(slot.spec, spec_copy) ||
+                    slot.phase == WorkerPhase::Starting || slot.phase == WorkerPhase::Draining ||
+                    (slot.phase == WorkerPhase::Ready && slot.stale_spec) ||
+                    devices_transition_busy_locked(slot.spec.devices, canonical_id)) {
+                    // State changed while validating; re-loop cleanly.
+                    claimed = false;
+                } else {
+                    dev_guard.claim_locked(slot.spec.devices, canonical_id);
+                    slot.phase = WorkerPhase::Starting;
+                    ++slot.attempt_epoch;
+                    slot.stale_spec = false;
+                    slot.last_error.clear();
+                    spec_copy = slot.spec;
+                    claimed = true;
                 }
             }
-            cv_.notify_all();
-            if (!ok) {
-                http_status_out = 503;
-                error_code_out = "worker_load_failed";
-                error_msg_out = "failed to load profile '" + canonical_id + "': " + start_err;
+            if (!claimed) continue;
+
+            std::string evict_err;
+            bool client_cancelled = false;
+            if (!stop_conflicting_workers(spec_copy, client_fd, deadline_ms, evict_err, client_cancelled)) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (auto it = workers_.find(canonical_id); it != workers_.end()) {
+                        if (client_cancelled) {
+                            it->second.phase = WorkerPhase::Stopped;
+                        } else {
+                            it->second.phase = WorkerPhase::Error;
+                            it->second.last_error = evict_err;
+                            last_transition_error_ = evict_err;
+                        }
+                    }
+                    dev_guard.release_locked();
+                }
+                cv_.notify_all();
+                if (client_cancelled) {
+                    http_status_out = 499;
+                    error_code_out = "client_disconnected";
+                    error_msg_out = evict_err;
+                } else {
+                    http_status_out = 503;
+                    error_code_out = (evict_err.find("timed out") != std::string::npos)
+                                         ? "load_timeout"
+                                         : "device_release_unconfirmed";
+                    error_msg_out = evict_err;
+                }
                 return false;
             }
+
+            const int rem_ms = static_cast<int>(std::max<int64_t>(500, deadline_ms - now_ms()));
+            worker_starts_total_.fetch_add(1, std::memory_order_relaxed);
+            WorkerHandle started;
+            std::string start_err;
+            const bool ok = spawner_->start(spec_copy, cfg_, rem_ms, stop_flag_, started, start_err);
+
+            bool stop_orphan = false;
+            bool retry_stale = false;
+            bool removed_while_starting = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = workers_.find(canonical_id);
+                if (!ok) {
+                    worker_start_failures_total_.fetch_add(1, std::memory_order_relaxed);
+                    if (it != workers_.end()) {
+                        it->second.phase = WorkerPhase::Error;
+                        it->second.last_error = start_err;
+                    }
+                    last_transition_error_ = start_err;
+                    dev_guard.release_locked();
+                } else if (stop_flag_.load(std::memory_order_acquire) ||
+                           it == workers_.end() || it->second.removed) {
+                    if (it != workers_.end()) {
+                        it->second.phase = WorkerPhase::Stopped;
+                        if (it->second.removed && it->second.active_requests == 0) {
+                            workers_.erase(it);
+                        }
+                    }
+                    stop_orphan = true;
+                    removed_while_starting = !stop_flag_.load(std::memory_order_acquire);
+                    dev_guard.release_locked();
+                } else if (it->second.stale_spec) {
+                    it->second.phase = WorkerPhase::Stopped;
+                    it->second.stale_spec = false;
+                    stop_orphan = true;
+                    retry_stale = true;
+                    dev_guard.release_locked();
+                } else {
+                    started.generation = next_generation_++;
+                    it->second.handle = std::move(started);
+                    it->second.phase = WorkerPhase::Ready;
+                    it->second.last_used_ms = now_ms();
+                    it->second.last_error.clear();
+                    // Acquire immediately under the same lock so a competing profile on the same
+                    // GPU cannot evict this worker before the triggering request runs.
+                    ++it->second.active_requests;
+                    handle_out = it->second.handle;
+                    revision_out = it->second.catalog_revision;
+                    dev_guard.release_locked();
+                    cv_.notify_all();
+                    return true;
+                }
+            }
+            if (stop_orphan) {
+                std::string orphan_err;
+                spawner_->stop(started, cfg_.stop_grace_ms, orphan_err);
+            }
+            cv_.notify_all();
+            if (retry_stale) {
+                continue;
+            }
+            if (stop_orphan) {
+                http_status_out = removed_while_starting ? 404 : 503;
+                error_code_out = removed_while_starting ? "model_not_found" : "router_stopping";
+                error_msg_out = removed_while_starting
+                                    ? ("profile '" + canonical_id + "' was removed during startup")
+                                    : "router is shutting down";
+                return false;
+            }
+            http_status_out = 503;
+            error_code_out = "worker_load_failed";
+            error_msg_out = "failed to load profile '" + canonical_id + "': " + start_err;
+            return false;
         }
     }
 }
@@ -1520,8 +1936,6 @@ void RouterServer::release_worker(const std::string& canonical_id) {
 bool RouterServer::activate_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out) {
     ProfileSpec spec_copy;
     int load_timeout_s = 180;
-    WorkerHandle stale_to_stop;
-    bool had_stale = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = workers_.find(canonical_id);
@@ -1540,6 +1954,59 @@ bool RouterServer::activate_canonical(const std::string& canonical_id, int& http
             err_out = "profile '" + canonical_id + "' already transitioning";
             return false;
         }
+        if (devices_transition_busy_locked(it->second.spec.devices, canonical_id)) {
+            http_status_out = 409;
+            err_out = "overlapping GPU device(s) have a competing transition";
+            return false;
+        }
+        spec_copy = it->second.spec;
+        load_timeout_s = catalog_.load_timeout_s;
+    }
+
+    // Validate before claiming or evicting any healthy worker.
+    if (!spawner_->validate_profile(spec_copy, cfg_, err_out)) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (auto it = workers_.find(canonical_id); it != workers_.end()) {
+                it->second.last_error = err_out;
+            }
+            last_transition_error_ = err_out;
+        }
+        http_status_out = 400;
+        return false;
+    }
+
+    WorkerHandle stale_to_stop;
+    bool had_stale = false;
+    DeviceTransitionGuard dev_guard{mu_, cv_, device_transition_owner_};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = workers_.find(canonical_id);
+        if (it == workers_.end() || it->second.removed) {
+            http_status_out = 404;
+            err_out = "unknown profile '" + canonical_id + "'";
+            return false;
+        }
+        if (it->second.phase == WorkerPhase::Ready && !it->second.stale_spec &&
+            spawner_->is_alive(it->second.handle)) {
+            http_status_out = 200;
+            return true;
+        }
+        if (it->second.phase == WorkerPhase::Starting || it->second.phase == WorkerPhase::Draining) {
+            http_status_out = 409;
+            err_out = "profile '" + canonical_id + "' already transitioning";
+            return false;
+        }
+        if (devices_transition_busy_locked(it->second.spec.devices, canonical_id)) {
+            http_status_out = 409;
+            err_out = "overlapping GPU device(s) have a competing transition";
+            return false;
+        }
+        if (!profile_worker_plan_equal(it->second.spec, spec_copy)) {
+            http_status_out = 409;
+            err_out = "profile '" + canonical_id + "' changed during validation; retry activate";
+            return false;
+        }
         if (it->second.phase == WorkerPhase::Ready && it->second.stale_spec) {
             if (it->second.active_requests > 0) {
                 http_status_out = 409;
@@ -1550,21 +2017,28 @@ bool RouterServer::activate_canonical(const std::string& canonical_id, int& http
             it->second.handle = WorkerHandle{};
             had_stale = true;
         }
+        dev_guard.claim_locked(it->second.spec.devices, canonical_id);
         it->second.phase = WorkerPhase::Starting;
+        ++it->second.attempt_epoch;
         it->second.stale_spec = false;
+        it->second.last_error.clear();
         spec_copy = it->second.spec;
         load_timeout_s = catalog_.load_timeout_s;
     }
 
+    const int64_t deadline_ms = now_ms() + static_cast<int64_t>(std::max(1, load_timeout_s)) * 1000;
     if (had_stale) {
         std::string stop_err;
         if (!spawner_->stop(stale_to_stop, cfg_.stop_grace_ms, stop_err)) {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (auto it = workers_.find(canonical_id); it != workers_.end()) {
-                it->second.phase = WorkerPhase::Error;
-                it->second.last_error = stop_err;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (auto it = workers_.find(canonical_id); it != workers_.end()) {
+                    it->second.phase = WorkerPhase::Error;
+                    it->second.last_error = stop_err;
+                }
+                last_transition_error_ = stop_err;
+                dev_guard.release_locked();
             }
-            last_transition_error_ = stop_err;
             cv_.notify_all();
             http_status_out = 503;
             err_out = "failed to stop stale worker for '" + canonical_id + "': " + stop_err;
@@ -1572,43 +2046,77 @@ bool RouterServer::activate_canonical(const std::string& canonical_id, int& http
         }
     }
 
-    if (!stop_conflicting_workers(spec_copy, err_out)) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = workers_.find(canonical_id); it != workers_.end()) {
-            it->second.phase = WorkerPhase::Error;
-            it->second.last_error = err_out;
+    bool client_cancelled = false;
+    if (!stop_conflicting_workers(spec_copy, -1, deadline_ms, err_out, client_cancelled)) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (auto it = workers_.find(canonical_id); it != workers_.end()) {
+                it->second.phase = WorkerPhase::Error;
+                it->second.last_error = err_out;
+            }
+            last_transition_error_ = err_out;
+            dev_guard.release_locked();
         }
-        last_transition_error_ = err_out;
         cv_.notify_all();
         http_status_out = 503;
         return false;
     }
 
+    const int rem_ms = static_cast<int>(std::max<int64_t>(500, deadline_ms - now_ms()));
+    worker_starts_total_.fetch_add(1, std::memory_order_relaxed);
     WorkerHandle started;
-    const bool ok = spawner_->start(spec_copy, cfg_, load_timeout_s * 1000, stop_flag_, started, err_out);
+    const bool ok = spawner_->start(spec_copy, cfg_, rem_ms, stop_flag_, started, err_out);
+    bool stop_orphan = false;
+    bool stale_or_removed = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = workers_.find(canonical_id); it != workers_.end()) {
-            if (ok) {
-                started.generation = next_generation_++;
-                it->second.handle = std::move(started);
-                it->second.phase = WorkerPhase::Ready;
-                it->second.last_used_ms = now_ms();
-                it->second.last_error.clear();
-            } else {
+        auto it = workers_.find(canonical_id);
+        if (!ok) {
+            worker_start_failures_total_.fetch_add(1, std::memory_order_relaxed);
+            if (it != workers_.end()) {
                 it->second.phase = WorkerPhase::Error;
                 it->second.last_error = err_out;
-                last_transition_error_ = err_out;
             }
+            last_transition_error_ = err_out;
+        } else if (stop_flag_.load(std::memory_order_acquire) ||
+                   it == workers_.end() || it->second.removed || it->second.stale_spec) {
+            if (it != workers_.end()) {
+                it->second.phase = WorkerPhase::Stopped;
+                it->second.stale_spec = false;
+                if (it->second.removed && it->second.active_requests == 0) {
+                    workers_.erase(it);
+                }
+            }
+            stop_orphan = true;
+            stale_or_removed = !stop_flag_.load(std::memory_order_acquire);
+        } else {
+            started.generation = next_generation_++;
+            it->second.handle = std::move(started);
+            it->second.phase = WorkerPhase::Ready;
+            it->second.last_used_ms = now_ms();
+            it->second.last_error.clear();
         }
+        dev_guard.release_locked();
+    }
+    if (stop_orphan) {
+        std::string orphan_err;
+        spawner_->stop(started, cfg_.stop_grace_ms, orphan_err);
     }
     cv_.notify_all();
+    if (stop_orphan) {
+        http_status_out = stale_or_removed ? 409 : 503;
+        err_out = stale_or_removed
+                      ? ("profile '" + canonical_id + "' was updated or removed during activation")
+                      : "router is shutting down";
+        return false;
+    }
     http_status_out = ok ? 200 : 503;
     return ok;
 }
 
 bool RouterServer::unload_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out) {
     WorkerHandle handle_to_stop;
+    DeviceTransitionGuard dev_guard{mu_, cv_, device_transition_owner_};
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = workers_.find(canonical_id);
@@ -1625,7 +2133,8 @@ bool RouterServer::unload_canonical(const std::string& canonical_id, int& http_s
             http_status_out = 200;
             return true; // Idempotent.
         }
-        if (it->second.phase == WorkerPhase::Starting || it->second.phase == WorkerPhase::Draining) {
+        if (it->second.phase == WorkerPhase::Starting || it->second.phase == WorkerPhase::Draining ||
+            devices_transition_busy_locked(it->second.spec.devices, canonical_id)) {
             http_status_out = 409;
             err_out = "profile '" + canonical_id + "' has a competing transition";
             return false;
@@ -1636,6 +2145,7 @@ bool RouterServer::unload_canonical(const std::string& canonical_id, int& http_s
                       std::to_string(it->second.active_requests) + " active request(s)";
             return false;
         }
+        dev_guard.claim_locked(it->second.spec.devices, canonical_id);
         it->second.phase = WorkerPhase::Draining;
         handle_to_stop = std::move(it->second.handle);
         it->second.handle = WorkerHandle{};
@@ -1653,6 +2163,7 @@ bool RouterServer::unload_canonical(const std::string& canonical_id, int& http_s
             }
         }
         if (!ok) last_transition_error_ = err_out;
+        dev_guard.release_locked();
     }
     cv_.notify_all();
     http_status_out = ok ? 200 : 503;
@@ -1728,7 +2239,8 @@ std::string RouterServer::build_capabilities_json(const std::string& model_filte
            ",\"activation\":" + json_escape(catalog_.activation == ActivationPolicy::OnDemand ? "on_demand" : "explicit") +
            ",\"default_model\":" + json_escape(catalog_.default_model) +
            ",\"max_queue\":" + std::to_string(catalog_.max_queue) +
-           ",\"stored_responses\":" + std::to_string(responses_.size()) + "}";
+           ",\"stored_responses\":" + std::to_string(responses_.size()) +
+           ",\"stored_response_bytes\":" + std::to_string(responses_.bytes()) + "}";
 }
 
 std::string RouterServer::build_router_status_json() const {
@@ -1752,8 +2264,81 @@ std::string RouterServer::build_router_status_json() const {
            ",\"queue_depth\":" + std::to_string(waiting_requests_) +
            ",\"max_queue\":" + std::to_string(catalog_.max_queue) +
            ",\"stored_responses\":" + std::to_string(responses_.size()) +
+           ",\"stored_response_bytes\":" + std::to_string(responses_.bytes()) +
            ",\"last_transition_error\":" + json_escape(last_transition_error_) +
            ",\"workers\":" + arr + "}";
+}
+
+std::string RouterServer::build_metrics_text() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int ready_profiles = 0;
+    std::string out;
+    out.reserve(2048);
+
+    std::vector<std::string> ids;
+    ids.reserve(workers_.size());
+    for (const auto& [id, slot] : workers_) {
+        ids.push_back(id);
+        if (slot.phase == WorkerPhase::Ready) ++ready_profiles;
+    }
+    std::sort(ids.begin(), ids.end());
+
+    out += "# HELP xe_serve_router_requests_total Total routed inference requests received.\n";
+    out += "# TYPE xe_serve_router_requests_total counter\n";
+    out += "xe_serve_router_requests_total " +
+           std::to_string(requests_total_.load(std::memory_order_relaxed)) + "\n";
+
+    out += "# HELP xe_serve_router_worker_starts_total Total worker start attempts.\n";
+    out += "# TYPE xe_serve_router_worker_starts_total counter\n";
+    out += "xe_serve_router_worker_starts_total " +
+           std::to_string(worker_starts_total_.load(std::memory_order_relaxed)) + "\n";
+
+    out += "# HELP xe_serve_router_worker_start_failures_total Total failed worker start attempts.\n";
+    out += "# TYPE xe_serve_router_worker_start_failures_total counter\n";
+    out += "xe_serve_router_worker_start_failures_total " +
+           std::to_string(worker_start_failures_total_.load(std::memory_order_relaxed)) + "\n";
+
+    out += "# HELP xe_serve_router_evictions_total Total conflicting worker evictions.\n";
+    out += "# TYPE xe_serve_router_evictions_total counter\n";
+    out += "xe_serve_router_evictions_total " +
+           std::to_string(evictions_total_.load(std::memory_order_relaxed)) + "\n";
+
+    out += "# HELP xe_serve_router_catalog_revision Current applied catalog revision.\n";
+    out += "# TYPE xe_serve_router_catalog_revision gauge\n";
+    out += "xe_serve_router_catalog_revision " + std::to_string(catalog_.revision) + "\n";
+
+    out += "# HELP xe_serve_router_queue_depth Requests currently waiting for a worker transition.\n";
+    out += "# TYPE xe_serve_router_queue_depth gauge\n";
+    out += "xe_serve_router_queue_depth " + std::to_string(waiting_requests_) + "\n";
+
+    out += "# HELP xe_serve_router_ready_profiles Number of canonical profiles currently ready.\n";
+    out += "# TYPE xe_serve_router_ready_profiles gauge\n";
+    out += "xe_serve_router_ready_profiles " + std::to_string(ready_profiles) + "\n";
+
+    out += "# HELP xe_serve_router_stored_responses Stored /v1/responses continuation entries.\n";
+    out += "# TYPE xe_serve_router_stored_responses gauge\n";
+    out += "xe_serve_router_stored_responses " + std::to_string(responses_.size()) + "\n";
+
+    out += "# HELP xe_serve_router_stored_response_bytes Estimated bytes used by stored /v1/responses entries.\n";
+    out += "# TYPE xe_serve_router_stored_response_bytes gauge\n";
+    out += "xe_serve_router_stored_response_bytes " + std::to_string(responses_.bytes()) + "\n";
+
+    out += "# HELP xe_serve_router_worker_active_requests In-flight requests per canonical profile.\n";
+    out += "# TYPE xe_serve_router_worker_active_requests gauge\n";
+    for (const auto& id : ids) {
+        const auto& slot = workers_.at(id);
+        out += "xe_serve_router_worker_active_requests{profile=\"" + escape_prom_label(id) + "\"} " +
+               std::to_string(slot.active_requests) + "\n";
+    }
+
+    out += "# HELP xe_serve_router_worker_phase Current lifecycle phase of each canonical profile (1 = active phase).\n";
+    out += "# TYPE xe_serve_router_worker_phase gauge\n";
+    for (const auto& id : ids) {
+        const auto& slot = workers_.at(id);
+        out += "xe_serve_router_worker_phase{profile=\"" + escape_prom_label(id) +
+               "\",phase=\"" + worker_phase_name(slot.phase) + "\"} 1\n";
+    }
+    return out;
 }
 
 void RouterServer::handle_client(int client_fd, std::string peer_addr) {
@@ -1777,18 +2362,14 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         return;
     }
 
-    // Liveness probes are unauthenticated and never trigger a model load.
+    // Public liveness probes and built-in chat Web UI never trigger a model load.
     if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
         send_json_response(client_fd, 200, build_health_json(), cfg_.cors_origin);
         return;
     }
-
-    // Reserved session branching route remains 501 per Issue #525.
-    if (req.method == "POST" && req.path.rfind("/v1/sessions/", 0) == 0 &&
-        req.path.size() > 9 && req.path.rfind("/branches") == req.path.size() - 9) {
-        send_json_response(client_fd, 501,
-                           make_api_error_body(false, "not_implemented", "session branching is not implemented"),
-                           cfg_.cors_origin);
+    if (req.method == "GET" && (req.path == "/" || req.path == "/ui" || req.path == "/ui/")) {
+        send_raw_response(client_fd, 200, "text/html; charset=utf-8", xe2::kServeChatHtml,
+                          cfg_.cors_origin, "Cache-Control: no-store\r\n");
         return;
     }
 
@@ -1824,11 +2405,6 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         if (req.method == "POST" && (req.path == "/v1/router/validate" || req.path == "/v1/router/reload")) {
             RouterCatalog next;
             std::string err;
-            uint64_t next_rev = 0;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                next_rev = catalog_.revision + 1;
-            }
             const std::string body_trim = trim_ascii(req.body);
             bool reload_from_file = body_trim.empty();
             if (!reload_from_file && body_trim.size() >= 2 &&
@@ -1839,22 +2415,25 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
             }
             bool loaded = false;
             if (!reload_from_file) {
-                loaded = parse_router_catalog_json(req.body, next, err, next_rev);
+                loaded = parse_router_catalog_json(req.body, next, err, 0);
             } else if (cfg_.profiles_path.empty()) {
                 err = "no --profiles file configured for empty reload";
                 loaded = false;
             } else {
-                loaded = load_router_catalog_file(cfg_.profiles_path, next, err, next_rev);
+                loaded = load_router_catalog_file(cfg_.profiles_path, next, err, 0);
             }
-            if (!loaded) {
+            if (!loaded || !validate_catalog_profiles(next, err)) {
                 send_json_response(client_fd, 400,
                                    make_api_error_body(false, "invalid_catalog", err), cfg_.cors_origin);
                 return;
             }
             CatalogDiff diff;
+            uint64_t next_rev = 0;
             std::vector<std::string> to_unload_after_lock;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                next_rev = catalog_.revision + 1;
+                next.revision = next_rev;
                 diff = diff_catalogs(catalog_, next);
                 if (req.path == "/v1/router/reload") {
                     catalog_ = std::move(next);
@@ -1890,13 +2469,7 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
                             slot.catalog_revision = catalog_.revision;
                             workers_[id] = std::move(slot);
                         } else {
-                            const bool launch_changed =
-                                it->second.spec.devices != p->devices ||
-                                it->second.spec.env != p->env ||
-                                build_worker_argv("xe-serve", it->second.spec, 1, "k", cfg_.kernels_dir,
-                                                  cfg_.cors_origin) !=
-                                    build_worker_argv("xe-serve", *p, 1, "k", cfg_.kernels_dir,
-                                                      cfg_.cors_origin);
+                            const bool launch_changed = !profile_worker_plan_equal(it->second.spec, *p);
                             it->second.spec = *p;
                             it->second.catalog_revision = catalog_.revision;
                             it->second.removed = false;
@@ -1911,6 +2484,9 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
                         }
                     }
                 }
+            }
+            if (req.path == "/v1/router/reload") {
+                cv_.notify_all();
             }
             for (const auto& id : to_unload_after_lock) {
                 int ust = 200;
@@ -1985,15 +2561,30 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
     }
 
     // Standard inference/metadata API key check.
+    const bool anthropic = (req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens");
     const std::string caller_key = extract_bearer_or_api_key(req.headers);
     if (!cfg_.api_key.empty() && !constant_time_equal(caller_key, cfg_.api_key)) {
-        const bool anthropic = (req.path == "/v1/messages");
         send_json_response(client_fd, 401,
                            make_api_error_body(anthropic, "unauthorized", "invalid API key"),
                            cfg_.cors_origin);
         return;
     }
     const std::string access_scope = fnv1a_scope_tag(caller_key);
+
+    // Reserved session branching route remains 501 per Issue #525 (after auth).
+    if (req.method == "POST" && req.path.rfind("/v1/sessions/", 0) == 0 &&
+        req.path.size() > 9 && req.path.rfind("/branches") == req.path.size() - 9) {
+        send_json_response(client_fd, 501,
+                           make_api_error_body(false, "not_implemented", "session branching is not implemented"),
+                           cfg_.cors_origin);
+        return;
+    }
+
+    if (req.method == "GET" && req.path == "/metrics") {
+        send_raw_response(client_fd, 200, "text/plain; version=0.0.4; charset=utf-8",
+                          build_metrics_text(), cfg_.cors_origin, "Cache-Control: no-store\r\n");
+        return;
+    }
 
     if (req.method == "GET" && req.path == "/v1/models") {
         send_json_response(client_fd, 200, build_models_json(), cfg_.cors_origin);
@@ -2024,12 +2615,15 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         return;
     }
 
-    // Inference endpoints routed by `model` (and `previous_response_id` on `/v1/responses`).
+    // Inference/tokenizer endpoints routed by `model` (and `previous_response_id` on `/v1/responses`).
     const bool is_inference =
         req.method == "POST" &&
         (req.path == "/v1/chat/completions" || req.path == "/v1/completions" ||
          req.path == "/v1/responses" || req.path == "/v1/embeddings" ||
-         req.path == "/v1/messages" || req.path == "/v1/frame_ingest");
+         req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens" ||
+         req.path == "/v1/tokenize" || req.path == "/tokenize" ||
+         req.path == "/v1/detokenize" || req.path == "/detokenize" ||
+         req.path == "/v1/frame_ingest");
 
     if (!is_inference) {
         send_json_response(client_fd, 404,
@@ -2038,10 +2632,11 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         return;
     }
 
-    const bool anthropic = (req.path == "/v1/messages");
+    requests_total_.fetch_add(1, std::memory_order_relaxed);
+
     JsonVal req_json;
     try {
-        req_json = JsonParser::parse(req.body);
+        req_json = JsonParser::parse_document(req.body, false, JsonParser::Order::Arguments);
     } catch (const std::exception& e) {
         send_json_response(client_fd, 400,
                            make_api_error_body(anthropic, "invalid_json", e.what()), cfg_.cors_origin);
@@ -2065,29 +2660,63 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         requested_model = req_json.at("model").str;
     }
 
-    // Resolve `previous_response_id` BEFORE choosing any default model (Issue #525 invariant).
+    // `/v1/responses` history storage defaults to `store: false` (matching native `xe-serve`).
+    bool store_response = false;
+    bool allow_model_switch = false;
     bool is_continuation = false;
     StoredResponseEntry prior_entry;
-    if (req.path == "/v1/responses" && req_json.has("previous_response_id") &&
-        req_json.at("previous_response_id").type == JsonVal::String &&
-        !req_json.at("previous_response_id").str.empty()) {
-        const auto rr = responses_.resolve(req_json.at("previous_response_id").str,
-                                           requested_model, access_scope);
-        if (rr.status == ResolveResponseStatus::NotFound) {
-            send_json_response(client_fd, 404,
-                               make_api_error_body(false, "previous_response_not_found", rr.error),
-                               cfg_.cors_origin);
-            return;
+    if (req.path == "/v1/responses") {
+        if (req_json.has("store")) {
+            const auto& st = req_json.at("store");
+            if (st.type == JsonVal::Bool) {
+                store_response = st.b;
+            } else if (st.type != JsonVal::Null) {
+                send_json_response(client_fd, 400,
+                                   make_api_error_body(false, "invalid_request", "'store' must be a boolean"),
+                                   cfg_.cors_origin);
+                return;
+            }
         }
-        if (rr.status == ResolveResponseStatus::ModelMismatch) {
-            send_json_response(client_fd, 409,
-                               make_api_error_body(false, "response_model_mismatch", rr.error),
-                               cfg_.cors_origin);
-            return;
+        if (req_json.has("allow_model_switch")) {
+            const auto& ams = req_json.at("allow_model_switch");
+            if (ams.type == JsonVal::Bool) {
+                allow_model_switch = ams.b;
+            } else if (ams.type != JsonVal::Null) {
+                send_json_response(client_fd, 400,
+                                   make_api_error_body(false, "invalid_request",
+                                                       "'allow_model_switch' must be a boolean"),
+                                   cfg_.cors_origin);
+                return;
+            }
         }
-        is_continuation = true;
-        prior_entry = rr.entry;
-        if (requested_model.empty()) requested_model = prior_entry.profile_id;
+        if (req_json.has("previous_response_id") && req_json.at("previous_response_id").type != JsonVal::Null) {
+            const auto& pid = req_json.at("previous_response_id");
+            if (pid.type != JsonVal::String || pid.str.empty()) {
+                send_json_response(client_fd, 400,
+                                   make_api_error_body(false, "invalid_request",
+                                                       "'previous_response_id' must be a non-empty string"),
+                                   cfg_.cors_origin);
+                return;
+            }
+            if (allow_model_switch && requested_model.empty()) {
+                send_json_response(client_fd, 400,
+                                   make_api_error_body(false, "invalid_request",
+                                                       "'allow_model_switch' requires an explicit 'model'"),
+                                   cfg_.cors_origin);
+                return;
+            }
+            // Resolve `previous_response_id` BEFORE choosing any default model (Issue #525 invariant).
+            const auto rr = responses_.lookup(pid.str, access_scope);
+            if (rr.status != ResolveResponseStatus::Ok) {
+                send_json_response(client_fd, 404,
+                                   make_api_error_body(false, "previous_response_not_found", rr.error),
+                                   cfg_.cors_origin);
+                return;
+            }
+            prior_entry = rr.entry;
+            is_continuation = true;
+            if (requested_model.empty()) requested_model = prior_entry.profile_id;
+        }
     }
 
     ProfileSpec resolved_profile;
@@ -2113,6 +2742,27 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         allow_lazy = (catalog_.activation == ActivationPolicy::OnDemand) && (req.path != "/v1/frame_ingest");
     }
 
+    if (is_continuation && !allow_model_switch) {
+        const bool same_canonical = (resolved_profile.canonical_id == prior_entry.canonical_id);
+        const bool same_model_path =
+            prior_entry.model_path.empty() || (resolved_profile.model == prior_entry.model_path);
+        if (!same_canonical || !same_model_path) {
+            std::string mismatch_msg =
+                "previous_response_id '" + prior_entry.response_id + "' belongs to model '" +
+                prior_entry.canonical_id + "', cannot continue with '" + resolved_profile.id + "'";
+            if (same_canonical && !same_model_path) {
+                mismatch_msg = "previous_response_id '" + prior_entry.response_id +
+                               "' belongs to a different backing checkpoint for '" +
+                               prior_entry.canonical_id + "'";
+            }
+            mismatch_msg += " (pass \"allow_model_switch\": true with an explicit \"model\" to switch)";
+            send_json_response(client_fd, 409,
+                               make_api_error_body(false, "response_model_mismatch", mismatch_msg),
+                               cfg_.cors_origin);
+            return;
+        }
+    }
+
     int acq_status = 503;
     std::string acq_code, acq_msg;
     WorkerHandle handle;
@@ -2136,6 +2786,7 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
 
     const bool needs_rewrite =
         is_continuation || resolved_profile.is_alias() ||
+        req_json.has("allow_model_switch") ||
         (resolved_profile.defaults.type == JsonVal::Object && !resolved_profile.defaults.obj.empty()) ||
         !req_json.has("model") || req_json.at("model").str != resolved_profile.canonical_id;
     std::string rewritten_body;
@@ -2149,7 +2800,7 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
     const std::string& forward_body = needs_rewrite ? rewritten_body : req.body;
 
     std::string captured_resp;
-    std::string* capture_ptr = (req.path == "/v1/responses") ? &captured_resp : nullptr;
+    std::string* capture_ptr = (req.path == "/v1/responses" && store_response) ? &captured_resp : nullptr;
     std::string proxy_err;
 
     if (!proxy_http_request(client_fd, handle.port, handle.internal_api_key,
@@ -2161,15 +2812,18 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         return;
     }
 
-    // Persist router-owned `/v1/responses` turn history so continuations survive worker eviction.
-    if (req.path == "/v1/responses" && !captured_resp.empty()) {
+    // Persist router-owned `/v1/responses` turn history only when `store: true` was requested.
+    if (req.path == "/v1/responses" && store_response && !captured_resp.empty()) {
         try {
-            const JsonVal resp_j = JsonParser::parse(captured_resp);
-            if (resp_j.type == JsonVal::Object && resp_j.has("id") && resp_j.at("id").type == JsonVal::String) {
+            const JsonVal resp_j =
+                JsonParser::parse_document(captured_resp, false, JsonParser::Order::Arguments);
+            if (resp_j.type == JsonVal::Object && resp_j.has("id") &&
+                resp_j.at("id").type == JsonVal::String && !resp_j.at("id").str.empty()) {
                 StoredResponseEntry next_e;
                 next_e.response_id = resp_j.at("id").str;
                 next_e.profile_id = resolved_profile.id;
                 next_e.canonical_id = resolved_profile.canonical_id;
+                next_e.model_path = resolved_profile.model;
                 next_e.catalog_revision = worker_rev;
                 next_e.access_scope = access_scope;
                 next_e.transcript = RouterResponsesStore::build_next_transcript(

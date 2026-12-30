@@ -99,8 +99,98 @@ inline bool is_reserved_worker_flag(std::string_view arg) noexcept {
     auto match = [&](std::string_view flag) {
         return arg == flag || (arg.size() > flag.size() && arg.starts_with(flag) && arg[flag.size()] == '=');
     };
-    return match("--host") || match("--port") || match("--api-key") || match("--profiles") ||
-           match("--served-model-name") || match("--device") || match("--devices");
+    return match("--model") || match("--host") || match("--port") || match("--api-key") ||
+           match("--profiles") || match("--served-model-name") || match("--device") || match("--devices");
+}
+
+// Fail-closed validation of per-profile `args` forwarded to `xe-serve serve`.
+// Rejects unknown flags, `--flag=value` syntax (not accepted by `xe-serve serve`), non-serve CLI
+// modes (`--help`, `--repl`, `--prompt`, `--eval-*`, etc.), and missing required flag values
+// BEFORE any worker eviction or process spawn.
+inline bool validate_worker_args(const std::vector<std::string>& args, std::string& error) {
+    static const std::set<std::string_view> kZeroArgFlags = {
+        "--kv-unified", "--no-kv-unified", "--log-requests", "--no-vision", "--vision-sidecar",
+        "--dflash-int4", "--solospec", "--verify-w4a8", "--dpas-m1",
+        "--bf16-hc", "--bf16-head", "--no-bf16-hc", "--bf16-lmh", "--no-int8-lm-head",
+        "--no-bf16-lmh", "--int8-lm-head", "--no-mtp",
+        "--prefix-cache", "--no-prefix-cache", "--update-check", "--no-update-check",
+        "--think", "--no-think", "--greedy", "--no-greedy",
+        "--no-kv-cache-idle-persist", "--no-graph", "--force-spirv", "--stop-on-eos",
+        "--no-repetition-guard", "--repetition-guard",
+    };
+    static const std::set<std::string_view> kOptionalArgFlags = {
+        "--dflash", "--dflash-model", "--loop", "--loop-adapter", "--vision",
+    };
+    static const std::set<std::string_view> kOneArgFlags = {
+        "--config", "--cors-origin", "--idle-exit", "--base-metadata", "--kernels",
+        "--tp", "--tp-ratio", "--tp-collective-dtype", "--prefill-precision", "--exl3-prefill-dtype",
+        "--pp", "--pp-split", "--ep",
+        "--engram-dir", "--engram-format", "--engram-graft-dir", "--engram-adapter",
+        "--expert-vram-slots", "--yoco-prefill-keep", "--yoco-prefill-mode", "--moe-cache-bias",
+        "--max-concurrent", "--kv-pool-mb", "--decode-steps-per-prefill", "--prefill-layer-slice",
+        "--repo-grounding-root", "--max-body-mb",
+        "--header-timeout", "--keep-alive-timeout", "--request-timeout", "--sse-keep-alive-interval",
+        "--max-seq", "--max-tokens", "--default-max-tokens", "--compact-threshold",
+        "--suffix-draft", "--dspark", "--dflash2", "--dflash2-lmhead", "--loop-depth",
+        "--vision-residency", "--vision-device", "--vision-gpu", "--frame-socket",
+        "--dflash-k", "--dflash-vocab-map", "--swarm-row-alloc", "--draft-k",
+        "--ngram-table", "--ngram-residency", "--ngram-cache-mb",
+        "--mtp-k", "--solospec-k", "--tool-loop-guard",
+        "--pd-role", "--pd-bind", "--pd-prefill-peer", "--pd-min-tokens", "--pd-key-env",
+        "--mtp-model", "--mtp-weights", "--lora", "--lora-scale",
+        "--bench-depth", "--prefill-chunk",
+        "--moe-cache-slots", "--moe-cache-policy", "--moe-host-gb", "--moe-cpu-cold",
+        "--moe-kv-lend", "--moe-hot-profile",
+        "--kv-dtype", "--kv-quant", "--kv-resident", "--system",
+        "--vram-cap", "--vram-reserve-mb",
+        "--prefix-cache-mb", "--prefix-cache-nvme-dir", "--prefix-cache-nvme-gb",
+        "--kv-cache-idle-persist-ms", "--prefix-cache-system-map",
+        "--thinking-token-budget", "--thinking-budget-message", "--reasoning-effort", "--thinking",
+        "--temp", "--top-p", "--top-k", "--seed",
+        "--response-history-mb", "--response-history-max-responses",
+        "--response-history-max-expanded-mb", "--response-history-in-flight-mb",
+        "--response-history-ttl", "--response-token-cache-mb", "--vision-image-cache-mb",
+        "--penalty-last-n", "--repetition-guard-window", "--max-generation-seconds",
+        "--min-p", "--presence-penalty", "--frequency-penalty", "--repetition-penalty",
+    };
+
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (is_reserved_worker_flag(a)) {
+            error = "worker arg '" + a +
+                    "' is router-managed (set profile 'model'/'devices' instead of --model/--device/--devices)";
+            return false;
+        }
+        if (a.rfind("--", 0) != 0) {
+            error = "unexpected positional worker arg '" + a + "' (expected --flag)";
+            return false;
+        }
+        if (a.find('=') != std::string::npos) {
+            error = "worker arg '" + a +
+                    "' uses '--flag=value' syntax; pass flag and value as separate array elements";
+            return false;
+        }
+        if (kZeroArgFlags.count(a)) {
+            continue;
+        }
+        if (kOptionalArgFlags.count(a)) {
+            if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') {
+                ++i;
+            }
+            continue;
+        }
+        if (kOneArgFlags.count(a)) {
+            if (i + 1 >= args.size()) {
+                error = "missing value for worker flag '" + a + "'";
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        error = "unknown or unsupported xe-serve serve flag in profile args: '" + a + "'";
+        return false;
+    }
+    return true;
 }
 
 inline bool devices_overlap(const std::vector<int>& a, const std::vector<int>& b) noexcept {
@@ -125,6 +215,13 @@ inline std::string devices_csv(const std::vector<int>& devs) {
 inline bool profile_worker_plan_equal(const ProfileSpec& a, const ProfileSpec& b) {
     return a.canonical_id == b.canonical_id && a.model == b.model && a.args == b.args &&
            a.devices == b.devices && a.env == b.env;
+}
+
+inline bool profile_full_equal(const ProfileSpec& a, const ProfileSpec& b) {
+    return a.id == b.id && a.alias_of == b.alias_of && profile_worker_plan_equal(a, b) &&
+           a.preload == b.preload && a.idle_timeout_s == b.idle_timeout_s &&
+           json_stringify(a.defaults) == json_stringify(b.defaults) &&
+           json_stringify(a.capabilities) == json_stringify(b.capabilities);
 }
 
 inline bool parse_router_catalog_json(const std::string& json_text, RouterCatalog& out,
@@ -303,12 +400,12 @@ inline bool parse_router_catalog_json(const std::string& json_text, RouterCatalo
                         error = "profile '" + entry_id + "' has invalid element in 'args'";
                         return false;
                     }
-                    if (is_reserved_worker_flag(el.str)) {
-                        error = "profile '" + entry_id + "' arg '" + el.str +
-                                "' is router-managed (use 'devices' instead of --device/--devices)";
-                        return false;
-                    }
                     spec.args.push_back(el.str);
+                }
+                std::string arg_err;
+                if (!validate_worker_args(spec.args, arg_err)) {
+                    error = "profile '" + entry_id + "': " + arg_err;
+                    return false;
                 }
             }
 
@@ -477,7 +574,7 @@ inline CatalogDiff diff_catalogs(const RouterCatalog& prev, const RouterCatalog&
         const ProfileSpec* old_p = prev.find(p.id);
         if (!old_p) {
             d.added.push_back(p.id);
-        } else if (!profile_worker_plan_equal(*old_p, p)) {
+        } else if (!profile_full_equal(*old_p, p)) {
             d.changed.push_back(p.id);
         } else {
             d.unchanged.push_back(p.id);
@@ -490,11 +587,13 @@ inline CatalogDiff diff_catalogs(const RouterCatalog& prev, const RouterCatalog&
 }
 
 // Merge alias/profile request defaults into a parsed JSON request body without overwriting
-// explicit client-provided fields. Rewrites `model` to `canonical_id` so the worker accepts aliases.
+// explicit client-provided fields. Strips router-only fields (`allow_model_switch`) and rewrites
+// `model` to `canonical_id` while preserving tool-call argument key order.
 inline std::string apply_profile_request_rewrites(const JsonVal& req_obj,
                                                   const ProfileSpec& profile,
                                                   const std::string& canonical_id) {
     JsonVal merged = req_obj;
+    merged.obj.erase("allow_model_switch");
     if (profile.defaults.type == JsonVal::Object) {
         for (const auto& kv : profile.defaults.obj) {
             if (!merged.has(kv.first)) {
@@ -506,7 +605,7 @@ inline std::string apply_profile_request_rewrites(const JsonVal& req_obj,
     m.type = JsonVal::String;
     m.str = canonical_id;
     merged.obj["model"] = std::move(m);
-    return json_stringify(merged);
+    return json_stringify_ordered(merged);
 }
 
 } // namespace xe2::router

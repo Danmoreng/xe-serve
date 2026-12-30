@@ -39,6 +39,7 @@ struct RouterServerConfig {
     int load_timeout_s_override = 0;  // > 0 overrides catalog load_timeout_s.
     int idle_timeout_s_override = -1; // >= 0 overrides catalog idle_timeout_s.
     size_t max_stored_responses = 512;
+    size_t max_stored_response_bytes = RouterResponsesStore::kDefaultMaxBytes;
     int64_t response_ttl_s = 3600;
     int stop_grace_ms = 4000;
 };
@@ -77,6 +78,16 @@ class WorkerSpawner {
 public:
     virtual ~WorkerSpawner() = default;
 
+    // Pre-eviction fail-closed validation of a canonical profile (model path, config files,
+    // and worker CLI flags). Called before startup, reload/validate, and before evicting any
+    // healthy worker so broken profiles never cause collateral eviction.
+    virtual bool validate_profile(const ProfileSpec& canonical,
+                                  const RouterServerConfig& cfg,
+                                  std::string& error) const {
+        (void)cfg;
+        return validate_worker_args(canonical.args, error);
+    }
+
     // Start a worker for `canonical` and wait until its `/health` is ready (or `cancel` / deadline).
     // Returns true with `out` populated on success; false with `error` set on failure/timeout.
     virtual bool start(const ProfileSpec& canonical,
@@ -109,14 +120,17 @@ public:
     RouterServer(const RouterServer&) = delete;
     RouterServer& operator=(const RouterServer&) = delete;
 
-    // Bind socket and start accepting requests. If `cfg.port == 0`, call `bound_port()` afterwards.
+    // Validate profiles, bind socket, and start accepting requests.
+    // If `cfg.port == 0`, call `bound_port()` afterwards.
     bool start(std::string& error);
 
-    // Block until `request_stop()` is called (or server exits).
+    // Block until `request_stop()` / `request_stop_signal_safe()` is called (or server exits).
     void wait();
 
     // Signal shutdown, close listener, drain connections, and reap all workers.
     void request_stop();
+    // Async-signal-safe stop trigger for POSIX signal handlers (no mutex/condvar operations).
+    void request_stop_signal_safe() noexcept;
     void stop();
 
     int bound_port() const noexcept { return bound_port_.load(std::memory_order_acquire); }
@@ -132,6 +146,7 @@ private:
         int64_t last_used_ms = 0;
         std::string last_error;
         uint64_t catalog_revision = 0;
+        uint64_t attempt_epoch = 0;
         bool removed = false;
         bool stale_spec = false;
     };
@@ -140,6 +155,8 @@ private:
     void reaper_loop();
     void handle_client(int client_fd, std::string peer_addr);
     void apply_cli_overrides_locked();
+    bool validate_catalog_profiles(const RouterCatalog& cat, std::string& err_out) const;
+    bool devices_transition_busy_locked(const std::vector<int>& devs, const std::string& self_id) const;
 
     // Worker lifecycle helpers.
     bool acquire_worker(const std::string& canonical_id,
@@ -153,16 +170,21 @@ private:
     void release_worker(const std::string& canonical_id);
     bool activate_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out);
     bool unload_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out);
-    bool stop_conflicting_workers(const ProfileSpec& target, std::string& err_out);
+    bool stop_conflicting_workers(const ProfileSpec& target,
+                                  int client_fd,
+                                  int64_t deadline_ms,
+                                  std::string& err_out,
+                                  bool& client_cancelled_out);
     void stop_all_workers();
     void preload_configured_profiles();
 
-    // JSON status/models/capabilities builders.
+    // JSON / Prometheus status builders (never trigger worker loads).
     std::string build_health_json() const;
     std::string build_models_json() const;
     std::string build_single_model_json(const std::string& model_id) const;
     std::string build_capabilities_json(const std::string& model_filter) const;
     std::string build_router_status_json() const;
+    std::string build_metrics_text() const;
 
     RouterServerConfig cfg_;
     std::unique_ptr<WorkerSpawner> spawner_;
@@ -173,11 +195,17 @@ private:
     std::condition_variable cv_;
     RouterCatalog catalog_;
     std::unordered_map<std::string, WorkerSlot> workers_;
+    std::unordered_map<int, std::string> device_transition_owner_;
     int waiting_requests_ = 0;
     uint64_t next_generation_ = 1;
     std::string last_transition_error_;
 
-    int listen_fd_ = -1;
+    std::atomic<uint64_t> requests_total_{0};
+    std::atomic<uint64_t> evictions_total_{0};
+    std::atomic<uint64_t> worker_starts_total_{0};
+    std::atomic<uint64_t> worker_start_failures_total_{0};
+
+    std::atomic<int> listen_fd_{-1};
     std::atomic<int> bound_port_{0};
     std::atomic<bool> stop_flag_{false};
     std::atomic<bool> running_{false};
