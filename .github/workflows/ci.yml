@@ -66,8 +66,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build the release image's runtime dependencies
-        run: docker build --progress=plain --target runtime-deps -t xe-serve:runtime-smoke .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-deps
+          load: true
+          push: false
+          provenance: false
+          tags: xe-serve:runtime-smoke
+          cache-from: type=gha,scope=runtime-deps
+          cache-to: type=gha,mode=max,scope=runtime-deps,ignore-error=true
 
       - name: Decode a WebP fixture with the runtime image
         run: |
@@ -256,6 +268,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache pip wheels (CPU torch, numpy, safetensors)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-torch-cpu-${{ runner.os }}-py312-v1
+
       - name: Install CPU torch, numpy and safetensors
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
@@ -278,10 +296,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build the full AOT kernel pack behind the 0-spill, kernel-count and zero-FP64 gates
-        run: |
-          docker build --progress=plain --target kernels --build-arg BUILD_KERNELS=local \
-            -t xe-serve:kernels-gate .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: kernels
+          load: true
+          push: false
+          provenance: false
+          tags: xe-serve:kernels-gate
+          build-args: |
+            BUILD_KERNELS=local
+          cache-from: type=gha,scope=kernels-gate
+          cache-to: type=gha,mode=max,scope=kernels-gate,ignore-error=true
 
       - name: Report the built pack
         run: |
@@ -341,6 +371,12 @@ jobs:
           "CCACHE_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           & $exe --version
 
+      - name: Cache Intel Level Zero Windows SDK zip
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/level-zero-win-sdk-${{ env.LEVEL_ZERO_WIN_SDK_VERSION }}.zip
+          key: l0-win-sdk-${{ env.LEVEL_ZERO_WIN_SDK_VERSION }}-${{ env.LEVEL_ZERO_WIN_SDK_SHA256 }}
+
       - name: Download & SHA-256 verify Intel Level Zero Windows SDK
         shell: pwsh
         run: |
@@ -348,8 +384,10 @@ jobs:
           $expected = $env:LEVEL_ZERO_WIN_SDK_SHA256.ToLowerInvariant()
           $zipPath = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk-$ver.zip"
           $sdkDir = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk"
-          $url = "https://github.com/oneapi-src/level-zero/releases/download/v$ver/level-zero-win-sdk-$ver.zip"
-          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          if (-not (Test-Path $zipPath)) {
+            $url = "https://github.com/oneapi-src/level-zero/releases/download/v$ver/level-zero-win-sdk-$ver.zip"
+            Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          }
           $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($got -ne $expected) {
             throw "Level Zero Windows SDK SHA-256 mismatch (got $got, expected $expected)"
