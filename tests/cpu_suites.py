@@ -233,6 +233,7 @@ SUITES = [
     cpp("test_http_boundary_cpu", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_observability", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_pool", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_http_server_defaults_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_timings", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
