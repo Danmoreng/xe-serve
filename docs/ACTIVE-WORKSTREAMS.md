@@ -17,6 +17,23 @@ The board answers one question: **is anyone working on this area right now?**
 3. `active.json` is rebuilt and deployed to GitHub Pages. Each pulse carries `expires_at`; the browser counts down and removes expired rows without waiting for a rebuild.
 4. Overlaps are computed against both live pulses and pinned claims, so an active push and a long-running claim still raise an alert if they touch the same area.
 
+### Repository settings required (public repo)
+
+GitHub blocks `pull_request_target` by default in public repositories (since 2026-12-02) and the `github-pages` environment restricts deployments to allowed refs. A fresh fork/clone needs these two repository settings for the workflow to work:
+
+1. **Actions policy scoped to this workflow** — `POST /repos/{owner}/{repo}/actions/policies` with `X-GitHub-Api-Version: 2026-03-10`:
+   ```json
+   {
+     "name": "Allow active-billboard workflow events",
+     "enforcement": "active",
+     "conditions": {"workflow_path": {"include": [".github/workflows/active-billboard.yml"], "exclude": []}},
+     "rules": [{"type": "restrict_action_events", "parameters": {"allowed_events": ["push", "pull_request_target", "issues", "issue_comment", "repository_dispatch", "schedule", "workflow_dispatch"]}}]
+   }
+   ```
+2. **Pages environment branch policies** — allow feature-branch push refs to deploy the board (`POST /repos/{owner}/{repo}/environments/github-pages/deployment-branch-policies` with `{"name":"*","type":"branch"}`, `*/*`, `*/*/*`, `*/*/*/*`; or allow all branches in the environment settings). The artifact is always built from the trusted default branch, so allowing these refs does not deploy PR code.
+
+Scheduled runs are best-effort; live expiry is handled in the browser, and any push/PR/issue event prunes and redeploys.
+
 **No commits yet?** GitHub cannot see uncommitted local files, so there are two opt-ins:
 
 - **Heartbeat (repo write access):** `python3 tools/active_agents.py pulse --topic "..." --areas "..." --ttl 120`. Sends a `repository_dispatch` event; repeat it while working. Requires push/write permission.
