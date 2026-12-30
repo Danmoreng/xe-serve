@@ -9500,8 +9500,12 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
             stage_used = 0;
         }
     };
+    // Every buffer starts on its own 64-byte line of the stage. On Panther Lake (Arc B390), a copy whose source began
+    // inside a line shared with the previous buffer delivered wrong bytes up to the next 64-byte boundary.
+    auto align_stage = [&]() { stage_used = (stage_used + 63) & ~(size_t)63; };
     auto upload_vec = [&](void* dst, const std::vector<uint8_t>& src) {
         if (src.empty()) return;
+        align_stage();
         if (h_snap_pinned_ && src.size() <= h_snap_pinned_cap_) {
             if (stage_used + src.size() > h_snap_pinned_cap_) flush_stage();
             std::memcpy(h_snap_pinned_ + stage_used, src.data(), src.size());
@@ -9514,6 +9518,7 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
     };
     auto upload_cow = [&](void* dst, const Q4CowBuf& src) {
         if (src.empty()) return;
+        align_stage();
         uint8_t* dst_u8 = static_cast<uint8_t*>(dst);
         size_t dst_off = 0;
         if (h_snap_pinned_ && h_snap_pinned_cap_ > 0) {
