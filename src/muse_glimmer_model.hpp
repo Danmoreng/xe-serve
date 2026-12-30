@@ -134,6 +134,11 @@ public:
         std::vector<int32_t>* drafts;
         std::vector<std::vector<int>>* ids;
         std::vector<std::vector<float>>* probs;
+        // XE_MUSE_ADAPTIVE_K: optional out-param. When non-null, the selector walk
+        // writes top_prob_t1 of each step's scored row here (one entry per draft,
+        // length = span.rows - 1). This is the drafter's own confidence in each
+        // step and is the input to the adaptive-K stopping rule. Null = disabled.
+        std::vector<float>* conf;
     };
     void propose_batch(const std::vector<Proposal>& jobs);
     // Each count commits a prefix of the corresponding most recent target span.
@@ -243,10 +248,16 @@ public:
         std::vector<SwaRingSnap> swa_rings;
         std::vector<SwaRingSnap> df_rings;
         int df_ctx_pos = 0;
+        // TP2 only: rank 1's own snapshot (its KV shards differ from rank 0's).
+        // Present iff this snap was captured by MuseGlimmerPipeline in TP2 mode;
+        // restore must use it for stages_[1], never rank 0's rings. A vector (not
+        // unique_ptr) keeps StagePrefixSnap copyable for the prefix cache.
+        std::vector<StagePrefixSnap> peer;
         uint64_t bytes() const {
             uint64_t b = 0;
             for (const auto& s : swa_rings) b += s.k_ring.size() + s.v_ring.size();
             for (const auto& s : df_rings) b += s.k_ring.size() + s.v_ring.size();
+            for (const auto& p : peer) b += p.bytes();
             return b;
         }
     };
@@ -494,8 +505,8 @@ public:
     }
     int max_seq_len() const;
     MuseGlimmerModel& batch_model() {
-        if (stages_.size() != 1 || tp_mode_ || opt_.model.batch_slots < 2)
-            throw std::logic_error("Muse batching requires a single GPU with multiple slots");
+        if (stages_.size() != 1 || (!tp_mode_ && opt_.model.batch_slots < 2))
+            throw std::logic_error("Muse batching requires a single GPU or TP2 with multiple slots");
         return *stages_.front();
     }
     MuseGlimmerModel* single_model() { return (stages_.size() == 1 && !tp_mode_) ? stages_.front().get() : nullptr; }

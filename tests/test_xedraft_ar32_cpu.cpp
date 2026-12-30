@@ -188,28 +188,6 @@ void test_ar32_validation_and_step() {
         for (int d = 0; d < 7; ++d) {
             xe2::xedraft_ar32_step(wb, wsb, d, 3 + d, zb.data() + d * 3 * D, cid_b, u_b, 32, -1, 0, 3, sc_f32);
         }
-        auto bench_run = [&](const char* tag) {
-            for (int it = 0; it < 20; ++it) {
-                xe2::xedraft_ar32_warm_start(wb, wsb, 7, 1, 2);
-                for (int d = 0; d < 7; ++d) {
-                    xe2::xedraft_ar32_step(wb, wsb, d, 3 + d, zb.data() + d * 3 * D, cid_b, u_b, 32, -1, 0, 3, sc_i8);
-                }
-            }
-            constexpr int kIters = 200;
-            auto t0 = std::chrono::steady_clock::now();
-            volatile float sink = 0.0f;
-            for (int it = 0; it < kIters; ++it) {
-                xe2::xedraft_ar32_warm_start(wb, wsb, 7, 1, 2);
-                for (int d = 0; d < 7; ++d) {
-                    auto o = xe2::xedraft_ar32_step(wb, wsb, d, 3 + d, zb.data() + d * 3 * D, cid_b, u_b, 32, -1, 0, 3, sc_i8);
-                    sink += sc_i8[0] + o.p_acc_hat;
-                }
-            }
-            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kIters;
-            std::printf("[bench] XeDraft-AR32 %-4s D=%d F=%d K=7 M=32: %.3f ms/round (sink=%.3f)\n",
-                        tag, D, F, ms, static_cast<float>(sink));
-        };
-        bench_run("FP32");
         wb.prepare_i8();
         xe2::xedraft_ar32_warm_start(wb, wsb, 7, 1, 2);
         for (int d = 0; d < 7; ++d) {
@@ -219,7 +197,6 @@ void test_ar32_validation_and_step() {
         for (int c = 0; c < 32; ++c) max_diff = std::max(max_diff, std::fabs(sc_f32[c] - sc_i8[c]));
         std::printf("[parity] D=%d FP32 vs INT8 max_abs_diff = %.6f\n", D, max_diff);
         check(max_diff < 0.15f, "INT8 core matches FP32 within 0.15 logit across 7 recurrent steps");
-        bench_run("INT8");
     }
 }
 

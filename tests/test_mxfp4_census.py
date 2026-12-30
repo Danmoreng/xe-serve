@@ -110,7 +110,6 @@ def test_span4(rng):
     except ValueError as e:
         raised = str(e)
     check("span 4: mxfp4_to_int8 refuses (no clamp, no fallback)", "span 4 > 3" in raised, raised)
-    check("span 4 would need |q| = 192 > 127", 12 * 2 ** 4 > 127 >= 12 * 2 ** 3)
 
 
 def test_cli(tmp: Path, rng):

@@ -5,6 +5,7 @@
 // One GPU worker owns the model. HTTP threads own their callbacks and drain bounded queues.
 #include "muse_batch_single_turbo.hpp"
 #include "muse_batch_state.hpp"
+#include "muse_verify_cost.hpp" // MuseVerifyCost: runtime-sized cost model (XE_MUSE_JOINT_ADMIT)
 
 namespace xe2::muse_batch {
 // The caller owns the server lifetime. All HTTP workers finish before serve returns.
@@ -33,6 +34,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
     condition_variable wake;
     deque<shared_ptr<Job>> pending;
     bool done = false;
+    AdaptiveKState adaptive_k_state(n_slots, K);
     thread gpu([&] {
         vector<shared_ptr<Job>> slots(n_slots);
         vector<SlotMeta> meta((size_t)n_slots);
@@ -701,20 +703,28 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 }
 
                 vector<Model::Proposal> proposals;
+                vector<int> joint_k = joint_admission_k(adaptive_k_state, slots, decoding, K);
                 int extra_copy_budget = max(0, 16 - (int)decoding.size());
-                for (int i : decoding) {
+                for (size_t di = 0; di < decoding.size(); ++di) {
+                    const int i = decoding[di];
                     auto &j = *slots[i];
                     auto &r = j.req;
                     int k = j.depth(decoding.size(), K, adaptive);
-                    const int rem_toks = min(r.max_tokens - j.stats.completion_tokens - 1,
-                                             cfg.max_seq - j.pos - 2);
-                    try_propose_spec_copy(j, k, rem_toks, extra_copy_budget);
+                    const int rem_cap = max(0, r.max_tokens - j.stats.completion_tokens - 1);
+                    const int rem_toks = min(rem_cap, cfg.max_seq - j.pos - 2);
+                    int copy_k = !joint_k.empty() ? min(k, joint_k[di]) : k;
+                    int zero_budget = 0;
+                    try_propose_spec_copy(j, copy_k, rem_toks, joint_k.empty() ? extra_copy_budget : zero_budget);
+                    k = j.spec_copy_active
+                        ? copy_k
+                        : adaptive_k_state.choose_depth(k, rem_cap, j.backoff.blocked(), j.conf, K, joint_k, di);
                     spans.push_back({i, j.pos, k + 1});
                     if (k && !j.spec_copy_active) {
                         bool sample = r.sampling.temperature > 0;
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
-                                             sample ? &j.ids : nullptr, sample ? &j.probs : nullptr});
+                                             sample ? &j.ids : nullptr, sample ? &j.probs : nullptr,
+                                             adaptive_k_state.adaptive_k ? &j.conf : nullptr});
                     } else if (!j.spec_copy_active && j.backoff.blocked())
                         j.backoff.tick();
                 }
@@ -733,7 +743,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                     }
                     model.layout(spans);
-                    model.forward_topk(input, 0, nullptr, true, rows);
+                    adaptive_k_state.time_verify([&] { model.forward_topk(input, 0, nullptr, true, rows); }, input.size());
                     vector<int> counts;
                     vector<pair<int, shared_ptr<Job>>> clean_finished;
                     int off = 0;
@@ -755,6 +765,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             j.observe(k, accepted);
                             if (j.spec_policy_on && k > 0) j.spec_policy.on_tree_draft_round(k, accepted);
                         }
+                        adaptive_k_state.on_verified(i, k, accepted, input.size(), j.conf);
                         int count = clamp_spec_accepted_tokens(j.drafts.data(), accepted, bonus,
                                                                j.stats.completion_tokens, r.max_tokens,
                                                                r.stop_on_eos, eos);
@@ -815,6 +826,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         start += spans[n].rows;
                     }
                 }
+                    ++adaptive_k_state.telemetry_step;
             } catch (...) {
                 // A failed shared GPU operation invalidates the device state. Fail closed.
                 lock_guard lock(mu);

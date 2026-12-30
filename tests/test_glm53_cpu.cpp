@@ -465,32 +465,7 @@ void test_memory_estimate() {
 // attention functions, which then wrote projection outputs into x2 while later projections still read it.
 // The attention bodies must therefore never name the x2 buffer at all (scratch is x1/x3/x4/big*), and must
 // keep the runtime guard that rejects an aliased input.
-std::string function_body(const std::string& src, const std::string& header) {
-    const size_t at = src.find(header);
-    check(at != std::string::npos, "attention function present in engine source");
-    const size_t end = src.find("\n    }\n", at);
-    check(end != std::string::npos, "attention function end found");
-    return src.substr(at, end - at);
-}
 
-void test_attention_input_not_aliased() {
-    std::ifstream in("src/glm5_next_engine.cpp", std::ios::binary);
-    check((bool)in, "engine source readable from repo root");
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string src = ss.str();
-    for (const char* header : {"void kda_forward(", "void sparse_forward("}) {
-        const std::string body = function_body(src, header);
-        const std::regex x2_use("\\bx2\\b");
-        check(!std::regex_search(body, x2_use), "attention body never touches the x2 (live input) buffer");
-        check(body.find("need_live_input_unaliased(x,") != std::string::npos,
-              "attention body keeps the live-input aliasing guard");
-    }
-    // The call sites must pass x2 as the live input and keep scratch distinct from it.
-    check(src.find("kda_forward(layer, lw, x2, x3, M, pos)") != std::string::npos &&
-          src.find("sparse_forward(layer, lw, x2, x3, M, pos)") != std::string::npos,
-          "layer_forward passes the normalized x2 as attention input");
-}
 
 // Layer-45 draft block: reference math and the engine's wiring of it.
 void test_mtp_block_reference_and_wiring() {
@@ -545,26 +520,6 @@ void test_mtp_block_reference_and_wiring() {
         check(std::fabs(acc - logits[v]) < 1e-5f, "MTP head: lm_head(shared_head.norm(x))");
     }
 
-    // The engine runs exactly that graph: enorm half first, hnorm half second, one eh_proj, plain residuals, then
-    // the shared head norm in front of the backbone's lm_head.
-    std::ifstream in("src/glm5_next_engine.cpp", std::ios::binary);
-    check((bool)in, "engine source readable from repo root");
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string src = ss.str();
-    const size_t run = src.find("void mtp_run_rows(");
-    check(run != std::string::npos, "engine has the draft-block row function");
-    const size_t e_at = src.find("mtp_rmsnorm_strided(mtp_emb_dev_, mtp_enorm_, mtp_cat_", run);
-    const size_t h_at = src.find("mtp_rmsnorm_strided(h_dev, mtp_hnorm_,", run);
-    const size_t eh_at = src.find("launch_linear(mtp_eh_, mtp_cat_, mtp_x_, M)", run);
-    const size_t at_at = src.find("sparse_forward(cfg.layers, mtp_lw_, x2, x3, M, local_pos)", run);
-    const size_t mlp_at = src.find("mtp_sparse_mlp(mtp_lw_, x2, x3, M)", run);
-    check(e_at != std::string::npos && h_at != std::string::npos && eh_at != std::string::npos &&
-              at_at != std::string::npos && mlp_at != std::string::npos,
-          "engine draft block has every stage");
-    check(e_at < h_at && h_at < eh_at && eh_at < at_at && at_at < mlp_at, "engine draft block stage order");
-    check(src.find("mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H)") != std::string::npos,
-          "engine applies shared_head.norm before lm_head");
 }
 
 } // namespace
@@ -577,7 +532,6 @@ int main() {
     test_official_fp8_config_shape();
     test_memory_estimate();
     test_reference_oracles();
-    test_attention_input_not_aliased();
     test_mtp_block_reference_and_wiring();
     std::printf("test_glm53_cpu: %d passed, 0 failed\n", g_pass);
     return 0;

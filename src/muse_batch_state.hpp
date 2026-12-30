@@ -11,6 +11,9 @@
 #include "muse_glimmer_model.hpp"
 #include "muse_ram_cache.hpp"
 #include "muse_spec_policy.hpp"
+#include "muse_verify_cost.hpp" // MuseVerifyCost: runtime-sized cost model (XE_MUSE_JOINT_ADMIT)
+#include "qwen4_adaptive_k.hpp" // Qwen4AdaptiveK + Qwen4VerifyCost (XE_MUSE_ADAPTIVE_K)
+#include "env_flag.hpp" // env_flag_on / env_double / env_str (XE_MUSE_ADAPTIVE_K knobs)
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -40,8 +43,7 @@ inline int prefill_rows(int limit, int pos, int remaining, bool decoding) {
 }
 
 inline bool strict_prefix_replay_enabled() {
-    const char* s = std::getenv("XE_MUSE_STRICT_PREFIX_REPLAY");
-    return s && s[0] == '1' && s[1] == '\0';
+    return env_flag_on("XE_MUSE_STRICT_PREFIX_REPLAY");
 }
 
 // Unified prefill segment planner shared by single-slot and continuous-batching Muse paths.
@@ -120,6 +122,172 @@ inline int adaptive_draft_ceiling() {
     return clamp(max(env_k("XE_MUSE_C1_K", 7), env_k("XE_MUSE_C2_K", 7)), 7, 15);
 }
 
+
+// XE_MUSE_ADAPTIVE_K=1: the adaptive-K stopping rule (Qwen4AdaptiveK) chooses how many
+// of the k_cap drafts each step verifies, from the drafter's own per-step confidence
+// (top_prob_t1) and a machine-level verify-cost model (Qwen4VerifyCost). Off by default;
+// the static depth() caps apply unchanged when off.
+inline bool muse_adaptive_k_enabled() {
+    return env_flag_on("XE_MUSE_ADAPTIVE_K");
+}
+// XE_MUSE_JOINT_ADMIT=1: joint admission (Option C). Requires XE_MUSE_ADAPTIVE_K=1.
+// Instead of each slot choosing its depth independently (which bypasses the policy at
+// C>1 — choose() returns k_cap whenever drafting_slots() > 1), one batched decision
+// (Qwen4AdaptiveK::choose_joint) prices every slot's marginal depth against the shared
+// batched-verify cost and admits the ratio-optimal allocation. Off by default so the
+// per-slot policy stays the A/B reference.
+inline bool muse_joint_admit_enabled() {
+    return env_flag_on("XE_MUSE_JOINT_ADMIT");
+}
+// XE_MUSE_ADAPTIVE_K_TELEMETRY: per-step adaptive-K diagnostic. Off by default while
+// adaptive-K is being validated; once it is a proven win this becomes on-by-default for
+// any Muse run with XE_MUSE_ADAPTIVE_K=1 (see the follow-up gate). The worker appends one
+// CSV line per (step, slot): step,slot,k,accepted,m_ver,then per-position "conf:accepted"
+// pairs. Used to measure the conf->acceptance correlation directly and to validate the
+// joint-admission policy against the per-slot one.
+//
+// Two env vars, kept separate so "is it on" is never confused with "where does it go":
+//   XE_MUSE_ADAPTIVE_K_TELEMETRY=1   enable (any value other than unset/empty/"0")
+//   XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE=<path>   override the output path
+// Default path is muse_adaptive_k_telemetry.csv in the current working
+// directory. Returns nullptr when telemetry is off.
+inline const char* muse_adaptive_k_telemetry_path() {
+    if (!env_flag_on("XE_MUSE_ADAPTIVE_K_TELEMETRY")) return nullptr; // unset/empty/"0": off
+    if (const char* f = env_str("XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE")) return f; // explicit path
+    return "muse_adaptive_k_telemetry.csv";       // default: cwd-relative
+}
+
+// XE_MUSE_ADAPTIVE_K: machine-level verify-cost model + per-step adaptive-K
+// policy, plus the opt-in telemetry sink. Owned by the single GPU worker
+// thread; read by depth() on that same thread.
+struct AdaptiveKState {
+    bool adaptive_k = false;
+    bool joint_admit = false;
+    MuseVerifyCost verify_cost;
+    MuseAdaptiveK adaptive_policy;
+    FILE* telemetry = nullptr;
+    uint64_t telemetry_step = 0;
+
+    AdaptiveKState(int n_slots, int K) : verify_cost(2, max(16, n_slots * (K + 1))) {
+        adaptive_k = muse_adaptive_k_enabled();
+        // XE_MUSE_JOINT_ADMIT=1 (requires adaptive_k): one batched ratio-optimal
+        // depth decision across all slots per step (choose_joint) instead of the
+        // per-slot choose() (which is bypassed at C>1). The cost model is
+        // runtime-sized to the deployment's max M so its observe() keeps the
+        // C=4 samples (m_ver up to n_slots*(K+1)) the shared model drops.
+        joint_admit = adaptive_k && muse_joint_admit_enabled();
+        // Confidence-handling levers (Muse-only; both default to the validated
+        // behaviour):
+        //   XE_MUSE_ADAPTIVE_K_CONF_W=<0..1>  down-weight self-confidence in the
+        //                                     blend (default 0.45)
+        //   XE_MUSE_ADAPTIVE_K_CALIB=1        conservative logistic recalibration
+        //                                     of conf (default off)
+        // Applied once at construction; the policy is owned by this worker thread.
+        // env_double/env_flag_on fail closed on malformed values (startup error),
+        // matching the rest of the XE_* tuning surface.
+        adaptive_policy.set_conf_weight(env_double("XE_MUSE_ADAPTIVE_K_CONF_W", 0.45, 0.0, 1.0));
+        adaptive_policy.set_calibrate(env_flag_on("XE_MUSE_ADAPTIVE_K_CALIB"));
+        // XE_MUSE_ADAPTIVE_K_TELEMETRY: opt-in per-step diagnostic. Owned by the
+        // GPU worker thread (the only writer). nullptr when telemetry is off, so
+        // the hot path pays one null check per step and nothing else.
+        const char* const telemetry_path = muse_adaptive_k_telemetry_path();
+        if (telemetry_path != nullptr) {
+            telemetry = fopen(telemetry_path, "a");
+            if (telemetry != nullptr) {
+                fprintf(telemetry, "# step,slot,k,accepted,m_ver,conf_accepted_pairs\n");
+                fflush(telemetry); // line-buffered visibility: analysis reads this live
+            }
+        }
+    }
+
+    // XE_MUSE_ADAPTIVE_K_TELEMETRY: one CSV line per (step, slot). conf[]
+    // holds this step's per-position selector confidence (refilled by the
+    // selector walk during propose_batch); accepted is the verify result.
+    // Positions 0..accepted-1 were accepted, accepted..k-1 rejected.
+    // conf is only populated when adaptive_k is on (Proposal::conf is
+    // passed only then), so telemetry alone reports 0.0000 per position.
+    void write_telemetry(int slot, int k, int accepted, size_t m_ver,
+                         const vector<float>& conf) {
+        if (telemetry == nullptr || k <= 0) return;
+        fprintf(telemetry, "%llu,%d,%d,%d,%d,",
+                (unsigned long long)telemetry_step, slot, k, accepted, (int)m_ver);
+        for (int d = 0; d < k; ++d)
+            fprintf(telemetry, "%s%.4f:%d", d ? ";" : "",
+                    adaptive_k && (size_t)d < conf.size() ? (double)conf[(size_t)d] : 0.0,
+                    d < accepted ? 1 : 0);
+        fputc('\n', telemetry);
+        fflush(telemetry); // line-buffered visibility: analysis reads this live
+    }
+
+    void on_verified(int slot, int k, int accepted, size_t m_ver, const vector<float>& conf) {
+        if (adaptive_k) {
+            if (joint_admit) adaptive_policy.observe_full(k, accepted);
+            else adaptive_policy.observe(k, accepted);
+        }
+        write_telemetry(slot, k, accepted, m_ver, conf);
+    }
+
+    // XE_MUSE_ADAPTIVE_K: override the static cap with the exact stopping
+    // rule. conf[] is the PREVIOUS step's confidence (history-only, so the
+    // rule stays exact); the selector walk refills j.conf via Proposal::conf
+    // for the next step. Depth adapts WITHIN [1, K], never above the ceiling.
+    // Skipped on the spec-copy path: the copy depth is the policy's own.
+    int choose_depth(int k, int rem_cap, bool backoff_blocked, const vector<float>& conf,
+                     int K, const vector<int>& joint_k, size_t di) {
+        if (!adaptive_k) return k;
+        if (!joint_k.empty()) {
+            // Joint admission already budgets total rows <= 64 across all decoding slots;
+            // still clamp to remaining max_tokens and respect backoff so we never over-draft.
+            if (rem_cap <= 0 || backoff_blocked) return 0;
+            return min(joint_k[di], rem_cap);
+        }
+        if (k <= 0) return k;
+        verify_cost.note_submit();
+        return min(k, adaptive_policy.choose(conf, min(K, k), verify_cost));
+    }
+
+    // Time one verify forward so the cost model can learn the real
+    // verify-vs-rows curve on this machine (the TP4 "lower n is faster"
+    // effect is exactly what this measures). The fixed part (draft +
+    // commit + ingest) is the step minus verify; the cost model separates
+    // them so the policy prices marginal rows. Close the round: the next
+    // note_submit() resets slots_ to 1. Without this, slots_ grows every
+    // step and choose() bails to k_cap forever (drafting_slots() > 1). The
+    // Muse verify is a single batched forward with no per-M
+    // command-list recording, so recorded() stays all-ones (~0u).
+    template<class F>
+    void time_verify(F&& forward, size_t m_ver) {
+        if (!adaptive_k || m_ver == 0) { forward(); return; }
+        const auto t0 = Clock::now();
+        forward();
+        const double step_ms = since(t0);
+        verify_cost.observe((int)m_ver, step_ms * 0.8, step_ms * 0.2);
+        verify_cost.note_finish(~0u);
+    }
+
+    ~AdaptiveKState() {
+        if (telemetry != nullptr) fclose(telemetry);
+    }
+    AdaptiveKState(const AdaptiveKState&) = delete;
+    AdaptiveKState& operator=(const AdaptiveKState&) = delete;
+};
+
+// XE_MUSE_JOINT_ADMIT: one batched depth decision across all decoding slots.
+// Collected before the per-slot loop; each slot's k then comes from the joint
+// allocation instead of the per-slot choose() (bypassed at C>1). Empty when
+// joint admission is off, so the per-slot path below is unchanged.
+template<class JobPtr>
+inline vector<int> joint_admission_k(AdaptiveKState& state, const vector<JobPtr>& slots,
+                                     const vector<int>& decoding, int K) {
+    vector<int> joint_k;
+    if (!state.joint_admit || decoding.empty()) return joint_k;
+    std::vector<std::span<const float>> confs;
+    confs.reserve(decoding.size());
+    for (int i : decoding) confs.emplace_back(slots[size_t(i)]->conf);
+    state.verify_cost.note_submit(); // one round = the whole batched step
+    joint_k = state.adaptive_policy.choose_joint(confs, K, state.verify_cost);
+    return joint_k;
+}
 struct Job {
     const GenerateRequest &req;
     mutex output_mu;
@@ -228,6 +396,10 @@ struct Job {
     vector<int32_t> drafts;
     vector<vector<int>> ids;
     vector<vector<float>> probs;
+    // XE_MUSE_ADAPTIVE_K: per-step drafter confidence (top_prob_t1 of each scored
+    // row), written by the selector walk via Proposal::conf and consumed by the
+    // adaptive-K stopping rule. Empty when adaptive-K is off.
+    vector<float> conf;
     static SpecBackoffConfig config(int depth) {
         if (depth >= 4) return break_even_backoff_config(depth, 0.35);
         return SpecAdaptiveBackoff::default_config();
