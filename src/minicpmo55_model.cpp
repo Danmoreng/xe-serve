@@ -277,7 +277,8 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     if (!opts.voice_file.empty() && (!opts.load_talker || !manifest_.has_tts))
         throw std::invalid_argument("MiniCPM-o: native voice requires Talker weights");
     if (!opts.voice_file.empty()) MiniCPMO55Voice::check_header(opts.voice_file);
-    if (opts.asr_dir.empty() != opts.vad_file.empty() || (!opts.asr_dir.empty() && !opts.load_audio))
+    if (opts.asr_dir.empty() != opts.vad_file.empty() ||
+        (!opts.asr_dir.empty() && (!opts.load_audio || !manifest_.has_audio)))
         throw std::invalid_argument("MiniCPM-o: microphone captions require audio, ASR and VAD weights");
 
     l0_.allow_kernel_spills_ = opts.allow_spills;

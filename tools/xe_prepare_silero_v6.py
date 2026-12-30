@@ -10,10 +10,6 @@ import argparse
 import hashlib
 from pathlib import Path
 
-import numpy as np
-import onnx
-from safetensors.numpy import save
-
 
 DIGEST = "4cbf549b8326f60f80f2536d9eefeb450a9abe83365a098031c89719f1be17d2"
 
@@ -21,6 +17,10 @@ DIGEST = "4cbf549b8326f60f80f2536d9eefeb450a9abe83365a098031c89719f1be17d2"
 def convert(blob: bytes) -> bytes:
     if hashlib.sha256(blob).hexdigest() != DIGEST:
         raise ValueError("expected the pinned silero_vad_v6.onnx from faster-whisper")
+    import numpy as np
+    import onnx
+    from safetensors.numpy import save
+
     graph = onnx.load_model_from_string(blob).graph
     data = {t.name: onnx.numpy_helper.to_array(t) for t in graph.initializer}
 
@@ -54,7 +54,10 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     with args.graph.open("rb") as source:
-        encoded = convert(source.read(2 << 20))
+        blob = source.read((2 << 20) + 1)
+    if len(blob) > (2 << 20):
+        raise ValueError("input graph exceeds 2 MiB limit")
+    encoded = convert(blob)
     with args.output.open("xb") as target:
         target.write(encoded)
 

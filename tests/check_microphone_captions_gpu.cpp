@@ -32,7 +32,7 @@ int main(int argc, char** argv) try {
                              rt.load_module(argv[1], "minicpmo55_ops"),
                              rt.load_module(argv[1], "muse_glimmer_ops")};
     CohereAsrNano asr(rt, m, argv[2]);
-    SileroVad vad(rt, m.minicpm, argv[3]);
+    SileroVad vad(rt, m.mod_mcpo_, argv[3]);
     for (int i = 4; i < argc; i += 3) {
         auto samples = load<int16_t>(argv[i]);
         std::vector<float> audio;

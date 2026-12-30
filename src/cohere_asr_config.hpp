@@ -149,9 +149,12 @@ class Vocabulary {
                     tokens[221] == "<|verbatim|>" && tokens[21] == "<|unklang|>" && tokens[62] == "<|en|>" &&
                     tokens[76] == "<|de|>" && tokens[eos] == "<|endoftext|>",
                 "prompt ids");
-        for (const auto& item : root.at("added_tokens").arr) {
+        // The pinned tokenizer reserves the entire [0, 255) range.
+        const auto& added = root.at("added_tokens");
+        require(added.type == JsonVal::Array && added.arr.size() == 255, "added_tokens");
+        for (const auto& item : added.arr) {
             auto id = item.at("id").req_int("special id");
-            require(id >= 0 && id < vocabulary && item.at("special").as_bool() &&
+            require(id >= 0 && id < 255 && !tokens[id].empty() && item.at("special").as_bool() &&
                         tokens[id] == item.at("content").str,
                     "special ids");
             tokens[id].clear();

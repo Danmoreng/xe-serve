@@ -260,9 +260,10 @@ struct Conversation {
                     // Client zero-pads a partial microphone block. It is for
                     // captions only and must never start another model turn.
                     auto pcm = decode_pcm(value(tail, "audio_base64"));
-                    revisions(events, captions->append(tail_id, pcm));
+                    revisions(events, captions->finish(tail_id, pcm));
+                } else if (captions) {
+                    revisions(events, captions->finish());
                 }
-                if (captions) revisions(events, captions->finish());
                 session->close();
                 events.push_back({"{\"type\":\"session.closed\",\"reason\":\"client_close\"}"});
                 return events;

@@ -40,30 +40,65 @@ class MicrophoneCaptions {
     }
 
     void clear() {
-        reset_();
         buffer.clear();
         history.clear();
         begin.clear();
         last_id.clear();
         reset_segment();
+        reset_();
     }
-    Events append(const std::string& id, std::span<const float> pcm) {
+    Events append(const std::string& id, std::span<const float> pcm) { return ingest(id, pcm, false); }
+    Events finish(const std::string& id, std::span<const float> tail) { return ingest(id, tail, true); }
+    Events finish() {
+        Events out;
+        flush(out);
+        return out;
+    }
+
+  private:
+    void discard_failed_segment() noexcept {
+        // Preserve the original callback error even if device reset fails.
+        try {
+            clear();
+        } catch (...) {
+        }
+    }
+    Events ingest(const std::string& id, std::span<const float> pcm, bool closing) {
         if (id.empty() || pcm.size() != 16000)
             throw std::invalid_argument("Captions: expected one sealed microphone unit");
+        for (float x : pcm)
+            if (!(x >= -1 && x <= 1)) throw std::invalid_argument("Captions: invalid microphone PCM");
         Events out;
         const size_t carry = buffer.size();
         buffer.insert(buffer.end(), pcm.begin(), pcm.end());
         const size_t n = buffer.size() / hop;
-        auto scores = score_(std::span<const float>(buffer.data(), n * hop));
-        if (scores.size() != n) throw std::runtime_error("Captions: wrong VAD count");
-        for (size_t i = 0; i < n; ++i)
-            consume(i == 0 && carry >= hop / 2 ? last_id : id, buffer.data() + i * hop, scores[i], out);
+        try {
+            auto scores = score_(std::span<const float>(buffer.data(), n * hop));
+            if (scores.size() != n) throw std::runtime_error("Captions: wrong VAD count");
+            for (size_t i = 0; i < n; ++i)
+                consume(i == 0 && carry >= hop / 2 ? last_id : id, buffer.data() + i * hop, scores[i], out);
+        } catch (...) {
+            // Callbacks can have advanced the recurrent state. Do not retry
+            // the same samples against that state or retain oversized carry.
+            discard_failed_segment();
+            throw;
+        }
         buffer.erase(buffer.begin(), buffer.begin() + n * hop);
         last_id = id;
+        if (closing) {
+            flush(out);
+            return out;
+        }
         const int interval = count() < 225 ? 28 : 58;
         if (voiced >= 10 && count() - last_draft >= interval) {
             last_draft = count();
-            auto draft = recognize_(segment);
+            std::string draft;
+            try {
+                draft = recognize_(segment);
+            } catch (...) {
+                discard_failed_segment();
+                throw;
+            }
             if (!draft.empty() && draft != last_text) {
                 last_text = draft;
                 out.push_back({serial, begin, false, std::move(draft)});
@@ -71,20 +106,21 @@ class MicrophoneCaptions {
         }
         return out;
     }
-    Events finish() {
-        Events out;
-        if (!buffer.empty()) {
-            buffer.resize(hop, 0);
-            auto scores = score_(buffer);
-            if (scores.size() != 1) throw std::runtime_error("Captions: missing tail VAD");
-            consume(last_id, buffer.data(), scores.front(), out);
+    void flush(Events& out) {
+        try {
+            if (!buffer.empty()) {
+                buffer.resize(hop, 0);
+                auto scores = score_(buffer);
+                if (scores.size() != 1) throw std::runtime_error("Captions: missing tail VAD");
+                consume(last_id, buffer.data(), scores.front(), out);
+            }
+            finalize(out);
+        } catch (...) {
+            discard_failed_segment();
+            throw;
         }
-        finalize(out);
         clear();
-        return out;
     }
-
-  private:
     struct Frame {
         std::string id;
         std::array<float, hop> audio;

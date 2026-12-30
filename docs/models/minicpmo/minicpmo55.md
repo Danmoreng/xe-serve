@@ -303,3 +303,9 @@ scripts/xe-exec --gpu-lock 0 --timeout 90 -- build/check_cohere_asr_gpu \
 scripts/xe-exec --gpu-lock 0 --timeout 90 -- build/check_microphone_captions_gpu \
     kernels "$NANO" vad.safetensors one.raw one.f32 1 silence.raw - 0
 ```
+
+With a question that starts with two seconds of uninterrupted speech,
+set `TEST_CONTINUOUS_MIC=1` for the WebSocket probe in §7. This exercises
+the caption identity across interruption and reset and verifies that the
+padded close path emits no extra draft or Talker output. Repeat the smoke
+test without the ASR and VAD pair to check refusal of unsupported captions.

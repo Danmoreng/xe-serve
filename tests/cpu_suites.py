@@ -405,6 +405,7 @@ SUITES = [
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_build_muse_vocab_map"),  # Muse XeDraft-v2 static+ring vocab-map builder
     py("test_collapse_qwen4_moe_lora"),
+    py("test_minicpmo55_assets_cpu"),
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
     py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
     py("test_audit_static_parallel"),  # shared gcc -E cache & deterministic parallel C++ warning gate
