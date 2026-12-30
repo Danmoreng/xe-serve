@@ -3,6 +3,7 @@
 
 #pragma once
 #include "host_page_alloc.hpp"
+#include "host_util.hpp"
 #include "qwen4_gdn_state.hpp"
 #include "sha256.hpp"
 
@@ -945,24 +946,7 @@ public:
         return requested_mb > (quarter >> 20) ? quarter : (size_t)(requested_mb << 20);
     }
 
-    static size_t mem_available_bytes() {
-#if defined(_WIN32)
-        MEMORYSTATUSEX m{};
-        m.dwLength = sizeof(m);
-        return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
-#else
-        std::ifstream f("/proc/meminfo");
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.rfind("MemAvailable:", 0) == 0) {
-                unsigned long long kb = 0;
-                if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) return (size_t)kb * 1024ULL;
-                break;
-            }
-        }
-        return 0;
-#endif
-    }
+    static size_t mem_available_bytes() { return static_cast<size_t>(xe2::mem_available_bytes()); }
 
     // avail_bytes: host RAM the budget is sized against (tests pass a fixed value).
     explicit Q4PrefixCache(bool enabled = true, int64_t budget_mb = -1, size_t avail_bytes = mem_available_bytes())
