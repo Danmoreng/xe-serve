@@ -795,7 +795,7 @@ void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
                       "To split the model across machines instead, see docs/CASCADIA.md.",
                       what, projected / 1073741824.0, kMargin / 1073741824.0, total_vram_bytes_ / 1073741824.0,
                       vram_capped_ ? "available under --vram-cap" : "of device memory", device_name_.c_str());
-        throw std::runtime_error(buf);
+        throw VramBudgetError(buf);
     }
 }
 
