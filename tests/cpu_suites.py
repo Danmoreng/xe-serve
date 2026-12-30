@@ -287,6 +287,7 @@ SUITES = [
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_lineage_parking_cpu", flags=PTHREAD),
+    cpp("test_v021_p0_fixes_cpu"),
     cpp("test_muse_q4_strip_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
@@ -379,6 +380,7 @@ SUITES = [
     py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table
     py("test_ratchet"),  # monotonic debt ratchet for src/ (try_get_kernel / getenv)
     py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
+    py("test_v021_p0_static"),  # static wiring of #575/#536/#199/#535 fixes in src/
     py("test_async_prefix_snapshot_protocol"),  # CCS drain before BCS snapshot readback
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself

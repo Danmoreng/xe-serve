@@ -53,7 +53,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     j->committed_tokens.size() == (size_t)model.slot_pos(i)) {
                     slot_pc[(size_t)i].set_live(move(j->committed_tokens), K > 0);
                 } else {
-                    slot_pc[(size_t)i].invalidate_all();
+                    slot_pc[(size_t)i].invalidate_live();
                 }
             }
             if (j->stats.completion_tokens > 0)

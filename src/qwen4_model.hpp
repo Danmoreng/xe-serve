@@ -386,6 +386,10 @@ public:
     bool has_shadow_lm_head_ = false;
     int tp_rank_ = 0;
     int tp_size_ = 1;
+    // TP-group planning inputs (#535 B1/B2): -1 = evaluate locally; 0/1 = forced group SP-MoE decision;
+    // plan_total_vram_bytes_ = group min VRAM used for rank-invariant budget/chunk planning (0 = local).
+    int force_sp_moe_ = -1;
+    uint64_t plan_total_vram_bytes_ = 0;
     int gdn_hk_local_ = 16;
     int gdn_hv_local_ = 32;
     int qsa_hq_local_ = 16;
@@ -1476,6 +1480,7 @@ public:
     bool lm_route_async_disabled_ = false;
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     uint64_t vram_weights_bytes_ = 0, vram_static_kv_bytes_ = 0;
+    uint64_t deferred_tp_moe_bytes_ = 0;  // TP2 deferred EXL3 MoE device bytes reserved before scratch/KV sizing (#535)
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
     int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
     int*  h_ue_ids_ = nullptr;            // opt-in [num_layers * max_decode_batch * top_k] per-layer router snapshots (XE_LOG_UNIQUE_EXPERTS=1)
@@ -1594,7 +1599,8 @@ public:
                 bool kv_unified = false, size_t kv_pool_bytes = 0,
                 int max_decode_batch = 8,
                 int ep_rank = 0, int ep_size = 1, Dsv41EpPeer* ep_peer = nullptr,
-                bool defer_tp_moe = false);
+                bool defer_tp_moe = false, int force_sp_moe = -1, uint64_t plan_total_vram_bytes = 0,
+                int fixed_max_batch = 0);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;

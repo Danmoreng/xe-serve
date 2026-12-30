@@ -162,6 +162,7 @@ public:
     std::vector<uint8_t> read_recurrent_state(int slot = 0);
     int next_pos() const { return slot_pos_[0]; }  // slot 0: the serial sequence's next position
     int slot_pos(int slot) const { return slot_pos_[(size_t)slot]; }
+    bool verify_pending() const { return verify_m_ != 0; }
 
 private:
     friend class NemotronHDFlashDrafter;

@@ -505,7 +505,7 @@ struct Qwen3LineageCacheGuard {
     Qwen3LineageCache* cache = nullptr;
     bool* committed = nullptr;
     ~Qwen3LineageCacheGuard() {
-        if (cache && committed && !*committed) cache->invalidate_all();
+        if (cache && committed && !*committed) cache->invalidate_live();
     }
 };
 
@@ -1108,10 +1108,18 @@ static int run_llama_session(SerialEngine& engine,
     constexpr bool is_nemotron_h = std::is_same_v<SerialEngine, xe2::NemotronHEngine>;
     struct NhRollback {
         xe2::NemotronHCache* p = nullptr;
-        ~NhRollback() { if (p) p->invalidate_all(); }
+        xe2::NemotronHEngine* engine = nullptr;
+        ~NhRollback() {
+            if (!p) return;
+            // #536: committed checkpoints are immutable host snapshots; only drop the in-flight live
+            // state. Mid-verify aborts can leave recurrent state inconsistent with checkpoints -> wipe all.
+            if (engine && engine->verify_pending()) p->invalidate_all();
+            else p->invalidate_live();
+        }
     } nh_rollback;
     bool nh_pc = false;
     if constexpr (is_nemotron_h) {
+        nh_rollback.engine = &engine;
         nh_pc = nh_cache && nh_cache->enabled();
         nh_rollback.p = nh_pc ? nh_cache : nullptr;
         if (nh_pc) {
@@ -1427,9 +1435,17 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     PrefixCacheResult pc_res = PrefixCacheResult::Miss;
     struct NhRollback {
         xe2::NemotronHCache* p = nullptr;
-        ~NhRollback() { if (p) p->invalidate_all(); }
+        xe2::NemotronHEngine* engine = nullptr;
+        ~NhRollback() {
+            if (!p) return;
+            // #536: keep committed host checkpoints on client disconnect; fall back to a full wipe only
+            // if the request aborted mid-verify with verify_m_ != 0.
+            if (engine && engine->verify_pending()) p->invalidate_all();
+            else p->invalidate_live();
+        }
     } nh_rollback;
     const bool nh_pc = nh_cache && nh_cache->enabled();
+    nh_rollback.engine = &engine;
     nh_rollback.p = nh_pc ? nh_cache : nullptr;
     if (nh_pc) {  // target and drafter continue together at the matched position (0 on a miss)
         const auto m = xe2::NemotronHPrefixAccess::restore_for_dflash(engine, drafter, *nh_cache, prompt);
@@ -9082,8 +9098,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         NemoChonkSlotPool::Turn* turn;
         ~CacheFailClosed() {
             if (!pc || *ok) return;
-            if (turn) turn->with_cache([](NcLineageCache& c) { c.invalidate_all(); });
-            else pc->invalidate_all();
+            if (turn) turn->with_cache([](NcLineageCache& c) { c.invalidate_live(); });
+            else pc->invalidate_live();
         }
     } cache_guard{prefix_cache, &cache_committed, turn};
 
@@ -9906,7 +9922,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         MuseLineageCache* pc;
         bool* ok;
         ~CacheFailClosed() {
-            if (pc && !(*ok)) pc->invalidate_all();
+            if (pc && !(*ok)) pc->invalidate_live();
         }
     } cache_guard{prefix_cache, &cache_committed};
 
@@ -10175,7 +10191,7 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         Glm5LineageCache* pc;
         bool* ok;
         ~CacheFailClosed() {
-            if (pc && !(*ok)) pc->invalidate_all();
+            if (pc && !(*ok)) pc->invalidate_live();
         }
     } cache_guard{prefix_cache, &cache_committed};
 
@@ -10432,7 +10448,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         DsLineageCache* pc;
         bool* ok;
         ~CacheFailClosed() {
-            if (pc && !(*ok)) pc->invalidate_all();
+            if (pc && !(*ok)) pc->invalidate_live();
         }
     } cache_guard{pc_active ? prefix_cache : nullptr, &cache_committed};
 
@@ -11647,6 +11663,7 @@ static int run_main(int argc, char** original_argv) {
     int cli_top_k = 0;
     uint64_t seed = 42;
     xe2::SamplingParams cli_sampling;
+    uint32_t cli_sampling_explicit = 0; // bitmask of sampling filters actually passed on the CLI (#575)
 
     auto parse_int = [](const std::string& flag, const std::string& s) -> int {
         size_t idx = 0;
@@ -12003,24 +12020,34 @@ static int run_main(int argc, char** original_argv) {
             cli_sampling.penalty_last_n = parse_int(a, next_val(a, i));
             if (cli_sampling.penalty_last_n < 0)
                 throw std::runtime_error("--penalty-last-n requires a nonnegative integer");
+            cli_sampling_explicit |= xe2::kSamplingFilterPenaltyLastN;
         }
-        else if (a == "--no-repetition-guard") cli_sampling.repetition_guard = false;
-        else if (a == "--repetition-guard") cli_sampling.repetition_guard = true;
+        else if (a == "--no-repetition-guard") {
+            cli_sampling.repetition_guard = false;
+            cli_sampling_explicit |= xe2::kSamplingFilterRepetitionGuard;
+        }
+        else if (a == "--repetition-guard") {
+            cli_sampling.repetition_guard = true;
+            cli_sampling_explicit |= xe2::kSamplingFilterRepetitionGuard;
+        }
         else if (a == "--repetition-guard-window") {
             cli_sampling.repetition_guard_window = parse_int(a, next_val(a, i));
             if (cli_sampling.repetition_guard_window < 16)
                 throw std::runtime_error("--repetition-guard-window requires an integer >= 16");
+            cli_sampling_explicit |= xe2::kSamplingFilterRepetitionGuardWindow;
         }
         else if (a == "--max-generation-seconds") {
             const float value = parse_f32(a, next_val(a, i));
             if (!(value >= 0.0f))
                 throw std::runtime_error("--max-generation-seconds requires a nonnegative number");
             cli_sampling.max_generation_seconds = value;
+            cli_sampling_explicit |= xe2::kSamplingFilterMaxGenerationSeconds;
         }
         else if (const auto* option = xe2::sampling_filter_for_flag(a)) {
             const float value = parse_f32(a, next_val(a, i));
             if (!option->accepts(value)) throw std::runtime_error(a + " must be in " + option->interval);
             cli_sampling.*option->field = value;
+            cli_sampling_explicit |= option->explicit_bit;
         }
         else throw std::runtime_error("Unknown CLI flag: " + a);
     }
@@ -13272,7 +13299,7 @@ static int run_main(int argc, char** original_argv) {
     xe2::SamplingParams sp = load_model_card_sampling(model_dir);
     const int model_card_top_k = sp.top_k;
     sp.seed = seed;
-    xe2::copy_sampling_filters(cli_sampling, sp);
+    xe2::copy_sampling_filters(cli_sampling, sp, cli_sampling_explicit);
     if (force_greedy) { sp.temperature = 0.0f; sp.top_p = 1.0f; sp.top_k = 0; }
     else {
         if (set_temp) sp.temperature = cli_temp;
@@ -13635,6 +13662,18 @@ static int run_main(int argc, char** original_argv) {
     // serving templates use (forward_batch, slots, prefix snapshots, logits readback).
     auto serve_qwen4_group = [&](auto& tp_engine, int chunk, const char* par_label, int par_size) -> int {
         using GroupT = std::remove_reference_t<decltype(tp_engine)>;
+        if (!tp_engine.ranks_.empty()) {
+            int min_rank_batch = tp_engine.ranks_[0]->max_batch_;
+            for (size_t r = 1; r < tp_engine.ranks_.size(); ++r)
+                min_rank_batch = std::min(min_rank_batch, tp_engine.ranks_[r]->max_batch_);
+            if (min_rank_batch < chunk) {
+                // Engine construction may auto-reduce the cold prefill chunk to fit deferred TP MoE
+                // weights + scratch + reserve (#535); every scheduler chunk must match the smallest arena.
+                std::fprintf(stderr, "[Qwen4-%s] using prefill chunk %d (auto-reduced from %d to fit VRAM)\n",
+                             par_label, min_rank_batch, chunk);
+                chunk = min_rank_batch;
+            }
+        }
         if (!tp_engine.l0s_.empty()) {
             apply_vision_auto_decision(tp_engine.l0s_[0]->total_vram_bytes_);
             recalc_vision_reserve();
@@ -14145,6 +14184,7 @@ static int run_main(int argc, char** original_argv) {
             hc.default_thinking = enable_thinking;
             hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
             hc.default_thinking_token_budget = thinking_token_budget;
+            hc.default_thinking_budget_message = thinking_budget_message;
             hc.thinking_budget_enforced = true;
             hc.api_key = api_key;
             hc.idle_exit_seconds = idle_exit_seconds;
