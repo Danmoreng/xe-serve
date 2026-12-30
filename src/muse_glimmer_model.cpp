@@ -2425,10 +2425,13 @@ struct MuseGlimmerModel::Impl {
     }
 
     // Single-slot fractional_q4 projections use 16-row tiles (XE_MG_Q4_T16=0 keeps the row-major layout). Batched slots
-    // stay row-major for their split-K kernels, and so do the BF16-activation rollbacks and an explicit split-K choice.
+    // stay row-major for their split-K kernels unless XE_MG_Q4_T16=1: the tiled kernels round the same for every row
+    // count, so a greedy request gets the same text alone and next to others. The BF16-activation rollbacks and an
+    // explicit split-K choice always stay row-major.
     bool use_q4_t16() const {
         const char* e = std::getenv("XE_MG_Q4_T16");
-        return !(e && std::strcmp(e, "0") == 0) && slots == 1 && xmx_splitk_override <= 0 && !use_xmx_bf16 && !use_bf16_act &&
+        const bool on = e && *e ? std::strcmp(e, "0") != 0 : slots == 1;
+        return on && xmx_splitk_override <= 0 && !use_xmx_bf16 && !use_bf16_act &&
                k_q4_t16_repack && k_q4_t16_gemv_i8_bf16 && k_q4_t16_xmx_m8x2_i8_bf16 &&
                k_q4_t16_xmx_m16_i8_bf16 && k_q4_t16_strip_dequant_i8;
     }
@@ -9319,9 +9322,9 @@ void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids,
         rows.clear();
         L0Runtime::DmaUnwindGuard guard(*rt_);
         forward(ids, part.position, nullptr, false, true, vision);
-        // No per-chunk rt_->sync(): run_layers uses an event-guarded rotating h_tok_ring for slots > 1.
-        // Guard only if h_tok_ring wasn't initialized for any reason.
-        if (d.h_tok_ring == nullptr || part.rows > d.h_tok_ring_stride) rt_->sync();
+        // Wait for the chunk, like the TP=2 path. Otherwise the scheduler queues a whole long prompt within milliseconds,
+        // and a short request, a decoder or a cancel then waits for all of it.
+        rt_->sync();
     }
     finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos);
 }

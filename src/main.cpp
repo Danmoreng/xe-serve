@@ -13905,7 +13905,7 @@ static int run_main(int argc, char** original_argv) {
                     return 1;
                 }
             }
-            if (!set_dflash_k) dflash_k = muse_batch_mode ? 7 : 15;
+            if (!set_dflash_k) dflash_k = muse_batch_mode ? xe2::muse_batch::adaptive_draft_ceiling() : 15;
             if (muse_batch_mode && set_dflash_k && (dflash_k > 15 || (dflash_k + 1) * max_concurrent > 64))
                 throw std::runtime_error("Muse batching requires K <= 15 and (K+1) * max-concurrent <= 64");
             if (dflash_k < 1 || dflash_k > 15) {
