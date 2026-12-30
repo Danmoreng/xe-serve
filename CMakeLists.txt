@@ -153,6 +153,7 @@ target_compile_options(xe_serve_cli_os PRIVATE ${XE_CLI_FLAGS})
 add_library(xe_serve_http_o2 OBJECT
     src/http_server.cpp
     src/launcher_server.cpp
+    src/router_server.cpp
     src/checkpoint_inspect.cpp
     src/xecores_bench.cpp
 )

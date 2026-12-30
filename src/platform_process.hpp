@@ -272,6 +272,126 @@ inline pid_t xe_spawn_captured(const std::string& path, const std::vector<std::s
 #endif
 }
 
+// Spawn a child with stdin=/dev/null (NUL), stdout+stderr captured on `out_fd`, and `env_vars`
+// merged onto the child's environment without mutating the parent process.
+inline pid_t xe_spawn_captured_env(const std::string& path, const std::vector<std::string>& argv,
+                                   const std::vector<std::pair<std::string, std::string>>& env_vars,
+                                   int& out_fd, std::string& error) {
+    if (env_vars.empty()) return xe_spawn_captured(path, argv, out_fd, error);
+    out_fd = -1;
+#if defined(_WIN32)
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        error = "CreatePipe failed: " + std::to_string(GetLastError());
+        return -1;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = (nul != INVALID_HANDLE_VALUE) ? nul : nullptr;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    PROCESS_INFORMATION pi{};
+    std::string cmdline = xe_win_cmdline(path, argv);
+    std::vector<char> cmd(cmdline.begin(), cmdline.end());
+    cmd.push_back('\0');
+    std::string env_block = xe_win_build_env(env_vars);
+    const BOOL ok = CreateProcessA(path.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                   env_block.empty() ? nullptr : &env_block[0], nullptr, &si, &pi);
+    const DWORD create_err = ok ? 0 : GetLastError();
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE && nul) CloseHandle(nul);
+    if (!ok) {
+        CloseHandle(rd);
+        error = "CreateProcess failed: " + std::to_string(create_err);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(rd), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(rd);
+        error = "_open_osfhandle failed";
+        return -1;
+    }
+    out_fd = fd;
+    return static_cast<pid_t>(pi.dwProcessId);
+#else
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+    cargv.push_back(nullptr);
+
+    // Prepare child envp before fork() so the child calls only async-signal-safe execve().
+    std::vector<std::string> env_storage;
+    if (environ) {
+        for (char** ep = environ; *ep != nullptr; ++ep) {
+            const std::string_view entry(*ep);
+            const size_t eq = entry.find('=');
+            const std::string_view key = (eq == std::string_view::npos) ? entry : entry.substr(0, eq);
+            bool overridden = false;
+            for (const auto& kv : env_vars) {
+                if (kv.first == key) { overridden = true; break; }
+            }
+            if (!overridden) env_storage.emplace_back(*ep);
+        }
+    }
+    for (const auto& kv : env_vars) {
+        env_storage.push_back(kv.first + "=" + kv.second);
+    }
+    std::vector<char*> cenvp;
+    cenvp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) cenvp.push_back(const_cast<char*>(s.c_str()));
+    cenvp.push_back(nullptr);
+
+    const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (devnull < 0) {
+        error = std::string("open /dev/null: ") + std::strerror(errno);
+        return -1;
+    }
+    int fds[2];
+    if (::pipe2(fds, O_CLOEXEC) != 0) {
+        error = std::string("pipe2: ") + std::strerror(errno);
+        ::close(devnull);
+        return -1;
+    }
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        error = std::string("fork: ") + std::strerror(errno);
+        ::close(devnull);
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        ::setpgid(0, 0);
+        sigset_t all;
+        sigemptyset(&all);
+        ::sigprocmask(SIG_SETMASK, &all, nullptr);
+        ::signal(SIGPIPE, SIG_DFL);
+        ::dup2(devnull, 0);
+        ::dup2(fds[1], 1);
+        ::dup2(fds[1], 2);
+        ::execve(path.c_str(), cargv.data(), cenvp.data());
+        static const char msg[] = "router: execve failed\n";
+        const ssize_t ignored = ::write(2, msg, sizeof(msg) - 1);
+        (void)ignored;
+        ::_exit(127);
+    }
+    ::setpgid(pid, pid);
+    ::close(devnull);
+    ::close(fds[1]);
+    out_fd = fds[0];
+    return pid;
+#endif
+}
+
 // Spawn a detached child (new session / no window) with stdin=/dev/null and stdout+stderr written to
 // `log_path` (truncated on both platforms), applying `env_vars` only to the child. Returns child pid
 // or -1 with `error` set.

@@ -45,6 +45,7 @@
 #include "launcher_catalog.hpp"
 #include "launcher_server.hpp"
 #include "launcher_ui_asset.hpp"
+#include "router_server.hpp"
 #include "nemotron_h_cli.hpp"
 #include "nemotron_h_dflash.hpp"
 #include "nemotron_h_model.hpp"
@@ -11397,6 +11398,7 @@ static void print_usage() {
         "  xe-serve update [--check] [--prebuilt] [--pre] [--json]\n"
         "  xe-serve run --model <dir> [--port 8000] [overrides...]   (alias for 'serve --auto': maps GPU/RAM and applies optimal flags)\n"
         "  xe-serve launcher|ui [--host 127.0.0.1] [--port 8080] [--serve-port 8000] [--models-dir DIR] [--api-key KEY] [--open]\n"
+        "  xe-serve router --profiles <file.json> [--host 127.0.0.1] [--port 8000] [--api-key KEY] [--allow-control] [--control-api-key KEY] [--default-model ID] [--max-queue N] [--load-timeout-s N] [--idle-timeout-s N] [--kernels DIR]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve bench [--endpoint http://127.0.0.1:8000/v1] [--concurrency c1,c8] [--prompt-tokens 4096] [--output-tokens 128] [--submit]\n"
         "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
@@ -11731,6 +11733,60 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
     return 0;
 }
 
+static std::atomic<xe2::router::RouterServer*> g_active_router{nullptr};
+static void router_signal_handler(int) {
+    if (auto* srv = g_active_router.load(std::memory_order_acquire)) {
+        srv->request_stop();
+    }
+}
+
+static int run_router_subcommand(int argc, char** original_argv, int arg_offset = 2) {
+    using namespace xe2::router;
+    RouterServerConfig rcfg;
+    std::string err;
+    const int pr = parse_router_args(argc - arg_offset, original_argv + arg_offset, rcfg, err);
+    if (pr == 1) {
+        std::fputs(router_usage().c_str(), stdout);
+        return 0;
+    }
+    if (pr != 0) {
+        std::fprintf(stderr, "Error: %s\n\n%s", err.c_str(), router_usage().c_str());
+        return 2;
+    }
+    xe2::mask_secret_argv(argc, original_argv);
+
+    char exe_buf[PATH_MAX] = {};
+    const ssize_t exe_len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (exe_len > 0) {
+        exe_buf[exe_len] = '\0';
+        rcfg.xe_serve_exe = exe_buf;
+    } else if (argc > 0 && original_argv[0]) {
+        rcfg.xe_serve_exe = original_argv[0];
+    }
+
+    RouterCatalog catalog;
+    if (!load_router_catalog_file(rcfg.profiles_path, catalog, err, 1)) {
+        std::fprintf(stderr, "Error: %s\n", err.c_str());
+        return 2;
+    }
+
+    const std::string listen_host = rcfg.host;
+    RouterServer server(std::move(rcfg), std::move(catalog));
+    if (!server.start(err)) {
+        std::fprintf(stderr, "Error: %s\n", err.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[router] Listening on http://%s:%d (Design-C multi-process router)\n",
+                 listen_host.c_str(), server.bound_port());
+    g_active_router.store(&server, std::memory_order_release);
+    std::signal(SIGINT, router_signal_handler);
+    std::signal(SIGTERM, router_signal_handler);
+    server.wait();
+    g_active_router.store(nullptr, std::memory_order_release);
+    server.stop();
+    return 0;
+}
+
 struct MainTopologyDevice {
     xe2::TopologyGpu topo;
     uint32_t device_id = 0;
@@ -11870,6 +11926,14 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         if (cmd == "launcher" || cmd == "ui") return run_launcher_subcommand(argc, original_argv);
+        if (cmd == "router") return run_router_subcommand(argc, original_argv, 2);
+        if (cmd == "serve") {
+            for (int i = 2; i < argc; ++i) {
+                if (std::string_view(original_argv[i]) == "--profiles") {
+                    return run_router_subcommand(argc, original_argv, 2);
+                }
+            }
+        }
         if (cmd == "doctor") {
             return xe2::doctor::run_doctor_subcommand(argc, original_argv, [] {
                 int battlemage_visible = 0;
