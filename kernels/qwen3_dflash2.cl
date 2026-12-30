@@ -3,6 +3,7 @@
 #include "dg2_block_io.h"
 #include "dg2_dpas.h"
 // SPDX-License-Identifier: Apache-2.0
+// @parity-family: qwen3_hybrid_decode_verify
 // Copyright 2026 xe-serve contributors
 
 #pragma OPENCL FP_CONTRACT OFF

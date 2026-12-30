@@ -532,6 +532,78 @@ def test_end_to_end_mock_http_pass_and_fail() -> None:
             s.server_close()
 
 
+def test_long_context_depth_ladder_and_anti_vacuous() -> None:
+    depths = harness.parse_context_depths("32768, 8192, 8192")
+    assert depths == [8192, 32768]
+
+    for bad in ("", "0", "512", "abc"):
+        try:
+            harness.parse_context_depths(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for bad depth arg {bad!r}")
+
+    cases = harness.select_cases(long_context=True, context_depths=[8192, 16384], max_tokens_override=128)
+    assert len(cases) == 4  # 1 greedy + 1 sampled per depth
+    assert {c.target_context_tokens for c in cases} == {8192, 16384}
+    assert len([c for c in cases if c.mode == "greedy"]) == 2
+    assert len([c for c in cases if c.mode == "sampled"]) == 2
+    for c in cases:
+        assert c.max_tokens == 128
+        assert "audit_key=PK_" in c.prompt
+        assert len(c.prompt) >= int(c.target_context_tokens * 3.0)
+
+    # Anti-vacuous depth gate: truncated prompt_tokens must fail even if text matches.
+    c8 = [c for c in cases if c.target_context_tokens == 8192][0]
+    shallow = _make_record(prompt_tokens=1024)
+    res_shallow = harness.compare_completions(c8, "spec_vs_serial", False, shallow, shallow)
+    assert not res_shallow.passed
+    assert any("vacuous_shallow_context" in r for r in res_shallow.failure_reasons)
+
+    # Mismatched prompt_tokens must fail.
+    deep_a = _make_record(prompt_tokens=8100)
+    deep_b = _make_record(prompt_tokens=8101)
+    res_mm = harness.compare_completions(c8, "spec_vs_serial", False, deep_a, deep_b)
+    assert not res_mm.passed
+    assert any("prompt_tokens_mismatch" in r for r in res_mm.failure_reasons)
+
+    # Valid deep match passes and appears in summary/markdown per_depth.
+    res_ok = harness.compare_completions(c8, "spec_vs_serial", False, deep_a, deep_a)
+    assert res_ok.passed
+    summary = harness.summarize_results([res_ok])
+    assert summary["per_depth"]["8192"] == {"passed": 1, "failed": 0, "total": 1}
+    meta = {
+        "family": "qwen4",
+        "display_name": "Qwen4",
+        "suite_mode": "long_context",
+        "case_count": 1,
+        "axes": ["spec_vs_serial"],
+        "tp": 1,
+        "thinking_modes": [False],
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+        "timestamp_utc": "2026-12-28T00:00:00Z",
+    }
+    md = harness.render_markdown_receipt(meta, summary, [res_ok])
+    assert "Depth `8192` tok" in md
+
+    # --dry-run raises max_seq above the requested depth.
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = harness.main([
+            "--family", "qwen4",
+            "--model", "/models/fake",
+            "--long-context",
+            "--context-depths", "8192,32768",
+            "--dry-run",
+        ])
+    assert rc == 0
+    plan = json.loads(buf.getvalue())
+    assert plan["suite_mode"] == "long_context"
+    assert plan["context_depths"] == [8192, 32768]
+    assert plan["max_seq"] >= 32768 + 512
+
+
 def main() -> int:
     tests = [
         test_all_11_family_presets,
@@ -541,6 +613,7 @@ def main() -> int:
         test_server_command_generation_all_4_axes_and_tp,
         test_cli_dry_run_and_summary_receipts,
         test_end_to_end_mock_http_pass_and_fail,
+        test_long_context_depth_ladder_and_anti_vacuous,
     ]
     for fn in tests:
         fn()

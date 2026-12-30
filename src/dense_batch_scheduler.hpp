@@ -12,6 +12,7 @@
 // top-p nucleus from the GPU top-64 + softmax mass (Sampler::sample_nucleus_from_topk, the serial engines' path),
 // so its logits never cross to the host unless that draw asks for the full row.
 #include "dense_scheduler_prefix_glue.hpp"
+#include "env_flag.hpp"
 #include "http_server.hpp"
 #include "http_worker_pool.hpp"
 #include "llama_model.hpp"
@@ -39,27 +40,6 @@
 #include <vector>
 
 namespace xe2 {
-
-inline bool dense_batch_model(std::string_view type) noexcept {
-    return type == "llama" || type == "qwen3" || type == "qwen3_5" || type == "qwen3_5_text" ||
-           type == "inkling2_loop" || type == "gemma4";
-}
-
-// Optional Tier-2 prefix store behind the scheduler: host snapshots of a slot's restoreable state,
-// so a conversation whose slot was reused can resume without re-prefilling (Inkling-2 today).
-// All calls run on the scheduler worker thread, which owns the engine; implementers only need
-// their own locking for diagnostic reads from other threads.
-struct DensePrefixTier2 {
-    virtual ~DensePrefixTier2() = default;
-    // Restore the longest cached strict prefix of `prompt` into a freshly reset slot.
-    // Returns the restored token count (0 = miss). Sets `restore_ms` when non-null.
-    virtual int restore(int slot, const std::vector<int32_t>& prompt, double* restore_ms = nullptr) = 0;
-    // Snapshot the slot's live state covering `n_tokens` (prompt + generated). Returns bytes stored, or -1 when skipped.
-    virtual int64_t capture(int slot, int n_tokens, const std::vector<int32_t>& tokens, double* capture_ms = nullptr) = 0;
-    // Diagnostics.
-    virtual size_t entries() const = 0;
-    virtual size_t bytes() const = 0;
-};
 
 template <class Engine>
 class DenseBatchScheduler {
@@ -89,9 +69,20 @@ class DenseBatchScheduler {
         std::mutex mu;
         std::condition_variable cv;
         std::deque<Token> tokens;
+        PromptProgressSlot progress;
         std::atomic<bool> cancelled{false};
         bool done = false;
         std::exception_ptr error;
+
+        void publish_progress(int processed, int64_t elapsed_ms) {
+            if (!req.on_prompt_progress) return;
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                notify = progress.publish_locked({stats.prompt_tokens, stats.cached_tokens, processed, elapsed_ms});
+            }
+            if (notify) cv.notify_one();
+        }
 
         explicit Job(const GenerateRequest& r) : req(r), sampler(r.sampling, r.prompt_ids) {
             stats.prompt_tokens = (int)r.prompt_ids.size();
@@ -138,6 +129,12 @@ class DenseBatchScheduler {
     size_t free_slots_ = 0;
     uint64_t tick_ = 0;
     uint64_t next_id_ = 0;
+    // Multi-slot decode batches tolerate brief HTTP consumer jitter without dropping a slot
+    // from the batched decode step (which otherwise shatters recorded step graphs). Solo C=1
+    // decode keeps the tight in_flight < 2 cap so disconnected single streams stop promptly.
+    // Rollback: XE_DISABLE_DENSE_BATCH_INFLIGHT=1 restores in_flight < 2 for all batches.
+    static constexpr unsigned kMultiSlotDecodeInFlightCap = 64u;
+    const bool legacy_decode_inflight_cap_ = xe2::env_flag_on("XE_DISABLE_DENSE_BATCH_INFLIGHT");
 
     // The engine samples top-k-free nucleus rows from the GPU top-64 + softmax mass of the last decode step.
     static constexpr bool has_top64_ =
@@ -315,6 +312,7 @@ class DenseBatchScheduler {
             queue_stats_->start_end(ms_since(setup_begin, Clock::now()) / 1000.0);
             j->prefill_pos = j->stats.cached_tokens = (int)effective_match;
             report_cache_read_tokens(j->req, (int)effective_match);
+            j->publish_progress(j->prefill_pos, 0);
             if (prefix_cache_enabled_) {
                 j->stats.prefix_result = effective_match
                     ? (t2_restored ? PrefixCacheResult::Snapshot : PrefixCacheResult::Live)
@@ -378,10 +376,26 @@ class DenseBatchScheduler {
         return false;
     }
 
-    bool runnable(const Job& j) const {
+    unsigned decode_in_flight_cap() const {
+        if (legacy_decode_inflight_cap_) return 2u;
+        size_t n = 0;
+        for (const auto& j : active_) {
+            if (j && j->prefill_pos >= (int)j->req.prompt_ids.size() &&
+                !j->cancelled.load(std::memory_order_acquire) &&
+                j->stats.completion_tokens < j->req.max_tokens && j->pos < engine_.max_seq_ && ++n >= 2)
+                return kMultiSlotDecodeInFlightCap;
+        }
+        return 2u;
+    }
+
+    bool prefill_runnable(const Job& j) const {
         return !j.probe_due.load(std::memory_order_acquire) &&
-               j.in_flight.load(std::memory_order_acquire) < 2 &&
-               !j.cancelled.load(std::memory_order_acquire);
+               j.in_flight.load(std::memory_order_acquire) < 2u && !j.cancelled.load(std::memory_order_acquire);
+    }
+
+    bool decode_runnable(const Job& j, unsigned cap) const {
+        // Active decoders must not be evicted by prefill `probe_due`; cancellation is checked directly.
+        return j.in_flight.load(std::memory_order_acquire) < cap && !j.cancelled.load(std::memory_order_acquire);
     }
 
     bool prefill_one() {
@@ -391,7 +405,7 @@ class DenseBatchScheduler {
         for (; scans < nslots; ++scans) {
             const size_t idx = (prefill_cursor_ + scans) % nslots;
             auto& j = active_[idx];
-            if (j && j->prefill_pos < (int)j->req.prompt_ids.size() && runnable(*j)) {
+            if (j && j->prefill_pos < (int)j->req.prompt_ids.size() && prefill_runnable(*j)) {
                 chosen = j;
                 prefill_cursor_ = (idx + 1) % nslots;
                 break;
@@ -420,6 +434,7 @@ class DenseBatchScheduler {
             }
             j->prefill_pos = begin + m;
             j->stats.prefill_tokens += m;
+            j->publish_progress(j->prefill_pos, (int64_t)std::llround(ms_since(j->start, Clock::now())));
             if (j->cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) {
                 finish_job(j);
                 return true;
@@ -435,6 +450,7 @@ class DenseBatchScheduler {
                 return true;
             }
 
+            j->probe_due.store(false, std::memory_order_release);
             int engine_token;
             if constexpr (ring) engine_token = prefill_out_buf_[0];
             else engine_token = prefill_out_buf_[(size_t)m - 1];
@@ -452,9 +468,10 @@ class DenseBatchScheduler {
     bool decode_ready() {
         dec_slots_.clear(); dec_toks_.clear(); dec_pos_.clear();
         decode_jobs_.clear();
+        const unsigned in_flight_cap = decode_in_flight_cap();
         for (auto& j : active_) {
             if (!j || j->prefill_pos < (int)j->req.prompt_ids.size()) continue;
-            if (!runnable(*j)) continue;
+            if (!decode_runnable(*j, in_flight_cap)) continue;
             if (j->stats.completion_tokens >= j->req.max_tokens || j->pos >= engine_.max_seq_) continue;
             decode_jobs_.push_back(j);
             dec_slots_.push_back(j->slot);
@@ -628,8 +645,9 @@ class DenseBatchScheduler {
             }
 
             bool decoding_present = false;
+            const unsigned dec_cap = decode_in_flight_cap();
             for (auto& j : active_) {
-                if (j && j->prefill_pos >= (int)j->req.prompt_ids.size() && runnable(*j)) {
+                if (j && j->prefill_pos >= (int)j->req.prompt_ids.size() && decode_runnable(*j, dec_cap)) {
                     decoding_present = true;
                     break;
                 }
@@ -646,7 +664,13 @@ class DenseBatchScheduler {
                 std::unique_lock lk(mu_);
                 cv_.wait(lk, [&] {
                     if (stopping_.load() || (free_slots_ && !pending_.empty())) return true;
-                    for (const auto& j : active_) if (j && (j->cancelled.load() || runnable(*j))) return true;
+                    const unsigned cap = decode_in_flight_cap();
+                    for (const auto& j : active_) {
+                        if (j && (j->cancelled.load(std::memory_order_acquire) ||
+                                  (j->prefill_pos < (int)j->req.prompt_ids.size() ? prefill_runnable(*j)
+                                                                                  : decode_runnable(*j, cap))))
+                            return true;
+                    }
                     return false;
                 });
             }
@@ -800,29 +824,37 @@ public:
 
         for (;;) {
             Token t;
-            bool have_token = false, done = false, empty = false, probe = false;
+            PromptProgress prog;
+            bool have_prog = false, have_token = false, done = false, empty = false, probe = false;
             {
                 std::unique_lock<std::mutex> lk(j->mu);
                 auto ready = [&] {
-                    return !j->tokens.empty() || j->done || j->probe_due.load(std::memory_order_acquire);
+                    return j->progress.pending || !j->tokens.empty() || j->done ||
+                           j->probe_due.load(std::memory_order_acquire);
                 };
                 if (req.abort_probe) {
                     (void)j->cv.wait_for(lk, std::chrono::milliseconds(50), ready);
                 } else {
                     j->cv.wait(lk, ready);
                 }
-                if (!j->tokens.empty()) {
+                have_prog = j->progress.take_locked(prog);
+                if (!have_prog && !j->tokens.empty()) {
                     t = std::move(j->tokens.front());
                     j->tokens.pop_front();
                     have_token = true;
                 }
                 probe = j->probe_due.load(std::memory_order_acquire);
                 done = j->done;
-                empty = j->tokens.empty();
+                empty = j->tokens.empty() && !j->progress.pending;
             }
 
             probe_abort();
 
+            if (have_prog && !callback_stopped && req.on_prompt_progress) {
+                try {
+                    if (!req.on_prompt_progress(prog)) { callback_refused = true; cancel_local(); }
+                } catch (...) { cancel_local(std::current_exception()); }
+            }
             if (have_token) {
                 if (!callback_stopped) {
                     try {

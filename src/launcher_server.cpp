@@ -141,52 +141,6 @@ std::string find_in_path(const std::string& name) {
     return {};
 }
 
-// fork() + execv() with stdin=/dev/null and stdout+stderr on a pipe; the child leads its own process group.
-// Everything the child touches is prepared before fork(): between fork and exec only async-signal-safe calls run.
-bool spawn_captured(const std::string& path, const std::vector<std::string>& argv, pid_t& pid_out, int& out_fd,
-                    std::string& error) {
-    std::vector<char*> cargv;
-    cargv.reserve(argv.size() + 1);
-    for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
-    cargv.push_back(nullptr);
-
-    const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-    if (devnull < 0) { error = std::string("open /dev/null: ") + std::strerror(errno); return false; }
-    int fds[2];
-    if (::pipe2(fds, O_CLOEXEC) != 0) {
-        error = std::string("pipe2: ") + std::strerror(errno);
-        ::close(devnull);
-        return false;
-    }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        error = std::string("fork: ") + std::strerror(errno);
-        ::close(devnull); ::close(fds[0]); ::close(fds[1]);
-        return false;
-    }
-    if (pid == 0) {
-        ::setpgid(0, 0);
-        sigset_t all;
-        sigemptyset(&all);
-        ::sigprocmask(SIG_SETMASK, &all, nullptr);
-        ::signal(SIGPIPE, SIG_DFL);
-        ::dup2(devnull, 0);
-        ::dup2(fds[1], 1);
-        ::dup2(fds[1], 2);
-        ::execv(path.c_str(), cargv.data());
-        static const char msg[] = "launcher: execv failed\n";
-        const ssize_t ignored = ::write(2, msg, sizeof(msg) - 1);
-        (void)ignored;
-        ::_exit(127);
-    }
-    ::setpgid(pid, pid); // closes the race with the child's own setpgid; EACCES after exec is fine
-    ::close(devnull);
-    ::close(fds[1]);
-    pid_out = pid;
-    out_fd = fds[0];
-    return true;
-}
-
 // Reads fd to EOF, calling on_line for each '\n'- or '\r'-terminated non-empty line (progress bars use '\r').
 template <class F> void read_lines(int fd, F&& on_line) {
     std::string cur;
@@ -781,10 +735,10 @@ LauncherServer::Response LauncherServer::handle_start(const std::string& body) {
     const std::string display = spec.display_cmd.empty() ? join_display(argv) : spec.display_cmd;
 
     join_server_reader(); // the previous child's reader has hit EOF or will once its group is gone
-    pid_t pid = 0;
     int out_fd = -1;
     std::string err;
-    if (!spawn_captured(cfg_.binary_path, argv, pid, out_fd, err)) {
+    const pid_t pid = xe_spawn_captured(cfg_.binary_path, argv, out_fd, err);
+    if (pid < 0) {
         std::lock_guard<std::mutex> lk(srv_mu_);
         srv_.status = "error";
         srv_.last_error = err;
@@ -824,7 +778,7 @@ void LauncherServer::stop_child() {
         pid = srv_.pid;
     }
     if (pid > 0) {
-        ::kill(-pid, SIGTERM);
+        xe_kill_child_tree(pid, false);
         int st = 0;
         pid_t r = ::waitpid(pid, &st, WNOHANG);
         if (r == 0) {
@@ -832,10 +786,10 @@ void LauncherServer::stop_child() {
             r = ::waitpid(pid, &st, WNOHANG);
         }
         if (r == 0) {
-            ::kill(-pid, SIGKILL);
+            xe_kill_child_tree(pid, true);
             r = ::waitpid(pid, &st, 0);
         }
-        ::kill(-pid, SIGKILL); // stragglers in the group would hold the log pipe open
+        xe_kill_child_tree(pid, true); // stragglers in the group would hold the log pipe open
         std::lock_guard<std::mutex> lk(srv_mu_);
         push_line(srv_logs_, "[launcher] stopped: server " + describe_exit(st));
         srv_.pid = 0;
@@ -931,9 +885,9 @@ void LauncherServer::download_worker(std::string tool, std::vector<LauncherCallb
         const std::string local_dir = resolve_subpath(cfg_.models_dir, s.target_dir);
         argv.insert(argv.end(), {"--local-dir", local_dir});
 
-        pid_t pid = 0;
         int out_fd = -1;
         std::string err;
+        pid_t pid = -1;
         {
             std::lock_guard<std::mutex> lk(dl_mu_);
             if (dl_cancel_) return;
@@ -941,7 +895,8 @@ void LauncherServer::download_worker(std::string tool, std::vector<LauncherCallb
             dl_.repo = s.repo;
             dl_.target_dir = local_dir;
             push_line(dl_logs_, "$ " + join_display(argv));
-            if (!spawn_captured(tool, argv, pid, out_fd, err)) {
+            pid = xe_spawn_captured(tool, argv, out_fd, err);
+            if (pid < 0) {
                 dl_.status = "error";
                 dl_.last_error = err;
                 return;
@@ -981,7 +936,7 @@ LauncherServer::Response LauncherServer::handle_download_cancel() {
     dl_cancel_ = true;
     dl_.status = "cancelled";
     push_line(dl_logs_, "[launcher] download cancelled");
-    if (dl_pid_ > 0) ::kill(-dl_pid_, SIGTERM);
+    if (dl_pid_ > 0) xe_kill_child_tree(dl_pid_, false);
     Response r;
     r.body = "{\"ok\":true}";
     return r;
@@ -995,24 +950,28 @@ void LauncherServer::cancel_download_and_join() {
             dl_.status = "cancelled";
         }
         // SIGKILL: on shutdown nothing waits for a graceful hf exit; partial files resume on the next run.
-        if (dl_pid_ > 0) ::kill(-dl_pid_, SIGKILL);
+        if (dl_pid_ > 0) xe_kill_child_tree(dl_pid_, true);
     }
     if (dl_thread_.joinable()) dl_thread_.join();
 }
 
 void LauncherServer::open_browser_async(const std::string& url) {
+#if defined(_WIN32)
+    (void)xe_open_url(url);
+#else
     const std::string opener = find_in_path("xdg-open");
     if (opener.empty()) return;
-    pid_t pid = 0;
     int out_fd = -1;
     std::string err;
-    if (!spawn_captured(opener, {opener, url}, pid, out_fd, err)) return;
+    const pid_t pid = xe_spawn_captured(opener, {opener, url}, out_fd, err);
+    if (pid < 0) return;
     browser_thread_ = std::thread([pid, out_fd] {
         read_lines(out_fd, [](std::string) {});
         ::close(out_fd);
         int st = 0;
         while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     });
+#endif
 }
 
 void LauncherServer::shutdown_all() {

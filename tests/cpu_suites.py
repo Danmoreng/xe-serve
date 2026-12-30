@@ -57,6 +57,7 @@ def py(name, kind="py", args=()):
 
 SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
+    cpp("test_3plane_int8_attn_cpu"),
     cpp("test_addons"),
     cpp("test_auto_profile_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_bandwidth_drafting_cpu"),
@@ -68,6 +69,7 @@ SUITES = [
     cpp("test_slot_step_batch_cpu", flags=PTHREAD),
     cpp("test_muse_swa_dma_cpu"),
     cpp("test_muse_tree_spec_cpu"),
+    cpp("test_muse_int4_defaults_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
@@ -99,10 +101,12 @@ SUITES = [
     cpp("test_hy41_async_cpu", srcs=["src/hy41_engram.cpp", "src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
     cpp("test_hy41_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_hy41_tp_cpu", flags=PTHREAD),
+    cpp("test_hy41_tp_overlap_cpu", flags=PTHREAD),
     cpp("test_hy41_exl3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
+    cpp("test_minicpmo55_cpu", srcs=TOK),
     cpp("test_moe_bucket_cpu"),
     cpp("test_moe_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_moe_kv_lend_hot_profile_cpu", flags=PTHREAD),
@@ -122,8 +126,10 @@ SUITES = [
     cpp("test_prefill_abort_gate_cpu"),
     cpp("test_prefill_glue_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=["-ffp-contract=off"]),
+    cpp("test_prompt_progress_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),
     cpp("test_protocols_and_agent"),
     cpp("test_anthropic_cache_control_cpu"),
+    cpp("test_certified_lm_head_cpu"),
     cpp("test_q4_asymmetric_kv_cpu"),
     cpp("test_qwen3_exl3_cpu", flags=PTHREAD),
     cpp("test_queue_wait_stats", flags=PTHREAD),
@@ -170,11 +176,13 @@ SUITES = [
     cpp("test_qwen4_swarm_scheduler_cpu"),
     cpp("test_swarm_row_allocator", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_qwen4_tp_int8_ratio_cpu"),
+    cpp("test_ngpu_mailbox_and_uneven_tp_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_verify_rows_cpu"),
     cpp("test_sampler_partial_sort_cpu"),
     cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
     cpp("test_sampler_penalized_topk_cpu"),
+    cpp("test_zero_wait_sampler_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_sampled_suffix_verify_cpu"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_repetition_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
@@ -184,6 +192,7 @@ SUITES = [
     cpp("test_spiral_monitor_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_spec_sampling_dist_cpu"),
+    cpp("test_sam_tree_and_cost_model_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_solospec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_solospec_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
@@ -202,6 +211,15 @@ SUITES = [
     cpp("test_xedraft_ar32_cpu"),
     cpp("test_xedraft_contract_cpu"),
     cpp("test_xedraft_loader_cpu"),
+    cpp("test_xefitq_v4_cpu", srcs=["src/safetensors.cpp"],
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
+        flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
+    cpp("test_kroq_m6_cpu",
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
+        flags=CPU_ONLY + ["-ffp-contract=off"]),
+    cpp("test_xefitq_v4_multigpu_cpu", srcs=["src/safetensors.cpp"],
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
+        flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
     cpp("test_propose_finish_pool_cpu", opt=["-O1", "-g", "-fsanitize=thread"], flags=PTHREAD),
     # Needs the tokenizer and structured-output sources.
     cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
@@ -227,12 +245,14 @@ SUITES = [
     cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_call_arg_order_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_mtp_depth_gate_cpu"),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_anthropic_tool_stream_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_dsv41_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_glm53_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_lfm_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_zero_flag_autotune_and_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
         flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_qwen3_i8_and_o11y_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
@@ -241,6 +261,8 @@ SUITES = [
     cpp("test_kv_pool_concurrency_cpu", srcs=["src/l0_runtime.cpp"], opt=["-O1", "-g", "-fsanitize=thread"],
         flags=GC + PTHREAD),
     cpp("test_dense_batch_scheduler_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
+    cpp("test_c16_swarm_batching_cpu", srcs=TOK + STRUCT,
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_runtime_controls_cpu", flags=PTHREAD),
     cpp("test_qwen4_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_muse_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
@@ -278,6 +300,7 @@ SUITES = [
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_lineage_parking_cpu", flags=PTHREAD),
+    cpp("test_v021_p0_fixes_cpu"),
     cpp("test_muse_q4_strip_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
@@ -287,6 +310,7 @@ SUITES = [
     cpp("test_quickstart_and_mem_summary_cpu"),
     cpp("test_launcher_catalog_cpu"),
     cpp("test_launcher_server_cpu", srcs=["src/launcher_server.cpp"], flags=PTHREAD),
+    cpp("test_router_cpu", srcs=["src/router_server.cpp"], flags=PTHREAD),
     cpp("test_nemotron_h_dflash_cpu"),
     cpp("test_nemotron_h_cli_cpu"),
     cpp("test_nemotron_h_prefix_cache_cpu"),
@@ -364,9 +388,14 @@ SUITES = [
     cpp("test_dense_batch_v2_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
     cpp("test_wait_elimination_all_engines_cpu", flags=PTHREAD),
     cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_sku_vram_and_dispatch_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
+    py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table
+    py("test_ratchet"),  # monotonic debt ratchet for src/ (try_get_kernel / getenv)
     py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
+    py("test_v021_p0_static"),  # static wiring of #575/#536/#199/#535 fixes in src/
+    py("test_parity_family_tags"),  # @parity-family tags stay present, non-lonely and drift-checked
     py("test_async_prefix_snapshot_protocol"),  # CCS drain before BCS snapshot readback
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
@@ -376,6 +405,7 @@ SUITES = [
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),
     py("test_xe_release_bench"),
+    py("test_active_billboard"),  # active-workstream billboard parser, overlap checks and static build
     py("test_matched_bench"),
     py("test_install_pack_pin"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
@@ -384,6 +414,7 @@ SUITES = [
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
     py("test_exact_parity_harness_cpu"),  # universal 11-family byte-exact parity harness unit tests
+    py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
@@ -401,6 +432,8 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_xefitq_v4_batch_xmx_gpu": "needs an Intel GPU and compiled kernel modules (KroQ Sprint K2 batch XMX parity and ABBA microbench)",
+    "test_xefitq_v4_moe_gpu": "needs an Intel GPU and compiled kernel modules (KroQ Sprint K4-A grouped MoE parity and ABBA microbench)",
     "test_muse_rope_gpu": "needs an Intel GPU and compiled kernel modules (Muse RoPE consistency across decode paths)",
     "test_muse_batch_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse multi-slot XMX attention vs single-span Q4 and BF16)",
     "test_muse_q4_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse Q4 global KV attention, CPU reference, M-invariance)",
@@ -448,9 +481,8 @@ EXCLUDED = {
     "test_qwen4_multi_slot_graph_cache": "needs a GPU, kernels and a Qwen4 model directory",
     "test_loop_g1": "needs a GPU, kernels and the loop adapter bundle",
     "test_loop_loader": "needs the loop adapter directory as argv[1]",
-    "test_prefill_track2_cpu": "KNOWN FAILING: its OpenCL shim needs clang to declare the Intel sub-group builtins; "
-                               "stock clang 21 declares OpenCL builtins from a table that omits them, so the kernel "
-                               "translation units do not compile (also no clang on this host class by default)",
+    "test_prefill_track2_cpu": "manual x86-64 Linux OpenCL emulator, needs clang in PATH, -rdynamic and "
+                               "-ffp-contract=off (see tests/test_prefill_track2_cpu.cpp)",
     "test_http_server": "needs a model directory and the xe-serve binary",
     "test_loop_concurrency": "needs a model, an n-gram table and a GPU",
     "test_loop_g2": "needs a model, the loop bundle and a GPU",

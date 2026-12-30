@@ -63,6 +63,164 @@ struct SidecarResponse {
     uint32_t err_len = 0;
 };
 
+bool process_image_in_memory(uint32_t action, const uint8_t* bytes, size_t len, const VisionSidecar::ImageSpec& spec,
+                             VisionSidecar::ProbeResult& probe_out, VisionSidecar::PreprocessResult& pre_out,
+                             std::string& err) {
+    if (!bytes || len == 0 || len > (size_t)256 * 1024 * 1024) {
+        err = "vision sidecar: invalid input image length";
+        return false;
+    }
+    int w = 0, h = 0;
+    if (action == kActionProbe) {
+        std::vector<uint8_t> rgb;
+        if (!vision::decode_image_rgb(bytes, len, w, h, rgb, err)) return false;
+        int grid_h = 0, grid_w = 0, tokens = 0;
+        if (spec.model == VisionSidecar::ImageSpec::Model::Qwen4) {
+            int rh = 0, rw = 0;
+            if (!vision::smart_resize(h, w, spec.patch_size * spec.merge_size, spec.min_pixels, spec.max_pixels, rh, rw, err))
+                return false;
+            grid_h = rh / spec.patch_size;
+            grid_w = rw / spec.patch_size;
+            tokens = (grid_h / spec.merge_size) * (grid_w / spec.merge_size);
+        } else if (spec.model == VisionSidecar::ImageSpec::Model::Muse) {
+            try {
+                const auto [th, tw] = muse_vision::smart_resize(h, w, spec.patch_size * spec.merge_size, spec.max_image_tokens);
+                grid_h = th / spec.patch_size;
+                grid_w = tw / spec.patch_size;
+                tokens = (grid_h / spec.merge_size) * (grid_w / spec.merge_size);
+            } catch (const std::exception& ex) {
+                err = ex.what();
+                return false;
+            }
+        } else {
+            double wf = w, hf = h;
+            const double ratio = std::max(hf / spec.max_image_size, wf / spec.max_image_size);
+            int wi = w, hi = h;
+            if (ratio > 1.0) {
+                wi = std::max((int)std::nearbyint(wf / ratio), 1);
+                hi = std::max((int)std::nearbyint(hf / ratio), 1);
+            }
+            const int tp = spec.patch_size * spec.merge_size;
+            const int cols = (wi - 1) / tp + 1;
+            const int rows = (hi - 1) / tp + 1;
+            grid_h = rows * spec.merge_size;
+            grid_w = cols * spec.merge_size;
+            tokens = rows * cols;
+        }
+        probe_out.grid_h = grid_h;
+        probe_out.grid_w = grid_w;
+        probe_out.num_tokens = tokens;
+        return true;
+    }
+
+    if (action == kActionPreprocess) {
+        std::vector<uint8_t> src_rgb;
+        if (!vision::decode_image_rgb(bytes, len, w, h, src_rgb, err)) return false;
+        if (spec.model == VisionSidecar::ImageSpec::Model::Qwen4) {
+            int dst_h = 0, dst_w = 0;
+            if (!vision::smart_resize(h, w, spec.patch_size * spec.merge_size, spec.min_pixels, spec.max_pixels, dst_h, dst_w, err))
+                return false;
+            std::vector<uint8_t> resized;
+            vision::resize_rgb_bicubic(src_rgb.data(), w, h, dst_w, dst_h, resized);
+            Qwen4VisionConfig cfg;
+            cfg.patch_size = spec.patch_size;
+            cfg.spatial_merge_size = spec.merge_size;
+            cfg.temporal_patch_size = spec.temporal_patch_size;
+            cfg.in_channels = 3;
+            cfg.min_pixels = spec.min_pixels;
+            cfg.max_pixels = spec.max_pixels;
+            int gh = 0, gw = 0;
+            std::vector<uint16_t> patches;
+            try {
+                vision::build_vision_patches_bf16(resized.data(), dst_h, dst_w, cfg, gh, gw, patches, nullptr);
+            } catch (const std::exception& ex) {
+                err = ex.what();
+                return false;
+            }
+            pre_out.grid_h = gh;
+            pre_out.grid_w = gw;
+            pre_out.num_tokens = (gh / spec.merge_size) * (gw / spec.merge_size);
+            pre_out.out_w = dst_w;
+            pre_out.out_h = dst_h;
+            pre_out.rgb = std::move(resized);
+            pre_out.patches_bf16 = std::move(patches);
+            return true;
+        }
+        if (spec.model == VisionSidecar::ImageSpec::Model::Muse) {
+            const int factor = spec.patch_size * spec.merge_size;
+            int target_h = 0, target_w = 0;
+            try {
+                const auto sz = muse_vision::smart_resize(h, w, factor, spec.max_image_tokens);
+                target_h = sz.first;
+                target_w = sz.second;
+            } catch (const std::exception& ex) {
+                err = ex.what();
+                return false;
+            }
+            const int gh = target_h / spec.patch_size, gw = target_w / spec.patch_size;
+            const int tokens = (gh / spec.merge_size) * (gw / spec.merge_size);
+            std::vector<float> rgb_01;
+            try {
+                muse_vision::resize_rgb_lanczos3(src_rgb.data(), w, h, target_w, target_h, rgb_01);
+            } catch (const std::exception& ex) {
+                err = ex.what();
+                return false;
+            }
+            std::vector<uint8_t> resized((size_t)target_w * target_h * 3);
+            for (size_t i = 0; i < resized.size(); ++i) {
+                const long v = std::lround(std::clamp(rgb_01[i], 0.0f, 1.0f) * 255.0f);
+                resized[i] = (uint8_t)std::clamp<long>(v, 0, 255);
+            }
+            const int raw_k = 3 * spec.temporal_patch_size * spec.patch_size * spec.patch_size;
+            const int pad_k = ((raw_k + 63) / 64) * 64;
+            const float inv_std[3] = {1.0f / spec.stddev[0], 1.0f / spec.stddev[1], 1.0f / spec.stddev[2]};
+            std::vector<uint16_t> patches;
+            try {
+                muse_vision::patchify_rgb_bf16_norm(rgb_01.data(), target_h, target_w, spec.patch_size,
+                                                     spec.temporal_patch_size, pad_k, spec.mean, inv_std, patches);
+            } catch (const std::exception& ex) {
+                err = ex.what();
+                return false;
+            }
+            pre_out.grid_h = gh;
+            pre_out.grid_w = gw;
+            pre_out.num_tokens = tokens;
+            pre_out.out_w = target_w;
+            pre_out.out_h = target_h;
+            pre_out.rgb = std::move(resized);
+            pre_out.patches_bf16 = std::move(patches);
+            return true;
+        }
+        // NemoChonk Pixtral path: RGBA over white then OpenCV cubic resize + CLIP normalization.
+        NcVisionConfig cfg;
+        cfg.patch_size = spec.patch_size;
+        cfg.spatial_merge_size = spec.merge_size;
+        cfg.max_image_size = spec.max_image_size;
+        cfg.num_channels = 3;
+        std::vector<float> rgb_f((size_t)w * h * 3);
+        for (size_t i = 0; i < rgb_f.size(); ++i) rgb_f[i] = (float)src_rgb[i];
+        ncv::NcPreprocessed pp;
+        try {
+            pp = ncv::preprocess_rgb(rgb_f, w, h, cfg);
+        } catch (const std::exception& ex) {
+            err = ex.what();
+            return false;
+        }
+        pre_out.grid_h = pp.gh;
+        pre_out.grid_w = pp.gw;
+        pre_out.num_tokens = (pp.gh / spec.merge_size) * (pp.gw / spec.merge_size);
+        pre_out.out_w = 0;
+        pre_out.out_h = 0;
+        pre_out.rgb.clear();
+        pre_out.patches_bf16 = std::move(pp.patches_bf16);
+        return true;
+    }
+    err = "vision sidecar: unknown action";
+    return false;
+}
+
+#if !defined(_WIN32)
+
 bool write_full(int fd, const void* data, size_t len) {
     const auto* p = static_cast<const uint8_t*>(data);
     while (len > 0) {
@@ -227,165 +385,64 @@ WorkerResult process_request(const SidecarRequest& req) {
 
     if (req.worker_delay_ms > 0) (void)::poll(nullptr, 0, req.worker_delay_ms);
 
-    const auto model = static_cast<VisionSidecar::ImageSpec::Model>(req.model);
-    int w = 0, h = 0;
+    VisionSidecar::ImageSpec spec;
+    spec.model = static_cast<VisionSidecar::ImageSpec::Model>(req.model);
+    spec.patch_size = req.patch_size;
+    spec.merge_size = req.merge_size;
+    spec.temporal_patch_size = req.temporal_patch_size;
+    spec.min_pixels = req.min_pixels;
+    spec.max_pixels = req.max_pixels;
+    spec.max_image_tokens = req.max_image_tokens;
+    spec.max_image_size = req.max_image_size;
+    for (int i = 0; i < 3; ++i) {
+        spec.mean[i] = req.mean[i];
+        spec.stddev[i] = req.stddev[i];
+    }
+
+    VisionSidecar::ProbeResult probe_res;
+    VisionSidecar::PreprocessResult pre_res;
     std::string err;
-    auto send_ok = [&](int grid_h, int grid_w, int num_tokens, int out_w, int out_h,
-                       const std::vector<uint8_t>* rgb, const std::vector<uint16_t>* patches) -> WorkerResult {
-        SidecarResponse resp;
-        resp.status = 0;
-        resp.grid_h = grid_h;
-        resp.grid_w = grid_w;
-        resp.num_tokens = num_tokens;
-        resp.out_w = out_w;
-        resp.out_h = out_h;
-        if (req.action == kActionPreprocess) {
-            const size_t rgb_len = rgb ? rgb->size() : 0;
-            const size_t patch_len = patches ? patches->size() * sizeof(uint16_t) : 0;
-            if (rgb_len + patch_len + 8 > (size_t)req.max_pixels * 16 + 512 * 1024 * 1024) {
-                // fall through to payload cap below
-            }
-            const size_t total = 8 + rgb_len + patch_len;
-            if (total > (size_t)512 * 1024 * 1024) {
-                out.error = "vision sidecar: output payload exceeds cap";
-                return out;
-            }
-            ShmMapping out_map;
-            if (!shm_create_and_map(req.out_shm, total, out_map, err)) {
-                out.error = err;
-                return out;
-            }
-            const uint32_t rl = (uint32_t)rgb_len, pl = (uint32_t)patch_len;
-            std::memcpy(out_map.ptr, &rl, 4);
-            std::memcpy(out_map.ptr + 4, &pl, 4);
-            if (rgb_len) std::memcpy(out_map.ptr + 8, rgb->data(), rgb_len);
-            if (patch_len) std::memcpy(out_map.ptr + 8 + rgb_len, patches->data(), patch_len);
-            out_map.release_no_unlink();
-            resp.out_len = (uint32_t)total;
-        }
-        out.resp = resp;
-        return out;
-    };
-
-    if (req.action == kActionProbe) {
-        std::vector<uint8_t> rgb;
-        if (!vision::decode_image_rgb(bytes.data(), bytes.size(), w, h, rgb, err)) return fail(err);
-        int grid_h = 0, grid_w = 0, tokens = 0;
-        if (model == VisionSidecar::ImageSpec::Model::Qwen4) {
-            int rh = 0, rw = 0;
-            if (!vision::smart_resize(h, w, req.patch_size * req.merge_size, req.min_pixels, req.max_pixels, rh, rw, err))
-                return fail(err);
-            grid_h = rh / req.patch_size;
-            grid_w = rw / req.patch_size;
-            tokens = (grid_h / req.merge_size) * (grid_w / req.merge_size);
-        } else if (model == VisionSidecar::ImageSpec::Model::Muse) {
-            try {
-                const auto [th, tw] = muse_vision::smart_resize(h, w, req.patch_size * req.merge_size, req.max_image_tokens);
-                grid_h = th / req.patch_size;
-                grid_w = tw / req.patch_size;
-                tokens = (grid_h / req.merge_size) * (grid_w / req.merge_size);
-            } catch (const std::exception& ex) {
-                return fail(ex.what());
-            }
-        } else {
-            double wf = w, hf = h;
-            const double ratio = std::max(hf / req.max_image_size, wf / req.max_image_size);
-            int wi = w, hi = h;
-            if (ratio > 1.0) {
-                wi = std::max((int)std::nearbyint(wf / ratio), 1);
-                hi = std::max((int)std::nearbyint(hf / ratio), 1);
-            }
-            const int tp = req.patch_size * req.merge_size;
-            const int cols = (wi - 1) / tp + 1;
-            const int rows = (hi - 1) / tp + 1;
-            grid_h = rows * req.merge_size;
-            grid_w = cols * req.merge_size;
-            tokens = rows * cols;
-        }
-        return send_ok(grid_h, grid_w, tokens, 0, 0, nullptr, nullptr);
+    if (!process_image_in_memory(req.action, bytes.data(), bytes.size(), spec, probe_res, pre_res, err)) {
+        return fail(err);
     }
 
+    SidecarResponse resp;
+    resp.status = 0;
     if (req.action == kActionPreprocess) {
-        std::vector<uint8_t> src_rgb;
-        if (!vision::decode_image_rgb(bytes.data(), bytes.size(), w, h, src_rgb, err)) return fail(err);
-        if (model == VisionSidecar::ImageSpec::Model::Qwen4) {
-            int dst_h = 0, dst_w = 0;
-            if (!vision::smart_resize(h, w, req.patch_size * req.merge_size, req.min_pixels, req.max_pixels, dst_h, dst_w, err))
-                return fail(err);
-            std::vector<uint8_t> resized;
-            vision::resize_rgb_bicubic(src_rgb.data(), w, h, dst_w, dst_h, resized);
-            Qwen4VisionConfig cfg;
-            cfg.patch_size = req.patch_size;
-            cfg.spatial_merge_size = req.merge_size;
-            cfg.temporal_patch_size = req.temporal_patch_size;
-            cfg.in_channels = 3;
-            cfg.min_pixels = req.min_pixels;
-            cfg.max_pixels = req.max_pixels;
-            int gh = 0, gw = 0;
-            std::vector<uint16_t> patches;
-            try {
-                vision::build_vision_patches_bf16(resized.data(), dst_h, dst_w, cfg, gh, gw, patches, nullptr);
-            } catch (const std::exception& ex) {
-                return fail(ex.what());
-            }
-            const int tokens = (gh / req.merge_size) * (gw / req.merge_size);
-            return send_ok(gh, gw, tokens, dst_w, dst_h, &resized, &patches);
+        resp.grid_h = pre_res.grid_h;
+        resp.grid_w = pre_res.grid_w;
+        resp.num_tokens = pre_res.num_tokens;
+        resp.out_w = pre_res.out_w;
+        resp.out_h = pre_res.out_h;
+        const size_t rgb_len = pre_res.rgb.size();
+        const size_t patch_len = pre_res.patches_bf16.size() * sizeof(uint16_t);
+        const size_t total = 8 + rgb_len + patch_len;
+        if (total > (size_t)512 * 1024 * 1024) {
+            out.error = "vision sidecar: output payload exceeds cap";
+            return out;
         }
-        if (model == VisionSidecar::ImageSpec::Model::Muse) {
-            const int factor = req.patch_size * req.merge_size;
-            int target_h = 0, target_w = 0;
-            try {
-                const auto sz = muse_vision::smart_resize(h, w, factor, req.max_image_tokens);
-                target_h = sz.first;
-                target_w = sz.second;
-            } catch (const std::exception& ex) {
-                return fail(ex.what());
-            }
-            const int gh = target_h / req.patch_size, gw = target_w / req.patch_size;
-            const int tokens = (gh / req.merge_size) * (gw / req.merge_size);
-            std::vector<float> rgb_01;
-            try {
-                muse_vision::resize_rgb_lanczos3(src_rgb.data(), w, h, target_w, target_h, rgb_01);
-            } catch (const std::exception& ex) {
-                return fail(ex.what());
-            }
-            std::vector<uint8_t> resized((size_t)target_w * target_h * 3);
-            for (size_t i = 0; i < resized.size(); ++i) {
-                const long v = std::lround(std::clamp(rgb_01[i], 0.0f, 1.0f) * 255.0f);
-                resized[i] = (uint8_t)std::clamp<long>(v, 0, 255);
-            }
-            const int raw_k = 3 * req.temporal_patch_size * req.patch_size * req.patch_size;
-            const int pad_k = ((raw_k + 63) / 64) * 64;
-            const float inv_std[3] = {1.0f / req.stddev[0], 1.0f / req.stddev[1], 1.0f / req.stddev[2]};
-            std::vector<uint16_t> patches;
-            try {
-                muse_vision::patchify_rgb_bf16_norm(rgb_01.data(), target_h, target_w, req.patch_size,
-                                                     req.temporal_patch_size, pad_k, req.mean, inv_std, patches);
-            } catch (const std::exception& ex) {
-                return fail(ex.what());
-            }
-            return send_ok(gh, gw, tokens, target_w, target_h, &resized, &patches);
+        ShmMapping out_map;
+        if (!shm_create_and_map(req.out_shm, total, out_map, err)) {
+            out.error = err;
+            return out;
         }
-        // NemoChonk Pixtral path: RGBA over white then OpenCV cubic resize + CLIP normalization.
-        NcVisionConfig cfg;
-        cfg.patch_size = req.patch_size;
-        cfg.spatial_merge_size = req.merge_size;
-        cfg.max_image_size = req.max_image_size;
-        cfg.num_channels = 3;
-        std::vector<float> rgb_f((size_t)w * h * 3);
-        for (size_t i = 0; i < rgb_f.size(); ++i) rgb_f[i] = (float)src_rgb[i];
-        ncv::NcPreprocessed pp;
-        try {
-            pp = ncv::preprocess_rgb(rgb_f, w, h, cfg);
-        } catch (const std::exception& ex) {
-            return fail(ex.what());
-        }
-        const int tokens = (pp.gh / req.merge_size) * (pp.gw / req.merge_size);
-        std::vector<uint8_t> resized;
-        return send_ok(pp.gh, pp.gw, tokens, 0, 0, &resized, &pp.patches_bf16);
+        const uint32_t rl = (uint32_t)rgb_len, pl = (uint32_t)patch_len;
+        std::memcpy(out_map.ptr, &rl, 4);
+        std::memcpy(out_map.ptr + 4, &pl, 4);
+        if (rgb_len) std::memcpy(out_map.ptr + 8, pre_res.rgb.data(), rgb_len);
+        if (patch_len) std::memcpy(out_map.ptr + 8 + rgb_len, pre_res.patches_bf16.data(), patch_len);
+        out_map.release_no_unlink();
+        resp.out_len = (uint32_t)total;
+    } else {
+        resp.grid_h = probe_res.grid_h;
+        resp.grid_w = probe_res.grid_w;
+        resp.num_tokens = probe_res.num_tokens;
     }
-    return fail("vision sidecar: unknown action");
+    out.resp = resp;
+    return out;
 }
+
+#endif // !defined(_WIN32)
 
 } // namespace
 
@@ -404,6 +461,9 @@ VisionSidecar::~VisionSidecar() {
 }
 
 void VisionSidecar::stop_worker_locked() {
+#if defined(_WIN32)
+    worker_.reset();
+#else
     if (!worker_) return;
     if (worker_->write_fd >= 0) ::close(worker_->write_fd);
     if (worker_->read_fd >= 0) ::close(worker_->read_fd);
@@ -415,9 +475,14 @@ void VisionSidecar::stop_worker_locked() {
         }
     }
     worker_.reset();
+#endif
 }
 
 bool VisionSidecar::ensure_worker_locked(std::string& err) {
+#if defined(_WIN32)
+    (void)err;
+    return true;
+#else
     if (worker_ && worker_->pid > 0) {
         int status = 0;
         const pid_t wp = ::waitpid(worker_->pid, &status, WNOHANG);
@@ -463,6 +528,7 @@ bool VisionSidecar::ensure_worker_locked(std::string& err) {
     if (requests_.load(std::memory_order_relaxed) > 0 || respawns_.load(std::memory_order_relaxed) > 0)
         respawns_.fetch_add(1, std::memory_order_relaxed);
     return true;
+#endif
 }
 
 bool VisionSidecar::request_locked(uint32_t action, const uint8_t* bytes, size_t len, const ImageSpec& spec,
@@ -471,6 +537,10 @@ bool VisionSidecar::request_locked(uint32_t action, const uint8_t* bytes, size_t
         err = "Empty or oversized image buffer";
         return false;
     }
+#if defined(_WIN32)
+    requests_.fetch_add(1, std::memory_order_relaxed);
+    return process_image_in_memory(action, bytes, len, spec, probe_out, pre_out, err);
+#else
     static std::atomic<uint64_t> seq_counter{1};
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!ensure_worker_locked(err)) return false;
@@ -589,6 +659,7 @@ bool VisionSidecar::request_locked(uint32_t action, const uint8_t* bytes, size_t
     }
     err = "vision sidecar: request failed";
     return false;
+#endif
 }
 
 bool VisionSidecar::probe(const uint8_t* bytes, size_t len, const ImageSpec& spec, ProbeResult& out, std::string& err) {
@@ -609,6 +680,9 @@ int VisionSidecar::worker_pid() const {
 }
 
 int run_vision_sidecar_worker() {
+#if defined(_WIN32)
+    return 1;
+#else
     for (;;) {
         SidecarRequest req;
         if (!read_full_fd(STDIN_FILENO, &req, sizeof(req))) return 0;
@@ -629,6 +703,7 @@ int run_vision_sidecar_worker() {
             if (!write_full(STDOUT_FILENO, result.error.data(), result.error.size())) return 3;
         }
     }
+#endif
 }
 
 bool is_vision_sidecar_worker_invocation(int argc, char** argv) {

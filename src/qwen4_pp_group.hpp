@@ -76,7 +76,8 @@ public:
                                 int* out_next_token, bool compute_lm_head,
                                 float* dump_last_logits = nullptr, bool compute_topk = true,
                                 const std::function<bool()>& abort_probe = nullptr,
-                                bool feed_mtp = false);
+                                bool feed_mtp = false,
+                                const std::function<bool(int)>& on_progress = {});
 
     void init_pp_replay_events() noexcept;
     void reset_pp_replay_events();
@@ -163,7 +164,8 @@ public:
     }
     void abort_prefill_layer_slice() noexcept {} bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int*, int, int, int) {} int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
+                                    const std::function<bool()>& = nullptr, bool = false,
+                                    const std::function<bool(int)>& = {}) { return 0; }
     // Final-stage MTP runs on ranks_.back(); verify/commit span all stages. DFlash/SoloSpec require 1 engine.
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) { throw std::runtime_error("Fail-closed: batched commit_verify_batch is not supported with --pp"); }
@@ -174,5 +176,17 @@ public:
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
     int read_mtp_logits(float* dst, int rows = 1) { if (!cfg_.has_mtp) throw std::runtime_error("Fail-closed: MTP is not loaded on this --pp group"); return ranks_.back()->read_mtp_logits(dst, rows); }
     void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); } void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
+    bool zero_wait_device_ready() const noexcept {
+        return !ranks_.empty() && ranks_.back() && ranks_.back()->d_logits_ != nullptr &&
+               ranks_.back()->vocab_local_ == cfg_.vocab_size;
+    }
+    L0Runtime& zero_wait_l0() { return ranks_.back()->l0_; }
+    ze_module_handle_t zero_wait_mod_ops() const { return ranks_.back()->mod_ops_; }
+    ze_module_handle_t zero_wait_mod_ops_128() const { return ranks_.back()->mod_ops_128_; }
+    const void* zero_wait_device_logits(int rows) const noexcept {
+        if (!zero_wait_device_ready() || rows < 1 || rows > max_decode_batch_) return nullptr;
+        if (last_was_mtp_ && ranks_.back()->mtp_draft_vocab() != cfg_.vocab_size) return nullptr;
+        return ranks_.back()->d_logits_;
+    }
 };
 } // namespace xe2

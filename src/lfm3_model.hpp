@@ -35,6 +35,7 @@ struct Lfm3LayerWeights {
     Lfm3Linear conv_in;
     Lfm3Linear conv_out;
     void* conv_w = nullptr;      // [H, 1, 7] BF16, used as [H,7]
+    void* conv_w_lh = nullptr;   // [7, H] BF16 transposed coalesced weights
     void* conv_state = nullptr;  // [32, H] BF16 rollback-safe position ring
     Lfm3Linear mlp_gate_up;
     Lfm3Linear mlp_down;
@@ -67,6 +68,7 @@ public:
     ze_kernel_handle_t k_attn_dec_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
     ze_kernel_handle_t k_attn_pre_xmx_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_gqa4_xmx_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
@@ -79,7 +81,10 @@ public:
     ze_kernel_handle_t k_mass_s2_ = nullptr;
     ze_kernel_handle_t k_conv_prefill_ = nullptr;
     ze_kernel_handle_t k_conv_state_update_ = nullptr;
+    ze_kernel_handle_t k_conv_fused_small_l7_ = nullptr;
+    ze_kernel_handle_t k_conv_prefill_tiled_l7_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
+    ze_kernel_handle_t k_attn_gate_mul_vec_ = nullptr;
     ze_kernel_handle_t k_sandwich_fused_ = nullptr;
     ze_kernel_handle_t k_linear_m16_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
@@ -88,6 +93,9 @@ public:
     ze_kernel_handle_t k_bf16_w_strip_i8_ = nullptr;
     ze_kernel_handle_t k_i8_gemm_s8s8_ = nullptr;
     ze_kernel_handle_t k_copy_taps_ = nullptr;
+    ze_kernel_handle_t k_zipf_lmh_k4_m16_ = nullptr;
+    ze_kernel_handle_t k_zipf_lmh_k3p5_m16_ = nullptr;
+    ze_kernel_handle_t k_zipf_lmh_k6_m16_ = nullptr;
     bool use_int8_prefill_ = false;
     size_t pre_wi8_bytes_ = 0;
 
@@ -161,12 +169,18 @@ public:
     int num_lm_wg_ = 0;
 
     std::unique_ptr<Lfm3DFlash2Drafter> drafter_;
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
 
     Lfm3Engine(L0Runtime& l0, const std::string& kernel_dir,
                const std::string& model_dir, int max_seq = 32768,
                const std::string& draft_dir = "", bool graph = true,
                bool int8_lm_head = false);
     ~Lfm3Engine();
+
+    bool is_xefitq() const noexcept { return xefitq_ != nullptr; }
+    void launch_embed(void* d_tok_ids, void* d_out, int M);
+    void launch_lm_head(void* norm_in, void* logits_out, int lm_M);
 
     // General prefill/decode entry used by the serial session. Positions must be contiguous.
     void forward_batch(const int* tok_ids, const int* positions, int M,
@@ -195,7 +209,6 @@ private:
     ze_command_list_handle_t get_or_record_graph(int M, bool topk);
     ze_command_list_handle_t get_or_record_mass_graph(int M, float temperature);
     void launch_dense_linear(const Lfm3Linear& lin, void* x, void* out, int M);
-    void launch_lm_head(void* norm_in, void* logits_out, int lm_M);
 };
 
 } // namespace xe2

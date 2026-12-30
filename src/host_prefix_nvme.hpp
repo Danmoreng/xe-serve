@@ -2,10 +2,11 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// Serialize Gemma-4 / Llama / Inkling-2 Tier-2 host snapshots into the XEB1 blob store,
-// promote NVMe hits back into RAM on lookup, and idle-persist RAM entries write-behind.
+// Serialize Gemma-4 / Llama / Inkling-2 / Muse Tier-2 host snapshots into the XEB1 blob store,
+// promote NVMe hits back into RAM on lookup, and idle-persist RAM entries lazily write-behind.
 
 #include "gemma4_prefix_cache.hpp"
+#include "host_util.hpp"
 #include "inkling2_prefix_cache.hpp"
 #include "llama_prefix_cache.hpp"
 #include "muse_ram_cache.hpp"
@@ -15,19 +16,71 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace xe2 {
+
+class SizeWriter {
+    size_t n_ = 0;
+public:
+    void u8(uint8_t) { n_ += 1; }
+    void u32(uint32_t) { n_ += 4; }
+    void i32(int32_t) { n_ += 4; }
+    void u64(uint64_t) { n_ += 8; }
+    void bytes(const uint8_t*, size_t n) { n_ += 8 + n; }
+    size_t size() const { return n_; }
+};
+
+class SpanWriter {
+    uint8_t* dst_;
+    size_t cap_;
+    size_t off_ = 0;
+    bool ok_ = true;
+    bool take(size_t k) {
+        if (!ok_ || k > cap_ - off_) {
+            ok_ = false;
+            return false;
+        }
+        return true;
+    }
+public:
+    SpanWriter(uint8_t* dst, size_t cap) : dst_(dst), cap_(cap) {}
+    bool ok() const { return ok_ && off_ == cap_; }
+    void u8(uint8_t v) {
+        if (take(1)) dst_[off_++] = v;
+    }
+    void u32(uint32_t v) {
+        if (take(4)) {
+            std::memcpy(dst_ + off_, &v, 4);
+            off_ += 4;
+        }
+    }
+    void i32(int32_t v) { u32(static_cast<uint32_t>(v)); }
+    void u64(uint64_t v) {
+        if (take(8)) {
+            std::memcpy(dst_ + off_, &v, 8);
+            off_ += 8;
+        }
+    }
+    void bytes(const uint8_t* p, size_t n) {
+        u64(n);
+        if (n && take(n)) {
+            std::memcpy(dst_ + off_, p, n);
+            off_ += n;
+        }
+    }
+};
 
 class ByteWriter {
     std::vector<uint8_t>& out_;
@@ -85,14 +138,22 @@ public:
         off_ += 8;
         return v;
     }
-    bool bytes(std::vector<uint8_t>& out) {
+    bool view_bytes(const uint8_t*& out_ptr, size_t& out_len) {
         const uint64_t n = u64();
         if (!ok_ || n > n_ - off_) {
             ok_ = false;
             return false;
         }
-        out.assign(p_ + off_, p_ + off_ + static_cast<size_t>(n));
-        off_ += static_cast<size_t>(n);
+        out_ptr = p_ + off_;
+        out_len = static_cast<size_t>(n);
+        off_ += out_len;
+        return true;
+    }
+    bool bytes(std::vector<uint8_t>& out) {
+        const uint8_t* ptr = nullptr;
+        size_t len = 0;
+        if (!view_bytes(ptr, len)) return false;
+        out.assign(ptr, ptr + len);
         return true;
     }
 };
@@ -129,9 +190,8 @@ inline uint64_t llama_nvme_identity_hash(const LlamaT2Identity& id) {
     return h ? h : 1;
 }
 
-inline std::vector<uint8_t> serialize_gemma4_entry(const Gemma4T2Entry& e) {
-    std::vector<uint8_t> out;
-    ByteWriter w(out);
+template <class Writer>
+inline void write_gemma4_entry(Writer& w, const Gemma4T2Entry& e) {
     w.u32(e.id.format_version);
     w.u32(e.id.kv_dtype);
     w.u32(e.id.max_batch);
@@ -157,6 +217,19 @@ inline std::vector<uint8_t> serialize_gemma4_entry(const Gemma4T2Entry& e) {
             else w.bytes(nullptr, 0);
         }
     }
+}
+
+inline size_t gemma4_serialized_bytes(const Gemma4T2Entry& e) {
+    SizeWriter sw;
+    write_gemma4_entry(sw, e);
+    return sw.size();
+}
+
+inline std::vector<uint8_t> serialize_gemma4_entry(const Gemma4T2Entry& e) {
+    std::vector<uint8_t> out;
+    out.reserve(gemma4_serialized_bytes(e));
+    ByteWriter w(out);
+    write_gemma4_entry(w, e);
     return out;
 }
 
@@ -193,9 +266,13 @@ inline std::shared_ptr<Gemma4T2Entry> deserialize_gemma4_entry(const std::vector
             blk->row0 = r.i32();
             blk->rows = r.i32();
             blk->checksum = r.u64();
-            std::vector<uint8_t> raw;
-            if (!r.bytes(raw)) return nullptr;
-            blk->bytes.assign(raw.begin(), raw.end());
+            const uint8_t* ptr = nullptr;
+            size_t len = 0;
+            if (!r.view_bytes(ptr, len)) return nullptr;
+            if (len) {
+                blk->bytes = Q4PageBytes(len);
+                std::memcpy(blk->bytes.data(), ptr, len);
+            }
             e->owners[i].blocks.push_back(std::move(blk));
         }
     }
@@ -203,9 +280,8 @@ inline std::shared_ptr<Gemma4T2Entry> deserialize_gemma4_entry(const std::vector
     return e;
 }
 
-inline std::vector<uint8_t> serialize_llama_entry(const LlamaT2Entry& e) {
-    std::vector<uint8_t> out;
-    ByteWriter w(out);
+template <class Writer>
+inline void write_llama_entry(Writer& w, const LlamaT2Entry& e) {
     w.u32(e.id.format_version);
     w.u32(e.id.kv_int8);
     w.u32(e.id.num_layers);
@@ -221,6 +297,19 @@ inline std::vector<uint8_t> serialize_llama_entry(const LlamaT2Entry& e) {
         if (blk) w.bytes(blk->bytes.data(), blk->bytes.size());
         else w.bytes(nullptr, 0);
     }
+}
+
+inline size_t llama_serialized_bytes(const LlamaT2Entry& e) {
+    SizeWriter sw;
+    write_llama_entry(sw, e);
+    return sw.size();
+}
+
+inline std::vector<uint8_t> serialize_llama_entry(const LlamaT2Entry& e) {
+    std::vector<uint8_t> out;
+    out.reserve(llama_serialized_bytes(e));
+    ByteWriter w(out);
+    write_llama_entry(w, e);
     return out;
 }
 
@@ -243,18 +332,21 @@ inline std::shared_ptr<LlamaT2Entry> deserialize_llama_entry(const std::vector<i
         blk->row0 = r.i32();
         blk->rows = r.i32();
         blk->checksum = r.u64();
-        std::vector<uint8_t> raw;
-        if (!r.bytes(raw)) return nullptr;
-        blk->bytes.assign(raw.begin(), raw.end());
+        const uint8_t* ptr = nullptr;
+        size_t len = 0;
+        if (!r.view_bytes(ptr, len)) return nullptr;
+        if (len) {
+            blk->bytes = Q4PageBytes(len);
+            std::memcpy(blk->bytes.data(), ptr, len);
+        }
         e->blocks.push_back(std::move(blk));
     }
     if (!r.ok()) return nullptr;
     return e;
 }
 
-inline std::vector<uint8_t> serialize_inkling2_snap(const Ink2SlotPrefix& snap) {
-    std::vector<uint8_t> out;
-    ByteWriter w(out);
+template <class Writer>
+inline void write_inkling2_snap(Writer& w, const Ink2SlotPrefix& snap) {
     w.i32(snap.n_tokens);
     w.u32(static_cast<uint32_t>(snap.visits.size()));
     for (const auto& v : snap.visits) {
@@ -270,6 +362,19 @@ inline std::vector<uint8_t> serialize_inkling2_snap(const Ink2SlotPrefix& snap) 
         w.bytes(rg.attn_ring.data(), rg.attn_ring.size());
         w.bytes(rg.mlp_ring.data(), rg.mlp_ring.size());
     }
+}
+
+inline size_t inkling2_serialized_bytes(const Ink2SlotPrefix& snap) {
+    SizeWriter sw;
+    write_inkling2_snap(sw, snap);
+    return sw.size();
+}
+
+inline std::vector<uint8_t> serialize_inkling2_snap(const Ink2SlotPrefix& snap) {
+    std::vector<uint8_t> out;
+    out.reserve(inkling2_serialized_bytes(snap));
+    ByteWriter w(out);
+    write_inkling2_snap(w, snap);
     return out;
 }
 
@@ -328,10 +433,8 @@ inline uint64_t muse_nvme_identity_hash(const std::string& model_dir, uint32_t q
     return h ? h : 1;
 }
 
-inline std::vector<uint8_t> serialize_muse_entry(const MuseSlotSnapshot& s) {
-    std::vector<uint8_t> out;
-    out.reserve(s.unshared_bytes() + 1024);
-    ByteWriter w(out);
+template <class Writer>
+inline void write_muse_entry(Writer& w, const MuseSlotSnapshot& s) {
     w.u32(1u); // payload version
     w.u8(s.has_dflash ? 1u : 0u);
     w.i32(s.swa_window);
@@ -365,6 +468,19 @@ inline std::vector<uint8_t> serialize_muse_entry(const MuseSlotSnapshot& s) {
         w.u64(rk.rings.checksum);
         w.bytes(rk.rings.data.data(), rk.rings.data.size());
     }
+}
+
+inline size_t muse_serialized_bytes(const MuseSlotSnapshot& s) {
+    SizeWriter sw;
+    write_muse_entry(sw, s);
+    return sw.size();
+}
+
+inline std::vector<uint8_t> serialize_muse_entry(const MuseSlotSnapshot& s) {
+    std::vector<uint8_t> out;
+    out.reserve(muse_serialized_bytes(s));
+    ByteWriter w(out);
+    write_muse_entry(w, s);
     return out;
 }
 
@@ -383,9 +499,10 @@ inline std::shared_ptr<MuseSlotSnapshot> deserialize_muse_entry(const std::vecto
     for (uint32_t i = 0; i < n_img; ++i) {
         s->image_tags[i].prompt_pos = r.i32();
         s->image_tags[i].num_tokens = r.i32();
-        std::vector<uint8_t> dig;
-        if (!r.bytes(dig) || dig.size() != s->image_tags[i].digest.size()) return nullptr;
-        std::memcpy(s->image_tags[i].digest.data(), dig.data(), dig.size());
+        const uint8_t* dig = nullptr;
+        size_t dig_len = 0;
+        if (!r.view_bytes(dig, dig_len) || dig_len != s->image_tags[i].digest.size()) return nullptr;
+        std::memcpy(s->image_tags[i].digest.data(), dig, dig_len);
     }
     const uint32_t n_ranks = r.u32();
     if (n_ranks == 0 || n_ranks > 16) return nullptr;
@@ -405,12 +522,13 @@ inline std::shared_ptr<MuseSlotSnapshot> deserialize_muse_entry(const std::vecto
             blk->row0 = r.i32();
             blk->rows = r.i32();
             blk->checksum = r.u64();
-            std::vector<uint8_t> raw;
-            if (!r.bytes(raw)) return nullptr;
-            if (!raw.empty()) {
-                if (muse_ram_checksum(raw.data(), raw.size()) != blk->checksum) return nullptr;
-                blk->data = Q4PageBytes(raw.size());
-                std::memcpy(blk->data.data(), raw.data(), raw.size());
+            const uint8_t* ptr = nullptr;
+            size_t len = 0;
+            if (!r.view_bytes(ptr, len)) return nullptr;
+            if (len) {
+                if (muse_ram_checksum(ptr, len) != blk->checksum) return nullptr;
+                blk->data = Q4PageBytes(len);
+                std::memcpy(blk->data.data(), ptr, len);
             }
             rk.blocks.push_back(std::move(blk));
         }
@@ -420,12 +538,13 @@ inline std::shared_ptr<MuseSlotSnapshot> deserialize_muse_entry(const std::vecto
         rk.rings.df_lo = r.i32();
         rk.rings.df_valid = r.i32();
         rk.rings.checksum = r.u64();
-        std::vector<uint8_t> rraw;
-        if (!r.bytes(rraw)) return nullptr;
-        if (!rraw.empty()) {
-            if (muse_ram_checksum(rraw.data(), rraw.size()) != rk.rings.checksum) return nullptr;
-            rk.rings.data = Q4PageBytes(rraw.size());
-            std::memcpy(rk.rings.data.data(), rraw.data(), rraw.size());
+        const uint8_t* rptr = nullptr;
+        size_t rlen = 0;
+        if (!r.view_bytes(rptr, rlen)) return nullptr;
+        if (rlen) {
+            if (muse_ram_checksum(rptr, rlen) != rk.rings.checksum) return nullptr;
+            rk.rings.data = Q4PageBytes(rlen);
+            std::memcpy(rk.rings.data.data(), rptr, rlen);
         }
     }
     if (!r.ok()) return nullptr;
@@ -449,11 +568,20 @@ inline bool inkling2_promote_from_nvme(Inkling2PrefixCache& cache, NvmeHostBlobS
     return cache.insert_loaded(blob->tokens, std::move(snap));
 }
 
+// Lazy descriptor for one RAM-resident snapshot eligible for Tier-3 NVMe persistence.
+// Payload bytes are materialized only for unpersisted, quota-admitted entries, one at a time,
+// directly into the store's aligned I/O buffer (avoiding O(N^2) COW-block expansion in RAM).
+struct HostNvmePersistItem {
+    std::vector<int32_t> tokens;
+    uint64_t payload_bytes = 0;
+    std::function<bool(uint8_t* dst, size_t cap)> write_payload;
+};
+
 // Idle write-behind for host-RAM snapshot caches. Collect/persist callbacks keep this
 // independent of a single family type.
 class HostNvmeIdlePersister {
 public:
-    using CollectFn = std::function<std::vector<std::pair<std::vector<int32_t>, std::vector<uint8_t>>>()>;
+    using CollectFn = std::function<std::vector<HostNvmePersistItem>()>;
 
     HostNvmeIdlePersister(NvmeHostBlobStore& store, NvmeIdlePersistOptions opt, CollectFn collect,
                           std::shared_ptr<NvmeIdleActivity> activity = {})
@@ -474,7 +602,16 @@ public:
         return s;
     }
 
-    void persist_now_for_test(bool require_idle) { persist_pass(require_idle); }
+    uint64_t pass_count() const { return pass_count_.load(std::memory_order_relaxed); }
+
+    void set_memory_guard(uint64_t safety_floor_bytes, uint64_t (*avail_fn)()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        explicit_floor_ = true;
+        safety_floor_bytes_ = safety_floor_bytes;
+        avail_mem_fn_ = avail_fn;
+    }
+
+    void persist_now_for_test(bool require_idle) { (void)persist_pass(require_idle, false); }
 
     void start() {
         if (!opt_.enabled || started_) return;
@@ -488,7 +625,6 @@ public:
     void stop() {
         stopping_.store(true, std::memory_order_release);
         activity_->notify();
-        cv_.notify_all();
         if (worker_.joinable()) worker_.join();
         started_ = false;
     }
@@ -501,76 +637,190 @@ private:
     std::atomic<uint64_t> idle_persisted_{0};
     std::atomic<uint64_t> idle_skipped_dedup_{0};
     std::atomic<uint64_t> idle_write_bytes_{0};
+    std::atomic<uint64_t> pass_count_{0};
     mutable std::mutex mu_;
-    std::condition_variable cv_;
     std::thread worker_;
     bool started_ = false;
     std::atomic<bool> stopping_{false};
+    std::unordered_set<std::string> last_clean_keys_;
+    bool explicit_floor_ = false;
+    uint64_t safety_floor_bytes_ = 2ULL << 30;
+    uint64_t (*avail_mem_fn_)() = &mem_available_bytes;
 
-    void persist_pass(bool require_idle) {
+    bool has_mem_headroom(uint64_t disk_need) const {
+        uint64_t (*avail_fn)() = nullptr;
+        bool explicit_floor = false;
+        uint64_t floor_cfg = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            avail_fn = avail_mem_fn_;
+            explicit_floor = explicit_floor_;
+            floor_cfg = safety_floor_bytes_;
+        }
+        if (!avail_fn) return true;
+        if (!explicit_floor && disk_need < (4ULL << 20)) return true;
+        const uint64_t avail = avail_fn();
+        if (avail == 0) return true; // /proc/meminfo unavailable
+        const uint64_t floor_b = explicit_floor
+                                     ? floor_cfg
+                                     : (disk_need >= (64ULL << 20) ? floor_cfg : (512ULL << 20));
+        return avail > floor_b && disk_need < (avail - floor_b);
+    }
+
+    bool persist_pass(bool require_idle, bool skip_if_unchanged = false) {
+        if (require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy()))
+            return false;
         auto items = collect_();
-        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
-            if (a.first.size() != b.first.size()) return a.first.size() > b.first.size();
-            const double sa = nvme_io::persist_score(static_cast<uint32_t>(a.first.size()), a.second.size());
-            const double sb = nvme_io::persist_score(static_cast<uint32_t>(b.first.size()), b.second.size());
+        if (require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy()))
+            return false;
+        if (items.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_clean_keys_.clear();
+            return true;
+        }
+        std::sort(items.begin(), items.end(), [](const HostNvmePersistItem& a, const HostNvmePersistItem& b) {
+            if (a.tokens.size() != b.tokens.size()) return a.tokens.size() > b.tokens.size();
+            const double sa = nvme_io::persist_score(static_cast<uint32_t>(a.tokens.size()), a.payload_bytes);
+            const double sb = nvme_io::persist_score(static_cast<uint32_t>(b.tokens.size()), b.payload_bytes);
             return sa > sb;
         });
-        std::atomic<size_t> next{0};
-        const int nthreads = std::min(nvme_io::kMaxIoThreads, std::max(1, static_cast<int>(items.size())));
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nthreads));
-        for (int t = 0; t < nthreads; ++t) {
-            workers.emplace_back([&] {
-                while (true) {
-                    if (require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy()))
-                        return;
-                    const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= items.size()) return;
-                    auto& item = items[i];
-                    const std::string key = store_.make_key(item.first);
-                    if (store_.has_persisted_key(key)) {
-                        idle_skipped_dedup_.fetch_add(1, std::memory_order_relaxed);
-                        continue;
-                    }
-                    const uint64_t before = store_.stats().bytes_written;
-                    const uint64_t spills_before = store_.stats().spills;
-                    if (!store_.persist(item.first, item.second)) continue;
-                    const auto after = store_.stats();
-                    if (after.spills > spills_before) {
-                        idle_persisted_.fetch_add(1, std::memory_order_relaxed);
-                        idle_write_bytes_.fetch_add(after.bytes_written - before, std::memory_order_relaxed);
-                    } else {
-                        idle_skipped_dedup_.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-            });
+
+        std::vector<std::string> keys;
+        keys.reserve(items.size());
+        bool all_known = skip_if_unchanged;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& item : items) {
+                std::string key = store_.make_key(item.tokens);
+                if (all_known && last_clean_keys_.find(key) == last_clean_keys_.end()) all_known = false;
+                keys.push_back(std::move(key));
+            }
         }
-        for (auto& w : workers) w.join();
+        if (all_known) return true;
+
+        pass_count_.fetch_add(1, std::memory_order_relaxed);
+        std::unordered_set<std::string> completed_keys;
+        completed_keys.reserve(items.size());
+        std::vector<std::vector<int32_t>> kept_tokens;
+        kept_tokens.reserve(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy()))
+                return false;
+            auto& item = items[i];
+            const std::string& key = keys[i];
+            auto release_item = [&] {
+                item.write_payload = nullptr;
+                item.tokens.clear();
+                item.tokens.shrink_to_fit();
+            };
+            if (nvme_io::is_superseded_by_kept(item.tokens, kept_tokens)) {
+                idle_skipped_dedup_.fetch_add(1, std::memory_order_relaxed);
+                completed_keys.insert(key);
+                release_item();
+                continue;
+            }
+            if (store_.has_persisted_key(key)) {
+                idle_skipped_dedup_.fetch_add(1, std::memory_order_relaxed);
+                completed_keys.insert(key);
+                kept_tokens.push_back(std::move(item.tokens));
+                release_item();
+                continue;
+            }
+            const uint64_t disk_need = nvme_io::align_up(
+                4096ULL + 8ULL + item.tokens.size() * sizeof(int32_t) + item.payload_bytes);
+            if (disk_need > store_.config().max_bytes) {
+                completed_keys.insert(key);
+                release_item();
+                continue;
+            }
+            if (!has_mem_headroom(disk_need)) {
+                release_item();
+                continue;
+            }
+            const uint64_t before = store_.stats().bytes_written;
+            const uint64_t spills_before = store_.stats().spills;
+            bool ok = false;
+            try {
+                ok = store_.persist_stream(item.tokens, item.payload_bytes, item.write_payload);
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "[prefix-cache-nvme] skipping idle persist (%zu tok, %llu MiB): low host memory\n",
+                             item.tokens.size(), static_cast<unsigned long long>(disk_need >> 20));
+                release_item();
+                continue;
+            }
+            completed_keys.insert(key);
+            if (ok) kept_tokens.push_back(std::move(item.tokens));
+            release_item();
+            if (!ok) continue;
+            const auto after = store_.stats();
+            if (after.spills > spills_before) {
+                idle_persisted_.fetch_add(1, std::memory_order_relaxed);
+                idle_write_bytes_.fetch_add(after.bytes_written - before, std::memory_order_relaxed);
+            } else {
+                idle_skipped_dedup_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_clean_keys_ = std::move(completed_keys);
+        }
+        return true;
     }
 
     void worker_loop() {
-        while (true) {
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait_for(lk, std::chrono::milliseconds(50), [&] {
-                    return stopping_.load(std::memory_order_acquire) || activity_->idle_for_ms(opt_.idle_ms);
-                });
+        bool clean_idle_done = false;
+        uint64_t last_clean_seq = 0;
+        const int recheck_ms = std::clamp(opt_.idle_ms, 50, 5000);
+        while (!stopping_.load(std::memory_order_acquire)) {
+            if (clean_idle_done && activity_->seq() == last_clean_seq) {
+                activity_->wait_for([&] {
+                    return stopping_.load(std::memory_order_acquire) ||
+                           activity_->seq() != last_clean_seq;
+                }, recheck_ms);
                 if (stopping_.load(std::memory_order_acquire)) break;
+                if (activity_->seq() != last_clean_seq || activity_->busy()) {
+                    clean_idle_done = false;
+                    continue;
+                }
+                const uint64_t seq_before = activity_->seq();
+                const bool done = persist_pass(/*require_idle=*/true, /*skip_if_unchanged=*/true);
+                if (!done || activity_->busy() || activity_->seq() != seq_before) clean_idle_done = false;
+                continue;
             }
+            clean_idle_done = false;
+            activity_->wait_for([&] {
+                return stopping_.load(std::memory_order_acquire) ||
+                       activity_->idle_for_ms(opt_.idle_ms);
+            }, 50);
+            if (stopping_.load(std::memory_order_acquire)) break;
             if (!activity_->idle_for_ms(opt_.idle_ms)) continue;
-            persist_pass(true);
+            const uint64_t seq_before = activity_->seq();
+            const bool done = persist_pass(/*require_idle=*/true, /*skip_if_unchanged=*/false);
+            if (done && !activity_->busy() && activity_->seq() == seq_before) {
+                clean_idle_done = true;
+                last_clean_seq = seq_before;
+            }
         }
-        persist_pass(false);
+        (void)persist_pass(/*require_idle=*/false, /*skip_if_unchanged=*/false);
     }
 };
 
 inline HostNvmeIdlePersister::CollectFn gemma4_collect_fn(Gemma4PrefixCache& cache) {
     return [&cache] {
-        std::vector<std::pair<std::vector<int32_t>, std::vector<uint8_t>>> out;
-        for (const auto& e : cache.ram_entries()) {
+        std::vector<HostNvmePersistItem> out;
+        auto entries = cache.ram_entries();
+        out.reserve(entries.size());
+        for (auto& e : entries) {
             if (!e || e->tokens.empty()) continue;
-            std::vector<int32_t> tok(e->tokens.begin(), e->tokens.end());
-            out.emplace_back(std::move(tok), serialize_gemma4_entry(*e));
+            HostNvmePersistItem item;
+            item.tokens.assign(e->tokens.begin(), e->tokens.end());
+            item.payload_bytes = gemma4_serialized_bytes(*e);
+            item.write_payload = [e = std::move(e)](uint8_t* dst, size_t cap) {
+                SpanWriter sw(dst, cap);
+                write_gemma4_entry(sw, *e);
+                return sw.ok();
+            };
+            out.push_back(std::move(item));
         }
         return out;
     };
@@ -578,11 +828,20 @@ inline HostNvmeIdlePersister::CollectFn gemma4_collect_fn(Gemma4PrefixCache& cac
 
 inline HostNvmeIdlePersister::CollectFn llama_collect_fn(LlamaPrefixCache& cache) {
     return [&cache] {
-        std::vector<std::pair<std::vector<int32_t>, std::vector<uint8_t>>> out;
-        for (const auto& e : cache.ram_entries()) {
+        std::vector<HostNvmePersistItem> out;
+        auto entries = cache.ram_entries();
+        out.reserve(entries.size());
+        for (auto& e : entries) {
             if (!e || e->tokens.empty()) continue;
-            std::vector<int32_t> tok(e->tokens.begin(), e->tokens.end());
-            out.emplace_back(std::move(tok), serialize_llama_entry(*e));
+            HostNvmePersistItem item;
+            item.tokens.assign(e->tokens.begin(), e->tokens.end());
+            item.payload_bytes = llama_serialized_bytes(*e);
+            item.write_payload = [e = std::move(e)](uint8_t* dst, size_t cap) {
+                SpanWriter sw(dst, cap);
+                write_llama_entry(sw, *e);
+                return sw.ok();
+            };
+            out.push_back(std::move(item));
         }
         return out;
     };
@@ -590,10 +849,20 @@ inline HostNvmeIdlePersister::CollectFn llama_collect_fn(LlamaPrefixCache& cache
 
 inline HostNvmeIdlePersister::CollectFn inkling2_collect_fn(Inkling2PrefixCache& cache) {
     return [&cache] {
-        std::vector<std::pair<std::vector<int32_t>, std::vector<uint8_t>>> out;
-        for (auto& e : cache.ram_entries()) {
-            if (e.tokens.empty()) continue;
-            out.emplace_back(std::move(e.tokens), serialize_inkling2_snap(e.snap));
+        std::vector<HostNvmePersistItem> out;
+        auto entries = cache.ram_entries();
+        out.reserve(entries.size());
+        for (auto& e : entries) {
+            if (e.tokens.empty() || !e.snap) continue;
+            HostNvmePersistItem item;
+            item.tokens = std::move(e.tokens);
+            item.payload_bytes = inkling2_serialized_bytes(*e.snap);
+            item.write_payload = [snap = std::move(e.snap)](uint8_t* dst, size_t cap) {
+                SpanWriter sw(dst, cap);
+                write_inkling2_snap(sw, *snap);
+                return sw.ok();
+            };
+            out.push_back(std::move(item));
         }
         return out;
     };
@@ -601,10 +870,20 @@ inline HostNvmeIdlePersister::CollectFn inkling2_collect_fn(Inkling2PrefixCache&
 
 inline HostNvmeIdlePersister::CollectFn muse_collect_fn(MuseRamPrefixCache& cache) {
     return [&cache] {
-        std::vector<std::pair<std::vector<int32_t>, std::vector<uint8_t>>> out;
-        for (const auto& e : cache.ram_entries()) {
+        std::vector<HostNvmePersistItem> out;
+        auto entries = cache.ram_entries();
+        out.reserve(entries.size());
+        for (auto& e : entries) {
             if (!e || e->tokens.empty()) continue;
-            out.emplace_back(e->tokens, serialize_muse_entry(*e));
+            HostNvmePersistItem item;
+            item.tokens = e->tokens;
+            item.payload_bytes = muse_serialized_bytes(*e);
+            item.write_payload = [e = std::move(e)](uint8_t* dst, size_t cap) {
+                SpanWriter sw(dst, cap);
+                write_muse_entry(sw, *e);
+                return sw.ok();
+            };
+            out.push_back(std::move(item));
         }
         return out;
     };

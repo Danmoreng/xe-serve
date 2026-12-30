@@ -54,7 +54,7 @@ Tokenizer make_tokenizer() {
         "Ċ<function=get_weather>Ċ<parameter=city>ĊMadridĊ</parameter>Ċ</function>Ċ":2,"Sunny.":3,
         "Ċ<function=get_weather>Ċ<parameter=city>ĊMad":7,
         "Ċ<function=get_weather>Ċ":4,"<parameter=city>Ċ":5,"Ċ</parameter>Ċ</function>Ċ":6,
-        "</":510,"tool":13766,"_call":13042,">":29,"parameter":15704,"<":27},"merges":[]},
+        "</":510,"tool":13766,"_call":13042,">":29,"parameter":15704,"<":27,"`":8,"think":9,"\"":10,"'":11},"merges":[]},
       "added_tokens":[
         {"id":248045,"content":"<|im_start|>","special":true},{"id":248046,"content":"<|im_end|>","special":true},
         {"id":248058,"content":"<tool_call>","special":true},{"id":248059,"content":"</tool_call>","special":true},
@@ -197,10 +197,14 @@ void test_qwen_controls() {
           "required tool choice and stop filter splitting the closing token");
     check(literal(run(tok, true, false, {kToolCall, 4, 5, 510, 15704, 29, 6, kToolCallEnd}), "</parameter>"),
           "ordinary parameter closer on the value line");
+    // Production reversal (Dec 2026, long-agent-session leaks at 60K-230K token contexts): the model
+    // imitates its call format with ordinary tokens; keeping them as text dumped raw markup into the
+    // chat and stalled the agent loop. A literal opener outside a call now frames a call; see
+    // test_qwen_literal_markup_fallback in test_inspect_and_templates.cpp.
     const auto plain = run(tok, true, false, {27, 13766, 13042, 29, kBody, 510, 13766, 13042, 29});
-    check(plain.prepared && plain.r.tool_calls.empty() &&
-          plain.r.full_content == "<tool_call>" + tok.decode_token_raw(kBody, false) + "</tool_call>",
-          "a complete example written as ordinary tokens stays text");
+    check(plain.prepared && plain.r.tool_calls.size() == 1 && plain.r.tool_calls[0].name == "get_weather" &&
+          plain.r.tool_calls[0].arguments_json == "{\"city\":\"Madrid\"}" && plain.r.full_content.empty(),
+          "a complete call written as ordinary tokens is recovered as a call");
     const auto bad = run(tok, true, false, {kToolCall, kBody, 510, 13766, 13042, 29, kAnswer, kToolCallEnd});
     check(bad.prepared && bad.r.tool_calls.empty() && bad.r.full_content.ends_with("</tool_call>Sunny.</tool_call>"),
           "a text closer after a valid body cannot prematurely emit a call");
@@ -210,12 +214,50 @@ void test_qwen_controls() {
           two.r.tool_calls[0].index == 0 && two.r.tool_calls[1].index == 1, "two calls buffered by stop filter");
 }
 
+// The model quotes the end tag inside its reasoning: `</think>`, "</think>" and '</think>' are
+// prose about the tag, not the block's end. A spelling directly after a quote character never
+// closes the block; the real close token always does; an unquoted text spelling still closes.
+void test_quoted_think_close() {
+    const Tokenizer tok = make_tokenizer();
+    // ` </ think > ` spelled with ordinary tokens.
+    const auto bt = run(tok, true, true, {kPlan, 8, 510, 9, 29, 8, kNl, kPlan, kThinkEnd, kAnswer});
+    check(bt.prepared && bt.r.tool_calls.empty() &&
+          bt.r.full_reasoning == "Let me check the weather.`</think>`\nLet me check the weather." &&
+          bt.r.full_content == "Sunny.",
+          "a backtick-quoted </think> inside reasoning stays reasoning");
+    // " </ think > " — the shape the model writes when naming the token in prose.
+    const auto dq = run(tok, true, true, {kPlan, 10, 510, 9, 29, 10, kNl, kPlan, kThinkEnd, kAnswer});
+    check(dq.prepared && dq.r.tool_calls.empty() &&
+          dq.r.full_reasoning == "Let me check the weather.\"</think>\"\nLet me check the weather." &&
+          dq.r.full_content == "Sunny.",
+          "a double-quote-quoted </think> inside reasoning stays reasoning");
+    const auto sq = run(tok, true, true, {kPlan, 11, 510, 9, 29, 11, kNl, kPlan, kThinkEnd, kAnswer});
+    check(sq.prepared && sq.r.tool_calls.empty() &&
+          sq.r.full_reasoning == "Let me check the weather.'</think>'\nLet me check the weather." &&
+          sq.r.full_content == "Sunny.",
+          "a single-quote-quoted </think> inside reasoning stays reasoning");
+    const auto real_after_quote = run(tok, true, true, {kPlan, 10, kThinkEnd, kAnswer});
+    check(real_after_quote.prepared && real_after_quote.r.full_reasoning == "Let me check the weather.\"" &&
+          real_after_quote.r.full_content == "Sunny.",
+          "the real close token ends the block even when the reasoning ends with a quote");
+    const auto text_close = run(tok, true, true, {kPlan, 510, 9, 29, kAnswer});
+    check(text_close.prepared && text_close.r.full_reasoning == "Let me check the weather." &&
+          text_close.r.full_content == "Sunny.",
+          "an unquoted text </think> still ends the block");
+    // A quote separated from the tag by other text is not a quote of the tag: it still closes.
+    const auto spaced = run(tok, true, true, {kPlan, 10, kNl, 510, 9, 29, kAnswer});
+    check(spaced.prepared && spaced.r.full_reasoning == "Let me check the weather.\"\n" &&
+          spaced.r.full_content == "Sunny.",
+          "a text </think> after a separated quote still ends the block");
+}
+
 } // namespace
 
 int main() {
     test_issue48();
     test_issue170();
     test_qwen_controls();
+    test_quoted_think_close();
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

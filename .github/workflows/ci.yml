@@ -8,14 +8,60 @@ on:
 permissions:
   contents: read
 
+# A new push to the same pull request replaces its in-flight run. Pushes to main never cancel
+# each other (their group key is the run id).
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 1G
   CCACHE_COMPRESS: "1"
 
 jobs:
-  runtime-smoke:
+  changes:
+    # Decides what the change needs: a kernel-pack rebuild, only the static gates, or everything.
+    # Every other job depends on it, and CI Verdict treats its own failure as a failure.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      kernels: ${{ steps.classify.outputs.kernels }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: List the files this change touches
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # A pull request is checked out as its merge commit (base + PR), so the diff against
+          # the base tip is exactly the pull request. A push diffs against the previous tip.
+          if ! git fetch --no-tags --depth=1 origin "$BASE" 2>/dev/null; then
+            echo "::warning::base $BASE is unavailable; treating every tracked file as changed"
+            git ls-files > changed.txt
+          else
+            git diff --name-only "$BASE" HEAD > changed.txt
+          fi
+          echo "$(wc -l < changed.txt) changed file(s)"
+
+      - name: Decide which jobs run
+        id: classify
+        run: python3 scripts/ci/classify_changes.py < changed.txt
+
+      - name: Show the decision
+        env:
+          KERNELS: ${{ steps.classify.outputs.kernels }}
+          DOCS_ONLY: ${{ steps.classify.outputs.docs_only }}
+        run: echo "kernels=$KERNELS docs_only=$DOCS_ONLY"
+
+  runtime-smoke:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,12 +78,32 @@ jobs:
             --entrypoint /webp-smoke xe-serve:runtime-smoke --require-libwebp
 
   static-and-cpu:
+    needs: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install toolchain & Level-Zero headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
+
+      - name: Run static stability, ABI, modularity, DMA, Docker-context & hygiene gates
+        # Always: documentation changes are gated too (README structure, CLI/env parity, claims).
+        run: |
+          python3 tests/audit_static.py
+          python3 tests/test_kernel_manifest.py
+          python3 tests/test_async_prefix_snapshot_protocol.py
+          python3 tests/test_kernel_spill_gate.py
+          python3 tests/test_install_pack_pin.py
+          python3 tests/test_engine_parity_matrix.py
+          python3 tests/test_ratchet.py
+          python3 scripts/perf/scorecard.py --validate
+
       - name: Restore ccache
+        if: needs.changes.outputs.docs_only != 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -47,27 +113,17 @@ jobs:
           restore-keys: |
             ccache-static-cpu-${{ runner.os }}-
 
-      - name: Install toolchain & Level-Zero headers
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
-
-      - name: Run static stability, ABI, modularity, DMA, Docker-context & hygiene gates
-        run: |
-          python3 tests/audit_static.py
-          python3 tests/test_kernel_manifest.py
-          python3 tests/test_async_prefix_snapshot_protocol.py
-          python3 tests/test_kernel_spill_gate.py
-          python3 tests/test_install_pack_pin.py
-          python3 tests/test_engine_parity_matrix.py
-
       - name: Build & run all C++20 CPU unit suites (-Werror)
+        if: needs.changes.outputs.docs_only != 'true'
         # The list of suites lives in tests/cpu_suites.py; audit_static.py enforces that every
         # tests/test_*.cpp and tests/test_*.py is in SUITES or EXCLUDED, so a new suite cannot be forgotten.
         run: python3 tests/cpu_suites.py --group cpp --jobs "$(nproc)"
 
   python-and-binary:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -96,7 +152,10 @@ jobs:
         run: python3 tests/cpu_suites.py --group py
 
   sanitizers:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -127,7 +186,10 @@ jobs:
             --only test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu
 
   python-torch-cpu:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -144,3 +206,112 @@ jobs:
 
       - name: Run quantizer CPU suites on synthetic checkpoints
         run: python tests/cpu_suites.py --group py-torch
+
+  kernel-spill-gate:
+    name: Kernel 0-spill gate
+    needs: changes
+    # The same `docker build --target kernels` the release image runs, in local-compile mode:
+    # every AOT module for bmg_g21 and bmg_g31 plus the portable SPIR-V, behind the hard 0-spill,
+    # kernel-count and zero-FP64 gates of kernels/build_all.sh. Runs when anything that can change
+    # the pack changes (kernels/, Dockerfile, install.sh, this file).
+    if: needs.changes.outputs.kernels == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build the full AOT kernel pack behind the 0-spill, kernel-count and zero-FP64 gates
+        run: |
+          docker build --progress=plain --target kernels --build-arg BUILD_KERNELS=local \
+            -t xe-serve:kernels-gate .
+
+      - name: Report the built pack
+        run: |
+          docker run --rm --entrypoint sh xe-serve:kernels-gate -c '
+            printf "kernel source: "; cat /kernel-source.txt
+            printf "AOT modules: "; ls kernels/*.bin | wc -l
+            printf "portable SPIR-V: "; ls kernels/*.spv | wc -l'
+
+  windows-msvc-build:
+    name: Windows MSVC x64 build
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      LEVEL_ZERO_WIN_SDK_VERSION: "1.37.0"
+      LEVEL_ZERO_WIN_SDK_SHA256: "2a8c1b8c1de476c61954f688a39cbe6c97fb71a5f569721993b45300f1e70752"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download & SHA-256 verify Intel Level Zero Windows SDK
+        shell: pwsh
+        run: |
+          $ver = $env:LEVEL_ZERO_WIN_SDK_VERSION
+          $expected = $env:LEVEL_ZERO_WIN_SDK_SHA256.ToLowerInvariant()
+          $zipPath = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk-$ver.zip"
+          $sdkDir = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk"
+          $url = "https://github.com/oneapi-src/level-zero/releases/download/v$ver/level-zero-win-sdk-$ver.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $expected) {
+            throw "Level Zero Windows SDK SHA-256 mismatch (got $got, expected $expected)"
+          }
+          if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
+          Expand-Archive -Path $zipPath -DestinationPath $sdkDir -Force
+          "L0_SDK_DIR=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Windows x86_64 Release binary (MSVC + Ninja)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $inc = (Join-Path $env:L0_SDK_DIR "include").Replace('\', '/')
+          $lib = (Join-Path $env:L0_SDK_DIR "lib\ze_loader.lib").Replace('\', '/')
+          cmake -G Ninja -S . -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DXE_LEVEL_ZERO_INCLUDE_DIR=$inc" `
+            "-DXE_LEVEL_ZERO_LIB=$lib"
+          cmake --build build --parallel --target xe-serve
+          .\build\xe-serve.exe --version
+
+  ci-verdict:
+    # The one check to require on main. Fails if any gate failed or if the classifier itself did.
+    name: CI Verdict
+    needs: [changes, runtime-smoke, static-and-cpu, python-and-binary, sanitizers, python-torch-cpu, kernel-spill-gate, windows-msvc-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every gate passed or was skipped as not applicable
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUNTIME_SMOKE: ${{ needs.runtime-smoke.result }}
+          STATIC_AND_CPU: ${{ needs.static-and-cpu.result }}
+          PYTHON_AND_BINARY: ${{ needs.python-and-binary.result }}
+          SANITIZERS: ${{ needs.sanitizers.result }}
+          PYTHON_TORCH_CPU: ${{ needs.python-torch-cpu.result }}
+          KERNEL_SPILL_GATE: ${{ needs.kernel-spill-gate.result }}
+          WINDOWS_MSVC_BUILD: ${{ needs.windows-msvc-build.result }}
+        run: |
+          status=0
+          if [ "$CHANGES" != success ]; then
+            echo "::error title=CI Verdict::changes job ended as $CHANGES"
+            status=1
+          fi
+          for gate in RUNTIME_SMOKE STATIC_AND_CPU PYTHON_AND_BINARY SANITIZERS PYTHON_TORCH_CPU KERNEL_SPILL_GATE WINDOWS_MSVC_BUILD; do
+            result="${!gate}"
+            case "$result" in
+              success) echo "::notice title=CI Verdict::$gate passed" ;;
+              skipped) echo "::notice title=CI Verdict::$gate skipped (not applicable to this change)" ;;
+              *) echo "::error title=CI Verdict::$gate $result"; status=1 ;;
+            esac
+          done
+          exit "$status"
