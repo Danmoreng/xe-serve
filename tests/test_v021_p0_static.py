@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 main = (ROOT / "src/main.cpp").read_text()
+http_server = (ROOT / "src/http_server.hpp").read_text()
 qwen4 = (ROOT / "src/qwen4_model.cpp").read_text()
 lineage = (ROOT / "src/lineage_prefix_cache.hpp").read_text()
 muse_batch = (ROOT / "src/muse_batch.hpp").read_text()
@@ -27,8 +28,10 @@ need("copy_sampling_filters(cli_sampling, sp, cli_sampling_explicit)" in main,
      "#575: copy_sampling_filters must receive the explicit CLI mask")
 need("cli_sampling_explicit |= option->explicit_bit;" in main,
      "#575: sampling filters must mark their explicit bit when parsed")
-need(main.count("default_thinking_budget_message = thinking_budget_message;") >= 6,
-     "#575: every HTTP serve block (including NemoChonk) must propagate default_thinking_budget_message")
+need("hc.default_thinking_budget_message = d.thinking_budget_message;" in http_server and
+     "d.thinking_budget_message = thinking_budget_message;" in main and
+     main.count("make_http_cfg_for(") >= 6,
+     "#575: unified HTTP config builder must propagate default_thinking_budget_message across all serve blocks")
 
 # #536: abort/error guards invalidate live state only, never committed host checkpoints.
 need("void invalidate_live()" in lineage, "#536: LineagePrefixCache::invalidate_live missing")
