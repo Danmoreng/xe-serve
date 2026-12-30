@@ -325,7 +325,16 @@ public:
         live_valid_ = true;
     }
 
-    // Fail-closed invalidation on mid-prefill abort or error (GPU KV may be partially written).
+    // Fail-closed invalidation of the in-flight live state only. Host checkpoints are immutable snapshots of
+    // prefixes already committed; subsequent prefill only writes VRAM rows >= the matched prefix, so those rows
+    // stay valid even when the current request aborts or throws.
+    void invalidate_live() {
+        live_tokens_.clear();
+        live_has_spec_ = false;
+        live_valid_ = false;
+    }
+
+    // Full reset (eviction, layout change, or a fresh prefill from position 0 that overwrites every row).
     void invalidate_all() { clear(); }
 
     void clear() {

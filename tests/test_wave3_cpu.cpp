@@ -452,6 +452,7 @@ static int peeking_k(const float* q_chosen) {
 // policy: 0 fixed k = 7, 1 Qwen4AdaptiveK, 2 peeking control, 3 Qwen4AdaptiveK while the recorded lists are
 // dropped every 500 steps (a new depth bucket), so most choices go through the cold-list gate. Returns bigram chi2/df vs the target law
 // (sampled), or the number of tokens that differ from serial greedy (greedy).
+// 4 and 5 exercise the prefix-rank policy with warm and cold lists respectively.
 static double run_chain(const World& w, int policy, bool greedy, long N, uint64_t seed) {
     SamplingParams sp; sp.temperature = greedy ? 0.0f : 1.0f; sp.top_p = 1.0f; sp.top_k = 0; sp.seed = seed;
     Sampler s(seed);
@@ -462,6 +463,9 @@ static double run_chain(const World& w, int policy, bool greedy, long N, uint64_
     std::vector<int> ids(V); for (int i = 0; i < V; ++i) ids[i] = i;
     std::vector<double> cnt(V * V, 0.0), row_n(V, 0.0);
     std::vector<float> q((size_t)KC * V);
+    int q_ids[KC * V];
+    for (int j = 0; j < KC * V; ++j) q_ids[j] = j % V;
+    const bool ranked = policy == 4 || policy == 5;
     float conf[KC], q_chosen[KC]; int x[KC];
     long made = 0, diff = 0; int cur = 0, serial = 0;
     auto emit = [&](int t) {
@@ -477,13 +481,15 @@ static double run_chain(const World& w, int policy, bool greedy, long N, uint64_
             q_chosen[d] = greedy ? conf[d] : q[(size_t)d * V + x[d]];
             prev = x[d];
         }
-        if (policy == 3) {
+        if (policy == 3 || policy == 5) {
             if (step++ % 500 == 0) recorded = 0;
             cost.note_submit();
             cost.note_finish(recorded);
         }
-        const bool adaptive = policy == 1 || policy == 3;
-        const int k = policy == 0 ? KC : adaptive ? pol.choose(conf, KC, cost) : peeking_k(q_chosen);
+        const bool adaptive = policy == 1 || policy == 3 || ranked;
+        const xe2::Qwen4DraftRanks prefix{q_ids, q.data(), x};
+        const int k = policy == 0 ? KC : adaptive ? pol.choose(conf, KC, cost, ranked ? &prefix : nullptr)
+                                                  : peeking_k(q_chosen);
         recorded |= 1u << k;
         int n_acc = 0, repl = -1, vprev = cur; bool rej = false;
         for (int d = 0; d < k; ++d) {
@@ -494,6 +500,7 @@ static double run_chain(const World& w, int policy, bool greedy, long N, uint64_
         }
         for (int d = 0; d < n_acc && made < N; ++d) emit(x[d]);
         if (made < N) emit(rej ? repl : s.sample_one(&w.lp[vprev * V], V, sp));
+        if (ranked) pol.observe_rate(k, n_acc, cost);
         if (adaptive) pol.observe(k, n_acc);
     }
     if (greedy) return (double)diff;
@@ -509,11 +516,85 @@ static double run_chain(const World& w, int policy, bool greedy, long N, uint64_
     return chi2 / df;
 }
 
+static void test_ranked_stopping_rule() {
+    // At depth d the decision to verify draft d must be independent of that draw
+    // and all later rows. Check every boundary, including the cold list gate.
+    std::mt19937 rng(217);
+    int ids[KC * V], x[KC];
+    float q[KC * V], conf[KC];
+    for (int i = 0; i < KC * V; ++i) {
+        ids[i] = 100 + i;
+        q[i] = (float)(V - i % V) / (V * (V + 1) / 2);
+    }
+    const xe2::Qwen4DraftRanks prefix{ids, q, x};
+    Qwen4AdaptiveK pol;
+    Qwen4VerifyCost cost(1);
+    bool stopped = false, continued = false, saw_effect = false;
+    bool bounded = true, causal = true, final_independent = true;
+    for (int round = 0; round < 5000; ++round) {
+        const int cap = 1 + (int)(rng() % KC);
+        cost.note_submit();
+        cost.note_finish(round % 3 == 0 ? (1u << cap) : ~0u);
+        for (int i = 0; i < cap; ++i) {
+            conf[i] = (float)(rng() % 101) / 100;
+            x[i] = ids[i * V + rng() % V];
+        }
+        if (round % 121 == 0) conf[0] = std::numeric_limits<float>::quiet_NaN();
+        const auto before = pol;
+        const int k = pol.choose(conf, cap, cost, &prefix);
+        bounded &= 1 <= k && k <= cap;
+        if (!bounded) break;
+        stopped |= k < cap;
+        continued |= k > 1;
+        for (int d = 0; d < cap; ++d) {
+            float other[KC];
+            int alt[KC];
+            for (int j = 0; j < cap; ++j) {
+                other[j] = j <= d ? conf[j] : 1 - conf[j];
+                alt[j] = j < d ? x[j] : ids[j * V + (round % 2 ? 0 : V - 1)];
+            }
+            const xe2::Qwen4DraftRanks changed{ids, q, alt};
+            auto probe = before;
+            const int v = probe.choose(other, cap, cost, &changed);
+            causal &= (v > d) == (k > d);
+            if (d == cap - 1) final_independent &= v == k;
+            auto rank_only = before;
+            saw_effect |= rank_only.choose(conf, cap, cost, &changed) != k;
+        }
+        const int accepted = (int)(rng() % (k + 1));
+        pol.observe_rate(k, accepted, cost);
+        pol.observe(k, accepted);
+    }
+    check(bounded, "ranked K bounds");
+    check(causal, "no peeking at an undecided draw");
+    check(final_independent, "last draw never affects the decision");
+    check(stopped && continued && saw_effect, "prefix ranks affect later verification decisions");
+    x[0] = ids[3];
+    check(prefix.rank(0) == 3, "rank in an ordered row");
+    std::swap(q[0], q[3]);
+    check(prefix.rank(0) == 0, "probability rank independent of logit order");
+    q[2] = q[3];
+    check(prefix.rank(0) == 0, "ties use strictly greater probability");
+    x[0] = -1;
+    bool caught = false;
+    try { (void)prefix.rank(0); } catch (const std::logic_error&) { caught = true; }
+    check(caught, "absent proposal rejected");
+    cost.note_submit();
+    cost.note_submit();
+    cost.note_finish(~0u);
+    check(pol.choose(conf, KC, cost, &prefix) == KC, "two-slot bypass never reads ranks");
+}
+
 static void test_exactness() {
     const World w = make_world(1234);
     const long N = 2000000; // df = 240: three-sigma band for chi2/df is 1 +- 0.27
     const double fixed = run_chain(w, 0, false, N, 1), adaptive = run_chain(w, 1, false, N, 1);
     const double peek = run_chain(w, 2, false, N, 1), cold = run_chain(w, 3, false, N, 1);
+    for (int p : {4, 5}) {
+        const double ranked = run_chain(w, p, false, N, 1);
+        check(ranked < 1.27, "sampled, prefix-rank policy " + std::to_string(p) +
+                             " bigram chi2/df=" + std::to_string(ranked));
+    }
     check(fixed < 1.27, "sampled, fixed k=7: bigram chi2/df=" + std::to_string(fixed));
     check(adaptive < 1.27, "sampled, Qwen4AdaptiveK: bigram chi2/df=" + std::to_string(adaptive));
     check(cold < 1.27, "sampled, Qwen4AdaptiveK with cold lists: bigram chi2/df=" + std::to_string(cold));
@@ -525,12 +606,56 @@ static void test_exactness() {
     }
 }
 
+static void test_adaptive_k_stepper_parity() {
+    std::mt19937_64 rng(777);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    std::uniform_int_distribution<int> cap_dist(1, 15);
+    std::uniform_int_distribution<unsigned> rec_dist(0, 0xFFFFu);
+    int total_steps_full = 0;
+    int total_steps_early = 0;
+    bool exact = true;
+    for (int mode = 0; mode < 2; ++mode) {
+        Qwen4AdaptiveK p_ref, p_inc;
+        Qwen4VerifyCost c_ref(1), c_inc(1);
+        for (int t = 0; t < 5000; ++t) {
+            const int k_cap = cap_dist(rng);
+            const unsigned rec = (mode == 0) ? ~0u : (rec_dist(rng) & ~1u);
+            c_ref.note_submit(); c_ref.note_finish(rec);
+            c_inc.note_submit(); c_inc.note_finish(rec);
+            float conf[15];
+            for (int d = 0; d < k_cap; ++d) conf[d] = u(rng);
+            const int k_ref = p_ref.choose(conf, k_cap, c_ref);
+            auto st = p_inc.begin_choose(k_cap, c_inc);
+            int ran = 0;
+            for (int s = 0; s < k_cap; ++s) {
+                if (st.done_before_step(s)) break;
+                ++ran;
+                if (st.stop_after_conf(s, conf[s])) break;
+            }
+            const int k_inc = p_inc.finish_choose(st);
+            if (k_inc != k_ref) exact = false;
+            if (mode == 0) {
+                total_steps_full += k_cap;
+                total_steps_early += ran;
+            }
+            const int n_acc = std::min(k_ref, (int)(u(rng) * (k_ref + 1)));
+            p_ref.observe(k_ref, n_acc);
+            p_inc.observe(k_inc, n_acc);
+        }
+    }
+    check(exact, "AdaptiveK::Stepper matches choose() bit-for-bit across 10000 warm+cold steps");
+    check(total_steps_early < total_steps_full, "AdaptiveK::Stepper skips unused AR32 steps (" +
+          std::to_string(total_steps_early) + "/" + std::to_string(total_steps_full) + ")");
+}
+
 int main() {
     test_sample_small_logits();
     test_verify_cost();
     test_adaptive_k();
+    test_adaptive_k_stepper_parity();
     test_recorded_lists();
     test_merge_topk64();
+    test_ranked_stopping_rule();
     test_exactness();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;

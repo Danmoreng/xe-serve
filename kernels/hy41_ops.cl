@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
+// @parity-family: hy41_decode_prefill_verify
 
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
@@ -4239,6 +4240,116 @@ kernel void hy41_int4_g128_xmx_down_scatter_f32(const global ushort* h_in,
                 acc_out[(size_t)tid * (size_t)latent + (size_t)col] += aa[r] * tok_weights[r0 + r];
             }
         }
+    }
+}
+
+inline float8 hy41_unpack_bf16_8(uint4 pk) {
+    const ushort8 u = as_ushort8(pk);
+    return (float8)(
+        bf2f(u.s0), bf2f(u.s1), bf2f(u.s2), bf2f(u.s3),
+        bf2f(u.s4), bf2f(u.s5), bf2f(u.s6), bf2f(u.s7)
+    );
+}
+
+inline uint4 hy41_pack_bf16_8(float8 r) {
+    return as_uint4((ushort8)(
+        f2bf(r.s0), f2bf(r.s1), f2bf(r.s2), f2bf(r.s3),
+        f2bf(r.s4), f2bf(r.s5), f2bf(r.s6), f2bf(r.s7)
+    ));
+}
+
+inline uint hy41_quant4_pack_i8(float a, float b, float c, float d, float inv_sc) {
+    const int q0 = clamp((int)rint(a * inv_sc), -127, 127);
+    const int q1 = clamp((int)rint(b * inv_sc), -127, 127);
+    const int q2 = clamp((int)rint(c * inv_sc), -127, 127);
+    const int q3 = clamp((int)rint(d * inv_sc), -127, 127);
+    return ((uint)(uchar)(char)q0)       | (((uint)(uchar)(char)q1) << 8) |
+           (((uint)(uchar)(char)q2) << 16) | (((uint)(uchar)(char)q3) << 24);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 25. TP Prefill Per-128-Group FP16-Scale INT8 Symmetric Pack (H % 128 == 0, 64B-aligned row stride).
+//     Matches xe2::core::tp_int8_g128_fp16_row_stride(H): [H int8][n_grp half scales][pad to 64B].
+//     Grid: (total_M, 1, 1), Local: (256, 1, 1) (16 SGs x 16 lanes, 128 elems/SG, 0 B spill).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_tp_ar_pack_i8_g128_p2p(
+    const global ushort* restrict src,
+    global uchar*        restrict dst,
+    const int total_M, const int H
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= total_M) return;
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int tid   = (int)get_local_id(0);
+    const int n_grp = H >> 7;
+    const long row_stride = ((long)H + (long)n_grp * 2L + 63L) & ~63L;
+    global uchar* row_base = dst + (long)m * row_stride;
+    const global uint4* srow_v = (const global uint4*)(src + (long)m * (long)H);
+    global uint2*       qrow_v = (global uint2*)row_base;
+    global half*        sc_row = (global half*)(row_base + H);
+    local ushort slm_sc[64];
+
+    for (int g = sg; g < n_grp; g += 16) {
+        const int idx = (g << 4) + lane;
+        const float8 a = hy41_unpack_bf16_8(srow_v[idx]);
+        const float lm = fmax(fmax(fmax(fabs(a.s0), fabs(a.s1)), fmax(fabs(a.s2), fabs(a.s3))),
+                              fmax(fmax(fabs(a.s4), fabs(a.s5)), fmax(fabs(a.s6), fabs(a.s7))));
+        const float gmax = sub_group_reduce_max(lm);
+        const half  sc_h = (half)((gmax > 0.0f) ? fmin(gmax * (1.0f / 127.0f), 65504.0f) : 0.0f);
+        const float sc_f = (float)sc_h;
+        const float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        const uint p0 = hy41_quant4_pack_i8(a.s0, a.s1, a.s2, a.s3, inv_sc);
+        const uint p1 = hy41_quant4_pack_i8(a.s4, a.s5, a.s6, a.s7, inv_sc);
+        qrow_v[idx] = (uint2)(p0, p1);
+        if (lane == 0) {
+            if (g < 64) slm_sc[g] = as_ushort(sc_h);
+            else sc_row[g] = sc_h;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int sc_lim = (n_grp < 64) ? n_grp : 64;
+    if ((n_grp & 1) == 0) {
+        const int n_pairs = sc_lim >> 1;
+        if (tid < n_pairs) {
+            ((global uint*)sc_row)[tid] = (uint)slm_sc[2 * tid] | ((uint)slm_sc[2 * tid + 1] << 16);
+        }
+    } else if (tid < sc_lim) {
+        ((global ushort*)sc_row)[tid] = slm_sc[tid];
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// 26. TP Prefill Per-128-Group FP16-Scale INT8 Dequant + In-Place BF16 Add (zero barriers, 0 B spill).
+//     Grid: (total_M, 1, 1), Local: (256, 1, 1). Supports N=2..8 by invoking once per peer recv slot.
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void hy41_tp_ar_unpack_add_i8_g128(
+    global ushort*      restrict buf,
+    const global uchar* restrict my_slot,
+    const int total_M, const int H
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= total_M) return;
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int n_grp = H >> 7;
+    const long row_stride = ((long)H + (long)n_grp * 2L + 63L) & ~63L;
+    const global uchar* row_base = my_slot + (long)m * row_stride;
+    const global half*  sc_row = (const global half*)(row_base + H);
+    global uint4*       arow_v = (global uint4*)(buf + (long)m * (long)H);
+    const global uint2* qrow_v = (const global uint2*)row_base;
+
+    for (int g = sg; g < n_grp; g += 16) {
+        const int idx = (g << 4) + lane;
+        const float sc = (float)sc_row[g];
+        const char8 q  = as_char8(qrow_v[idx]);
+        const float8 a = hy41_unpack_bf16_8(arow_v[idx]);
+        const float8 o = fma(convert_float8(q), (float8)(sc), a);
+        arow_v[idx] = hy41_pack_bf16_8(o);
     }
 }
 #endif  // HY41_DECODE128_ONLY

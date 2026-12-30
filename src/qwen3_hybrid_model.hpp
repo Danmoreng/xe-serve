@@ -63,6 +63,8 @@ struct Q3PackedLinear {
     // Native EXL3 (mul1): one part per HF linear, each writing its column range of the fused output (bits == 0).
     std::vector<Q4Exl3Part> exl3_parts;
     bool is_exl3() const { return !exl3_parts.empty(); }
+    int xefitq_id = -1; // Index into Qwen3HybridEngine::XeFitqState::linears (bits == 0)
+    bool is_xefitq() const { return xefitq_id >= 0; }
 };
 
 // Quantize BF16 row-major [N, K] to INT8 VNNI [N/16, K/32, 8, 16] + F32 scales [N]
@@ -542,6 +544,10 @@ private:
     void launch_exl3_lm_head_logits(void* hidden, void* logits, int rows);
     void load_exl3_kernels(const std::string& kernel_dir);
     void load_exl3_weights(const std::string& model_dir);
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
+    void load_xefitq_weights(const std::string& model_dir);
+    void launch_xefitq_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off = 0);
     void launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M, bool prequant, bool sp,
                                   const void** deferred_rs_peer_src = nullptr);

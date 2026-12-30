@@ -15,8 +15,11 @@
 #include "nemochonk_config.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
+#include "xefitq_v4_format.hpp"
+#include "xefitq_v4_moe_slab.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -346,6 +349,103 @@ inline NcExl3TierPlan nc_exl3_plan_tiers(int stage_moe_layers, int num_experts, 
     p.host_slots = p.ram_experts + spare;
     p.host_bytes = (uint64_t)p.host_slots * (uint64_t)host_slot_bytes;
     return p;
+}
+
+// ============================================================================================================
+// XeFITQ v4.1 NemoChonk validation & MoE slab layout (pure CPU, fail-closed)
+// Invariant: codebook_id == 3 (XePAIR-v4) is permitted strictly when bpw <= 2.25 (n16 <= 36).
+// ============================================================================================================
+
+inline void nc_xefitq_validate_header(const XeFitqV4Header& hdr, const std::string& label) {
+    if (!xefitq_v4_valid_n16_v41(hdr.n16)) {
+        nc_exl3_fail("XeFITQ v4.1 '" + label + "' has unsupported n16=" + std::to_string(hdr.n16));
+    }
+    if (hdr.codebook == XeFitqV4Codebook::XePairV4 && hdr.n16 > kXeFitqV4PairMaxN16) {
+        nc_exl3_fail("XeFITQ v4.1 '" + label +
+                     "' uses codebook_id=3 (XePAIR-v4) with bpw > 2.25 (n16=" + std::to_string(hdr.n16) +
+                     " > " + std::to_string(kXeFitqV4PairMaxN16) + ")");
+    }
+}
+
+inline std::string nc_xefitq_find_header_key(const SafetensorsStore& st, const std::string& base) {
+    static constexpr const char* kSuffixes[] = {
+        ".kroq_v1.header",
+        ".kroq.header",
+        ".xefitq_v4p1.header",
+        ".xefitq_v4.header",
+        ".xefitq.header",
+    };
+    for (const char* suf : kSuffixes) {
+        const std::string key = base + suf;
+        if (st.has(key)) return key;
+    }
+    return {};
+}
+
+inline bool nc_xefitq_has_linear(const SafetensorsStore& st, const std::string& base) {
+    return !nc_xefitq_find_header_key(st, base).empty();
+}
+
+inline XeFitqV4Header nc_xefitq_read_header(const SafetensorsStore& st, const std::string& base) {
+    const std::string hk = nc_xefitq_find_header_key(st, base);
+    if (hk.empty()) nc_exl3_fail("missing XeFITQ v4.1 header for '" + base + "'");
+    const TensorView& tv = st.get(hk);
+    if (tv.nbytes != kXeFitqV4HeaderBytes) {
+        nc_exl3_fail("XeFITQ v4.1 header '" + hk + "' has " + std::to_string(tv.nbytes) +
+                     " bytes (expected " + std::to_string(kXeFitqV4HeaderBytes) + ")");
+    }
+    std::array<uint32_t, kXeFitqV4HeaderWords> raw{};
+    st.read_tensor(tv, raw.data());
+    XeFitqV4Header hdr{};
+    std::string err;
+    if (!parse_xefitq_v4_header(raw, hdr, &err)) {
+        nc_exl3_fail("invalid XeFITQ v4.1 header '" + hk + "': " + err);
+    }
+    nc_xefitq_validate_header(hdr, base);
+    return hdr;
+}
+
+struct NcXeFitqMoeLayerSlab {
+    XeFitqMoeExpertShape shape{};
+    XeFitqMoeSlabLayout layout{};
+};
+
+inline std::vector<NcXeFitqMoeLayerSlab> nc_xefitq_expert_layouts(
+    const SafetensorsStore& st, const NemoChonkConfig& c,
+    const std::vector<std::string>& hf_moe_prefixes) {
+    const uint32_t L = static_cast<uint32_t>(c.expert_latent_dim);
+    const uint32_t I = static_cast<uint32_t>(c.expert_hidden_dim);
+    std::vector<NcXeFitqMoeLayerSlab> layouts;
+    layouts.reserve(hf_moe_prefixes.size());
+    for (const std::string& p : hf_moe_prefixes) {
+        const std::string b0 = nc_exl3_expert_base(p, 0);
+        const XeFitqV4Header h1 = nc_xefitq_read_header(st, b0 + "w1");
+        const XeFitqV4Header h2 = nc_xefitq_read_header(st, b0 + "w2");
+        if (h1.k_in != L || h1.n_out != I || h2.k_in != I || h2.n_out != L) {
+            nc_exl3_fail("XeFITQ v4.1 expert '" + b0 + "' shape mismatch");
+        }
+        // Validate every routed expert header in the layer fail-closed (codebook_id=3 <= 2.25 bpw gate).
+        for (int e = 1; e < c.num_experts; ++e) {
+            const std::string be = nc_exl3_expert_base(p, e);
+            if (!nc_xefitq_has_linear(st, be + "w1")) continue;
+            (void)nc_xefitq_read_header(st, be + "w1");
+            (void)nc_xefitq_read_header(st, be + "w2");
+        }
+        XeFitqMoeExpertShape shape{};
+        shape.hidden_size = L;
+        shape.moe_inter = I;
+        shape.bpw_n16 = std::max(h1.n16, h2.n16);
+        shape.bit1_suh = !h1.suh_is_fp16();
+        shape.share_gu_suh = false;
+        shape.n_proj = 2;
+        const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
+        NcXeFitqMoeLayerSlab entry;
+        entry.shape = shape;
+        entry.layout = validate_odirect_slab(
+            shape, static_cast<uint32_t>(c.num_experts), 0, 0, zero_pad);
+        layouts.push_back(entry);
+    }
+    return layouts;
 }
 
 }  // namespace xe2

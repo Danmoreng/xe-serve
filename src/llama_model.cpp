@@ -7,6 +7,10 @@
 #include "loader_common.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
+#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_format.hpp"
+#include "xefitq_v4_loader.hpp"
+#include "xefitq_v4_zipf_lmhead.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -324,7 +328,371 @@ bool llama_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
     return it != rt.kernel_names_.end() && it->second.rfind("attn_gqa_slm_", 0) == 0;
 }
 
+uint64_t llama_fnv1a64(const void* data, size_t nbytes) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < nbytes; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct LlamaXeFitqSlot {
+    L0Runtime* l0 = nullptr;
+    XeFitqV4Linear w;
+    void* d_suh_bf16 = nullptr;
+    size_t suh_bf16_bytes = 0;
+    uint64_t suh_hash = 0;
+
+    LlamaXeFitqSlot() = default;
+    ~LlamaXeFitqSlot() noexcept { release(); }
+    LlamaXeFitqSlot(const LlamaXeFitqSlot&) = delete;
+    LlamaXeFitqSlot& operator=(const LlamaXeFitqSlot&) = delete;
+    LlamaXeFitqSlot(LlamaXeFitqSlot&& o) noexcept
+        : l0(o.l0), w(std::move(o.w)), d_suh_bf16(o.d_suh_bf16),
+          suh_bf16_bytes(o.suh_bf16_bytes), suh_hash(o.suh_hash) {
+        o.l0 = nullptr;
+        o.d_suh_bf16 = nullptr;
+        o.suh_bf16_bytes = 0;
+        o.suh_hash = 0;
+    }
+    LlamaXeFitqSlot& operator=(LlamaXeFitqSlot&& o) noexcept {
+        if (this != &o) {
+            release();
+            l0 = o.l0; w = std::move(o.w);
+            d_suh_bf16 = o.d_suh_bf16; suh_bf16_bytes = o.suh_bf16_bytes; suh_hash = o.suh_hash;
+            o.l0 = nullptr; o.d_suh_bf16 = nullptr; o.suh_bf16_bytes = 0; o.suh_hash = 0;
+        }
+        return *this;
+    }
+
+    bool valid() const noexcept { return w.valid(); }
+    size_t total_vram_bytes() const noexcept { return w.total_vram_bytes() + suh_bf16_bytes; }
+
+    void release() noexcept {
+        if (l0 && d_suh_bf16) {
+            try { l0->free_device(d_suh_bf16, suh_bf16_bytes); } catch (...) {}
+            d_suh_bf16 = nullptr;
+            suh_bf16_bytes = 0;
+        }
+        l0 = nullptr;
+        w.release();
+    }
+
+    void load(L0Runtime& rt, const SafetensorsStore& st, SafetensorsStore::H2DStream* stream,
+              const std::string& prefix, const XeFitqV4ShardSpec& shard = {},
+              XeFitqV4HMode h_in_mode = XeFitqV4HMode::H128) {
+        LlamaXeFitqSlot tmp;
+        tmp.l0 = &rt;
+        tmp.w.load(rt, st, stream, prefix, shard, h_in_mode);
+
+        const std::string hdr_key = XeFitqV4Linear::find_header_key(st, prefix);
+        const std::string stem = hdr_key.substr(0, hdr_key.size() - std::strlen(".header"));
+        const uint32_t k_pad = tmp.w.hdr.k_pad;
+        std::vector<uint16_t> suh_bf16(k_pad, 0x3F80u);
+        if (tmp.w.hdr.suh_is_fp16()) {
+            const std::string sk = st.has(stem + ".suh_f16") ? (stem + ".suh_f16") : (stem + ".suh");
+            std::vector<uint16_t> full_suh(tmp.w.slice.full_k_pad);
+            st.read_tensor(st.get(sk), full_suh.data());
+            for (uint32_t i = 0; i < k_pad; ++i) {
+                suh_bf16[i] = exl3_f32_to_bf16_rtne(xefitq_v4_fp16_to_f32(full_suh[tmp.w.slice.col_begin + i]));
+            }
+        } else {
+            const std::string sk = st.has(stem + ".suh_bit1") ? (stem + ".suh_bit1") : (stem + ".suh");
+            std::vector<uint8_t> full_suh(tmp.w.slice.full_k_pad / 8u);
+            st.read_tensor(st.get(sk), full_suh.data());
+            for (uint32_t i = 0; i < k_pad; ++i) {
+                const uint32_t g = tmp.w.slice.col_begin + i;
+                const bool neg = (((full_suh[g >> 3] >> (g & 7u)) & 1u) != 0u);
+                suh_bf16[i] = neg ? 0xBF80u : 0x3F80u;
+            }
+        }
+        tmp.suh_hash = llama_fnv1a64(suh_bf16.data(), suh_bf16.size() * sizeof(uint16_t));
+        tmp.suh_bf16_bytes = suh_bf16.size() * sizeof(uint16_t);
+        try {
+            tmp.d_suh_bf16 = rt.alloc_device(tmp.suh_bf16_bytes, 64);
+            rt.h2d(tmp.d_suh_bf16, suh_bf16.data(), tmp.suh_bf16_bytes);
+            rt.sync();
+        } catch (...) {
+            tmp.release();
+            throw;
+        }
+        *this = std::move(tmp);
+    }
+};
+
+struct LlamaXeFitqZipfRuntime {
+    L0Runtime* l0 = nullptr;
+    XeFitqZipfLmHeadGpu gpu;
+    void* d_payload_all = nullptr;
+    size_t payload_all_bytes = 0;
+    void* d_tier_bpw_n16 = nullptr;
+    size_t tier_bpw_bytes = 0;
+    void* d_tier_payload_off = nullptr;
+    size_t tier_off_bytes = 0;
+    uint32_t z_flags = 0;
+    bool loaded = false;
+
+    ~LlamaXeFitqZipfRuntime() noexcept { release(); }
+
+    void release() noexcept {
+        if (l0) {
+            auto free_b = [&](void*& p, size_t& sz) noexcept {
+                if (p) { try { l0->free_device(p, sz); } catch (...) {} p = nullptr; sz = 0; }
+            };
+            free_b(d_payload_all, payload_all_bytes);
+            free_b(d_tier_bpw_n16, tier_bpw_bytes);
+            free_b(d_tier_payload_off, tier_off_bytes);
+        }
+        gpu.release();
+        l0 = nullptr;
+        loaded = false;
+    }
+
+    static std::string find_zipf_header(const SafetensorsStore& st, const std::string& prefix) {
+        return find_kroq_zipf_header_key(st, prefix);
+    }
+
+    void load(L0Runtime& rt, const SafetensorsStore& st, const std::string& prefix,
+              int expect_vocab, int expect_hidden, std::vector<uint16_t>* out_lmhead_bf16,
+              bool upload_gpu = true) {
+        XeFitqZipfHostData zdata = load_xefitq_zipf_from_store_or_throw(st, prefix, expect_vocab, expect_hidden);
+        const XeFitqZipfHeader& zh = zdata.index.hdr;
+        const auto& idx = zdata.index;
+
+        if (out_lmhead_bf16 != nullptr) {
+            out_lmhead_bf16->assign((size_t)zh.vocab_size * zh.hidden_size, 0u);
+            std::vector<float> row_f32(zh.k_pad, 0.0f);
+            for (uint32_t tok = 0; tok < zh.vocab_size; ++tok) {
+                const uint8_t t = idx.get_row_tier(tok);
+                const size_t t_words = idx.tier_payload_bytes(t) / sizeof(uint16_t);
+                const auto t_span = std::span<const uint16_t>(zdata.payload_all.data() + zdata.tier_payload_off[t], t_words);
+                if (!idx.decode_embed_row_f32(tok, t_span, zdata.row_scale, zdata.row_offset, zdata.suh_bit1, row_f32)) {
+                    throw std::runtime_error("Llama KroQ Zipf decode_embed_row_f32 failed");
+                }
+                uint16_t* dst = out_lmhead_bf16->data() + (size_t)tok * zh.hidden_size;
+                for (uint32_t k = 0; k < zh.hidden_size; ++k) dst[k] = exl3_f32_to_bf16_rtne(row_f32[k]);
+            }
+        }
+
+        if (!upload_gpu) return;
+        if (zh.block_size != kKrz1DefaultBlockSize) {
+            throw std::runtime_error("Llama KroQ Zipf GPU gather requires block_size == 64 (got " +
+                                     std::to_string(zh.block_size) + ")");
+        }
+
+        const bool has_row_off = zh.has_row_offset() && !zdata.row_offset.empty();
+        const bool has_suh_b1 = !zdata.suh_bit1.empty();
+        const uint32_t k_zflags = build_xefitq_zipf_kernel_flags(zh, has_row_off, has_suh_b1);
+        const auto tier_bpw = zdata.index.tier_bpw_n16;
+
+        release();
+        l0 = &rt;
+        try {
+            gpu.upload_index_tables(rt, std::move(zdata.index), zdata.row_scale, zdata.row_offset, zdata.suh_bit1);
+            payload_all_bytes = zdata.payload_all.size() * sizeof(uint16_t);
+            d_payload_all = rt.alloc_device(payload_all_bytes, 64);
+            h2d_chunked(rt, d_payload_all, zdata.payload_all.data(), payload_all_bytes);
+
+            tier_bpw_bytes = tier_bpw.size() * sizeof(uint16_t);
+            d_tier_bpw_n16 = rt.alloc_device(tier_bpw_bytes, 64);
+            rt.h2d(d_tier_bpw_n16, tier_bpw.data(), tier_bpw_bytes);
+            rt.sync();
+
+            tier_off_bytes = zdata.tier_payload_off.size() * sizeof(uint64_t);
+            d_tier_payload_off = rt.alloc_device(tier_off_bytes, 64);
+            rt.h2d(d_tier_payload_off, zdata.tier_payload_off.data(), tier_off_bytes);
+            rt.sync();
+        } catch (...) {
+            release();
+            throw;
+        }
+
+        z_flags = k_zflags;
+        loaded = true;
+    }
+};
+
+struct LlamaXeFitqScratch {
+    L0Runtime* l0 = nullptr;
+    void* d_a_f16 = nullptr;
+    size_t a_f16_bytes = 0;
+    void* d_a_i8 = nullptr;
+    size_t a_i8_bytes = 0;
+    void* d_sx = nullptr;
+    size_t sx_bytes = 0;
+    void* d_strip = nullptr;
+    size_t strip_bytes = 0;
+    int max_rows = 0;
+    mutable XeFitqV4RotM1Cache rot_cache;
+
+    ~LlamaXeFitqScratch() noexcept { release(); }
+
+    void release() noexcept {
+        if (!l0) return;
+        auto free_b = [&](void*& p, size_t& sz) noexcept {
+            if (p) { try { l0->free_device(p, sz); } catch (...) {} p = nullptr; sz = 0; }
+        };
+        free_b(d_a_f16, a_f16_bytes);
+        free_b(d_a_i8, a_i8_bytes);
+        free_b(d_sx, sx_bytes);
+        free_b(d_strip, strip_bytes);
+        max_rows = 0;
+        rot_cache.clear();
+        l0 = nullptr;
+    }
+
+    void alloc(L0Runtime& rt, size_t max_m, size_t max_k) {
+        release();
+        l0 = &rt;
+        try {
+            a_f16_bytes = max_m * max_k * sizeof(uint16_t);
+            a_i8_bytes  = max_m * max_k;
+            sx_bytes    = max_m * sizeof(float);
+            strip_bytes = std::max<size_t>(16ULL << 20, 1024ULL * max_k * sizeof(uint16_t));
+            d_a_f16 = rt.alloc_device(a_f16_bytes, 64);
+            d_a_i8  = rt.alloc_device(a_i8_bytes, 64);
+            d_sx    = rt.alloc_device(sx_bytes, 64);
+            d_strip = rt.alloc_device(strip_bytes, 64);
+            max_rows = static_cast<int>(max_m);
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+};
+
+struct LlamaXeFitqLayer {
+    LlamaXeFitqSlot qkv_proj;
+    LlamaXeFitqSlot q_proj;
+    LlamaXeFitqSlot k_proj;
+    LlamaXeFitqSlot v_proj;
+    LlamaXeFitqSlot o_proj;
+    LlamaXeFitqSlot mlp_gate_up;
+    LlamaXeFitqSlot gate_proj;
+    LlamaXeFitqSlot up_proj;
+    LlamaXeFitqSlot mlp_down;
+};
+
+void launch_llama_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, const LlamaXeFitqScratch& sc,
+                                const LlamaXeFitqSlot& slot, const void* d_x_bf16, void* d_out_bf16,
+                                int M, int ldc, int col_off, Exl3PrefillDtype policy,
+                                const XeFitqV4EnvFlags& env) {
+    if (M != 1) sc.rot_cache.clear();
+    const int use_suh = (slot.d_suh_bf16 != nullptr) ? 1 : 0;
+    const XeFitqV4RowScratch row_sc{sc.d_a_f16, sc.d_a_i8, sc.d_sx, sc.d_strip, sc.strip_bytes, sc.max_rows};
+    xefitq_v4_launch_linear_rows_ext(l0, kernels, slot.w, d_x_bf16, slot.d_suh_bf16, use_suh,
+                                     d_out_bf16, M, ldc, col_off, row_sc, policy,
+                                     /*is_gemma4_12b=*/false, env);
+}
+
 } // namespace
+
+struct LlamaDenseEngine::XeFitqState {
+    XeFitqV4Kernels kernels;
+    XeFitqV4EnvFlags env;
+    Exl3PrefillDtype policy = Exl3PrefillDtype::Auto;
+    bool is_v4p1 = false;
+    LlamaXeFitqZipfRuntime zipf_embed;
+    LlamaXeFitqScratch scratch;
+    std::vector<LlamaXeFitqLayer> layers;
+
+    void launch_qkv(L0Runtime& l0, int l, const void* d_x, void* d_qkv, int M, int q_n, int kv_n) const {
+        const auto& xl = layers[static_cast<size_t>(l)];
+        const int qkv_n = q_n + 2 * kv_n;
+        if (xl.qkv_proj.valid()) {
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.qkv_proj, d_x, d_qkv, M, qkv_n, 0, policy, env);
+            return;
+        }
+        if (M == 1 && !env.no_fuse &&
+            xl.q_proj.suh_hash == xl.k_proj.suh_hash && xl.q_proj.suh_hash == xl.v_proj.suh_hash &&
+            xl.q_proj.w.h_in == xl.k_proj.w.h_in && xl.q_proj.w.h_in == xl.v_proj.w.h_in) {
+            const int k_dim = static_cast<int>(xl.q_proj.w.hdr.k_pad);
+            const int h_in_mode = (xl.q_proj.w.h_in == XeFitqV4HMode::H128) ? 2
+                                : (xl.q_proj.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+            xefitq_v4_rotate_m1_cached(l0, kernels, scratch.rot_cache, d_x, xl.q_proj.d_suh_bf16,
+                                       scratch.d_a_f16, k_dim, xl.q_proj.d_suh_bf16 ? 1 : 0, h_in_mode);
+            auto* q_dst = static_cast<uint16_t*>(d_qkv);
+            auto* k_dst = q_dst + q_n;
+            auto* v_dst = k_dst + kv_n;
+            xefitq_v4_launch_triple_qkv(l0, kernels, xl.q_proj.w, xl.k_proj.w, xl.v_proj.w,
+                                        scratch.d_a_f16, nullptr, q_dst, k_dst, v_dst,
+                                        /*apply_in_h16=*/0, /*apply_out_h16=*/1, env);
+            return;
+        }
+        if (M == 1) {
+            auto* q_dst = static_cast<uint16_t*>(d_qkv);
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.q_proj, d_x, q_dst, 1, q_n, 0, policy, env);
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.k_proj, d_x, q_dst + q_n, 1, kv_n, 0, policy, env);
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.v_proj, d_x, q_dst + q_n + kv_n, 1, kv_n, 0, policy, env);
+        } else {
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.q_proj, d_x, d_qkv, M, qkv_n, 0, policy, env);
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.k_proj, d_x, d_qkv, M, qkv_n, q_n, policy, env);
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.v_proj, d_x, d_qkv, M, qkv_n, q_n + kv_n, policy, env);
+        }
+    }
+
+    void launch_o(L0Runtime& l0, int l, const void* d_x, void* d_out, int M, int H) const {
+        const auto& xl = layers[static_cast<size_t>(l)];
+        launch_llama_xefitq_linear(l0, kernels, scratch, xl.o_proj, d_x, d_out, M, H, 0, policy, env);
+    }
+
+    // Returns true when fused pair_dec_gateup_silu already wrote activated d_act_out (skip k_silu_mul_).
+    bool launch_mlp_gateup_maybe_silu(L0Runtime& l0, int l, const void* d_x,
+                                      void* d_gu_out, void* d_act_out, int M, int I) const {
+        const auto& xl = layers[static_cast<size_t>(l)];
+        if (xl.mlp_gate_up.valid()) {
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.mlp_gate_up, d_x, d_gu_out, M, 2 * I, 0, policy, env);
+            return false;
+        }
+        if (M == 1 && xefitq_v4_can_pair_gateup_silu(xl.gate_proj.w, xl.up_proj.w, /*has_down_lora=*/false, env) &&
+            xl.gate_proj.suh_hash == xl.up_proj.suh_hash &&
+            !xl.gate_proj.w.hdr.use_h128_out() && !xl.up_proj.w.hdr.use_h128_out() &&
+            xl.gate_proj.w.h_in == xl.up_proj.w.h_in) {
+            const int k_dim = static_cast<int>(xl.gate_proj.w.hdr.k_pad);
+            const int h_in_mode = (xl.gate_proj.w.h_in == XeFitqV4HMode::H128) ? 2
+                                : (xl.gate_proj.w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+            xefitq_v4_rotate_m1_cached(l0, kernels, scratch.rot_cache, d_x, xl.gate_proj.d_suh_bf16,
+                                       scratch.d_a_f16, k_dim, xl.gate_proj.d_suh_bf16 ? 1 : 0, h_in_mode);
+            xefitq_v4_launch_pair_gateup_silu(l0, kernels, xl.gate_proj.w, xl.up_proj.w,
+                                              scratch.d_a_f16, nullptr, d_act_out,
+                                              /*apply_in_h16=*/0, /*apply_out_h16=*/1);
+            return true;
+        }
+        if (M == 1) {
+            auto* gu_dst = static_cast<uint16_t*>(d_gu_out);
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.gate_proj, d_x, gu_dst, 1, I, 0, policy, env);
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.up_proj, d_x, gu_dst + I, 1, I, 0, policy, env);
+        } else {
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.gate_proj, d_x, d_gu_out, M, 2 * I, 0, policy, env);
+            launch_llama_xefitq_linear(l0, kernels, scratch, xl.up_proj, d_x, d_gu_out, M, 2 * I, I, policy, env);
+        }
+        return false;
+    }
+
+    void launch_down(L0Runtime& l0, int l, const void* d_x, void* d_out, int M, int H) const {
+        const auto& xl = layers[static_cast<size_t>(l)];
+        launch_llama_xefitq_linear(l0, kernels, scratch, xl.mlp_down, d_x, d_out, M, H, 0, policy, env);
+    }
+
+    size_t qkv_bytes(int l) const noexcept {
+        const auto& xl = layers[static_cast<size_t>(l)];
+        return xl.qkv_proj.valid()
+            ? xl.qkv_proj.total_vram_bytes()
+            : (xl.q_proj.total_vram_bytes() + xl.k_proj.total_vram_bytes() + xl.v_proj.total_vram_bytes());
+    }
+    size_t o_bytes(int l) const noexcept { return layers[static_cast<size_t>(l)].o_proj.total_vram_bytes(); }
+    size_t mlp_gu_bytes(int l) const noexcept {
+        const auto& xl = layers[static_cast<size_t>(l)];
+        return xl.mlp_gate_up.valid()
+            ? xl.mlp_gate_up.total_vram_bytes()
+            : (xl.gate_proj.total_vram_bytes() + xl.up_proj.total_vram_bytes());
+    }
+    size_t mlp_down_bytes(int l) const noexcept { return layers[static_cast<size_t>(l)].mlp_down.total_vram_bytes(); }
+};
+
+LlamaDenseEngine::~LlamaDenseEngine() = default;
 
 LlamaDenseEngine::LlamaDenseEngine(L0Runtime& l0, const std::string& kernel_dir,
                                    const std::string& model_dir, int max_seq,
@@ -345,14 +713,20 @@ LlamaDenseEngine::LlamaDenseEngine(L0Runtime& l0, const std::string& kernel_dir,
     record_m1_graphs();
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    const std::string exl3_tag = cfg_.is_exl3
-        ? (std::string(", prefill=") + exl3_prefill_dtype_name(cfg_.exl3_prefill_dtype) +
-           ", l2strip=" + (exl3_dp_enabled_ ? (exl3_dp_int8_ ? "int8" : "fp16") : "off"))
-        : std::string();
+    const char* fmt_tag = xefitq_
+        ? (xefitq_->is_v4p1 ? "KroQ" : "KroQ-v4.0")
+        : (cfg_.is_exl3 ? "EXL3-mul1" : "XeBit4");
+    const std::string detail_tag = xefitq_
+        ? (std::string(", prefill=") + exl3_prefill_dtype_name(xefitq_->policy) +
+           (xefitq_->zipf_embed.loaded ? (std::string(", zipf=") + xefitq_->zipf_embed.gpu.index.hdr.magic_name()) : ""))
+        : (cfg_.is_exl3
+            ? (std::string(", prefill=") + exl3_prefill_dtype_name(cfg_.exl3_prefill_dtype) +
+               ", l2strip=" + (exl3_dp_enabled_ ? (exl3_dp_int8_ ? "int8" : "fp16") : "off"))
+            : std::string());
     std::printf("[llama:%s] Loaded %d layers (%s%s, H=%d, I=%d, Hq=%d, Hkv=%d, D=%d, V=%d, max_seq=%d, slots=%d, kv=%s) in %.1f ms | GPU alloc: %.2f GiB\n",
                 cfg_.model_type.c_str(), cfg_.num_layers,
-                cfg_.is_exl3 ? "EXL3-mul1" : "XeBit4",
-                exl3_tag.c_str(),
+                fmt_tag,
+                detail_tag.c_str(),
                 cfg_.hidden_size, cfg_.intermediate_size,
                 cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.vocab_size,
                 max_seq_, num_slots_, kv_int8_ ? "int8" : "bf16", ms,
@@ -638,6 +1012,112 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
     const size_t V = (size_t)cfg_.vocab_size;
     const int qkv_n = (cfg_.num_heads + 2 * cfg_.num_kv_heads) * cfg_.head_dim;
     const int o_k   = cfg_.num_heads * cfg_.head_dim;
+
+    if (!cfg_.is_exl3) {
+        SafetensorsStore st_probe;
+        st_probe.open_dir(model_dir);
+        const auto xefitq_fmt = detect_xefitq_format_or_throw(st_probe);
+        if (xefitq_fmt.tag == QuantFormatTag::XeFitqV4 ||
+            xefitq_fmt.tag == QuantFormatTag::XeFitqV4p1) {
+            auto xs = std::make_unique<XeFitqState>();
+            xs->is_v4p1 = (xefitq_fmt.tag == QuantFormatTag::XeFitqV4p1);
+            xs->env = read_xefitq_v4_env_flags();
+            if (const char* pre_env = env_str("XE_PREFILL_PRECISION")) {
+                xs->policy = prefill_precision_to_exl3_dtype(parse_prefill_precision(pre_env));
+            } else {
+                xs->policy = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
+            }
+            if (!xs->kernels.try_load(l0_, kernel_dir)) {
+                xs->kernels.require_loaded("LlamaDenseEngine(XeFITQ)");
+            }
+
+            if ((cfg_.hidden_size & 15) != 0 || (cfg_.intermediate_size & 15) != 0 ||
+                (o_k & 15) != 0 || (qkv_n & 15) != 0) {
+                throw std::runtime_error("Fail-closed: XeFITQ LlamaDenseEngine requires H, I, Hq*D, Hkv*D multiples of 16");
+            }
+
+            const std::string zipf_emb = LlamaXeFitqZipfRuntime::find_zipf_header(st_probe, "model.embed_tokens");
+            std::vector<uint16_t> zipf_lmhead_bf16;
+            const bool need_tied_zipf_lmhead = !zipf_emb.empty() && cfg_.tie_word_embeddings &&
+                                               !st_probe.has("lm_head.weight") &&
+                                               LlamaXeFitqZipfRuntime::find_zipf_header(st_probe, "lm_head").empty();
+            if (!zipf_emb.empty()) {
+                xs->zipf_embed.load(l0_, st_probe, "model.embed_tokens",
+                                    cfg_.vocab_size, cfg_.hidden_size,
+                                    need_tied_zipf_lmhead ? &zipf_lmhead_bf16 : nullptr,
+                                    /*upload_gpu=*/true);
+            } else {
+                embed_tokens_ = upload_bf16_or_f16(l0_, st_probe, "model.embed_tokens.weight", V * H);
+            }
+
+            const std::string zipf_lm = LlamaXeFitqZipfRuntime::find_zipf_header(st_probe, "lm_head");
+            if (!zipf_lm.empty()) {
+                std::vector<uint16_t> untied_bf16;
+                LlamaXeFitqZipfRuntime tmp_lm;
+                tmp_lm.load(l0_, st_probe, "lm_head", cfg_.vocab_size, cfg_.hidden_size,
+                            &untied_bf16, /*upload_gpu=*/false);
+                lm_head_ = l0_.alloc_device(V * H * sizeof(uint16_t), 64);
+                h2d_chunked(l0_, lm_head_, untied_bf16.data(), V * H * sizeof(uint16_t));
+            } else if (need_tied_zipf_lmhead) {
+                lm_head_ = l0_.alloc_device(V * H * sizeof(uint16_t), 64);
+                h2d_chunked(l0_, lm_head_, zipf_lmhead_bf16.data(), V * H * sizeof(uint16_t));
+            } else if (cfg_.tie_word_embeddings && embed_tokens_ != nullptr) {
+                lm_head_ = embed_tokens_;
+            } else {
+                lm_head_ = upload_bf16_or_f16(l0_, st_probe, "lm_head.weight", V * H);
+            }
+
+            final_norm_ = upload_bf16_or_f16(l0_, st_probe, "model.norm.weight", H);
+            cfg_.has_qk_norm = st_probe.has("model.layers.0.self_attn.q_norm.weight") &&
+                               st_probe.has("model.layers.0.self_attn.k_norm.weight");
+
+            layers_.resize(cfg_.num_layers);
+            xs->layers.resize(static_cast<size_t>(cfg_.num_layers));
+            SafetensorsStore::H2DStream h2d_stream(l0_);
+
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                auto& lw = layers_[l];
+                auto& xl = xs->layers[static_cast<size_t>(l)];
+                const std::string lp = "model.layers." + std::to_string(l);
+                for (const char* bname : {
+                        ".self_attn.q_proj.bias", ".self_attn.k_proj.bias", ".self_attn.v_proj.bias",
+                        ".self_attn.o_proj.bias", ".mlp.gate_proj.bias", ".mlp.up_proj.bias", ".mlp.down_proj.bias"}) {
+                    if (st_probe.has(lp + bname)) {
+                        throw std::runtime_error("Unsupported linear bias tensor in LlamaDenseEngine (fail-closed): " + lp + bname);
+                    }
+                }
+                lw.input_layernorm          = upload_bf16_or_f16(l0_, st_probe, lp + ".input_layernorm.weight", H);
+                lw.post_attention_layernorm = upload_bf16_or_f16(l0_, st_probe, lp + ".post_attention_layernorm.weight", H);
+                if (cfg_.has_qk_norm) {
+                    lw.q_norm = upload_bf16_or_f16(l0_, st_probe, lp + ".self_attn.q_norm.weight", (size_t)cfg_.head_dim);
+                    lw.k_norm = upload_bf16_or_f16(l0_, st_probe, lp + ".self_attn.k_norm.weight", (size_t)cfg_.head_dim);
+                }
+
+                if (XeFitqV4Linear::has_layer(st_probe, lp + ".self_attn.qkv_proj")) {
+                    xl.qkv_proj.load(l0_, st_probe, &h2d_stream, lp + ".self_attn.qkv_proj");
+                } else {
+                    xl.q_proj.load(l0_, st_probe, &h2d_stream, lp + ".self_attn.q_proj");
+                    xl.k_proj.load(l0_, st_probe, &h2d_stream, lp + ".self_attn.k_proj");
+                    xl.v_proj.load(l0_, st_probe, &h2d_stream, lp + ".self_attn.v_proj");
+                }
+                xl.o_proj.load(l0_, st_probe, &h2d_stream, lp + ".self_attn.o_proj");
+
+                if (XeFitqV4Linear::has_layer(st_probe, lp + ".mlp.gate_up_proj")) {
+                    xl.mlp_gate_up.load(l0_, st_probe, &h2d_stream, lp + ".mlp.gate_up_proj");
+                } else {
+                    xl.gate_proj.load(l0_, st_probe, &h2d_stream, lp + ".mlp.gate_proj");
+                    xl.up_proj.load(l0_, st_probe, &h2d_stream, lp + ".mlp.up_proj");
+                }
+                xl.mlp_down.load(l0_, st_probe, &h2d_stream, lp + ".mlp.down_proj");
+            }
+
+            xefitq_ = std::move(xs);
+            l0_.sync();
+            st_probe.close_all();
+            return;
+        }
+        st_probe.close_all();
+    }
 
     if (cfg_.is_exl3) {
         cfg_.exl3_prefill_dtype = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
@@ -963,6 +1443,9 @@ void LlamaDenseEngine::alloc_scratch_and_kv() {
             exl3_dp_scratch_ = Exl3DpScratch{d_exl3_strip_, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
         }
     }
+    if (xefitq_) {
+        xefitq_->scratch.alloc(l0_, M, max_k);
+    }
 
     h_tok_ids_   = static_cast<int*>(l0_.alloc_host(M * 256 * sizeof(int), 64));
     h_positions_ = static_cast<int*>(l0_.alloc_host(M * 256 * sizeof(int), 64));
@@ -1227,8 +1710,20 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
     const float attn_scale = 1.0f / std::sqrt((float)D);
     const float emb_scale = 1.0f;
 
-    l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
+    if (xefitq_ && xefitq_->zipf_embed.loaded) {
+        const auto& zr = xefitq_->zipf_embed;
+        xefitq_v4_launch_zipf_embed(
+            l0_, xefitq_->kernels, d_tok_ids_, zr.gpu.d_row_tier, zr.gpu.d_block_prefix,
+            zr.d_tier_bpw_n16, zr.d_tier_payload_off, zr.d_payload_all,
+            zr.gpu.d_row_scale, zr.gpu.d_row_offset, zr.gpu.d_suh_bit1, d_hidden_,
+            M, static_cast<int>(zr.gpu.index.hdr.vocab_size),
+            static_cast<int>(zr.gpu.index.hdr.hidden_size),
+            static_cast<int>(zr.gpu.index.hdr.k_pad),
+            static_cast<int>(zr.gpu.index.hdr.num_tiers), zr.z_flags);
+    } else {
+        l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
+    }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
@@ -1245,7 +1740,12 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
                        d_hidden_, d_mlp_out_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
         }
 
-        project("qkv_proj", lw.qkv_proj, [&] { launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M); });
+        if (xefitq_) {
+            l0_.ts_project(M, l, "qkv_proj", [&] { return xefitq_->qkv_bytes(l); },
+                           [&] { xefitq_->launch_qkv(l0_, l, d_norm_, d_qkv_, M, Hq * D, Hkv * D); });
+        } else {
+            project("qkv_proj", lw.qkv_proj, [&] { launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M); });
+        }
 
         void* qn = cfg_.has_qk_norm ? lw.q_norm : d_dummy_;
         void* kn = cfg_.has_qk_norm ? lw.k_norm : d_dummy_;
@@ -1307,15 +1807,33 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
             }
         }
 
-        project("o_proj", lw.o_proj, [&] { launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, M); });
+        if (xefitq_) {
+            l0_.ts_project(M, l, "o_proj", [&] { return xefitq_->o_bytes(l); },
+                           [&] { xefitq_->launch_o(l0_, l, d_attn_out_, d_o_out_, M, H); });
+        } else {
+            project("o_proj", lw.o_proj, [&] { launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, M); });
+        }
 
         l0_.launch(k_add_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_hidden_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
 
-        project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M); });
-        l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
-                   d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
-        project("mlp_down", lw.mlp_down, [&] { launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M); });
+        if (xefitq_) {
+            bool fused_silu = false;
+            l0_.ts_project(M, l, "mlp_gate_up", [&] { return xefitq_->mlp_gu_bytes(l); }, [&] {
+                fused_silu = xefitq_->launch_mlp_gateup_maybe_silu(l0_, l, d_norm_, d_mlp_gu_, d_mlp_act_, M, cfg_.intermediate_size);
+            });
+            if (!fused_silu) {
+                l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
+                           d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
+            }
+            l0_.ts_project(M, l, "mlp_down", [&] { return xefitq_->mlp_down_bytes(l); },
+                           [&] { xefitq_->launch_down(l0_, l, d_mlp_act_, d_mlp_out_, M, H); });
+        } else {
+            project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M); });
+            l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
+                       d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
+            project("mlp_down", lw.mlp_down, [&] { launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M); });
+        }
     }
 
     if (!compute_lm_head) {
@@ -1385,8 +1903,20 @@ void LlamaDenseEngine::enqueue_slots(int C, int num_splits, int out_mode, float 
                            ? std::min(max_splits_, num_splits * 4)
                            : num_splits;
 
-    l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)C, 1, 256, 1, 1,
-               embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
+    if (xefitq_ && xefitq_->zipf_embed.loaded) {
+        const auto& zr = xefitq_->zipf_embed;
+        xefitq_v4_launch_zipf_embed(
+            l0_, xefitq_->kernels, d_tok_ids_, zr.gpu.d_row_tier, zr.gpu.d_block_prefix,
+            zr.d_tier_bpw_n16, zr.d_tier_payload_off, zr.d_payload_all,
+            zr.gpu.d_row_scale, zr.gpu.d_row_offset, zr.gpu.d_suh_bit1, d_hidden_,
+            C, static_cast<int>(zr.gpu.index.hdr.vocab_size),
+            static_cast<int>(zr.gpu.index.hdr.hidden_size),
+            static_cast<int>(zr.gpu.index.hdr.k_pad),
+            static_cast<int>(zr.gpu.index.hdr.num_tiers), zr.z_flags);
+    } else {
+        l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)C, 1, 256, 1, 1,
+                   embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
+    }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
@@ -1398,7 +1928,11 @@ void LlamaDenseEngine::enqueue_slots(int C, int num_splits, int out_mode, float 
                        d_hidden_, d_mlp_out_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
         }
 
-        launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, C, /*exact_dec=*/true);
+        if (xefitq_) {
+            xefitq_->launch_qkv(l0_, l, d_norm_, d_qkv_, C, Hq * D, Hkv * D);
+        } else {
+            launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, C, /*exact_dec=*/true);
+        }
 
         void* qn = cfg_.has_qk_norm ? lw.q_norm : d_dummy_;
         void* kn = cfg_.has_qk_norm ? lw.k_norm : d_dummy_;
@@ -1433,15 +1967,29 @@ void LlamaDenseEngine::enqueue_slots(int C, int num_splits, int out_mode, float 
                        d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, ns_dec);
         }
 
-        launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, C, /*exact_dec=*/true);
+        if (xefitq_) {
+            xefitq_->launch_o(l0_, l, d_attn_out_, d_o_out_, C, H);
+        } else {
+            launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, C, /*exact_dec=*/true);
+        }
 
         l0_.launch(k_add_rmsnorm_, (uint32_t)C, 1, 1, 256, 1, 1,
                    d_hidden_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
 
-        launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, C, /*exact_dec=*/true);
-        l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 2047) / 2048), (uint32_t)C, 1, 256, 1, 1,
-                   d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
-        launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, C, /*exact_dec=*/true);
+        if (xefitq_) {
+            const bool fused_silu = xefitq_->launch_mlp_gateup_maybe_silu(
+                l0_, l, d_norm_, d_mlp_gu_, d_mlp_act_, C, cfg_.intermediate_size);
+            if (!fused_silu) {
+                l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 2047) / 2048), (uint32_t)C, 1, 256, 1, 1,
+                           d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
+            }
+            xefitq_->launch_down(l0_, l, d_mlp_act_, d_mlp_out_, C, H);
+        } else {
+            launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, C, /*exact_dec=*/true);
+            l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 2047) / 2048), (uint32_t)C, 1, 256, 1, 1,
+                       d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
+            launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, C, /*exact_dec=*/true);
+        }
     }
 
     l0_.launch(k_add_rmsnorm_, (uint32_t)C, 1, 1, 256, 1, 1,

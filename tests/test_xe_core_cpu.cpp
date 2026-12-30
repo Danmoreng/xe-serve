@@ -16,8 +16,12 @@
 #include "xe_core/linear_desc.hpp"
 #include "xe_core/manifest_v2.hpp"
 #include "xe_core/paged_kv_table.hpp"
+#include "xe_core/sam_tree_drafter.hpp"
+#include "xe_core/spec_cost_model.hpp"
 #include "xe_core/step_graph_cache.hpp"
 #include "xe_core/step_graph_key.hpp"
+#include "xe_core/tp_prefill_overlap.hpp"
+#include "xe_core/tree_verify_driver.hpp"
 #include "xe_core/vmem_pool.hpp"
 
 #if __has_include(<level_zero/ze_api.h>)
@@ -26,6 +30,8 @@
 #endif
 
 #include <cstdio>
+#include <map>
+#include <queue>
 #include <random>
 #include <set>
 #include <type_traits>
@@ -110,6 +116,18 @@ static_assert(std::is_polymorphic_v<IDraftPipeline>, "IDraftPipeline is the one 
 static_assert(XeGraphKeyContract<XeStepGraphKey>);
 static_assert(!std::is_polymorphic_v<GpuEventRing<2>>);
 static_assert(!std::is_polymorphic_v<HostStagingRing<XeSamplerParamsDev, 2>>);
+static_assert(!std::is_polymorphic_v<TpPrefillScheduler>);
+static_assert(!std::is_polymorphic_v<TpInt8P2pLayout>);
+static_assert(!std::is_polymorphic_v<TpInt8P2pLayoutN>);
+static_assert(std::is_trivially_copyable_v<TpEvent>);
+static_assert(std::is_trivially_copyable_v<TpSliceRec>);
+static_assert(!std::is_polymorphic_v<SAMTreeDrafter>);
+static_assert(!std::is_polymorphic_v<SpecCostModel>);
+static_assert(!std::is_polymorphic_v<TreeVerifyDriver>);
+static_assert(!std::is_polymorphic_v<TreePenaltyState>);
+static_assert(std::is_trivially_copyable_v<XeTreePlan>);
+static_assert(std::is_trivially_copyable_v<KvRemapPlan>);
+static_assert(std::is_trivially_copyable_v<TreeVerifyResult>);
 static_assert(XeRuntimeLike<FakeRuntime>);
 static_assert(XeSeqRuntimeLike<FakeRuntime>);
 #ifdef XE_CORE_TEST_HAS_L0
@@ -118,6 +136,8 @@ static_assert(XeCopyRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeCopyR
 static_assert(XeEventHostRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeEventHostRuntimeLike");
 static_assert(XeEventGpuRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeEventGpuRuntimeLike");
 static_assert(XeSeqRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeSeqRuntimeLike");
+static_assert(XeTpBcsRuntimeLike<xe2::L0Runtime>, "L0Runtime must satisfy XeTpBcsRuntimeLike");
+static_assert(!std::is_polymorphic_v<TpBcsSliceOverlap<xe2::L0Runtime>>);
 static_assert(std::is_same_v<XeGraphHandle, ze_command_list_handle_t>);
 static_assert(std::is_same_v<XeListHandle, ze_command_list_handle_t>);
 static_assert(std::is_same_v<XeKernelHandle, ze_kernel_handle_t>);
@@ -609,6 +629,387 @@ void test_coupled_gumbel() {
     distinct_picks = static_cast<int>(seen.size());
     check(distinct_picks >= 2, "gumbel: draws vary across positions");
 }
+
+// ---------------------------------------------------------------- TP Prefill Overlap (N = 2..8)
+struct FakeBcsRuntime {
+    struct CopyCall {
+        void* dst = nullptr;
+        const void* src = nullptr;
+        size_t bytes = 0;
+        XeEventHandle ev_done = nullptr;
+    };
+    std::array<int, 32> ev_storage{};
+    int ccs_signals = 0;
+    int ccs_waits = 0;
+    int ccs_resets = 0;
+    int bcs_waits = 0;
+    int bcs_resets = 0;
+    int barriers = 0;
+    std::vector<CopyCall> copies;
+
+    bool has_copy_engine() const noexcept { return true; }
+    XeEventHandle copy_event(uint32_t idx) noexcept {
+        return reinterpret_cast<XeEventHandle>(&ev_storage[idx % ev_storage.size()]);
+    }
+    void ccs_barrier_signal(XeEventHandle) { ++ccs_signals; }
+    void ccs_wait(XeEventHandle) { ++ccs_waits; }
+    void ccs_wait_many(const XeEventHandle*, uint32_t cnt) { ccs_waits += static_cast<int>(cnt); }
+    void ccs_reset_event(XeEventHandle) { ++ccs_resets; }
+    void bcs_wait(XeEventHandle) { ++bcs_waits; }
+    void bcs_reset_event(XeEventHandle) { ++bcs_resets; }
+    void copy_bcs(void* dst, const void* src, size_t bytes, XeEventHandle ev_done, uint32_t, XeEventHandle*) {
+        copies.push_back({dst, src, bytes, ev_done});
+    }
+    void barrier() { ++barriers; }
+};
+static_assert(XeTpBcsRuntimeLike<FakeBcsRuntime>);
+
+void test_tp_prefill_overlap_schedule() {
+    // 1. Peer ring bijectivity & row/event math for N = 2, 3, 4, 8.
+    const int ns[] = {2, 3, 4, 8};
+    for (int n : ns) {
+        check(tp_pipe_half_events_n(n) == 4 * n - 2 && tp_pipe_events_n(n) == 2 * (4 * n - 2),
+              "tp_pipe: event count formula");
+        const int M = 256 * n;
+        std::set<int> rows;
+        for (int r = 0; r < n; ++r) {
+            std::set<int> peers;
+            for (int d = 0; d < n - 1; ++d) {
+                const int p = tp_pipe_peer_at(r, n, d);
+                check(p >= 0 && p < n && p != r, "tp_pipe: peer in range and != rank");
+                check(tp_pipe_peer_idx(r, p, n) == d, "tp_pipe: peer_idx inverse of peer_at");
+                peers.insert(p);
+            }
+            check(static_cast<int>(peers.size()) == n - 1, "tp_pipe: peer ring covers all N-1 peers");
+            for (int h = 0; h < 2; ++h) {
+                const int row = tp_pipe_row_n(M, n, r, h);
+                check(row >= 0 && row < M, "tp_pipe: row_n in [0, M)");
+                rows.insert(row);
+            }
+        }
+        check(static_cast<int>(rows.size()) == 2 * n, "tp_pipe: 2*N distinct half-rank rows");
+    }
+    check(tp_pipe_events_n(2) == kTpPipeEvents2, "tp_pipe: N=2 event count matches kTpPipeEvents2");
+    for (int r = 0; r < 2; ++r) {
+        for (int h = 0; h < 2; ++h) {
+            check(tp_pipe_row_n(128, 2, r, h) == tp_pipe_row(128, r, h),
+                  "tp_pipe: row_n(N=2) matches tp_pipe_row");
+        }
+    }
+
+    // 2. N=2 exact schedule parity between tp_pipe_phase and tp_pipe_phase_n.
+    for (bool direct : {true, false}) {
+        for (bool serial : {true, false}) {
+            for (bool flush : {false, true}) {
+                for (bool split : {true, false}) {
+                    struct Rec {
+                        TpPipeOp op;
+                        int tile;
+                        TpEvent sig;
+                        std::vector<TpEvent> waits;
+                    };
+                    std::vector<Rec> a, b;
+                    tp_pipe_phase(1, 2, 1, direct, serial, flush,
+                                  [&](TpPipeOp op, int tile, TpEvent sig, TpEvent w0, TpEvent w1) {
+                                      std::vector<TpEvent> ws;
+                                      if (w0.valid()) ws.push_back(w0);
+                                      if (w1.valid()) ws.push_back(w1);
+                                      a.push_back({op, tile, sig, std::move(ws)});
+                                  },
+                                  split);
+                    tp_pipe_phase_n(1, 2, 2, 1, direct, serial, flush, split,
+                                    [&](TpPipeOp op, int tile, int, TpEvent sig, const TpEvent* ws, int nw) {
+                                        std::vector<TpEvent> v;
+                                        for (int i = 0; i < nw; ++i) {
+                                            if (ws[i].valid()) v.push_back(ws[i]);
+                                        }
+                                        b.push_back({op, tile, sig, std::move(v)});
+                                    });
+                    bool same = (a.size() == b.size());
+                    for (size_t i = 0; same && i < a.size(); ++i) {
+                        if (a[i].op != b[i].op || a[i].tile != b[i].tile || a[i].sig != b[i].sig) same = false;
+                        // In staged (!direct) Wait joins, tp_pipe_phase_n waits on local Send + local Pull
+                        // (transitive closure without cross-rank Pull reads), while legacy N=2 waits on
+                        // local Pull + peer Pull. All other ops and all direct-P2P waits match identically.
+                        if (direct || a[i].op != TpPipeOp::Wait) {
+                            auto sort_ev = [](std::vector<TpEvent> v) {
+                                std::sort(v.begin(), v.end(), [](TpEvent x, TpEvent y) {
+                                    return (x.rank != y.rank) ? (x.rank < y.rank) : (x.slot < y.slot);
+                                });
+                                return v;
+                            };
+                            if (sort_ev(a[i].waits) != sort_ev(b[i].waits)) same = false;
+                        } else if (b[i].waits.size() != 2) {
+                            same = false;
+                        }
+                    }
+                    check(same, "tp_pipe: N=2 tp_pipe_phase_n matches tp_pipe_phase");
+                }
+            }
+        }
+    }
+
+    // 3. Multi-phase DAG acyclicity, event uniqueness, and zero dangling waits for N = 2, 3, 4, 8.
+    auto ev_key = [](TpEvent e) -> int64_t {
+        return (static_cast<int64_t>(e.rank) << 32) | static_cast<uint32_t>(e.slot);
+    };
+    auto verify_dag = [&](int n, bool direct, bool serial, bool split, bool sp_moe) {
+        // 4 phases: normal(0), normal(1), flush(2), normal(3 after flush).
+        const int num_phases = 4;
+        const int max_slot = num_phases * tp_pipe_events_n(n);
+        const int half_evs = tp_pipe_half_events_n(n);
+
+        struct Node {
+            int rank = 0;
+            bool is_bcs = false;
+            std::vector<TpEvent> waits;
+        };
+        std::vector<Node> nodes;
+        std::map<int64_t, int> producer;
+        bool unique_ok = true;
+        bool peer_ok = true;
+        bool bounds_ok = true;
+
+        auto add_node = [&](int r, bool is_bcs, int tile, int peer, bool is_unsplit_block,
+                            bool allow_broadcast_peer, bool expect_peer, TpEvent sig,
+                            const TpEvent* ws, int nw) {
+            if (expect_peer) {
+                if (peer == -1) {
+                    if (!allow_broadcast_peer) peer_ok = false;
+                } else if (peer < 0 || peer >= n || peer == r) {
+                    peer_ok = false;
+                }
+            } else if (peer != -1) {
+                peer_ok = false;
+            }
+            const int id = static_cast<int>(nodes.size());
+            Node nd;
+            nd.rank = r;
+            nd.is_bcs = is_bcs;
+            for (int i = 0; i < nw; ++i) {
+                if (ws[i].valid()) nd.waits.push_back(ws[i]);
+            }
+            nodes.push_back(std::move(nd));
+            if (sig.valid()) {
+                if (sig.rank != r || sig.slot < 0 || sig.slot >= max_slot) bounds_ok = false;
+                const int64_t k = ev_key(sig);
+                if (!producer.emplace(k, id).second) unique_ok = false;
+                if (is_unsplit_block && tile == -1) {
+                    // Engine signals half-1 block completion at sig.slot + half_evs.
+                    TpEvent sig1{sig.rank, sig.slot + half_evs};
+                    if (sig1.slot >= max_slot) bounds_ok = false;
+                    if (!producer.emplace(ev_key(sig1), id).second) unique_ok = false;
+                }
+            }
+        };
+
+        for (int r = 0; r < n; ++r) {
+            TpPrefillScheduler sched(r, n, direct, serial);
+            for (int ph = 0; ph < num_phases; ++ph) {
+                const bool fl = (ph == 2);
+                if (!sp_moe) {
+                    sched.step(fl, split, [&](TpPipeOp op, int tile, int peer, TpEvent sig,
+                                              const TpEvent* ws, int nw) {
+                        const bool is_bcs = (op == TpPipeOp::SendAG || op == TpPipeOp::PullAG ||
+                                             op == TpPipeOp::SendRS || op == TpPipeOp::PullRS);
+                        const bool expect_peer = is_bcs;
+                        const bool allow_bcast = (!direct && op == TpPipeOp::SendAG);
+                        add_node(r, is_bcs, tile, peer, op == TpPipeOp::Block && !split,
+                                 allow_bcast, expect_peer, sig, ws, nw);
+                    });
+                } else {
+                    sched.step_sp_moe(fl, split, [&](TpSpMoePipeOp op, int tile, int peer, TpEvent sig,
+                                                     const TpEvent* ws, int nw) {
+                        const bool is_bcs = (op == TpSpMoePipeOp::SendAG || op == TpSpMoePipeOp::PullAG ||
+                                             op == TpSpMoePipeOp::SendRS || op == TpSpMoePipeOp::PullRS);
+                        const bool expect_peer = is_bcs;
+                        const bool allow_bcast = (!direct && op == TpSpMoePipeOp::SendAG);
+                        add_node(r, is_bcs, tile, peer, op == TpSpMoePipeOp::Block && !split,
+                                 allow_bcast, expect_peer, sig, ws, nw);
+                    });
+                }
+            }
+            check(sched.current_phase() == num_phases && sched.prev_phase() == num_phases - 1,
+                  "tp_pipe: TpPrefillScheduler advances phase/prev");
+        }
+
+        // Build full happens-before DAG: per-rank CCS & BCS queue order + signal->wait edges.
+        const int V = static_cast<int>(nodes.size());
+        std::vector<std::vector<int>> adj(V);
+        std::vector<int> indeg(V, 0);
+        std::vector<int> last_ccs(n, -1), last_bcs(n, -1);
+        bool waits_ok = true;
+        for (int u = 0; u < V; ++u) {
+            const int r = nodes[u].rank;
+            int& prev_q = nodes[u].is_bcs ? last_bcs[r] : last_ccs[r];
+            if (prev_q >= 0) {
+                adj[prev_q].push_back(u);
+                ++indeg[u];
+            }
+            prev_q = u;
+            for (TpEvent w : nodes[u].waits) {
+                auto it = producer.find(ev_key(w));
+                if (it == producer.end()) {
+                    waits_ok = false;
+                } else {
+                    adj[it->second].push_back(u);
+                    ++indeg[u];
+                }
+            }
+        }
+        std::queue<int> q;
+        for (int i = 0; i < V; ++i) {
+            if (indeg[i] == 0) q.push(i);
+        }
+        int visited = 0;
+        while (!q.empty()) {
+            const int u = q.front();
+            q.pop();
+            ++visited;
+            for (int v : adj[u]) {
+                if (--indeg[v] == 0) q.push(v);
+            }
+        }
+        check(unique_ok && peer_ok && bounds_ok && waits_ok && visited == V,
+              "tp_pipe: N-rank happens-before DAG valid, unique, complete, and acyclic");
+    };
+
+    for (int n : ns) {
+        for (bool direct : {true, false}) {
+            for (bool serial : {false, true}) {
+                for (bool split : {true, false}) {
+                    verify_dag(n, direct, serial, split, false);
+                    verify_dag(n, direct, serial, split, true);
+                }
+            }
+        }
+    }
+
+    TpPrefillScheduler s(2, 4, true, false);
+    check(s.tile_rows(512) == 64 && s.row_offset(512, 0) == 128 && s.row_offset(512, 1) == 384,
+          "tp_pipe: TpPrefillScheduler tile_rows and row_offset");
+    s.step(false, true, [](TpPipeOp, int, int, TpEvent, const TpEvent*, int) {});
+    s.reset();
+    check(s.current_phase() == 0 && s.prev_phase() == -1, "tp_pipe: TpPrefillScheduler reset");
+}
+
+void test_tp_int8_layout_and_bcs_overlap() {
+    // 1. Collective dtype parsing and M threshold.
+    TpCollectiveDtype dt = TpCollectiveDtype::Bf16;
+    check(tp_try_parse_collective_dtype("int8", dt) && dt == TpCollectiveDtype::Int8,
+          "tp_int8: parse int8");
+    check(tp_try_parse_collective_dtype("bf16", dt) && dt == TpCollectiveDtype::Bf16,
+          "tp_int8: parse bf16");
+    check(!tp_try_parse_collective_dtype("fp8", dt), "tp_int8: reject unknown dtype");
+    check(!tp_use_int8(true, kTpInt8MaxExactRows) && tp_use_int8(true, kTpInt8MaxExactRows + 1) &&
+              !tp_use_int8(false, 4096),
+          "tp_int8: exact BF16 cutoff at M <= 32");
+
+    // 2. Wire sizing formulas.
+    check(tp_int8_wire_bytes(128) == 132 && tp_int8_slice_bytes(1024) == 1056 &&
+              tp_bf16_wire_bytes(1024) == 2048,
+          "tp_int8: block-128 fp32 wire sizing");
+    check(tp_int8_g128_fp16_row_stride(5120) == ((5120u + 40u * 2u + 63u) & ~63u) &&
+              tp_int8_g128_fp16_slice_bytes(4, 5120) == 4u * tp_int8_g128_fp16_row_stride(5120),
+          "tp_int8: g128 fp16 row stride and slice bytes");
+    check(tp_int8_row_f32_slice_bytes(8, 3072) == 8u * 3072u + 8u * 4u,
+          "tp_int8: per-row fp32 slice bytes");
+
+    // 3. TpInt8P2pLayoutN alignment, disjointness, capacity, and fail-closed N bounds.
+    const size_t stride = 1024u * 4096u * 2u;  // M_slot * H * sizeof(bf16)
+    const TpInt8P2pLayout lay2_legacy = tp_int8_p2p_layout(stride);
+    const TpInt8P2pLayoutN lay2 = tp_int8_p2p_layout_n(stride, 2);
+    check(lay2.slot_bytes == lay2_legacy.slot_bytes && lay2.send_off == lay2_legacy.send_off &&
+              lay2.total_bytes == lay2_legacy.total_bytes && lay2.recv_off[0] == lay2_legacy.recv_off[0] &&
+              lay2.recv_off[1] == lay2_legacy.recv_off[1],
+          "tp_int8: N=2 layout matches legacy tp_int8_p2p_layout");
+
+    for (int n : {2, 3, 4, 8}) {
+        const TpInt8P2pLayoutN lay = tp_int8_p2p_layout_n(stride, n);
+        bool ok = (lay.tp_size == n && lay.slot_bytes > 0 && (lay.slot_bytes % 64u) == 0 &&
+                   (lay.send_off % 64u) == 0 && lay.total_bytes == static_cast<size_t>(n + 1) * lay.slot_bytes);
+        // Verify each receive slot + send slot are disjoint and within total_bytes.
+        for (int r = 0; r < n; ++r) {
+            if ((lay.recv_off[r] % 64u) != 0) ok = false;
+            if (lay.recv_off[r] + lay.slot_bytes > lay.send_off) ok = false;
+            if (r > 0 && lay.recv_off[r] < lay.recv_off[r - 1] + lay.slot_bytes) ok = false;
+        }
+        if (lay.send_off + lay.slot_bytes != lay.total_bytes) ok = false;
+        // Verify capacity for a 4H SP flush wire slice: (4/N) * (stride/2) elements packed to INT8+FP32.
+        const size_t sp_flush_elems = (4u * (stride / 2u)) / static_cast<size_t>(n);
+        if (tp_int8_wire_bytes(sp_flush_elems) > lay.slot_bytes) ok = false;
+        check(ok, "tp_int8: TpInt8P2pLayoutN alignment, disjointness, and SP-flush capacity");
+    }
+    const TpInt8P2pLayoutN bad_lo = tp_int8_p2p_layout_n(stride, 1);
+    const TpInt8P2pLayoutN bad_hi = tp_int8_p2p_layout_n(stride, kMaxTpPipeRanks + 1);
+    check(bad_lo.slot_bytes == 0 && bad_lo.total_bytes == 0 && bad_hi.slot_bytes == 0 && bad_hi.total_bytes == 0,
+          "tp_int8: TpInt8P2pLayoutN fails closed for N < 2 or N > 8");
+
+    // 4. Slice planners and TpBcsSliceOverlap (2-stage split, single-stage contiguous, non-contiguous, N=4 fan-out).
+    auto pack_g128 = [](int nr) noexcept { return tp_int8_g128_fp16_slice_bytes(nr, 5120); };
+    TpSliceRec recs[16]{};
+    int nslices = 0;
+    size_t total_b = 0;
+    const bool tap_ok = tp_plan_tapered_slices(8192, 2048, pack_g128, recs, 16, nslices, total_b);
+    int sum_rows = 0;
+    for (int i = 0; i < nslices; ++i) sum_rows += recs[i].nr;
+    check(tap_ok && nslices >= 4 && sum_rows == 8192 && total_b == pack_g128(8192),
+          "tp_bcs: tapered slice planner covers 8192 rows contiguously");
+
+    FakeBcsRuntime rt;
+    uint8_t local_buf[16]{};
+    uint8_t peer_bufs[3][16]{};
+    void* peer_ptrs[3] = {peer_bufs[0], peer_bufs[1], peer_bufs[2]};
+    int compute_calls = 0;
+    int tail_calls = 0;
+    int barrier_calls = 0;
+    std::vector<std::pair<int, int>> contig_unpacks;
+    int slice_unpacks = 0;
+
+    TpBcsSliceOverlap<FakeBcsRuntime> ov4(rt, 4);
+    ov4.run(
+        8192, recs, nslices, local_buf, peer_ptrs, pack_g128,
+        [&](int, const TpSliceRec&) { ++compute_calls; },
+        [&]() { ++tail_calls; },
+        [&]() { ++barrier_calls; },
+        [&](int r0, int nr) { contig_unpacks.push_back({r0, nr}); },
+        [&](int, const TpSliceRec&) { ++slice_unpacks; });
+
+    check(compute_calls == nslices && tail_calls == 1 && barrier_calls == 2 && slice_unpacks == 0 &&
+              contig_unpacks.size() == 2 && contig_unpacks[0].first == 0 &&
+              contig_unpacks[0].second + contig_unpacks[1].second == 8192 &&
+              contig_unpacks[1].first == contig_unpacks[0].second,
+          "tp_bcs: 2-stage split unpack covers all rows cleanly");
+    check(static_cast<int>(rt.copies.size()) == nslices * 3 && rt.ccs_signals == nslices &&
+              rt.bcs_waits == nslices && rt.ccs_waits == 2 && rt.barriers == 2,
+          "tp_bcs: N=4 fan-out issues 3 peer copies per slice and 2 split CCS waits");
+    // Only the final peer copy of split_si and final slice should carry an event signal.
+    int signaled_copies = 0;
+    for (const auto& c : rt.copies) {
+        if (c.ev_done != nullptr) ++signaled_copies;
+    }
+    check(signaled_copies == 2, "tp_bcs: only split_si and final slice signal BCS completion events");
+
+    // Non-contiguous padded uniform slices -> falls back to per-slice unpack.
+    auto pack_row_f32 = [](int nr) noexcept { return tp_int8_row_f32_slice_bytes(nr, 3072); };
+    int u_slices = 0;
+    size_t u_total = 0;
+    const bool uni_ok = tp_plan_uniform_slices(512, 256, pack_row_f32, recs, 16, u_slices, u_total, 4096);
+    check(uni_ok && u_slices == 2 && recs[1].byte_off % 4096u == 0,
+          "tp_bcs: uniform planner respects 4096-byte alignment");
+    FakeBcsRuntime rt2;
+    int u_contig = 0, u_per_slice = 0;
+    TpBcsSliceOverlap<FakeBcsRuntime> ov2(rt2, 2);
+    ov2.run(
+        512, recs, u_slices, local_buf, peer_ptrs, pack_row_f32,
+        [&](int, const TpSliceRec&) {},
+        [&]() {},
+        [&]() {},
+        [&](int, int) { ++u_contig; },
+        [&](int, const TpSliceRec&) { ++u_per_slice; });
+    check(u_contig == 0 && u_per_slice == 2 && rt2.copies.size() == 2 && rt2.ccs_waits == 1,
+          "tp_bcs: non-contiguous padded slices fall back cleanly to per-slice unpack");
+}
 }  // namespace
 
 int main() {
@@ -621,6 +1022,8 @@ int main() {
     test_host_staging_ring();
     test_step_graph_key_and_pipeline();
     test_coupled_gumbel();
+    test_tp_prefill_overlap_schedule();
+    test_tp_int8_layout_and_bcs_overlap();
     std::printf("test_xe_core_cpu: %d passed, %d failed%s\n", g_pass, g_fail,
 #ifdef XE_CORE_TEST_HAS_L0
                 " (L0Runtime concept checked)"

@@ -4,21 +4,21 @@ This note answers four recurring engineering questions about `xe-serve` on Intel
 
 1. **Does on-the-fly weight unpacking waste electricity?**
 2. **Does EXL3 still win at `4 bpw`, or only at `<= 3 bpw`?**
-3. **Why support public EXL3 (`mul1`), MXFP4, INT4 QAT, FP8, and XeBit instead of an engine-private XOR-trellis or 2D-GPTQ format?**
+3. **How do `KroQ` (`KRQ1`/`KRZ1`) and public `EXL3 (mul1)`, `MXFP4`, `INT4 QAT`, `FP8`, and `XeBit` compare against physical bandwidth and Shannon bounds?**
 4. **How close is `xe-serve` to the physical Intel Arc Pro B70 hardware ceiling?**
 
-All measurements below were taken on `1×` and `2×` **Intel Arc Pro B70** (`bmg_g31`, 32 Xe2 cores, `32 GB` GDDR6, **`608 GB/s` peak pin bandwidth**, `~590 GB/s` sustained STREAM, `230 W` TDP/card) with **real sampling (`T=0.7, top_p=0.95, top_k=40`, `512` output tokens, `n=2` warm runs after warmup)** and hardware microjoule counters (`/sys/class/drm/card*/device/hwmon/hwmon*/energy1_input` board `card` and `energy2_input` GPU die `pkg`).
+All B70 power/bandwidth measurements below were taken on `1×` and `2×` **Intel Arc Pro B70** (`bmg_g31`, 32 Xe2 cores, `32 GB` GDDR6, **`608 GB/s` peak pin bandwidth**, `~590 GB/s` sustained STREAM, `230 W` TDP/card) with **real sampling (`T=0.7, top_p=0.95, top_k=40`, `512` output tokens, `n=2` warm runs after warmup)** and hardware microjoule counters (`/sys/class/drm/card*/device/hwmon/hwmon*/energy1_input` board `card` and `energy2_input` GPU die `pkg`).
 
 ---
 
-## 1. Executive Summary (Measured on Intel Arc Pro B70)
+## 1. Executive Summary (Measured on Intel Arc Pro B70 + Cross-Vendor `KroQ`)
 
-| Question | Hardware Reality (Measured on B70) |
+| Question | Hardware Reality |
 |---|---|
 | **"On-the-fly unpacking wastes electricity"** | **False — fewer GDDR6 bytes save power.** On the exact same `95B-A7B` model (`NemoChonk-Nano-95B`, `2× B70 --tp 2`, `mtp_k=3`), public `EXL3 3.12 bpw` with register `mul1` unpacking runs **`+13.6%` faster** (`132.4` vs `116.6 tok/s`), draws **`57 W` less board power** (`380.9` vs `437.8 W`), and uses **`23.5%` fewer Joules/token** (`2.93` vs `3.83 J/tok`) than native `MXFP4 4.25 bpw`. |
-| **"EXL3 only works at <= 3 bits; 4-bit numbers don't hold up"** | **False on both bandwidth and quality.** On `1× B70`, dense `Muse-Glimmer-1.5-30B EXL3 4.00 bpw` reaches **`36.05 tok/s` = `490.5 GB/s` end-to-end (`80.7%` of `608 GB/s` pin / `83.1%` of `590 GB/s` STREAM)** with zero speculative decoding, and isolated dense linear kernels hit **`558–574 GB/s` (`92–94%` of pin)**. On quality (`27` Qwen4 checkpoints vs BF16), `EXL3 ~4.08 bpw` beats scalar `INT4 ~4.29 bpw` by **`+1.5 dB` SQNR** (`~0.45 bpw` net advantage) and sits **`0.41 dB` from the Shannon bound**. |
-| **"Use custom XOR trellis / GPTQ-2D instead of EXL3"** | **Diminishing returns vs ecosystem lock-in.** Because `EXL3 4.00 bpw` already achieves `92–94%` kernel MBU (`80.7%` end-to-end) and sits `0.41 dB` from Shannon, any alternative 4-bit codec at equal bpw has a hard physical ceiling of **`<= +6%` kernel bandwidth** and **`<= 9%` KL reduction**, while breaking zero-conversion public Hugging Face checkpoints. |
-| **"Is `xe-serve` locked to one format or slow?"** | **No.** `xe-serve` natively executes **6 zero-spill weight formats** (`EXL3 mul1`, `MXFP4`, `INT4 QAT W4A8`, `XeBit4`, `FP8 1×32`, `BF16`) plus Xe2 `INT8` / `BF16` XMX prefill — reaching `80.7%` end-to-end GDDR6 roofline on plain 30B dense decode, `114.2 tok/s` lossless DFlash-2 on 30B dense, `131.2 tok/s` on `1× B70` Qwen4-35B (`10,946 tok/s` prefill), and `132.4 tok/s` on `2× B70` NemoChonk-95B. |
+| **"Trellis quants only work at <= 3 bits; 4-bit numbers don't hold up"** | **False on both bandwidth and quality.** On `1× B70`, dense `Muse-Glimmer-1.5-30B EXL3 4.00 bpw` reaches **`36.05 tok/s` = `490.5 GB/s` end-to-end (`80.7%` of `608 GB/s` pin / `83.1%` of `590 GB/s` STREAM)** with zero speculative decoding, and isolated dense linear kernels hit **`558–574 GB/s` (`92–94%` of pin)**. On quality, **`KroQ`** pushes further past `EXL3-mul1 (KF-calib)` by **`-13.2%` KL at `4.0 bpw`** (`23.22` vs `26.75 mnat`) and **`-14.26%` KL at `3.0 bpw`** (`85.57` vs `99.80 mnat`, 6/6 domains on `LFM3-1.7B` `sealed6`; see [`KROQ-GUIDE.md`](KROQ-GUIDE.md)). |
+| **"Why add `KroQ` (`KRQ1`/`KRZ1`) when `EXL3` is near Shannon?"** | **2-sided Fisher geometry, `1/8 bpw` allocation, `Zipf-MCKP`, and `0x3600` zero-SLM `s8×s8` prefill.** Rather than fighting the 1D scalar Shannon ceiling with a private engine-only format, **KroQ** is an open, Apache-2.0 clean-room, cross-vendor format (`Intel Xe2` `0 B` spill + `NVIDIA L4 SM89` `225.9 GB/s` M=1 = `75.3%` pin BW & `61.92 TOPS` IMMA prefill + portable `C11` + `334` Lean 4 theorems) that keeps `0 B` SLM LUTs and adds `0 B`-pad `4 KiB` MoE slabs. |
+| **"Is `xe-serve` locked to one format or slow?"** | **No.** `xe-serve` natively executes **7 zero-spill weight formats** (**`KroQ` (`KRQ1`/`KRZ1` + legacy `XEV4`/`XEZ4`)**, `EXL3 mul1`, `MXFP4`, `INT4 QAT W4A8`, `XeBit4`, `FP8 1×32`, `BF16`) plus Xe2 `INT8` / `BF16` XMX prefill — reaching `80.7%` end-to-end GDDR6 roofline on plain 30B dense decode, `114.2 tok/s` lossless DFlash-2 on 30B dense, `131.2 tok/s` on `1× B70` Qwen4-35B (`10,946 tok/s` prefill), and `132.4 tok/s` on `2× B70` NemoChonk-95B. |
 
 ---
 
@@ -87,17 +87,14 @@ A common misconception is that trellis quantization only helps at `2–3 bpw` an
 
 ---
 
-## 5. Why `mul1` EXL3 + Multi-Format Support Beats Custom XOR Trellis / GPTQ-2D
+## 5. Open Multi-Format Support: `KroQ` (`KRQ1`/`KRZ1`) + `EXL3 (mul1)` vs Closed Private Codecs
 
-`EXL3 mul1` decodes each weight in registers with a single 32-bit integer multiply and shift (zero LUT fetches, zero SLM bank conflicts, `0 B` register spill). Evaluating an alternative custom format (such as an `XOR` trellis or `GPTQ-2D` pack) against measured hardware bounds gives two hard ceilings:
+`EXL3 mul1` decodes each weight in registers with a single 32-bit integer multiply and shift (zero LUT fetches, zero SLM bank conflicts, `0 B` register spill). At `558–574 GB/s` kernel MBU on a `608 GB/s` pin (`~590 GB/s` STREAM) GPU, replacing `mul1` with a proprietary, engine-locked 1D codec has a hard physical ceiling of `<= 3–6%` kernel bandwidth while breaking ecosystem portability.
 
-1. **Speed ceiling (`<= 1.06×` kernel / `<= 1.20×` ideal end-to-end):**
-   - At `558–574 GB/s` kernel MBU on a `608 GB/s` pin (`~590 GB/s` STREAM) GPU, replacing `mul1` with a zero-cycle ALU instruction at equal bpw can improve matmul bandwidth by at most **`3–6%`**. Even end-to-end (`490.5 GB/s` vs `590 GB/s` STREAM), an infinitely fast dequantizer with zero attention/norm/KV/host overhead has a hard physical ceiling of `1.20×`.
-2. **Quality ceiling (`<= 9%` KL):**
-   - Because `EXL3` already sits **`0.41 dB` below the Shannon rate-distortion bound** on real 4-bit weights ([`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md)), **no** alternative 4-bit trellis or vector codec can cut KL by more than `~9%` at equal bpw.
-3. **Ecosystem cost & zero format lock-in:**
-   - Inventing a private format breaks day-0 compatibility with public Hugging Face checkpoints and forces every user to run multi-hour offline re-quantization on every model release for `< 6%` kernel ceiling.
-   - `xe-serve` is **not** EXL3-only: it runs **`EXL3 (mul1)`**, **`MXFP4`**, **`INT4 QAT (W4A8)`**, **`XeBit4`**, **`FP8 (1×32)`**, and **`BF16`** natively with 0-spill Xe2 kernels so users can run whichever public checkpoint has the best quality-per-GiB for their hardware.
+That is why `xe-serve` supports **both** zero-conversion public Hugging Face formats **and** an open, cross-vendor next-generation format:
+
+1. **Flagship `KroQ` (`KRQ1`/`KRZ1` + legacy `XEV4`/`XEZ4`, Apache-2.0 clean-room):** rather than chasing 1D scalar entropy alone, `KroQ` attacks the higher-leverage bottlenecks — 2-sided Kronecker-Fisher (`H_in` + `H_out` + `svh` polish), `1/8 bpw` Bresenham layer allocation (`37` rungs), `Lever F`, `Zipf-MCKP` tied vocab (`KRZ1`), `+0 B` Forward-KL healing, `0x3600` zero-SLM `s8×s8` prefill, and `0 B`-pad `4 KiB` MoE NVMe slabs. On `LFM3-1.7B` `sealed6`, `KroQ` cuts KL **`-13.2%` at `4.0 bpw`** (`23.22` vs `26.75 mnat`) and **`-14.26%` at `3.0 bpw`** (`85.57` vs `99.80 mnat`, 6/6 domains) while hitting **`225.9 GB/s` (`75.3%` pin BW)** `M=1` decode and **`61.92 TOPS`** `IMMA.16832.S8.S8` prefill on live `NVIDIA L4` (`SM89`) and `0 B` spill on Intel Xe2 (`bmg_g21`/`bmg_g31`). See [`docs/KROQ-GUIDE.md`](KROQ-GUIDE.md).
+2. **Zero format lock-in:** `xe-serve` runs **7 native 0-spill formats** — **`KroQ`**, **`EXL3 (mul1)`**, **`MXFP4`**, **`INT4 QAT (W4A8)`**, **`XeBit4`**, **`FP8 (1×32)`**, and **`BF16`** — so users can run whichever open checkpoint delivers the best quality-per-GiB for their hardware.
 
 ---
 
@@ -135,4 +132,4 @@ print(f"decode={resp['timings']['predicted_per_second']:.2f} tok/s | card={cj/dt
 PY
 ```
 
-See [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md), [`docs/EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md), and [`docs/BENCHMARKS.md`](BENCHMARKS.md) for full KL ladders, conversion guides, and `4K–256K+` context curves.
+See [`docs/KROQ-GUIDE.md`](KROQ-GUIDE.md), [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md), [`docs/EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md), and [`docs/BENCHMARKS.md`](BENCHMARKS.md) for full KL ladders, conversion guides, and `4K–256K+` context curves.

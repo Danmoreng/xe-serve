@@ -74,6 +74,7 @@ struct Q4OffloadReplayKey {
     int bucket = 0;
     uint8_t flags = 0;
     uint8_t gdn_state_dtype = 0; // GdnStateDtype (0 = F32, 1 = BF16)
+    uint8_t cert_tau_k = 0;      // certified lm_head K threshold (0 = full BF16 / not certified)
 
     bool operator==(const Q4OffloadReplayKey& o) const noexcept = default;
 };
@@ -82,7 +83,7 @@ struct Q4OffloadReplayKeyHash {
     size_t operator()(const Q4OffloadReplayKey& k) const noexcept {
         uint64_t h = 14695981039346656037ULL;
         const int fields[] = {k.M, k.slot, k.bucket, static_cast<int>(k.flags),
-                              static_cast<int>(k.gdn_state_dtype)};
+                              static_cast<int>(k.gdn_state_dtype), static_cast<int>(k.cert_tau_k)};
         for (int v : fields) {
             h = (h ^ static_cast<uint64_t>(static_cast<uint32_t>(v))) * 1099511628211ULL;
         }

@@ -29,11 +29,37 @@ inline constexpr int kNemoChonkRowChunk = 4;
 // Largest shared step: the forward scratch and the pinned top-K readback hold NemoChonkModel::kMaxVerify rows.
 inline constexpr int kNemoChonkSlotRowsMax = 16;
 
+// When the shared hidden-state buffer fills, move the pending suffix to
+// the front only if the two device ranges are disjoint. A slot that has
+// stopped proposing for a long time retains the old reset behavior. During
+// verification, still keep the part that rollback may need to expose.
+struct NcMtpAppend {
+    int start;
+    int row;
+    int copy;
+};
+
+inline NcMtpAppend nc_mtp_append(int start, int count, int pos, int synced, int verify_start, int capacity) {
+    if (start + count != pos) return {pos, 0, 0};
+    if (count < capacity) return {start, count, 0};
+    const int pending = pos - synced;
+    const int rollback = verify_start >= 0 ? std::clamp(pos - verify_start, 0, capacity / 2) : 0;
+    const int keep = pending >= 0 && pending <= capacity / 2 ? pending : rollback;
+    return {pos - keep, keep, keep};
+}
+
+// A slice must use the same dot-product reduction as the parent projection.
+// The physical width still controls output addressing and the launch grid.
+inline bool nc_fp8_narrow(int n, int k, int parent_n = 0) {
+    return (parent_n > 0 ? parent_n : n) <= 1024 && k % 512 == 0;
+}
+
 // A recorded single-sequence graph captures the live GDP ring index.
 // K15 needs 17 slots. A shared graph reads its slot indices from device
 // tables instead, so it only needs a distinct mode bit.
 inline constexpr uint64_t nc_forward_replay_key(int rows, int ring, bool verify, bool sparse, bool radix,
-                                                 bool shared, uint64_t mode, uint64_t splits, uint64_t score_bucket) {
+                                                 bool shared, uint64_t mode, uint64_t splits, uint64_t score_bucket,
+                                                 bool tree = false) {
     return (uint64_t(rows) & 31ULL)
          | ((uint64_t(shared ? 0 : ring) & 31ULL) << 5)
          | (uint64_t(verify) << 10)
@@ -42,7 +68,8 @@ inline constexpr uint64_t nc_forward_replay_key(int rows, int ring, bool verify,
          | (uint64_t(shared) << 13)
          | ((mode & 7ULL) << 14)
          | ((splits & 255ULL) << 17)
-         | ((score_bucket & 65535ULL) << 25);
+         | ((score_bucket & 65535ULL) << 25)
+         | (uint64_t(tree) << 41);
 }
 
 // A validated topological tree is a chain iff every row is an ancestor
@@ -215,6 +242,7 @@ struct NcStepOutput {
     std::array<std::vector<float>, 2> full;
     float min_p = 0.0f, temperature = 1.0f, top_p = 1.0f;
     int top_k = 0;
+    bool keep_full = false;  // a tool grammar masks these rows: certification of the unmasked row is not enough
     int shared = 0, draft_rows = 0, fallbacks = 0;
 
     template<class Read>
@@ -226,7 +254,8 @@ struct NcStepOutput {
         for (auto& v : full) v.clear();
         for (int i = 0; i <= drafts; ++i) {
             rows[i] = batch[first + i];
-            if ((min_p > 0.0f || top_k > 0) && !nc_row_certified(rows[i], min_p, temperature, top_k)) {
+            if (keep_full ||
+                ((min_p > 0.0f || top_k > 0) && !nc_row_certified(rows[i], min_p, temperature, top_k))) {
                 read((int)first + i, full[i]);
                 ++fallbacks;
             }
@@ -324,6 +353,12 @@ inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_acti
         return msg + ": " + kNcSlotsFitHint;
     }
     return {};
+}
+
+// Whether EXL3 experts may skip the tier when all of them fit in VRAM. One slot does by default, several slots only with
+// XE_NC_X3_SLOT_RESIDENT=1 (`slot_opt_in`). XE_NC_X3_TIER=1 (`force_tier`) always keeps the tier.
+inline bool nc_exl3_can_reside(bool resident_kernels, int slots, bool slot_opt_in, bool force_tier) {
+    return resident_kernels && !force_tier && (slots <= 1 || slot_opt_in);
 }
 
 // Rows of one prefill forward, the same rule NemoChonkPipeline::prefill_from applies: XE_NC_PREFILL_CHUNK
