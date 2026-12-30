@@ -645,7 +645,9 @@ void test_router_server_end_to_end() {
     assert(ui_root.status == 200 && ui_root.headers.find("text/html") != std::string::npos &&
            ui_root.body.find("xe-serve chat") != std::string::npos);
     const auto ui_path = http_call(port, "GET", "/ui");
-    assert(ui_path.status == 200 && ui_path.body.find("<!DOCTYPE html>") != std::string::npos);
+    assert(ui_path.status == 200 && ui_path.body.find("<!DOCTYPE html>") != std::string::npos &&
+           ui_path.body.find("modelSelect") != std::string::npos &&
+           ui_path.body.find("fetch(\"/v1/models\", { headers })") != std::string::npos);
 
     // /metrics and /v1/sessions/*/branches require API key when --api-key is configured.
     assert(http_call(port, "GET", "/metrics").status == 401);
