@@ -120,6 +120,25 @@ def test_scorecard_and_perf_demon_fault_injection() -> None:
     assert demon["alarms"][0]["status"] == "RED"
 
 
+def test_cpu_suite_sharding_partition() -> None:
+    import cpu_suites
+
+    suites = cpu_suites.SUITES
+    for count in (2, 4):
+        shards = [cpu_suites.shard_suites(suites, i, count) for i in range(count)]
+        names = [s.name for shard in shards for s in shard]
+        assert sorted(names) == sorted(s.name for s in suites), "shards must cover every suite"
+        assert len(names) == len(set(names)), "shards must be disjoint"
+        assert all(shard for shard in shards), "every shard must be non-empty"
+    for args in ((-1, 4), (4, 4), (0, 0)):
+        try:
+            cpu_suites.shard_suites(suites, *args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for shard args {args}")
+
+
 def test_xe_exec_guard_and_eval_self_test() -> None:
     xe_exec = ROOT / "scripts/xe-exec"
     # 1. --cpu-only must block GPU binary invocations with rc=3
@@ -153,6 +172,7 @@ def main() -> int:
     test_math_family_fault_injection()
     test_skill_budget_fault_injection()
     test_scorecard_and_perf_demon_fault_injection()
+    test_cpu_suite_sharding_partition()
     test_xe_exec_guard_and_eval_self_test()
     print("[PASS] test_shift_left_gates (math-family, skill-budget, scorecard/PerfDemon, xe-exec, eval_skills_ab)")
     return 0

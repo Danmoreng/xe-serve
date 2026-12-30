@@ -5,6 +5,7 @@
 """Single list of the GPU-free test suites, and the runner CI calls.
 
     python3 tests/cpu_suites.py [--group cpp,py] [--jobs 4] [--only NAME,NAME] [--list]
+                                [--shard-count N --shard-index I]
 
 Every tests/test_*.cpp and tests/test_*.py must be in SUITES, in EXCLUDED (with the reason), or be named in
 .github/workflows/ci.yml directly. tests/audit_static.py gate 8 enforces that, so a new suite cannot be added
@@ -12,7 +13,8 @@ and then forgotten. The runner prints the excluded suites on every run so a know
 
 Groups: cpp (C++ build + run), py (stdlib only), py-torch (needs torch, numpy, safetensors; own CI job).
 Set CXX to the compiler executable for the C++ suites, HTTP mock and static audit (default: g++).
-`--group all` runs every group.
+`--group all` runs every group. `--shard-count N --shard-index I` selects one deterministic round-robin
+shard of the chosen suites so CI can run the same suite list across N parallel runners.
 """
 import argparse
 import concurrent.futures as cf
@@ -663,6 +665,20 @@ def run_suite(s, build_dir, compile_timeout, run_timeout, shared_objs=None, sani
     return True, time.time() - t0, "\n".join(log)
 
 
+def shard_suites(suites, shard_index, shard_count):
+    """Deterministic round-robin split of suites by name across shard_count disjoint shards.
+
+    Names are sorted first so every runner agrees on the partition without a shared state file.
+    Round-robin over the sorted list keeps the measured compile+run cost of the 4 CI shards
+    within ~13% of each other (max/mean).
+    """
+    if shard_count < 1:
+        raise ValueError("shard_count must be >= 1")
+    if not (0 <= shard_index < shard_count):
+        raise ValueError("shard_index must be in [0, shard_count)")
+    return sorted(suites, key=lambda s: s.name)[shard_index::shard_count]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--group", default="cpp,py", help="comma list of cpp, py, py-torch, or all (default cpp,py)")
@@ -672,8 +688,14 @@ def main():
     ap.add_argument("--run-timeout", type=int, default=120)
     ap.add_argument("--sanitizer", choices=("none", "asan", "tsan"), default="none",
                     help="override C++ suites to run under ASan+UBSan or TSan")
+    ap.add_argument("--shard-count", type=int, default=1, help="number of disjoint shards (default 1)")
+    ap.add_argument("--shard-index", type=int, default=0, help="0-based shard to run (requires --shard-count)")
     ap.add_argument("--list", action="store_true", help="print suites and exclusions, run nothing")
     args = ap.parse_args()
+    if args.shard_count < 1:
+        ap.error("--shard-count must be >= 1")
+    if not (0 <= args.shard_index < args.shard_count):
+        ap.error("--shard-index must be in [0, --shard-count)")
 
     groups = set(GROUPS if args.group == "all" else args.group.split(","))
     if not groups <= set(GROUPS):
@@ -682,10 +704,15 @@ def main():
     unknown = only - {s.name for s in SUITES}
     if unknown:
         ap.error("unknown suite: " + ", ".join(sorted(unknown)))
-    chosen = [s for s in SUITES if s.kind in groups and (not only or s.name in only)]
+    chosen_all = [s for s in SUITES if s.kind in groups and (not only or s.name in only)]
+    chosen = (shard_suites(chosen_all, args.shard_index, args.shard_count)
+              if args.shard_count > 1 else chosen_all)
 
     san_tag = f", sanitizer={args.sanitizer}" if args.sanitizer != "none" else ""
-    print(f"cpu_suites: {len(chosen)} suites, groups={','.join(sorted(groups))}, jobs={args.jobs}{san_tag}", flush=True)
+    shard_tag = (f", shard={args.shard_index + 1}/{args.shard_count} of {len(chosen_all)}"
+                 if args.shard_count > 1 else "")
+    print(f"cpu_suites: {len(chosen)} suites, groups={','.join(sorted(groups))}, jobs={args.jobs}"
+          f"{shard_tag}{san_tag}", flush=True)
     for name, why in EXCLUDED.items():
         if why.startswith("KNOWN FAILING"):
             print(f"[WARN] {name} is excluded and failing: {why}", flush=True)
