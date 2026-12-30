@@ -1457,7 +1457,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         and "--prefix-cache-mb" not in extra_flags
         and not (model_type == "inkling2_loop" and "--prefix-cache" in extra_flags)
     )
-    multi_slot = (model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text")) or dense_multi_slot
+    # Muse Glimmer batches concurrent requests through the MUSE_TP2_BATCH worker
+    # (muse_batch.hpp propose_batch): the server allocates N slots and runs a shared
+    # DFlash verify across them (verified: --max-concurrent 4 -> "4 slots ... TP2 batch
+    # facade"). Works on TP1 and TP2, with or without a drafter. Gated on dflash only
+    # for the speculative (S5b-style) scenario; plain concurrent (S5a) is also valid.
+    muse_multi_slot = is_muse_glimmer and not pipeline
+    multi_slot = (
+        (model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text"))
+        or dense_multi_slot
+        or muse_multi_slot
+    )
     multi_slot_prefix = multi_slot and model_type != "inkling2_loop" and "--no-prefix-cache" not in extra_flags
     if pipeline and args.dflash and not is_muse_glimmer:
         print("ERROR: --dflash cannot be used with pipeline parallelism", file=sys.stderr)
@@ -1851,7 +1861,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             print(f"[S5a] Concurrent HTTP serve C={serve_c} plain...", flush=True)
             s5a_extra = ["--max-seq", str(max_seq)]
-            if model_type != "inkling2_loop" and "--kv-quant" not in extra_flags:
+            # Only default to int8 when the caller did not already pick a kv-quant (top-level
+            # --kv-quant lands in base_args; --extra-args one lands in extra_flags). Avoids a
+            # duplicate/conflicting --kv-quant flag. Muse Glimmer has no int8 path (bf16|int4).
+            if (model_type != "inkling2_loop" and not is_muse_glimmer
+                    and "--kv-quant" not in extra_flags and not kv_quant):
                 s5a_extra += ["--kv-quant", "int8"]
             s5a_extra += ["--no-mtp"]
             s5a = run_serve_concurrent_scenario(
@@ -1891,6 +1905,46 @@ def cmd_run(args: argparse.Namespace) -> int:
             scenarios["S5b_serve_dflash_concurrent"] = {
                 "status": "skipped",
                 "skipped_reason": "--mtp-weights supplied without --dflash; skipping DFlash concurrent scenario",
+            }
+        elif args.dflash and is_muse_glimmer and not pipeline:
+            # Muse Glimmer concurrent speculative decode: N slots share one batched DFlash
+            # verify (MUSE_TP2_BATCH worker). This is the scenario that exercises adaptive-K
+            # / joint admission (XE_MUSE_ADAPTIVE_K / XE_MUSE_JOINT_ADMIT, set in the env):
+            # joint admission re-allocates each slot's draft depth across the batch, so the
+            # aggregate tok/s here is the headline metric for those policies.
+            #
+            # Sweep C=1,4,8,12,16 to show how the policy scales with concurrency AND prove
+            # no single-slot regression:
+            #   C=1  -> serial path (muse_batch_mode is false at C=1), the no-regression control.
+            #   C=4,8-> where joint admission starts reallocating depth across the batch.
+            #   C=12 -> the legacy (K+1)*C<=64 ceiling for K=4 (stock caps here).
+            #   C=16 -> only serves under XE_MUSE_ADAPTIVE_K=1, which relaxes that check by
+            #           admitting ratio-optimal depths (proves the lifted concurrency ceiling).
+            # A level the server rejects is recorded as an error rather than aborting the sweep.
+            mg_cs = [c for c in (1, 4, 8, 12, 16) if gpu_vram_gib >= 20.0] or [2]
+            # kv-quant is inherited from base_args (the tool's --kv-quant option); only
+            # default to int4 when the caller did not pick one, to avoid a duplicate flag.
+            mg_extra = ["--max-seq", str(max_seq), "--dflash", args.dflash, "--dflash-k", str(args.dflash_k)]
+            if not kv_quant and "--kv-quant" not in extra_flags:
+                mg_extra += ["--kv-quant", "int4"]
+            sweep: Dict[str, Any] = {}
+            for mg_c in mg_cs:
+                print(f"[S5b] Concurrent HTTP serve C={mg_c} Muse DFlash swarm...", flush=True)
+                r = run_serve_concurrent_scenario(
+                    bin_path, base_args, mg_extra, mg_c, 128, temp, top_p, top_k, args.seed,
+                )
+                sweep[str(mg_c)] = r
+                agg = r.get("aggregate_tps")
+                print(f"      -> C={mg_c}: agg={agg} tok/s" + ("" if agg is not None else f" ({r.get('status')}: {str(r.get('error',''))[:80]})"), flush=True)
+            # Headline = the highest concurrency that actually served (for compare tooling).
+            served = [c for c in mg_cs if sweep[str(c)].get("status") == "ok"]
+            scenarios["S5b_serve_dflash_concurrent"] = {
+                "status": "ok" if served else "error",
+                "sweep": sweep,
+                "concurrency_levels": mg_cs,
+                "served_levels": served,
+                # Mirror the top served level into the legacy fields so existing readers work.
+                **({k: v for k, v in sweep[str(max(served))].items()} if served else {}),
             }
 
         if is_qwen4:
