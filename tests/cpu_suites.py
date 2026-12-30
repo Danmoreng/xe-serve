@@ -420,6 +420,7 @@ SUITES = [
     py("test_exact_parity_harness_cpu"),  # universal 11-family byte-exact parity harness unit tests
     py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
     py("test_audit_static_parallel"),  # shared gcc -E cache & deterministic parallel C++ warning gate
+    py("test_cpu_suites_runner"),  # RAM-aware default jobs, shared .o key folding, --changed mapping
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
@@ -542,6 +543,88 @@ def run(cmd, timeout, env=None):
 _CPU_ONLY_SENSITIVE_SRCS = frozenset({"src/safetensors.cpp"})
 
 
+def _mem_avail_gb():
+    try:
+        info = Path("/proc/meminfo").read_text(encoding="utf-8")
+        for prefix in ("MemAvailable:", "MemTotal:"):
+            for line in info.splitlines():
+                if line.startswith(prefix):
+                    return int(line.split()[1]) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return 0.0
+
+
+def _default_jobs(mem_gb_per_job=2.0):
+    cpus = os.cpu_count() or 2
+    avail = _mem_avail_gb()
+    if avail > 0 and mem_gb_per_job > 0:
+        return max(1, min(cpus, max(1, int(avail // mem_gb_per_job))))
+    return max(1, cpus)
+
+
+_FAST_LINKER_CACHE = None
+
+
+def _fast_linker_flag():
+    global _FAST_LINKER_CACHE
+    if _FAST_LINKER_CACHE is not None:
+        return _FAST_LINKER_CACHE
+    _FAST_LINKER_CACHE = []
+    if sys.platform != "win32":
+        cxx = _cxx_cmd()
+        # Only probe direct g++/clang++ invocations (skip wrapper ambiguity).
+        comp = cxx[-1]
+        for exe, flag in (("mold", "-fuse-ld=mold"), ("ld.lld", "-fuse-ld=lld"), ("lld", "-fuse-ld=lld")):
+            if shutil.which(exe):
+                try:
+                    p = subprocess.run(
+                        [comp, flag, "-x", "c++", "-", "-o", os.devnull],
+                        input="int main(){return 0;}\n", text=True,
+                        capture_output=True, timeout=15,
+                    )
+                    if p.returncode == 0:
+                        _FAST_LINKER_CACHE = [flag]
+                        break
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+    return _FAST_LINKER_CACHE
+
+
+def _changed_suite_names(base_ref, suites):
+    """Map files changed since base_ref to impacted suite names (conservative: misses never skip)."""
+    cmd = ["git", "diff", "--name-only", base_ref]
+    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"git diff --name-only {base_ref} failed: {p.stderr.strip()}")
+    changed = [line.strip() for line in p.stdout.splitlines() if line.strip()]
+    if not changed:
+        return set()
+    changed_set = set(changed)
+    changed_src_cpps = {f for f in changed if f.startswith("src/") and f.endswith(".cpp")}
+    changed_hdrs = {Path(f).name for f in changed if f.startswith("src/") and f.endswith(".hpp")}
+    names = set()
+    for s in suites:
+        ext = ".cpp" if s.kind == "cpp" else ".py"
+        rel = f"tests/{s.name}{ext}"
+        if rel in changed_set:
+            names.add(s.name)
+            continue
+        if any(src in changed_src_cpps for src in s.srcs):
+            names.add(s.name)
+            continue
+        if changed_hdrs:
+            test_path = ROOT / rel
+            if test_path.is_file():
+                try:
+                    txt = test_path.read_text(errors="ignore")
+                except OSError:
+                    continue
+                if any(hdr in txt for hdr in changed_hdrs):
+                    names.add(s.name)
+    return names
+
+
 def _cxx_cmd():
     cxx = os.environ.get("CXX") or "g++"
     if os.environ.get("XE_NO_CCACHE") == "1" or " " in cxx:
@@ -575,10 +658,11 @@ def _effective_opt(s, sanitizer):
 def _shared_obj_key(src, opt, flags):
     """Canonical compile key for a shared src/*.cpp object.
 
-    Normalizes link-only flags, always enables -ffunction-sections/-fdata-sections and -pthread
-    (ABI-compatible with all consumers), and scopes -DXE_SAFETENSORS_CPU_ONLY strictly to
-    src/safetensors.cpp so tokenizer.cpp / structured_output.cpp / qwen4_vision.cpp /
-    deepseek_v41_engram.cpp / l0_runtime.cpp compile once instead of 2-4x.
+    Normalizes link-only flags and warning-only flags (-Wuninitialized), always enables
+    -ffunction-sections/-fdata-sections and -pthread (ABI-compatible with all consumers), and
+    scopes -DXE_SAFETENSORS_CPU_ONLY strictly to src/safetensors.cpp so tokenizer.cpp /
+    structured_output.cpp / qwen4_vision.cpp / deepseek_v41_engram.cpp / l0_runtime.cpp
+    compile once instead of 2-4x.
     """
     norm = []
     for f in flags:
@@ -589,8 +673,10 @@ def _shared_obj_key(src, opt, flags):
         if f == "-DXE_SAFETENSORS_CPU_ONLY" and src not in _CPU_ONLY_SENSITIVE_SRCS:
             continue
         norm.append(f)
+    has_wall = "-Wall" in opt
+    norm_opt = tuple(f for f in opt if not (f == "-Wuninitialized" and has_wall))
     cf = tuple(sorted(set(norm)) + ["-ffunction-sections", "-fdata-sections", "-pthread"])
-    return (src, tuple(opt), cf)
+    return (src, norm_opt, cf)
 
 
 def _precompile_shared_objects(chosen, build_dir, jobs, compile_timeout, sanitizer="none"):
@@ -613,7 +699,7 @@ def _precompile_shared_objects(chosen, build_dir, jobs, compile_timeout, sanitiz
     def build_one(idx_key):
         idx, (src, opt, cf_flags) = idx_key
         obj = str(obj_dir / f"s{idx}_{Path(src).stem}.o")
-        cmd = [*cxx, "-std=c++20", *opt, "-Isrc", "-c", src, *cf_flags, "-o", obj]
+        cmd = [*cxx, "-std=c++20", "-pipe", *opt, "-Isrc", "-c", src, *cf_flags, "-o", obj]
         rc, out, _ = run(cmd, compile_timeout)
         return (src, opt, cf_flags), (obj if rc == 0 else None), out
 
@@ -644,7 +730,8 @@ def run_suite(s, build_dir, compile_timeout, run_timeout, shared_objs=None, sani
             key = _shared_obj_key(src, opt, s.flags)
             inputs.append(shared_objs[key] if shared_objs and key in shared_objs else src)
         cxx = _cxx_cmd()
-        cmd = [*cxx, "-std=c++20", *opt, "-Isrc", f"tests/{s.name}.cpp", *inputs, *s.flags, "-o", exe]
+        linker = _fast_linker_flag()
+        cmd = [*cxx, "-std=c++20", "-pipe", *opt, *linker, "-Isrc", f"tests/{s.name}.cpp", *inputs, *s.flags, "-o", exe]
         rc, out, _ = run(cmd, compile_timeout)
         if rc != 0:
             return False, time.time() - t0, "COMPILE FAILED: " + " ".join(cmd) + "\n" + out[-3000:]
@@ -685,7 +772,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--group", default="cpp,py", help="comma list of cpp, py, py-torch, or all (default cpp,py)")
     ap.add_argument("--only", default="", help="comma list of suite names")
-    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--changed", nargs="?", const="origin/main", default="",
+                    help="run only suites impacted by files changed vs REF (default origin/main)")
+    ap.add_argument("-j", "--jobs", type=int, default=_default_jobs(),
+                    help="parallel jobs (default: min(nproc, MemAvailable/2GiB))")
     ap.add_argument("--compile-timeout", type=int, default=300)
     ap.add_argument("--run-timeout", type=int, default=120)
     ap.add_argument("--sanitizer", choices=("none", "asan", "tsan"), default="none",
@@ -706,9 +796,23 @@ def main():
     unknown = only - {s.name for s in SUITES}
     if unknown:
         ap.error("unknown suite: " + ", ".join(sorted(unknown)))
-    chosen_all = [s for s in SUITES if s.kind in groups and (not only or s.name in only)]
+    changed_names = None
+    if args.changed:
+        try:
+            changed_names = _changed_suite_names(args.changed, SUITES)
+        except RuntimeError as exc:
+            ap.error(str(exc))
+    chosen_all = [
+        s for s in SUITES
+        if s.kind in groups
+        and (not only or s.name in only)
+        and (changed_names is None or s.name in changed_names)
+    ]
     chosen = (shard_suites(chosen_all, args.shard_index, args.shard_count)
               if args.shard_count > 1 else chosen_all)
+    if args.changed and not chosen_all and not args.list:
+        print(f"cpu_suites: 0 suites impacted vs {args.changed}", flush=True)
+        return 0
 
     san_tag = f", sanitizer={args.sanitizer}" if args.sanitizer != "none" else ""
     shard_tag = (f", shard={args.shard_index + 1}/{args.shard_count} of {len(chosen_all)}"
