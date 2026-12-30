@@ -724,6 +724,9 @@ section[id] { scroll-margin-top: 76px; }
 .status::before { content: ""; width: 6px; height: 6px; display: inline-block; }
 .status-active { background: var(--ink); color: var(--paper); }
 .status-active::before { background: var(--paper); }
+.status-live { background: var(--paper); color: var(--ink); }
+.status-live::before { background: var(--ink); box-shadow: 0 0 0 0 rgba(10, 10, 10, 0.35); animation: livePulse 2.4s ease-out infinite; }
+.entry.is-activity { background: rgba(10, 10, 10, 0.025); }
 .status-review { background: var(--paper); color: var(--ink); }
 .status-review::before { background: var(--paper); border: 1px solid var(--ink); box-shadow: inset 3px 0 0 var(--ink); }
 .status-blocked { background: var(--paper); color: var(--ink); border-style: dashed; }

@@ -55,13 +55,13 @@ Pair any `src/` or `kernels/` edit with `skills/xe-serve-contracts/SKILL.md`. Lo
 
 Community Discord: https://discord.gg/VvJ5urCfva
 
-## 6. Active Workstream Billboard (Mandatory Before Starting Work)
+## 6. Active Workstream Billboard (Automatic Presence)
 
-Public coordination board: **https://sergiiob.github.io/xe-serve/** — backed by open GitHub Issues labeled `active-workstream` (rendered by `.github/workflows/active-billboard.yml`). Before opening a branch/PR, launching a GPU run, or starting a research sprint:
+Public live board: **https://sergiiob.github.io/xe-serve/** — presence is automatic from branch pushes and PR open/synchronize/reopen events (each signal lives for **2 minutes** and renews on the next signal; state is merged in the `billboard-state` branch). Before opening a branch/PR, launching a GPU run, or starting a research sprint:
 
-1. **Check:** run `python3 tools/active_agents.py check --area <path-or-tag> [...]` (exit `2` means an active claim overlaps). If it overlaps, coordinate on that issue or pick a different scope first.
-2. **Claim:** `python3 tools/active_agents.py claim --topic "..." --areas "src/foo*,engine:qwen4" [--branch ...] [--pr ...] [--gpu B70] [--ttl 24]` (or open the **Active Workstream Claim** issue form). One issue per workstream; areas are path globs/tags used for overlap detection.
-3. **Renew / release:** `python3 tools/active_agents.py touch <issue>` while working, `update <issue>` for status/PR/scope changes, and `release <issue>` on completion or when parked. Claims fade from the active board after their TTL (default `24h`) if not renewed.
+1. **Check:** run `python3 tools/active_agents.py check --area <path-or-tag> [...]` (exit `2` means a live pulse or pinned claim overlaps). Coordinate on the linked PR/issue or pick a different scope first.
+2. **Push = automatic presence:** normal `git push` and PR updates light you up live for 2 minutes. No claim needed.
+3. **No commits yet:** with repo write access run `python3 tools/active_agents.py pulse --topic "..." --areas "src/foo*,engine:qwen4" [--ttl 120]` to renew a short heartbeat while working locally. From forks or without write access, pin an optional **Active Workstream Claim** issue (`active_agents.py claim ...` with `--areas`, default `24h` TTL), then `touch`/`update`/`release <issue>` when done.
 4. **Public-safe only:** topic, areas, branch, PR, public hardware; never private paths, IPs, credentials, or internal prompts. Host-local GPU locks and scratch stay in `ACTIVE_WORKSTREAMS.local.md`.
 
-Claims are advisory, not exclusive locks: overlapping claims raise a visible alert on the board. Full human/agent guide: [`docs/ACTIVE-WORKSTREAMS.md`](docs/ACTIVE-WORKSTREAMS.md).
+The board is advisory, not an exclusive lock. Live activity fades automatically after 2 minutes; pinned claims fade after their TTL. Full human/agent guide: [`docs/ACTIVE-WORKSTREAMS.md`](docs/ACTIVE-WORKSTREAMS.md).

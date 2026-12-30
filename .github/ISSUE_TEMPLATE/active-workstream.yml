@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Register a claim on the **[active workstream billboard](https://sergiiob.github.io/xe-serve/)** before you branch, run a GPU job, or start a research sprint. Full guide: **[docs/ACTIVE-WORKSTREAMS.md](https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md)**.
+        **Commits and PR updates appear on the [live billboard](https://sergiiob.github.io/xe-serve/) automatically for 2 minutes** — use this form only for a pinned claim when you are working locally without commits, from a fork, or without write access. Full guide: **[docs/ACTIVE-WORKSTREAMS.md](https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md)**.
 
-        Each issue is one short-lived claim. **No repo write access or local clone needed** — anyone with a GitHub account can open this issue from a fork or worktree, and the billboard never touches your checkout. It refreshes on every issue change and every 15 minutes, highlights overlapping areas, and fades claims whose lease expires. **Close the issue when the work finishes or pauses.**
+        Each issue is one optional pinned claim with a TTL. **No repo write access or local clone needed** — anyone with a GitHub account can open this issue from a fork or worktree, and the billboard never touches your checkout. It highlights overlapping areas with live pulses and other claims; renew with a comment, or **close the issue when the work finishes or pauses**.
 
         Keep this issue public-safe: no private host paths, IP addresses, credentials, or internal prompts.
 

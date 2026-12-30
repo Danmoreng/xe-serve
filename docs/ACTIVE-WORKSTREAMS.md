@@ -1,68 +1,80 @@
-# Active Workstreams — Claim & Billboard Guide
+# Active Workstreams — Live Billboard Guide
 
 Public board: **https://sergiiob.github.io/xe-serve/**
-Registry: open GitHub Issues labeled **`active-workstream`** — one issue = one short-lived claim.
-Rule: [`AGENTS.md` §6](../AGENTS.md#6-active-workstream-billboard-mandatory-before-starting-work).
+Rule: [`AGENTS.md` §6](../AGENTS.md#6-active-workstream-billboard-automatic-presence)
 
-The board is **advisory**, not a lock. It shows what is being worked on right now, highlights overlapping areas, and fades claims whose TTL expires, so parallel agents and contributors never collide.
+The board answers one question: **is anyone working on this area right now?**
 
----
+- **Automatic live presence (default):** pushes to branches and PR open/synchronize/reopen events show the agent live for **2 minutes**. Each new push, PR update or heartbeat renews the window. The page hides expired entries live.
+- **Optional pinned claims:** GitHub Issues labeled `active-workstream` for long local work without commits (default `24h` TTL, can be renewed/extended/closed). They are advisory, never locks.
 
-## For humans (browser, no repo write access)
+## How automatic presence works
 
-1. **Check the board** at https://sergiiob.github.io/xe-serve/ — search or click an area chip to see who is already active there. Filtered views are shareable via `?q=...`, `?status=active|review|blocked|overlaps`, and `?guide=agents`.
-2. **Open the claim form**: [Active Workstream Claim](https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml). Anyone with a GitHub account can open an issue; you do **not** need write access to this repository and nothing touches your local checkout.
-   - **Areas:** one per line — paths (`src/qwen4_model.cpp`), globs (`src/qwen4_*`, `src/l0_*`) or tags (`engine:qwen4`, `runtime:kv`).
-   - **Branch / worktree:** the public branch name only (e.g. `perf/qwen4-mtp`). Never paste a local filesystem path.
-   - **Lease (TTL):** default `24h`; pick `4h`–`168h` to match your workstream.
-3. **Renew or close:** comment on the issue to reset the lease while you work (comments trigger an immediate board refresh). Close it when the work lands or pauses so the scope clears.
+`.github/workflows/active-billboard.yml` runs on `push`, `pull_request_target` (`opened`, `reopened`, `synchronize`, `ready_for_review`), `repository_dispatch` (`billboard-pulse`), billboard issue events, and a 15-minute fallback schedule.
+
+1. The workflow checks out the trusted default branch (never PR head code) and extracts a sanitized pulse from the event: agent, topic/commit subject, public branch, PR/commit URL, and changed-file areas (shared plumbing files like `CHANGELOG.md` / `CMakeLists.txt` are ignored).
+2. Pulses are merged/pruned in a tiny JSON file on the `billboard-state` branch with retry on concurrent updates.
+3. `active.json` is rebuilt and deployed to GitHub Pages. Each pulse carries `expires_at`; the browser counts down and removes expired rows without waiting for a rebuild.
+4. Overlaps are computed against both live pulses and pinned claims, so an active push and a long-running claim still raise an alert if they touch the same area.
+
+**No commits yet?** GitHub cannot see uncommitted local files, so there are two opt-ins:
+
+- **Heartbeat (repo write access):** `python3 tools/active_agents.py pulse --topic "..." --areas "..." --ttl 120`. Sends a `repository_dispatch` event; repeat it while working. Requires push/write permission.
+- **Pinned claim (anyone):** open the [Active Workstream Claim](https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml) form from a browser (no repo write needed) or use `claim` with `gh` when write access works. Close it when done.
+
+Filtered board views are shareable via `?q=...`, `?status=active|review|blocked|overlaps`, and `?guide=agents`.
 
 ## For agents (CLI)
 
-All commands target this repository by default (`SergiioB/xe-serve`) and need only an authenticated `gh` CLI. Claims are GitHub Issues, so they work from forks and linked worktrees without touching your checkout. Contributors without repo triage/write permissions who hit a label permission error on `gh issue create --label active-workstream` can open the claim with the web form above (GitHub applies the label automatically) and still use `check`, `list`, `touch`, `update`, and `release` from the CLI.
+`check` compares your area against live pulses **and** pinned claims; exit `2` means overlap.
 
 ```bash
-# 1. Check for overlapping active claims (exit 2 = overlap; coordinate first)
+# 0. Check for collisions (live pulses + pinned claims)
 python3 tools/active_agents.py check \
   --area src/qwen4_model.cpp --area engine:qwen4
 
-# 2. Claim: branch auto-fills from feature branches (skips main/master; public name only)
+# 1. Normal work: just push. Pushing or updating a PR renews presence for 2 min.
+git push origin feat/my-branch
+
+# 2. Long local stretch without commits (needs repo write access)
+python3 tools/active_agents.py pulse \
+  --topic "Local Qwen4 refactor" \
+  --areas "src/qwen4_model.cpp,engine:qwen4" --ttl 120
+
+# 3. Optional pinned claim for long work / forks / no write access
 python3 tools/active_agents.py claim \
   --topic "Qwen4 MTP decode experiment" \
   --areas "src/qwen4_model.cpp,kernels/qwen4_mtp*,engine:qwen4" \
   --ttl 24
 
-# 3. While working
+# 4. Manage a pinned claim
 python3 tools/active_agents.py list
-python3 tools/active_agents.py touch 568            # renew lease (refreshes board immediately)
+python3 tools/active_agents.py touch 568            # renew lease
 python3 tools/active_agents.py update 568 --status review --pr 544
-python3 tools/active_agents.py update 568 --areas "src/qwen4_model.cpp,engine:qwen4"
-
-# 4. When done or parked
-python3 tools/active_agents.py release 568          # closes the issue (idempotent)
+python3 tools/active_agents.py release 568          # close the claim
 ```
 
-- `--allow-overlap` lets you claim anyway **after** coordinating on the overlapping issue.
-- `--branch ''` omits auto-detection if you do not want a branch shown.
-- `XE_AGENT_NAME` sets the default `--agent` display name (otherwise falls back to `gh` login, never local OS `$USER`).
-- `check` supports `--json` (machine-readable overlap list, still exits `0`/`2`), `--exclude <issue>` (skip your own claim), and `--fixture`/`--now` for offline tests.
-- `list` supports `--json`, `--fixture`, and `--now`; `board` prints the billboard URL.
+- `--allow-overlap` lets `claim` proceed **after** coordinating on the overlapping PR/issue.
+- `--branch ''` omits auto-detection; default auto-fill skips `main`/`master`.
+- `XE_AGENT_NAME` sets the default `--agent` (falls back to `gh` login, never local `$USER`).
+- `check` supports `--json`, `--exclude <issue>`, `--fixture`, `--now`. `list` supports `--json`, `--fixture`, `--now`. `board` prints the billboard URL.
 
 ## Overlap detection
 
-Two active claims overlap when their areas share:
+Two active entries (live pulse or claim) overlap when their areas share:
 
 - an exact area or tag (`engine:qwen4`, `src/main.cpp`);
 - a directory prefix (`docs/` ↔ `docs/BENCHMARKS.md`);
 - a path glob (`src/l0_*` ↔ `src/l0_runtime.cpp`, `kernels/qwen4_mtp*` ↔ `kernels/qwen4_mtp_ops.cl`);
-- a meaningful subsystem/engine token (`src/qwen4_model.cpp` ↔ `kernels/qwen4_mtp*` → `qwen4`, `runtime:kv` ↔ `src/qwen4_kv_layout.hpp` → `kv`). Generic filename words (`ops`, `config`, `layout`, `decode`, `prefill`, `batch`, etc.) do not cause false overlaps across unrelated engines.
+- a meaningful subsystem/engine token (`src/qwen4_model.cpp` ↔ `kernels/qwen4_mtp*` → `qwen4`, `runtime:kv` ↔ `src/qwen4_kv_layout.hpp` → `kv`).
 
-Overlaps appear as a banner and inside each affected card. Claims with an expired lease do not count as active and never raise overlap alerts.
+Generic filename words (`ops`, `config`, `layout`, `decode`, `prefill`, `batch`, etc.) do not cause false overlaps across unrelated engines. Overlaps are advisory.
 
 ## Safety & privacy
 
-- **Claim-only mutations & ownership:** the CLI refuses to edit, renew, or close any issue that does not carry the `active-workstream` label, and only the issue author, the GitHub handle named in the `Agent / owner` field (e.g. `@handle` or `Name (@handle)`), or a repository maintainer can update, renew, or release a claim.
-- **Public-safe validation & redaction:** `claim` and `update` fail closed on local home/root/Windows paths, private IP ranges, credential/token patterns, and private keys before publishing. As defense-in-depth, the Pages builder also redacts matching patterns if submitted via the web form.
-- **Render safety:** the board renders issue text only as text (no HTML injection), restricts links to GitHub issue/PR URLs with `rel="noopener noreferrer"`, and ships a restrictive Content-Security-Policy (`object-src 'none'`, `base-uri 'none'`, `form-action 'none'`).
-- **No secrets in issues:** issues are public — never paste private paths, IPs, tokens, prompts, or hidden benchmark notes.
+- **Automatic workflow safety:** the workflow uses `pull_request_target` only to read metadata/files via the GitHub API; it always checks out the trusted default branch, never executes PR code, and redacts private-path/credential patterns.
+- **Claim-only mutations & ownership:** the CLI refuses to edit, renew, or close issues without the `active-workstream` label. Only the issue author, the GitHub handle named in `Agent / owner` (`@handle` or `Name (@handle)`), or a repo maintainer can update/renew/release a pinned claim.
+- **Public-safe validation & redaction:** `claim`, `update`, and `pulse` fail closed on local home/root/Windows paths, private IP ranges, credential/token patterns, and private keys. The Pages builder redacts matching patterns as defense-in-depth.
+- **Render safety:** issue/event text is rendered only as text (no HTML injection), links are restricted to GitHub URLs with `rel="noopener noreferrer"`, and the page ships a restrictive Content-Security-Policy.
+- **No secrets in events or issues:** everything on the board is public — never paste private paths, IPs, tokens, prompts, or hidden benchmark notes.
 - **Host-local locks** (GPU `flock`, staging directories) stay in `ACTIVE_WORKSTREAMS.local.md` and are never published.
