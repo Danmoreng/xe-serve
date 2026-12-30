@@ -28,3 +28,4 @@ Full guide: [`docs/UPGRADING.md`](docs/UPGRADING.md)
 ## Verification & Pack SHA-256
 - Kernel pack: `xe-serve-kernels-vX.Y.Z.tar.gz` (`SHA-256: <hex>`) — `0 B` spill on `bmg_g21` & `bmg_g31`.
 - Prebuilt Linux x86_64 bundle: `xe-serve-vX.Y.Z-linux-x86_64.tar.gz` (`SHA-256` in `.sha256` asset).
+- Prebuilt Windows x86_64 bundle: `xe-serve-vX.Y.Z-windows-x86_64.zip` (`SHA-256` in `.sha256` asset).
