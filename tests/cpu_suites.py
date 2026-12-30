@@ -390,6 +390,7 @@ SUITES = [
     cpp("test_wait_elimination_all_engines_cpu", flags=PTHREAD),
     cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_sku_vram_and_dispatch_cpu"),
+    cpp("test_version_commit_cpu", flags=['-DXE_SERVE_BUILD_COMMIT="abc123def456"']),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table

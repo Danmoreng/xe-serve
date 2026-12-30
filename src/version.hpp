@@ -19,8 +19,17 @@
 #define XE_SERVE_CAPABILITIES_SCHEMA 1
 #define XE_SERVE_FEATURES "dflash,mtp,vision,loop,tp,lora,responses-beta"
 
-// Git commit of the build, set by CMake at configure time (12 hex). "unknown" outside a git
-// checkout (release tarballs, Docker build context).
+// Git commit of the build (12 hex). "unknown" outside a git checkout (release tarballs, Docker
+// build context). CMake defines XE_SERVE_BUILD_COMMIT_EXTERN on consumers and supplies the string
+// from a tiny generated TU so commits/rebases never invalidate PCHs or engine object caches.
 #ifndef XE_SERVE_BUILD_COMMIT
 #define XE_SERVE_BUILD_COMMIT "unknown"
+#endif
+
+#ifdef XE_SERVE_BUILD_COMMIT_EXTERN
+const char* xe_serve_build_commit() noexcept;
+#else
+inline const char* xe_serve_build_commit() noexcept {
+    return XE_SERVE_BUILD_COMMIT;
+}
 #endif
