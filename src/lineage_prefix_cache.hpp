@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -206,7 +207,10 @@ public:
     // Must leave at least 1 token to evaluate so the engine produces logits for the first output token.
     // On a Snapshot hit, returns a pointer into an internal stable copy (copied out by caller before
     // any subsequent mutation) and truncates deeper lineage checkpoints that will be overwritten.
-    Match match_and_prepare(const std::vector<int>& prompt, bool need_spec, SnapshotT* out_snap) {
+    // A caller can reject numerically incompatible splits before any restore
+    // or truncation. Continue looking for the deepest compatible ancestor.
+    Match match_and_prepare(const std::vector<int>& prompt, bool need_spec, SnapshotT* out_snap,
+                            const std::function<bool(int)>& can_resume = {}) {
         Match m;
         if (!enabled_) {
             clear();
@@ -226,7 +230,7 @@ public:
         if (live_valid_ && (!need_spec || live_has_spec_) &&
             !live_tokens_.empty() && (int)live_tokens_.size() < n_prompt) {
             const int n_live = (int)live_tokens_.size();
-            if (lcp_len(live_tokens_, prompt, n_live) == n_live) {
+            if (lcp_len(live_tokens_, prompt, n_live) == n_live && (!can_resume || can_resume(n_live))) {
                 m.kind = MatchKind::Live;
                 m.matched_len = n_live;
                 ++hits_live;
@@ -248,7 +252,7 @@ public:
             if (clen <= 0) continue;
             const int common = lcp_len(c.tokens, prompt, std::min(clen, n_prompt - 1));
             best_lcp = std::max(best_lcp, common);
-            if (clen < n_prompt && common == clen) {
+            if (clen < n_prompt && common == clen && (!can_resume || can_resume(clen))) {
                 if (need_spec && !c.has_spec) {
                     saw_mode_mismatch = true;
                     continue;
@@ -321,7 +325,16 @@ public:
         live_valid_ = true;
     }
 
-    // Fail-closed invalidation on mid-prefill abort or error (GPU KV may be partially written).
+    // Fail-closed invalidation of the in-flight live state only. Host checkpoints are immutable snapshots of
+    // prefixes already committed; subsequent prefill only writes VRAM rows >= the matched prefix, so those rows
+    // stay valid even when the current request aborts or throws.
+    void invalidate_live() {
+        live_tokens_.clear();
+        live_has_spec_ = false;
+        live_valid_ = false;
+    }
+
+    // Full reset (eviction, layout change, or a fresh prefill from position 0 that overwrites every row).
     void invalidate_all() { clear(); }
 
     void clear() {

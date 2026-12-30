@@ -128,7 +128,6 @@ inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
         case Exl3PrefillDtype::Auto:
             return false;
         case Exl3PrefillDtype::Int8:
-        case Exl3PrefillDtype::Int4:
             return bits2 <= 10;
     }
     return false;

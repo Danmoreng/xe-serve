@@ -246,6 +246,57 @@ kernel void nc_exl3_expert_rot_f16(
     intel_sub_group_block_write_us8((global ushort*)(out_f16 + (long)p * K + k0), o);
 }
 
+// 16-SG/WG (Local=256) high-occupancy twin of nc_exl3_expert_rot_f16 (100% Xe-core occupancy, bit-exact FWHT128, 0 B spill).
+// Grid: (ceil(P * (K / 128) / 16), 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nc_exl3_expert_rot_f16_wg(
+    global const ushort* x_bf16,
+    global const int*    pair_row,        // [P] or 0 (row = pair / in_div)
+    global const half*   suh,             // [slots, K]
+    global const int*    ids,             // [P] slot or -1
+    global half*         out_f16,         // [P, K]
+    const int P, const int K, const int in_div, const float clamp_scale, const float inv_clamp_scale
+) {
+    const int n_blk = K >> 7;
+    const int blk_gid = (int)get_group_id(0) * 16 + (int)get_sub_group_id();
+    const int p = blk_gid / n_blk;
+    if (p >= P) return;
+    const int sl = ids[p];
+    if (sl < 0) return;
+    const int k0 = (blk_gid - p * n_blk) << 7;
+    const int lane = (int)get_sub_group_local_id();
+    const int row = (pair_row != 0) ? pair_row[p] : p / in_div;
+    const ushort8 xraw = intel_sub_group_block_read_us8(x_bf16 + (long)row * K + k0);
+    const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(suh + (long)sl * K + k0));
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float xf = ncx3_bf2f(xraw[j]);
+        if (clamp_scale > 0.0f) xf = ncx3_clamped_relu2(xf, clamp_scale, inv_clamp_scale);
+        v[j] = ncx3_fwht16(xf * (float)as_half(sraw[j]), lane);
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        const float a = v[j], b = v[j + 1];
+        v[j] = a + b; v[j + 1] = a - b;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+        const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+        v[j] = a0 + b0; v[j + 2] = a0 - b0;
+        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+    }
+    ushort8 o;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v[j], b = v[j + 4];
+        o[j] = as_ushort((half)((a + b) * 0.08838834764831845f));
+        o[j + 4] = as_ushort((half)((a - b) * 0.08838834764831845f));
+    }
+    intel_sub_group_block_write_us8((global ushort*)(out_f16 + (long)p * K + k0), o);
+}
+
 // Fused 1-WG-per-pair EXL3 input rotation -> FP16 + exact FP16 row sum out_asum[p] for raw_t256 MoE prefill.
 // Grid: (P, 1, 1), Local: (256, 1, 1) (16 SGs, 0 B spill)
 __attribute__((reqd_work_group_size(256, 1, 1)))

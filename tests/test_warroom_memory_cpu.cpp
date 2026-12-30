@@ -76,8 +76,10 @@ int main() {
         check(h16 > b16 && (h16 % (1ull << 20)) == 0, "headroom still exceeds the bound and is MiB aligned");
         const uint64_t old = align1m(b16 + extra + kDsLoanKeepFreeBytes);
         check(old - h16 == kDsLoanKeepFreeBytes, "removing the duplicate keep-free term frees exactly 256 MiB");
-        check(h16 < (360ull << 20), "decode headroom is about 345 MiB (not 601 MiB)");
-        check(h16 >= (300ull << 20), "decode headroom still covers the 16-row verify scratch");
+        // Decode headroom is ~451 MiB (345 MiB baseline + 40 MiB EXL3 L2 strip + 64 MiB geometric scratch growth
+        // budget), still exactly 256 MiB below the old double-counted ~707 MiB.
+        check(h16 < (470ull << 20), "decode headroom stays bounded (~451 MiB incl. 40 MiB strip + 64 MiB growth budget)");
+        check(h16 >= (400ull << 20), "decode headroom still covers the 16-row verify scratch + strip + growth budget");
     }
     // 2. Bound monotonic and grouped prefill still accounted (and includes the grouped wo_a scratch, s > 16 only).
     {

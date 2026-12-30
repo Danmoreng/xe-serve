@@ -70,17 +70,17 @@ TARGETS = [
      )),
     ("qwen3_gdn", "qwen3_gdn.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     15, True, None),
+     18, True, None),
     # 9 original DFlash kernels plus Nano convolution and two tree masks.
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      12, True, None),
     ("lfm3_ops", "lfm3_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     5, True, None),
+     12, True, None),
     ("hy41_ops", "hy41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     48, True, None),
+     50, True, None),
     ("hy41_ops_decode128", "hy41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DHY41_DECODE128_ONLY",
      46, True, None),
@@ -129,11 +129,11 @@ TARGETS = [
          "q4df_gconv_post_add_rmsnorm_inj_bf16",
          "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_", "q4df_i8_lm_head_inplace_",
      )),
-    # Loaded only for the drafter XMX/W4 switches (14 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64 + 3 opt-in XeDraft-v2 head kernels);
+    # Loaded only for the drafter XMX/W4 switches (12 = 9 + 3 opt-in XeDraft-v2 head kernels);
     # install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     14, False, ("q4df_", "xedraft_v2_head_")),
+     12, False, ("q4df_", "xedraft_v2_head_")),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      14, True, None),
@@ -162,13 +162,19 @@ TARGETS = [
     # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
     # 152 = 147 + 5 (qwen4_ep_* pure Expert Parallelism helpers).
     # 153 = 152 + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
+    # 166 = 157 + 9 (Wave 10B: qwen4_hc_comb_norm_i8only_pre_bf16, qwen4_hc_down_w8g32_a8_pre_m16_n256, qwen4_hc_up_w8g32_a8_i8hn_pre_m64, qwen4_gdn_conv_silu_prefill_qkab, qwen4_gdn_wy_prep_c64_kbf16, qwen4_gdn_wy_recur_c64{_bf16s}_v2_4v, qwen4_qsa_xmx_prefill_{dense,sparse}_2d_bf16).
+    # 167 = 166 + 1 (Wave 11A: qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256 fused HC Part1+Part2).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     156, True, None),
-    # 137 = 136 (main #324) + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
+     171, True, None),
+    # Provably lossless 2-stage certified lm_head (INT6-g128 bounds + compaction + BF16 rescore):
+    # SIMD16 decode M=1, pure 256-GRF, 0-spill gated on bmg_g21 & bmg_g31, zero FP64.
+    ("xe_certified_lm_head", "xe_certified_lm_head.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     3, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     137, False, (
+     139, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -182,21 +188,21 @@ TARGETS = [
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
          "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",
      )),
-    # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill from the 256-GRF build, store/decode from 128-GRF.
+    # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill + split-K verify from 256-GRF, store/decode from 128-GRF.
     ("qwen4_kv_int4", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     5, True, None),
+     6, True, None),
     ("qwen4_kv_int4_decode128", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_INT4_DECODE128_ONLY",
      4, False, (
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
-    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/multislot from 128-GRF (#99).
-    # 51 = 47 + 4 (qwen4_qsa_sparse_s1_ki8_vmf4_g12_{lut256,h2}, qwen4_qsa_tile16_union, qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g4_m16).
+    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill + split-K verify from 256-GRF, store/decode/multislot from 128-GRF (#99).
+    # 57 = 51 + 6 (qwen4_qsa_sparse_verify_xmx_s1_m{2,s4d2,3,4,5} + qwen4_qsa_sparse_verify_xmx_s1_ki8_vmf4).
     ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     51, True, None),
+     57, True, None),
     ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_MANIFOLD_DECODE128_ONLY",
      42, False, (
@@ -243,10 +249,10 @@ TARGETS = [
      64, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
-    # 56 = 54 (PR #322 m32_n320) + 2 (PR #326 m16_n160_sk2, m32_n160_sk2).
+    # 60 = 57 + 3 (W8g32 x A8 HC prefill: down m32_n256, down m32_n320, up m64).
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     57, True, None),
+     60, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_I8_TIERS_DECODE128_ONLY",
      39, False, (
@@ -273,9 +279,10 @@ TARGETS = [
     # 193 = 191 + 2 (exl3_mul1_moe_dec_slab_b6_ha256, exl3_mul1_moe_dec_slab_b7_ha256).
     # 194 = 193 + 1 (exl3_mul1_moe_dec_slab_b6_ha256_fast).
     # 197 = 194 + 3 (exl3_mul1_moe_dec_slab_{b4,b5,b7}_ha256_fast).
+    # (exl3_quad_* are #ifdef EXL3_DECODE128_ONLY and live exclusively in qwen4_exl3_decode128.)
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     197, True, None),
+     198, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
     # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
@@ -284,51 +291,54 @@ TARGETS = [
     # 94 = 92 + 2 (exl3_mul1_moe_dec_slab_b6_ha256, exl3_mul1_moe_dec_slab_b7_ha256).
     # 95 = 94 + 1 (exl3_mul1_moe_dec_slab_b6_ha256_fast).
     # 98 = 95 + 3 (exl3_mul1_moe_dec_slab_{b4,b5,b7}_ha256_fast).
-    # 102 = 98 + 4 (128-GRF W4A4 H128 prep twins: actq_i4_g256, silu_mul_actq_i4_g256{,_gu}, actq_i4_row).
+    # 102 = 98 + 4 (exl3_quad_rot_asum_mwg + exl3_quad_dec_b{6,8,10}).
+    # 103 = 102 + 1 (exl3_input_had128_silu_mul_actq_row_reg 1-pass reg-only SwiGLU+H128+INT8 row prep).
+    # 106 = 103 + 3 (exl3_input_had128_{actq_row_reg,gdn_norm_sig_actq_row,silu_gu_actq_row_reg}).
+    # 110 = 106 + 4 (NemoChonk EXL3 three-bit expert decode).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     102, False, (
-         "exl3_pair_", "exl3_sh_", "exl3_silu_mul_",
+     110, False, (
+         "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 36 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
-    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
-    #    + INT8 row pure-int32 GEMM + FP16 GEMM + INT4 g64 actq + INT4 K=64 DPAS GEMM
-    # 45 = 36 baseline + 9 Wave-2 734 TOPS INT4xINT4 K=64 (Local=512: row/g256/g512 actq, fused SwiGLU actq, GEMM).
-    # 47 = 45 + 2 separate-buffer fused SwiGLU+H128+INT4 K=64 prep kernels (exl3_dp_silu_mul_actq_i4_g256, _g512) for Muse.
+    # 28 = 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16) + 6 INT8 slab strip dequant (b4..b10)
+    #    + INT8 g128 GEMM + INT8 g128 grouped GEMM + FP16 GEMM
+    #    + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
+    #    + INT8 row pure-int32 GEMM
+    # 30 = 28 + 2 exact-int32 Split-K (exl3_dp_gemm_i8_row_sk_p0, _p1)
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     47, True, None),
+     30, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     116, True, None),
+     120, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     78, False, ("nc_",)),
+     91, False, ("nc_",)),  # 82 + paired GDP, grouped scoring, 4 full-tile FP8 GEMVs
     # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
-    # 7 = 1 + 6 (nc_exl3_plan_small, nc_exl3_plan_m16, nc_exl3_pair_slots, nc_exl3_expert_rot_f16, nc_exl3_expert_rot_f16_asum, nc_exl3_expert_rot_i8_g128).
+    # 8 = 1 + 7 (nc_exl3_plan_small, nc_exl3_plan_m16, nc_exl3_pair_slots, nc_exl3_expert_rot_f16, nc_exl3_expert_rot_f16_wg, nc_exl3_expert_rot_f16_asum, nc_exl3_expert_rot_i8_g128).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
      "-cl-std=CL3.0",
-     7, True, None),
+     8, True, None),
     # Muse Glimmer 1.5 (30B) + DFlash-2 Assistant + Native ViT-G/14 Vision Encoder: fractional_q4 (gs=256), NVFP4 (gs=16),
     # BF16, int4_affine/int8_symmetric (gs=32) vision, centered sandwich RMSNorm, QAT fractional_q4 (gs=32) global KV,
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     120, True, None),  # 120 = 119 + 1 (mg_tp2_ar_unpack_add_i8_post_pre_norm_bf16)
+     142, True, None),  # 141 + fused BF16 vision FC1 (bias + exact GELU)
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     98, False, ("mg_",)),
+     112, False, ("mg_",)),
     # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
     # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     8, True, None),
+     9, True, None),
     # Optional DFlash-2 1-fork tree verification kernels (kernels/qwen4_tree_kernels.cl): pure 128-GRF, 0-spill gated.
     ("qwen4_tree", "qwen4_tree_kernels.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
@@ -348,7 +358,45 @@ TARGETS = [
     # Optional XeDraft-v2 L2-resident 16K INT4 g128 shortlist draft head (kernels/xedraft_v2_l2_head.cl): pure 128-GRF, 0-spill gated.
     ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     6, True, None),
+     5, True, None),
+    # Optional XeFITQ v4.1 decode, speculative verify, Zipf-MCKP embed gather & rotated LoRA merge
+    # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    ("xefitq_v4_decode", "xefitq_v4_decode.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     73, True, None),
+    # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 fallback + 1/8 bpw Bresenham strips)
+    # (kernels/xefitq_v4_prefill.cl): auto-large-GRF (eu=8 ActQ/Strip, eu=4 XMX GEMM), 0-spill gated on bmg_g21 & bmg_g31.
+    # 57 = 52 + 5 (Wave 11A: multi2/multi3 g128 ActQ + fused GDN norm-sig / Attn gate / SiLU-mul g128 ActQ).
+    ("xefitq_v4_prefill", "xefitq_v4_prefill.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-enable-auto-large-GRF-mode",
+     57, True, None),
+    # Optional KroQ / XeFITQ v4.1 single-pass direct-register INT8 XMX batch/spec-verify (M=2..32, H_128_out)
+    # (kernels/xefitq_v4_batch_xmx.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    ("xefitq_v4_batch_xmx", "xefitq_v4_batch_xmx.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     23, True, None),
+    # Optional KroQ / XeFITQ v4.1 GPU-driven grouped MoE kernels (256-GRF M=128 + M=64 g128 + W10B M192 g128 + bucketed XMX)
+    # (kernels/xefitq_v4_moe.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    ("xefitq_v4_moe", "xefitq_v4_moe.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     66, True, None),
+    # Optional 128-GRF companion for decode / small-batch / bucket-actq (row + g128 + tile_g128) / fused-actq kernels in kernels/xefitq_v4_moe.cl (2x thread occupancy).
+    ("xefitq_v4_moe_decode128", "xefitq_v4_moe.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXF_MOE_DECODE128_ONLY",
+     32, True, None),
+    # Optional MiniCPM-o 5.5 kernels (device-indexed INT4 g128 & BF16 MoE, 32M x 64N XMX worklist prefill,
+    # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
+    ("minicpmo55_ops", "minicpmo55_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     21, True, None),
+    ("minicpmo55_ops_decode128", "minicpmo55_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMINICPMO55_DECODE128_ONLY",
+     14, True, None),
+    # Optional in-graph 64B-coalesced posted-P2P / Host-USM mailbox & experimental INT32 ring collectives
+    # (kernels/xe_p2p_mailbox.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31, 0 FP64.
+    ("xe_p2p_mailbox", "xe_p2p_mailbox.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     5, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

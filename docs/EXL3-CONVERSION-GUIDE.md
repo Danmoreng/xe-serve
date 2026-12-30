@@ -151,14 +151,14 @@ xe-serve --model ~/models/Nemotron-3.5-Lightning-30B-A3B-exl3 --max-seq 8192 --c
 # Inkling-2: xe-serve serve --model <dir>   (no public EXL3 checkpoint yet)
 ```
 
-## 6. `--exl3-prefill-dtype auto|fp16|int8|int4` (env `XE_EXL3_PREFILL_DTYPE`)
+## 6. `--exl3-prefill-dtype auto|fp16|int8` (env `XE_EXL3_PREFILL_DTYPE`)
 
-| Engine | `auto` (default) | `fp16` | `int8` | `int4` *(strictly opt-in)* |
-|---|---|---|---|---|
-| Qwen4 | INT8 zero-bias kernels for routed experts at `<= 5 bpw`; exact FP16 above | Exact FP16 | INT8 W8xA8 at `<= 5 bpw` | `734 TOPS` `INT4×INT4` (`K=64`) L2-Strip on dense spine (`<= 5 bpw`, `M >= 256`; keep `auto` on MoE where routed experts dominate) |
-| Qwen3.8 / Llama-3.1 | INT8 **L2-Strip** (dequant once into L2, one XMX GEMM) for `<= 5 bpw`, from `256` rows | Exact FP16 strips from `1,536` rows | Same as `auto` | Opt-in `734 TOPS` `INT4×INT4` L2-Strip (`0.5 B/wt`, `2×` L2 strip width; gate on KL + AB/BA wall time) |
-| Gemma-4 12B | Exact FP16 L2-Strip (`--prefill-chunk 2048`): the 48-layer residual + logit softcap amplifies INT8 prefill noise past the KL gate | Same | Opt-in INT8 (`1.38–1.56×` faster, DFlash `K=4` `ndiff = 0`) | Opt-in `INT4×INT4` L2-Strip (experimental; check KL first) |
-| NemotronH | Spine INT8 at load, experts on FP16 prefill kernels | Not tested | Not tested | Not wired |
+| Engine | `auto` (default) | `fp16` | `int8` |
+|---|---|---|---|
+| Qwen4 | INT8 zero-bias kernels for routed experts at `<= 5 bpw`; exact FP16 above | Exact FP16 | INT8 W8xA8 at `<= 5 bpw` |
+| Qwen3.8 / Llama-3.1 | INT8 **L2-Strip** (dequant once into L2, one XMX GEMM) for `<= 5 bpw`, from `256` rows | Exact FP16 strips from `1,536` rows | Same as `auto` |
+| Gemma-4 12B | Exact FP16 L2-Strip (`--prefill-chunk 2048`): the 48-layer residual + logit softcap amplifies INT8 prefill noise past the KL gate | Same | Opt-in INT8 (`1.38–1.56×` faster, DFlash `K=4` `ndiff = 0`) |
+| NemotronH | Spine INT8 at load, experts on FP16 prefill kernels | Not tested | Not tested |
 
 `XE_EXL3_DENSE_STRIP=0` restores per-tile kernels (same-binary A/B). L2-Strip ran on silicon only on `bmg_g31` (B70); `bmg_g21` cards pass the `0 B` spill gate but are untested.
 

@@ -1,6 +1,16 @@
-# Quantization Tiers: EXL3 and XeBit, and the Intel Arc Picker
+# Quantization Tiers: KroQ, EXL3, MXFP4, XeBit & the Intel Arc Picker
 
-From `v0.15.0` the recommended Qwen4-35B-A3B format across Intel Arc cards is **EXL3** (`4.17` on 24–32 GB, **`3.65`** / **`3.17`** on 10–16 GB; open `mul1` trellis format, no conversion; see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md)). All 4 XeBit tiers stay supported with zero regressions. All tiers share one PLE table repo ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE)). Upgrade steps: [`AGENT-UPGRADE-v0.15.0.md`](AGENT-UPGRADE-v0.15.0.md). Per-card recipes: [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). Speeds: [`BENCHMARKS.md`](BENCHMARKS.md).
+`xe-serve` natively executes **`KroQ`** (*Kronecker-Fisher Quantization*, Apache-2.0, canonical **`KRQ1`/`KRZ1`** + legacy **`XEV4`/`XEZ4`** compat) as its flagship format across all **12 model engines**, alongside zero-conversion public **EXL3 (`mul1`)**, **MXFP4**, **INT4 QAT (`W4A8`)**, **FP8**, and **XeBit**.
+
+- **Picking a KroQ tier or converting BF16 → KroQ:** see **[`KROQ-GUIDE.md`](KROQ-GUIDE.md)** (2-sided Kronecker-Fisher, `1/8 bpw` Bresenham, `Lever F`, `Zipf-MCKP`, `+0 B` Forward-KL healing, `0x3600` zero-SLM, `4 KiB` MoE slabs, verified `LFM3-1.7B` 6/6 wins at `4.0` & `3.0 bpw`, and cross-vendor `Intel Xe2` + `NVIDIA CUDA` receipts).
+- **Picking an open public EXL3 (`mul1`) checkpoint:** see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md). All 4 XeBit tiers stay supported with zero regressions; all Qwen4 tiers share one PLE table repo ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE)). Per-card recipes: [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). Speeds: [`BENCHMARKS.md`](BENCHMARKS.md).
+
+| Format | Best When... | Native Engines | Key Strengths |
+|---|---|---|---|
+| **KroQ** (`KRQ1`/`KRZ1`, `XEV4`/`XEZ4` compat) | **Flagship quality-per-byte (`2.5–4.0 bpw`)** or custom conversions | All **12** engines | 2-sided Kronecker-Fisher, `1/8 bpw` Bresenham (`37` rungs), `Zipf-MCKP` tied vocab, `0x3600` zero-SLM, `0 B`-pad `4 KiB` MoE slabs, `-13.2%..-14.26%` KL vs `EXL3-mul1 (KF-calib)` (`LFM3-1.7B` `4.0`/`3.0`) |
+| **EXL3 (`mul1`)** | **Zero-conversion public Hugging Face checkpoints** | 11 engines | Largest existing HF catalog (`Qwen4`, `Muse-30B`, `NemoChonk`, `DeepSeek-V4.1`, `GLM-5.3`, `Gemma-4`); `92–94%` B70 kernel MBU |
+| **MXFP4 / INT4 QAT / FP8** | **Official vendor-published quant checkpoints** | `NemoChonk`, `Muse`, `DeepSeek`, `GLM`, `Inkling-2` | Load upstream Mistral / Meta / DeepSeek / Zhipu weights unmodified |
+| **XeBit (`4.3–8.6`)** | **Legacy Qwen4 / Qwen3.8 / NemotronH / Gemma-4 packs** | `Qwen4`, `Qwen3.8`, `Gemma-4`, `NemotronH`, `Llama` | Supported with zero regressions; `EXL3` and `KroQ` beat XeBit on quality-per-GiB |
 
 Peak GDDR6 bandwidth: **B70 / B65 `608 GB/s` · B60 / B580 `456` · B570 `380` · Pro B50 `224`**.
 

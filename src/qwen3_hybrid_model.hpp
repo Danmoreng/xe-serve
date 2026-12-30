@@ -63,6 +63,8 @@ struct Q3PackedLinear {
     // Native EXL3 (mul1): one part per HF linear, each writing its column range of the fused output (bits == 0).
     std::vector<Q4Exl3Part> exl3_parts;
     bool is_exl3() const { return !exl3_parts.empty(); }
+    int xefitq_id = -1; // Index into Qwen3HybridEngine::XeFitqState::linears (bits == 0)
+    bool is_xefitq() const { return xefitq_id >= 0; }
 };
 
 // Quantize BF16 row-major [N, K] to INT8 VNNI [N/16, K/32, 8, 16] + F32 scales [N]
@@ -206,6 +208,8 @@ public:
     ze_kernel_handle_t k_qkv_gate_rope_i8_ = nullptr; // --kv-quant int8 (shared with Qwen4)
     ze_kernel_handle_t k_attn_dec_i8_ = nullptr;
     ze_kernel_handle_t k_attn_pre_i8_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_i8_m64_g2_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_bf16_m64_g2_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_ring_ = nullptr;
     ze_kernel_handle_t k_gdn_prep_qkab_ = nullptr;
@@ -220,6 +224,10 @@ public:
     ze_kernel_handle_t k_tp_ar_reduce_ = nullptr;
     ze_kernel_handle_t k_tp_ar_host_small_ = nullptr;
     ze_kernel_handle_t k_tp_ar_host_pipe_ = nullptr;
+    ze_kernel_handle_t k_tp_quant_slice_i8_ = nullptr;
+    ze_kernel_handle_t k_tp_rs_dequant_sum2_i8_ = nullptr;
+    ze_kernel_handle_t k_tp_ag_dequant_i8_ = nullptr;
+    ze_kernel_handle_t k_tp_rs_i8_add_rmsnorm_q8_ = nullptr;
     ze_kernel_handle_t k_attn_s2_ = nullptr;
     ze_kernel_handle_t k_attn_verify_shared_kv_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
@@ -343,7 +351,9 @@ public:
         void* h_ag = nullptr;
         void* d_peer_norms = nullptr;
         void* peer_norm = nullptr;
-        bool sp = false, overlap = false, active_sp = false;
+        void* peer_hidden = nullptr;
+        void* d_i8_send = nullptr;
+        bool sp = false, overlap = false, active_sp = false, gather_hidden_for_mtp = false, prefill_int8 = false;
         struct Copy { void* dst; const void* src; size_t bytes; };
         std::vector<Copy> copies;
     } tp_;
@@ -534,8 +544,13 @@ private:
     void launch_exl3_lm_head_logits(void* hidden, void* logits, int rows);
     void load_exl3_kernels(const std::string& kernel_dir);
     void load_exl3_weights(const std::string& model_dir);
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
+    void load_xefitq_weights(const std::string& model_dir);
+    void launch_xefitq_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off = 0);
-    void launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M, bool prequant, bool sp);
+    void launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M, bool prequant, bool sp,
+                                  const void** deferred_rs_peer_src = nullptr);
     void launch_mtp_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void enqueue_gdn_chunked(const Q3LayerWeights& lw, int M, void* ab_ptr, int ab_stride, int qkvz_stride,
                              bool fuse_out_actq);
@@ -545,7 +560,7 @@ private:
     void enqueue_allreduce(void* buf, int M);
     void enqueue_reduce_scatter(void* buf, int M);
     void enqueue_gather(int M);
-    void launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather);
+    void launch_from_norm(const Q3PackedLinear& lin, void* out, int M, bool gather, bool ag_prequant = false);
     void project_head(void* hidden, void* logits, int rows);
     void draft_candidates(void* hidden, void* local_logits, int rows, int k, void* vals, void* ids);
     void enqueue_top64(void* logits, int rows);
@@ -568,7 +583,8 @@ public:
     Qwen3HybridTPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                        const std::string& model_dir, int max_seq, int prefill_chunk,
                        Q3KvQuant kv_quant = Q3KvQuant::Bf16,
-                       const std::string& mtp_weights_path = "");
+                       const std::string& mtp_weights_path = "",
+                       bool tp_prefill_int8 = false);
     ~Qwen3HybridTPGroup();
 
     Qwen3HybridEngine& leader() { return *ranks_.front(); }

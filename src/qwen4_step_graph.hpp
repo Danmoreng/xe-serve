@@ -58,6 +58,7 @@ struct Q4StepGraphKey {
     Q4QsaChunkShape qsa;
     int stage_bank = 0;          // host prefill staging bank (0 or 1 when double-buffered)
     uint8_t gdn_state_dtype = 0; // GdnStateDtype (0 = F32, 1 = BF16); separates FP32 vs BF16 S_state graphs
+    uint8_t cert_tau_k = 0;      // certified lm_head K threshold (0 = full BF16 / not certified)
     bool operator==(const Q4StepGraphKey&) const = default;
 };
 
@@ -65,7 +66,7 @@ struct Q4StepGraphKeyHash {
     size_t operator()(const Q4StepGraphKey& k) const noexcept {
         uint64_t h = 14695981039346656037ULL;
         for (int v : {k.M, k.slot, k.bucket, (k.lm_head ? 2 : 0) | (k.verify ? 1 : 0), k.qsa.m_dense,
-                      k.qsa.score_stride, k.stage_bank, (int)k.gdn_state_dtype}) {
+                      k.qsa.score_stride, k.stage_bank, (int)k.gdn_state_dtype, (int)k.cert_tau_k}) {
             h = (h ^ (uint64_t)(uint32_t)v) * 1099511628211ULL;
         }
         return (size_t)h;

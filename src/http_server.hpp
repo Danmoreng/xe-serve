@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "prompt_progress.hpp"
 #include "qwen4_image_cache.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "queue_wait_stats.hpp"
@@ -78,12 +79,19 @@ struct GenerateRequest {
     // publishes the resolved prefix-hit length here as soon as admission/lookup knows it (-1 = unknown).
     bool cache_control_present = false;
     std::shared_ptr<std::atomic<int>> cache_read_tokens;
+    // Optional llama-server-style prefill progress callback (set only when stream && return_progress).
+    xe2::PromptProgressCallback on_prompt_progress;
 };
 
 // Backends call this when prefix-cache lookup resolves. It is deliberately atomic: continuous
 // batching resolves on the GPU scheduler thread while the HTTP worker is already waiting for tokens.
 inline void report_cache_read_tokens(const GenerateRequest& req, int tokens) {
     if (req.cache_read_tokens) req.cache_read_tokens->store(std::max(0, tokens), std::memory_order_release);
+}
+
+inline bool report_prompt_progress(const GenerateRequest& req, int total, int cache, int processed, int64_t time_ms) {
+    if (!req.on_prompt_progress) return true;
+    return req.on_prompt_progress(xe2::clamp_prompt_progress(xe2::PromptProgress{total, cache, processed, time_ms}));
 }
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };

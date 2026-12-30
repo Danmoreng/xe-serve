@@ -30,6 +30,17 @@ int main() {
             return 1;
         }
     }
+    // E4: when max_comp_g <= 4096 (<= 16K tokens), every row fits in SLM whole regardless of score_stride or M=16.
+    const int comp_cases[][4] = {{16, 8192, 2300, 0}, {16, 8192, 4096, 0}, {16, 8192, 4097, 8},
+                                 {16, 16384, 3072, 0}, {1, 16384, 4096, 0}, {8, 16384, 8192, 0},
+                                 {8, 16384, 8193, 16}, {16, 16384, 8192, 8}};
+    for (const auto& c : comp_cases) {
+        const int got = xe2::qwen4_qsa_topk_hist_groups(c[0], c[1], c[2]);
+        if (got != c[3]) {
+            std::fprintf(stderr, "FAIL qwen4_qsa_topk_hist_groups(%d, %d, %d) = %d, want %d\n", c[0], c[1], c[2], got, c[3]);
+            return 1;
+        }
+    }
     for (int r = 1; r <= xe2::kQsaTopkHistRows; ++r) {
         if (r * xe2::qwen4_qsa_topk_hist_groups(r, 1 << 20) > xe2::kQsaTopkCandRegions) {
             std::fprintf(stderr, "FAIL rows=%d overflow the candidate regions\n", r);

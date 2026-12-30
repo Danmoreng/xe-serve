@@ -21,6 +21,9 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 namespace xe2 {
 namespace nvme_io {
@@ -35,32 +38,65 @@ inline uint64_t align_up(uint64_t n) {
 }
 
 struct AlignedBuf {
+    static constexpr size_t kMmapThreshold = 256ULL << 10;
     uint8_t* ptr = nullptr;
     size_t cap = 0;
+    bool mapped = false;
     AlignedBuf() = default;
     explicit AlignedBuf(size_t n) { alloc(n); }
-    ~AlignedBuf() { std::free(ptr); }
+    ~AlignedBuf() { reset(); }
     AlignedBuf(const AlignedBuf&) = delete;
     AlignedBuf& operator=(const AlignedBuf&) = delete;
-    AlignedBuf(AlignedBuf&& o) noexcept : ptr(o.ptr), cap(o.cap) {
+    AlignedBuf(AlignedBuf&& o) noexcept : ptr(o.ptr), cap(o.cap), mapped(o.mapped) {
         o.ptr = nullptr;
         o.cap = 0;
+        o.mapped = false;
     }
     AlignedBuf& operator=(AlignedBuf&& o) noexcept {
         if (this != &o) {
-            std::free(ptr);
+            reset();
             ptr = o.ptr;
             cap = o.cap;
+            mapped = o.mapped;
             o.ptr = nullptr;
             o.cap = 0;
+            o.mapped = false;
         }
         return *this;
     }
+    void reset() noexcept {
+        if (ptr) {
+#if !defined(_WIN32)
+            if (mapped) ::munmap(ptr, cap);
+            else std::free(ptr);
+#else
+            ::_aligned_free(ptr);
+#endif
+        }
+        ptr = nullptr;
+        cap = 0;
+        mapped = false;
+    }
     void alloc(size_t n) {
-        std::free(ptr);
-        cap = static_cast<size_t>(align_up(n == 0 ? kAlign : n));
-        ptr = static_cast<uint8_t*>(std::aligned_alloc(kAlign, cap));
-        if (!ptr) throw std::bad_alloc();
+        reset();
+        const size_t bytes = static_cast<size_t>(align_up(n == 0 ? kAlign : n));
+#if !defined(_WIN32)
+        if (bytes >= kMmapThreshold) {
+            void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) throw std::bad_alloc();
+            ptr = static_cast<uint8_t*>(p);
+            cap = bytes;
+            mapped = true;
+            return;
+        }
+        void* p = std::aligned_alloc(kAlign, bytes);
+#else
+        void* p = ::_aligned_malloc(bytes, kAlign);
+#endif
+        if (!p) throw std::bad_alloc();
+        ptr = static_cast<uint8_t*>(p);
+        cap = bytes;
+        mapped = false;
     }
 };
 
@@ -284,6 +320,27 @@ inline int pick_quota_victim(const std::vector<QuotaCandidate>& cands, uint32_t 
 inline double persist_score(uint32_t tokens, uint64_t bytes) {
     const double gb = static_cast<double>(std::max(bytes, uint64_t{1})) / (1024.0 * 1024.0 * 1024.0);
     return static_cast<double>(tokens) / gb;
+}
+
+// Geometric ancestor-subsumption rule for flat NVMe blobs: a shorter strict prefix whose length
+// is at least half the longer descendant (e.g. consecutive multi-turn snapshots or 2-token
+// prompt/boundary pairs) is superseded by the longer leaf, while short shared system prompts
+// (< descendant / 2) remain eligible so new conversations still get cold-restart hits.
+inline bool is_superseded_nvme_ancestor(const std::vector<int32_t>& shorter,
+                                        const std::vector<int32_t>& longer) {
+    if (shorter.empty() || shorter.size() >= longer.size()) return false;
+    if (shorter.size() * 2 < longer.size()) return false;
+    return std::memcmp(shorter.data(), longer.data(), shorter.size() * sizeof(int32_t)) == 0;
+}
+
+// Returns true when `cand` is superseded by any already-kept longer snapshot on NVMe
+// (matches NvmeHostBlobStore::prune_superseded_ancestors so idle passes never ping-pong).
+inline bool is_superseded_by_kept(const std::vector<int32_t>& cand,
+                                  const std::vector<std::vector<int32_t>>& kept) {
+    for (const auto& longer : kept) {
+        if (is_superseded_nvme_ancestor(cand, longer)) return true;
+    }
+    return false;
 }
 
 } // namespace nvme_io

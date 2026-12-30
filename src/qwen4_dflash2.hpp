@@ -414,6 +414,7 @@ public:
     bool xedraft_hints() const { return xe_hints_; }
     int xedraft_passes() const { return xe_passes_; }
     int max_draft() const { return q4_dflash2_effective_max_draft(cfg_.block_size, target_.max_decode_batch_); }
+    bool rate_k() const { return rate_k_; }
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     bool defer_ctx() const { return defer_ctx_; }
@@ -463,20 +464,29 @@ public:
     // Returns true when this drafter (the batch leader) can execute slots[0..n_slots-1] in ONE
     // packed <= 16-row batched propose pass (reading shared drafter weights once instead of n_slots times).
     bool can_batch_propose(const Q4DFlash2BatchSlot* slots, int n_slots) const;
+    // Pinned host staging banks for multi-chunk batched propose: C=16 at K=7 packs 16 x (1 + 7) = 128
+    // rows into 8 <=16-row chunks, so 8 banks pipeline the full C=16 K=7 round onto the replay queue
+    // without an inter-chunk sync_replay_queue(). Rounds exceeding kBatchStageBanks async batched chunks
+    // trigger a wrap-around sync_replay_queue() strictly before bank 0 is reused (Q4DFlashStageBankTracker).
+    // Staging banks stay live for the replay queue until sync_replay_queue(); callers never invoke
+    // reset_state() while async batched proposes are in flight.
+    static constexpr int kBatchStageBanks = kQ4DFlashBatchStageBanks;
     // Batched multi-slot propose: runs shared linear/FFN/lm_head projections ONCE across M_tot = sum(1 + k_i) <= 16
     // while keeping every slot's gconv boundaries, DSpine injection, RoPE positions, KV ring, compact ring rows,
     // and CandidateSelector edge scores 100% isolated (bit-exact with serial propose_submit). Writes each slot's
     // h_cand_idx_ and h_edge_scores_ so per-slot propose_finish() runs unchanged.
     // Returns true when submitted asynchronously on the replay queue (caller syncs before propose_finish).
-    bool propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots);
+    bool propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots, int stage_bank = 0);
     void sync_propose(); // waits for the replay queue of every drafter GPU
     bool can_parallel_finish() const { return !is_xedraft_ || xe_passes_ == 1; }
     void note_propose_finish(int K, const SamplingParams& sp);
     void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                         int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr,
-                        bool record_finish = true);
+                        bool record_finish = true, Qwen4AdaptiveK* early_stop_policy = nullptr,
+                        int* chosen_k_out = nullptr);
     void propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp, Sampler& sampler,
-                 int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
+                 int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr,
+                 Qwen4AdaptiveK* early_stop_policy = nullptr, int* chosen_k_out = nullptr);
     // 2-Block Chained DFlash-2: stages Block 1's saved self-attention K/V into uncommitted ring slots
     // [blk1_pos .. blk1_pos + blk1_k - 1] (disjoint from the live sliding window since ring_cap >= 2*window)
     // and runs Block 2 anchored at (anchor_tok, blk1_pos + blk1_k) to draft K2 additional tokens.
@@ -514,6 +524,7 @@ private:
     L0Runtime& l0_;                     // rank 0
     Q4DFlash2Config cfg_;
     bool is_xedraft_ = false;
+    float proposal_temp_scale_ = 1.0f;
     XeDraftConfig xedraft_cfg_;
     bool xe_hints_ = false;
     bool xe_host_copy_bonus_ = false; // v3+: apply copy_bonus in propose_finish() instead of open_k attention hints
@@ -555,6 +566,7 @@ private:
     int n_taps_ = 0;
     Head head_ = Head::Shadow;
     int head_v_ = 0;        // draft head rows over all drafter GPUs
+    int exl3_prefix_cols_ = 0; // 0 = full, otherwise whole 1024-logit top-16 chunks at the original stride
     int static_n_ = 0;      // CompactInt8: fixed rows over all drafter GPUs
     int ring_n_ = 0;        // CompactInt8: ring rows over all drafter GPUs (XE_DFLASH_COMPACT_RING, default 4096)
     std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
@@ -574,6 +586,7 @@ private:
     bool use_xmx_attn_ = true;  // XE_DFLASH_NO_XMX_ATTN=1: scalar q4df_block_attn_split_bf16 fallback
     bool use_graph_ = true;     // XE_DFLASH_NO_GRAPH=1: eager propose() / ingest_context() (same-session A/B)
     bool use_topk16_ = true;    // XE_DFLASH_TOPK64=1 (or selector_top_k > 16): qwen4_topk64_s1/s2
+    bool rate_k_ = false;
     bool adaptive_k_ = false;   // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     // propose lists then start with a barrier, which orders them after all earlier work on the replay queue.
@@ -596,10 +609,12 @@ private:
 
     // Pinned per-step inputs. Every drafter GPU copies them (the --tp ranks share one L0 context).
     uint16_t* h_blk_emb_ = nullptr;     // pinned [draft_rows_, H]: row 0 = anchor embedding, then mask embeddings
-    uint16_t* h_batch_emb_ = nullptr;   // pinned [scratch_rows_, H]: packed multi-slot batch embeddings (leader only)
+    std::array<uint16_t*, kBatchStageBanks> h_batch_emb_banks_{}; // pinned [scratch_rows_, H] x kBatchStageBanks (leader only)
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
+    static constexpr int kPrefillIngestArgRingSlots = 64; // pinned {pos0, r0} ring for chunked prefill ingest
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
     int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
+    int* h_ingest_args_ring_ = nullptr; // pinned [kPrefillIngestArgRingSlots * 2] {pos0, r0} for prefill chunks
 
     // XE_DFLASH_TP=1: CandidateSelector codebooks stay in host RAM (BF16 [V, 256]), shared across slots.
     std::shared_ptr<const std::vector<uint16_t>> h_sel_pred_cb_;

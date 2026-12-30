@@ -479,3 +479,94 @@ kernel void ncv_gelu_tanh_bf16(
     const float t = tanh(0.7978845608028654f * (v + 0.044715f * v * v * v));
     x[i] = ncv_f2bf(0.5f * v * (1.0f + t));
 }
+
+// Rebuild one 128 x 128 EXL3 block in place. The incoming FP16 values
+// are the exact MUL1 codebook entries in [N/16,K/16,8,16] VNNI format.
+// Reproduce exl3_unpack_matrix_bf16_crop's butterfly and rounding order.
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#define NCV_WHT(v, count) do { \
+    _Pragma("unroll") \
+    for (int d = 1; d < count; d *= 2) { \
+        _Pragma("unroll") \
+        for (int i = 0; i < count; i += 2*d) { \
+            _Pragma("unroll") \
+            for (int j = 0; j < d; ++j) { \
+                float a = v[i+j], b = v[i+j+d]; \
+                v[i+j] = a+b; v[i+j+d] = a-b; \
+            } \
+        } \
+    } \
+} while(0)
+__attribute__((reqd_work_group_size(512, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void ncv_unpack_bf16(
+    global uint* restrict w,
+    global const half* restrict su,
+    global const half* restrict sv,
+    const int K
+) {
+    const int tid = (int)get_local_id(0);
+    const int lane = (int)get_sub_group_local_id();
+    const int nb = (int)get_group_id(0);
+    const int k0 = (int)get_group_id(1) * 128;
+    const int n = tid & 127, q = tid >> 7;
+    const float inv = 0x1.6a09e6p-4f;
+    local float tile[128][128];
+    w += nb * 8 * K * 8 + k0 * 8;
+    su += k0;
+    sv += nb * 128;
+    {
+        float v[32];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint8 u = intel_sub_group_block_read8(w + (n >> 4)*K*8 + q*256 + i*128);
+            float16 f = convert_float16(as_half16(u));
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) v[16*i+j] = f[j];
+        }
+        NCV_WHT(v, 32);
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) tile[q*32+j][n] = v[j];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int k = q*8+i;
+        float v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = tile[k+j*32][n];
+        NCV_WHT(v, 4);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float x = (v[j] * inv) * (float)su[k+j*32];
+            #pragma unroll
+            for (int d = 1; d < 16; d <<= 1) {
+                const float y = intel_sub_group_shuffle_xor(x, d);
+                x = (lane & d) ? y - x : x + y;
+            }
+            tile[k+j*32][n] = x;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int k = (tid >> 4)*4 + i*2;
+        uint pair[8];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = tile[k+r][j*16+lane];
+            NCV_WHT(v, 8);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint b = ncv_f2bf((v[j] * inv) * (float)sv[j*16+lane]);
+                if (!r) pair[j] = b;
+                else pair[j] |= b << 16;
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) w[j*K*8 + k*8 + lane] = pair[j];
+    }
+}
+#undef NCV_WHT

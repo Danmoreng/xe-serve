@@ -3,10 +3,12 @@
 
 #include "muse_glimmer_vision.hpp"
 #include "vision_sidecar.hpp"
+#include "env_flag.hpp"
 #include "json_mini.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
+#include "webp_dynload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -326,6 +328,7 @@ struct VisLinear {
     void* sc_dev = nullptr;   // F16 [N, K/32]
     void* mn_dev = nullptr;   // F16 [N, K/32] (Q4 only)
     void* bias_dev = nullptr; // optional BF16 [N]
+    bool native_bf16 = false; // excludes unpacked EXL3 and converted weights
     bool host = false;        // w_dev is BF16 in pinned host RAM: stage it in VRAM before use
 
     size_t bf16_bytes() const { return static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t); }
@@ -478,6 +481,7 @@ struct MuseGlimmerVisionEncoder::Impl {
     ze_kernel_handle_t k_vis_rope_2d = nullptr;
     ze_kernel_handle_t k_vis_attn = nullptr;
     ze_kernel_handle_t k_vis_attn_xmx = nullptr; // null on older kernel packs, or with XE_MUSE_VIS_XMX_ATTN=0
+    ze_kernel_handle_t k_vis_fc1_gelu = nullptr; // optional on older kernel packs
     ze_kernel_handle_t k_vis_pixel_shuffle = nullptr;
 
     // Weights
@@ -673,6 +677,7 @@ struct MuseGlimmerVisionEncoder::Impl {
                 throw std::runtime_error("MuseGlimmerVision: shape mismatch for BF16 linear '" + base + "'");
             }
             lin.fmt = VisLinFmt::BF16;
+            lin.native_bf16 = tv_w.dtype == "BF16";
             if (host_weights) {
                 std::vector<uint16_t> bf16;
                 read_tensor_bf16_host(st, stream, tv_w, bf16);
@@ -757,6 +762,13 @@ struct MuseGlimmerVisionEncoder::Impl {
         k_vis_gather_rows   = rt->get_kernel(mod128, "mg_vis_gather_rows_bf16");
         k_vis_rope_2d       = rt->get_kernel(mod128, "mg_vis_rope_2d_bf16");
         k_vis_attn          = rt->get_kernel(mod128, "mg_vis_attn_bf16");
+        // Match the B70 device IDs from quickstart_advisor. Keep other SKUs on the original path.
+        const auto pci = rt->device_id_;
+        const bool b70 = pci == 0xE220u || pci == 0xE221u || pci == 0xE223u;
+        if (b70 && cfg.hidden_size == 1536 && cfg.intermediate_size == 8960 &&
+            (!std::getenv("XE_MUSE_VIS_FUSED_FC1") || env_flag_on("XE_MUSE_VIS_FUSED_FC1"))) {
+            k_vis_fc1_gelu = rt->try_get_kernel(mod256, "mg_vis_fc1_gelu_bf16");
+        }
         const char* xa = std::getenv("XE_MUSE_VIS_XMX_ATTN");
         if (!(xa && xa[0] == '0' && xa[1] == 0) && cfg.head_dim == 96) {
             k_vis_attn_xmx = rt->try_get_kernel(mod256, "mg_vis_attn_xmx_d96_bf16");
@@ -864,7 +876,12 @@ struct MuseGlimmerVisionEncoder::Impl {
                                static_cast<uint8_t*>(d_x.ptr) + off, 2);
                 }
             } else {
-                run_linear(L.fc1, d_h.ptr, d_mlp.ptr, N_p, nullptr, 1);
+                if (k_vis_fc1_gelu && N_p >= 128 && L.fc1.native_bf16 && L.fc1.bias_dev) {
+                    rt->launch(k_vis_fc1_gelu, ceil_div_u32(L.fc1.N, 128), ceil_div_u32(N_p, 256), 1, 512, 1, 1,
+                               d_h.ptr, L.fc1.w_dev, L.fc1.bias_dev, d_mlp.ptr, N_p);
+                } else {
+                    run_linear(L.fc1, d_h.ptr, d_mlp.ptr, N_p, nullptr, 1);
+                }
                 run_linear(L.fc2, d_mlp.ptr, d_v.ptr, N_p, d_x.ptr, 2);
             }
         }
@@ -1086,11 +1103,16 @@ bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int
         err = "Empty or oversized image buffer";
         return false;
     }
-    int w = 0, h = 0, comp = 0;
-    if (!stbi_info_from_memory(bytes, static_cast<int>(len), &w, &h, &comp)) {
-        const char* reason = stbi_failure_reason();
-        err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
-        return false;
+    int w = 0, h = 0;
+    bool webp_handled = false;
+    if (!webp::probe_webp_info_if_magic(bytes, len, w, h, webp_handled, err)) {
+        if (webp_handled) return false;
+        int comp = 0;
+        if (!stbi_info_from_memory(bytes, static_cast<int>(len), &w, &h, &comp)) {
+            const char* reason = stbi_failure_reason();
+            err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
+            return false;
+        }
     }
     if (!valid_image_size(w, h)) {
         err = "Image dimensions out of safe bounds (" + std::to_string(w) + "x" + std::to_string(h) + ")";
@@ -1130,23 +1152,33 @@ MusePreparedImage MuseGlimmerVisionEncoder::prepare_image(const uint8_t* bytes, 
     }
 
     int src_w = 0, src_h = 0, src_comp = 0;
-    unsigned char* raw_rgb = stbi_load_from_memory(bytes, static_cast<int>(len), &src_w, &src_h, &src_comp, 3);
-    if (!raw_rgb) {
-        const char* reason = stbi_failure_reason();
-        throw std::runtime_error(std::string("MuseGlimmerVision: failed to decode image: ") +
-                                 (reason ? reason : "unknown error"));
+    std::vector<uint8_t> webp_rgb;
+    bool webp_handled = false;
+    std::string webp_err;
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(nullptr, stbi_image_free);
+    if (webp::decode_webp_rgb_if_magic(bytes, len, src_w, src_h, webp_rgb, webp_handled, webp_err)) {
+        // WebP pixels decoded into webp_rgb
+    } else if (webp_handled) {
+        throw std::runtime_error("MuseGlimmerVision: failed to decode image: " + webp_err);
+    } else {
+        unsigned char* raw_rgb = stbi_load_from_memory(bytes, static_cast<int>(len), &src_w, &src_h, &src_comp, 3);
+        if (!raw_rgb) {
+            const char* reason = stbi_failure_reason();
+            throw std::runtime_error(std::string("MuseGlimmerVision: failed to decode image: ") +
+                                     (reason ? reason : "unknown error"));
+        }
+        rgb.reset(raw_rgb);
     }
-
-    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(raw_rgb, stbi_image_free);
     if (!valid_image_size(src_w, src_h))
         throw std::invalid_argument("MuseGlimmerVision: decoded dimensions out of bounds");
+    const unsigned char* rgb_ptr = webp_handled ? webp_rgb.data() : rgb.get();
     const auto& cfg = impl_->cfg;
     const int factor = cfg.patch_size * cfg.merge_size;
     const auto [target_h, target_w] = muse_vision::smart_resize(src_h, src_w, factor, cfg.max_image_tokens);
     if (target_h / cfg.patch_size != image.grid_h || target_w / cfg.patch_size != image.grid_w)
         throw std::invalid_argument("MuseGlimmerVision: decoded dimensions disagree with probe");
     std::vector<float> rgb_01;
-    muse_vision::resize_rgb_lanczos3(rgb.get(), src_w, src_h, target_w, target_h, rgb_01);
+    muse_vision::resize_rgb_lanczos3(rgb_ptr, src_w, src_h, target_w, target_h, rgb_01);
     rgb.reset();
     const int pad_k = cfg.pad_patch_k();
 

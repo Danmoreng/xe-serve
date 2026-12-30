@@ -6,10 +6,10 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (114 required / 141 total files across 38 required + 9 optional modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.19.0"
-KERNEL_PACK_VERSION="v0.19.0"
-KERNELS_SHA256="b2ced98dc736582aec7a0e07528d64bea842a2da56b3eec087e724fb8ff6af39"
+# Release version and compatible prebuilt kernel pack (114 required / 177 pack files across 38 required + 21 optional modules; tree also builds optional xe_certified_lm_head and xe_p2p_mailbox, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+XE_SERVE_VERSION="v0.20.1"
+KERNEL_PACK_VERSION="v0.20.0"
+KERNELS_SHA256="540c9ff88a05590ef2cb5538a01248bca97d2278a07caa190256472df3fee684"
 PREBUILT_BUNDLE_SHA256=""
 INSTALL_BIN=0
 PREBUILT=0
@@ -23,7 +23,7 @@ PREBUILT_BIN_DIR="${HOME}/.local/bin"
 
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
 KERNEL_STEMS="xe2_ops inkling2_ops inkling2_ops_decode128 qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot qwen4_exl3 qwen4_exl3_decode128 exl3_dense_prefill_l2 glm5_next_ops glm5_next_ops_decode128 deepseek_v41_ops deepseek_v41_ops_decode128 nemochonk_ops nemochonk_ops_decode128 nemochonk_exl3_ops muse_glimmer_ops muse_glimmer_ops_decode128"
-OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv xe2_ops_decode128 qwen4_tree nemochonk_vision qwen4_qsa_crht2b qwen4_paged_kv muse_paged_kv xedraft_v2_l2_head lfm3_ops hy41_ops hy41_ops_decode128 hy41_xmx_ops hy41_xmx_ops_decode128 hy41_dfly_ops hy41_gpu_route hy41_exl3_ops"
+OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv xe2_ops_decode128 qwen4_tree nemochonk_vision qwen4_qsa_crht2b qwen4_paged_kv muse_paged_kv xedraft_v2_l2_head lfm3_ops hy41_ops hy41_ops_decode128 hy41_xmx_ops hy41_xmx_ops_decode128 hy41_dfly_ops hy41_gpu_route hy41_exl3_ops xefitq_v4_decode xefitq_v4_prefill xefitq_v4_batch_xmx xefitq_v4_moe xefitq_v4_moe_decode128 xe_certified_lm_head minicpmo55_ops minicpmo55_ops_decode128 xe_p2p_mailbox"
 KERNEL_STEM_COUNT="$(set -- $KERNEL_STEMS; echo $#)"
 KERNEL_BIN_COUNT=$((KERNEL_STEM_COUNT * 3))
 
@@ -411,7 +411,7 @@ for source in kernels/*.cl kernels/*.h; do
     required_sources+=("$source")
   fi
 done
-SRC_SHA="v0.19.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.20.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then

@@ -335,6 +335,120 @@ void test_mtp_plan_and_embedded_fallback() {
     }
 }
 
+void test_tp2_plan_packing_and_parity() {
+    const Q3Dims g = dims_27b();
+    Q3Dims l = g;
+    l.I /= 2;
+    l.Hq /= 2;
+    l.Hkv /= 2;
+    l.Hk /= 2;
+    l.Hv /= 2;
+    for (int rank : {0, 1}) {
+        const Q3Shard s{rank, 2};
+        const Q3Exl3LayerPlan gdn = q3_exl3_layer_plan_tp(std::string(kP) + "0", true, g, l, s);
+        check(gdn.in_proj_qkvz.K == 5120 && gdn.in_proj_qkvz.N == 8192, "tp2 gdn qkvz dims");
+        check(gdn.in_proj_qkvz.parts[0].full_N == 10240 && gdn.in_proj_qkvz.parts[0].N == 5120, "tp2 gdn qkv N");
+        check(gdn.in_proj_qkvz.parts[0].n_ranges.size() == 3, "tp2 gdn qkv 3 slices [Q|K|V]");
+        check(gdn.in_proj_qkvz.parts[0].n_ranges[0].begin == rank * 1024 &&
+              gdn.in_proj_qkvz.parts[0].n_ranges[1].begin == 2048 + rank * 1024 &&
+              gdn.in_proj_qkvz.parts[0].n_ranges[2].begin == 4096 + rank * 3072, "tp2 gdn qkv slice offsets");
+        check(gdn.out_proj.K == 3072 && gdn.out_proj.N == 5120 &&
+              gdn.out_proj.parts[0].full_K == 6144 && gdn.out_proj.parts[0].k_begin == rank * 3072, "tp2 gdn out_proj");
+
+        const Q3Exl3LayerPlan att = q3_exl3_layer_plan_tp(std::string(kP) + "3", false, g, l, s);
+        check(att.qkv_gate.N == 7168 && att.qkv_gate.parts[0].N == 6144 &&
+              att.qkv_gate.parts[0].n_ranges[0].begin == rank * 6144, "tp2 attn q_proj");
+        check(att.o_proj.K == 3072 && att.o_proj.parts[0].k_begin == rank * 3072, "tp2 attn o_proj");
+        check(att.gate_up.N == 17408 && att.gate_up.parts[0].N == 8704 &&
+              att.gate_up.parts[0].n_ranges[0].begin == rank * 8704, "tp2 mlp gate_proj");
+        check(att.down.K == 8704 && att.down.parts[0].full_K == 17408 &&
+              att.down.parts[0].k_begin == rank * 8704, "tp2 mlp down_proj");
+    }
+
+    // Verify exact CPU parity of multi-range N-slicing (GDN Q|K|V) and K-slicing (row-parallel down/o/out)
+    // when repacked through q3_exl3_pack_part.
+    std::mt19937 rng(20261225u);
+    const int K = 256, N_full = 768; // Q=256, K=256, V=256 (TP2 -> 128 each per rank)
+    const Exl3Config cfg = synthetic_config({{"L.qkv", 4.0}, {"L.down", 4.0}});
+    const auto raw_qkv = random_trellis(rng, K, N_full, 8);
+    const auto suh_qkv = random_scales(rng, K);
+    const auto svh_qkv = random_scales(rng, N_full);
+    Q3Exl3TrellisView tr_qkv{raw_qkv.data(), {K / 16, N_full / 16, 64}, true};
+    std::vector<float> x(K);
+    for (int k = 0; k < K; ++k) x[k] = std::sin(0.13f * (k + 1));
+    const auto y_full = ref_matvec(raw_qkv, suh_qkv, svh_qkv, x, K, N_full, 8);
+
+    // Helper: unpack a sliced Q3Exl3HostPart back to raw trellis (via matching exl3_pack_supertile layout) by
+    // verifying its packed super-tile matches direct tile extraction + super-tile packing, AND check matvec parity.
+    for (int rank : {0, 1}) {
+        Q3Exl3PartSpec sp{"L.qkv", K, 384, K, N_full, 0,
+                          {{rank * 128, 128}, {256 + rank * 128, 128}, {512 + rank * 128, 128}}};
+        const Q3Exl3HostPart hp = q3_exl3_pack_part(cfg, sp, tr_qkv, suh_qkv, svh_qkv, 0, 2);
+        // Extract matching raw trellis slice and compare super-tile words bit-for-bit + verify matvec.
+        std::vector<uint16_t> slice_raw(static_cast<size_t>(K / 16) * (384 / 16) * 64);
+        int dst_nb = 0;
+        for (const auto& [off, cnt] : sp.n_ranges) {
+            for (int kb = 0; kb < K / 16; ++kb) {
+                std::memcpy(slice_raw.data() + (static_cast<size_t>(kb) * (384 / 16) + dst_nb) * 64,
+                            raw_qkv.data() + (static_cast<size_t>(kb) * (N_full / 16) + (off / 16)) * 64,
+                            static_cast<size_t>(cnt / 16) * 64 * sizeof(uint16_t));
+            }
+            dst_nb += cnt / 16;
+        }
+        std::vector<uint32_t> expected_pack;
+        exl3_pack_supertile(slice_raw.data(), K, 384, 8, expected_pack, 1);
+        check(hp.w_pack == expected_pack, "tp2 multi-range N-slice super-tile bit-exact");
+        const auto y_rank = ref_matvec(slice_raw, hp.suh, hp.svh, x, K, 384, 8);
+        int dst = 0;
+        for (const auto& [off, cnt] : sp.n_ranges) {
+            for (int i = 0; i < cnt; ++i) {
+                check(std::fabs(y_rank[dst + i] - y_full[off + i]) < 1e-4f, "tp2 multi-range N-slice matvec exact");
+            }
+            dst += cnt;
+        }
+    }
+
+    // K-sliced row-parallel parity: rank0(x[0:128]) + rank1(x[128:256]) == full(x[0:256]).
+    const int N_down = 256;
+    const auto raw_down = random_trellis(rng, K, N_down, 8);
+    const auto suh_down = random_scales(rng, K);
+    const auto svh_down = random_scales(rng, N_down);
+    Q3Exl3TrellisView tr_down{raw_down.data(), {K / 16, N_down / 16, 64}, true};
+    const auto y_down_full = ref_matvec(raw_down, suh_down, svh_down, x, K, N_down, 8);
+    std::vector<float> y_down_sum(N_down, 0.0f);
+    for (int rank : {0, 1}) {
+        Q3Exl3PartSpec sp{"L.down", 128, N_down, K, N_down, rank * 128, {{0, N_down}}};
+        const Q3Exl3HostPart hp = q3_exl3_pack_part(cfg, sp, tr_down, suh_down, svh_down, 0, 2);
+        std::vector<uint16_t> slice_raw(static_cast<size_t>(128 / 16) * (N_down / 16) * 64);
+        std::memcpy(slice_raw.data(),
+                    raw_down.data() + static_cast<size_t>(rank * 8) * (N_down / 16) * 64,
+                    slice_raw.size() * sizeof(uint16_t));
+        std::vector<uint32_t> expected_pack;
+        exl3_pack_supertile(slice_raw.data(), 128, N_down, 8, expected_pack, 1);
+        check(hp.w_pack == expected_pack, "tp2 K-slice super-tile bit-exact");
+        std::vector<float> x_part(x.begin() + rank * 128, x.begin() + (rank + 1) * 128);
+        const auto y_part = ref_matvec(slice_raw, hp.suh, hp.svh, x_part, 128, N_down, 8);
+        for (int n = 0; n < N_down; ++n) y_down_sum[n] += y_part[n];
+    }
+    for (int n = 0; n < N_down; ++n) {
+        check(std::fabs(y_down_sum[n] - y_down_full[n]) < 1e-4f, "tp2 K-slice partial sum == full matvec");
+    }
+
+    // Fail-closed alignment gates on TP slicing.
+    expect_throw([&] {
+        q3_exl3_check_part_geometry({"bad", 128, 128, 256, 128, 64, {{0, 128}}}, 8);
+    }, "reject k_begin % 128 != 0");
+    expect_throw([&] {
+        q3_exl3_check_part_geometry({"bad", 128, 128, 128, 256, 0, {{64, 128}}}, 8);
+    }, "reject n_range offset % 128 != 0");
+    expect_throw([&] {
+        q3_exl3_check_part_geometry({"bad", 128, 128, 128, 256, 0, {{0, 64}, {128, 64}}}, 8);
+    }, "reject n_range count % 128 != 0");
+    expect_throw([&] {
+        q3_exl3_check_part_geometry({"bad", 128, 256, 128, 256, 0, {{0, 128}}}, 8);
+    }, "reject n_range sum != N");
+}
+
 } // namespace
 
 int main() {
@@ -343,6 +457,7 @@ int main() {
     test_pack_part_and_fail_closed_gates();
     test_fused_projection_cpu_parity();
     test_mtp_plan_and_embedded_fallback();
+    test_tp2_plan_packing_and_parity();
     std::printf("test_qwen3_exl3_cpu: %d checks passed\n", g_pass);
     return 0;
 }

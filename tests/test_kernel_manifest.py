@@ -182,23 +182,26 @@ with tempfile.TemporaryDirectory() as tmp:
 # alone misses a changed grouping of the online softmax reductions.
 muse = (ROOT / "kernels/muse_glimmer_ops.cl").read_text()
 helpers = muse[muse.index("inline int mgx_tile_slot"):muse.index("inline uint mgx_tile_mask")]
-prefill = muse.split("kernel void mg_gqa_prefill_xmx_d128(", 1)[1]
-geometry = prefill[prefill.index("const int pos_first"):prefill.index("const uint inv_rows")]
+prefill = muse.split("void mgx_bf16_prefill_attn(", 1)[1]
+geometry = prefill[prefill.index("const int wg_pos_first"):prefill.index("const uint inv_rows")]
 with tempfile.TemporaryDirectory() as tmp:
     probe = Path(tmp) / "muse_tiles"
-    source = helpers + """
+    source = "#include <algorithm>\nusing std::min;\n" + helpers + """
 int main() {
-    const int ring_cap = 6144, swa_window = 2048, m0 = 0;
-    for (int pos0 = 2040; pos0 <= 8224; ++pos0) {
-        const int q_cnt = 8;
+    const int ring_cap = 6144, swa_window = 2048, m_wg = 0, m0 = 0;
+    for (int wg_rows : {8, 16}) {
+        const int M = wg_rows;
+        for (int pos0 = 2040; pos0 <= 8224; ++pos0) {
 """ + geometry + """
-        const int first = pos0 < 2048 ? 0 : pos0 - 2047;
-        if (k_start != first || n_tiles != (pos0 + 8 - first + 15) / 16) return 1;
-        for (int tile = 0; tile < n_tiles; ++tile) {
-            for (int lane = 0; lane < 16; ++lane) {
-                const int key = first + 16 * tile + lane;
-                const int slot = mgx_tile_slot(tile, lane, k_start, k_end, ring_cap);
-                if (slot != (key < pos0 + 8 ? key % ring_cap : -1)) return 2;
+            (void)pos_first;
+            const int first = pos0 < 2048 ? 0 : pos0 - 2047;
+            if (k_start != first || n_tiles != (pos0 + wg_rows - first + 15) / 16) return 1;
+            for (int tile = 0; tile < n_tiles; ++tile) {
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int key = first + 16 * tile + lane;
+                    const int slot = mgx_tile_slot(tile, lane, k_start, k_end, ring_cap);
+                    if (slot != (key < pos0 + wg_rows ? key % ring_cap : -1)) return 2;
+                }
             }
         }
     }

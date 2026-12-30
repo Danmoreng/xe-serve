@@ -926,7 +926,7 @@ kernel void qwen4_i8_row_w8a8_prefill(
     const float sc0 = W_sc[rn0];
     const float sc1 = live1 ? W_sc[rn1] : 0.0f;
     const int yb = N * 2;
-    if (rm0 + 64 <= M) {
+    if (rm0 + 64 <= M && (yb & 63) == 0) {
         #define Q4T_W8_ST2_FULL(C, D, ROFF) { \
             const float8 _sxv = vload8(0, Sx + rm0 + (ROFF)); \
             ushort _ob0[8], _ob1[8]; \
@@ -6434,3 +6434,462 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n320(
     #undef Q4T_DN320_STORE8
 }
 #endif // QWEN4_I8_TIERS_DECODE128_ONLY
+
+// =========================================================================
+// 9n. 367-TOPS W8G32 x A8 Prefill HC Down 32M x 256N (SK=2, Local=512, fused SLM Y_lr_i8 + Y_lr_sx quant)
+//     Uses INT8 DPAS (k32, zero weight unpack) with per-group-32 scales + per-stream activation scales,
+//     then reduces row absmax across all 16 column SGs in SLM and writes Y_lr_i8 + Y_lr_sx directly
+//     (zero BF16 Y_lr round-trip and zero qwen4_hc_lr_actq8 launch).
+//     Grid: (1, ceil(M/32), 1), Local: (512, 1, 1). Requires N == 256, K = 4*H, H % 64 == 0.
+// =========================================================================
+#if !defined(XE_TARGET_DG2) && !defined(QWEN4_I8_TIERS_DECODE128_ONLY)
+#define Q4T_G32A8_BCAST8(V, OFF) (float8)(sub_group_broadcast((V), (OFF) + 0), sub_group_broadcast((V), (OFF) + 1), \
+                                          sub_group_broadcast((V), (OFF) + 2), sub_group_broadcast((V), (OFF) + 3), \
+                                          sub_group_broadcast((V), (OFF) + 4), sub_group_broadcast((V), (OFF) + 5), \
+                                          sub_group_broadcast((V), (OFF) + 6), sub_group_broadcast((V), (OFF) + 7))
+#define Q4T_G32A8_MM(XB, RB, B, C) \
+    C = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(__builtin_shufflevector(XB, XB, 8 * (RB), 8 * (RB) + 1, \
+        8 * (RB) + 2, 8 * (RB) + 3, 8 * (RB) + 4, 8 * (RB) + 5, 8 * (RB) + 6, 8 * (RB) + 7)), B, C)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void qwen4_hc_down_w8g32_a8_pre_m32_n256(
+    global const char*   restrict Xi8,         // [M, 4*H] INT8
+    global const float*  restrict Sx,          // [M, 4] FP32
+    global const uint*   restrict W_vnni,      // [N/16, K/32, 8, 16] uint32
+    global const ushort* restrict S_g32,       // [N/16, K/32, 16] BF16 group-32 scales
+    global const float*  restrict partial_inj, // [M, 4, 4] FP32
+    global char*         restrict Y_lr_i8,     // [M, N] INT8
+    global float*        restrict Y_lr_sx,     // [M] FP32
+    global float*        restrict inj_out,     // [M, 4] FP32
+    const int M,
+    const int N,
+    const int K,
+    const int has_inj
+) {
+    const int m0   = (int)get_group_id(1) * 32;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;   // 0..31
+    const int lane = lid & 15;
+    const int sk   = sg >> 4;    // 0..1 (streams {0,1} vs {2,3})
+    const int sn   = sg & 15;    // 0..15 (16 x 16 = 256 cols)
+
+    if (has_inj && lid < 32) {
+        const int gm = m0 + lid;
+        if (gm < M) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                long b = (long)gm * 16 + r;
+                float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
+                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+            }
+        }
+    }
+
+    const int nb      = sn;
+    const int k32_tot = K >> 5;
+    const int k32_s   = k32_tot >> 2;
+    global const uint*   w_nb = W_vnni + (long)nb * k32_tot * 128;
+    global const ushort* s_nb = S_g32  + (long)nb * k32_tot * 16;
+
+    #define Q4T_DN256A8_PFW(KB) \
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w_nb, 64, k32_tot * 8, 64, (int2)(0, (KB) * 8))
+
+    float8 a0 = (float8)(0.0f), a1 = (float8)(0.0f), a2 = (float8)(0.0f), a3 = (float8)(0.0f);
+
+    for (int si = 0; si < 2; ++si) {
+        const int s_idx = sk * 2 + si;
+        const int kb0 = s_idx * k32_s;
+        const int kb1 = kb0 + k32_s;
+        float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f), f2 = (float8)(0.0f), f3 = (float8)(0.0f);
+        if (kb0 < kb1) {
+            if (sn == 0) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)(kb0 * 16, m0));
+            Q4T_DN256A8_PFW(kb0);
+        }
+        if (kb0 + 2 < kb1) {
+            if (sn == 0) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)((kb0 + 2) * 16, m0));
+            Q4T_DN256A8_PFW(kb0 + 2);
+        }
+        for (int kb = kb0; kb < kb1; kb += 2) {
+            if (kb + 4 < kb1) {
+                if (sn == 0) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)((kb + 4) * 16, m0));
+                Q4T_DN256A8_PFW(kb + 4);
+            }
+            const q4t_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                (long)Xi8, K - 1, M - 1, K - 1, (int2)(kb * 16, m0));
+            const int8 b0 = as_int8(intel_sub_group_block_read8(w_nb + (long)kb * 128));
+            const int8 b1 = as_int8(intel_sub_group_block_read8(w_nb + (long)(kb + 1) * 128));
+            const float sc0 = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)kb * 16));
+            const float sc1 = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)(kb + 1) * 16));
+            int8 t0 = (int8)(0), t1 = (int8)(0), t2 = (int8)(0), t3 = (int8)(0);
+            Q4T_G32A8_MM(x, 0, b0, t0); Q4T_G32A8_MM(x, 1, b0, t1); Q4T_G32A8_MM(x, 2, b0, t2); Q4T_G32A8_MM(x, 3, b0, t3);
+            f0 = fma(convert_float8(t0), (float8)(sc0), f0);
+            f1 = fma(convert_float8(t1), (float8)(sc0), f1);
+            f2 = fma(convert_float8(t2), (float8)(sc0), f2);
+            f3 = fma(convert_float8(t3), (float8)(sc0), f3);
+            t0 = (int8)(0); t1 = (int8)(0); t2 = (int8)(0); t3 = (int8)(0);
+            Q4T_G32A8_MM(x, 4, b1, t0); Q4T_G32A8_MM(x, 5, b1, t1); Q4T_G32A8_MM(x, 6, b1, t2); Q4T_G32A8_MM(x, 7, b1, t3);
+            f0 = fma(convert_float8(t0), (float8)(sc1), f0);
+            f1 = fma(convert_float8(t1), (float8)(sc1), f1);
+            f2 = fma(convert_float8(t2), (float8)(sc1), f2);
+            f3 = fma(convert_float8(t3), (float8)(sc1), f3);
+        }
+        const float sxa = (m0 + lane < M)      ? Sx[(long)(m0 + lane) * 4 + s_idx]      : 0.0f;
+        const float sxb = (m0 + 16 + lane < M) ? Sx[(long)(m0 + 16 + lane) * 4 + s_idx] : 0.0f;
+        a0 = fma(f0, Q4T_G32A8_BCAST8(sxa, 0), a0);
+        a1 = fma(f1, Q4T_G32A8_BCAST8(sxa, 8), a1);
+        a2 = fma(f2, Q4T_G32A8_BCAST8(sxb, 0), a2);
+        a3 = fma(f3, Q4T_G32A8_BCAST8(sxb, 8), a3);
+    }
+    #undef Q4T_DN256A8_PFW
+
+    local float red[2][16][2][128] __attribute__((aligned(64)));
+    local float s_rmax[2][16][16]  __attribute__((aligned(64)));
+    if (sk == 0) {
+        intel_sub_group_block_write8((local uint*)&red[0][sn][0][0], as_uint8(a2));
+        intel_sub_group_block_write8((local uint*)&red[0][sn][1][0], as_uint8(a3));
+    } else {
+        intel_sub_group_block_write8((local uint*)&red[1][sn][0][0], as_uint8(a0));
+        intel_sub_group_block_write8((local uint*)&red[1][sn][1][0], as_uint8(a1));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float8 p0 = as_float8(intel_sub_group_block_read8((const local uint*)&red[1 - sk][sn][0][0]));
+    const float8 p1 = as_float8(intel_sub_group_block_read8((const local uint*)&red[1 - sk][sn][1][0]));
+    const float8 x_lo = (((sk == 0) ? a0 : a2) + p0) * 0.25f;
+    const float8 x_hi = (((sk == 0) ? a1 : a3) + p1) * 0.25f;
+    const float8 y_lo = x_lo * native_recip((float8)(1.0f) + native_exp(-x_lo));
+    const float8 y_hi = x_hi * native_recip((float8)(1.0f) + native_exp(-x_hi));
+
+    float yl[8], yh[8];
+    vstore8(y_lo, 0, yl);
+    vstore8(y_hi, 0, yh);
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float ml = sub_group_reduce_max(fabs(yl[r]));
+        float mh = sub_group_reduce_max(fabs(yh[r]));
+        if (lane == 0) {
+            s_rmax[sk][r][sn]     = ml;
+            s_rmax[sk][8 + r][sn] = mh;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int r0 = sk * 16;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int gm = m0 + r0 + r;
+        if (gm < M) {
+            const float amax = fmax(sub_group_reduce_max(s_rmax[sk][r][lane]), 1e-12f);
+            if (sn == 0 && lane == 0) Y_lr_sx[gm] = amax / 127.0f;
+            const uchar q = (uchar)(char)(int)rint(clamp(yl[r] * (127.0f / amax), -127.0f, 127.0f));
+            intel_sub_group_block_write_uc((global uchar*)Y_lr_i8 + (long)gm * N + nb * 16, q);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int gm = m0 + r0 + 8 + r;
+        if (gm < M) {
+            const float amax = fmax(sub_group_reduce_max(s_rmax[sk][8 + r][lane]), 1e-12f);
+            if (sn == 0 && lane == 0) Y_lr_sx[gm] = amax / 127.0f;
+            const uchar q = (uchar)(char)(int)rint(clamp(yh[r] * (127.0f / amax), -127.0f, 127.0f));
+            intel_sub_group_block_write_uc((global uchar*)Y_lr_i8 + (long)gm * N + nb * 16, q);
+        }
+    }
+}
+
+// =========================================================================
+// 9o. 367-TOPS W8G32 x A8 Prefill HC Down 32M x 320N (Local=320 = 20 SGs, fused SLM Y_lr_i8 + Y_lr_sx quant)
+//     Covers all N=320 cols (Flash-Next / 180B) in 1 WG with 2.5 KiB SLM, 1 barrier, 0 B spill.
+//     Grid: (1, ceil(M/32), 1), Local: (320, 1, 1). Requires N == 320, K = 4*H, H % 64 == 0.
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(320, 1, 1)))
+kernel void qwen4_hc_down_w8g32_a8_pre_m32_n320(
+    global const char*   restrict Xi8,         // [M, 4*H] INT8
+    global const float*  restrict Sx,          // [M, 4] FP32
+    global const uint*   restrict W_vnni,      // [N/16, K/32, 8, 16] uint32
+    global const ushort* restrict S_g32,       // [N/16, K/32, 16] BF16 group-32 scales
+    global const float*  restrict partial_inj, // [M, 4, 4] FP32
+    global char*         restrict Y_lr_i8,     // [M, N] INT8
+    global float*        restrict Y_lr_sx,     // [M] FP32
+    global float*        restrict inj_out,     // [M, 4] FP32
+    const int M,
+    const int N,
+    const int K,
+    const int has_inj
+) {
+    const int m0   = (int)get_group_id(1) * 32;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;   // 0..19 (20 x 16 = 320 cols)
+    const int lane = lid & 15;
+
+    if (has_inj && lid < 32) {
+        const int gm = m0 + lid;
+        if (gm < M) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                long b = (long)gm * 16 + r;
+                float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
+                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+            }
+        }
+    }
+
+    const int nb      = sg;
+    const int k32_tot = K >> 5;
+    const int k32_s   = k32_tot >> 2;
+    global const uint*   w_nb = W_vnni + (long)nb * k32_tot * 128;
+    global const ushort* s_nb = S_g32  + (long)nb * k32_tot * 16;
+
+    #define Q4T_DN320A8_PFW(KB) \
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w_nb, 64, k32_tot * 8, 64, (int2)(0, (KB) * 8))
+
+    float8 a0 = (float8)(0.0f), a1 = (float8)(0.0f), a2 = (float8)(0.0f), a3 = (float8)(0.0f);
+
+    for (int s_idx = 0; s_idx < 4; ++s_idx) {
+        const int kb0 = s_idx * k32_s;
+        const int kb1 = kb0 + k32_s;
+        float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f), f2 = (float8)(0.0f), f3 = (float8)(0.0f);
+        if (kb0 < kb1) {
+            if (sg == 0) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)(kb0 * 16, m0));
+            Q4T_DN320A8_PFW(kb0);
+        }
+        if (kb0 + 2 < kb1) {
+            if (sg == 0) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)((kb0 + 2) * 16, m0));
+            Q4T_DN320A8_PFW(kb0 + 2);
+        }
+        for (int kb = kb0; kb < kb1; kb += 2) {
+            if (kb + 4 < kb1) {
+                if (sg == 0) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Xi8, K, M, K, (int2)((kb + 4) * 16, m0));
+                Q4T_DN320A8_PFW(kb + 4);
+            }
+            const q4t_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                (long)Xi8, K - 1, M - 1, K - 1, (int2)(kb * 16, m0));
+            const int8 b0 = as_int8(intel_sub_group_block_read8(w_nb + (long)kb * 128));
+            const int8 b1 = as_int8(intel_sub_group_block_read8(w_nb + (long)(kb + 1) * 128));
+            const float sc0 = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)kb * 16));
+            const float sc1 = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)(kb + 1) * 16));
+            int8 t0 = (int8)(0), t1 = (int8)(0), t2 = (int8)(0), t3 = (int8)(0);
+            Q4T_G32A8_MM(x, 0, b0, t0); Q4T_G32A8_MM(x, 1, b0, t1); Q4T_G32A8_MM(x, 2, b0, t2); Q4T_G32A8_MM(x, 3, b0, t3);
+            f0 = fma(convert_float8(t0), (float8)(sc0), f0);
+            f1 = fma(convert_float8(t1), (float8)(sc0), f1);
+            f2 = fma(convert_float8(t2), (float8)(sc0), f2);
+            f3 = fma(convert_float8(t3), (float8)(sc0), f3);
+            t0 = (int8)(0); t1 = (int8)(0); t2 = (int8)(0); t3 = (int8)(0);
+            Q4T_G32A8_MM(x, 4, b1, t0); Q4T_G32A8_MM(x, 5, b1, t1); Q4T_G32A8_MM(x, 6, b1, t2); Q4T_G32A8_MM(x, 7, b1, t3);
+            f0 = fma(convert_float8(t0), (float8)(sc1), f0);
+            f1 = fma(convert_float8(t1), (float8)(sc1), f1);
+            f2 = fma(convert_float8(t2), (float8)(sc1), f2);
+            f3 = fma(convert_float8(t3), (float8)(sc1), f3);
+        }
+        const float sxa = (m0 + lane < M)      ? Sx[(long)(m0 + lane) * 4 + s_idx]      : 0.0f;
+        const float sxb = (m0 + 16 + lane < M) ? Sx[(long)(m0 + 16 + lane) * 4 + s_idx] : 0.0f;
+        a0 = fma(f0, Q4T_G32A8_BCAST8(sxa, 0), a0);
+        a1 = fma(f1, Q4T_G32A8_BCAST8(sxa, 8), a1);
+        a2 = fma(f2, Q4T_G32A8_BCAST8(sxb, 0), a2);
+        a3 = fma(f3, Q4T_G32A8_BCAST8(sxb, 8), a3);
+    }
+    #undef Q4T_DN320A8_PFW
+
+    local float s_rmax[32][20] __attribute__((aligned(64)));
+    float y0[8], y1[8], y2[8], y3[8];
+    #define Q4T_DN320A8_ACT(ACC, ARR, ROFF) { \
+        const float8 _x = (ACC) * 0.25f; \
+        const float8 _y = _x * native_recip((float8)(1.0f) + native_exp(-_x)); \
+        vstore8(_y, 0, (ARR)); \
+        _Pragma("unroll") \
+        for (int _r = 0; _r < 8; ++_r) { \
+            float _m = sub_group_reduce_max(fabs((ARR)[_r])); \
+            if (lane == 0) s_rmax[(ROFF) + _r][sg] = _m; \
+        } \
+    }
+    Q4T_DN320A8_ACT(a0, y0,  0);
+    Q4T_DN320A8_ACT(a1, y1,  8);
+    Q4T_DN320A8_ACT(a2, y2, 16);
+    Q4T_DN320A8_ACT(a3, y3, 24);
+    #undef Q4T_DN320A8_ACT
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    #define Q4T_DN320A8_STORE(ARR, ROFF) { \
+        _Pragma("unroll") \
+        for (int _r = 0; _r < 8; ++_r) { \
+            const int _gm = m0 + (ROFF) + _r; \
+            if (_gm < M) { \
+                const float _v0 = s_rmax[(ROFF) + _r][lane]; \
+                const float _v1 = (lane < 4) ? s_rmax[(ROFF) + _r][16 + lane] : 0.0f; \
+                const float _am = fmax(sub_group_reduce_max(fmax(_v0, _v1)), 1e-12f); \
+                if (sg == 0 && lane == 0) Y_lr_sx[_gm] = _am / 127.0f; \
+                const uchar _q = (uchar)(char)(int)rint(clamp((ARR)[_r] * (127.0f / _am), -127.0f, 127.0f)); \
+                intel_sub_group_block_write_uc((global uchar*)Y_lr_i8 + (long)_gm * N + nb * 16, _q); \
+            } \
+        } \
+    }
+    Q4T_DN320A8_STORE(y0,  0);
+    Q4T_DN320A8_STORE(y1,  8);
+    Q4T_DN320A8_STORE(y2, 16);
+    Q4T_DN320A8_STORE(y3, 24);
+    #undef Q4T_DN320A8_STORE
+}
+
+// =========================================================================
+// 9p. 367-TOPS W8G32 x A8 Prefill HC Up + fused sigmoid-gate 4-stream mix (64M x 64N, 16 SGs = 4 streams x 4 N-blocks)
+//     Grid: (ceil(H/64), ceil(M/64), 1), Local: (256, 1, 1). Requires K_lr % 64 == 0.
+//     All 16 SGs share Y_i8 in L1 (1x read vs 4x sequential), compute all 4 streams in parallel, and mix hn in SLM.
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void qwen4_hc_up_w8g32_a8_pre_m64(
+    global const char*   restrict Y_i8,      // [M, K_lr] INT8
+    global const float*  restrict Y_sx,      // [M] FP32
+    global const uint*   restrict W_up_vnni, // [4*H/16, K_lr/32, 8, 16] uint32
+    global const ushort* restrict S_up_g32,  // [4*H/16, K_lr/32, 16] BF16 group-32 scales
+    global const ushort* restrict hn,        // [M, 4*H] BF16
+    global ushort*       restrict mixed_out, // [M, H] BF16
+    const int M,
+    const int H,
+    const int K_lr
+) {
+    const int n_wg   = (int)get_group_id(0) * 64;
+    const int m0     = (int)get_group_id(1) * 64;
+    const int sg     = (int)get_sub_group_id();       // 0..15
+    const int lane   = (int)get_sub_group_local_id(); // 0..15
+    const int s      = sg >> 2;                       // stream 0..3
+    const int n_loc  = sg & 3;                        // col tile 0..3
+    const int nb_h   = (n_wg >> 4) + n_loc;
+    const bool live  = (nb_h * 16 < H);
+    const bool has_hi = (m0 + 32 < M);
+    const int d      = nb_h * 16 + lane;
+    const int h16    = H >> 4;
+    const int nkb    = K_lr >> 5;
+    const int hnb    = 4 * H * 2;
+
+    local float sig_slm[4][4][4][128] __attribute__((aligned(64)));
+
+    float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f), f2 = (float8)(0.0f), f3 = (float8)(0.0f);
+    float8 f4 = (float8)(0.0f), f5 = (float8)(0.0f), f6 = (float8)(0.0f), f7 = (float8)(0.0f);
+
+    if (live) {
+        const int nb = s * h16 + nb_h;
+        global const uint*   w_nb = W_up_vnni + (long)nb * nkb * 128;
+        global const ushort* s_nb = S_up_g32  + (long)nb * nkb * 16;
+        #define Q4T_UPG32A8_PFY(KB) { \
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Y_i8, K_lr, M, K_lr, (int2)((KB) * 16, m0)); \
+            if (has_hi) intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)Y_i8, K_lr, M, K_lr, (int2)((KB) * 16, m0 + 32)); }
+        #define Q4T_UPG32A8_PFW(KB) \
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w_nb, 64, nkb * 8, 64, (int2)(0, (KB) * 8))
+
+        if (sg == 0) {
+            if (nkb > 0) Q4T_UPG32A8_PFY(0);
+            if (nkb > 2) Q4T_UPG32A8_PFY(2);
+        }
+        if (nkb > 0) Q4T_UPG32A8_PFW(0);
+        if (nkb > 2) Q4T_UPG32A8_PFW(2);
+
+        for (int kb = 0; kb < nkb; kb += 2) {
+            if (kb + 4 < nkb) {
+                if (sg == 0) Q4T_UPG32A8_PFY(kb + 4);
+                Q4T_UPG32A8_PFW(kb + 4);
+            }
+            const int8 b0 = as_int8(intel_sub_group_block_read8(w_nb + (long)kb * 128));
+            const int8 b1 = as_int8(intel_sub_group_block_read8(w_nb + (long)(kb + 1) * 128));
+            const float sc0 = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)kb * 16));
+            const float sc1 = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)(kb + 1) * 16));
+            {
+                const q4t_ushort64 x0 = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                    (long)Y_i8, K_lr - 1, M - 1, K_lr - 1, (int2)(kb * 16, m0));
+                int8 t0 = (int8)(0), t1 = (int8)(0), t2 = (int8)(0), t3 = (int8)(0);
+                Q4T_G32A8_MM(x0, 0, b0, t0); Q4T_G32A8_MM(x0, 1, b0, t1); Q4T_G32A8_MM(x0, 2, b0, t2); Q4T_G32A8_MM(x0, 3, b0, t3);
+                f0 = fma(convert_float8(t0), (float8)(sc0), f0);
+                f1 = fma(convert_float8(t1), (float8)(sc0), f1);
+                f2 = fma(convert_float8(t2), (float8)(sc0), f2);
+                f3 = fma(convert_float8(t3), (float8)(sc0), f3);
+                t0 = (int8)(0); t1 = (int8)(0); t2 = (int8)(0); t3 = (int8)(0);
+                Q4T_G32A8_MM(x0, 4, b1, t0); Q4T_G32A8_MM(x0, 5, b1, t1); Q4T_G32A8_MM(x0, 6, b1, t2); Q4T_G32A8_MM(x0, 7, b1, t3);
+                f0 = fma(convert_float8(t0), (float8)(sc1), f0);
+                f1 = fma(convert_float8(t1), (float8)(sc1), f1);
+                f2 = fma(convert_float8(t2), (float8)(sc1), f2);
+                f3 = fma(convert_float8(t3), (float8)(sc1), f3);
+            }
+            if (has_hi) {
+                const q4t_ushort64 x1 = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                    (long)Y_i8, K_lr - 1, M - 1, K_lr - 1, (int2)(kb * 16, m0 + 32));
+                int8 t0 = (int8)(0), t1 = (int8)(0), t2 = (int8)(0), t3 = (int8)(0);
+                Q4T_G32A8_MM(x1, 0, b0, t0); Q4T_G32A8_MM(x1, 1, b0, t1); Q4T_G32A8_MM(x1, 2, b0, t2); Q4T_G32A8_MM(x1, 3, b0, t3);
+                f4 = fma(convert_float8(t0), (float8)(sc0), f4);
+                f5 = fma(convert_float8(t1), (float8)(sc0), f5);
+                f6 = fma(convert_float8(t2), (float8)(sc0), f6);
+                f7 = fma(convert_float8(t3), (float8)(sc0), f7);
+                t0 = (int8)(0); t1 = (int8)(0); t2 = (int8)(0); t3 = (int8)(0);
+                Q4T_G32A8_MM(x1, 4, b1, t0); Q4T_G32A8_MM(x1, 5, b1, t1); Q4T_G32A8_MM(x1, 6, b1, t2); Q4T_G32A8_MM(x1, 7, b1, t3);
+                f4 = fma(convert_float8(t0), (float8)(sc1), f4);
+                f5 = fma(convert_float8(t1), (float8)(sc1), f5);
+                f6 = fma(convert_float8(t2), (float8)(sc1), f6);
+                f7 = fma(convert_float8(t3), (float8)(sc1), f7);
+            }
+        }
+        #undef Q4T_UPG32A8_PFW
+        #undef Q4T_UPG32A8_PFY
+    }
+
+    const int mb = H * 2;
+    #define Q4T_UP64A8_HALF(A0, A1, A2, A3, MOFF) { \
+        const int _rb = (MOFF) + s * 8; \
+        if (live) { \
+            const float _sxl = (m0 + (MOFF) + lane < M)      ? Y_sx[m0 + (MOFF) + lane]      : 0.0f; \
+            const float _sxh = (m0 + (MOFF) + 16 + lane < M) ? Y_sx[m0 + (MOFF) + 16 + lane] : 0.0f; \
+            intel_sub_group_2d_block_prefetch_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(0 * H + nb_h * 16, m0 + _rb)); \
+            intel_sub_group_2d_block_prefetch_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(1 * H + nb_h * 16, m0 + _rb)); \
+            intel_sub_group_2d_block_prefetch_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(2 * H + nb_h * 16, m0 + _rb)); \
+            intel_sub_group_2d_block_prefetch_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(3 * H + nb_h * 16, m0 + _rb)); \
+            const float8 _u0 = (A0) * Q4T_G32A8_BCAST8(_sxl, 0); \
+            const float8 _u1 = (A1) * Q4T_G32A8_BCAST8(_sxl, 8); \
+            const float8 _u2 = (A2) * Q4T_G32A8_BCAST8(_sxh, 0); \
+            const float8 _u3 = (A3) * Q4T_G32A8_BCAST8(_sxh, 8); \
+            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][0][0], as_uint8(native_recip((float8)(1.0f) + native_exp(-_u0)))); \
+            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][1][0], as_uint8(native_recip((float8)(1.0f) + native_exp(-_u1)))); \
+            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][2][0], as_uint8(native_recip((float8)(1.0f) + native_exp(-_u2)))); \
+            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][3][0], as_uint8(native_recip((float8)(1.0f) + native_exp(-_u3)))); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (live) { \
+            ushort h0[8], h1[8], h2[8], h3[8]; \
+            intel_sub_group_2d_block_read_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(0 * H + nb_h * 16, m0 + _rb), h0); \
+            intel_sub_group_2d_block_read_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(1 * H + nb_h * 16, m0 + _rb), h1); \
+            intel_sub_group_2d_block_read_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(2 * H + nb_h * 16, m0 + _rb), h2); \
+            intel_sub_group_2d_block_read_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(3 * H + nb_h * 16, m0 + _rb), h3); \
+            const float8 g0 = as_float8(intel_sub_group_block_read8((const local uint*)&sig_slm[0][n_loc][s][0])); \
+            const float8 g1 = as_float8(intel_sub_group_block_read8((const local uint*)&sig_slm[1][n_loc][s][0])); \
+            const float8 g2 = as_float8(intel_sub_group_block_read8((const local uint*)&sig_slm[2][n_loc][s][0])); \
+            const float8 g3 = as_float8(intel_sub_group_block_read8((const local uint*)&sig_slm[3][n_loc][s][0])); \
+            float8 acc; \
+            _Pragma("unroll") \
+            for (int r = 0; r < 8; ++r) { \
+                float a = g0[r] * q4t_bf16_to_f32(h0[r]); \
+                a = fma(g1[r], q4t_bf16_to_f32(h1[r]), a); \
+                a = fma(g2[r], q4t_bf16_to_f32(h2[r]), a); \
+                a = fma(g3[r], q4t_bf16_to_f32(h3[r]), a); \
+                acc[r] = a * 0.25f; \
+            } \
+            ushort ob[8]; \
+            vstore8(intel_convert_bfloat168_as_ushort8(acc), 0, ob); \
+            if (m0 + _rb + 8 <= M) { \
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)mixed_out, mb, M, mb, (int2)(nb_h * 16, m0 + _rb), ob); \
+            } else { \
+                _Pragma("unroll") \
+                for (int r = 0; r < 8; ++r) { \
+                    const int gm = m0 + _rb + r; \
+                    if (gm < M) mixed_out[(long)gm * H + d] = ob[r]; \
+                } \
+            } \
+        } \
+    }
+    Q4T_UP64A8_HALF(f0, f1, f2, f3, 0);
+    if (has_hi) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        Q4T_UP64A8_HALF(f4, f5, f6, f7, 32);
+    }
+    #undef Q4T_UP64A8_HALF
+}
+#undef Q4T_G32A8_BCAST8
+#undef Q4T_G32A8_MM
+#endif // !XE_TARGET_DG2 && !QWEN4_I8_TIERS_DECODE128_ONLY

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// @parity-family: qwen3_hybrid_decode_verify
 #pragma OPENCL FP_CONTRACT OFF
 // Qwen3.8 FullAttn Verify, BF16 KV, 24 Q heads, 4 KV heads, D=256.
 // Keep two adjacent queries per subgroup and reuse the loaded KV in registers.

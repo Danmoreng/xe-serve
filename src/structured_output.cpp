@@ -1972,7 +1972,8 @@ void schema_safety_walk(const JsonVal& root, const JsonVal& node, std::set<const
         const auto& val = node.at("maxLength");
         if (val.type != JsonVal::Number || !val.is_integral_number() || val.num < 0)
             bad_schema("maxLength must be a nonnegative integer");
-        if (val.i64 > kMaxSchemaStringLength) bad_schema("maxLength exceeds supported bound (8192)");
+        // No upper bound here: tool schemas only describe arguments, and agents declare limits such as 100000.
+        // The grammar compiler keeps its own bound (check_schema); a tool grammar above it falls back to object syntax.
     }
     for (const auto& [key, val] : node.obj) {
         if (key == "properties" || key == "$defs" || key == "definitions" || key == "patternProperties" ||

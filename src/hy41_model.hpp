@@ -28,6 +28,9 @@
 #include "safetensors.hpp"
 #include "sampler.hpp"
 #include "ts_mbu.hpp"
+#include "xefitq_v4_dispatch.hpp"
+#include "xefitq_v4_loader.hpp"
+#include "xefitq_v4_moe_slab.hpp"
 
 #include <array>
 #include <atomic>
@@ -51,6 +54,7 @@ struct Hy41Linear {
     void* scale_f32_t = nullptr; // F32  [ceil(K/128), N] transposed coalesced INT8 g128 scales for K8 XMX
     void* bias = nullptr;        // optional BF16 [N]
     Hy41Exl3DenseLinear exl3;  // native EXL3 (mul1) dense weight when loaded from EXL3 checkpoint
+    std::shared_ptr<XeFitqV4Linear> xefitq; // native XeFITQ v4.1 dense weight
     int N = 0;
     int K = 0;
     bool is_fp8 = false;
@@ -208,7 +212,8 @@ public:
 
     // Prefill `n` tokens starting at current pos_ (returns next token id if sample_last is true).
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                bool sample_last = true, std::vector<float>* out_logits = nullptr);
+                bool sample_last = true, std::vector<float>* out_logits = nullptr,
+                const std::function<bool(int)>& on_progress = {});
 
     // Single-token decode step at pos_ (advances pos_ by 1, returns sampled next token id).
     int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
@@ -604,6 +609,23 @@ private:
     std::vector<int> exl3_hit_vslots_;
     std::vector<int> exl3_miss_vslots_;
     std::vector<std::pair<int, int>> exl3_tok_pairs_;
+
+    // XeFITQ v4.1 native state, kernels, scratch, and per-layer O_DIRECT MoE slab/metadata arenas
+    void init_xefitq_moe(const SafetensorsStore& store, const std::string& kernel_dir);
+    bool xefitq_active_ = false;
+    std::unique_ptr<XeFitqV4EngineState> xefitq_state_;
+    XeFitqV4Kernels xefitq_kernels_;
+    Exl3PrefillDtype xefitq_prefill_policy_ = Exl3PrefillDtype::Auto;
+    void* xf_h16_ = nullptr;
+    size_t xf_h16_bytes_ = 0;
+    void* xf_a8_ = nullptr;
+    size_t xf_a8_bytes_ = 0;
+    void* xf_sx_ = nullptr;
+    size_t xf_sx_bytes_ = 0;
+    void* xf_strip_ = nullptr;
+    size_t xf_strip_bytes_ = 0;
+    std::vector<XeFitqMoeSlabLayout> xf_moe_slabs_;
+    std::vector<XeFitqMoeMetaArena> xf_moe_meta_;
 };
 
 // 2-GPU Tensor Parallel + Expert Parallel (TP=2, EP=2) lockstep runner with P2P AllReduce & DFly2.1.
@@ -624,7 +646,8 @@ public:
     void save_hot_profile();
 
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                bool sample_last = true, std::vector<float>* out_logits = nullptr);
+                bool sample_last = true, std::vector<float>* out_logits = nullptr,
+                const std::function<bool(int)>& on_progress = {});
     int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                     std::vector<float>* out_logits = nullptr);
 
@@ -702,7 +725,8 @@ public:
     void save_hot_profile();
 
     int prefill(const int32_t* tokens, int n, const SamplingParams& sp, Sampler& sampler,
-                bool sample_last = true, std::vector<float>* out_logits = nullptr);
+                bool sample_last = true, std::vector<float>* out_logits = nullptr,
+                const std::function<bool(int)>& on_progress = {});
     int decode_step(int32_t token_id, const SamplingParams& sp, Sampler& sampler,
                     std::vector<float>* out_logits = nullptr);
 
