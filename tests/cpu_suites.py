@@ -310,6 +310,7 @@ SUITES = [
     cpp("test_xecores_bench_cpu", srcs=["src/xecores_bench.cpp"], flags=PTHREAD),
     cpp("test_media_residency_cpu", flags=PTHREAD),
     cpp("test_quickstart_and_mem_summary_cpu"),
+    cpp("test_host_mem_available_cpu", flags=PTHREAD),
     cpp("test_launcher_catalog_cpu"),
     cpp("test_launcher_server_cpu", srcs=["src/launcher_server.cpp"], flags=PTHREAD),
     cpp("test_router_cpu", srcs=["src/router_server.cpp"], flags=PTHREAD),
