@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "xe_core/spec_cost_model.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -763,5 +765,32 @@ private:
     double tail_ = 0.0;
     int tail_n_ = 0;
 };
+
+// Bridge measured Qwen4VerifyCost timings into the shared xe2::core::SpecCostModel for
+// concurrency-aware K*(C) and ITL-budgeted prefill chunk sizing across C = 1..32.
+inline xe2::core::SpecCostModel qwen4_make_spec_cost_model(const Qwen4VerifyCost& vc,
+                                                           int num_experts = 256,
+                                                           int moe_top_k = 8) noexcept {
+    xe2::core::SpecCostConfig cfg{};
+    cfg.is_moe = (num_experts > 1 && moe_top_k > 0);
+    cfg.num_experts = num_experts;
+    cfg.moe_top_k = moe_top_k;
+    cfg.base_decode_ms = std::max(0.5, vc.ver_ms(2) - 0.5 * std::max(0.0, vc.ver_ms(4) - vc.ver_ms(2)));
+    cfg.draft_fixed_ms = vc.fixed_ms();
+    cfg.moe_ref_ms = vc.moe_ms(Qwen4VerifyCost::kMaxM);
+    const double non_moe_delta = (vc.ver_ms(8) - vc.ver_ms(2)) - (vc.moe_ms(8) - vc.moe_ms(2));
+    cfg.per_row_compute_ms = std::max(0.05, non_moe_delta / 6.0);
+    xe2::core::SpecCostModel model(cfg);
+    // Transfer any bins that already have >= 3 real measurements on C = 1.
+    for (int m = Qwen4VerifyCost::kMinM; m <= Qwen4VerifyCost::kMaxM; ++m) {
+        if (vc.samples(m) >= 3) {
+            const int k = m - 1;
+            if (k <= xe2::core::SpecCostModel::kMaxDraftK) {
+                model.observe_verify(/*C=*/1, k, vc.ver_ms(m), vc.fixed_ms());
+            }
+        }
+    }
+    return model;
+}
 
 } // namespace xe2

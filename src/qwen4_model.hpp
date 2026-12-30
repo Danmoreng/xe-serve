@@ -65,6 +65,9 @@
 
 namespace xe2 {
 
+class Qwen4SamTreeSession;
+class Qwen4VerifyCost;
+
 // A slot could not grow: the pool had fewer free chunks (after evicting every idle slot) than the grow
 // needed. Admission (xe2::kv_admit) is meant to make this unreachable; it stays as the invariant guard.
 class Q4KvPoolExhausted : public std::runtime_error {
@@ -677,6 +680,7 @@ public:
     ze_kernel_handle_t k_tree_qkv_rope_       = nullptr;
     ze_kernel_handle_t k_tree_attn_s1_        = nullptr;
     bool               tree_verify_active_    = false;
+    std::unique_ptr<Qwen4SamTreeSession> sam_tree_;
     // XE_HC_FAST=1: split-K hc_down + early-load hc_up that also writes the FWHT-128 of its output for
     // the next XeBit4 consumer. XE_ATTN_PF=1: decode attention with a K/V prefetch ring.
     // XE_TOPK_FAST=1: per-lane top-5 chunk scan with an exact witness check. XE_ATTN_PF and XE_TOPK_FAST default on (=0 disables); XE_HC_FAST defaults off.
@@ -1722,10 +1726,16 @@ public:
     bool has_tree_verify() const {
         return k_tree_ple_conv_ != nullptr && k_tree_gdn_conv_ != nullptr &&
                k_tree_gdn_step_ != nullptr && k_tree_qkv_rope_ != nullptr &&
-               k_tree_attn_s1_ != nullptr && !mrope_step_active_ && kv_sym(Q4KvQuant::Bf16);
+               k_tree_attn_s1_ != nullptr && !mrope_step_active_ && kv_sym(Q4KvQuant::Bf16) && gdn_state_dtype_ == GdnStateDtype::F32;
     }
     void set_tree_verify(bool on) { tree_verify_active_ = on && has_tree_verify(); }
     void promote_tree_fork(int pos0, int fork_idx, int n_fork_acc);
+    bool init_sam_tree_session(const int* prompt, int n_prompt);
+    bool sam_tree_active() const noexcept;
+    void sync_sam_cost_model(const Qwen4VerifyCost& vc);
+    void observe_sam_tree_committed(int cur_tok, const int* accepted, int n_acc) noexcept;
+    void observe_sam_tree_serial(int cur_tok, double step_ms) noexcept;
+    bool sam_tree_verify_step(int cur_tok, int pos, int k_cap, int emitted_so_far, int max_tokens, bool stop_on_eos, const std::set<int>& eos_ids, bool do_sample, bool use_gpu_topk, const std::function<int(int, int)>& sample_row_fn, int* out_accepted_toks, int* out_v_toks, int& out_drafted, int& out_accepted, int& out_bonus, int& out_n_commit);
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens, bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false, bool compute_topk = true);
     // Resumable layer-sliced prefill for one contiguous token chunk over layers [layer_start, layer_stop).
     // Preserves flushed d_hc_state_, positions, PLE input, and DFlash taps in dedicated stash buffers across

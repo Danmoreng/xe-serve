@@ -15,6 +15,7 @@
 #include "qwen4_i8_tiers.hpp"
 #include "qwen4_lora.hpp"
 #include "qwen4_adaptive_k.hpp"
+#include "qwen4_solospec.hpp"
 #include "qwen4_exl3_bcs_coalesce.hpp"
 #include "qwen4_exl3_mtp.hpp"
 #include "xefitq_v4_moe_dispatch.hpp"
@@ -21373,6 +21374,106 @@ void Qwen4Engine::promote_tree_fork(int pos0, int fork_idx, int n_fork_acc) {
         }
     }
     imm_dirty_ = true;
+}
+
+bool Qwen4Engine::init_sam_tree_session(const int* prompt, int n_prompt) {
+    if (!Qwen4SamTreeSession::env_enabled()) {
+        sam_tree_.reset();
+        return false;
+    }
+    if (!sam_tree_) {
+        xe2::core::SpecCostConfig ccfg = Qwen4SamTreeSession::default_qwen4_cost_config();
+        ccfg.is_moe = (cfg_.num_experts > 1);
+        ccfg.num_experts = std::max(1, cfg_.num_experts);
+        ccfg.moe_top_k = std::max(1, cfg_.top_k);
+        sam_tree_ = std::make_unique<Qwen4SamTreeSession>(xe2::core::SamTreeConfig{}, ccfg);
+    } else {
+        sam_tree_->reset();
+    }
+    if (prompt != nullptr && n_prompt > 0) {
+        std::vector<int32_t> p32(static_cast<size_t>(n_prompt));
+        for (int i = 0; i < n_prompt; ++i) p32[static_cast<size_t>(i)] = static_cast<int32_t>(prompt[i]);
+        sam_tree_->ingest_prompt(p32.data(), n_prompt);
+    }
+    return true;
+}
+
+bool Qwen4Engine::sam_tree_active() const noexcept {
+    return sam_tree_ != nullptr && Qwen4SamTreeSession::env_enabled();
+}
+
+void Qwen4Engine::sync_sam_cost_model(const Qwen4VerifyCost& vc) {
+    if (!sam_tree_) return;
+    sam_tree_->cost_model() = qwen4_make_spec_cost_model(vc, cfg_.num_experts, cfg_.top_k);
+}
+
+void Qwen4Engine::observe_sam_tree_committed(int cur_tok, const int* accepted, int n_acc) noexcept {
+    if (!sam_tree_) return;
+    sam_tree_->observe_token(static_cast<int32_t>(cur_tok));
+    if (accepted != nullptr && n_acc > 0) {
+        for (int d = 0; d < n_acc; ++d) {
+            sam_tree_->observe_token(static_cast<int32_t>(accepted[d]));
+        }
+    }
+}
+
+void Qwen4Engine::observe_sam_tree_serial(int cur_tok, double step_ms) noexcept {
+    if (!sam_tree_) return;
+    sam_tree_->observe_serial(static_cast<int32_t>(cur_tok), step_ms, /*concurrency=*/1);
+}
+
+bool Qwen4Engine::sam_tree_verify_step(int cur_tok, int pos, int k_cap, int emitted_so_far, int max_tokens,
+                                       bool stop_on_eos, const std::set<int>& eos_ids, bool do_sample,
+                                       bool use_gpu_topk, const std::function<int(int, int)>& sample_row_fn,
+                                       int* out_accepted_toks, int* out_v_toks, int& out_drafted,
+                                       int& out_accepted, int& out_bonus, int& out_n_commit) {
+    if (!sam_tree_active() || k_cap <= 0 || pos + 2 >= max_seq_) return false;
+    const int eff_cap = std::min({cfg_.qsa_index().cap_verify_draft(pos, k_cap),
+                                  max_decode_batch_ - 1,
+                                  max_seq_ - pos - 2,
+                                  (max_tokens > 0 ? std::max(0, max_tokens - emitted_so_far - 1) : k_cap)});
+    if (eff_cap <= 0) return false;
+    // Opt-in 1-fork tree verify (XE_SAM_ENABLE_1FORK=1); default OFF keeps linear SAM bit-exact (ndiff=0) across all Qwen4 checkpoints.
+    const bool can_1fork = env_flag_on("XE_SAM_ENABLE_1FORK") && has_tree_verify() && !do_sample &&
+                           (pos + std::min(8, eff_cap + 1) - 1) < cfg_.qsa_index().first_sparse_pos();
+    struct TreeVerifyGuard {
+        Qwen4Engine* eng;
+        bool active;
+        ~TreeVerifyGuard() noexcept {
+            if (active) eng->set_tree_verify(false);
+        }
+    };
+    const auto r = sam_tree_->execute_verify_step(
+        static_cast<int32_t>(cur_tok), static_cast<int32_t>(pos), static_cast<int32_t>(eff_cap),
+        static_cast<int32_t>(emitted_so_far), static_cast<int32_t>(max_tokens),
+        stop_on_eos, eos_ids, do_sample, can_1fork, /*concurrency=*/1,
+        [&](const int* v_toks, const int* v_pos, int m_ver, bool use_fork, int* out_argmax) {
+            set_tree_verify(use_fork);
+            TreeVerifyGuard guard{this, use_fork};
+            forward_batch(v_toks, v_pos, m_ver, out_argmax, /*compute_lm_head=*/true, nullptr,
+                          /*is_verify=*/true, /*compute_topk=*/(do_sample && use_gpu_topk));
+        },
+        [&](int pos0, int fork_idx, int n_acc) {
+            promote_tree_fork(pos0, fork_idx, n_acc);
+        },
+        [&](const int* v_toks, int pos0, int n_commit) {
+            commit_verify(v_toks, pos0, n_commit, /*defer=*/false);
+        },
+        [&](int row_idx, int m_ver) -> int32_t {
+            return sample_row_fn ? static_cast<int32_t>(sample_row_fn(row_idx, m_ver)) : 0;
+        });
+    if (!r.handled) return false;
+    out_drafted = r.drafted;
+    out_accepted = r.accepted;
+    out_bonus = r.bonus;
+    out_n_commit = r.n_commit;
+    if (out_accepted_toks != nullptr) {
+        for (int d = 0; d < r.accepted; ++d) out_accepted_toks[d] = r.accepted_tokens[static_cast<size_t>(d)];
+    }
+    if (out_v_toks != nullptr) {
+        for (int c = 0; c < r.n_commit; ++c) out_v_toks[c] = r.committed_input_tokens[static_cast<size_t>(c)];
+    }
+    return true;
 }
 
 void Qwen4Engine::destroy_offload_replay_graphs() noexcept {
