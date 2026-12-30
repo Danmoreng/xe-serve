@@ -427,17 +427,19 @@ inline void parse_quant_nvfp4_modelopt(const JsonVal& q, NemotronHConfig& c) {
 
 // exl3 (exllamav3): config.json carries only a summary; the per-tensor formats and bitrates are in
 // quantization_config.json (Exl3Config, attached later). Only the mul1 codebook with output scales is implemented.
+// out_scales "auto" (exllamav3 1.7.4 and later) leaves the choice to the converter: the tensor map still requires svh on
+// every linear, so a checkpoint that skipped one is refused by name. avg_bits is the newer spelling of bits.
 inline void parse_quant_exl3(const JsonVal& q, NemotronHConfig& c) {
     static const std::set<std::string> keys = {"quant_method", "version", "bits", "head_bits", "calibration", "out_scales",
-                                                "codebook"};
+                                                "codebook", "avg_bits"};
     for (const auto& kv : q.obj) {
         if (!keys.count(kv.first)) fail("unknown exl3 quantization_config field '" + kv.first + "'");
     }
     if (q.has("codebook") && req_str(q, "codebook") != "mul1") {
         fail("exl3 codebook '" + q.at("codebook").str + "' is not supported (only 'mul1')");
     }
-    if (q.has("out_scales") && req_str(q, "out_scales") != "always") {
-        fail("exl3 out_scales '" + q.at("out_scales").str + "' is not supported (only 'always': every linear has svh)");
+    if (q.has("out_scales") && req_str(q, "out_scales") != "always" && req_str(q, "out_scales") != "auto") {
+        fail("exl3 out_scales '" + q.at("out_scales").str + "' is not supported (only 'always' and 'auto': every linear needs svh)");
     }
     c.quant = NemotronHQuant::Exl3Mul1;
 }

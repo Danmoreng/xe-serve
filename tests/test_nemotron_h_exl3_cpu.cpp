@@ -111,7 +111,10 @@ static void test_config() {
     CHECK(throws([] { parse(with_quant(replace_once(kExl3, "\"mul1\"", "\"mcg\""))); }, "mul1"),
           "codebook mcg is refused");
     CHECK(throws([] { parse(with_quant(replace_once(kExl3, "\"always\"", "\"never\""))); }, "out_scales"),
-          "out_scales other than always is refused");
+          "out_scales other than always and auto is refused");
+    // config.json as exllamav3 1.7.4 / 1.7.5 write it: out_scales "auto", and avg_bits in place of bits.
+    const NemotronHConfig n = parse(with_quant(replace_once(replace_once(kExl3, "\"always\"", "\"auto\""), "\"bits\": 4.09", "\"avg_bits\": 4.5")));
+    CHECK(n.quant == NemotronHQuant::Exl3Mul1, "out_scales auto and avg_bits are accepted");
     CHECK(throws([] { parse(with_quant(replace_once(kExl3, "\"head_bits\": 6,", "\"head_bits\": 6, \"tp\": 2,"))); },
                  "unknown exl3"),
           "an unknown exl3 quantization_config field is refused");
@@ -241,6 +244,19 @@ static void test_layout() {
     for (const auto& s : want) have[s.name] = NemotronHTensorInfo{s.dtype, s.shape};
     const NemotronHLayoutReport r = validate_nemotron_h_tensors(c, have);
     CHECK(r.matched == want.size(), "full inventory validates");
+    // The routing bias may be F16 (older exllamav3) or F32 (1.7.4 and later); no other tensor gains a second dtype.
+    const std::string rb = m1 + "gate.e_score_correction_bias";
+    have[rb].dtype = "F32";
+    const NemotronHLayoutReport r32 = validate_nemotron_h_tensors(c, have);
+    CHECK(r32.matched == want.size() && r32.bytes == r.bytes + 128 * 2, "F32 router bias validates and is counted as F32");
+    have[rb].dtype = "BF16";
+    CHECK(throws([&] { validate_nemotron_h_tensors(c, have); }, "expected F16 or F32"), "BF16 router bias is refused");
+    have[rb].dtype = "F16";
+    // out_scales "auto" does not excuse a linear without its scales.
+    const NemotronHTensorInfo svh = have.at(m0 + "in_proj.svh");
+    have.erase(m0 + "in_proj.svh");
+    CHECK(throws([&] { validate_nemotron_h_tensors(c, have); }, "in_proj.svh"), "a linear without svh is refused");
+    have[m0 + "in_proj.svh"] = svh;
     have[m0 + "in_proj.suh"].dtype = "BF16";
     CHECK(throws([&] { validate_nemotron_h_tensors(c, have); }, "in_proj.suh"), "BF16 suh is refused");
 
@@ -269,6 +285,15 @@ static void test_host_helpers() {
     CHECK(bf[0] == 0x3F80 && bf[1] == 0xC020, "1.0 and -2.5 convert exactly");
     CHECK(changed == 2, "two values need rounding (got %zu)", changed);
     CHECK(bf[3] == 0x3F80, "1 + 2^-10 rounds to nearest even 1.0");
+
+    // The routing bias: F16 widens exactly, F32 is kept bit for bit (0.1 is not an F16 value).
+    float b16[4], b32[2];
+    nh_exl3_router_bias("F16", f16, 4, b16);
+    CHECK(b16[0] == 1.0f && b16[1] == -2.5f && b16[3] == 1.0f + 1.0f / 1024.0f, "F16 router bias widens exactly");
+    const float f32[2] = {0.1f, -3.0000002f};
+    nh_exl3_router_bias("F32", f32, 2, b32);
+    CHECK(std::memcmp(f32, b32, sizeof f32) == 0, "F32 router bias is copied unchanged");
+    CHECK(throws([&] { nh_exl3_router_bias("BF16", f16, 2, b32); }, "routing bias"), "other router bias dtypes refused");
 }
 
 // --- 5. the two EXL3 compute paths against the exllamav3 weight ------------------------------------------------------

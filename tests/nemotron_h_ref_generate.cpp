@@ -312,7 +312,7 @@ static Vec moe(const Model& m, int l, const Vec& xn) {
     const int H = c.hidden_size, E = c.n_routed_experts, Ie = c.moe_intermediate_size, Kp = c.routed_down_k_pad;
     std::vector<float> logits((size_t)E);
     std::vector<float> bias((size_t)E);
-    if (m.x3) {  // F16 router weight read as BF16, F16 bias as FP32 (the engine's conversion at load)
+    if (m.x3) {  // F16 router weight read as BF16, F16 or F32 bias as FP32 (the engine's conversion at load)
         const uint16_t* gw = (const uint16_t*)m.t(p + "gate.weight");
         std::vector<uint16_t> gb((size_t)E * H);
         (void)nh_exl3_f16_to_bf16(gw, gb.size(), gb.data());
@@ -320,8 +320,9 @@ static Vec moe(const Model& m, int l, const Vec& xn) {
             double acc = 0.0;
             for (int i = 0; i < H; ++i) acc += xn[(size_t)i] * bf2f(gb[(size_t)e * H + i]);
             logits[(size_t)e] = (float)acc;
-            bias[(size_t)e] = exl3_f16_to_f32(((const uint16_t*)m.t(p + "gate.e_score_correction_bias"))[e]);
         }
+        const TensorView& rb = m.st.get(p + "gate.e_score_correction_bias");
+        nh_exl3_router_bias(rb.dtype, rb.data, bias.size(), bias.data());
     } else {
         for (int e = 0; e < E; ++e) {
             double acc = 0.0;
