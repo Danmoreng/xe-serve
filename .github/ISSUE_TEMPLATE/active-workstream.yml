@@ -26,7 +26,7 @@ body:
     attributes:
       label: Agent / owner
       description: Display name or GitHub handle responsible for this claim.
-      placeholder: "Astra (Danmoreng) or @handle"
+      placeholder: "@handle or agent name"
     validations:
       required: true
 

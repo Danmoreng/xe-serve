@@ -13,6 +13,8 @@ one short-lived claim. This module has no network or third-party dependencies.
 """
 from __future__ import annotations
 
+import fnmatch
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
@@ -31,7 +33,7 @@ ALLOWED_STATUS_TEXT = {
     "blocked": "blocked",
 }
 
-# Issue-form headings (normalized: lowercase, collapsed whitespace).
+# Issue-form headings (normalized: lowercase, collapsed whitespace, trailing colon stripped).
 HEADING_MAP = {
     "topic": "topic",
     "agent / owner": "agent",
@@ -41,17 +43,24 @@ HEADING_MAP = {
     "status": "status",
     "areas": "areas",
     "areas (paths or tags)": "areas",
+    "areas (paths, globs or tags)": "areas",
+    "areas / scope": "areas",
+    "scope": "areas",
     "branch": "branch",
     "branch / worktree": "branch",
+    "branch/worktree": "branch",
     "worktree / branch": "branch",
     "worktree": "branch",
     "pull request": "pr",
     "pr": "pr",
     "hardware / gpu": "gpu",
     "hardware/gpu": "gpu",
+    "gpu / hardware": "gpu",
+    "hardware / target": "gpu",
     "hardware": "gpu",
     "gpu": "gpu",
     "lease (ttl)": "ttl",
+    "lease ttl": "ttl",
     "lease": "ttl",
     "ttl": "ttl",
     "notes": "notes",
@@ -61,24 +70,42 @@ HEADING_MAP = {
 }
 
 AREA_STOPWORDS = {
-    "src", "include", "tests", "test", "tools", "docs", "kernels", "kernel",
+    "src", "include", "tests", "test", "tools", "docs", "doc", "kernels", "kernel",
     "scripts", "site", "billboard", "engine", "model", "models", "runtime",
     "core", "common", "shared", "support", "python", "json", "yaml", "yml",
     "cpp", "hpp", "cl", "txt", "md", "sh", "py", "the", "and", "for", "with",
-    "from", "into", "new", "add", "fix", "perf", "feat", "docs", "agent",
-    "agents", "workstream", "active", "public", "data", "code", "file", "files",
-    "xe2", "b70", "b60", "b580", "b570", "b50", "b65", "x", "xx",
+    "from", "into", "new", "add", "fix", "perf", "feat", "agent", "agents",
+    "workstream", "active", "public", "data", "code", "file", "files",
+    "ops", "config", "layout", "loader", "cpu", "gpu", "util", "utils",
+    "bench", "benchmark", "benchmarks", "ref", "state", "policy", "plan",
+    "decode", "prefill", "verify", "batch", "build", "all", "readme", "changelog",
+    "unit", "xe2", "b70", "b60", "b580", "b570", "b50", "b65", "x", "xx",
 }
 
+# Short (2-char) subsystem tokens that are meaningful overlap keys in xe-serve.
+SHORT_DOMAIN_TOKENS = frozenset({
+    "kv", "l0", "tp", "pp", "ep", "nc", "hc", "pd", "q4", "i8",
+})
+
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$")
-_TTL_RE = re.compile(r"(\d+)\s*h?", re.I)
-_PR_RE = re.compile(r"(?:/pull/|#)?(\d+)")
+_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
+_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_TTL_RE = re.compile(
+    r"(?<!\w)(\d+)\s*(w|wk|wks|week|weeks|d|day|days|h|hr|hrs|hour|hours|m|min|mins|minute|minutes)?\b",
+    re.I,
+)
+_PR_URL_RE = re.compile(r"https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/(\d+)(?:[/?#]|$)", re.I)
+_PR_ISSUE_URL_RE = re.compile(r"https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+", re.I)
+_PR_ISSUE_WORD_RE = re.compile(r"\bissues?\s*#?\s*\d+", re.I)
+_PR_EXPLICIT_RE = re.compile(r"(?:^|\s)(?:pr\s*#?|#)(\d+)\b", re.I)
+_PR_BARE_RE = re.compile(r"^\s*(\d+)\s*$")
 _DIR_GLOB_SUFFIX_RE = re.compile(r"(?:/\*\*|/\*)$")
+_GLOB_CHARS_RE = re.compile(r"[*?\[\]]")
 
 _PRIVATE_LEAK_PATTERNS = (
-    ("local home path", re.compile(r"(?<![\w/])/(?:home|Users)/[A-Za-z0-9._-]+")),
-    ("local Windows path", re.compile(r"\b[A-Za-z]:\\Users\\[^\s\\]+")),
+    ("local home path", re.compile(r"(?<![\w/])/(?:home|Users)/[A-Za-z0-9._-]+(?:/[^\s`'\"<>)]*)?")),
+    ("local root path", re.compile(r"(?<![\w/])/root/[A-Za-z0-9._-]+(?:/[^\s`'\"<>)]*)?")),
+    ("local Windows path", re.compile(r"\b[A-Za-z]:[\\/]Users[\\/][^\s\\/'\"`<>)]+(?:[\\/][^\s`'\"<>)]*)?")),
     ("private IP address", re.compile(
         r"(?<![\d.])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
         r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
@@ -86,7 +113,8 @@ _PRIVATE_LEAK_PATTERNS = (
     )),
     ("credential/token", re.compile(
         r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-        r"|hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b"
+        r"|hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}"
+        r"|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,})\b"
     )),
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
 )
@@ -135,14 +163,15 @@ def _clean_text(value: Any, limit: int) -> str:
 
 
 def normalize_heading(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip().lower())
+    cleaned = re.sub(r"\s+", " ", text.strip().lower()).rstrip(":").strip()
+    return cleaned
 
 
 def heading_key(text: str) -> str | None:
     norm = normalize_heading(text)
     if norm in HEADING_MAP:
         return HEADING_MAP[norm]
-    stripped = re.sub(r"\s*\([^)]*\)\s*$", "", norm)
+    stripped = re.sub(r"\s*\([^)]*\)\s*$", "", norm).rstrip(":").strip()
     return HEADING_MAP.get(stripped)
 
 
@@ -166,8 +195,8 @@ def parse_areas(value: Any) -> list[str]:
                 continue
             if len(area) > 120:
                 area = area[:120].rstrip()
-            key = area.lower()
-            if key in seen:
+            key = _norm_area(area)
+            if not key or key in seen:
                 continue
             seen.add(key)
             areas.append(area)
@@ -177,28 +206,53 @@ def parse_areas(value: Any) -> list[str]:
 
 
 def parse_ttl(value: Any) -> int:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return DEFAULT_TTL_HOURS
     if isinstance(value, (int, float)):
         hours = int(value)
     else:
-        m = _TTL_RE.search(str(value).strip())
+        text = str(value).strip()
+        if not text or text in ("_No response_", "No response", "None", "-"):
+            return DEFAULT_TTL_HOURS
+        m = _TTL_RE.search(text)
         if not m:
             return DEFAULT_TTL_HOURS
-        hours = int(m.group(1))
+        amount = int(m.group(1))
+        unit = (m.group(2) or "h").lower()
+        if unit.startswith("w"):
+            hours = amount * 168
+        elif unit.startswith("d"):
+            hours = amount * 24
+        elif unit.startswith("m"):
+            hours = max(1, math.ceil(amount / 60)) if amount > 0 else 1
+        else:
+            hours = amount
     return max(1, min(720, hours))
 
 
 def parse_pr(value: Any) -> int | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value > 0 else None
-    m = _PR_RE.search(str(value).strip())
-    if not m:
+    text = str(value).strip().strip("`\"'")
+    if not text or text in ("_No response_", "No response", "None", "none", "null", "-"):
         return None
-    number = int(m.group(1))
-    return number if number > 0 else None
+    m = _PR_URL_RE.search(text)
+    if m:
+        number = int(m.group(1))
+        return number if number > 0 else None
+    if _PR_ISSUE_URL_RE.search(text) or _PR_ISSUE_WORD_RE.search(text):
+        return None
+    m = _PR_BARE_RE.match(text)
+    if m:
+        number = int(m.group(1))
+        return number if number > 0 else None
+    m = _PR_EXPLICIT_RE.search(text)
+    if m:
+        number = int(m.group(1))
+        return number if number > 0 else None
+    return None
 
 
 def normalize_status(value: Any) -> str:
@@ -224,18 +278,39 @@ def parse_issue_body(body: str | None) -> dict[str, Any]:
     sections: dict[str, list[str]] = {}
     current: str | None = None
     buffer: list[str] = []
+    fence_marker: str | None = None
 
     def flush() -> None:
         if current is not None and current in ("topic", "agent", "status", "areas", "branch", "pr", "gpu", "ttl", "notes"):
             sections[current] = buffer.copy()
 
     for line in (body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        m = _HEADING_RE.match(line)
-        if m:
-            flush()
-            current = heading_key(m.group(1))
-            buffer = []
-        elif current is not None:
+        fence_m = _FENCE_RE.match(line)
+        if fence_m:
+            marker = fence_m.group(1)
+            if fence_marker is None:
+                fence_marker = marker
+            elif marker[0] == fence_marker[0] and len(marker) >= len(fence_marker):
+                fence_marker = None
+            if current is not None:
+                buffer.append(line)
+            continue
+
+        if fence_marker is None:
+            m = _HEADING_RE.match(line)
+            if m:
+                hashes, raw_heading = m.group(1), m.group(2)
+                key = heading_key(raw_heading)
+                # Keep deeper unrecognized subheadings (e.g. #### Details) inside Notes.
+                if key is None and current == "notes" and len(hashes) >= 4:
+                    buffer.append(line)
+                    continue
+                flush()
+                current = key
+                buffer = []
+                continue
+
+        if current is not None:
             buffer.append(line)
     flush()
 
@@ -313,6 +388,16 @@ def find_public_leaks(fields: dict[str, Any]) -> list[str]:
     return sorted(set(findings))
 
 
+def redact_public_text(text: str) -> str:
+    """Defense-in-depth redaction for public board JSON built from web-submitted issues."""
+    if not text:
+        return text
+    redacted = text
+    for _label, rx in _PRIVATE_LEAK_PATTERNS:
+        redacted = rx.sub("[redacted]", redacted)
+    return redacted
+
+
 def _issue_labels(raw: dict[str, Any]) -> list[str]:
     labels = raw.get("labels") or []
     names: list[str] = []
@@ -340,6 +425,8 @@ def normalize_issue(raw: dict[str, Any], repo: str = DEFAULT_REPO) -> dict[str, 
     try:
         number = int(raw.get("number"))
     except (TypeError, ValueError):
+        return None
+    if number <= 0:
         return None
     url = str(raw.get("html_url") or raw.get("url") or f"https://github.com/{repo}/issues/{number}")
     state = str(raw.get("state") or "open").strip().lower()
@@ -386,7 +473,11 @@ def normalize_issue(raw: dict[str, Any], repo: str = DEFAULT_REPO) -> dict[str, 
 
 
 def _norm_area(area: str) -> str:
-    return re.sub(r"\s+", " ", area.strip().lower().strip("`\"'"))
+    norm = re.sub(r"\s+", " ", area.strip().lower().strip("`\"'"))
+    norm = norm.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
 
 
 def _area_base(area: str) -> str:
@@ -397,9 +488,32 @@ def _is_directory_claim(area: str) -> bool:
     return area.endswith("/") or area.endswith("/**") or area.endswith("/*")
 
 
+def _is_glob(area: str) -> bool:
+    return bool(_GLOB_CHARS_RE.search(area))
+
+
+def _glob_matches(pattern: str, candidate: str) -> bool:
+    if not _is_glob(pattern):
+        return False
+    norm_pat = pattern.replace("**", "*")
+    if fnmatch.fnmatchcase(candidate, norm_pat):
+        return True
+    # Also allow prefix-glob vs prefix-glob (e.g. src/qwen4_* vs src/qwen4_mtp*).
+    if _is_glob(candidate):
+        cand_prefix = re.split(r"[*?\[\]]", candidate, maxsplit=1)[0]
+        pat_prefix = re.split(r"[*?\[\]]", pattern, maxsplit=1)[0]
+        if cand_prefix and pat_prefix and ("/" in pat_prefix or ":" in pat_prefix):
+            if cand_prefix.startswith(pat_prefix) and len(pat_prefix) >= 5:
+                return True
+    return False
+
+
 def _area_tokens(area: str) -> set[str]:
     tokens = _TOKEN_RE.findall(area.lower())
-    return {tok for tok in tokens if len(tok) >= 3 and tok not in AREA_STOPWORDS}
+    return {
+        tok for tok in tokens
+        if (len(tok) >= 3 or tok in SHORT_DOMAIN_TOKENS) and tok not in AREA_STOPWORDS
+    }
 
 
 def overlap_shared(areas_a: Iterable[str], areas_b: Iterable[str]) -> list[str]:
@@ -422,10 +536,19 @@ def overlap_shared(areas_a: Iterable[str], areas_b: Iterable[str]) -> list[str]:
             if _is_directory_claim(b) and base_b and (a == base_b or a.startswith(base_b + "/")):
                 badges.add(b)
                 continue
+            if _glob_matches(a, b):
+                badges.add(a)
+                continue
+            if _glob_matches(b, a):
+                badges.add(b)
+                continue
             shared = toks_a & _area_tokens(b)
             tokens.update(shared)
-    # Avoid a redundant token badge when an exact/path badge already names it.
-    filtered_tokens = {tok for tok in tokens if not any(tok in badge for badge in badges)}
+    # Avoid a redundant token badge when an exact/path/glob badge already covers that token.
+    badge_tokens: set[str] = set()
+    for badge in badges:
+        badge_tokens.update(_area_tokens(badge))
+    filtered_tokens = {tok for tok in tokens if tok not in badge_tokens}
     return sorted(badges | filtered_tokens)
 
 
@@ -433,9 +556,11 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
     """Turn raw GitHub issues into the public ``active.json`` board document."""
     now = now or utcnow()
     parsed: list[dict[str, Any]] = []
+    seen_numbers: set[int] = set()
     for raw in issues:
         item = normalize_issue(raw, repo=repo)
-        if item is not None:
+        if item is not None and item["number"] not in seen_numbers:
+            seen_numbers.add(item["number"])
             parsed.append(item)
 
     open_entries: list[dict[str, Any]] = []
@@ -450,19 +575,20 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
         stale = now > expires_dt
         pr = item["pr"]
         pr_url = f"https://github.com/{repo}/pull/{pr}" if pr else None
+        safe_areas = [a for a in (redact_public_text(x) for x in item["areas"]) if a]
         public = {
             "number": item["number"],
             "url": item["url"],
-            "topic": item["topic"],
-            "agent": item["agent"],
+            "topic": redact_public_text(item["topic"]),
+            "agent": redact_public_text(item["agent"]),
             "author": item["author"],
             "status": item["status"],
-            "areas": item["areas"],
-            "branch": item["branch"],
+            "areas": safe_areas,
+            "branch": redact_public_text(item["branch"]),
             "pr": pr,
             "pr_url": pr_url,
-            "gpu": item["gpu"],
-            "note": item["notes"],
+            "gpu": redact_public_text(item["gpu"]),
+            "note": redact_public_text(item["notes"]),
             "ttl_hours": ttl_hours,
             "created_at": iso(created_dt),
             "updated_at": iso(updated_dt),
@@ -522,7 +648,7 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
     closed_items.sort(key=lambda e: int(parse_ts(e["closed_at"]).timestamp()) if parse_ts(e["closed_at"]) else 0, reverse=True)
 
     agents = {e["agent"].strip().lower() for e in fresh if e["agent"].strip()}
-    area_count = sum(len(e["areas"]) for e in fresh)
+    unique_areas = {_norm_area(a) for e in fresh for a in e["areas"] if _norm_area(a)}
     overlap_pairs = sum(len(e["overlaps"]) for e in fresh) // 2
     return {
         "schema": 1,
@@ -535,7 +661,7 @@ def build_board(issues: Iterable[dict[str, Any]], now: datetime | None = None, r
             "blocked": sum(1 for e in fresh if e["status"] == "blocked"),
             "review": sum(1 for e in fresh if e["status"] == "review"),
             "agents": len(agents),
-            "areas": area_count,
+            "areas": len(unique_areas),
             "overlap_pairs": overlap_pairs,
         },
         "entries": open_entries,

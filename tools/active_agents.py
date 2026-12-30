@@ -48,6 +48,7 @@ from active_workstreams import (  # noqa: E402
     overlap_shared,
     parse_areas,
     parse_pr,
+    parse_ts,
     parse_ttl,
     render_issue_body,
     short_age,
@@ -57,6 +58,8 @@ from active_workstreams import (  # noqa: E402
 GH_FIELDS = (
     "number,title,body,url,state,createdAt,updatedAt,closedAt,author,labels"
 )
+
+_DEFAULT_BRANCHES = frozenset({"main", "master", "HEAD"})
 
 
 class CliError(RuntimeError):
@@ -82,7 +85,7 @@ def current_login() -> str:
 def default_agent() -> str:
     if os.environ.get("XE_AGENT_NAME"):
         return os.environ["XE_AGENT_NAME"].strip()
-    return current_login() or os.environ.get("USER") or "unknown"
+    return current_login() or "unknown"
 
 
 def is_maintainer(repo: str) -> bool:
@@ -109,7 +112,7 @@ def detect_current_branch() -> str:
     except OSError:
         return ""
     branch = (r.stdout or "").strip()
-    if r.returncode != 0 or branch in ("", "HEAD"):
+    if r.returncode != 0 or not branch or branch in _DEFAULT_BRANCHES:
         return ""
     return branch[:120]
 
@@ -121,6 +124,27 @@ def enforce_public_safety(fields: dict) -> None:
             "refusing to publish unsafe public claim content (" + "; ".join(findings) + "). "
             "Remove private paths, IPs, credentials, or prompts and retry."
         )
+
+
+def parse_pr_arg(raw: str | None, *, allow_clear: bool = False) -> int | None:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if allow_clear and stripped.lower() in ("", "none", "null", "-"):
+        return None
+    pr = parse_pr(stripped)
+    if pr is None:
+        raise CliError(f"invalid --pr value {raw!r} (expected a PR number like 544 or a GitHub PR URL)")
+    return pr
+
+
+def resolve_now(raw: str | None):
+    if not raw:
+        return utcnow()
+    dt = parse_ts(raw)
+    if dt is None:
+        raise CliError(f"invalid --now timestamp: {raw!r}")
+    return dt
 
 
 def fetch_issues(repo: str, state: str = "all", limit: int = 300) -> list[dict]:
@@ -148,12 +172,11 @@ def load_fixture(path: str) -> list[dict]:
 
 
 def ensure_label(repo: str) -> None:
-    # --force is idempotent: create or update the label's color/description.
+    """Create the active-workstream label if missing without clobbering existing styling."""
     gh([
         "label", "create", LABEL, "--repo", repo,
-        "--color", "38BDF8",
+        "--color", "111111",
         "--description", "Active workstream claim for the public coordination billboard",
-        "--force",
     ], check=False)
 
 
@@ -166,6 +189,11 @@ def issue_payload(number: int, repo: str) -> dict:
     item = normalize_issue(raw, repo=repo)
     if item is None:
         raise CliError(f"issue #{number} is not a workstream claim")
+    labels = {lbl.strip().lower() for lbl in item.get("labels") or []}
+    if LABEL not in labels:
+        raise CliError(
+            f"issue #{number} does not carry the '{LABEL}' label; refusing to modify a non-workstream issue"
+        )
     return item
 
 
@@ -210,14 +238,41 @@ def cmd_check(args: argparse.Namespace) -> int:
     areas = collect_areas(args.areas)
     if not areas:
         raise CliError("provide at least one --areas/--area pattern (e.g. src/qwen4_model.cpp or engine:qwen4)")
+    now = resolve_now(getattr(args, "now", None))
+    exclude = getattr(args, "exclude", None)
     issues = load_fixture(args.fixture) if args.fixture else fetch_issues(args.repo, state="open")
-    board = build_board(issues, repo=args.repo)
+    board = build_board(issues, now=now, repo=args.repo)
     fresh = [e for e in board["entries"] if not e["stale"]]
     hits = []
     for entry in fresh:
+        if exclude is not None and entry["number"] == exclude:
+            continue
         shared = overlap_shared(areas, entry["areas"])
         if shared:
             hits.append((entry, shared))
+
+    if getattr(args, "json", False):
+        payload = {
+            "repo": args.repo,
+            "areas": areas,
+            "clear": not hits,
+            "overlaps": [
+                {
+                    "number": entry["number"],
+                    "status": entry["status"],
+                    "agent": entry["agent"],
+                    "topic": entry["topic"],
+                    "branch": entry["branch"],
+                    "pr": entry["pr"],
+                    "url": entry["url"],
+                    "shared": shared,
+                }
+                for entry, shared in hits
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 2 if hits else 0
+
     if not hits:
         print(f"✓ No active workstream overlaps {', '.join(areas)}.")
         return 0
@@ -233,13 +288,39 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 2
 
 
+def _create_claim_issue(repo: str, title: str, body: str) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        "issue", "create", "--repo", repo,
+        "--title", title, "--label", LABEL, "--body", body,
+    ]
+    r = gh(cmd, check=False)
+    if r.returncode == 0:
+        return r
+    detail = (r.stderr or r.stdout).strip()
+    lower = detail.lower()
+    if "not found" in lower or "does not exist" in lower:
+        ensure_label(repo)
+        r = gh(cmd, check=False)
+        if r.returncode == 0:
+            return r
+        detail = (r.stderr or r.stdout).strip()
+        lower = detail.lower()
+    if "label" in lower and ("permission" in lower or "403" in lower or "forbidden" in lower or "could not add label" in lower):
+        form_url = f"https://github.com/{repo}/issues/new?template=active-workstream.yml"
+        raise CliError(
+            f"GitHub rejected `--label {LABEL}` via CLI ({detail}). "
+            f"Without repo triage/write access, open the claim via the web form instead (GitHub applies the label automatically): {form_url}"
+        )
+    raise CliError(f"gh issue create failed: {detail or f'exit {r.returncode}'}")
+
+
 def cmd_claim(args: argparse.Namespace) -> int:
     areas = collect_areas(args.areas)
     if not args.topic.strip():
         raise CliError("--topic is required")
     if not areas:
         raise CliError("provide at least one --areas/--area pattern (e.g. src/qwen4_model.cpp or engine:qwen4)")
-    pr = parse_pr(args.pr) if args.pr is not None else None
+    pr = parse_pr_arg(args.pr, allow_clear=False)
     ttl = parse_ttl(args.ttl)
     branch = args.branch.strip() if args.branch is not None else detect_current_branch()
     fields = {
@@ -258,7 +339,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         print(f"branch auto-filled from current worktree: {branch}")
     body = render_issue_body(fields)
     # First show any existing overlaps so the claimant can coordinate immediately.
-    check_ns = argparse.Namespace(repo=args.repo, areas=areas, fixture=None)
+    check_ns = argparse.Namespace(repo=args.repo, areas=areas, fixture=None, json=False, exclude=None, now=None)
     try:
         rc = cmd_check(check_ns)
     except CliError as exc:
@@ -267,16 +348,12 @@ def cmd_claim(args: argparse.Namespace) -> int:
     if rc == 2 and not args.allow_overlap:
         print("Aborting claim because of an overlap; re-run with --allow-overlap after coordinating.", file=sys.stderr)
         return 2
-    ensure_label(args.repo)
     title = f"[workstream] {fields['topic']}"
-    r = gh([
-        "issue", "create", "--repo", args.repo,
-        "--title", title, "--label", LABEL, "--body", body,
-    ])
+    r = _create_claim_issue(args.repo, title, body)
     url = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else ""
     number = url.rstrip("/").rsplit("/", 1)[-1] if url else "?"
     print(f"Claimed workstream #{number}: {url}")
-    print(f"Board: {BILLBOARD_URL} (updates on the next issue event / 15-min refresh)")
+    print(f"Board: {BILLBOARD_URL} (updates on issue/comment events and every 15 min)")
     print(f"Renew: python3 tools/active_agents.py touch {number} · Release: python3 tools/active_agents.py release {number}")
     return 0
 
@@ -296,9 +373,15 @@ def cmd_update(args: argparse.Namespace) -> int:
         "notes": item["notes"],
     }
     if args.topic is not None:
-        fields["topic"] = args.topic.strip()
+        topic = args.topic.strip()
+        if not topic:
+            raise CliError("--topic cannot be empty")
+        fields["topic"] = topic
     if args.agent is not None:
-        fields["agent"] = args.agent.strip()
+        agent = args.agent.strip()
+        if not agent:
+            raise CliError("--agent cannot be empty")
+        fields["agent"] = agent
     if args.status is not None:
         fields["status"] = args.status
     if args.areas is not None:
@@ -308,7 +391,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     if args.branch is not None:
         fields["branch"] = args.branch.strip()
     if args.pr is not None:
-        fields["pr"] = None if args.pr.strip().lower() in ("", "none", "null") else parse_pr(args.pr)
+        fields["pr"] = parse_pr_arg(args.pr, allow_clear=True)
     if args.gpu is not None:
         fields["gpu"] = args.gpu.strip()
     if args.ttl is not None:
@@ -323,11 +406,21 @@ def cmd_update(args: argparse.Namespace) -> int:
         "--title", title, "--body", body,
     ])
     print(f"Updated workstream #{args.number}: {item['url']}")
+    if args.areas is not None and item.get("state") == "open":
+        try:
+            check_ns = argparse.Namespace(
+                repo=args.repo, areas=fields["areas"], fixture=None, json=False, exclude=args.number, now=None,
+            )
+            cmd_check(check_ns)
+        except CliError:
+            pass
     return 0
 
 
 def cmd_touch(args: argparse.Namespace) -> int:
     item = issue_payload(args.number, args.repo)
+    if item.get("state") == "closed":
+        raise CliError(f"workstream #{args.number} is closed; reopen it or open a new claim instead of renewing")
     authorize_claim_action(item, args.repo, "renew")
     stamp = utcnow().replace(microsecond=0).isoformat().replace("+00:00", "Z")
     gh([
@@ -341,6 +434,9 @@ def cmd_touch(args: argparse.Namespace) -> int:
 def cmd_release(args: argparse.Namespace) -> int:
     item = issue_payload(args.number, args.repo)
     authorize_claim_action(item, args.repo, "release")
+    if item.get("state") == "closed":
+        print(f"Workstream #{args.number} is already closed.")
+        return 0
     gh([
         "issue", "close", str(args.number), "--repo", args.repo,
         "--comment", "Released from the active workstream billboard.",
@@ -350,8 +446,9 @@ def cmd_release(args: argparse.Namespace) -> int:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
+    now = resolve_now(getattr(args, "now", None))
     issues = load_fixture(args.fixture) if args.fixture else fetch_issues(args.repo, state="open")
-    board = build_board(issues, repo=args.repo)
+    board = build_board(issues, now=now, repo=args.repo)
     if args.json:
         print(json.dumps(board, indent=2, ensure_ascii=False))
     else:
@@ -374,14 +471,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_check = sub.add_parser("check", help="check an area against active claims (exit 2 on overlap)")
     p_check.add_argument("--areas", "--area", dest="areas", action="append", default=[],
                          help="path/glob or tag (repeatable, comma-separated allowed)")
+    p_check.add_argument("--exclude", type=int, default=None,
+                         help="ignore this claim issue number when checking overlaps")
+    p_check.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_check.add_argument("--fixture", help="local JSON fixture instead of GitHub")
+    p_check.add_argument("--now", help="override current time (ISO-8601, for offline fixture tests)")
     p_check.set_defaults(func=cmd_check)
 
     p_claim = sub.add_parser("claim", help="open an active-workstream claim issue")
     p_claim.add_argument("--topic", required=True)
     p_claim.add_argument("--areas", "--area", dest="areas", action="append", default=[],
                          help="path/glob or tag (repeatable, comma-separated allowed)")
-    p_claim.add_argument("--agent", default=None, help="display name/owner (default: gh login)")
+    p_claim.add_argument("--agent", default=None, help="display name/owner (default: XE_AGENT_NAME or gh login)")
     p_claim.add_argument("--status", choices=VALID_STATUSES, default="active")
     p_claim.add_argument("--branch", default=None,
                          help="public branch/worktree name (default: auto-detected from current checkout; pass '' to omit)")
@@ -416,6 +517,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="list active claims and overlaps")
     p_list.add_argument("--fixture", help="local JSON fixture instead of GitHub")
+    p_list.add_argument("--now", help="override current time (ISO-8601, for offline fixture tests)")
     p_list.add_argument("--json", action="store_true")
     p_list.set_defaults(func=cmd_list)
 

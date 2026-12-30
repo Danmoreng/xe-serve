@@ -3,6 +3,8 @@ name: Active Workstream Billboard
 on:
   issues:
     types: [opened, edited, closed, reopened, labeled, unlabeled, deleted, transferred]
+  issue_comment:
+    types: [created]
   schedule:
     - cron: "*/15 * * * *"
   push:
@@ -20,12 +22,19 @@ permissions:
   pages: write
   id-token: write
 
-concurrency:
-  group: pages
-  cancel-in-progress: false
-
 jobs:
   build:
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && (
+        contains(github.event.issue.labels.*.name, 'active-workstream') ||
+        ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'active-workstream')
+      )) ||
+      (github.event_name == 'issue_comment' &&
+        !github.event.issue.pull_request &&
+        contains(github.event.issue.labels.*.name, 'active-workstream'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -53,6 +62,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

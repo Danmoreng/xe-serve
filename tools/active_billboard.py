@@ -26,6 +26,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -53,18 +54,27 @@ def _api_headers(token: str | None) -> dict[str, str]:
     return headers
 
 
-def fetch_issues(repo: str, token: str | None = None, max_pages: int = 5) -> list[dict]:
-    """Fetch all issues carrying the active-workstream label (open + closed)."""
+def _fetch_issue_pages(
+    repo: str,
+    *,
+    state: str,
+    token: str | None = None,
+    max_pages: int = 5,
+    since: str | None = None,
+) -> list[dict]:
     issues: list[dict] = []
     for page in range(1, max_pages + 1):
-        params = urllib.parse.urlencode({
+        query: dict[str, str | int] = {
             "labels": LABEL,
-            "state": "all",
+            "state": state,
             "per_page": 100,
             "page": page,
             "sort": "updated",
             "direction": "desc",
-        })
+        }
+        if since:
+            query["since"] = since
+        params = urllib.parse.urlencode(query)
         url = f"https://api.github.com/repos/{repo}/issues?{params}"
         req = urllib.request.Request(url, headers=_api_headers(token))
         try:
@@ -83,6 +93,40 @@ def fetch_issues(repo: str, token: str | None = None, max_pages: int = 5) -> lis
     return issues
 
 
+def fetch_issues(
+    repo: str,
+    token: str | None = None,
+    max_pages: int = 5,
+    now: datetime | None = None,
+) -> list[dict]:
+    """Fetch all open workstream issues plus closed ones updated in the last 48h.
+
+    Querying open and recently-closed issues separately ensures long-lived open
+    claims are never pushed past the pagination window by historical closed
+    issues.
+    """
+    ref_now = now or utcnow()
+    recent_since = iso(ref_now - timedelta(hours=49))
+    open_issues = _fetch_issue_pages(repo, state="open", token=token, max_pages=max_pages)
+    closed_issues = _fetch_issue_pages(
+        repo,
+        state="closed",
+        token=token,
+        max_pages=min(2, max_pages),
+        since=recent_since,
+    )
+    merged: list[dict] = []
+    seen: set[int] = set()
+    for raw in (*open_issues, *closed_issues):
+        num = raw.get("number") if isinstance(raw, dict) else None
+        if isinstance(num, int):
+            if num in seen:
+                continue
+            seen.add(num)
+        merged.append(raw)
+    return merged
+
+
 def load_fixture(path: str) -> list[dict]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(data, dict) and isinstance(data.get("issues"), list):
@@ -95,11 +139,20 @@ def load_fixture(path: str) -> list[dict]:
 def build_site(out_dir: Path, site_dir: Path, board: dict) -> None:
     if not site_dir.is_dir():
         raise SystemExit(f"site directory not found: {site_dir}")
+    resolved_site = site_dir.resolve()
+    resolved_out = out_dir.resolve()
+    if resolved_out == resolved_site or resolved_site in resolved_out.parents or resolved_out in resolved_site.parents:
+        raise SystemExit(f"refusing to overwrite overlapping site/output path: out={out_dir}, site={site_dir}")
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(site_dir, out_dir, dirs_exist_ok=True)
     # Drop dev-only fixture files or stray JSON from the source tree.
+    shutil.copytree(
+        site_dir,
+        out_dir,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("*.json", ".DS_Store", "*.map"),
+    )
     (out_dir / "active.json").write_text(
         json.dumps(board, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -115,7 +168,11 @@ def cmd_build(args: argparse.Namespace) -> int:
     if args.fixture:
         issues = load_fixture(args.fixture)
     else:
-        issues = fetch_issues(args.repo, token=os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
+        issues = fetch_issues(
+            args.repo,
+            token=os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"),
+            now=now,
+        )
     # The fixture may contain pull requests (GitHub's issues API does); build_board filters them.
     board = build_board(issues, now=now, repo=args.repo)
     out_dir = Path(args.out)

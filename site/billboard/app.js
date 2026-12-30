@@ -3,11 +3,16 @@
   "use strict";
 
   const REFRESH_MS = 60_000;
+  const SNAPSHOT_LIVE_MS = 35 * 60_000;
+  const VALID_FILTERS = new Set(["all", "active", "review", "blocked", "overlaps"]);
   const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const state = {
     data: null,
+    lastPayloadText: "",
     filter: "all",
     query: "",
+    guide: "humans",
+    settled: false,
     shownCounts: {},
   };
   let toastTimer = 0;
@@ -65,20 +70,51 @@
     return typeof repo === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ? repo : "SergiioB/xe-serve";
   }
 
+  function safeNumber(value) {
+    const n = Number(value);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+
   function safeIssueUrl(entry) {
-    const fallback = `https://github.com/${repoSlug()}/issues/${entry.number}`;
-    if (typeof entry.url === "string" && /^https:\/\/github\.com\//.test(entry.url)) return entry.url;
+    const num = safeNumber(entry && entry.number);
+    const repo = repoSlug();
+    const fallback = num ? `https://github.com/${repo}/issues/${num}` : `https://github.com/${repo}/issues`;
+    if (
+      typeof (entry && entry.url) === "string" &&
+      /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+(?:[?#].*)?$/.test(entry.url)
+    ) {
+      return entry.url;
+    }
     return fallback;
   }
 
   function safePrUrl(entry) {
-    if (!entry.pr) return null;
-    if (typeof entry.pr_url === "string" && /^https:\/\/github\.com\//.test(entry.pr_url)) return entry.pr_url;
-    return null;
+    const pr = safeNumber(entry && entry.pr);
+    if (!pr) return null;
+    if (
+      typeof (entry && entry.pr_url) === "string" &&
+      /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+(?:[?#].*)?$/.test(entry.pr_url)
+    ) {
+      return entry.pr_url;
+    }
+    return `https://github.com/${repoSlug()}/pull/${pr}`;
   }
 
   function safeLogin(login) {
     return typeof login === "string" && /^[A-Za-z0-9-]{1,39}$/.test(login) ? login : "";
+  }
+
+  function parseDateSafe(value) {
+    if (!value) return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function formatUtcStamp(value, includeDate) {
+    const d = parseDateSafe(value);
+    if (!d) return "just now";
+    const isoStr = d.toISOString();
+    return includeDate ? `${isoStr.slice(0, 10)} ${isoStr.slice(11, 16)} UTC` : `${isoStr.slice(11, 16)} UTC`;
   }
 
   function plural(count, one, many) {
@@ -122,9 +158,34 @@
     return "active";
   }
 
+  function syncUrlState() {
+    if (!window.history || !window.history.replaceState) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const q = state.query.trim();
+      if (q) params.set("q", q);
+      else params.delete("q");
+      if (state.filter && state.filter !== "all") params.set("status", state.filter);
+      else params.delete("status");
+      if (state.guide === "agents") params.set("guide", "agents");
+      else params.delete("guide");
+      const query = params.toString();
+      const next = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", next);
+    } catch {
+      // Ignore history errors on restricted origins.
+    }
+  }
+
   function entryMatches(entry, includeStaleOnly) {
     if (Boolean(entry.stale) !== Boolean(includeStaleOnly)) return false;
-    if (!includeStaleOnly && state.filter !== "all" && entry.status !== state.filter) return false;
+    if (!includeStaleOnly) {
+      if (state.filter === "overlaps") {
+        if (!Array.isArray(entry.overlaps) || !entry.overlaps.length) return false;
+      } else if (state.filter !== "all" && entry.status !== state.filter) {
+        return false;
+      }
+    }
     const query = state.query.trim().toLowerCase();
     if (!query) return true;
     const haystack = [
@@ -172,13 +233,24 @@
     }
   }
 
+  const countTimers = {};
+  const countFrames = {};
+
   function animateNumber(id, target) {
     const node = $(id);
     if (!node) return;
     const safeTarget = Number.isFinite(target) ? Math.max(0, target) : 0;
     const previous = Number(state.shownCounts[id]) || 0;
     state.shownCounts[id] = safeTarget;
-    if (reducedMotion || previous === safeTarget) {
+    if (countFrames[id]) {
+      cancelAnimationFrame(countFrames[id]);
+      delete countFrames[id];
+    }
+    if (countTimers[id]) {
+      window.clearTimeout(countTimers[id]);
+      delete countTimers[id];
+    }
+    if (reducedMotion || document.hidden || previous === safeTarget) {
       node.textContent = String(safeTarget);
       return;
     }
@@ -189,18 +261,29 @@
       const t = Math.min(1, (now - start) / durationMs);
       const eased = 1 - Math.pow(1 - t, 3);
       node.textContent = String(Math.round(previous + diff * eased));
-      if (t < 1) requestAnimationFrame(tick);
+      if (t < 1) {
+        countFrames[id] = requestAnimationFrame(tick);
+      } else {
+        delete countFrames[id];
+      }
     }
-    requestAnimationFrame(tick);
+    countFrames[id] = requestAnimationFrame(tick);
+    // Guarantee final value even if RAF is throttled in headless or background tabs.
+    countTimers[id] = window.setTimeout(() => {
+      if (countFrames[id]) {
+        cancelAnimationFrame(countFrames[id]);
+        delete countFrames[id];
+      }
+      node.textContent = String(safeTarget);
+      delete countTimers[id];
+    }, durationMs + 80);
   }
 
   function updateTicker(data) {
     const track = $("ticker-track");
     if (!track) return;
     const counts = data.counts || {};
-    const stamp = data.generated_at
-      ? new Date(data.generated_at).toISOString().slice(11, 16) + " UTC"
-      : "just now";
+    const stamp = formatUtcStamp(data.generated_at, false);
     const items = [
       `${counts.active || 0} active ${plural(counts.active || 0, "claim", "claims")}`,
       `${counts.overlap_pairs || 0} overlap ${plural(counts.overlap_pairs || 0, "alert", "alerts")}`,
@@ -212,7 +295,8 @@
       "15 min refresh",
     ];
     track.replaceChildren();
-    for (let copy = 0; copy < 2; copy += 1) {
+    const copies = reducedMotion ? 1 : 2;
+    for (let copy = 0; copy < copies; copy += 1) {
       const group = el("div", { class: "ticker-group", ariaHidden: copy === 1 ? "true" : null });
       for (const item of items) group.append(el("span", { text: item }));
       track.append(group);
@@ -231,12 +315,44 @@
     if (counts.review) bits.push(`${counts.review} in review`);
     if (counts.blocked) bits.push(`${counts.blocked} blocked`);
     if (counts.stale) bits.push(`${counts.stale} stale ${plural(counts.stale, "lease", "leases")}`);
-    const generated = data.generated_at ? new Date(data.generated_at) : null;
-    if (generated && !Number.isNaN(generated.getTime())) {
-      bits.push(`snapshot ${generated.toISOString().slice(11, 16)} UTC`);
+    const generated = parseDateSafe(data.generated_at);
+    if (generated) {
+      const ageMs = Date.now() - generated.getTime();
+      const showDate = ageMs > 24 * 3600_000 || ageMs < -3600_000;
+      bits.push(`snapshot ${formatUtcStamp(generated, showDate)}`);
     }
     $("board-meta").textContent = bits.join(" / ");
     updateTicker(data);
+  }
+
+  function updateFilterCounts(entries) {
+    const fresh = entries.filter((e) => !e.stale);
+    const counts = {
+      all: fresh.length,
+      active: fresh.filter((e) => statusLabel(e.status) === "active").length,
+      review: fresh.filter((e) => statusLabel(e.status) === "review").length,
+      blocked: fresh.filter((e) => statusLabel(e.status) === "blocked").length,
+      overlaps: fresh.filter((e) => Array.isArray(e.overlaps) && e.overlaps.length > 0).length,
+    };
+    const labels = {
+      all: "All",
+      active: "Active",
+      review: "Review",
+      blocked: "Blocked",
+      overlaps: "Overlaps",
+    };
+    for (const button of document.querySelectorAll(".filter")) {
+      const key = button.dataset.filter;
+      if (!key || !(key in labels)) continue;
+      if (key === "overlaps") {
+        button.hidden = counts.overlaps === 0 && state.filter !== "overlaps";
+      }
+      const n = counts[key] || 0;
+      button.replaceChildren(document.createTextNode(labels[key]));
+      if (n > 0) {
+        button.append(el("span", { class: "filter-count", text: String(n) }));
+      }
+    }
   }
 
   function renderOverlapBanner(entries) {
@@ -245,9 +361,13 @@
     const pairs = new Map();
     for (const entry of entries) {
       if (entry.stale) continue;
+      const entryNum = safeNumber(entry.number);
+      if (!entryNum) continue;
       for (const overlap of entry.overlaps || []) {
-        const a = Math.min(entry.number, overlap.number);
-        const b = Math.max(entry.number, overlap.number);
+        const otherNum = safeNumber(overlap && overlap.number);
+        if (!otherNum) continue;
+        const a = Math.min(entryNum, otherNum);
+        const b = Math.max(entryNum, otherNum);
         const key = `${a}:${b}`;
         if (pairs.has(key)) {
           const existing = pairs.get(key);
@@ -255,14 +375,15 @@
             if (!existing.shared.includes(shared)) existing.shared.push(shared);
           }
         } else {
-          const entryFirst = entry.number <= overlap.number;
+          const entryFirst = entryNum <= otherNum;
+          const otherUrl = `https://github.com/${repoSlug()}/issues/${otherNum}`;
           pairs.set(key, {
             a: entryFirst
-              ? { number: entry.number, topic: entry.topic, url: safeIssueUrl(entry) }
-              : { number: overlap.number, topic: overlap.topic, url: `https://github.com/${repoSlug()}/issues/${overlap.number}` },
+              ? { number: entryNum, topic: entry.topic, url: safeIssueUrl(entry) }
+              : { number: otherNum, topic: overlap.topic, url: otherUrl },
             b: entryFirst
-              ? { number: overlap.number, topic: overlap.topic, url: `https://github.com/${repoSlug()}/issues/${overlap.number}` }
-              : { number: entry.number, topic: entry.topic, url: safeIssueUrl(entry) },
+              ? { number: otherNum, topic: overlap.topic, url: otherUrl }
+              : { number: entryNum, topic: entry.topic, url: safeIssueUrl(entry) },
             shared: [...(overlap.shared || [])],
           });
         }
@@ -274,15 +395,15 @@
     }
     banner.hidden = false;
     banner.append(
-      el("h2", null, `${pairs.size} overlapping ${plural(pairs.size, "area", "areas")}, coordinate before branching`),
+      el("h3", null, `${pairs.size} overlapping ${plural(pairs.size, "area", "areas")}, coordinate before branching`),
     );
     const list = el("ul");
     for (const pair of pairs.values()) {
       const li = el("li");
       li.append(
-        el("a", { href: pair.a.url, target: "_blank", rel: "noopener", text: `#${pair.a.number}` }),
+        el("a", { href: pair.a.url, target: "_blank", rel: "noopener noreferrer", text: `#${pair.a.number}` }),
         document.createTextNode(` ${pair.a.topic} / `),
-        el("a", { href: pair.b.url, target: "_blank", rel: "noopener", text: `#${pair.b.number}` }),
+        el("a", { href: pair.b.url, target: "_blank", rel: "noopener noreferrer", text: `#${pair.b.number}` }),
         document.createTextNode(` ${pair.b.topic} share `),
         el("strong", { text: pair.shared.join(", ") }),
       );
@@ -292,33 +413,80 @@
   }
 
   function filterByArea(area) {
-    state.query = area;
+    const nextQuery = state.query.trim().toLowerCase() === area.toLowerCase() ? "" : area;
+    state.query = nextQuery;
     state.filter = "all";
     const search = $("search");
-    if (search) search.value = area;
+    if (search) search.value = nextQuery;
     setFilterButton("all");
+    syncUrlState();
     renderBoard();
     if (search) search.focus({ preventScroll: true });
+  }
+
+  function renderAreas(areaList) {
+    const container = el("div", { class: "areas" });
+    const activeQuery = state.query.trim().toLowerCase();
+    const visibleLimit = 6;
+    let expanded = false;
+
+    function buildChip(area) {
+      const selected = activeQuery !== "" && activeQuery === area.toLowerCase();
+      const chip = el("button", {
+        type: "button",
+        class: selected ? "area-chip is-selected" : "area-chip",
+        text: area,
+        title: selected ? `Clear filter for ${area}` : `Filter board by ${area}`,
+        "aria-label": selected ? `Clear filter for area ${area}` : `Filter board by area ${area}`,
+        "aria-pressed": String(selected),
+      });
+      chip.addEventListener("click", () => filterByArea(area));
+      return chip;
+    }
+
+    function draw() {
+      container.replaceChildren();
+      const slice = expanded ? areaList : areaList.slice(0, visibleLimit);
+      for (const area of slice) container.append(buildChip(area));
+      if (areaList.length > visibleLimit) {
+        const remaining = areaList.length - visibleLimit;
+        const toggle = el("button", {
+          type: "button",
+          class: "area-chip is-more",
+          text: expanded ? "Show less" : `+${remaining} more`,
+          "aria-expanded": String(expanded),
+        });
+        toggle.addEventListener("click", () => {
+          expanded = !expanded;
+          draw();
+        });
+        container.append(toggle);
+      }
+    }
+
+    draw();
+    return container;
   }
 
   function renderEntry(entry, index) {
     const classes = ["entry"];
     if (entry.stale) classes.push("is-stale");
     if ((entry.overlaps || []).length) classes.push("has-overlap");
-    const row = el("article", { class: classes.join(" "), "data-status": entry.status });
+    const row = el("article", { class: classes.join(" "), "data-status": statusLabel(entry.status) });
     row.style.setProperty("--i", String(index || 0));
     const issueUrl = safeIssueUrl(entry);
     const author = safeLogin(entry.author);
+    const num = safeNumber(entry.number) || entry.number;
 
-    row.append(el("div", { class: "entry-index", text: `#${entry.number}` }));
+    row.append(el("div", { class: "entry-index", text: `#${num}` }));
 
     const main = el("div", { class: "entry-main" });
 
     const issueRef = el("span", { class: "issue-ref" });
     if (author) {
-      issueRef.append(el("span", { class: "author", text: `@${author}` }), document.createTextNode(` / claim #${entry.number}`));
+      issueRef.append(el("span", { class: "author", text: `@${author}` }), document.createTextNode(` / claim #${num}`));
     } else {
-      issueRef.textContent = `claim #${entry.number}`;
+      issueRef.textContent = `claim #${num}`;
     }
 
     const head = el("div", { class: "entry-head" }, [
@@ -333,29 +501,10 @@
     ]);
     main.append(head);
 
-    main.append(el("h3", { class: "topic", text: entry.topic || `Workstream #${entry.number}` }));
+    main.append(el("h3", { class: "topic", text: entry.topic || `Workstream #${num}` }));
 
-    if (entry.areas && entry.areas.length) {
-      const areas = el("div", { class: "areas" });
-      for (const area of entry.areas.slice(0, 6)) {
-        const chip = el("button", {
-          type: "button",
-          class: "area-chip",
-          text: area,
-          title: `Filter board by ${area}`,
-          "aria-label": `Filter board by area ${area}`,
-        });
-        chip.addEventListener("click", () => filterByArea(area));
-        areas.append(chip);
-      }
-      if (entry.areas.length > 6) {
-        areas.append(el("span", {
-          class: "area-chip is-more",
-          text: `+${entry.areas.length - 6} more`,
-          title: entry.areas.slice(6).join(", "),
-        }));
-      }
-      main.append(areas);
+    if (Array.isArray(entry.areas) && entry.areas.length) {
+      main.append(renderAreas(entry.areas));
     }
 
     const meta = el("div", { class: "meta-row" });
@@ -365,7 +514,7 @@
     const prUrl = safePrUrl(entry);
     if (entry.pr && prUrl) {
       meta.append(el("span", { class: "meta-chip" }, [
-        el("a", { href: prUrl, target: "_blank", rel: "noopener", text: `PR #${entry.pr}` }),
+        el("a", { href: prUrl, target: "_blank", rel: "noopener noreferrer", text: `PR #${safeNumber(entry.pr)}` }),
       ]));
     }
     if (entry.gpu) {
@@ -380,15 +529,17 @@
       box.append(el("strong", { text: "Overlap" }));
       for (let i = 0; i < entry.overlaps.length; i += 1) {
         const overlap = entry.overlaps[i];
-        if (i) box.append(document.createTextNode("/"));
+        const otherNum = safeNumber(overlap && overlap.number);
+        if (!otherNum) continue;
+        if (i) box.append(el("span", { ariaHidden: "true", text: "/" }));
         box.append(
           el("a", {
-            href: `https://github.com/${repoSlug()}/issues/${overlap.number}`,
+            href: `https://github.com/${repoSlug()}/issues/${otherNum}`,
             target: "_blank",
-            rel: "noopener",
-            text: `#${overlap.number}`,
+            rel: "noopener noreferrer",
+            text: `#${otherNum}`,
           }),
-          document.createTextNode(` ${overlap.topic}`),
+          el("span", { text: overlap.topic }),
         );
       }
       const sharedAll = [...new Set(entry.overlaps.flatMap((o) => o.shared || []))].join(", ");
@@ -412,11 +563,11 @@
     const copyBtn = el("button", {
       type: "button",
       class: "icon-btn",
-      title: `Copy link to claim #${entry.number}`,
-      "aria-label": `Copy link to claim #${entry.number}`,
+      title: `Copy link to claim #${num}`,
+      "aria-label": `Copy link to claim #${num}`,
     }, copyIcon());
     copyBtn.addEventListener("click", async () => {
-      const ok = await copyText(issueUrl, `Copied link to claim #${entry.number}`);
+      const ok = await copyText(issueUrl, `Copied link to claim #${num}`);
       if (!ok) return;
       copyBtn.classList.add("is-copied");
       window.setTimeout(() => copyBtn.classList.remove("is-copied"), 1400);
@@ -428,7 +579,7 @@
         el("div", { class: "lease-text", text: leaseText }),
       ]),
       el("div", { class: "entry-actions" }, [
-        el("a", { class: "entry-link", href: issueUrl, target: "_blank", rel: "noopener", text: `Open claim #${entry.number} ↗` }),
+        el("a", { class: "entry-link", href: issueUrl, target: "_blank", rel: "noopener noreferrer", text: `Open claim #${num} ↗` }),
         copyBtn,
       ]),
     ]));
@@ -446,19 +597,22 @@
   function renderBoard() {
     if (!state.data) return;
     const entries = Array.isArray(state.data.entries) ? state.data.entries : [];
+    updateFilterCounts(entries);
+
     const fresh = entries.filter((e) => entryMatches(e, false));
     const stale = entries.filter((e) => entryMatches(e, true));
 
     const grid = $("board-grid");
+    grid.classList.toggle("is-settled", state.settled);
     grid.replaceChildren();
     const empty = $("empty");
     const totalFresh = entries.filter((e) => !e.stale).length;
+    const hasFilter = state.query.trim() !== "" || state.filter !== "all";
     if (!fresh.length) {
       grid.hidden = true;
       empty.hidden = false;
-      const filtered = totalFresh > 0 || state.query.trim() !== "" || state.filter !== "all";
-      $("empty-reset").hidden = !filtered || totalFresh === 0;
-      if (totalFresh === 0) {
+      $("empty-reset").hidden = !hasFilter;
+      if (totalFresh === 0 && !hasFilter) {
         $("empty-title").textContent = "Board is clear";
         $("empty-text").textContent = "No active workstreams right now. Claim one before you branch so others can see it.";
       } else {
@@ -476,6 +630,7 @@
 
     const staleSection = $("stale-section");
     const staleBoard = $("stale-board");
+    staleBoard.classList.toggle("is-settled", state.settled);
     staleBoard.replaceChildren();
     if (stale.length) {
       staleSection.hidden = false;
@@ -486,6 +641,7 @@
     }
 
     renderOverlapBanner(entries);
+    state.settled = true;
   }
 
   function renderRecent(data) {
@@ -504,13 +660,31 @@
       const metaBits = [item.agent || "unknown"];
       if (author) metaBits.push(`@${author}`);
       metaBits.push(`closed ${formatAge(item.closed_seconds_ago || 0)}`);
+      const links = el("span", { class: "recent-links" });
+      const prUrl = safePrUrl(item);
+      if (item.pr && prUrl) {
+        links.append(el("a", {
+          class: "recent-link",
+          href: prUrl,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          text: `PR #${safeNumber(item.pr)} ↗`,
+        }));
+      }
+      links.append(el("a", {
+        class: "recent-link",
+        href: safeIssueUrl(item),
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: "Open ↗",
+      }));
       list.append(el("li", { class: "recent-item" }, [
-        el("span", { class: "recent-num", text: `#${item.number}` }),
+        el("span", { class: "recent-num", text: `#${safeNumber(item.number) || item.number}` }),
         el("span", { class: "recent-main" }, [
           el("span", { class: "recent-topic", text: item.topic || `#${item.number}` }),
           el("span", { class: "recent-meta", text: metaBits.join(" / ") }),
         ]),
-        el("a", { class: "recent-link", href: safeIssueUrl(item), target: "_blank", rel: "noopener", text: "Open ↗" }),
+        links,
       ]));
     }
   }
@@ -520,37 +694,78 @@
     $("live-pill").classList.toggle("is-offline", Boolean(offline));
   }
 
+  function updateFreshnessPill(data) {
+    const generated = parseDateSafe(data.generated_at);
+    if (!generated) {
+      setUpdatedLabel("Live / just now", false);
+      return;
+    }
+    const ageMs = Date.now() - generated.getTime();
+    if (ageMs >= -5 * 60_000 && ageMs <= SNAPSHOT_LIVE_MS) {
+      setUpdatedLabel(`Live / ${formatUtcStamp(generated, false)}`, false);
+    } else {
+      const showDate = Math.abs(ageMs) > 24 * 3600_000;
+      setUpdatedLabel(`Snapshot / ${formatUtcStamp(generated, showDate)}`, false);
+    }
+  }
+
+  function renderLoadError(error) {
+    const grid = $("board-grid");
+    grid.hidden = false;
+    const retryBtn = el("button", { type: "button", class: "btn btn-outline btn-sm", text: "Retry now" });
+    retryBtn.addEventListener("click", () => loadBoard());
+    const issuesUrl = `https://github.com/${repoSlug()}/issues?q=is%3Aissue+is%3Aopen+label%3Aactive-workstream`;
+    grid.replaceChildren(el("div", { class: "board-error" }, [
+      el("h3", { text: "Could not load active.json" }),
+      el("p", { text: `${error.message}. Retrying automatically every 60s, or open the claims directly on GitHub.` }),
+      el("div", { class: "empty-actions" }, [
+        retryBtn,
+        el("a", {
+          class: "btn btn-solid btn-sm",
+          href: issuesUrl,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          text: "Open GitHub claims ↗",
+        }),
+      ]),
+    ]));
+    $("empty").hidden = true;
+  }
+
   async function loadBoard() {
     try {
       const response = await fetch("./active.json", { cache: "no-store" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const data = await response.json();
+      const rawText = await response.text();
+      if (state.data && rawText === state.lastPayloadText) {
+        updateFreshnessPill(state.data);
+        return;
+      }
+      const data = JSON.parse(rawText);
       if (!data || !Array.isArray(data.entries)) throw new Error("invalid active.json");
+      state.lastPayloadText = rawText;
       state.data = data;
       renderStats(data);
       renderBoard();
       renderRecent(data);
-      const stamp = data.generated_at
-        ? new Date(data.generated_at).toISOString().slice(11, 16) + " UTC"
-        : "just now";
-      setUpdatedLabel(`Live / ${stamp}`, false);
+      updateFreshnessPill(data);
       document.documentElement.dataset.boardState = "ready";
     } catch (error) {
+      if (state.data) {
+        setUpdatedLabel("Offline / retrying", true);
+        return;
+      }
       setUpdatedLabel("Board unavailable", true);
-      const grid = $("board-grid");
-      grid.hidden = false;
-      grid.replaceChildren(el("div", {
-        class: "loading",
-        text: `Could not load active.json (${error.message}). Retrying in 60s. You can also read the GitHub issues labeled active-workstream.`,
-      }));
-      $("empty").hidden = true;
+      renderLoadError(error);
       document.documentElement.dataset.boardState = "error";
     }
   }
 
-  function switchGuide(name, focusTab) {
+  function switchGuide(name, focusTab, syncUrl) {
+    const safeName = name === "agents" ? "agents" : "humans";
+    state.guide = safeName;
     for (const tab of document.querySelectorAll(".guide-tab")) {
-      const active = tab.dataset.guide === name;
+      const active = tab.dataset.guide === safeName;
       tab.classList.toggle("is-active", active);
       tab.setAttribute("aria-selected", String(active));
       tab.tabIndex = active ? 0 : -1;
@@ -558,8 +773,9 @@
     }
     const humans = $("guide-humans");
     const agents = $("guide-agents");
-    if (humans) humans.hidden = name !== "humans";
-    if (agents) agents.hidden = name !== "agents";
+    if (humans) humans.hidden = safeName !== "humans";
+    if (agents) agents.hidden = safeName !== "agents";
+    if (syncUrl) syncUrlState();
   }
 
   function bindReveals() {
@@ -582,8 +798,10 @@
   function bindControls() {
     for (const button of document.querySelectorAll(".filter")) {
       button.addEventListener("click", () => {
-        state.filter = button.dataset.filter || "all";
+        const next = button.dataset.filter || "all";
+        state.filter = VALID_FILTERS.has(next) ? next : "all";
         setFilterButton(state.filter);
+        syncUrlState();
         renderBoard();
       });
     }
@@ -591,6 +809,7 @@
     const search = $("search");
     search.addEventListener("input", () => {
       state.query = search.value || "";
+      syncUrlState();
       renderBoard();
     });
 
@@ -600,6 +819,7 @@
       state.filter = "all";
       search.value = "";
       setFilterButton("all");
+      syncUrlState();
       renderBoard();
       search.focus();
     });
@@ -622,13 +842,17 @@
 
     const tabs = [...document.querySelectorAll(".guide-tab")];
     for (const tab of tabs) {
-      tab.addEventListener("click", () => switchGuide(tab.dataset.guide, false));
+      tab.addEventListener("click", () => switchGuide(tab.dataset.guide, false, true));
       tab.addEventListener("keydown", (event) => {
-        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-        event.preventDefault();
+        let nextIndex = -1;
         const index = tabs.indexOf(tab);
-        const next = tabs[(index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
-        switchGuide(next.dataset.guide, true);
+        if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+        else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+        else if (event.key === "Home") nextIndex = 0;
+        else if (event.key === "End") nextIndex = tabs.length - 1;
+        if (nextIndex === -1) return;
+        event.preventDefault();
+        switchGuide(tabs[nextIndex].dataset.guide, true, true);
       });
     }
 
@@ -644,15 +868,34 @@
       } else if (event.key === "Escape" && document.activeElement === search && search.value) {
         search.value = "";
         state.query = "";
+        syncUrlState();
         renderBoard();
       }
     });
   }
 
+  function applyInitialParams() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("guide") === "agents") {
+      switchGuide("agents", false, false);
+    }
+    const q = params.get("q");
+    if (q) {
+      state.query = q;
+      const search = $("search");
+      if (search) search.value = q;
+    }
+    const status = (params.get("status") || "").toLowerCase();
+    if (VALID_FILTERS.has(status)) {
+      state.filter = status;
+      setFilterButton(status);
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     bindReveals();
     bindControls();
-    if (new URLSearchParams(window.location.search).get("guide") === "agents") switchGuide("agents", false);
+    applyInitialParams();
     loadBoard();
     window.setInterval(() => {
       if (!document.hidden) loadBoard();

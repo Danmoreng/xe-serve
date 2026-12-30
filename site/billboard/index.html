@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Active Workstreams · xe-serve</title>
   <meta name="description" content="Coordination board for xe-serve: active workstreams from public GitHub Issues, with overlap alerts so parallel agents and contributors never collide.">
   <meta name="theme-color" content="#ffffff">
@@ -34,14 +34,14 @@
       <nav class="topnav" aria-label="Page sections">
         <a href="#board">Board</a>
         <a href="#guide">Guide</a>
-        <a href="https://github.com/SergiioB/xe-serve/issues?q=is%3Aissue+is%3Aopen+label%3Aactive-workstream" target="_blank" rel="noopener">Claims <span aria-hidden="true">↗</span></a>
+        <a href="https://github.com/SergiioB/xe-serve/issues?q=is%3Aissue+is%3Aopen+label%3Aactive-workstream" target="_blank" rel="noopener noreferrer">Claims <span aria-hidden="true">↗</span></a>
       </nav>
       <div class="topbar-right">
         <span class="live-status" id="live-pill">
           <span class="live-dot" aria-hidden="true"></span>
           <span id="updated-label">Connecting…</span>
         </span>
-        <a class="top-link" href="https://github.com/SergiioB/xe-serve" target="_blank" rel="noopener">GitHub <span aria-hidden="true">↗</span></a>
+        <a class="top-link" href="https://github.com/SergiioB/xe-serve" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">↗</span></a>
       </div>
     </div>
   </header>
@@ -56,7 +56,7 @@
           Claim your area first so parallel work never collides.
         </p>
         <div class="actions">
-          <a class="btn btn-solid" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener">
+          <a class="btn btn-solid" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener noreferrer">
             Claim a workstream <span aria-hidden="true">↗</span>
           </a>
           <a class="btn btn-outline" href="#guide">How it works <span class="btn-arrow" aria-hidden="true">↓</span></a>
@@ -77,7 +77,7 @@
           <div class="terminal-body">
             <div class="tline" style="--n:0"><span class="tprompt">$</span>active_agents.py check --area src/qwen4_model.cpp</div>
             <div class="tline tok-ok" style="--n:1">ok   no overlapping active claims</div>
-            <div class="tline" style="--n:2"><span class="tprompt">$</span>active_agents.py claim --topic "Qwen4 MTP decode"</div>
+            <div class="tline" style="--n:2"><span class="tprompt">$</span>active_agents.py claim --topic "Qwen4 MTP" --areas src/qwen4_*</div>
             <div class="tline tok-ok" style="--n:3">ok   claim #568 opened · live on the board</div>
             <div class="tline" style="--n:4"><span class="tprompt">$</span>active_agents.py release 568</div>
             <div class="tline tok-dim" style="--n:5">done scope cleared for the next agent</div>
@@ -134,10 +134,10 @@
               <p class="section-sub">Open claims from public GitHub Issues labeled <code>active-workstream</code>.</p>
             </div>
           </div>
-          <span class="count" id="board-count"></span>
+          <span class="count" id="board-count" aria-live="polite" aria-atomic="true"></span>
         </div>
 
-        <div class="alert-banner" id="overlap-banner" aria-live="polite" hidden></div>
+        <div class="alert-banner" id="overlap-banner" role="region" aria-label="Overlap alerts" aria-live="polite" hidden></div>
 
         <div class="controls" aria-label="Board filters">
           <label class="search">
@@ -151,10 +151,11 @@
             <button type="button" class="filter" data-filter="active" aria-pressed="false">Active</button>
             <button type="button" class="filter" data-filter="review" aria-pressed="false">Review</button>
             <button type="button" class="filter" data-filter="blocked" aria-pressed="false">Blocked</button>
+            <button type="button" class="filter" data-filter="overlaps" aria-pressed="false" hidden>Overlaps</button>
           </div>
         </div>
 
-        <div class="ledger" id="board-grid" aria-live="polite">
+        <div class="ledger" id="board-grid">
           <div class="loading"><span class="spinner" aria-hidden="true"></span> Loading active workstreams…</div>
         </div>
         <div class="empty" id="empty" hidden>
@@ -163,7 +164,7 @@
           <p id="empty-text">No active workstreams right now. Claim one before you branch so others can see it.</p>
           <div class="empty-actions">
             <button type="button" class="btn btn-outline" id="empty-reset" hidden>Clear filters</button>
-            <a class="btn btn-solid" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener">Claim a workstream <span aria-hidden="true">↗</span></a>
+            <a class="btn btn-solid" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener noreferrer">Claim a workstream <span aria-hidden="true">↗</span></a>
           </div>
         </div>
 
@@ -252,7 +253,7 @@
               <span class="step-num">01</span>
               <h3>Open the claim form</h3>
               <p>No repo write access and no local clone needed. The claim is a GitHub issue in this repository.</p>
-              <a class="btn btn-solid btn-sm" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener">Open claim form <span aria-hidden="true">↗</span></a>
+              <a class="btn btn-solid btn-sm" href="https://github.com/SergiioB/xe-serve/issues/new?template=active-workstream.yml" target="_blank" rel="noopener noreferrer">Open claim form <span aria-hidden="true">↗</span></a>
             </article>
             <article class="step">
               <span class="step-num">02</span>
@@ -307,9 +308,9 @@ python3 tools/active_agents.py release 568</code></pre>
             </article>
           </div>
           <p class="guide-links">
-            Agent rule: <a href="https://github.com/SergiioB/xe-serve/blob/main/AGENTS.md#6-active-workstream-billboard-mandatory-before-starting-work" target="_blank" rel="noopener">AGENTS.md §6 ↗</a>
+            Agent rule: <a href="https://github.com/SergiioB/xe-serve/blob/main/AGENTS.md#6-active-workstream-billboard-mandatory-before-starting-work" target="_blank" rel="noopener noreferrer">AGENTS.md §6 ↗</a>
             <span class="dot-sep" aria-hidden="true">/</span>
-            Full guide: <a href="https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md" target="_blank" rel="noopener">docs/ACTIVE-WORKSTREAMS.md ↗</a>
+            Full guide: <a href="https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md" target="_blank" rel="noopener noreferrer">docs/ACTIVE-WORKSTREAMS.md ↗</a>
           </p>
         </div>
 
@@ -326,11 +327,11 @@ python3 tools/active_agents.py release 568</code></pre>
             </details>
             <details>
               <summary>How are overlaps detected?</summary>
-              <p>Claims are compared on shared areas: exact paths, directory prefixes, path globs or keywords (<code>src/qwen4_*</code> ↔ <code>engine:qwen4</code>) and tags. Alerts are advisory, so coordinate on the linked issue.</p>
+              <p>Claims are compared on shared areas: exact paths, directory prefixes, path globs (<code>src/qwen4_*</code>, <code>src/l0_*</code>), and subsystem tags/tokens (<code>engine:qwen4</code>, <code>runtime:kv</code>). Alerts are advisory, so coordinate on the linked issue.</p>
             </details>
             <details>
               <summary>What happens when my lease expires?</summary>
-              <p>After the TTL (default 24h) without edits or comments, the claim moves to Stale leases and stops counting as active or raising overlap alerts. Renew with a comment or <code>touch</code> to bring it back.</p>
+              <p>After the TTL (default 24h) without edits or comments, the claim moves to Stale leases and stops counting as active or raising overlap alerts. Renew with a comment or <code>touch</code> to bring it back immediately.</p>
             </details>
             <details>
               <summary>Who can edit or close a claim?</summary>
@@ -346,10 +347,10 @@ python3 tools/active_agents.py release 568</code></pre>
     <div class="wrap footer-inner">
       <span>xe-serve / active workstream billboard</span>
       <nav class="footer-links" aria-label="Footer">
-        <a href="https://github.com/SergiioB/xe-serve" target="_blank" rel="noopener">Repository</a>
-        <a href="https://github.com/SergiioB/xe-serve/blob/main/AGENTS.md#6-active-workstream-billboard-mandatory-before-starting-work" target="_blank" rel="noopener">Agent rule</a>
-        <a href="https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md" target="_blank" rel="noopener">Guide</a>
-        <a href="https://github.com/SergiioB/xe-serve/issues?q=is%3Aissue+is%3Aopen+label%3Aactive-workstream" target="_blank" rel="noopener">Claim issues</a>
+        <a href="https://github.com/SergiioB/xe-serve" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/SergiioB/xe-serve/blob/main/AGENTS.md#6-active-workstream-billboard-mandatory-before-starting-work" target="_blank" rel="noopener noreferrer">Agent rule</a>
+        <a href="https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md" target="_blank" rel="noopener noreferrer">Guide</a>
+        <a href="https://github.com/SergiioB/xe-serve/issues?q=is%3Aissue+is%3Aopen+label%3Aactive-workstream" target="_blank" rel="noopener noreferrer">Claim issues</a>
       </nav>
     </div>
   </footer>
