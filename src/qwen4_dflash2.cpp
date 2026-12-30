@@ -453,7 +453,7 @@ struct Qwen4DFlash2Drafter::RankCtx {
     void enqueue_ingest(int n);
     void enqueue_ingest_batch(const Q4DFlash2IngestSlot* slots, int n_slots, int n_tot);
     void enqueue_ingest_batch_meta(int n_tot);
-    void enqueue_prefill_ingest(int pos0, int n, int r0);
+    void enqueue_prefill_ingest(int pos0, int n, int r0, const int* h_args);
     void enqueue_topk64(int rows, int top_k) {
         if (k_topk64_s1_fast_ && k_topk64_s2_fast_ && d_topk_wit_val_ && d_topk_wit_idx_ && topk_chunks_ <= 128) {
             l0_.launch(k_topk64_s1_fast_, (uint32_t)((topk_chunks_ + 3) / 4), (uint32_t)rows, 1, 64, 1, 1,
@@ -847,8 +847,9 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
         h_batch_emb_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)scratch_rows_ * H * 2, 64));
     }
     h_anchor_       = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
-    h_ingest_args_  = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
-    h_ingest_args2_ = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
+    h_ingest_args_      = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
+    h_ingest_args2_     = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
+    h_ingest_args_ring_ = static_cast<int*>(l0_.alloc_host((size_t)kPrefillIngestArgRingSlots * 2 * sizeof(int), 64));
     if (is_xedraft_) {
         h_open_mask_ = static_cast<uint32_t*>(l0_.alloc_host(sizeof(uint32_t), 64));
         *h_open_mask_ = 1u;
@@ -2573,13 +2574,13 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest(int n) {
     }
 }
 
-void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r0) {
+void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r0, const int* h_args) {
     const int H = d_.cfg_.hidden_size;
     const int Hkv = d_.tp_plan_.num_kv_heads_local;
     const int fc_k = d_.n_taps_ * H;
     const int kv_n = 2 * Hkv * 128;
     if (d_.use_ingest_i8_) {
-        l0_.h2d(d_ingest_args_, d_.h_ingest_args_, 2 * sizeof(int));
+        l0_.h2d(d_ingest_args_, h_args, 2 * sizeof(int));
         l0_.launch(k_taps_actq8_dev_, (uint32_t)n, 1, 1, 256, 1, 1,
                    target_.dflash_taps_, d_xi8_, d_xsx_, d_ingest_args_, H, d_.n_taps_, target_.max_batch_);
         auto launch_pre_i8 = [&](const Q4Linear& w, void* out_buf, int N_out, int K_in) {
@@ -2604,7 +2605,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r
         target_.imm_dirty_ = true;
         return;
     }
-    if (d_.kv_i8_) l0_.h2d(d_ingest_args_, d_.h_ingest_args_, 2 * sizeof(int));
+    if (d_.kv_i8_) l0_.h2d(d_ingest_args_, h_args, 2 * sizeof(int));
     l0_.launch(k_taps_gather_, (uint32_t)((fc_k / 8 + 63) / 64), (uint32_t)n, 1, 64, 1, 1,
                target_.dflash_taps_, d_ctx_in_, H, d_.n_taps_, target_.max_batch_, r0);
     if (d_.use_w4_) launch_w4(d_ctx_in_, fc_w4_, d_fc_out_, n, H, fc_k);
@@ -2618,7 +2619,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r
         else target_.launch_bf16_linear(d_ctx_norm_, static_cast<uint16_t*>(lw.qkv_proj) + kv_row0, d_ctx_kv_,
                                         n, kv_n, H);
         if (d_.kv_i8_) {
-            enqueue_ctx_kv_store(lw, n, d_ingest_args_); // ingest_context() filled h_ingest_args_ = {pos0, r0}
+            enqueue_ctx_kv_store(lw, n, d_ingest_args_); // ingest_context() filled the ring slot = {pos0, r0}
             continue;
         }
         l0_.launch(k_ctx_kv_, (uint32_t)Hkv, (uint32_t)n, 1, 64, 1, 1,
@@ -2644,26 +2645,36 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
         if (uses_args) {
             for (auto& rk : ranks_) rk->l0_.wait_submission(rk->ingest_seq_);
         }
-        for (int off = 0; off < n; off += step) {
+        // Device scratch buffers are reused strictly in-order on the immediate list; only the pinned
+        // {pos0, r0} host args need a ring wrap sync (plus one final sync so the next call reuses slot 0).
+        constexpr core::PinnedArgRing ring{kPrefillIngestArgRingSlots};
+        for (int off = 0, chunk_idx = 0; off < n; off += step, ++chunk_idx) {
             const int chunk = std::min(step, n - off);
+            int* h_slot = nullptr;
             if (uses_args) {
-                h_ingest_args_[0] = pos0 + off;
-                h_ingest_args_[1] = r0 + off;
+                if (ring.sync_before(chunk_idx)) {
+                    for (auto& rk : ranks_) {
+                        rk->l0_.sync();
+                        rk->target_.imm_dirty_ = false;
+                    }
+                }
+                h_slot = h_ingest_args_ring_ + ring.slot_of(chunk_idx) * 2;
+                h_slot[0] = pos0 + off;
+                h_slot[1] = r0 + off;
             }
             for (auto& rk : ranks_) {
                 if (slice_i8_fallback) {
-                    rk->enqueue_ingest_slice(chunk, rk->d_ingest_args_, h_ingest_args_);
+                    rk->enqueue_ingest_slice(chunk, rk->d_ingest_args_, h_slot);
                     rk->target_.imm_dirty_ = true;
                 } else {
-                    rk->enqueue_prefill_ingest(pos0 + off, chunk, r0 + off);
+                    rk->enqueue_prefill_ingest(pos0 + off, chunk, r0 + off, h_slot);
                 }
             }
-            if (uses_args || off + chunk < n) {
-                // Sync before refilling pinned h_ingest_args_ or reusing chunked scratch buffers.
-                for (auto& rk : ranks_) {
-                    rk->l0_.sync();
-                    rk->target_.imm_dirty_ = false;
-                }
+        }
+        if (uses_args) {
+            for (auto& rk : ranks_) {
+                rk->l0_.sync();
+                rk->target_.imm_dirty_ = false;
             }
         }
         return;
@@ -2684,7 +2695,7 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
                 rk->enqueue_ingest(n);
                 rk->l0_.end_record(g);
             }
-            if (rk->target_.imm_dirty_) { rk->l0_.sync(); rk->target_.imm_dirty_ = false; }
+            rk->l0_.sync_before_recorded_replay(rk->target_.imm_dirty_);
         }
         for (auto& rk : ranks_) rk->l0_.submit_recorded(rk->graph_ingest_[n]);
         for (auto& rk : ranks_) {
@@ -2776,7 +2787,7 @@ void Qwen4DFlash2Drafter::ingest_context_batch(const Q4DFlash2IngestSlot* slots,
                     throw;
                 }
             }
-            if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
+            rk.l0_.sync_before_recorded_replay(rk.target_.imm_dirty_);
             rk.l0_.submit_recorded(g);
             if (defer && async_commit_) {
                 const uint64_t seq = rk.l0_.defer_last_submission();
@@ -2829,7 +2840,7 @@ void Qwen4DFlash2Drafter::ingest_context_batch(const Q4DFlash2IngestSlot* slots,
             it = rk.batch_ingest_graphs_.emplace(gkey, RankCtx::BatchProposeCachedGraph{cl, 0}).first;
         }
         it->second.last_use = ++rk.batch_ingest_tick_;
-        if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
+        rk.l0_.sync_before_recorded_replay(rk.target_.imm_dirty_);
         rk.l0_.submit_recorded(it->second.commands);
         if (defer && async_commit_) {
             const uint64_t seq = rk.l0_.defer_last_submission();
@@ -4120,7 +4131,7 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
             }
             it = rk.batch_propose_graphs_.emplace(gkey, RankCtx::BatchProposeCachedGraph{cl, 0}).first;
         }
-        if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
+        rk.l0_.sync_before_recorded_replay(rk.target_.imm_dirty_);
         it->second.last_use = ++rk.batch_propose_tick_;
         rk.l0_.submit_recorded(it->second.commands);
         if (is_xedraft_ && ar32_w_) {
@@ -4153,7 +4164,7 @@ bool Qwen4DFlash2Drafter::run_propose_gpu(int K, int splits) {
                 rk->l0_.end_record(g);
             }
             // ingest_context leaves work on the immediate list; the replay queue does not order behind it.
-            if (rk->target_.imm_dirty_) { rk->l0_.sync(); rk->target_.imm_dirty_ = false; }
+            rk->l0_.sync_before_recorded_replay(rk->target_.imm_dirty_);
         }
         for (auto& rk : ranks_) rk->l0_.submit_recorded(rk->graph_propose_[K][splits]);
         return true;

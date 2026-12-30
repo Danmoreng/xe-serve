@@ -178,6 +178,7 @@ SUITES = [
     cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
     cpp("test_sampler_penalized_topk_cpu"),
+    cpp("test_zero_wait_sampler_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_sampled_suffix_verify_cpu"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_repetition_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),

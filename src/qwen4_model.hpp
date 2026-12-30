@@ -1729,10 +1729,7 @@ public:
     }
     void set_tree_verify(bool on) { tree_verify_active_ = on && has_tree_verify(); }
     void promote_tree_fork(int pos0, int fork_idx, int n_fork_acc);
-    void forward_batch(const int* tok_ids, const int* positions, int M,
-                       int* out_next_tokens, bool compute_lm_head = true,
-                       float* dump_last_logits = nullptr, bool is_verify = false,
-                       bool compute_topk = true);
+    void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens, bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false, bool compute_topk = true);
     // Resumable layer-sliced prefill for one contiguous token chunk over layers [layer_start, layer_stop).
     // Preserves flushed d_hc_state_, positions, PLE input, and DFlash taps in dedicated stash buffers across
     // interleaved decode steps. Full-range [0, cfg_.num_layers) delegates directly to forward_batch (0 stash bytes).
@@ -2368,25 +2365,14 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
-    void prefill_chunk_layer_slice(const int* tok_ids, const int* positions, int M,
-                                   int layer_start, int layer_stop,
-                                   int* out_next_tokens, bool compute_lm_head = true,
-                                   float* dump_last_logits = nullptr,
-                                   bool compute_topk = true) {
-        if (layer_start == 0 && layer_stop == cfg_.num_layers) {
-            forward_batch(tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, false, compute_topk);
-            return;
-        }
+    void prefill_chunk_layer_slice(const int* tok_ids, const int* positions, int M, int layer_start, int layer_stop, int* out_next_tokens, bool compute_lm_head = true, float* dump_last_logits = nullptr, bool compute_topk = true) {
+        if (layer_start == 0 && layer_stop == cfg_.num_layers) { forward_batch(tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, false, compute_topk); return; }
         throw std::runtime_error("Fail-closed: prefill_chunk_layer_slice is not supported with --tp > 1");
     }
     void abort_prefill_layer_slice() noexcept {}
     bool can_layer_major_prefill() const { return false; }
-    void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) {
-        ranks_[0]->set_next_prefill_hint(full_prompt, full_prompt_len, next_pos0, next_M);
-    }
-    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr, bool = false,
-                                    const std::function<bool(int)>& = {}) { return 0; }
+    void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) { ranks_[0]->set_next_prefill_hint(full_prompt, full_prompt_len, next_pos0, next_M); }
+    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false, const std::function<bool()>& = nullptr, bool = false, const std::function<bool(int)>& = {}) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync. On the other ranks the next forward may be submitted while it still runs; the
     // barrier that opens enqueue_step_body orders the two, and the commit's host positions have their own stage.
@@ -2395,28 +2381,26 @@ public:
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
     void sync_replay_queue() { for (auto& rk : ranks_) rk->sync_replay_queue(); }
     // Command lists recorded so far on every rank.
-    uint64_t graph_records() const {
-        uint64_t n = 0;
-        for (const auto& rk : ranks_) n += rk->graph_records();
-        return n;
-    }
+    uint64_t graph_records() const { uint64_t n = 0; for (const auto& rk : ranks_) n += rk->graph_records(); return n; }
     bool is_exl3() const { return !ranks_.empty() && ranks_[0]->is_exl3(); }
     bool is_xefitq() const noexcept { return !ranks_.empty() && ranks_[0]->is_xefitq(); }
     bool kv_asym() const { return ranks_[0]->kv_asym(); }
     bool mtp_batch_draft_enabled() const { return ranks_[0]->mtp_batch_draft_enabled(); }
     int mtp_batch_host_stride() const { return ranks_[0]->mtp_batch_host_stride(); }
-    void mtp_forward(const int* tok_ids, const int* positions, int M,
-                     bool from_target_h, int* out_next_token,
-                     bool compute_lm_head = true, bool compute_topk = true);
-    void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest* reqs, int num_slots, bool from_target_h,
-                           int* out_next_tokens, bool compute_topk = true);
+    int mtp_draft_vocab() const { return (cfg_.has_mtp && !ranks_.empty()) ? ranks_[0]->mtp_draft_vocab() : cfg_.vocab_size; }
+    void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h, int* out_next_token, bool compute_lm_head = true, bool compute_topk = true);
+    void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest* reqs, int num_slots, bool from_target_h, int* out_next_tokens, bool compute_topk = true);
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
-    int read_mtp_logits(float* dst, int rows = 1) {
-        if (!last_was_mtp_) throw std::runtime_error("MTP logits require a preceding draft");
-        return ranks_[0]->read_mtp_logits(dst, rows);
-    }
+    int read_mtp_logits(float* dst, int rows = 1) { if (!last_was_mtp_) throw std::runtime_error("MTP logits require a preceding draft"); return ranks_[0]->read_mtp_logits(dst, rows); }
     void read_all_logits(float* dst, int rows);
     void read_logits_row(int row, float* dst);
+    // Rank-0 zero-wait GPU sampler surface (direct d_logits_ at TP=1 / full-vocab MTP, or P2P gather at TP>1).
+    void* d_tp_full_logits_ = nullptr; size_t d_tp_full_logits_bytes_ = 0;
+    bool zero_wait_device_ready() const noexcept { return !ranks_.empty() && ranks_[0] && ranks_[0]->d_logits_ != nullptr && (tp_size_ == 1 || peer_p2p_); }
+    L0Runtime& zero_wait_l0() { return ranks_[0]->l0_; }
+    ze_module_handle_t zero_wait_mod_ops() const { return ranks_[0]->mod_ops_; }
+    ze_module_handle_t zero_wait_mod_ops_128() const { return ranks_[0]->mod_ops_128_; }
+    const void* zero_wait_device_logits(int rows);
 };
 
 // Two-or-more-stage pipeline parallelism (--pp N): stage s runs layers [bounds_[s], bounds_[s+1]) on its own GPU. The only

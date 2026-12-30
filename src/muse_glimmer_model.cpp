@@ -2942,6 +2942,7 @@ struct MuseGlimmerModel::Impl {
     void init_tp2_buffers() {
         if (opt.tp_size <= 1 || opt.tp_peer == nullptr) return;
         if (opt.tp_peer->p2p && !rt->has_copy_engine()) rt->init_copy_engine(16);
+        if (rt->has_copy_engine()) (void)rt->init_copy_gpu_events(16);  // TpBcsSliceOverlap's device-only hand-off bank
         tp_max_rows = std::max(kMaxVerify, prefill_chunk_cap);
         tp_slot_bytes = (size_t)tp_max_rows * (size_t)cfg.hidden_size * sizeof(uint16_t);
         // Per-epoch-slot size: the bf16 payload (tp_slot_bytes = rows * H * 2) is

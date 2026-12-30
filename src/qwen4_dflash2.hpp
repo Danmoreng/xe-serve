@@ -604,8 +604,10 @@ private:
     uint16_t* h_blk_emb_ = nullptr;     // pinned [draft_rows_, H]: row 0 = anchor embedding, then mask embeddings
     uint16_t* h_batch_emb_ = nullptr;   // pinned [scratch_rows_, H]: packed multi-slot batch embeddings (leader only)
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
+    static constexpr int kPrefillIngestArgRingSlots = 64; // pinned {pos0, r0} ring for chunked prefill ingest
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
     int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
+    int* h_ingest_args_ring_ = nullptr; // pinned [kPrefillIngestArgRingSlots * 2] {pos0, r0} for prefill chunks
 
     // XE_DFLASH_TP=1: CandidateSelector codebooks stay in host RAM (BF16 [V, 256]), shared across slots.
     std::shared_ptr<const std::vector<uint16_t>> h_sel_pred_cb_;

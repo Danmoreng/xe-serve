@@ -163,6 +163,12 @@ public:
     int next_pos() const { return slot_pos_[0]; }  // slot 0: the serial sequence's next position
     int slot_pos(int slot) const { return slot_pos_[(size_t)slot]; }
     bool verify_pending() const { return verify_m_ != 0; }
+    bool zero_wait_device_ready() const noexcept { return d_logits_ != nullptr && mod_xe2_ != nullptr; }
+    L0Runtime& zero_wait_l0() noexcept { return l0_; }
+    ze_module_handle_t zero_wait_mod_ops() const noexcept { return mod_xe2_; }
+    ze_module_handle_t zero_wait_mod_ops_128() const noexcept { return nullptr; }
+    void* zero_wait_device_logits(int rows) const noexcept { return (rows == 1) ? d_logits_ : d_vlogits_; }
+    void* verify_logits_device() const noexcept { return d_vlogits_; }
 
 private:
     friend class NemotronHDFlashDrafter;

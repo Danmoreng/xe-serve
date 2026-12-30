@@ -13,6 +13,7 @@
 #include "gemma4_mtp.hpp"
 #include "gemma4_model.hpp"
 #include "gpu_sampler_filter.hpp"
+#include "gpu_zero_wait_sampling.hpp"
 #include "hardware_doctor.hpp"
 #include "host_pin_budget.hpp"
 #include "host_util.hpp"
@@ -541,8 +542,19 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     SessionIO io = with_session_guard(io_in, sp, t_pre0);
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
+    engine.clear_verify_topk_hint();
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
+    const bool zw_unfiltered = do_sample && !sp.uses_gpu_topk() &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, suffix_k + 1));
+    }
     xe2::Sampler sampler(sp, prompt);
 
     std::vector<float> logits_host;
@@ -604,6 +616,10 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
         }
         if (is_last) {
             first_tok = budgeted_token(io, [&] {
+                if (zw_unfiltered) {
+                    return xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                      xe2::zero_wait_first_token_pos(n_prompt));
+                }
                 return do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                  : prefill_out_toks[chunk - 1];
             });
@@ -670,7 +686,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 v_pos[1 + i] = pos + 1 + i;
             }
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
-                                 /*m_invariant=*/io.structured != nullptr);
+                                 /*m_invariant=*/io.structured != nullptr,
+                                 /*compute_topk=*/sp.uses_gpu_topk() && !io.structured);
             int n_acc = 0;
             int bonus = 0;
             if (io.structured) {
@@ -687,6 +704,13 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 int   tk_i[8 * 64];
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
                 const auto vr = xe2::core::xe_verify_topk_rows(sampler, tk_v, tk_i, sp.top_k, tree.tokens.data() + 1, k, sp);
+                n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered) {
+                std::vector<int> zw_toks((size_t)(1 + k));
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), 1 + k, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), tree.tokens.data() + 1, k);
                 n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), 1 + k);
@@ -732,7 +756,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !gpu_tk && !gpu_filtered) ? logits_host.data() : nullptr, false);
+                                 (do_sample && !gpu_tk && !gpu_filtered && !zw_unfiltered) ? logits_host.data() : nullptr, false);
             if (live) {
                 live->note_kv_write(pos + 1);
                 live->tokens.push_back(cur_tok);
@@ -755,6 +779,13 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                     }
                     if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
                     engine.read_all_logits(logits_host.data(), 1);
+                }
+                if (zw_unfiltered) {
+                    int picked = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                                       zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                                       logits_host, &zw_stats);
+                    gpu_filter_plan.push_generated(picked);
+                    return picked;
                 }
                 if (do_sample) {
                     int picked = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
@@ -816,9 +847,20 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     constexpr bool dflash = std::is_same_v<Drafter, xe2::Gemma4DFlashDrafter>;
     const int vocab_size = engine.cfg_.vocab_size;
+    engine.clear_verify_topk_hint();
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool q_topk = sp.uses_gpu_topk() && !io.structured;
     const int q_top_k = q_topk ? sp.top_k : 0;
+    const bool zw_unfiltered = do_sample && !q_topk &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, draft_k + 1));
+    }
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits_host;
     if (do_sample && !q_topk) logits_host.resize((size_t)(draft_k + 1) * vocab_size);
@@ -884,8 +926,13 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
         }
         if (is_last) {
-            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
-                                  : prefill_out_toks[chunk - 1];
+            if (zw_unfiltered) {
+                first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                       xe2::zero_wait_first_token_pos(n_prompt));
+            } else {
+                first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
+                                      : prefill_out_toks[chunk - 1];
+            }
         }
         pos += chunk;
     }
@@ -937,10 +984,15 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
         int bonus = 0;
         if (k <= 0) {
             auto tv = now();
-            engine.forward_batch(&cur_tok, &pos, 1, &next_toks[0], true, (do_sample && !q_topk) ? logits_host.data() : nullptr, false);
+            engine.forward_batch(&cur_tok, &pos, 1, &next_toks[0], true,
+                                 (do_sample && !q_topk && !zw_unfiltered) ? logits_host.data() : nullptr, false);
             if (q_topk) {
                 engine.read_topk_logits(1, q_top_k, tk_v, tk_i);
                 bonus = sampler.sample_from_topk(tk_v, tk_i, q_top_k, sp);
+            } else if (zw_unfiltered) {
+                bonus = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                              zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                              logits_host, &zw_stats);
             } else if (do_sample) {
                 bonus = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             } else {
@@ -964,7 +1016,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             static const bool g4df_batch_verify = (std::getenv("XE_G4DF_BATCH_VERIFY") != nullptr &&
                                                    std::string(std::getenv("XE_G4DF_BATCH_VERIFY")) == "1");
             engine.forward_batch(v_toks.data(), v_pos.data(), 1 + k, next_toks.data(), true, nullptr, false,
-                                 /*m_invariant=*/!dflash || !g4df_batch_verify);
+                                 /*m_invariant=*/!dflash || !g4df_batch_verify, /*compute_topk=*/q_topk);
             if (dflash && g4df_batch_verify && io.stats) io.stats->inexact_reason = "g4df_batch_verify";
             if (io.structured) {
                 engine.read_all_logits(logits_host.data(), 1 + k);
@@ -980,6 +1032,13 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
                 const auto vr = dflash
                     ? xe2::core::xe_verify_dist_or_point_topk(sampler, tk_v, tk_i, q_top_k, drafts.data(), q_ids, q_probs, k, sp, true)
                     : xe2::core::xe_verify_topk_rows(sampler, tk_v, tk_i, q_top_k, drafts.data(), k, sp);
+                n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered) {
+                std::vector<int> zw_toks((size_t)(1 + k));
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), 1 + k, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), drafts.data(), k);
                 n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), 1 + k);
@@ -1068,6 +1127,16 @@ static int run_llama_session(SerialEngine& engine,
     const int vocab_size = engine.cfg_.vocab_size;
     if (io.structured || sp.reports_logprobs()) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
+    const bool zw_unfiltered_cfg = do_sample && !sp.uses_gpu_topk() &&
+                                   xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                                   xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered_cfg) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, suffix_k + 1));
+    }
     xe2::Sampler sampler(sp, prompt);
 
     std::vector<float> logits_host;
@@ -1166,6 +1235,10 @@ static int run_llama_session(SerialEngine& engine,
                              need_logits ? logits_host.data() : nullptr);
         if (is_last) {
             first_tok = budgeted_token(io, [&] {
+                if (zw_unfiltered_cfg) {
+                    return xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                      xe2::zero_wait_first_token_pos(n_prompt));
+                }
                 return do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids)
                                  : prefill_out_toks[chunk - 1];
             });
@@ -1252,6 +1325,13 @@ static int run_llama_session(SerialEngine& engine,
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
                 const auto vr = xe2::core::xe_verify_topk_rows(sampler, tk_v, tk_i, sp.top_k, tree.tokens.data() + 1, k, sp);
                 n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered_cfg) {
+                std::vector<int> zw_toks((size_t)(1 + k));
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), 1 + k, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), tree.tokens.data() + 1, k);
+                n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), 1 + k);
                 const auto vr = xe2::core::xe_verify_full_logits_rows(sampler, logits_host.data(), vocab_size, tree.tokens.data() + 1, k, sp);
@@ -1298,8 +1378,9 @@ static int run_llama_session(SerialEngine& engine,
             const bool gpu_filtered = !gpu_tk && !gpu_nucleus && gpu_filter_dev &&
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
+            const bool zw_unfiltered = zw_unfiltered_cfg && !gpu_tk && !gpu_nucleus && !gpu_filtered;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !gpu_tk && !gpu_nucleus && !gpu_filtered) ? logits_host.data() : nullptr);
+                                 (do_sample && !gpu_tk && !gpu_nucleus && !gpu_filtered && !zw_unfiltered) ? logits_host.data() : nullptr);
             next_tok = budgeted_token(io, [&] {
                 int picked = next_tok;
                 if (gpu_tk) {
@@ -1331,6 +1412,13 @@ static int run_llama_session(SerialEngine& engine,
                     }
                     if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
                     engine.read_all_logits(logits_host.data(), 1);
+                }
+                if (zw_unfiltered) {
+                    picked = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                                   zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                                   logits_host, &zw_stats);
+                    gpu_filter_plan.push_generated(picked);
+                    return picked;
                 }
                 if (do_sample) {
                     picked = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
@@ -1421,8 +1509,19 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     const bool do_sample = sp.needs_cpu_selection();
     const bool gpu_tk = sp.uses_gpu_topk();
     const bool gpu_nucleus = !gpu_tk && xe2::Sampler::nucleus_from_topk_ok(sp);
+    const bool zw_unfiltered = do_sample && !gpu_tk && !gpu_nucleus &&
+                               xe2::zero_wait_unfiltered_eligible(sp, false) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    const int k_max = std::min(draft_k, drafter.max_draft());
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, k_max + 1));
+    }
     xe2::Sampler sampler(sp, prompt);
-    std::vector<float> logits_host(do_sample ? (size_t)vocab_size : 0);
+    std::vector<float> logits_host(do_sample ? (size_t)std::max(1, k_max + 1) * (size_t)vocab_size : 0);
     auto now = [] { return std::chrono::steady_clock::now(); };
     auto ms_since = [](std::chrono::steady_clock::time_point t) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -1474,8 +1573,13 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
                              (is_last && do_sample) ? logits_host.data() : nullptr);
         drafter.ingest_context(pos, chunk, 0);
         if (is_last) {
-            first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids)
-                                  : prefill_out[(size_t)chunk - 1];
+            if (zw_unfiltered) {
+                first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                       xe2::zero_wait_first_token_pos(n_prompt));
+            } else {
+                first_tok = do_sample ? xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids)
+                                      : prefill_out[(size_t)chunk - 1];
+            }
         }
         pos += chunk;
         if (nh_pc && (pos == system_prefix_tokens || pos == n_prompt) &&
@@ -1506,10 +1610,10 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     // The target's token at verify row r, chosen exactly as serial decode chooses it at that position.
     // Batched top-k / top-64 readbacks collapse up to (1 + k) sequential l0_.sync() waits into one sync per round.
     int nucleus_fallbacks = 0;
-    const int k_max = std::min(draft_k, drafter.max_draft());
     std::vector<float> batch_tk_v((size_t)(k_max + 1) * 64u);
     std::vector<int> batch_tk_i((size_t)(k_max + 1) * 64u);
     std::vector<xe2::GpuTop64Mass> batch_nuc((size_t)(k_max + 1));
+    std::vector<int> batch_zw_toks((size_t)(k_max + 1));
     bool batch_ready = false;
     auto target_choice = [&](int r, const int* greedy_rows) -> int {
         if (!do_sample) return greedy_rows[r];
@@ -1530,6 +1634,9 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
             nucleus_fallbacks += 1;
             engine.read_verify_logits(r, logits_host.data());
             return sampler.sample_one(logits_host.data(), vocab_size, sp);
+        }
+        if (zw_unfiltered) {
+            return batch_zw_toks[(size_t)r];
         }
         engine.read_verify_logits(r, logits_host.data());
         return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, nullptr, eos_ids);
@@ -1563,6 +1670,17 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
             batch_ready = true;
         } else if (do_sample && gpu_nucleus) {
             engine.read_verify_top64_and_mass_batch(1 + k, sp.temperature, batch_nuc.data());
+            batch_ready = true;
+        } else if (zw_unfiltered) {
+            auto read_verify_rows = [&](std::vector<float>& dst, int rows) {
+                for (int m = 0; m < rows; ++m) {
+                    engine.read_verify_logits(m, dst.data() + (size_t)m * (size_t)vocab_size);
+                }
+            };
+            xe2::zero_wait_sample_unfiltered_rows(
+                zw_dev.get(), engine.verify_logits_device(), 1 + k, vocab_size, vocab_size, sp.temperature, zw_key,
+                xe2::zero_wait_gen_pos_from_input(pos), [&] { engine.l0_.sync(); }, read_verify_rows,
+                logits_host, batch_zw_toks.data(), &zw_stats);
             batch_ready = true;
         }
         const auto vr = xe2::core::xe_verify_choice_match(
@@ -1703,6 +1821,16 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     if (use_mtp && (io.structured || (sp.needs_cpu_selection() && sampled_suffix_off_q3))) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     const bool use_gpu_topk = use_mtp && sp.uses_gpu_topk() && !io.structured;
+    const bool zw_unfiltered_cfg = do_sample && !sp.uses_gpu_topk() &&
+                                   xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                                   xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats;
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered_cfg) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max({1, suffix_k + 1, mtp_k + 1}));
+    }
     xe2::Sampler sampler(sp, prompt);
 
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -1753,6 +1881,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 if (use_gpu_topk) {
                     engine.read_topk_logits(1, sp.top_k, tk_vals.data(), tk_idxs.data());
                     return sampler.sample_from_topk(tk_vals.data(), tk_idxs.data(), sp.top_k, sp);
+                }
+                if (zw_unfiltered_cfg) {
+                    return xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                      xe2::zero_wait_first_token_pos(n_prompt));
                 }
                 return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             });
@@ -1835,11 +1967,15 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     have_prefill_mtp_h = false;
                     int next_tok = 0;
                     engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                         (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, false);
+                                         (do_sample && !use_gpu_topk && !zw_unfiltered_cfg) ? logits_host.data() : nullptr, false);
                     if (do_sample) {
                         if (use_gpu_topk) {
                             engine.read_topk_logits(1, sp.top_k, tk_vals.data(), tk_idxs.data());
                             next_tok = sampler.sample_from_topk(tk_vals.data(), tk_idxs.data(), sp.top_k, sp);
+                        } else if (zw_unfiltered_cfg) {
+                            next_tok = xe2::engine_zero_wait_sample_last_row(
+                                engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                                xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
                         } else {
                             next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                         }
@@ -1871,6 +2007,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
                     draft_toks[0] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
                                                                    q_ids[0], q_probs[0]);
+                } else if (zw_unfiltered_cfg) {
+                    draft_toks[0] = xe2::engine_zero_wait_sample_last_row(
+                        engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                        xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
                 } else {
                     engine.read_all_logits(logits_host.data(), 1);
                     draft_toks[0] = sampler.sample_with_probs(logits_host.data(), vocab_size, sp,
@@ -1900,6 +2040,10 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                                 engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
                                 draft_toks[d] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
                                                                                q_ids[d], q_probs[d]);
+                            } else if (zw_unfiltered_cfg) {
+                                draft_toks[d] = xe2::engine_zero_wait_sample_last_row(
+                                    engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                                    xe2::zero_wait_gen_pos_from_input(pos + d), logits_host, &zw_stats);
                             } else {
                                 engine.read_all_logits(logits_host.data(), 1);
                                 draft_toks[d] = sampler.sample_with_probs(logits_host.data(), vocab_size, sp,
@@ -1925,7 +2069,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     v_pos[1 + d] = pos + 1 + d;
                 }
                 engine.forward_batch(v_toks.data(), v_pos.data(), M_ver, next_toks.data(), true,
-                                     (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, true);
+                                     (do_sample && !use_gpu_topk && !zw_unfiltered_cfg) ? logits_host.data() : nullptr, true);
 
                 int n_acc = 0;
                 int bonus = 0;
@@ -1946,6 +2090,13 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     const auto vr = xe2::core::xe_verify_dist_or_point_topk(
                         sampler, tk_vals.data(), tk_idxs.data(), 64, draft_toks.data(), q_ids, q_probs, k_want, sp,
                         sample_draft, draft_is_suffix.data());
+                    n_acc = vr.accepted; bonus = vr.bonus;
+                } else if (zw_unfiltered_cfg) {
+                    std::vector<int> zw_toks((size_t)M_ver);
+                    xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), M_ver, vocab_size, sp.temperature,
+                                                      zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                      zw_toks.data(), &zw_stats);
+                    const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), draft_toks.data(), k_want);
                     n_acc = vr.accepted; bonus = vr.bonus;
                 } else {
                     engine.read_all_logits(logits_host.data(), M_ver);
@@ -2034,6 +2185,13 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 engine.read_topk_logits(1 + k, sp.top_k, tk_v, tk_i);
                 const auto vr = xe2::core::xe_verify_topk_rows(sampler, tk_v, tk_i, sp.top_k, tree.tokens.data() + 1, k, sp);
                 n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered_cfg) {
+                std::vector<int> zw_toks((size_t)(1 + k));
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), 1 + k, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), tree.tokens.data() + 1, k);
+                n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), 1 + k);
                 const auto vr = xe2::core::xe_verify_full_logits_rows(sampler, logits_host.data(), vocab_size, tree.tokens.data() + 1, k, sp);
@@ -2077,8 +2235,9 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
             const bool gpu_filtered = !gpu_tk && !gpu_nucleus && gpu_filter_dev &&
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
+            const bool zw_unfiltered = zw_unfiltered_cfg && !gpu_tk && !gpu_nucleus && !gpu_filtered;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !gpu_tk && !gpu_nucleus && !gpu_filtered) ? logits_host.data() : nullptr, false);
+                                 (do_sample && !gpu_tk && !gpu_nucleus && !gpu_filtered && !zw_unfiltered) ? logits_host.data() : nullptr, false);
             if (live) live->tokens.push_back(cur_tok);
             next_tok = budgeted_token(io, [&] {
                 if (gpu_tk) {
@@ -2110,6 +2269,13 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     }
                     if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
                     engine.read_all_logits(logits_host.data(), 1);
+                }
+                if (zw_unfiltered) {
+                    int picked = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                                       zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                                       logits_host, &zw_stats);
+                    gpu_filter_plan.push_generated(picked);
+                    return picked;
                 }
                 if (do_sample) {
                     int picked = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
@@ -2248,7 +2414,18 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
-    const xe2::SamplingParams draft_sp = xe2::structured_draft_sampling(sp, io.structured);
+    const bool zw_unfiltered = do_sample && !use_gpu_topk &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats{};
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(
+            engine, std::max(1, draft_k + 1));
+    }
+    const xe2::SamplingParams draft_sp = zw_unfiltered ? xe2::SamplingParams{}
+                                                       : xe2::structured_draft_sampling(sp, io.structured);
     const int top_k_df = dflash2.cfg_.selector_top_k;
     xe2::Sampler sampler(sp, prompt);
 
@@ -2304,6 +2481,9 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, sp.top_k, tk_val.data(), tk_idx.data());
                 first_tok = sampler.sample_from_topk(tk_val.data(), tk_idx.data(), sp.top_k, sp);
+            } else if (zw_unfiltered) {
+                first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                       xe2::zero_wait_first_token_pos(n_prompt));
             } else {
                 first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
             }
@@ -2376,13 +2556,17 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
             auto tv0 = std::chrono::steady_clock::now();
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, false);
+                                 (do_sample && !use_gpu_topk && !zw_unfiltered) ? logits_host.data() : nullptr, false);
             auto tv1 = std::chrono::steady_clock::now();
             verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
             if (do_sample) {
                 if (use_gpu_topk) {
                     engine.read_topk_logits(1, sp.top_k, tk_val.data(), tk_idx.data());
                     next_tok = sampler.sample_from_topk(tk_val.data(), tk_idx.data(), sp.top_k, sp);
+                } else if (zw_unfiltered) {
+                    next_tok = xe2::engine_zero_wait_sample_last_row(
+                        engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                        xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
                 } else {
                     next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                 }
@@ -2404,8 +2588,8 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         const uint64_t rec0 = adaptive ? graph_records(engine) : 0;
         auto td0 = std::chrono::steady_clock::now();
         dflash2.propose(cur_tok, pos, k_cap, draft_sp, sampler, draft_toks,
-                        do_sample ? q_ids.data() : nullptr,
-                        do_sample ? q_probs.data() : nullptr,
+                        (do_sample && !zw_unfiltered) ? q_ids.data() : nullptr,
+                        (do_sample && !zw_unfiltered) ? q_probs.data() : nullptr,
                         adaptive ? conf : nullptr);
         auto td1 = std::chrono::steady_clock::now();
         const double ms_d = std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -2423,7 +2607,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
 
         auto tv0 = std::chrono::steady_clock::now();
         engine.forward_batch(verify_toks, verify_pos, m_ver, next_toks, true,
-                             (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr, true);
+                             (do_sample && !use_gpu_topk && !zw_unfiltered) ? logits_host.data() : nullptr, true);
 
         int n_acc = 0;
         int bonus = 0;
@@ -2436,6 +2620,15 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         } else if (!do_sample) {
             const auto vr = xe2::core::xe_verify_greedy_rows(next_toks, draft_toks, k);
             n_acc = vr.accepted; bonus = vr.bonus;
+        } else if (zw_unfiltered) {
+            auto ts0 = std::chrono::steady_clock::now();
+            int zw_toks[xe2::kQ3MaxVerifyRows];
+            xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), m_ver, vocab_size, sp.temperature,
+                                              zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                              zw_toks, &zw_stats);
+            const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks, draft_toks, k);
+            n_acc = vr.accepted; bonus = vr.bonus;
+            sample_ms += xe2::core::xe_ms_since(ts0);
         } else {
             auto ts0 = std::chrono::steady_clock::now();
             xe2::core::XeSpecVerifyResult vr;
@@ -6599,6 +6792,18 @@ static int run_qwen4_session(EngineT& engine,
     xe2::host_profile_reset();
     auto t_pre0 = std::chrono::steady_clock::now();
     const int max_spec_k = std::min(15, std::max({mtp_k + (suffix_k > 0 ? suffix_k : 0), solospec_k, suffix_k, 1}));
+    // Unfiltered T>0 (top_k=0, top_p=1, min_p=0): position-keyed Coupled Gumbel-Max across first-token,
+    // serial decode, and all speculative verify/bonus paths (64 B D2H/row on device). XE_ZERO_WAIT_SAMPLER=0
+    // or XE_DISABLE_ZERO_WAIT_SAMPLER=1 restores the legacy draw across the entire session.
+    const bool zw_unfiltered = do_sample && !use_gpu_topk && !gpu_nucleus &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats{};
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(engine, 1 + max_spec_k);
+    }
     std::vector<float> logits_host;
     if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()) {
         logits_host.resize((size_t)(1 + max_spec_k) * vocab_size);
@@ -6673,6 +6878,9 @@ static int run_qwen4_session(EngineT& engine,
                     } else if (use_gpu_topk) {
                         engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                         first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                    } else if (zw_unfiltered) {
+                        first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                               xe2::zero_wait_first_token_pos(n_prompt));
                     } else {
                         first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                     }
@@ -6785,6 +6993,9 @@ static int run_qwen4_session(EngineT& engine,
                 } else if (use_gpu_topk) {
                     engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                     first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                } else if (zw_unfiltered) {
+                    first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                           xe2::zero_wait_first_token_pos(n_prompt));
                 } else {
                     first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                 }
@@ -6972,6 +7183,15 @@ static int run_qwen4_session(EngineT& engine,
                                                             topk_idxs.data() + (size_t)r * 64, 64, sp);
                         },
                         (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+                } else if (zw_unfiltered) {
+                    int zw_toks[16]{};
+                    xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), M_ver, vocab_size, sp.temperature,
+                                                      zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                      zw_toks, &zw_stats);
+                    vr = solospec->verify_and_clamp_sampled(
+                        cur_tok, solo_draft,
+                        [&](int r) { return zw_toks[r]; },
+                        (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
                 } else {
                     engine.read_all_logits(logits_host.data(), M_ver);
                     vr = solospec->verify_and_clamp_sampled(
@@ -7070,6 +7290,14 @@ static int run_qwen4_session(EngineT& engine,
                         bonus = sampler.sample_from_topk(topk_vals.data() + (size_t)k_suf * 64,
                                                          topk_idxs.data() + (size_t)k_suf * 64, 64, sp);
                     }
+                } else if (zw_unfiltered) {
+                    int zw_toks[16]{};
+                    xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), M_ver, vocab_size, sp.temperature,
+                                                      zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                      zw_toks, &zw_stats);
+                    const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks, draft_ints, k_suf);
+                    n_acc = vr.accepted;
+                    bonus = vr.bonus;
                 } else {
                     engine.read_all_logits(logits_host.data(), M_ver);
                     bool rejected = false;
@@ -7153,7 +7381,7 @@ static int run_qwen4_session(EngineT& engine,
                 have_prefill_mtp_h = false;
                 int next_tok = 0;
                 engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                     (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
+                                     (do_sample && !use_gpu_topk && !zw_unfiltered) ? logits_host.data() : nullptr,
                                      /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
                 bool forced_budget = false;
                 if (io.thinking_budget && io.thinking_budget->must_force_close()) {
@@ -7165,6 +7393,10 @@ static int run_qwen4_session(EngineT& engine,
                         if (use_gpu_topk) {
                             engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                             next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                        } else if (zw_unfiltered) {
+                            next_tok = xe2::engine_zero_wait_sample_last_row(
+                                engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                                xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
                         } else {
                             next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                         }
@@ -7185,6 +7417,15 @@ static int run_qwen4_session(EngineT& engine,
 
             // Produce draft_toks[0] from target's d_h_pre_mixer_[0..n_feed-1] + last_accepted_toks
             const bool sample_draft = do_sample && !io.structured;
+            auto sample_mtp_zw = [&](int draft_d) -> int {
+                const uint64_t gen_pos = xe2::zero_wait_gen_pos_from_input(pos + draft_d);
+                if (engine.mtp_draft_vocab() == vocab_size && zw_dev && zw_dev->available()) {
+                    return xe2::engine_zero_wait_sample_last_row(
+                        engine, zw_dev.get(), vocab_size, sp.temperature, zw_key, gen_pos, logits_host, &zw_stats);
+                }
+                const int draft_vocab = engine.read_mtp_logits(logits_host.data());
+                return xe2::zero_wait_gumbel_host(logits_host.data(), draft_vocab, sp.temperature, zw_key, gen_pos);
+            };
             int d0_greedy = 0;
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                (int)last_accepted_toks.size(), /*from_target_h=*/true,
@@ -7195,6 +7436,8 @@ static int run_qwen4_session(EngineT& engine,
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 draft_toks[0] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
                                                                q_ids[0], q_probs[0]);
+            } else if (zw_unfiltered) {
+                draft_toks[0] = sample_mtp_zw(0);
             } else {
                 const int draft_vocab = engine.read_mtp_logits(logits_host.data());
                 draft_toks[0] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
@@ -7237,6 +7480,8 @@ static int run_qwen4_session(EngineT& engine,
                             engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                             draft_toks[d] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
                                                                            q_ids[d], q_probs[d]);
+                        } else if (zw_unfiltered) {
+                            draft_toks[d] = sample_mtp_zw(d);
                         } else {
                             const int draft_vocab = engine.read_mtp_logits(logits_host.data());
                             draft_toks[d] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
@@ -7282,6 +7527,13 @@ static int run_qwen4_session(EngineT& engine,
                 const auto vr = xe2::core::xe_verify_dist_or_point_topk(
                     sampler, topk_vals.data(), topk_idxs.data(), 64, draft_toks.data(), q_ids, q_probs, k_ver, sp,
                     sample_draft, draft_is_suffix.data());
+                n_acc = vr.accepted; bonus = vr.bonus;
+            } else if (zw_unfiltered) {
+                std::vector<int> zw_toks((size_t)M_ver);
+                xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), M_ver, vocab_size, sp.temperature,
+                                                  zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                                  zw_toks.data(), &zw_stats);
+                const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), draft_toks.data(), k_ver);
                 n_acc = vr.accepted; bonus = vr.bonus;
             } else {
                 engine.read_all_logits(logits_host.data(), M_ver);
@@ -7367,7 +7619,8 @@ static int run_qwen4_session(EngineT& engine,
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !use_gpu_topk && !gpu_nucleus && !think_topk && !gpu_filtered) ? logits_host.data() : nullptr,
+                                 (do_sample && !use_gpu_topk && !gpu_nucleus && !think_topk && !gpu_filtered &&
+                                  !zw_unfiltered) ? logits_host.data() : nullptr,
                                  /*is_verify=*/false, /*compute_topk=*/use_gpu_topk || gpu_nucleus || think_topk);
             if (eats64 != nullptr) {
                 if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
@@ -7414,6 +7667,10 @@ static int run_qwen4_session(EngineT& engine,
                             next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                             gpu_filter_plan.push_generated(next_tok);
                         }
+                    } else if (zw_unfiltered) {
+                        next_tok = xe2::engine_zero_wait_sample_last_row(engine, zw_dev.get(), vocab_size, sp.temperature,
+                                                                         zw_key, xe2::zero_wait_gen_pos_from_input(pos),
+                                                                         logits_host, &zw_stats);
                     } else {
                         next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                     }
@@ -7535,8 +7792,13 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                                                  : std::span<const xe2::Qwen4ImageKey>{};
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
-    const xe2::SamplingParams draft_sp = xe2::structured_draft_sampling(sp, io.structured);
-    if (!io.quiet && !io.structured && sp.temperature > 0.0f && !sp.has_penalties() && (sp.top_k < 1 || sp.top_k > 64)) {
+    const bool zw_unfiltered = do_sample && !use_gpu_topk &&
+                               xe2::zero_wait_unfiltered_eligible(sp, io.structured != nullptr) &&
+                               xe2::zero_wait_sampler_enabled();
+    const xe2::SamplingParams draft_sp = zw_unfiltered ? xe2::SamplingParams{}
+                                                       : xe2::structured_draft_sampling(sp, io.structured);
+    if (!io.quiet && !io.structured && !zw_unfiltered && sp.temperature > 0.0f && !sp.has_penalties() &&
+        (sp.top_k < 1 || sp.top_k > 64)) {
         throw std::runtime_error("DFlash-2 sampled decoding needs top_k in 1..64 (got " + std::to_string(sp.top_k) +
                                  "): drafts are verified against the exact GPU top-64 list. Use greedy or set top_k");
     }
@@ -7606,6 +7868,12 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                            xe2::Qwen4Engine::kMaxSingleVerifyM - 1,
                                            xe2::Qwen4AdaptiveK::kMaxK}),
                                  1, xe2::Qwen4AdaptiveK::kMaxK);
+    const uint64_t zw_key = xe2::zero_wait_gumbel_key(sp.seed);
+    xe2::ZeroWaitSamplerStats zw_stats{};
+    std::unique_ptr<xe2::GpuZeroWaitSamplerDevice<xe2::L0Runtime, ze_module_handle_t>> zw_dev;
+    if (zw_unfiltered) {
+        zw_dev = xe2::make_engine_zero_wait_sampler<xe2::L0Runtime, ze_module_handle_t>(engine, 1 + k_max);
+    }
     const int k_df_max = std::clamp(dflash_k, 1, std::min(k_blk, k_max));
     const int k_df_full = std::clamp(dflash_k_req, k_df_max, std::max(k_df_max, std::min(k_blk, k_max)));
     xe2::Qwen4LocalityKCeiling k_ceiling(k_df_max, k_df_full);
@@ -7730,6 +7998,9 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+            } else if (zw_unfiltered) {
+                first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
+                                                       xe2::zero_wait_first_token_pos(n_prompt));
             } else {
                 first_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             }
@@ -7908,6 +8179,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+            } else if (zw_unfiltered) {
+                next_tok = xe2::engine_zero_wait_sample_last_row(
+                    engine, zw_dev.get(), vocab_size, sp.temperature, zw_key,
+                    xe2::zero_wait_gen_pos_from_input(pos), logits_host, &zw_stats);
             } else if (do_sample) {
                 engine.read_all_logits(logits_host.data(), 1);
                 next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
@@ -8107,6 +8382,14 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
                 bonus = next_toks[n_acc];
             }
+        } else if (zw_unfiltered) {
+            std::vector<int> zw_toks((size_t)m_ver);
+            xe2::engine_zero_wait_sample_rows(engine, zw_dev.get(), m_ver, vocab_size, sp.temperature,
+                                              zw_key, xe2::zero_wait_gen_pos_from_input(pos), logits_host,
+                                              zw_toks.data(), &zw_stats);
+            const auto vr = xe2::core::xe_verify_coupled_gumbel_rows(zw_toks.data(), draft_toks.data(), k);
+            n_acc = vr.accepted;
+            bonus = vr.bonus;
         } else {
             if (use_gpu_topk) engine.read_topk_logits(m_ver, 64, topk_vals.data(), topk_idxs.data());
             else engine.read_all_logits(logits_host.data(), m_ver);

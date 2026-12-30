@@ -479,6 +479,7 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     yield_limit_us_ = parse_wait_us_env("XE_L0_YIELD_LIMIT_US", std::getenv("XE_L0_YIELD_LIMIT_US"), 2000u, 50000u);
     force_host_visible_events_ = env_flag_on("XE_L0_HOST_VISIBLE_EVENTS");
     ccs_signal_barrier_ = env_flag_on("XE_L0_CCS_SIGNAL_BARRIER");
+    init_imm_append_ext();
 }
 
 bool L0Runtime::try_drain_for_teardown() noexcept {
@@ -527,6 +528,10 @@ L0Runtime::~L0Runtime() {
         if (ep) record(zeEventPoolDestroy(ep));
     }
     extra_copy_pools_.clear();
+    for (auto& gp : copy_gpu_pools_) destroy_event_pool(gp);
+    copy_gpu_pools_.clear();
+    copy_gpu_events_.clear();
+    device_only_events_.clear();
     for (auto k : cloned_kernels_) record(zeKernelDestroy(k));
     cloned_kernels_.clear();
     for (auto& kv : kernels_) record(zeKernelDestroy(kv.second));
@@ -1164,6 +1169,120 @@ ze_command_list_handle_t L0Runtime::make_copy_list() {
     return try_create(primary_ord, 0u);
 }
 
+bool L0Runtime::create_copy_event_bank(uint32_t count, bool all_devices, ze_event_pool_handle_t& pool_out,
+                                       std::vector<ze_event_handle_t>& events_out) {
+    pool_out = nullptr;
+    events_out.clear();
+    if (count == 0) return false;
+    ze_event_pool_desc_t pd{}; pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE; pd.count = count;
+    const uint32_t n_pool_devices = all_devices ? 0u : 1u;
+    ze_device_handle_t* pool_devices = all_devices ? nullptr : &device_;
+    ze_event_pool_handle_t pool = nullptr;
+    if (zeEventPoolCreate(context_, &pd, n_pool_devices, pool_devices, &pool) != ZE_RESULT_SUCCESS) return false;
+    std::vector<ze_event_handle_t> evs;
+    evs.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+        ed.index = i;
+        ed.signal = ed.wait = all_devices ? (ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE) : ZE_EVENT_SCOPE_FLAG_HOST;
+        ze_event_handle_t ev = nullptr;
+        if (zeEventCreate(pool, &ed, &ev) != ZE_RESULT_SUCCESS) {
+            for (auto e : evs) zeEventDestroy(e);
+            zeEventPoolDestroy(pool);
+            return false;
+        }
+        evs.push_back(ev);
+    }
+    pool_out = pool;
+    events_out = std::move(evs);
+    return true;
+}
+
+bool L0Runtime::init_copy_gpu_events(uint32_t n_events) {
+    if (n_events == 0) throw std::runtime_error("init_copy_gpu_events needs at least one event");
+    if (n_events <= copy_gpu_events_.size()) return true;
+    const size_t prev_n = copy_gpu_events_.size();
+    const uint32_t extra = n_events - static_cast<uint32_t>(prev_n);
+    EventPoolHandle bank = create_event_pool(extra, EventScope::DeviceOnly);
+    try {
+        copy_gpu_events_.reserve(prev_n + bank.events.size());
+        copy_gpu_pools_.reserve(copy_gpu_pools_.size() + 1);
+        if (bank.scope == EventScope::DeviceOnly) {
+            device_only_events_.add_range(bank.events.begin(), bank.events.end());
+        }
+        copy_gpu_events_.insert(copy_gpu_events_.end(), bank.events.begin(), bank.events.end());
+        copy_gpu_pools_.push_back(std::move(bank));
+    } catch (...) {
+        copy_gpu_events_.resize(prev_n);
+        device_only_events_.clear();
+        for (const auto& p : copy_gpu_pools_) {
+            if (p.scope == EventScope::DeviceOnly) {
+                device_only_events_.add_range(p.events.begin(), p.events.end());
+            }
+        }
+        destroy_event_pool(bank);
+        throw;
+    }
+    return true;
+}
+
+void L0Runtime::init_imm_append_ext() {
+    imm_append_fn_ = nullptr;
+    imm_append_caps_ = {};
+    recorded_on_imm_ = false;
+    if (driver_ == nullptr || cmdlist_ == nullptr) return;
+#ifdef ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME
+    const char* ext_name = ZE_IMMEDIATE_COMMAND_LIST_APPEND_EXP_NAME;
+#else
+    const char* ext_name = "ZE_experimental_immediate_command_list_append";
+#endif
+    uint32_t n_ext = 0;
+    if (zeDriverGetExtensionProperties(driver_, &n_ext, nullptr) == ZE_RESULT_SUCCESS && n_ext > 0) {
+        std::vector<ze_driver_extension_properties_t> props(n_ext);
+        if (zeDriverGetExtensionProperties(driver_, &n_ext, props.data()) == ZE_RESULT_SUCCESS) {
+            for (uint32_t i = 0; i < n_ext && i < props.size(); ++i) {
+                if (std::strncmp(props[i].name, ext_name, ZE_MAX_EXTENSION_NAME) == 0) {
+                    imm_append_caps_.ext_advertised = true;
+                    break;
+                }
+            }
+        }
+    }
+    // Routing needs both the advertisement and the entry point; never ask a driver for a symbol it did not list.
+    void* fn = nullptr;
+    if (imm_append_caps_.ext_advertised &&
+        zeDriverGetExtensionFunctionAddress(driver_, "zeCommandListImmediateAppendCommandListsExp", &fn) ==
+            ZE_RESULT_SUCCESS &&
+        fn != nullptr) {
+        imm_append_fn_ = reinterpret_cast<ImmAppendCommandListsFn>(fn);
+        imm_append_caps_.fn_resolved = true;
+    }
+    // Opt-in until every engine has a live AB/BA receipt; without the extension this stays the replay queue.
+    recorded_on_imm_ = core::imm_append_route_enabled(imm_append_caps_, env_flag_on("XE_L0_IMM_APPEND"));
+}
+
+uint64_t L0Runtime::append_recorded_to_imm(const ze_command_list_handle_t* cls, uint32_t count) {
+    if (!cls || count == 0u) return submit_seq_;
+    if (recorded_on_imm_ || !imm_append_available()) return submit_recorded_batch(cls, count);
+    const HostScope prof(HostPhase::Submit);
+    // Replay-queue work is not ordered with the immediate list: retire it before joining the stream.
+    if (submit_seq_ > synced_seq_) sync_queue();
+    ze_check(imm_append_fn_(cmdlist_, count, const_cast<ze_command_list_handle_t*>(cls), nullptr, 0, nullptr),
+             "zeCommandListImmediateAppendCommandListsExp");
+    // A one-off append is part of the immediate stream: the next sync() retires it, no queue sequence used.
+    return submit_seq_;
+}
+
+void L0Runtime::sync_imm_routed() {
+    const HostScope prof(HostPhase::Sync);
+    ++rt_syncs_;
+    if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_queue();
+    ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(cmdlist_, ns); }),
+             "zeCommandListHostSynchronize(imm-append)");
+    synced_seq_ = submit_seq_;
+}
+
 bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
     if (n_events == 0) throw std::runtime_error("init_copy_engine needs at least one event");
     if (copy_cl_ != nullptr) {
@@ -1171,28 +1290,9 @@ bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
         if (n_events <= copy_events_.size()) return true;
         // Grow copy_events_ via an overflow pool instead of failing when multiple subsystems share BCS.
         const uint32_t extra = n_events - static_cast<uint32_t>(copy_events_.size());
-        ze_event_pool_desc_t pd{}; pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE; pd.count = extra;
         ze_event_pool_handle_t ep = nullptr;
-        const uint32_t n_pool_devices = copy_pool_all_devices_ ? 0u : 1u;
-        ze_device_handle_t* pool_devices = copy_pool_all_devices_ ? nullptr : &device_;
-        if (zeEventPoolCreate(context_, &pd, n_pool_devices, pool_devices, &ep) != ZE_RESULT_SUCCESS) return false;
         std::vector<ze_event_handle_t> more;
-        more.reserve(extra);
-        for (uint32_t i = 0; i < extra; ++i) {
-            ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-            ed.index = i;
-            ed.signal = ed.wait = copy_pool_all_devices_
-                ? (ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE)
-                : ZE_EVENT_SCOPE_FLAG_HOST;
-            ze_event_handle_t ev = nullptr;
-            if (zeEventCreate(ep, &ed, &ev) != ZE_RESULT_SUCCESS) {
-                for (auto e : more) zeEventDestroy(e);
-                zeEventPoolDestroy(ep);
-                return false;
-            }
-            more.push_back(ev);
-        }
+        if (!create_copy_event_bank(extra, copy_pool_all_devices_, ep, more)) return false;
         try {
             extra_copy_pools_.push_back(ep);
             copy_events_.insert(copy_events_.end(), more.begin(), more.end());
@@ -1227,24 +1327,9 @@ bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
     qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
     ze_command_list_handle_t cl = nullptr;
     if (zeCommandListCreateImmediate(context_, device_, &qd, &cl) != ZE_RESULT_SUCCESS) return false;
-    ze_event_pool_desc_t pd{}; pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE; pd.count = n_events;
     ze_event_pool_handle_t pool = nullptr;
-    const uint32_t n_pool_devices = all_devices ? 0u : 1u;
-    ze_device_handle_t* pool_devices = all_devices ? nullptr : &device_;
-    if (zeEventPoolCreate(context_, &pd, n_pool_devices, pool_devices, &pool) != ZE_RESULT_SUCCESS) { zeCommandListDestroy(cl); return false; }
     std::vector<ze_event_handle_t> evs;
-    for (uint32_t i = 0; i < n_events; ++i) {
-        ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-        ed.index = i; ed.signal = ed.wait = all_devices ? (ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE) : ZE_EVENT_SCOPE_FLAG_HOST;
-        ze_event_handle_t ev = nullptr;
-        if (zeEventCreate(pool, &ed, &ev) != ZE_RESULT_SUCCESS) {
-            for (auto e : evs) zeEventDestroy(e);
-            zeEventPoolDestroy(pool); zeCommandListDestroy(cl);
-            return false;
-        }
-        evs.push_back(ev);
-    }
+    if (!create_copy_event_bank(n_events, all_devices, pool, evs)) { zeCommandListDestroy(cl); return false; }
     copy_cl_ = cl; copy_ord_ = copy_ord; copy_idx_ = 0; copy_pool_ = pool; copy_events_ = std::move(evs); copy_pool_all_devices_ = all_devices;
     if (!env_flag_on("XE_L0_SINGLE_BCS")) {
         auto try_bind_bcs1 = [&](uint32_t ord2, uint32_t idx2) -> bool {
@@ -1488,11 +1573,19 @@ void L0Runtime::destroy_recorded_bcs(ze_command_list_handle_t cl) {
     }
 }
 
+void L0Runtime::require_host_visible(ze_event_handle_t ev, const char* op) const {
+    if (is_device_only_event(ev)) [[unlikely]] {
+        throw std::logic_error(std::string(op) + ": event belongs to the device-only copy bank (GPU-side waits only)");
+    }
+}
+
 void L0Runtime::event_host_reset(ze_event_handle_t ev) {
+    require_host_visible(ev, "event_host_reset");
     ze_check(zeEventHostReset(ev), "zeEventHostReset");
 }
 
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
+    require_host_visible(ev, "event_host_sync");
     const HostScope prof(HostPhase::Sync);
     ++rt_syncs_;
     if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_event();
@@ -1502,6 +1595,7 @@ void L0Runtime::event_host_sync(ze_event_handle_t ev) {
 }
 
 void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
+    require_host_visible(ev, "event_host_sync_spin");
     const HostScope prof(HostPhase::Sync);
     ++rt_syncs_;
     if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_event();
@@ -1785,6 +1879,7 @@ void L0Runtime::sync() {
     ++rt_syncs_;
     if (host_profile_enabled_) [[unlikely]] HostProfile::note_sync_ccs();
     ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(cmdlist_, ns); }), "sync");
+    if (recorded_on_imm_) synced_seq_ = submit_seq_;
 }
 
 ze_command_list_handle_t L0Runtime::begin_record() {
@@ -1820,6 +1915,12 @@ void L0Runtime::end_record(ze_command_list_handle_t cl) {
 uint64_t L0Runtime::submit_recorded_batch(const ze_command_list_handle_t* cls, uint32_t count) {
     if (!cls || count == 0u) return submit_seq_;
     const HostScope prof(HostPhase::Submit);
+    if (recorded_on_imm_) {
+        // One ordered stream: the graph runs after everything already on the immediate list.
+        ze_check(imm_append_fn_(cmdlist_, count, const_cast<ze_command_list_handle_t*>(cls), nullptr, 0, nullptr),
+                 "zeCommandListImmediateAppendCommandListsExp");
+        return ++submit_seq_;
+    }
     ze_fence_handle_t fence = nullptr;
     size_t slot = 0;
     if (use_queue_fences_) {
@@ -1851,6 +1952,7 @@ void L0Runtime::submit_recorded(ze_command_list_handle_t cl) {
 
 void L0Runtime::wait_submission(uint64_t seq) {
     if (seq <= synced_seq_) return;
+    if (recorded_on_imm_) { sync_imm_routed(); return; }
     if (use_queue_fences_ && seq <= submit_seq_) {
         const size_t slot = static_cast<size_t>((seq - 1u) % kQueueFences);
         ze_fence_handle_t fence = queue_fences_[slot];
@@ -1871,6 +1973,7 @@ void L0Runtime::wait_submission(uint64_t seq) {
 void L0Runtime::sync_queue() {
     const uint64_t seq = submit_seq_;
     if (synced_seq_ >= seq) return;
+    if (recorded_on_imm_) { sync_imm_routed(); return; }
     if (use_queue_fences_) {
         const size_t slot = static_cast<size_t>((seq - 1u) % kQueueFences);
         ze_fence_handle_t fence = queue_fences_[slot];

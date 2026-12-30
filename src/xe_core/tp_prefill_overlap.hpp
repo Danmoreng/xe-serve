@@ -726,6 +726,17 @@ inline TpBcsSplitPlan tp_bcs_plan_split_unpack(const TpSliceRec* recs, int n_sli
     return sp;
 }
 
+// GPU-only CCS<->BCS handoff event `i`: the runtime's device-only bank when it has one (no host-visible
+// pool, and host waits on it fail closed), else the shared host-visible copy_event(i).
+template <XeTpBcsRuntimeLike Runtime>
+inline XeEventHandle tp_bcs_handoff_event(Runtime& rt, uint32_t i) {
+    if constexpr (requires { { rt.copy_handoff_event(i) } -> std::same_as<XeEventHandle>; }) {
+        return rt.copy_handoff_event(i);
+    } else {
+        return rt.copy_event(i);
+    }
+}
+
 // CCS -> BCS zero-wait handoff for N = 2..8 ranks (fans out copy_bcs to n_peers = tp_size - 1 peers
 // on an IN_ORDER BCS list, signaling ev_done on the final peer copy).
 template <XeTpBcsRuntimeLike Runtime>
@@ -801,8 +812,8 @@ public:
              bool cache_invalidate = true) const {
         if (n_slices <= 0 || n_peers_ <= 0) return;
         const TpBcsSplitPlan sp = tp_bcs_plan_split_unpack(recs, n_slices, pack_bytes_fn);
-        const XeEventHandle ev_early = (sp.split_si >= 0) ? rt_->copy_event(ev_early_idx_) : nullptr;
-        const XeEventHandle ev_done = rt_->copy_event(ev_done_idx_);
+        const XeEventHandle ev_early = (sp.split_si >= 0) ? tp_bcs_handoff_event(*rt_, ev_early_idx_) : nullptr;
+        const XeEventHandle ev_done = tp_bcs_handoff_event(*rt_, ev_done_idx_);
 
         void* peer_slice_dsts[kMaxTpPipeRanks - 1]{};
         for (int si = 0; si < n_slices; ++si) {
@@ -814,7 +825,7 @@ public:
             for (int p = 0; p < n_peers_; ++p) {
                 peer_slice_dsts[p] = static_cast<uint8_t*>(peer_recv_bases[p]) + rec.byte_off;
             }
-            const XeEventHandle ev_p = rt_->copy_event(ev_slice_base_ + static_cast<uint32_t>(si));
+            const XeEventHandle ev_p = tp_bcs_handoff_event(*rt_, ev_slice_base_ + static_cast<uint32_t>(si));
             const XeEventHandle ev_sig = is_last ? ev_done : ((si == sp.split_si) ? ev_early : nullptr);
             tp_bcs_handoff_copy_n(*rt_, ev_p, peer_slice_dsts, n_peers_, pack_src, pack_bytes_fn(rec.nr), ev_sig);
         }
