@@ -155,7 +155,7 @@ jobs:
       # PR caches are scoped to that PR and cannot serve other PRs; saving them only evicts
       # main's cache entries from the repository's 10 GB quota.
       - name: Save ccache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -203,7 +203,7 @@ jobs:
           --jobs "$(nproc)" --only ${{ matrix.only }}
 
       - name: Save ccache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
