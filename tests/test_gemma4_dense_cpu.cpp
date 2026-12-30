@@ -430,6 +430,16 @@ void test_xmx_policy() {
     check(xe2::gemma4_clamp_prefill_chunk_for_vram(dense, 1024, 512ULL << 20, false, 128) < 1024 &&
               xe2::gemma4_clamp_prefill_chunk_for_vram(dense, 1024, 64ULL << 20, false, 128) == 128,
           "dense 12B clamps default prefill chunk down cleanly under tight VRAM headroom");
+    check(xe2::gemma4_exl3_dense_prefill_chunk(dense, 0, 20ULL << 30) == 1536,
+          "EXL3 dense 12B keeps default chunk 1536 when VRAM headroom is ample");
+    check(xe2::gemma4_exl3_dense_prefill_chunk(dense, 0, 768ULL << 20) < 1536 &&
+              xe2::gemma4_exl3_dense_prefill_chunk(dense, 0, 64ULL << 20) == 128,
+          "EXL3 dense 12B clamps default prefill chunk 1536 -> ... -> 128 under tight 16 GiB UMA/VRAM headroom");
+    check(xe2::gemma4_exl3_dense_prefill_chunk(dense, 64, 64ULL << 20) == 128 &&
+              xe2::gemma4_exl3_dense_prefill_chunk(dense, 2048, 64ULL << 20) == 2048,
+          "EXL3 dense explicit --prefill-chunk preserves [128, 2048] override semantics");
+    check(throws_with([&] { (void)xe2::gemma4_exl3_dense_prefill_chunk(dense, 2049, 20ULL << 30); }, "[1, 2048]"),
+          "EXL3 dense rejects --prefill-chunk > 2048");
     check(xe2::gemma4_prefill_max_batch(moe, 0) == 1024 && xe2::gemma4_prefill_max_batch(moe, 4096) == 4096,
           "26B-A4B prefill chunk default is 1024 and accepts the 16..4096 contract");
     check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(moe, 129); }, "multiple of 16"),

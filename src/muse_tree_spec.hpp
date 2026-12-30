@@ -17,6 +17,8 @@
 //   (ndiff = 0) with serial coupled Gumbel-Max decoding at the same seed.
 
 #include "sampling_params.hpp"
+#include "xe_core/sam_tree_drafter.hpp"
+#include "xe_core/tree_verify_driver.hpp"
 
 #include <algorithm>
 #include <array>
@@ -583,6 +585,65 @@ inline MuseTreeVerifyResult muse_verify_tree_walk(const MuseTreePlan& plan, int 
         }
     }
     return res;
+}
+
+// Convert MuseTreePlan <-> xe2::core::XeTreePlan for universal SAM branch donation & TreeVerifyDriver.
+inline void muse_plan_to_xe_tree(const MuseTreePlan& src, xe2::core::XeTreePlan& dst) noexcept {
+    dst.clear();
+    if (src.num_nodes <= 0) return;
+    dst.num_nodes = std::min(src.num_nodes, xe2::core::kMaxTreeNodes);
+    for (int i = 0; i < dst.num_nodes; ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        dst.tokens[ui] = src.tokens[ui];
+        dst.parent_idx[ui] = src.parents[ui];
+        dst.depth[ui] = src.depths[ui];
+        dst.tree_mask[ui] = src.anc_mask[ui];
+        dst.score[ui] = (i == 0) ? 1.0f : 0.5f;
+        dst.source[ui] = (i == 0) ? xe2::core::XeTreeNodeSource::Root : xe2::core::XeTreeNodeSource::Primary;
+    }
+}
+
+inline void xe_tree_to_muse_plan(const xe2::core::XeTreePlan& src, MuseTreePlan& dst) noexcept {
+    dst.clear();
+    if (src.num_nodes <= 0) return;
+    dst.num_nodes = std::min(src.num_nodes, MuseTreePlan::kMaxNodes);
+    for (int i = 0; i < dst.num_nodes; ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        dst.tokens[ui] = src.tokens[ui];
+        dst.parents[ui] = src.parent_idx[ui];
+        dst.depths[ui] = src.depth[ui];
+        dst.anc_mask[ui] = src.tree_mask[ui];
+    }
+}
+
+// Merge high-confidence SAM suffix-automaton donor branches into unused slots of `plan` (0 B VRAM, < 20 us).
+inline int muse_donate_sam_branches(xe2::core::SAMTreeDrafter& sam, MuseTreePlan& plan,
+                                    int max_nodes, int min_match_len = 3, int max_donate_nodes = 6) noexcept {
+    if (plan.num_nodes <= 0 || plan.num_nodes >= max_nodes) return 0;
+    xe2::core::XeTreePlan xp;
+    muse_plan_to_xe_tree(plan, xp);
+    const int added = sam.donate_branches_into(xp, std::min(max_nodes, MuseTreePlan::kMaxNodes),
+                                               xp.tokens[0], min_match_len, max_donate_nodes);
+    if (added > 0) {
+        xe_tree_to_muse_plan(xp, plan);
+    }
+    return added;
+}
+
+// Universal TreeVerifyDriver bridge for MuseTreePlan: supports greedy (T=0) and Coupled Gumbel-Max (T>0)
+// with immediate EOS break, max_tokens clamp, and alias-safe KvRemapPlan.
+template <class SampleNodeFn, class IsEosFn, class OnAcceptFn>
+inline xe2::core::TreeVerifyResult muse_verify_tree_with_driver(
+    const MuseTreePlan& plan, int anchor_pos, SampleNodeFn&& sample_node,
+    int emitted_so_far, int max_tokens, bool stop_on_eos,
+    IsEosFn&& is_eos, OnAcceptFn&& on_accept) {
+    xe2::core::XeTreePlan xp;
+    muse_plan_to_xe_tree(plan, xp);
+    return xe2::core::TreeVerifyDriver::verify_walk(
+        xp, static_cast<int32_t>(anchor_pos),
+        std::forward<SampleNodeFn>(sample_node),
+        static_cast<int32_t>(emitted_so_far), static_cast<int32_t>(max_tokens),
+        stop_on_eos, std::forward<IsEosFn>(is_eos), std::forward<OnAcceptFn>(on_accept));
 }
 
 } // namespace xe2

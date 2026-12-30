@@ -163,6 +163,23 @@ ENGINES = {
         "sessions": ("run_inkling2_session", "run_inkling2_dspark_session"),
         "tok_family": "inkling2",
     },
+    "minicpmo55": {
+        "tus": ("src/minicpmo55_model.cpp",),
+        "files": (
+            "src/minicpmo55_model.cpp",
+            "src/minicpmo55_model.hpp",
+            "src/minicpmo55_config.hpp",
+            "src/minicpmo55_manifest.hpp",
+            "src/minicpmo55_canvas.hpp",
+            "src/minicpmo55_duplex.hpp",
+            "src/minicpmo55_fc.hpp",
+            "src/minicpmo55_vision.cpp",
+            "src/minicpmo55_audio.cpp",
+            "src/minicpmo55_talker.cpp",
+        ),
+        "sessions": ("run_minicpmo55_session",),
+        "tok_family": "minicpmo",
+    },
 }
 
 CONTRACTS = (
@@ -178,16 +195,19 @@ CONTRACTS = (
 # Explicit, documented waivers for capabilities not yet implemented on specific engines.
 # Stale waivers (where the capability now passes) fail the gate so this map only shrinks.
 WAIVERS = {
-    ("lfm3", "exl3_loader_or_native_mxfp4"): (
-        "LFM3 is an official BF16-only checkpoint family; quantization is explicitly unsupported "
-        "and the strict config/weight loader refuses quantized variants fail-closed."
-    ),
     ("inkling2", "tool_calling"): (
         "Tokenizer::supports_tool_calling() explicitly refuses inkling2/inkling2_loop "
         "fail-closed (no official tool-calling chat template)."
     ),
     ("hy41", "prefix_cache"): (
         "Hy4.1-flash bring-up phase 1; LineagePrefixCache wiring scheduled for phase 2."
+    ),
+    ("minicpmo55", "exl3_loader_or_native_mxfp4"): (
+        "Upstream openbmb/MiniCPM-o-5_5 W4 checkpoints use compressed-tensors pack-quantized "
+        "INT4 g128 (weight_packed/weight_scale/weight_shape) rather than EXL3/MXFP4."
+    ),
+    ("minicpmo55", "spec_clamp_or_driver"): (
+        "MiniCPM-o 5.5 ships zero MTP/drafter tensors in its published safetensors shards."
     ),
 }
 
@@ -303,7 +323,7 @@ def main() -> int:
             "ts_mbu": bool(re.search(r"\b(?:ts_project|ts_mbu_active|ts_projection_name|ts_record)\b", eng_blob)),
             "decode128_module": bool(re.search(r'"[A-Za-z0-9_]+_decode128"', eng_blob)),
             "exl3_loader_or_native_mxfp4": bool(
-                re.search(r"\b(?:exl3|EXL3|Exl3|mxfp4|MXFP4)\w*", eng_blob)
+                re.search(r"\b(?:exl3|EXL3|Exl3|mxfp4|MXFP4|xefitq|XeFitq|XEFITQ)\w*", eng_blob)
             ),
             "prefix_cache": bool(
                 re.search(

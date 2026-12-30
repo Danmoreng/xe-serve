@@ -256,13 +256,15 @@ int main() {
     for (int batch = 1; batch <= 32; ++batch) {
         const int serial = batch < 8 ? batch : 8;  // the engine clamps a serial server's decode batch to 8
         prefill_serial &= q4_step_decode_rows(false, batch) == q4_step_decode_rows(false, serial);
-        decode_full &= q4_step_decode_rows(true, batch) == batch;
+        const int want_dec = batch < kQ4ExactVerifyRows ? kQ4ExactVerifyRows : batch;
+        decode_full &= q4_step_decode_rows(true, batch) == want_dec;
     }
     check("a prompt chunk uses the serial decode/prefill threshold for every decode batch", prefill_serial);
-    check("decode and verify steps keep the whole decode batch", decode_full);
+    check("decode and verify steps cover at least 16 rows (or wider decode batch)", decode_full);
     check("serial server: a 12-token prompt runs the prefill kernels", 12 > q4_step_decode_rows(false, 8));
     check("C=4 MTP K=3 server: a 12-token prompt still runs the prefill kernels", 12 > q4_step_decode_rows(false, 16));
     check("C=4 MTP K=3 server: a 16-row verify runs the decode kernels", 16 <= q4_step_decode_rows(true, 16));
+    check("8-row decode batch still keeps M=16 verify in the decode kernels", 16 <= q4_step_decode_rows(true, 8));
 
     std::printf("%s\n", g_failed ? "FAILED" : "ALL PASS");
     return g_failed ? 1 : 0;

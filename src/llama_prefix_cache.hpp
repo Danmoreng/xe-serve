@@ -98,24 +98,7 @@ inline size_t llama_t2_select_budget_bytes(size_t avail_bytes, int64_t budget_mb
     return requested_mb > (quarter >> 20) ? quarter : (size_t)(requested_mb << 20);
 }
 
-inline size_t llama_t2_mem_available_bytes() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX m{};
-    m.dwLength = sizeof(m);
-    return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
-#else
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            unsigned long long kb = 0;
-            if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) return (size_t)kb * 1024ULL;
-            break;
-        }
-    }
-    return 0;
-#endif
-}
+inline size_t llama_t2_mem_available_bytes() { return static_cast<size_t>(xe2::mem_available_bytes()); }
 
 struct LlamaT2Block {
     int row0 = 0;

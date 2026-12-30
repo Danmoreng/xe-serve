@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/SergiioB/xe-serve/releases/latest"><img src="https://img.shields.io/github/v/release/SergiioB/xe-serve?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
-  <a href="docs/AGENT-UPGRADE-v0.19.0.md"><img src="https://img.shields.io/badge/upgrade-v0.19.0%20Guide-6366F1?style=flat-square" alt="v0.19.0 Upgrade Guide" /></a>
+  <a href="docs/AGENT-UPGRADE-v0.20.0.md"><img src="https://img.shields.io/badge/upgrade-v0.20.0%20Guide-6366F1?style=flat-square" alt="v0.20.0 Upgrade Guide" /></a>
   <a href="docs/HARDWARE-SETUP-GUIDE.md"><img src="https://img.shields.io/badge/setup-Hardware%20Guide-10B981?style=flat-square" alt="Hardware Setup Guide" /></a>
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/benchmarks-Verified%20Receipts-2563EB?style=flat-square" alt="Verified Benchmarks" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
@@ -18,7 +18,7 @@
 `xe-serve` is a standalone C++20 LLM inference engine built directly on Intel Level-Zero with prebuilt, 0-spill Xe2 kernels for discrete Intel Arc Battlemage GPUs (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`, `Pro B65 Super`, `Pro B70`) on Linux.
 
 - **No oneAPI, SYCL, Python, or PyTorch:** builds with `g++` + `libze1` and a SHA-256-verified AOT kernel pack (`bmg_g21`, `bmg_g31`, SPIR-V), or installs via prebuilt tarball or Docker.
-- **Standard Hugging Face weights:** runs public EXL3 (`mul1`) checkpoints natively across 9 model families with zero offline conversion, alongside native INT4 QAT, FP8, MXFP4, and XeBit tiers. To pick and verify compatible Hugging Face checkpoints before downloading, use [`skills/xe-serve-quant-finder/SKILL.md`](skills/xe-serve-quant-finder/SKILL.md) (`tools/xe_check_hf_quant.py`).
+- **Open weights & flagship `KroQ`:** natively executes **`KroQ`** (*Kronecker-Fisher Quantization*, Apache-2.0, `KRQ1`/`KRZ1` + legacy `XEV4`/`XEZ4` compat; see [`docs/KROQ-GUIDE.md`](docs/KROQ-GUIDE.md)) across all 12 engines, alongside zero-conversion public **EXL3 (`mul1`)**, INT4 QAT, FP8, MXFP4, and XeBit tiers. Inspect compatible Hugging Face repos before downloading via [`skills/xe-serve-quant-finder/SKILL.md`](skills/xe-serve-quant-finder/SKILL.md) (`tools/xe_check_hf_quant.py`).
 - **Every Battlemage card (`10–32 GB` VRAM) and `16 GB` RAM PCs:** streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), supports `9.54 GiB` `LM4` PLE tables, fits `1M` single-card context (`k8v4` / `int4`), and scales across GPUs (`--tp 2`, `--pp auto`, `--ep 2`).
 - **Quality-first serving:** exposes OpenAI Chat, Anthropic Messages (`/v1/messages`), and OpenAI Responses (`/v1/responses`) APIs with lossless speculative decoding (`ndiff = 0`) and real model-card sampling benchmarks (`T > 0`).
 
@@ -26,7 +26,7 @@
 
 | Dimension | Typical GPU / Local Serving Stacks | `xe-serve` |
 |---|---|---|
-| **Weights & Quants** | Proprietary offline bakes, engine-locked repacks, or multi-100 GB prep pipelines | **Standard public Hugging Face weights** — native zero-conversion **EXL3 (`mul1`)**, MXFP4, FP8, INT4 QAT, and BF16 |
+| **Weights & Quants** | Proprietary offline bakes, engine-locked repacks, or multi-100 GB prep pipelines | **Open Apache-2.0 [`KroQ`](docs/KROQ-GUIDE.md) (`KRQ1`/`KRZ1`) + zero-conversion public Hugging Face weights** — **EXL3 (`mul1`)**, MXFP4, FP8, INT4 QAT, and BF16 |
 | **Toolchain & Kernels** | Multi-GB oneAPI / SYCL / PyTorch runtimes, JIT stalls, or unverified register spills | **Pure C++20 + Level-Zero** with a SHA-256-verified **`0 B`-spill AOT pack** (`bmg_g21`, `bmg_g31`, zero-FP64 SPIR-V) |
 | **Speculative Decoding** | Approximate drafting or greedy-only speedups that can drift from the base model | **Bit-exact lossless drafting (`ndiff = 0`, `drafts > 0` verified)** across MTP, DFlash-2, Glimpse, and SoloSpec |
 | **Benchmarks & Quality** | Deterministic `T=0` speed headlines, short-prompt cherries, or unmeasured quant drift | **Real model-card sampling (`T > 0`, `n=3` medians)** across `4K -> 256K+` (never greedy speed headlines), multi-domain **KL vs BF16**, **NIAH recall**, and 200+ CI/sanitizer suites |
@@ -99,20 +99,21 @@ All figures below use real model-card sampling (`T > 0`, thinking on); speculati
 
 ### Quantization, Bandwidth Roofline & Power (`1×` / `2× B70`)
 
-Autoregressive decode (`M = 1..8`) on Intel Arc Battlemage is **memory-bandwidth bound** (`~4 FLOP/byte` vs `~311 FLOP/byte` FP16 XMX ridge). `xe-serve` streams compressed `2–4 bit` payloads across GDDR6 once and unpacks in registers (`0 B` spill) inside memory latency, supporting **6 native formats** (`EXL3 mul1`, `MXFP4`, `INT4 QAT`, `XeBit4`, `FP8`, `BF16`):
+Autoregressive decode (`M = 1..8`) on Intel Arc Battlemage is **memory-bandwidth bound** (`~4 FLOP/byte` vs `~311 FLOP/byte` FP16 XMX ridge). `xe-serve` streams compressed `2–4 bit` payloads across GDDR6 once and unpacks in registers (`0 B` spill) inside memory latency, supporting **7 native formats** (**`KroQ`**, `EXL3 mul1`, `MXFP4`, `INT4 QAT`, `XeBit4`, `FP8`, `BF16`):
 
-- **4-bit EXL3 near physical GDDR6 ceiling:** On `1× B70` (`608 GB/s` pin / `~590 GB/s` STREAM), dense `Muse-30B EXL3 4.00 bpw` reaches **`36.05 tok/s` = `490.5 GB/s` end-to-end (`80.7%` of pin)** with zero speculative decoding (`558–574 GB/s` = `92–94%` kernel MBU), and beats scalar INT4 by **`+1.5 dB` SQNR (`0.41 dB` from Shannon)**.
-- **Fewer GDDR6 bytes save electricity (measured via Linux `xe` `hwmon`):** On the exact same `95B-A7B` model (`NemoChonk-Nano-95B`, `2× B70 --tp 2`, `mtp_k=3`, `T=0.7`), `EXL3 3.12 bpw` runs **`+13.6%` faster** (`132.4` vs `116.6 tok/s`), **`57 W` cooler** (`380.9` vs `437.8 W`), and uses **`23.5%` fewer Joules/token** (`2.93` vs `3.83 J/tok`) than native `MXFP4`. Lossless `DFlash-2` on `Muse-30B` (`2× B70`) doubles speed (`56.4 -> 114.2 tok/s`) and cuts energy **`50%` (`8.26 -> 4.17 J/tok`)** at flat board power (`458 W`).
+- **Flagship `KroQ` (`KRQ1`/`KRZ1`, Apache-2.0):** wired across all 12 engines (`0 B` Xe2 spill; `225.9 GB/s` M=1 & `61.92 TOPS` IMMA on live NVIDIA L4), cutting `LFM3-1.7B` `sealed6` KL **`-13.2%` at `4.0 bpw`** (`23.22` vs `26.75 mnat`) and **`-14.26%` at `3.0 bpw`** (`85.57` vs `99.80 mnat`, 6/6 domains) via 2-sided Kronecker-Fisher + `1/8 bpw` Bresenham + `Zipf-MCKP` + `0x3600` zero-SLM. Guide: **[`docs/KROQ-GUIDE.md`](docs/KROQ-GUIDE.md)**.
+- **4-bit EXL3 near physical GDDR6 ceiling:** On `1× B70` (`608 GB/s` pin / `~590 GB/s` STREAM), dense `Muse-30B EXL3 4.00 bpw` reaches **`36.05 tok/s` = `490.5 GB/s` end-to-end (`80.7%` of pin)** with zero speculative decoding (`558–574 GB/s` = `92–94%` kernel MBU).
+- **Fewer GDDR6 bytes save electricity (measured via Linux `xe` `hwmon`):** On `NemoChonk-Nano-95B` (`2× B70 --tp 2`, `mtp_k=3`, `T=0.7`), `EXL3 3.12 bpw` runs **`+13.6%` faster** (`132.4` vs `116.6 tok/s`), **`57 W` cooler** (`380.9` vs `437.8 W`), and uses **`23.5%` fewer Joules/token** (`2.93` vs `3.83 J/tok`) than native `MXFP4`. Lossless `DFlash-2` on `Muse-30B` (`2× B70`) cuts energy **`50%` (`8.26 -> 4.17 J/tok`)** at flat board power (`458 W`).
 
-Full tables, roofline proofs (`EXL3 mul1` vs custom XOR-trellis / GPTQ-2D ceilings), and reproducible `hwmon` scripts: **[`docs/QUANTIZATION-ROOFLINE.md`](docs/QUANTIZATION-ROOFLINE.md)**.
+Full tables, roofline proofs, and reproducible `hwmon` scripts: **[`docs/QUANTIZATION-ROOFLINE.md`](docs/QUANTIZATION-ROOFLINE.md)** · **[`docs/KROQ-GUIDE.md`](docs/KROQ-GUIDE.md)**.
 
 ---
 
 ## Supported Models
 
-`xe-serve` supports 11 model families: **Qwen4-35B-A3B** (text, vision, `--loop`, `--lora`, EXL3 & XeBit), **Meta Muse Glimmer 1.5** (`30B` INT4 QAT / EXL3, 50L vision, `DFlash-2`, `1M` Q4 KV), **Mistral 5 / NemoChonk** (`Nano 95B` & `Flash 422B` MXFP4 / EXL3, Depth-3 MTP, Pixtral vision), **DeepSeek-V4.1-Flash** (`748B`/`763B` EXL3 / FP8 / MXFP4, DSpark), **GLM-5.3-Flash** (`318B` EXL3, Layer-45 MTP), **Gemma-4** (`E2B`–`31B`), **Qwen3.8 / 3.5** (`27B` & `180B`), **NemotronH / Cascade-3** (`30B-A3B`, XML tools), **LiquidAI LFM3** (`1.7B` BF16 + `DFlash-2`), **Llama-3.1 / 3.3**, and **Inkling-2**.
+`xe-serve` supports **12** model engines (all `KroQ`-capable): **Qwen4-35B-A3B** (text, vision, `--loop`, `--lora`, KroQ / EXL3 / XeBit), **Meta Muse Glimmer 1.5** (`30B` INT4 QAT / KroQ / EXL3, 50L vision, `DFlash-2`, `1M` Q4 KV), **Mistral 5 / NemoChonk** (`Nano 95B` & `Flash 422B` MXFP4 / KroQ / EXL3, Depth-3 MTP, Pixtral vision), **DeepSeek-V4.1-Flash** (`748B`/`763B` KroQ / EXL3 / FP8 / MXFP4, DSpark), **GLM-5.3-Flash** (`318B` KroQ / EXL3, Layer-45 MTP), **Tencent Hy4.1-flash**, **Gemma-4** (`E2B`–`31B`), **Qwen3.8 / 3.5** (`27B` & `180B`), **NemotronH / Cascade-3** (`30B-A3B`, XML tools), **LiquidAI LFM3** (`1.7B` KroQ / BF16 + `DFlash-2`), **Llama-3.1 / 3.3**, and **Inkling-2**.
 
-- Pre-quantized collections: [Qwen4-35B-A3B Tiers + PLE + DFlash-2](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f) · [Qwen3.8, Gemma-4 & Xe2 Models](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f) · [EXL3 Conversion Guide](docs/EXL3-CONVERSION-GUIDE.md).
+- Guides & collections: [KroQ Guide](docs/KROQ-GUIDE.md) · [Qwen4-35B-A3B Tiers + PLE + DFlash-2](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f) · [Qwen3.8, Gemma-4 & Xe2 Models](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f) · [EXL3 Conversion Guide](docs/EXL3-CONVERSION-GUIDE.md).
 - Missing a model? Open a [Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml).
 
 ---
@@ -122,15 +123,16 @@ Full tables, roofline proofs (`EXL3 mul1` vs custom XOR-trellis / GPTQ-2D ceilin
 | If you want to... | Read this |
 |---|---|
 | Orient in the repo, build rules, and engineering invariants | [`AGENTS.md`](AGENTS.md) · [`docs/INDEX.md`](docs/INDEX.md) |
+| Pick a `KroQ` / EXL3 / XeBit tier or convert BF16 → `KroQ` | [`docs/KROQ-GUIDE.md`](docs/KROQ-GUIDE.md) · [`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md) |
 | Pick the right model, quant, and launch flags for an Arc rig | [`skills/xe-serve-rig-advisor/SKILL.md`](skills/xe-serve-rig-advisor/SKILL.md) |
 | Follow card-by-card setup guides (B570 to 2x B70, 16 GB RAM, DeepSeek) | [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) |
 | Run on a Lunar Lake / Panther Lake Linux laptop iGPU (UMA) | [`docs/LAPTOP-IGPU-GUIDE.md`](docs/LAPTOP-IGPU-GUIDE.md) |
 | Look up every CLI flag, environment variable, and HTTP endpoint | [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) |
 | Check full benchmark tables, roofline/power receipts, and quality gates | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/QUANTIZATION-ROOFLINE.md`](docs/QUANTIZATION-ROOFLINE.md) · [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md) |
 | Map `src/` engines, kernels, and subsystem ownership | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
-| Check model-specific playbooks and known tuning recipes | [`skills/xe-serve-model-playbooks/SKILL.md`](skills/xe-serve-model-playbooks/SKILL.md) |
+| Check model-specific playbooks and known tuning recipes | [`docs/models/README.md`](docs/models/README.md) |
 | Verify format, parity, and release contracts | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
-| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
+| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.20.0.md`](docs/AGENT-UPGRADE-v0.20.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
 
 ---
 
@@ -151,6 +153,6 @@ python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3
 
 ## Community & License
 
-- **Docs & Guides:** [Docs & Skills Map](docs/INDEX.md) · [Upgrade Guide (`v0.19.0`)](docs/AGENT-UPGRADE-v0.19.0.md) · [Changelog](CHANGELOG.md)
+- **Docs & Guides:** [Docs & Skills Map](docs/INDEX.md) · [Upgrade Guide (`v0.20.0`)](docs/AGENT-UPGRADE-v0.20.0.md) · [Changelog](CHANGELOG.md)
 - **Community:** [Discord](https://discord.gg/VvJ5urCfva) · [Contributing](CONTRIBUTING.md) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **License:** [Apache-2.0](LICENSE) (preserve [`NOTICE`](NOTICE) and cite via [`CITATION.cff`](CITATION.cff)).

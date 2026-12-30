@@ -627,14 +627,16 @@ inline Meminfo read_meminfo(const fs::path& path) {
     std::ifstream f(path);
     Meminfo mi;
     std::string key, unit;
-    uint64_t kb = 0;
+    uint64_t kb = 0, gpu_pool = 0;
     while (f >> key >> kb) {
         std::getline(f, unit);
         if (key == "MemTotal:") mi.total = kb * 1024ULL;
         else if (key == "MemAvailable:") mi.available = kb * 1024ULL;
         else if (key == "SwapTotal:") mi.swap_total = kb * 1024ULL;
         else if (key == "SwapFree:") mi.swap_free = kb * 1024ULL;
+        else if (key == "GPUReclaim:") gpu_pool = kb * 1024ULL;
     }
+    if (mi.available > 0) mi.available += gpu_pool; // reclaimable, see mem_available_from_meminfo (host_util.hpp)
     return mi;
 }
 
@@ -750,7 +752,9 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         if (!pf || !JsonParser::try_parse_strict(pbuf.str(), pcfg) || pcfg.type != JsonVal::Object) return m;
         if (!pcfg.has("hybrid_layer_pattern") || !pcfg.has("moe")) return m;
         m.model_type = "nemochonk";
-        m.format = hwpolicy::ModelFormat::Mxfp4;
+        m.format = hwpolicy::dir_has_kroq_safetensors_header(dir)
+            ? hwpolicy::ModelFormat::Kroq
+            : hwpolicy::ModelFormat::Mxfp4;
         m.moe = true;
         known = true;
         for (const auto& ent : fs::directory_iterator(dir, ec)) {
@@ -798,7 +802,8 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         inspect_quant_obj(cfg.at("text_config").at("quantization_config"));
     }
     const hwpolicy::Engine eng = hwpolicy::engine_from_model_type(m.model_type);
-    if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
+    if (hwpolicy::is_kroq_quant_metadata(quant, quant_fmt)) m.format = hwpolicy::ModelFormat::Kroq;
+    else if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
     else if (quant == "fp8") m.format = hwpolicy::ModelFormat::Fp8;
     else if (quant == "mxfp4") m.format = hwpolicy::ModelFormat::Mxfp4;
     else if (quant == "nvfp4" || quant_fmt.find("nvfp4") != std::string::npos ||
@@ -808,6 +813,8 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
              (quant == "compressed-tensors" &&
               (quant_fmt.find("int") != std::string::npos || quant_fmt.find("pack-quantized") != std::string::npos))) {
         m.format = hwpolicy::ModelFormat::Int4;
+    } else if (hwpolicy::dir_has_kroq_safetensors_header(dir)) {
+        m.format = hwpolicy::ModelFormat::Kroq;
     } else if (eng == hwpolicy::Engine::Qwen4Moe) {
         m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
     } else if (eng == hwpolicy::Engine::MuseGlimmer && quant.empty() && quant_algo.empty()) {
@@ -823,6 +830,7 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
                              eng == hwpolicy::Engine::GlmFlash || eng == hwpolicy::Engine::NemoChonk);
     m.moe = moe_engine || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
 
+    ec.clear();
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
     }
@@ -831,6 +839,15 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         return v.type == JsonVal::Object && (v.has("mtp") || (v.has("mtp_num_hidden_layers") && v.at("mtp_num_hidden_layers").as_int() > 0));
     };
     m.embedded_mtp = has_mtp(cfg) || (cfg.has("text_config") && has_mtp(cfg.at("text_config")));
+    auto read_max_pos = [](const JsonVal& v) -> int {
+        if (v.type != JsonVal::Object || !v.has("max_position_embeddings")) return 0;
+        const JsonVal& n = v.at("max_position_embeddings");
+        if (n.type == JsonVal::Number && n.num > 0 && n.num <= 2147483647.0 && std::floor(n.num) == n.num)
+            return static_cast<int>(n.num);
+        return 0;
+    };
+    m.max_position_embeddings = read_max_pos(cfg);
+    if (m.max_position_embeddings == 0 && cfg.has("text_config")) m.max_position_embeddings = read_max_pos(cfg.at("text_config"));
     const uint64_t vram_total = gpu.vram_bytes * static_cast<uint64_t>(std::max(0, gpu.count));
     const uint64_t usable = vram_total / 100ULL * 85ULL;   // keep ~15% of VRAM for KV, scratch and activations
     if (m.moe && vram_total > 0 && m.weights_bytes > usable) {

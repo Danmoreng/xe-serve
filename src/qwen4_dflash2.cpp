@@ -3,6 +3,7 @@
 
 #include "qwen4_dflash2.hpp"
 #include "draft_head_blocks.hpp"
+#include "env_num.hpp"
 #include "json_mini.hpp"
 #include "qwen4_dflash_w4.hpp"
 
@@ -163,11 +164,13 @@ struct Qwen4DFlash2Drafter::RankCtx {
     // Bounded LRU cache of recorded batched multi-slot propose command lists (XE_DFLASH_BATCH_PROPOSE=1).
     struct BatchProposeGraphKey {
         uint8_t n_slots = 0;
+        uint8_t stage_bank = 0;
         std::array<uintptr_t, 8> drafters{};
         std::array<uint8_t, 8> ks{};
         std::array<uint8_t, 8> splits{};
         bool operator==(const BatchProposeGraphKey& o) const noexcept {
-            return n_slots == o.n_slots && drafters == o.drafters && ks == o.ks && splits == o.splits;
+            return n_slots == o.n_slots && stage_bank == o.stage_bank &&
+                   drafters == o.drafters && ks == o.ks && splits == o.splits;
         }
     };
     struct BatchProposeGraphKeyHash {
@@ -177,7 +180,7 @@ struct Qwen4DFlash2Drafter::RankCtx {
                 h ^= v;
                 h *= 1099511628211ULL;
             };
-            mix64(k.n_slots);
+            mix64(((uint64_t)k.stage_bank << 8) | k.n_slots);
             for (int i = 0; i < k.n_slots && i < 8; ++i) {
                 mix64((uint64_t)k.drafters[(size_t)i]);
                 mix64(((uint64_t)k.ks[(size_t)i] << 8) | k.splits[(size_t)i]);
@@ -189,7 +192,7 @@ struct Qwen4DFlash2Drafter::RankCtx {
         ze_command_list_handle_t commands = nullptr;
         uint64_t last_use = 0;
     };
-    static constexpr size_t kBatchProposeGraphCacheSize = 64;
+    static constexpr size_t kBatchProposeGraphCacheSize = 128;
     std::unordered_map<BatchProposeGraphKey, BatchProposeCachedGraph, BatchProposeGraphKeyHash> batch_propose_graphs_;
     uint64_t batch_propose_tick_ = 0;
 
@@ -394,7 +397,7 @@ struct Qwen4DFlash2Drafter::RankCtx {
     uint64_t* h_ingest_kv_ptrs_ = nullptr; // pinned [num_layers * 4 * 16]
     size_t ingest_kv_ptrs_bytes_ = 0;
     void* d_batch_row_pos_   = nullptr; // I32  [kQ4DraftMaxRows] per-row RoPE pos for batched propose
-    int*  h_batch_row_pos_   = nullptr; // pinned [kQ4DraftMaxRows]
+    std::array<int*, kBatchStageBanks> h_batch_row_pos_banks_{}; // pinned [kQ4DraftMaxRows] x kBatchStageBanks
 
     int* h_cand_idx_ = nullptr;           // pinned [8, top_k]
     float* h_cand_val_ = nullptr;         // pinned [8, top_k] (XE_DFLASH_TP=1)
@@ -428,7 +431,9 @@ struct Qwen4DFlash2Drafter::RankCtx {
             if (d_ingest_kv_ptrs_)  { l0_.free_device(d_ingest_kv_ptrs_, ingest_kv_ptrs_bytes_); d_ingest_kv_ptrs_ = nullptr; }
             if (h_ingest_kv_ptrs_)  { l0_.free_host(h_ingest_kv_ptrs_); h_ingest_kv_ptrs_ = nullptr; }
             if (d_batch_row_pos_)   { l0_.free_device(d_batch_row_pos_, (size_t)kQ4DraftMaxRows * sizeof(int)); d_batch_row_pos_ = nullptr; }
-            if (h_batch_row_pos_)   { l0_.free_host(h_batch_row_pos_); h_batch_row_pos_ = nullptr; }
+            for (int*& ptr : h_batch_row_pos_banks_) {
+                if (ptr) { l0_.free_host(ptr); ptr = nullptr; }
+            }
         } catch (...) {}
     }
 
@@ -452,7 +457,7 @@ struct Qwen4DFlash2Drafter::RankCtx {
     void enqueue_ingest(int n);
     void enqueue_ingest_batch(const Q4DFlash2IngestSlot* slots, int n_slots, int n_tot);
     void enqueue_ingest_batch_meta(int n_tot);
-    void enqueue_prefill_ingest(int pos0, int n, int r0);
+    void enqueue_prefill_ingest(int pos0, int n, int r0, const int* h_args);
     void enqueue_topk64(int rows, int top_k) {
         if (k_topk64_s1_fast_ && k_topk64_s2_fast_ && d_topk_wit_val_ && d_topk_wit_idx_ && topk_chunks_ <= 128) {
             l0_.launch(k_topk64_s1_fast_, (uint32_t)((topk_chunks_ + 3) / 4), (uint32_t)rows, 1, 64, 1, 1,
@@ -474,7 +479,7 @@ struct Qwen4DFlash2Drafter::RankCtx {
     void enqueue_xedraft_propose(int K, int splits);
     void enqueue_xedraft_v2_propose(int K, int splits);
     void enqueue_propose_batch(const Q4DFlash2BatchSlot* slots, int n_slots, const int* splits_per_slot,
-                               int M_tot, int K_tot);
+                               int M_tot, int K_tot, int stage_bank);
     void enqueue_block_attn(const Q4DFlash2Layer& lw, int B, int splits);
     void enqueue_block_attn_at(const Q4DFlash2Layer& lw, void* d_anchor_ptr, void* d_open_mask_ptr,
                                int r0, int B, int splits, int part_stride = kMaxSplits);
@@ -502,7 +507,15 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4TPGroup& tp_target, const std::str
     : Qwen4DFlash2Drafter(*tp_target.ranks_[0], &tp_target, kernel_dir, draft_dir, target_dir, vocab_map,
                           shared_weights, enable_chain) {}
 
-Qwen4DFlash2Drafter::~Qwen4DFlash2Drafter() = default;
+Qwen4DFlash2Drafter::~Qwen4DFlash2Drafter() {
+    // Destroy recorded batch command lists before releasing the pinned host staging banks they reference.
+    ranks_.clear();
+    try {
+        for (uint16_t*& ptr : h_batch_emb_banks_) {
+            if (ptr) { l0_.free_host(ptr); ptr = nullptr; }
+        }
+    } catch (...) {}
+}
 
 Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_group, const std::string& kernel_dir,
                                          const std::string& draft_dir, const std::string& target_dir,
@@ -617,6 +630,13 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
             ring_cap_ = std::max(ring_cap_, 2 * cfg_.sliding_window);
         }
     }
+    proposal_temp_scale_ = shared_weights ? shared_weights->proposal_temp_scale_
+        : static_cast<float>(env_double("XE_DFLASH_PROPOSAL_TEMP_SCALE", 1.0, 0.25, 2.0, EmptyIs::Error));
+    if (proposal_temp_scale_ != 1.0f) {
+        if (is_xedraft_) df_fail("XE_DFLASH_PROPOSAL_TEMP_SCALE requires DFlash-2");
+        std::fprintf(stderr, "[dflash2-q4] proposal temperature scale=%.6g for top-k sampling\n",
+                     static_cast<double>(proposal_temp_scale_));
+    }
     const bool xedraft_auto_w4 = is_xedraft_v2() && xedraft_cfg_.default_proj == "w4a16";
     use_w4_ = env_switch_default("XE_DFLASH_W4", xedraft_auto_w4);
     head_w4_ = env_switch("XE_DFLASH_HEAD_W4");
@@ -727,6 +747,12 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
         ranks_.back()->load_kernels(kernel_dir);
     }
     adaptive_k_    = env_switch_default("XE_DFLASH_ADAPTIVE_K", max_draft() <= Qwen4AdaptiveK::kMaxK);
+    rate_k_ = shared_weights ? shared_weights->rate_k_ : env_bool("XE_DFLASH_RATE_K");
+    if (rate_k_) {
+        if (!adaptive_k_ || is_xedraft_ || !use_topk16_ || cfg_.selector_top_k != 16)
+            df_fail("XE_DFLASH_RATE_K requires adaptive DFlash-2 with the top-16 selector");
+        std::fprintf(stderr, "[dflash2-q4] sampled rate-based K enabled\n");
+    }
     async_commit_  = env_switch_default("XE_ASYNC_COMMIT", true);
     defer_ctx_     = env_switch_default("XE_DFLASH_DEFER_CTX", true);
     if (adaptive_k_ && max_draft() > Qwen4AdaptiveK::kMaxK) df_fail("XE_DFLASH_ADAPTIVE_K=1 covers block_size <= 16");
@@ -769,9 +795,25 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
             }
         }
     }
+    exl3_prefix_cols_ = shared_weights ? shared_weights->exl3_prefix_cols_
+        : env_int("XE_DFLASH_EXL3_COLS", 0, 0, cfg_.vocab_size);
+    const int prefix_chunks = q4_dflash_exl3_prefix_chunks(exl3_prefix_cols_, cfg_.vocab_size);
+    if (prefix_chunks) {
+        // Unlike q4df_topk16_s1, the fast top-64 pass interleaves chunks
+        // across the entire stride. It cannot consume a strided prefix.
+        if (is_xedraft_ || head_ != Head::TargetExl3 || !use_topk16_ || fused_head_ ||
+            target_.tp_size_ != 1 || target_.ep_size_ != 1 || target_.pp_stage() ||
+            sharded_exl3_head || head_v_ != cfg_.vocab_size ||
+            target_.lm_head_exl3_.exl3_parts.size() != 1 ||
+            target_.lm_head_exl3_.exl3_parts.front().N != head_v_)
+            df_fail("XE_DFLASH_EXL3_COLS needs single-GPU DFlash-2 using the target EXL3 head and top-16");
+        std::fprintf(stderr, "[dflash2-q4] draft EXL3 prefix=%d stride=%d top16_chunks=%d\n",
+                     exl3_prefix_cols_, head_v_, prefix_chunks);
+    }
     for (auto& rk : ranks_) {
         rk->topk_chunks_ = (rk->head_v_ + 2047) / 2048;
-        rk->topk16_chunks_ = (fused_head_ || l2_head_) ? rk->lm_wg_ : (rk->head_v_ + 1023) / 1024;
+        rk->topk16_chunks_ = prefix_chunks ? prefix_chunks
+            : (fused_head_ || l2_head_) ? rk->lm_wg_ : (rk->head_v_ + 1023) / 1024;
     }
 
     if (shared_weights) {
@@ -814,11 +856,14 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     const size_t H = (size_t)cfg_.hidden_size, B = (size_t)draft_rows_;
     h_blk_emb_      = static_cast<uint16_t*>(l0_.alloc_host(B * H * 2, 64));
     if (scratch_rows_ > draft_rows_ || (!shared_weights && batch_propose_ && tp_size() == 1)) {
-        h_batch_emb_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)scratch_rows_ * H * 2, 64));
+        for (int b = 0; b < kBatchStageBanks; ++b) {
+            h_batch_emb_banks_[(size_t)b] = static_cast<uint16_t*>(l0_.alloc_host((size_t)scratch_rows_ * H * 2, 64));
+        }
     }
     h_anchor_       = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
-    h_ingest_args_  = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
-    h_ingest_args2_ = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
+    h_ingest_args_      = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
+    h_ingest_args2_     = static_cast<int*>(l0_.alloc_host(2 * sizeof(int), 64));
+    h_ingest_args_ring_ = static_cast<int*>(l0_.alloc_host((size_t)kPrefillIngestArgRingSlots * 2 * sizeof(int), 64));
     if (is_xedraft_) {
         h_open_mask_ = static_cast<uint32_t*>(l0_.alloc_host(sizeof(uint32_t), 64));
         *h_open_mask_ = 1u;
@@ -2216,7 +2261,9 @@ void Qwen4DFlash2Drafter::RankCtx::alloc_scratch() {
     }
     if (d_.batch_propose_ && d_.tp_size() == 1 && rank_ == 0 && k_qkv_rope_pos_ != nullptr) {
         d_batch_row_pos_ = l0_.alloc_device((size_t)kQ4DraftMaxRows * sizeof(int), 64);
-        h_batch_row_pos_ = static_cast<int*>(l0_.alloc_host((size_t)kQ4DraftMaxRows * sizeof(int), 64));
+        for (int b = 0; b < kBatchStageBanks; ++b) {
+            h_batch_row_pos_banks_[(size_t)b] = static_cast<int*>(l0_.alloc_host((size_t)kQ4DraftMaxRows * sizeof(int), 64));
+        }
     }
 }
 
@@ -2344,6 +2391,9 @@ void Qwen4DFlash2Drafter::restore_kv_snapshot(const std::vector<std::vector<uint
 }
 
 void Qwen4DFlash2Drafter::reset_state() {
+    // Pinned batch staging banks (h_batch_emb_banks_ / h_batch_row_pos_banks_) are live for the
+    // replay queue until sync_replay_queue(); reset_state() is only invoked between rounds once no
+    // async batched proposes are in flight, and each bank is overwritten before its next submit.
     const size_t kv_bytes = kv_ring_bytes();
     for (auto& rk : ranks_) {
         rk->l0_.drain_deferred();
@@ -2543,13 +2593,13 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest(int n) {
     }
 }
 
-void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r0) {
+void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r0, const int* h_args) {
     const int H = d_.cfg_.hidden_size;
     const int Hkv = d_.tp_plan_.num_kv_heads_local;
     const int fc_k = d_.n_taps_ * H;
     const int kv_n = 2 * Hkv * 128;
     if (d_.use_ingest_i8_) {
-        l0_.h2d(d_ingest_args_, d_.h_ingest_args_, 2 * sizeof(int));
+        l0_.h2d(d_ingest_args_, h_args, 2 * sizeof(int));
         l0_.launch(k_taps_actq8_dev_, (uint32_t)n, 1, 1, 256, 1, 1,
                    target_.dflash_taps_, d_xi8_, d_xsx_, d_ingest_args_, H, d_.n_taps_, target_.max_batch_);
         auto launch_pre_i8 = [&](const Q4Linear& w, void* out_buf, int N_out, int K_in) {
@@ -2574,7 +2624,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r
         target_.imm_dirty_ = true;
         return;
     }
-    if (d_.kv_i8_) l0_.h2d(d_ingest_args_, d_.h_ingest_args_, 2 * sizeof(int));
+    if (d_.kv_i8_) l0_.h2d(d_ingest_args_, h_args, 2 * sizeof(int));
     l0_.launch(k_taps_gather_, (uint32_t)((fc_k / 8 + 63) / 64), (uint32_t)n, 1, 64, 1, 1,
                target_.dflash_taps_, d_ctx_in_, H, d_.n_taps_, target_.max_batch_, r0);
     if (d_.use_w4_) launch_w4(d_ctx_in_, fc_w4_, d_fc_out_, n, H, fc_k);
@@ -2588,7 +2638,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r
         else target_.launch_bf16_linear(d_ctx_norm_, static_cast<uint16_t*>(lw.qkv_proj) + kv_row0, d_ctx_kv_,
                                         n, kv_n, H);
         if (d_.kv_i8_) {
-            enqueue_ctx_kv_store(lw, n, d_ingest_args_); // ingest_context() filled h_ingest_args_ = {pos0, r0}
+            enqueue_ctx_kv_store(lw, n, d_ingest_args_); // ingest_context() filled the ring slot = {pos0, r0}
             continue;
         }
         l0_.launch(k_ctx_kv_, (uint32_t)Hkv, (uint32_t)n, 1, 64, 1, 1,
@@ -2614,26 +2664,36 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
         if (uses_args) {
             for (auto& rk : ranks_) rk->l0_.wait_submission(rk->ingest_seq_);
         }
-        for (int off = 0; off < n; off += step) {
+        // Device scratch buffers are reused strictly in-order on the immediate list; only the pinned
+        // {pos0, r0} host args need a ring wrap sync (plus one final sync so the next call reuses slot 0).
+        constexpr core::PinnedArgRing ring{kPrefillIngestArgRingSlots};
+        for (int off = 0, chunk_idx = 0; off < n; off += step, ++chunk_idx) {
             const int chunk = std::min(step, n - off);
+            int* h_slot = nullptr;
             if (uses_args) {
-                h_ingest_args_[0] = pos0 + off;
-                h_ingest_args_[1] = r0 + off;
+                if (ring.sync_before(chunk_idx)) {
+                    for (auto& rk : ranks_) {
+                        rk->l0_.sync();
+                        rk->target_.imm_dirty_ = false;
+                    }
+                }
+                h_slot = h_ingest_args_ring_ + ring.slot_of(chunk_idx) * 2;
+                h_slot[0] = pos0 + off;
+                h_slot[1] = r0 + off;
             }
             for (auto& rk : ranks_) {
                 if (slice_i8_fallback) {
-                    rk->enqueue_ingest_slice(chunk, rk->d_ingest_args_, h_ingest_args_);
+                    rk->enqueue_ingest_slice(chunk, rk->d_ingest_args_, h_slot);
                     rk->target_.imm_dirty_ = true;
                 } else {
-                    rk->enqueue_prefill_ingest(pos0 + off, chunk, r0 + off);
+                    rk->enqueue_prefill_ingest(pos0 + off, chunk, r0 + off, h_slot);
                 }
             }
-            if (uses_args || off + chunk < n) {
-                // Sync before refilling pinned h_ingest_args_ or reusing chunked scratch buffers.
-                for (auto& rk : ranks_) {
-                    rk->l0_.sync();
-                    rk->target_.imm_dirty_ = false;
-                }
+        }
+        if (uses_args) {
+            for (auto& rk : ranks_) {
+                rk->l0_.sync();
+                rk->target_.imm_dirty_ = false;
             }
         }
         return;
@@ -2654,7 +2714,7 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
                 rk->enqueue_ingest(n);
                 rk->l0_.end_record(g);
             }
-            if (rk->target_.imm_dirty_) { rk->l0_.sync(); rk->target_.imm_dirty_ = false; }
+            rk->l0_.sync_before_recorded_replay(rk->target_.imm_dirty_);
         }
         for (auto& rk : ranks_) rk->l0_.submit_recorded(rk->graph_ingest_[n]);
         for (auto& rk : ranks_) {
@@ -2746,7 +2806,7 @@ void Qwen4DFlash2Drafter::ingest_context_batch(const Q4DFlash2IngestSlot* slots,
                     throw;
                 }
             }
-            if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
+            rk.l0_.sync_before_recorded_replay(rk.target_.imm_dirty_);
             rk.l0_.submit_recorded(g);
             if (defer && async_commit_) {
                 const uint64_t seq = rk.l0_.defer_last_submission();
@@ -2799,7 +2859,7 @@ void Qwen4DFlash2Drafter::ingest_context_batch(const Q4DFlash2IngestSlot* slots,
             it = rk.batch_ingest_graphs_.emplace(gkey, RankCtx::BatchProposeCachedGraph{cl, 0}).first;
         }
         it->second.last_use = ++rk.batch_ingest_tick_;
-        if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
+        rk.l0_.sync_before_recorded_replay(rk.target_.imm_dirty_);
         rk.l0_.submit_recorded(it->second.commands);
         if (defer && async_commit_) {
             const uint64_t seq = rk.l0_.defer_last_submission();
@@ -2840,7 +2900,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits(void* h_rows, int K) {
         l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
                    d_logits_bf16_, d_logits_, tot);
     } else if (d_.head_ == Head::TargetExl3) {
-        target_.launch_exl3_lm_head_logits(h_rows, d_logits_, K);
+        target_.launch_exl3_lm_head_logits(h_rows, d_logits_, K, d_.exl3_prefix_cols_, /*pack_prefix=*/false);
     } else if (d_.head_ == Head::TargetInt8 || d_.head_ == Head::CompactInt8) {
         const bool compact = (d_.head_ == Head::CompactInt8);
         l0_.launch(k_lmh_actq8_, (uint32_t)K, 1, 1, 256, 1, 1, h_rows, d_lm_xi8_, d_lm_sx_, H);
@@ -3615,7 +3675,9 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits_batch(void* h_rows, cons
 }
 
 void Qwen4DFlash2Drafter::RankCtx::enqueue_propose_batch(const Q4DFlash2BatchSlot* slots, int n_slots,
-                                                        const int* splits_per_slot, int M_tot, int K_tot) {
+                                                        const int* splits_per_slot, int M_tot, int K_tot,
+                                                        int stage_bank) {
+    const int bank = (stage_bank >= 0 && stage_bank < kBatchStageBanks) ? stage_bank : 0;
     const Q4DFlash2Config& cfg = d_.cfg_;
     const int H = cfg.hidden_size;
     const int I = d_.tp_plan_.intermediate_local;
@@ -3656,12 +3718,12 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_propose_batch(const Q4DFlash2BatchSlo
         return static_cast<void*>(static_cast<int*>(base) + elems);
     };
 
-    // Always order behind earlier replay-queue work (deferred commit/ingest).
+    // Always order behind earlier replay-queue work (deferred commit/ingest or an earlier propose chunk).
     l0_.barrier();
     // Pinned sources: H2D packed embeddings into leader's d_h_ and each slot's anchor into its d_anchor_.
-    l0_.h2d(d_h_, d_.h_batch_emb_, (size_t)M_tot * (size_t)H * 2);
-    if (d_batch_row_pos_ != nullptr && h_batch_row_pos_ != nullptr) {
-        l0_.h2d(d_batch_row_pos_, h_batch_row_pos_, (size_t)M_tot * sizeof(int));
+    l0_.h2d(d_h_, d_.h_batch_emb_banks_[(size_t)bank], (size_t)M_tot * (size_t)H * 2);
+    if (d_batch_row_pos_ != nullptr && h_batch_row_pos_banks_[(size_t)bank] != nullptr) {
+        l0_.h2d(d_batch_row_pos_, h_batch_row_pos_banks_[(size_t)bank], (size_t)M_tot * sizeof(int));
     }
     for (int i = 0; i < n_slots; ++i) {
         const RankCtx* rk_s = slots[i].drafter->ranks_[0].get();
@@ -3972,7 +4034,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_propose_batch(const Q4DFlash2BatchSlo
 bool Qwen4DFlash2Drafter::can_batch_propose(const Q4DFlash2BatchSlot* slots, int n_slots) const {
     if (l2_head_) return false; // per-slot dynamic rings require serial propose while the opt-in shortlist head is active
     if (is_xedraft_ && (!is_xedraft_v2() || !(use_fast_proj_ || use_w4_) || xe_passes_ != 1)) return false;
-    if (!batch_propose_ || tp_size() != 1 || h_batch_emb_ == nullptr) return false;
+    if (!batch_propose_ || tp_size() != 1 || h_batch_emb_banks_[0] == nullptr) return false;
     if (slots == nullptr || n_slots < 2 || n_slots > 8) return false;
     int m_tot = 0;
     for (int i = 0; i < n_slots; ++i) {
@@ -3982,7 +4044,8 @@ bool Qwen4DFlash2Drafter::can_batch_propose(const Q4DFlash2BatchSlot* slots, int
         for (int j = 0; j < i; ++j) {
             if (slots[j].drafter == s) return false;
         }
-        if (s->head_ != head_ || s->head_v_ != head_v_ || s->static_n_ != static_n_ || s->ring_n_ != ring_n_) return false;
+        if (s->head_ != head_ || s->head_v_ != head_v_ || s->static_n_ != static_n_ || s->ring_n_ != ring_n_ ||
+            s->exl3_prefix_cols_ != exl3_prefix_cols_) return false;
         if (s->use_i8_ != use_i8_ || s->use_w4_ != use_w4_ || s->use_fast_proj_ != use_fast_proj_ ||
             s->host_sel_ != host_sel_ || s->head_w4_ != head_w4_ || s->fused_head_ != fused_head_ ||
             s->head_inplace_ != head_inplace_ || s->kv_i8_ != kv_i8_ || s->b16_ != b16_ ||
@@ -3995,10 +4058,14 @@ bool Qwen4DFlash2Drafter::can_batch_propose(const Q4DFlash2BatchSlot* slots, int
     return q4_dflash_batch_chunk_eligible(n_slots, m_tot, tp_size(), scratch_rows_, batch_propose_);
 }
 
-bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots) {
+bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots, int stage_bank) {
     if (!can_batch_propose(slots, n_slots)) {
         df_fail("propose_batch_slots called with ineligible batch");
     }
+    if (stage_bank < 0 || stage_bank >= kBatchStageBanks || h_batch_emb_banks_[(size_t)stage_bank] == nullptr) {
+        df_fail("propose_batch_slots invalid stage_bank");
+    }
+    uint16_t* const batch_emb = h_batch_emb_banks_[(size_t)stage_bank];
     const int H = cfg_.hidden_size;
     const uint16_t* emb_tbl = target_.h_embed_tokens_.data();
     const uint16_t* mask_row = emb_tbl + (size_t)cfg_.mask_token_id * (size_t)H;
@@ -4006,8 +4073,10 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
     int M_tot = 0, K_tot = 0;
     std::array<int, 8> splits_per_slot{};
     RankCtx& rk = *ranks_[0];
+    int* const batch_row_pos = rk.h_batch_row_pos_banks_[(size_t)stage_bank];
     RankCtx::BatchProposeGraphKey gkey{};
     gkey.n_slots = static_cast<uint8_t>(n_slots);
+    gkey.stage_bank = static_cast<uint8_t>(stage_bank);
 
     for (int i = 0; i < n_slots; ++i) {
         const auto& sl = slots[i];
@@ -4018,8 +4087,8 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
 
         df->h_anchor_[0] = sl.anchor_pos;
         df->h_anchor_[1] = sl.anchor_tok;
-        if (rk.h_batch_row_pos_ != nullptr) {
-            for (int d = 0; d <= sl.k; ++d) rk.h_batch_row_pos_[M_tot + d] = sl.anchor_pos + d;
+        if (batch_row_pos != nullptr) {
+            for (int d = 0; d <= sl.k; ++d) batch_row_pos[M_tot + d] = sl.anchor_pos + d;
         }
         df->observe_tokens(&sl.anchor_tok, 1);
         const int max_keys = std::min(sl.anchor_pos, is_xedraft_ ? cfg_.sliding_window : (cfg_.sliding_window - 1)) + 1 + sl.k;
@@ -4039,7 +4108,7 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
                                                              df->xe_hint_gate_.data(), df->xe_hint_len_embed_.data(),
                                                              df->xe_mask_embed_.data(), H, cfg_.vocab_size,
                                                              df->xedraft_cfg_.hint_max_len,
-                                                             h_batch_emb_ + (size_t)M_tot * (size_t)H,
+                                                             batch_emb + (size_t)M_tot * (size_t)H,
                                                              df->xe_slot_pos_embed_.data(), mask_pos);
             *df->h_open_mask_ = df->xe_bidir_attn_ ? ((1u << (1 + sl.k)) - 1u) : om;
             df->xe_last_anchor_tok_ = sl.anchor_tok;
@@ -4047,12 +4116,12 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
             df->xe_last_K_ = sl.k;
             df->xe_last_splits_ = sp;
         } else {
-            std::memcpy(h_batch_emb_ + (size_t)M_tot * (size_t)H, emb_tbl + (size_t)sl.anchor_tok * (size_t)H, (size_t)H * 2);
+            std::memcpy(batch_emb + (size_t)M_tot * (size_t)H, emb_tbl + (size_t)sl.anchor_tok * (size_t)H, (size_t)H * 2);
             for (int d = 0; d < sl.k; ++d) {
                 const int rtok = (sl.row_tokens != nullptr && sl.row_tokens[d] >= 0) ? sl.row_tokens[d] : -1;
                 if (rtok >= cfg_.vocab_size) df_fail("propose_batch_slots row token out of vocab range");
                 const uint16_t* src = (rtok >= 0) ? (emb_tbl + (size_t)rtok * (size_t)H) : mask_row;
-                std::memcpy(h_batch_emb_ + (size_t)(M_tot + 1 + d) * (size_t)H, src, (size_t)H * 2);
+                std::memcpy(batch_emb + (size_t)(M_tot + 1 + d) * (size_t)H, src, (size_t)H * 2);
             }
         }
         df->verify_cost_->note_submit();
@@ -4080,7 +4149,7 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
             }
             ze_command_list_handle_t cl = rk.l0_.begin_record();
             try {
-                rk.enqueue_propose_batch(slots, n_slots, splits_per_slot.data(), M_tot, K_tot);
+                rk.enqueue_propose_batch(slots, n_slots, splits_per_slot.data(), M_tot, K_tot, stage_bank);
                 rk.l0_.end_record(cl);
             } catch (...) {
                 rk.l0_.abort_record();
@@ -4089,7 +4158,7 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
             }
             it = rk.batch_propose_graphs_.emplace(gkey, RankCtx::BatchProposeCachedGraph{cl, 0}).first;
         }
-        if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
+        rk.l0_.sync_before_recorded_replay(rk.target_.imm_dirty_);
         it->second.last_use = ++rk.batch_propose_tick_;
         rk.l0_.submit_recorded(it->second.commands);
         if (is_xedraft_ && ar32_w_) {
@@ -4103,7 +4172,7 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
     rk.l0_.drain_deferred();
     const auto t0 = std::chrono::steady_clock::now();
     l0_.ts_begin();
-    rk.enqueue_propose_batch(slots, n_slots, splits_per_slot.data(), M_tot, K_tot);
+    rk.enqueue_propose_batch(slots, n_slots, splits_per_slot.data(), M_tot, K_tot, stage_bank);
     l0_.sync();
     target_.imm_dirty_ = false;
     ts_report(l0_, "propose_batch M", M_tot, t0);
@@ -4122,7 +4191,7 @@ bool Qwen4DFlash2Drafter::run_propose_gpu(int K, int splits) {
                 rk->l0_.end_record(g);
             }
             // ingest_context leaves work on the immediate list; the replay queue does not order behind it.
-            if (rk->target_.imm_dirty_) { rk->l0_.sync(); rk->target_.imm_dirty_ = false; }
+            rk->l0_.sync_before_recorded_replay(rk->target_.imm_dirty_);
         }
         for (auto& rk : ranks_) rk->l0_.submit_recorded(rk->graph_propose_[K][splits]);
         return true;
@@ -4249,9 +4318,12 @@ void Qwen4DFlash2Drafter::note_propose_finish(int K, const SamplingParams& sp) {
 
 void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                                          int* draft_out, int* q_ids_out, float* q_probs_out,
-                                         float* conf_out, bool record_finish) {
+                                         float* conf_out, bool record_finish,
+                                         Qwen4AdaptiveK* early_stop_policy, int* chosen_k_out) {
     const int top_k = cfg_.selector_top_k;
     const RankCtx& root = *ranks_[0];
+    float local_conf[kQ4DraftMaxRows]{};
+    float* eff_conf = conf_out ? conf_out : (early_stop_policy ? local_conf : nullptr);
 
     if (is_xedraft_) {
         float local_probs[64];
@@ -4260,6 +4332,10 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         int local_ids[64];
         if (ar32_w_ && root.h_sel_hproj_) {
             // XeDraft-V1 (AR32) sequential causal micro-decoder + live per-step 16K O(1) hash suffix-copy matcher.
+            if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+            const bool use_early = (early_stop_policy != nullptr && chosen_k_out != nullptr);
+            Qwen4AdaptiveK::Stepper stepper{};
+            if (use_early) stepper = early_stop_policy->begin_choose(K, *verify_cost_);
             const int proj_dim = 3 * ar32_w_->ar_dim;
             const int min_copy_len = std::max(3, xe_min_hint_match_);
             if (!ar32_warmed_) {
@@ -4271,6 +4347,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
             int32_t pending[17];
             pending[0] = xe_last_anchor_tok_;
             for (int step = 0; step < K; ++step) {
+                if (use_early && stepper.done_before_step(step)) break;
                 const int* raw_ids = root.h_cand_idx_ + (size_t)step * (size_t)top_k;
                 const float* raw_row = root.h_cand_val_ + (size_t)step * (size_t)top_k;
                 std::memcpy(local_ids, raw_ids, (size_t)top_k * sizeof(int));
@@ -4280,16 +4357,19 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                     *ar32_w_, ar32_ws_, step, pending[step],
                     root.h_sel_hproj_ + (size_t)step * (size_t)proj_dim,
                     local_ids, raw_row, top_k, copy_tok, copy_len, xe_copy_inject_min_len_, sel_scores);
-                if (conf_out) {
+                float c_step = 0.0f;
+                if (eff_conf) {
                     const float scale_mean = 0.5f * (ar_out.alpha + ar_out.beta);
                     if (scale_mean > 1.01f) {
                         const float inv_s = 1.0f / scale_mean;
                         for (int c = 0; c < top_k; ++c) cal_scores[c] = sel_scores[c] * inv_s;
-                        conf_out[step] = top_prob_t1(cal_scores, top_k);
+                        c_step = top_prob_t1(cal_scores, top_k);
                     } else {
-                        conf_out[step] = top_prob_t1(sel_scores, top_k);
+                        c_step = top_prob_t1(sel_scores, top_k);
                     }
+                    eff_conf[step] = c_step;
                 }
+                if (use_early && stepper.stop_after_conf(step, c_step)) break;
                 float* p_dst = q_probs_out ? (q_probs_out + (size_t)step * (size_t)top_k) : local_probs;
                 int chosen = 0;
                 if (xe_sample_filter_) {
@@ -4307,7 +4387,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                 pending[1 + step] = draft_out[step];
                 if (q_ids_out) std::memcpy(q_ids_out + (size_t)step * (size_t)top_k, local_ids, (size_t)top_k * sizeof(int));
             }
-            if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+            if (use_early) *chosen_k_out = early_stop_policy->finish_choose(stepper);
             return;
         }
         const bool use_sel = xe_use_selector_ && h_sel_pred_cb_ && h_sel_succ_cb_ && root.h_sel_hproj_;
@@ -4376,11 +4456,11 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                     }
                 }
             }
-            if (conf_out) {
+            if (eff_conf) {
                 if (xe_use_conf_temp_) {
                     const float inv_t = 1.0f / xe_conf_temp_[(size_t)(1 + step)];
                     for (int c = 0; c < top_k; ++c) cal_scores[c] = row[c] * inv_t;
-                    conf_out[step] = top_prob_t1(cal_scores, top_k);
+                    eff_conf[step] = top_prob_t1(cal_scores, top_k);
                 } else {
                     // Undo Leviathan proposal sharpening (alpha_u, beta_e > 1) when reporting conf_out to adaptive_k_,
                     // so adaptive-K stopping sees calibrated T=1.0 probabilities instead of over-confident 2.3x logits.
@@ -4388,9 +4468,9 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                     if (scale_mean > 1.01f) {
                         const float inv_s = 1.0f / scale_mean;
                         for (int c = 0; c < top_k; ++c) cal_scores[c] = row[c] * inv_s;
-                        conf_out[step] = top_prob_t1(cal_scores, top_k);
+                        eff_conf[step] = top_prob_t1(cal_scores, top_k);
                     } else {
-                        conf_out[step] = top_prob_t1(row, top_k);
+                        eff_conf[step] = top_prob_t1(row, top_k);
                     }
                 }
             }
@@ -4439,6 +4519,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
 
         for (int step = 1; step < K; ++step) sample_step(step);
         if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+        if (early_stop_policy && chosen_k_out) *chosen_k_out = early_stop_policy->choose(eff_conf, K, *verify_cost_);
         return;
     }
 
@@ -4463,6 +4544,9 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
     const float* cand_vals = sharded ? merged_val : root.h_cand_val_;
 
     // Greedy (T=0) or sampled chain over the selector's edge scores; q = the distribution each draft was drawn from.
+    // Keep the target filters, the adaptive policy's pre-draw confidence and
+    // greedy selection unchanged. Export the exact q used for each draw.
+    const float proposal_temp = sp.uses_gpu_topk() ? sp.temperature * proposal_temp_scale_ : sp.temperature;
     int prev_idx = 0;
     float local_probs[64];
     float host_scores[64];
@@ -4478,9 +4562,9 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         }
         // Taken before this step's draw: an adaptive-K rule may use it to decide whether this draft is verified
         // (the drawn candidate's own q may not; see qwen4_adaptive_k.hpp).
-        if (conf_out) conf_out[step] = top_prob_t1(row, top_k);
+        if (eff_conf) eff_conf[step] = top_prob_t1(row, top_k);
         float* p_dst = q_probs_out ? (q_probs_out + (size_t)step * top_k) : local_probs;
-        const int chosen = sampler.sample_small_logits(row, top_k, sp.temperature, p_dst);
+        const int chosen = sampler.sample_small_logits(row, top_k, proposal_temp, p_dst);
         if (step == 0) {
             tree_d0_r2_ = -1;
             tree_d1_cond_ = -1;
@@ -4517,6 +4601,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         if (q_ids_out) std::memcpy(q_ids_out + (size_t)step * top_k, ids, (size_t)top_k * sizeof(int));
         prev_idx = chosen;
     }
+    if (early_stop_policy && chosen_k_out) *chosen_k_out = early_stop_policy->choose(eff_conf, K, *verify_cost_);
 }
 
 void Qwen4DFlash2Drafter::stage_chain_kv(int blk1_pos, int blk1_k) {
@@ -4546,11 +4631,12 @@ void Qwen4DFlash2Drafter::stage_chain_kv(int blk1_pos, int blk1_k) {
 
 void Qwen4DFlash2Drafter::propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp,
                                   Sampler& sampler, int* draft_out, int* q_ids_out, float* q_probs_out,
-                                  float* conf_out) {
+                                  float* conf_out, Qwen4AdaptiveK* early_stop_policy, int* chosen_k_out) {
     if (propose_submit(anchor_tok, anchor_pos, K)) {
         sync_propose();
     }
-    propose_finish(K, sp, sampler, draft_out, q_ids_out, q_probs_out, conf_out);
+    propose_finish(K, sp, sampler, draft_out, q_ids_out, q_probs_out, conf_out, true,
+                   early_stop_policy, chosen_k_out);
 }
 
 void Qwen4DFlash2Drafter::propose_chained(int blk1_pos, int blk1_k, int anchor_tok, int K2,

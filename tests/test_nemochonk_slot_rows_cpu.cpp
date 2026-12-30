@@ -35,6 +35,51 @@ static int g_fail = 0;
 static_assert(kNemoChonkRowChunk == 4, "row-invariant GEMV / MoE decode kernels cover M <= 4");
 static_assert(kNemoChonkSlotRowsMax == 16, "forward scratch and pinned top-K readback hold kMaxVerify = 16 rows");
 
+static void test_mtp_append() {
+    constexpr int cap = 64;
+    // Both the pending row and its draft can be the first write past the end.
+    for (int first_count : {cap - 1, cap}) {
+        for (int accepted : {1, 2}) {
+            std::array<int, cap> hidden{};
+            int start = 100, count = first_count;
+            const int pos = start + count;
+            for (int i = 0; i < count; ++i) hidden[i] = start + i;
+            for (int j = 0; j < 2; ++j) {
+                const auto plan = nc_mtp_append(start, count, pos + j, pos, pos, cap);
+                CHECK(plan.row < cap && plan.start + plan.row == pos + j);
+                CHECK(plan.copy * 2 <= count);
+                if (plan.copy) std::copy_n(hidden.begin() + count - plan.copy, plan.copy, hidden.begin());
+                hidden[plan.row] = pos + j;
+                start = plan.start;
+                count = plan.row + 1;
+            }
+            count = std::clamp(pos + accepted - start, 0, count);
+            CHECK(count > 0 && start <= pos && start + count == pos + accepted);
+            for (int i = 0; i < count; ++i) CHECK(hidden[i] == start + i);
+        }
+    }
+    for (int gap = 0; gap <= 128; ++gap) {
+        auto plan = nc_mtp_append(100, cap, 164, 164 - gap, -1, cap);
+        const int expected = gap <= cap / 2 ? gap : 0;
+        CHECK(plan.start == 164 - expected && plan.row == expected && plan.copy == expected);
+    }
+    auto rollback = nc_mtp_append(100, cap, 164, 90, 163, cap);
+    CHECK(rollback.start == 163 && rollback.row == 1 && rollback.copy == 1);
+    auto reset = nc_mtp_append(100, cap, 251, 250, -1, cap);
+    CHECK(reset.start == 251 && reset.row == 0 && reset.copy == 0);
+}
+
+static void test_mtp_fp8_projection() {
+    // The short and M16 paths and their recursive fallback share this decision.
+    for (int k : {512, 768, 1024, 4096, 5120}) {
+        CHECK(nc_fp8_narrow(512, k) == (k % 512 == 0));
+        for (int n : {512, 1024, 1280, 4608, 8704}) {
+            CHECK(nc_fp8_narrow(512, k, n) == nc_fp8_narrow(n, k));
+            CHECK(nc_fp8_narrow(512, k, n) == (n <= 1024 && k % 512 == 0));
+        }
+    }
+}
+
 static void test_forward_replay_key() {
     // All single-request states must be distinct, especially 0, 8 and 16.
     for (int rows = 1; rows <= 16; ++rows) {
@@ -384,6 +429,13 @@ static void test_draft_policy() {
     right.capture(batch, 2, 1, read);
     CHECK(right.full[0].empty() && right.full[1] == std::vector<float>{3.f});
     CHECK((reads == std::vector<int>{2, 3, 3}));
+    // Inside a tool call the grammar masks the rows later: certified rows keep their full logits too.
+    right.keep_full = true;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0] == std::vector<float>{2.f} && right.full[1] == std::vector<float>{3.f});
+    right.keep_full = false;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0].empty());
 
     // T=2 admits -8.5 below the GPU gather margin of 8, even with Min-P .005.
     batch[0].count = 1;
@@ -451,6 +503,15 @@ static void test_config_gate() {
     CHECK(nc_slots_residency_error(4, true, true).empty());       // EXL3 streams experts by design (#225)
     CHECK(nc_slots_residency_error(4, false, false).empty());
     CHECK(!nc_slots_residency_error(4, false, true).empty());
+
+    // EXL3 without the tier: one slot by default, several only on request, never without the kernels or when forced off.
+    CHECK(nc_exl3_can_reside(true, 1, false, false));
+    CHECK(!nc_exl3_can_reside(true, 4, false, false));
+    CHECK(nc_exl3_can_reside(true, 4, true, false));
+    for (int slots : {1, 4}) {
+        CHECK(!nc_exl3_can_reside(true, slots, true, true));
+        CHECK(!nc_exl3_can_reside(false, slots, true, false));
+    }
 }
 
 // Two ranks with the same slot layout; each maps tokens from its own pool. A slot that is not the requester can be
@@ -1024,6 +1085,8 @@ static void test_tp_collective_dtype() {
 }
 
 int main() {
+    test_mtp_append();
+    test_mtp_fp8_projection();
     test_forward_replay_key();
     test_verify_chains();
     test_verify_gather();
