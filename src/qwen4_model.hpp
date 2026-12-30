@@ -400,8 +400,9 @@ public:
     int vocab_start_ = 0;
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
-    // QSA KV storage, per side (--kv-quant). Symmetric layouts keep K and V in one format; the one asymmetric layout
-    // is K = INT8 / V = Manifold4b (--kv-quant k8v4, the *_ki8_vmf4 kernels).
+    // QSA KV storage, per side (--kv-quant). Symmetric layouts keep K and V in one format; supported asymmetric
+    // layouts are K = INT8 / V = Manifold4b (--kv-quant k8v4, *_ki8_vmf4) and K = Manifold4b / V = S4D-2b++
+    // (--kv-quant manifold_4b_s4d2b, *_m4_s4d2 routed through the full ManifoldKV kernel family).
     Q4KvLayout kv_layout_{};
     // GDN recurrent S_state storage dtype (XE_GDN_SSTATE, VER-014 canary): FP32 default, opt-in BF16.
     GdnStateDtype gdn_state_dtype_ = GdnStateDtype::F32;
@@ -413,10 +414,10 @@ public:
     Q4KvRow v_row() const { return q4_kv_row(kv_layout_.v_quant, cfg_.head_dim); }
     // Scale bytes of one K or V row: equal on both sides for every supported layout (static_assert in qwen4_kv_layout.hpp).
     size_t kv_scale_row() const { return k_row().scale; }
-    bool kv_asym() const { return kv_layout_.asymmetric(); }
+    bool kv_asym() const { return kv_layout_ == kQ4KvLayoutKInt8VM4b; }
     bool kv_sym(Q4KvQuant quant) const { return kv_layout_ == Q4KvLayout::symmetric(quant); }
     bool kv_scaled() const { return kv_scale_row() != 0; }
-    bool kv_is_manifold() const { return !kv_asym() && q4_kv_is_manifold(kv_layout_.k_quant); }  // symmetric ManifoldKV
+    bool kv_is_manifold() const { return q4_kv_layout_is_manifold(kv_layout_); }  // symmetric + manifold_4b_s4d2b
     size_t kv_sink_bytes(bool side_has_sink, int kv_heads) const {
         return side_has_sink ? 4ULL * (size_t)kv_heads * (size_t)cfg_.head_dim * sizeof(uint16_t) : 0;
     }
@@ -470,11 +471,12 @@ public:
     ze_kernel_handle_t k_qkv_gate_mrope_i4_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_i4_ = nullptr, k_qsa_sparse_s1_i4_ = nullptr, k_qsa_xmx_pre_v2_i4_ = nullptr, k_qsa_sparse_verify_xmx_s1_i4_ = nullptr;
 
-    // ManifoldKV cache (qwen4_kv_manifold.cl), loaded only for --kv-quant manifold_{2,3,4,5}b.
+    // ManifoldKV cache (qwen4_kv_manifold.cl), loaded for --kv-quant manifold_{2,s4d2,3,4,4b_s4d2,5}b.
     ze_module_handle_t mod_kv_mf_     = nullptr;
     ze_module_handle_t mod_kv_mf_128_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_mf_  = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_mf_ = nullptr;
+    ze_kernel_handle_t k_mf_val_coherence_s4d2_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_mf_    = nullptr;
     ze_kernel_handle_t k_attn_dec_s2_mf_ = nullptr, k_qsa_sparse_s1_mf_ = nullptr, k_qsa_xmx_pre_v2_mf_ = nullptr, k_qsa_sparse_verify_xmx_s1_mf_ = nullptr;
     // Asymmetric K = INT8 / V = Manifold4b (qwen4_kv_manifold / qwen4_kv_manifold_decode128), loaded only for --kv-quant k8v4.

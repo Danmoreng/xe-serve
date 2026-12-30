@@ -3329,7 +3329,7 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const Sa
     shape.use_int8_bf16_prefill = use_int8_bf16_prefill;
     shape.use_crht2b_idx = use_crht2b_idx;
     shape.is_exl3 = is_exl3;
-    shape.kv_asym_ratio12 = kv_layout.asymmetric() && (cfg.num_heads / std::max(1, cfg.num_kv_heads)) == 12;
+    shape.kv_asym_ratio12 = (kv_layout == kQ4KvLayoutKInt8VM4b) && (cfg.num_heads / std::max(1, cfg.num_kv_heads)) == 12;
     shape.gdn_sstate_bf16 = gdn_sstate_bf16;
     shape.has_shadow_lm_head = has_shadow_lm_head;
     shape.ue_device_count = ue_device_count;
@@ -3545,7 +3545,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
             shape.is_exl3 = is_exl3_;
             shape.has_lora = has_lora_;
             shape.lora_max_rank = lora_max_rank_;
-            shape.kv_asym_ratio12 = kv_layout_.asymmetric() &&
+            shape.kv_asym_ratio12 = (kv_layout_ == kQ4KvLayoutKInt8VM4b) &&
                                     (cfg_.num_heads / std::max(1, cfg_.num_kv_heads)) == 12;
             shape.gdn_sstate_bf16 = (gdn_state_dtype_ == GdnStateDtype::BF16);
             shape.has_shadow_lm_head = has_shadow_lm_head_;
@@ -6766,7 +6766,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         }
     }
     if (kv_is_manifold()) {
-        const std::string bs = q4_kv_manifold_suffix(kv_layout_.k_quant);
+        const std::string bs = q4_kv_manifold_layout_suffix(kv_layout_);
         mod_kv_mf_     = l0_.load_module(kdir, "qwen4_kv_manifold", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
         mod_kv_mf_128_ = l0_.load_module(kdir, "qwen4_kv_manifold_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         k_qkv_gate_rope_mf_  = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qkv_gate_norm_rope_store_m" + bs);
@@ -6783,6 +6783,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         }
         if (use_shared_kv_verify_) {
             k_qsa_sparse_verify_xmx_s1_mf_ = l0_.get_kernel(mod_kv_mf_, "qwen4_qsa_sparse_verify_xmx_s1_m" + bs);
+        }
+        if (kv_layout_.v_quant == Q4KvQuant::ManifoldS4d2b) {
+            k_mf_val_coherence_s4d2_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_mf_value_coherence_p16_s4d2");
         }
         k_attn_dec_s2_mf_    = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_stage2_mf");
         k_ms_qkv_rope_mf_    = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_ms_qkv_gate_rope_store_m" + bs);
@@ -13070,6 +13073,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.launch(k_qkv_gate_mrope_mf_, (uint32_t)(Hq + mf_kv_wgs), (uint32_t)M, 1, 16, 1, 1,
                        d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink, Hq, Hkv, cfg_.rms_norm_eps);
+            if (M >= 16 && k_mf_val_coherence_s4d2_ != nullptr) {
+                l0_.launch(k_mf_val_coherence_s4d2_, (uint32_t)(M / 16), (uint32_t)Hkv, 1, 256, 1, 1,
+                           d_qkv_gate_, positions, lw.v_cache, lw.v_scale, Hq, Hkv);
+            }
         } else if (kv_sym(Q4KvQuant::Int4)) {
             l0_.launch(k_qkv_gate_mrope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
                        d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
@@ -13093,6 +13100,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.launch(k_qkv_gate_rope_mf_, (uint32_t)(Hq + mf_kv_wgs), (uint32_t)M, 1, 16, 1, 1,
                        d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink, Hq, Hkv, cfg_.rms_norm_eps);
+            if (M >= 16 && k_mf_val_coherence_s4d2_ != nullptr) {
+                l0_.launch(k_mf_val_coherence_s4d2_, (uint32_t)(M / 16), (uint32_t)Hkv, 1, 256, 1, 1,
+                           d_qkv_gate_, positions, lw.v_cache, lw.v_scale, Hq, Hkv);
+            }
         } else if (kv_sym(Q4KvQuant::Int4)) {
             l0_.launch(k_qkv_gate_rope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
                        d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,

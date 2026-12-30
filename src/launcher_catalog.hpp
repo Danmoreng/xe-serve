@@ -342,7 +342,7 @@ inline Recipe make_qwen4_recipe(const HardwareState& hw, const quickstart::Singl
 
     r.defaults.max_seq = plan.max_seq;
     r.defaults.kv_quant = "int8";
-    r.kv_quant_options = {"bf16", "int8", "int4", "k8v4", "manifold_2b", "manifold_3b", "manifold_4b", "manifold_5b"};
+    r.kv_quant_options = {"bf16", "int8", "int4", "k8v4", "manifold_2b", "manifold_s4d2b", "manifold_3b", "manifold_4b", "manifold_4b_s4d2b", "manifold_5b"};
     r.defaults.tp = hw.gpus >= 2 ? 2 : 1;
     if (r.defaults.tp == 2) r.fixed_args = {"--tp", "2", "--tp-collective-dtype", "int8"};
     if (plan.host_gb >= 0) {
@@ -1033,7 +1033,8 @@ inline std::vector<std::string> build_serve_argv(const Recipe& recipe, const Lau
                                                  const std::string& models_dir, const std::string& serve_host,
                                                  int serve_port) {
     static const std::set<std::string> kKvQuants = {"bf16", "int8", "int4", "k8v4", "manifold_2b",
-                                                     "manifold_3b", "manifold_4b", "manifold_5b"};
+                                                     "manifold_s4d2b", "manifold_3b", "manifold_4b",
+                                                     "manifold_4b_s4d2b", "manifold_5b"};
     RecipeDefaults d = recipe.defaults;
     if (ov.max_seq != 0) {
         if (ov.max_seq < 1024 || ov.max_seq > 1048576)
