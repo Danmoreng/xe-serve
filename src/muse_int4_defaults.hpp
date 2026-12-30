@@ -11,8 +11,8 @@ namespace xe2 {
 
 // Default XE_MUSE_TREE_WIDTH of the single-slot path (nodes after the anchor; 0 = linear chain).
 // EXL3: 15, so that the 16 verify rows stay on the fused M <= 16 decode kernels.
-// INT4 (fractional_q4): 15 as well. The M <= 16 kernel (mg_q4_t16_xmx_m8x2_i8_bf16) is the cheaper one, and the extra
-// nodes of a 24-row verify do not pay for the step to mg_q4_t16_xmx_m16_i8_bf16.
+// INT4 (fractional_q4): 15 as well. The M <= 16 kernel (mg_q4_t16s_xmx_m8x2_i8_bf16) is the cheaper one, and the extra
+// nodes of a 24-row verify do not pay for the step to mg_q4_t16s_xmx_m16_i8_bf16.
 inline constexpr int muse_default_tree_width(MuseQuantFormat fmt) noexcept {
     switch (fmt) {
         case MuseQuantFormat::EXL3_MUL1: return 15;
