@@ -10758,7 +10758,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                                     const xe2::MuseGlimmerVisionContext* vision = nullptr,
                                     const std::vector<int>* vision_cache_key = nullptr,
                                     MuseParkingLot* parking = nullptr,
-                                    int assistant_id = -1) {
+                                    int assistant_id = -1,
+                                    xe2::XeRamNgramPool* ngram_pool = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
@@ -10942,6 +10943,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         std::optional<xe2::MuseSpecPolicy> policy;
         if (xe2::MuseSpecPolicy::env_enabled()) {
             policy.emplace(spec_k_max);
+            if (ngram_pool && ngram_pool->enabled()) policy->set_ram_pool(ngram_pool);
             policy->observe(prompt.data(), prompt.size());
             policy->observe(tok);
         }
@@ -10974,6 +10976,10 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             }
             pos = (int)kv_tokens.size();
             tok = gen.back();
+        }
+        if (policy && ngram_pool && ngram_pool->enabled() && !io.should_abort()) {
+            const auto& hist = policy->history_tokens();
+            if (hist.size() >= 5) ngram_pool->ingest_document(hist.data(), hist.size());
         }
     } else {
         std::vector<xe2::MuseGlimmerTopKRow> tk_rows;
@@ -11881,6 +11887,9 @@ static void print_usage() {
         "  --ngram-residency auto|ram|nvme|mmap  Qwen4 MoE only: PLE table residency policy (default auto: RAM when table + 4 GiB margin +\n"
         "                                MoE reserve fit in MemAvailable, else NVMe; invalid values fail closed). Env: XE_NGRAM_RESIDENCY.\n"
         "  --ngram-cache-mb N            Qwen4 MoE only: NVMe PLE row-cache budget in MiB (16..16384, default 256). Env: XE_NGRAM_CACHE_MB.\n"
+        "  --ngram-ram-mb N              Host-RAM shared suffix/n-gram pool budget in MiB for speculative copy & tree branch fusion (0..16384,\n"
+        "                                default 256; 0 disables). Optional file persistence via XE_RAM_NGRAM_PERSIST=<path>.\n"
+        "  --ngram-seed-dir DIR          Pre-seed the host-RAM suffix/n-gram pool from source/text files under DIR (repeatable).\n"
         "  --prefix-cache-nvme-dir DIR   Opt-in Tier-3 NVMe prefix directory. Qwen4 uses XEP3 v1; Gemma-4, Llama/Qwen3, Inkling-2, and Muse\n"
         "                                Glimmer TP=2 multi-slot use XEB1 host-snapshot files (O_DIRECT with buffered fallback, CRC32C\n"
         "                                fail-closed reload). Completed RAM snapshots are checkpointed after a short idle window and stay hot\n"
@@ -12489,6 +12498,8 @@ static int run_main(int argc, char** original_argv) {
     bool dflash_int4 = false; // --dflash-int4 / XE_MUSE_DFLASH_INT4=1 (RTN INT4 gs=256 for BF16 Muse drafters)
     std::string swarm_row_alloc_arg;  // --swarm-row-alloc uniform|dp; empty = environment/default
     std::string ngram_table_path;
+    int ngram_ram_mb = 256;
+    std::vector<std::string> ngram_seed_dirs;
     int mtp_k = 0;
     bool mtp_k_set = false;           // --mtp-k was given (glm5_next: 0 turns the draft block off)
     std::string mtp_weights_arg;      // --mtp-weights <dir>
@@ -12821,6 +12832,13 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--ngram-table") ngram_table_path = next_val(a, i);
         else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
         else if (a == "--ngram-cache-mb") setenv("XE_NGRAM_CACHE_MB", next_val(a, i).c_str(), 1);
+        else if (a == "--ngram-ram-mb") {
+            ngram_ram_mb = parse_int(a, next_val(a, i));
+            if (ngram_ram_mb < 0 || ngram_ram_mb > 16384) {
+                throw std::runtime_error("--ngram-ram-mb must be 0..16384");
+            }
+        }
+        else if (a == "--ngram-seed-dir") ngram_seed_dirs.push_back(next_val(a, i));
         else if (a == "--mtp-k") { mtp_k = parse_int(a, next_val(a, i)); mtp_k_set = true; }
         else if (a == "--solospec") solospec_flag = true;
         else if (a == "--solospec-k") { solospec_k = parse_int(a, next_val(a, i)); solospec_k_set = true; }
@@ -15431,6 +15449,40 @@ static int run_main(int argc, char** original_argv) {
                     return vp->probe_image(b, n, gh, gw, nt, e);
                 };
             }
+            xe2::XeRamNgramPool ngram_pool(eff_dflash_k > 0 ? ((size_t)ngram_ram_mb << 20) : 0ULL);
+            const std::string ngram_persist_path = xe2::env_str("XE_RAM_NGRAM_PERSIST");
+            uint64_t ngram_fp = 1469598103934665603ULL ^ (uint64_t)pipe.config().vocab_size;
+            for (unsigned char c : model_dir) { ngram_fp ^= c; ngram_fp *= 1099511628211ULL; }
+            if (ngram_pool.enabled()) {
+                bool loaded_persist = false;
+                if (!ngram_persist_path.empty()) {
+                    loaded_persist = ngram_pool.load_file(ngram_persist_path, ngram_fp);
+                }
+                size_t tot_files = 0, tot_toks = 0;
+                for (const auto& sdir : ngram_seed_dirs) {
+                    auto sr = ngram_pool.seed_directory(sdir, [&tok](const std::string& s) {
+                        return tok.encode(s, false, false);
+                    });
+                    tot_files += sr.files_seeded;
+                    tot_toks += sr.tokens_seeded;
+                }
+                if (loaded_persist || tot_files > 0) {
+                    std::printf("[ngram-ram] pool=%d MiB (%s, seeded %zu files / %zu tokens, stored=%zu tokens)\n",
+                                ngram_ram_mb, loaded_persist ? "restored persist" : "fresh",
+                                tot_files, tot_toks, ngram_pool.token_count());
+                }
+            }
+            struct NgramPersistGuard {
+                const xe2::XeRamNgramPool* pool;
+                std::string path;
+                uint64_t fp;
+                ~NgramPersistGuard() {
+                    if (pool && pool->enabled() && !path.empty() && pool->token_count() > 0) {
+                        (void)pool->save_file(path, fp);
+                    }
+                }
+            } ngram_persist_guard{&ngram_pool, ngram_persist_path, ngram_fp};
+
             if (muse_batch_mode) {
                 const bool zc_on = pipe.kv_zc_enabled();
                 hc.max_concurrent = max_concurrent;
@@ -15467,6 +15519,7 @@ static int run_main(int argc, char** original_argv) {
                 const bool park_en = pipe.tp2() && !zc_on &&
                     !(std::getenv("XE_MG_NO_RAM_PARK") && std::strcmp(std::getenv("XE_MG_NO_RAM_PARK"), "1") == 0);
                 xe2::muse_batch::RamBatchConfig ram_cfg;
+                if (ngram_pool.enabled()) ram_cfg.ngram_pool = &ngram_pool;
                 if (pipe.tp2() && !zc_on) {
                     ram_cfg.ram_cache = &ram_cache;
                     ram_cfg.enable_parking = park_en;
@@ -15589,7 +15642,8 @@ static int run_main(int argc, char** original_argv) {
                                          req.system_prefix_tokens, mg_think_open,
                                          has_vis ? &req_vctx : nullptr,
                                          keyed ? &req_cache_key : nullptr, mg_lot.enabled() ? &mg_lot : nullptr,
-                                         tok.token_to_id("assistant"));
+                                         tok.token_to_id("assistant"),
+                                         ngram_pool.enabled() ? &ngram_pool : nullptr);
                 return st;
             });
         }

@@ -587,6 +587,7 @@ struct PrefixCacheOptions {
 
 struct RamBatchConfig {
     MuseRamPrefixCache* ram_cache = nullptr;
+    XeRamNgramPool* ngram_pool = nullptr;
     bool enable_parking = false;
     int think_open_id = -1;
     int park_slice_tokens = 128;
@@ -864,5 +865,29 @@ struct RamSlotManager {
         }
     }
 };
+
+inline void try_propose_spec_copy(Job& j, int& k, int rem_toks, int& extra_copy_budget) {
+    j.drafts.clear();
+    j.ids.clear();
+    j.probs.clear();
+    j.spec_copy_active = false;
+    if (!j.spec_policy_on || rem_toks <= 0) return;
+    const int copy_cap = (k > 0) ? std::min(k, rem_toks)
+                                 : std::min({extra_copy_budget, 4, rem_toks});
+    if (copy_cap <= 0) return;
+    j.spec_policy.propose_copy(copy_cap, j.drafts);
+    if (j.drafts.empty()) return;
+    j.spec_copy_active = true;
+    if (k == 0) extra_copy_budget -= (int)j.drafts.size();
+    k = (int)j.drafts.size();
+    if (j.req.sampling.temperature > 0) {
+        j.ids.reserve((size_t)k);
+        j.probs.reserve((size_t)k);
+        for (int d = 0; d < k; ++d) {
+            j.ids.push_back({j.drafts[(size_t)d]});
+            j.probs.push_back({1.0f});
+        }
+    }
+}
 
 } // namespace xe2::muse_batch

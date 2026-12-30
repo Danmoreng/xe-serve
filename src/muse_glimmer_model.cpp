@@ -11665,6 +11665,15 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
                 return dflash_spec_step(anchor_tok, anchor_pos, 0, emitted_so_far, max_tokens,
                                         stop_on_eos, eos_ids, sp, sampler, backoff, policy);
             }
+            if (policy) {
+                std::vector<int32_t> graft_toks;
+                float graft_p = 0.0f;
+                const int graft_cap = std::min(8, std::max(0, max_tokens - emitted_so_far - 1));
+                if (graft_cap > 0 && policy->suggest_tree_graft(graft_cap, policy->ram_pool(), graft_toks, graft_p) > 0) {
+                    muse_graft_suffix_into_tree(plan, tw + 1, graft_toks.data(), (int)graft_toks.size(), graft_p, 6);
+                    n_nodes = plan.num_nodes;
+                }
+            }
 
             const auto is_eos_fn = [&](int32_t tok_id) -> bool { return eos_ids.count(static_cast<int>(tok_id)) > 0; };
             xe2::core::TreeVerifyResult tvr{};

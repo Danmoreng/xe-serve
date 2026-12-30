@@ -62,6 +62,11 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             }
             if (j->stats.completion_tokens > 0)
                 j->stats.decode_ms = since(j->decode);
+            if (err == nullptr && !j->cancelled && j->prefill_done &&
+                ram_cfg.ngram_pool && ram_cfg.ngram_pool->enabled() && j->spec_policy_on) {
+                const auto& hist = j->spec_policy.history_tokens();
+                if (hist.size() >= 5) ram_cfg.ngram_pool->ingest_document(hist.data(), hist.size());
+            }
             slots[i].reset();
             j->finish(err);
         };
@@ -692,36 +697,27 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     continue;
                 }
                 if (try_single_active_slot_turbo(model, cfg, eos, K, adaptive, decoding, slots, meta, slot_tick,
-                                                 ram_cache_on, track_ram_tokens, rows, send, capture_to_cache)) {
+                                                 ram_cache_on, track_ram_tokens, rows, send, capture_to_cache,
+                                                 ram_cfg.ngram_pool)) {
                     continue;
                 }
 
                 vector<Model::Proposal> proposals;
                 vector<int> joint_k = joint_admission_k(adaptive_k_state, slots, decoding, K);
+                int extra_copy_budget = max(0, 16 - (int)decoding.size());
                 for (size_t di = 0; di < decoding.size(); ++di) {
                     const int i = decoding[di];
                     auto &j = *slots[i];
                     auto &r = j.req;
                     int k = j.depth(decoding.size(), K, adaptive);
-                    j.drafts.clear();
-                    j.ids.clear();
-                    j.probs.clear();
-                    j.spec_copy_active = false;
                     const int rem_cap = max(0, r.max_tokens - j.stats.completion_tokens - 1);
-                    const int copy_cap = !joint_k.empty() ? min(k, joint_k[di]) : k;
-                    if (copy_cap > 0 && j.spec_policy_on) {
-                        j.spec_policy.propose_copy(copy_cap, j.drafts);
-                        if (!j.drafts.empty()) {
-                            j.spec_copy_active = true;
-                            k = (int)j.drafts.size();
-                            if (r.sampling.temperature > 0) {
-                                j.ids.reserve((size_t)k); j.probs.reserve((size_t)k);
-                                for (int d = 0; d < k; ++d) { j.ids.push_back({j.drafts[(size_t)d]}); j.probs.push_back({1.0f}); }
-                            }
-                        }
-                    }
-                    if (!j.spec_copy_active)
-                        k = adaptive_k_state.choose_depth(k, rem_cap, j.backoff.blocked(), j.conf, K, joint_k, di);
+                    const int rem_toks = min(rem_cap, cfg.max_seq - j.pos - 2);
+                    int copy_k = !joint_k.empty() ? min(k, joint_k[di]) : k;
+                    int zero_budget = 0;
+                    try_propose_spec_copy(j, copy_k, rem_toks, joint_k.empty() ? extra_copy_budget : zero_budget);
+                    k = j.spec_copy_active
+                        ? copy_k
+                        : adaptive_k_state.choose_depth(k, rem_cap, j.backoff.blocked(), j.conf, K, joint_k, di);
                     spans.push_back({i, j.pos, k + 1});
                     if (k && !j.spec_copy_active) {
                         bool sample = r.sampling.temperature > 0;
@@ -863,6 +859,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             r.prompt_ids.size() + r.max_tokens > size_t(cfg.max_seq))
             throw runtime_error("Muse batching: greedy or top_k 1..64 required");
         auto j = make_shared<Job>(r, K);
+        if (ram_cfg.ngram_pool && ram_cfg.ngram_pool->enabled()) {
+            j->spec_policy.set_ram_pool(ram_cfg.ngram_pool);
+        }
         auto queue_event = [&](bool cancel) {
             lock_guard lock(mu);
             if (cancel) {
