@@ -538,7 +538,15 @@ inline int xe_dup_socket(int fd) noexcept {
     const SOCKET copy = ::WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED);
     return copy == INVALID_SOCKET ? -1 : static_cast<int>(copy);
 }
-inline ssize_t readlink(const char*, char*, size_t) { errno = ENOSYS; return -1; }
+inline ssize_t readlink(const char* path, char* buf, size_t bufsiz) {
+    if (path && buf && bufsiz > 0 && std::strcmp(path, "/proc/self/exe") == 0) {
+        const DWORD cap = bufsiz > 32768u ? 32768u : static_cast<DWORD>(bufsiz);
+        const DWORD n = ::GetModuleFileNameA(nullptr, buf, cap);
+        if (n > 0 && n < cap) return static_cast<ssize_t>(n);
+    }
+    errno = ENOSYS;
+    return -1;
+}
 inline pid_t setsid() { return _getpid(); }
 inline int getgroups(int, gid_t*) { return 0; }
 inline gid_t getegid() { return 0; }

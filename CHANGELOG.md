@@ -8,9 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Automated Windows x86_64 prebuilt release bundles & MSVC CI gate (`.github/workflows/release-bundle.yml`, `.github/workflows/ci.yml`, `tools/package_release_bundle.ps1`, `src/nvme_parallel_io.hpp`, `src/platform_compat.hpp`, `docs/RELEASE-CONDITIONS.md`, `.github/RELEASE_TEMPLATE.md`, `skills/xe-serve-contracts/SKILL.md`, `tests/test_install_pack_pin.py`):** every GitHub Release now builds and attaches both `xe-serve-vX.Y.Z-linux-x86_64.tar.gz` and `xe-serve-vX.Y.Z-windows-x86_64.zip` (+ `.sha256`, pinned Intel Level Zero Windows SDK `1.37.0`), gated on every code PR by `windows-msvc-build` in `CI Verdict` and enforced statically by `tests/test_install_pack_pin.py`. Fixes MSVC `_aligned_malloc`/`_aligned_free` in `src/nvme_parallel_io.hpp` and implements `readlink("/proc/self/exe")` via `GetModuleFileNameA` in `src/platform_compat.hpp` so `bin\xe-serve.exe` auto-discovers `..\kernels` from any working directory.
+- **Active workstream billboard & agent claim rule (`site/billboard/`, `tools/active_agents.py`, `.github/workflows/active-billboard.yml`, `.github/ISSUE_TEMPLATE/active-workstream.yml`, `AGENTS.md`):** public coordination board at `https://sergiiob.github.io/xe-serve/` backed by GitHub Issues labeled `active-workstream`; agents check/claim/renew/release topics with `python3 tools/active_agents.py` so parallel work never collides, with overlap alerts, TTL leases, and a `/15 min` GitHub Pages refresh.
+
 ### Performance
 - NemoChonk Nano aligns three-bit EXL3 expert windows at bit zero on the B70 small-row decode path.
 - NemoChonk Nano batches GDP and sparse attention across two speculative streams. Small FP8 projections and three-bit EXL3 expert kernels reduce decode time on Arc Pro B70. Older kernel packs retain the existing paths and report missing variants at load time.
+
+---
+
+## [0.20.1] - 2026-12-29
+
+### Fixed
+- **NemoChonk `--devices all --pp auto` single-GPU regression (`src/main.cpp`, `src/xefitq_v4_multigpu_plan.hpp`, `tests/test_xefitq_v4_multigpu_cpu.cpp`):** `--pp auto` sets both `pp_auto = true` and `pp_set = true` with `pp_size = 1`. In `v0.20.0`, the NemoChonk pipeline setup gated auto-PP on `&& !pp_set`, which forced non-KroQ NemoChonk checkpoints (MXFP4, EXL3, BF16) onto a single GPU (`po.pp = 1`) whenever `--pp auto` was passed explicitly. Extracted `xe2::resolve_nemochonk_pp(...)` without the `!pp_set` guard so non-KroQ checkpoints restore multi-GPU auto-PP (`po.pp = 0`) while KroQ checkpoints keep their resolved `kroq_pp_census_dir()` stage count. Reuses the unchanged `v0.20.0` 177-file kernel pack (SHA-256 `540c9ff88a05590ef2cb5538a01248bca97d2278a07caa190256472df3fee684`).
 
 ---
 
