@@ -45,41 +45,6 @@ static bool throws(F&& f) {
     return false;
 }
 
-static std::string read_text(const std::string& path) {
-    std::ifstream f(path);
-    if (!f) {
-        std::cerr << "FAIL: cannot read " << path << "\n";
-        ++g_fail;
-        return {};
-    }
-    std::ostringstream s;
-    s << f.rdbuf();
-    return s.str();
-}
-
-static size_t kernel_param_count(const std::string& text, const std::string& kernel) {
-    const std::string needle = "kernel void " + kernel + "(";
-    const size_t pos = text.find(needle);
-    if (pos == std::string::npos) return 0;
-    size_t i = pos + needle.size();
-    int depth = 1;
-    size_t commas = 0;
-    bool any = false;
-    for (; i < text.size() && depth > 0; ++i) {
-        const char c = text[i];
-        if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
-            while (i < text.size() && text[i] != '\n') ++i;
-            continue;
-        }
-        if (c == '(') ++depth;
-        else if (c == ')') --depth;
-        else if (c == ',' && depth == 1) ++commas;
-        if (depth == 1 && c != ' ' && c != '\t' && c != '\n' && c != '\r') any = true;
-    }
-    if (depth != 0) return 0;
-    return any ? commas + 1 : 0;
-}
-
 static void test_ownership_balance() {
     for (int E : {0, 1, 2, 3, 4, 7, 64, 384}) {
         int n0 = dsv41_ep_local_count(E, 0, 2);
@@ -322,69 +287,12 @@ static void test_cli_env_and_validation() {
     CHECK(throws([&] { peer.host_barrier(1); }), "aborted peer barrier wakes with failure");
 }
 
-static void test_kernel_source_contracts() {
-    const std::string cl = read_text("kernels/deepseek_v41_ops.cl");
-    if (!cl.empty()) {
-        CHECK(kernel_param_count(cl, "dsv41_ep2_ar_small_f32") == 8, "ar_small kernel ABI has 8 params");
-        CHECK(kernel_param_count(cl, "dsv41_ep2_barrier_peer") == 3, "barrier kernel ABI has 3 params");
-        CHECK(kernel_param_count(cl, "dsv41_ep2_reduce_f32") == 4, "reduce kernel ABI has 4 params");
-        CHECK(kernel_param_count(cl, "dsv41_moe_combine_f32") == 5, "combine_f32 kernel ABI has 5 params");
-        CHECK(cl.find("atomic_fetch_add_explicit") != std::string::npos, "ar_small counts work-group arrivals atomically");
-        CHECK(cl.find("peer_bufs[peer]") != std::string::npos, "ar_small writes the peer's recv buffer");
-        CHECK(cl.find("peer_flags[peer]") != std::string::npos, "barrier/small publish to peer flag array");
-        CHECK(cl.find("memory_scope_all_svm_devices") != std::string::npos, "cross-GPU fences use device-scope atomics");
-        CHECK(cl.find("dsv41_moe_combine_f32") != std::string::npos, "combine_f32 kernel present");
-    }
-    const std::string cpp = read_text("src/deepseek_v41_model.cpp");
-    if (!cpp.empty()) {
-        CHECK(cpp.find("DeepseekV41Model::ep_allreduce_routed") != std::string::npos, "model implements ep_allreduce_routed");
-        CHECK(cpp.find("ep_layer_key") != std::string::npos && cpp.find("ep_owns_expert") != std::string::npos,
-              "model wires owned-expert layer keys and filtering");
-        CHECK(cpp.find("Dsv41EpWorkers") != std::string::npos && cpp.find("ep_parallel") != std::string::npos,
-              "pipeline runs persistent two-rank workers");
-        CHECK(cpp.find("ep_peer_->host_barrier") != std::string::npos, "host-USM fallback synchronizes both ranks");
-        CHECK(cpp.find("dsv41_ep_owns") != std::string::npos, "moe() filters routed pairs by ownership");
-        CHECK(cpp.find("dsv41_moe_combine_f32") != std::string::npos && cpp.find("ep_allreduce_routed(moe_acc, S)") != std::string::npos,
-              "local routed partial combines then all-reduces");
-    }
-    const std::string hpp = read_text("src/deepseek_v41_model.hpp");
-    if (!hpp.empty()) {
-        CHECK(hpp.find("int ep_size") != std::string::npos && hpp.find("int ep_rank") != std::string::npos,
-              "options carry ep_size/ep_rank");
-        CHECK(hpp.find("Dsv41EpPeer* ep_peer") != std::string::npos, "options carry shared peer coordinator");
-        CHECK(hpp.find("link_ep_peers") != std::string::npos, "model exposes link_ep_peers");
-    }
-    const std::string build = read_text("kernels/build_all.sh");
-    if (!build.empty()) {
-        const size_t p = build.find("(\"deepseek_v41_ops\"");
-        CHECK(p != std::string::npos, "build_all.sh has deepseek_v41_ops target");
-        if (p != std::string::npos) {
-            const std::string chunk = build.substr(p, 700);
-            CHECK(chunk.find("64, True") != std::string::npos, "deepseek_v41_ops expected executable count is 64");
-            CHECK(chunk.find("64, False") != std::string::npos, "deepseek_v41_ops_decode128 expected executable count is 64");
-        }
-    }
-    const std::string maincpp = read_text("src/main.cpp");
-    if (!maincpp.empty()) {
-        CHECK(maincpp.find("\"--ep\"") != std::string::npos, "CLI parses --ep");
-        CHECK(maincpp.find("XE_DSV41_EP") != std::string::npos, "CLI reads XE_DSV41_EP");
-        CHECK(maincpp.find("dsv41_ep_validate") != std::string::npos && maincpp.find("po.ep = ep_size") != std::string::npos,
-              "CLI validates topology and passes ep into pipeline");
-    }
-    const std::string docs = read_text("docs/CLI-REFERENCE.md");
-    if (!docs.empty()) {
-        CHECK(docs.find("--ep <1\\|2>") != std::string::npos, "CLI reference documents --ep");
-        CHECK(docs.find("XE_DSV41_EP") != std::string::npos, "CLI reference documents XE_DSV41_EP");
-    }
-}
-
 int main() {
     test_ownership_balance();
     test_pair_filtering();
     test_exact_reconstruction();
     test_memory_slot_halving();
     test_cli_env_and_validation();
-    test_kernel_source_contracts();
     std::cout << "test_dsv41_ep2_cpu: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;
 }

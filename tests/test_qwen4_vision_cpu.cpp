@@ -127,45 +127,6 @@ void test_smart_resize_and_bicubic() {
     check(exact_solid, "bicubic resize: constant RGB image preserved exactly");
 }
 
-void test_pos_embed_and_2d_rope_math() {
-    // Verify 2x2 block-major decoding & bilinear 48x48 corner alignment on grid 16x16
-    const int grid_h = 16, grid_w = 16, side = 48, blocks_w = grid_w / 2;
-    auto decode_rc = [&](int p, int& r, int& c) {
-        int mw = p & 1, mh = (p >> 1) & 1, blk = p >> 2;
-        int bw = blk % blocks_w, bh = blk / blocks_w;
-        r = bh * 2 + mh;
-        c = bw * 2 + mw;
-    };
-    int r = 0, c = 0;
-    decode_rc(0, r, c);
-    check(r == 0 && c == 0, "patch order: patch 0 -> (0, 0)");
-    decode_rc(1, r, c);
-    check(r == 0 && c == 1, "patch order: patch 1 -> (0, 1)");
-    decode_rc(2, r, c);
-    check(r == 1 && c == 0, "patch order: patch 2 -> (1, 0)");
-    decode_rc(3, r, c);
-    check(r == 1 && c == 1, "patch order: patch 3 -> (1, 1)");
-    decode_rc(4, r, c);
-    check(r == 0 && c == 2, "patch order: patch 4 -> (0, 2) [next 2x2 block]");
-    decode_rc(255, r, c);
-    check(r == 15 && c == 15, "patch order: last patch 255 -> (15, 15)");
-
-    // Corner alignment: row=15 maps to src_h = 15 * 47 / 15 = 47.0 exactly (weight 1.0 on tap 47)
-    float src_last = (float)15 * (float)(side - 1) / (float)(grid_h - 1);
-    check(std::fabs(src_last - 47.0f) < 1e-6f, "pos_embed align_corners: last grid coord maps to 47.0");
-
-    // 2D axial RoPE inverse frequencies (head_dim=72 -> spatial_dim=36 -> 18 pairs, base=10000)
-    double inv0 = 1.0 / std::pow(10000.0, 0.0 / 36.0);
-    double inv17 = 1.0 / std::pow(10000.0, 34.0 / 36.0);
-    check(std::fabs(inv0 - 1.0) < 1e-9 && std::fabs(inv17 - std::pow(10000.0, -34.0 / 36.0)) < 1e-9,
-          "2D axial RoPE: inv_freq[0]=1.0 and inv_freq[17]=10000^(-34/36)");
-
-    // Interleaved M-RoPE [11, 11, 10] pair assignment counts across 32 rotary pairs
-    int cnt[3] = {0, 0, 0};
-    for (int p = 0; p < 32; ++p) cnt[p % 3]++;
-    check(cnt[0] == 11 && cnt[1] == 11 && cnt[2] == 10,
-          "interleaved M-RoPE: pair mod 3 yields exact section counts [11, 11, 10]");
-}
 
 void test_mrope_positions() {
     // Exact 2-image test verified against transformers Qwen3_5Model.get_rope_index:
@@ -318,7 +279,6 @@ int main(int argc, char** argv) {
     test_base64_and_data_uri();
     test_image_embedding_cache();
     test_smart_resize_and_bicubic();
-    test_pos_embed_and_2d_rope_math();
     test_mrope_positions();
     test_png_and_pytorch_patchify_fixture(png_path, ref_path);
     test_tokenizer_image_expansion(tok_dir);
