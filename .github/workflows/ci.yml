@@ -271,6 +271,8 @@ jobs:
       - name: Build Windows x86_64 Release binary (MSVC + Ninja)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $inc = (Join-Path $env:L0_SDK_DIR "include").Replace('\', '/')
           $lib = (Join-Path $env:L0_SDK_DIR "lib\ze_loader.lib").Replace('\', '/')
           cmake -G Ninja -S . -B build `
