@@ -179,6 +179,21 @@ static void test_ep_tp_sharding_and_tiers() {
     CHECK(k15.host_slots == p1.host_slots + (160 - kNcExl3ProbSlots));
     CHECK(k15.host_bytes == (uint64_t)k15.host_slots * host_slot_b);
 
+    // --moe-host-gb budget caps the pinned RAM tier after reserving the double-buffered prefill stage;
+    // experts beyond the capped host slots stay in the NVMe tier instead of failing the load.
+    const uint64_t stage_b = 2ULL * (uint64_t)p1.stripe_cap * host_slot_b;
+    const uint64_t small_budget = stage_b + 128ULL * host_slot_b;
+    const NcExl3TierPlan p1_capped =
+        nc_exl3_plan_tiers(29, 512, 0, 1, one_exp_b, host_slot_b, avail_vram, 0, 10, false, 0, small_budget);
+    CHECK(p1_capped.vram_slots == p1.vram_slots && p1_capped.main_slots == p1.main_slots);
+    CHECK(p1_capped.host_slots < p1.host_slots);
+    CHECK(p1_capped.host_slots == (int)((small_budget - stage_b) / host_slot_b));
+    CHECK(p1_capped.host_bytes == (uint64_t)p1_capped.host_slots * host_slot_b);
+    CHECK(p1_capped.ram_experts > p1_capped.host_slots);
+    const NcExl3TierPlan p1_roomy = nc_exl3_plan_tiers(29, 512, 0, 1, one_exp_b, host_slot_b, avail_vram, 0, 10,
+                                                      false, 0, p1.host_bytes + stage_b + host_slot_b);
+    CHECK(p1_roomy.host_slots == p1.host_slots && p1_roomy.host_bytes == p1.host_bytes);
+
     // 2x GPU (--tp 2 / --ep 2): 29 * 256 = 7,424 experts/rank -> fits 100% in 22 GiB VRAM!
     const NcExl3TierPlan p2_r0 = nc_exl3_plan_tiers(29, 512, 0, 2, one_exp_b, host_slot_b, avail_vram, 0, 10);
     const NcExl3TierPlan p2_r1 = nc_exl3_plan_tiers(29, 512, 1, 2, one_exp_b, host_slot_b, avail_vram, 0, 10);
@@ -217,6 +232,57 @@ static void test_ep_tp_sharding_and_tiers() {
     CHECK(pp0.total_experts == 14 * 512 && pp1.total_experts == 15 * 512);
     CHECK(pp0.total_experts + pp1.total_experts == p1.total_experts);
     CHECK(pp0.ram_experts == 0 && pp1.ram_experts == 0);
+}
+
+static void test_mixed_native_layouts_and_tiers() {
+    // Honkware 3.12: 23 b6 trunk layers + 5 b7 trunk layers + 1 b12 MTP layer, kept at native bitrates.
+    const NcExl3ExpertLayout y6 = nc_exl3_layout_for_bits(6, 6, 768, 4096);
+    const NcExl3ExpertLayout y7 = nc_exl3_layout_for_bits(7, 7, 768, 4096);
+    const NcExl3ExpertLayout y12 = nc_exl3_layout_for_bits(12, 12, 768, 4096);
+    CHECK(y6.total() == 2378752);
+    CHECK(y7.total() == 2771968);
+    CHECK(y12.total() == 4738048);
+    auto host_slot = [](const NcExl3ExpertLayout& y) {
+        auto p = [](size_t n) { return (n + 4095ULL) & ~4095ULL; };
+        return p(y.w1 + 8192) + p(y.w1s + 8192) + p(y.w2 + 8192) + p(y.w2s + 8192);
+    };
+    const std::vector<NcExl3BucketSpec> specs = {
+        {23, y6.total(), host_slot(y6)},
+        {5, y7.total(), host_slot(y7)},
+        {1, y12.total(), host_slot(y12)},
+    };
+    const uint64_t avail_vram = (uint64_t)(23.70 * (double)(1ULL << 30));
+    const uint64_t host_budget = 14ULL << 30;
+    const NcExl3MixedTierPlan mp = nc_exl3_plan_tiers_mixed(
+        specs, 512, 0, 1, avail_vram, host_budget, 10, false, 0);
+    CHECK(mp.buckets.size() == 3);
+    int total = 0;
+    uint64_t vram_bytes = 0, host_slots_bytes = 0;
+    for (size_t i = 0; i < mp.buckets.size(); ++i) {
+        const auto& p = mp.buckets[i];
+        CHECK(p.total_experts == specs[i].layers * 512);
+        CHECK(p.vram_experts + p.ram_experts == p.total_experts);
+        CHECK(p.prob_slots == kNcExl3ProbSlots);
+        CHECK(p.vram_slots == p.prob_slots + p.main_slots);
+        CHECK(p.host_bytes == (uint64_t)p.host_slots * specs[i].host_slot_bytes);
+        total += p.total_experts;
+        vram_bytes += (uint64_t)p.vram_slots * specs[i].expert_bytes;
+        host_slots_bytes += p.host_bytes;
+    }
+    CHECK(total == 14848);
+    CHECK(vram_bytes <= avail_vram);
+    CHECK(mp.stage_bytes + host_slots_bytes <= host_budget);
+    // 14 GiB host budget + ~23.7 GiB VRAM holds the full native mixed model without NVMe spills.
+    for (const auto& p : mp.buckets) CHECK(p.host_slots >= p.ram_experts);
+    CHECK(mp.host_bytes == host_slots_bytes);
+
+    // A tight host budget is clamped (never over-allocates pinned RAM); remaining experts fall to NVMe.
+    const uint64_t small_host = 6ULL << 30;
+    const NcExl3MixedTierPlan mt = nc_exl3_plan_tiers_mixed(
+        specs, 512, 0, 1, avail_vram, small_host, 10, false, 0);
+    CHECK(mt.buckets.size() == 3);
+    CHECK(mt.stage_bytes + mt.host_bytes <= small_host);
+    CHECK(mt.buckets[0].ram_experts > mt.buckets[0].host_slots);
 }
 
 static void test_hot_profile_paths() {
@@ -539,6 +605,7 @@ int main() {
     test_prefill_id_banks();
     test_pp_stage_partitioning();
     test_ep_tp_sharding_and_tiers();
+    test_mixed_native_layouts_and_tiers();
     test_hot_profile_paths();
     test_slots_config_and_residency_exl3_multigpu();
     test_kroq_geometry_and_tp2_sharding();

@@ -2396,7 +2396,7 @@ kernel void exl3_moe_weighted_reduce(
 // =========================================================================
 // PART 2: Decode / Verify Kernels (128-GRF module qwen4_exl3_decode128)
 //   - Dense:   exl3_mul1_dense_dec_b{4,5,6,7,8,10,12,14,16} (M = 1..16, BF16 out)
-//   - lm_head: exl3_mul1_lmhead_dec_b{8,10,12,16}           (M = 1..16, FP32 out)
+//   - lm_head: exl3_mul1_lmhead_dec_b{5,6,7,8,10,12,16}       (M = 1..16, FP32 out)
 //   - MoE:     exl3_mul1_moe_dec_b{4,5,6,7,8,10,12}         (P = M*top_k, BF16 out)
 //   All strictly M-invariant (0 bit diffs M=1 vs M=4, 8, 16) and 0 B spill at 128-GRF!
 // =========================================================================
@@ -5167,6 +5167,9 @@ EXL3_DEFINE_DENSE_DEC_SK_REDUCE(exl3_mul1_dense_dec_sk_reduce_f32, float, EXL3_D
 #undef EXL3_SK_REDUCE_BODY
 
 // 4 lm_head FP32 Logits Decode Kernels (b8, b10, b12, b16 -> FP32 output)
+EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b5,   10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
+EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b6,   12, EXL3_BLK_STEP_b6,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
+EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b7,   14, EXL3_BLK_STEP_b7,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b8,  16, EXL3_BLK_STEP_b8,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b10, 20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw,     float, EXL3_DEC_STORE_F32)
@@ -6536,6 +6539,9 @@ EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b14, 28, EXL3_BLK_STEP_b14, exl3_b
 EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw,     ushort, EXL3_DEC_STORE_BF16)
 
 // 4 lm_head FP32 32-row decode kernels (b8, b10, b12, b16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b6,  12, EXL3_BLK_STEP_b6,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b7,  14, EXL3_BLK_STEP_b7,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b8,  16, EXL3_BLK_STEP_b8,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b10, 20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw,     float, EXL3_DEC_STORE_F32)
