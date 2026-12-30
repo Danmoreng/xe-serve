@@ -160,7 +160,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/ccache
@@ -182,39 +183,64 @@ jobs:
       - name: Run GPU-free Python suites (API-key HTTP tests, parity matrix, and startup checks)
         run: python3 tests/cpu_suites.py --group py
 
+      # PR caches are scoped to that PR and cannot serve other PRs; saving them only evicts
+      # main's cache entries from the repository's 10 GB quota.
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
   sanitizers:
+    name: Sanitizers (${{ matrix.sanitizer }})
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sanitizer: asan
+            only: test_spec_adaptive_backoff_cpu,test_structured_output_cpu,test_sampler_nucleus_topk_cpu,test_sampler_partial_sort_cpu,test_http_frame_sse_cpu,test_protocols_and_agent,test_lineage_prefix_cache_cpu,test_xe_core_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_spec_hybrid_cpu,test_qwen4_pd_protocol_cpu,test_thinking_budget_cpu
+          - sanitizer: tsan
+            only: test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/ccache
             ${{ env.CCACHE_DIR }}
-          key: ccache-sanitizers-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**') }}
+          key: ccache-sanitizers-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**') }}
           restore-keys: |
-            ccache-sanitizers-${{ runner.os }}-
+            ccache-sanitizers-${{ matrix.sanitizer }}-${{ runner.os }}-
 
       - name: Install toolchain & Level-Zero headers
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
 
-      - name: Run speculative, sampler, protocol, prefix-cache & structured-output suites under ASan+UBSan
-        run: |
-          python3 tests/cpu_suites.py --group cpp --sanitizer asan --jobs "$(nproc)" \
-            --only test_spec_adaptive_backoff_cpu,test_structured_output_cpu,test_sampler_nucleus_topk_cpu,test_sampler_partial_sort_cpu,test_http_frame_sse_cpu,test_protocols_and_agent,test_lineage_prefix_cache_cpu,test_xe_core_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_spec_hybrid_cpu,test_qwen4_pd_protocol_cpu,test_thinking_budget_cpu
+      - name: Run ${{ matrix.sanitizer }} suites
+        run: >-
+          python3 tests/cpu_suites.py --group cpp --sanitizer ${{ matrix.sanitizer }}
+          --jobs "$(nproc)" --only ${{ matrix.only }}
 
-      - name: Run lock-free, pool, pipeline & concurrent cache suites under TSan
-        run: |
-          python3 tests/cpu_suites.py --group cpp --sanitizer tsan --jobs "$(nproc)" \
-            --only test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
   python-torch-cpu:
     needs: changes
