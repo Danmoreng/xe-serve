@@ -81,6 +81,13 @@ public:
         unread_.erase(0, response.size());
         return response;
     }
+    // Read exactly n bytes, including any WebSocket frame coalesced with 101.
+    std::string bytes(size_t n) {
+        while (unread_.size() < n) read_some();
+        auto out = unread_.substr(0, n);
+        unread_.erase(0, n);
+        return out;
+    }
     std::string event() {
         size_t end;
         while ((end = unread_.find("\n\n")) == std::string::npos) read_some();

@@ -335,7 +335,7 @@ struct ReadLimits {
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
 int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
                       const std::string& api_key = "", const ReadLimits& limits = {},
-                      const ModelResidency* residency = nullptr) {
+                      const ModelResidency* residency = nullptr, bool realtime = false) {
     std::string raw;
     raw.swap(read_ahead);
     raw.reserve(16384);
@@ -382,16 +382,18 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
 
     size_t line_end = hdr_block.find("\r\n");
     std::string req_line = (line_end == std::string::npos) ? hdr_block : hdr_block.substr(0, line_end);
+    bool http11 = false;
     {
         std::istringstream iss(req_line);
         std::string version, extra;
         if (!(iss >> req.method >> req.path >> version) || iss >> extra) return 400;
         if (version != "HTTP/1.1" && version != "HTTP/1.0") return 400;
-        req.keep_alive = version == "HTTP/1.1";
+        http11 = version == "HTTP/1.1";
+        req.keep_alive = http11;
         size_t qpos = req.path.find('?');
         req.has_query = qpos != std::string::npos;
         if (req.has_query) {
-            if (req.path.compare(0, qpos, "/v1/realtime") == 0)
+            if (realtime && req.path.compare(0, qpos, "/v1/realtime") == 0)
                 req.realtime_query = req.path.substr(qpos + 1);
             req.path.resize(qpos);
         }
@@ -402,10 +404,11 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         size_t next = hdr_block.find("\r\n", pos);
         std::string line = (next == std::string::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, next - pos);
         pos = (next == std::string::npos) ? hdr_block.size() : next + 2;
-        if (req.path == "/v1/realtime") {
+        if (realtime && (req.path == "/v1/realtime" || req.path == "/v1/realtime/status")) {
             const auto key = to_lower_ascii(line.substr(0, line.find(':')));
             if (req.headers.contains(key) && (key == "host" || key == "origin" ||
-                key == "upgrade" || key == "authorization" || key.starts_with("sec-websocket-"))) return 400;
+                key == "upgrade" || key == "authorization" || key == "x-api-key" ||
+                key == "sec-websocket-key" || key == "sec-websocket-version")) return 400;
         }
         if (!xe2::add_request_header(req.headers, line)) return 400;
     }
@@ -423,7 +426,7 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
 
     // Upgrades are HTTP/1.1 GETs without a body. Do not lose pipelined
     // bytes when switching to WebSocket framing. Wait for 101 first.
-    if (req.path == "/v1/realtime" && req.method != "OPTIONS" && (!req.keep_alive || req.method != "GET" || !rest.empty() ||
+    if (realtime && req.path == "/v1/realtime" && req.method != "OPTIONS" && (!http11 || req.method != "GET" || !rest.empty() ||
         req.headers.contains("transfer-encoding") || (req.headers.contains("content-length") &&
         req.headers.at("content-length") != "0"))) return 400;
 
@@ -3492,6 +3495,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
            ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
            "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"" +
+           (cfg.realtime ? ",\"/v1/realtime\",\"/v1/realtime/status\"" : "") +
            (residency ? ",\"/v1/residency\",\"/v1/load\",\"/v1/unload\"]" : "]") +
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
@@ -3588,7 +3592,8 @@ int run_openai_http_server(
               << "[http] Web UI: http://" << cfg.host << ":" << cfg.port << "/ui\n"
               << "[http] Endpoints: GET /ui, GET /health, GET /metrics, GET /v1/models, GET /v1/capabilities, "
                  "POST /tokenize, POST /detokenize, POST /v1/chat/completions, POST /v1/completions, "
-                 "POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses\n"
+                 "POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses"
+              << (cfg.realtime ? ", GET /v1/realtime/status, WS /v1/realtime" : "") << "\n"
               << std::flush;
     if (!cfg.api_key.empty()) {
         std::cout << "[http] API key required on all API routes except /health and /ui (Authorization: Bearer <key> or x-api-key)\n" << std::flush;
@@ -3750,13 +3755,16 @@ int run_openai_http_server(
                     if (armed && cfg.prefix_idle_request_end) cfg.prefix_idle_request_end();
                 }
             } idle_guard{cfg};
-            if (!is_probe_path(req.path) && req.path != "/v1/realtime/status") idle_guard.arm();
+            if (!is_probe_path(req.path) && !(cfg.realtime && req.path == "/v1/realtime/status")) idle_guard.arm();
             std::optional<xe2::realtime::Admission::Lease> http_access;
             if (cfg.realtime && req.method == "POST" && !tokenize && !detokenize &&
                 req.path != "/v1/messages/count_tokens") {
                 http_access.emplace(realtime_admission, false);
                 if (!*http_access) {
-                    send_http_error(cfd, 503, "Service Unavailable", "Realtime session active", cfg.cors_origin);
+                    if (req.path == "/v1/messages")
+                        send_anthropic_error(cfd, 503, "Realtime session active", cfg.cors_origin);
+                    else
+                        send_http_error(cfd, 503, "Service Unavailable", "Realtime session active", cfg.cors_origin, "server_error");
                     return;
                 }
             }
@@ -4449,8 +4457,11 @@ int run_openai_http_server(
     };
 
     const auto read_request = [&](int fd, HttpRequest& req, std::string& ra) {
+        // A residency listener drops model callbacks. Parse any upgrade
+        // strictly before the active session is leased and can handle it.
         return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
-                                 ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds}, residency);
+                                 ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds},
+                                 residency, bool(cfg.realtime) || residency != nullptr);
     };
     const auto read_failed = [&](int cfd, int rc) {
         if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);

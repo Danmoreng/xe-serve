@@ -7,6 +7,9 @@
 #include <cassert>
 #include <limits>
 #include <map>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
 
 using namespace xe2::realtime;
 template <class F> void reject(F&& f) {
@@ -41,6 +44,11 @@ int main() {
                                                {"origin", "http://127.0.0.1:8000"}};
     assert(allow_origin(headers, 8000, ""));
     assert(!allow_origin(headers, 8001, ""));
+    auto http = headers;
+    http["host"] = "localhost";
+    http["origin"] = "http://localhost";
+    assert(allow_origin(http, 80, ""));
+    assert(!allow_origin(http, 8080, ""));
     headers["origin"] = "https://example.test";
     assert(!allow_origin(headers, 8000, "*"));
     assert(allow_origin(headers, 8000, "https://example.test"));
@@ -58,6 +66,11 @@ int main() {
     headers["connection"] = "keep-alive, Upgrade";
     headers["upgrade"] = "WebSocket";
     assert(valid_upgrade(headers));
+    headers["sec-websocket-protocol"] = "other, map.realtime";
+    assert(valid_upgrade(headers));
+    headers["sec-websocket-protocol"] = "MAP.REALTIME";
+    assert(!valid_upgrade(headers));
+    headers["sec-websocket-protocol"] = "map.realtime";
     headers["connection"] = "x-upgrade";
     assert(!valid_upgrade(headers));
     headers["connection"] = "upgrade";
@@ -100,6 +113,8 @@ int main() {
     put(40, 32000);
     wav[45] = 128;
     assert(decode_pcm(base64(wav)).front() == -1);
+    put(40, -1);
+    reject([&] { decode_pcm(base64(wav)); });
     put(40, INT32_MAX);
     reject([&] { decode_pcm(base64(wav)); });
     put(40, 32000);

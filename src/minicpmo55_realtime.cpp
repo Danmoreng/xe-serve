@@ -12,6 +12,9 @@
 #include "realtime_upgrade.hpp"
 #include "qwen4_vision.hpp"
 #include "../third_party/stb_image.h"
+#include <algorithm>
+#include <cstring>
+#include <cstdint>
 #include <atomic>
 #include <chrono>
 #include <random>
@@ -73,6 +76,7 @@ struct Conversation {
     std::unique_ptr<MiniCPMO55Session> session;
     bool extended = false;
     uint64_t epoch = 1, turn = 0;
+    bool turn_open = false;
 
     Conversation(MiniCPMO55Engine& e, const Tokenizer& t, const string& m, const string& query)
         : engine(e), tok(t), model(m) {
@@ -128,6 +132,7 @@ struct Conversation {
         uint64_t played = number(msg, "played_samples", uint64_t(24000) * 86400);
         check(target && target <= epoch && target_turn <= turn, "Unexpected interrupt epoch or turn");
         auto ack = session->interrupt(target, reset);
+        if (ack.new_epoch != epoch) turn_open = false;
         epoch = ack.new_epoch;
         return {{"{\"type\":\"xe.interrupted\",\"retired_epoch\":" + to_string(ack.retired_epoch) +
                  ",\"epoch\":" + to_string(epoch) + ",\"turn_id\":" + to_string(target_turn) +
@@ -167,9 +172,20 @@ struct Conversation {
         auto start = Clock::now();
         auto in = parse(msg);
         auto result = session->append(in);
+        const auto previous_turn = turn;
         turn = result.turn;
         epoch = result.epoch;
         Reply events;
+        if (result.context_reset && turn_open) {
+            string terminal = "{\"type\":\"response.done\",\"reason\":\"context_reset\",\"response_id\":" +
+                              json_escape(id + "-" + to_string(previous_turn)) +
+                              ",\"input_id\":" + json_escape(in.id);
+            if (extended)
+                terminal += ",\"epoch\":" + to_string(epoch) + ",\"turn_id\":" + to_string(previous_turn) +
+                            ",\"unit_index\":" + to_string(result.unit);
+            events.push_back({terminal + "}", epoch});
+        }
+        turn_open = result.decision.speak && !result.turn_end;
         string meta;
         if (extended) {
             meta = ",\"input_id\":" + json_escape(in.id) + ",\"unit_index\":" + to_string(result.unit) +

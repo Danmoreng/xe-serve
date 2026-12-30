@@ -14,6 +14,7 @@
 
 namespace xe2::realtime {
 
+static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
 constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 inline std::string base64(std::span<const uint8_t> in) {
@@ -62,7 +63,6 @@ inline std::vector<uint8_t> unbase64(std::string_view raw, size_t max_bytes) {
 }
 
 inline std::string encode_pcm(std::span<const float> pcm) {
-    static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
     return base64({reinterpret_cast<const uint8_t*>(pcm.data()), pcm.size_bytes()});
 }
 
@@ -84,7 +84,7 @@ inline std::vector<float> decode_pcm(std::string_view encoded) {
             if (bytes.size() - i < 8) throw invalid();
             size_t n = u32(i + 4);
             size_t begin = i + 8;
-            if (n + (n % 2) > bytes.size() - begin) throw invalid();
+            if (uint64_t(n) + (n % 2) > bytes.size() - begin) throw invalid();
             if (std::memcmp(bytes.data() + i, "fmt ", 4) == 0) {
                 if (format || n < 16 || u16(begin + 2) != 1 || u32(begin + 4) != 16000) throw invalid();
                 const int code = u16(begin), bits = u16(begin + 14);

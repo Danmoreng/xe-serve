@@ -6,6 +6,7 @@
 #if defined(XE_SERVE_REALTIME)
 #include "http_connection.hpp"
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/beast/core.hpp>
@@ -13,8 +14,11 @@
 #include <chrono>
 #include <deque>
 #include <list>
+#include <optional>
 #include <utility>
 #include <fcntl.h>
+#include <unistd.h>
+#include <sys/socket.h>
 
 namespace xe2::realtime {
 namespace {
@@ -53,15 +57,18 @@ bool bounded_json(const std::string& raw) {
 // At most one process() can be executing. The model never touches the socket.
 class Connection {
     net::io_context io;
+    // session.close stops reads immediately. Keep the event loop alive
+    // while the owner drains its FIFO and posts the terminal receipt.
+    net::executor_work_guard<net::io_context::executor_type> work{io.get_executor()};
     ws::stream<beast::tcp_stream> socket{io};
     net::steady_timer incoming{io}, outgoing{io};
-    net::thread_pool owner{1};
+    std::optional<net::thread_pool> owner;
     const Process& process;
     beast::flat_buffer input{max_message};
     std::deque<JsonVal> commands;
     std::list<Event> messages;
     size_t pending_bytes = 0;
-    uint64_t retired = 0;
+    uint64_t retired = 0, read_generation = 0, write_generation = 0;
     bool init_seen = false, working = false, writing = false, ending = false, stopped = false,
          closing = false;
     bool extensions = false;
@@ -74,20 +81,23 @@ class Connection {
         auto& fd = beast::get_lowest_layer(socket).socket();
         fd.shutdown(TCP::socket::shutdown_both, ec);
         fd.close(ec);
+        work.reset();
         io.stop();
     }
 
     void arm_read(bool init) {
         incoming.expires_after(init ? 10s : 35s);
-        incoming.async_wait([this, init](Error ec) {
-            if (!ec) fail(init ? "init_timeout" : "input_timeout", "Realtime input timed out", 1008);
+        // A completion already queued by the reactor cannot be cancelled.
+        incoming.async_wait([this, init, generation = ++read_generation](Error ec) {
+            if (!ec && generation == read_generation)
+                fail(init ? "init_timeout" : "input_timeout", "Realtime input timed out", 1008);
         });
     }
 
     void arm_write() {
         outgoing.expires_after(5s);
-        outgoing.async_wait([this](Error ec) {
-            if (!ec) stop();
+        outgoing.async_wait([this, generation = ++write_generation](Error ec) {
+            if (!ec && generation == write_generation) stop();
         });
     }
 
@@ -107,6 +117,7 @@ class Connection {
                 stop();
                 return;
             }
+            ++write_generation;
             outgoing.cancel();
             pending_bytes -= messages.front().json.size();
             messages.pop_front();
@@ -132,6 +143,7 @@ class Connection {
         reason = ws::close_reason{static_cast<ws::close_code>(code)};
         reason.reason = why;
         commands.clear();
+        ++read_generation;
         incoming.cancel();
         write_next();
     }
@@ -164,7 +176,7 @@ class Connection {
         working = true;
         auto cmd = std::move(commands.front());
         commands.pop_front();
-        net::post(owner, [this, cmd = std::move(cmd)] {
+        net::post(*owner, [this, cmd = std::move(cmd)] {
             try {
                 auto reply = process(cmd);
                 bool finish = cmd.at("type").str == "session.close";
@@ -215,13 +227,24 @@ class Connection {
                 init_seen = true;
                 extensions = cmd.has("payload") && cmd.at("payload").has("xe");
             }
-            if (commands.size() >= 4 && !finish) {
-                fail("input_overflow", "Input queue is full", 1013);
-                return;
+            // Reserve independent space for cancellation at full media
+            // depth. The control messages still commit in FIFO order.
+            auto control = [](const std::string& t) { return t == "xe.interrupt" || t == "xe.reset"; };
+            if (!finish) {
+                const bool cancel = control(type);
+                size_t used = 0;
+                for (const auto& queued : commands)
+                    if (cancel == control(queued.at("type").str)) ++used;
+                if (used >= (cancel ? 2u : 4u) || (cancel && raw.size() > 4096)) {
+                    fail("input_overflow", "Input queue is full", 1013);
+                    return;
+                }
+                if (cancel && cmd.has("epoch") && cmd.at("epoch").is_int) cancel_epoch(cmd.at("epoch").i64);
+                arm_read(false);
+            } else {
+                ++read_generation;
+                incoming.cancel();
             }
-            if ((type == "xe.interrupt" || type == "xe.reset") && cmd.has("epoch") && cmd.at("epoch").is_int)
-                cancel_epoch(cmd.at("epoch").i64);
-            arm_read(false);
             commands.push_back(std::move(cmd));
             dispatch();
             if (!finish) read();
@@ -234,14 +257,21 @@ class Connection {
         // A dropped peer may leave one unit in flight. Its completion posts
         // back to the stopped context, without acquiring another GPU lease.
         io.stop();
-        owner.join();
+        if (owner) owner->join();
     }
     void run(int fd, const HttpRequest& req, bool admitted) {
         int copy = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
         if (copy < 0) return;
         Error ec;
         auto& stream = beast::get_lowest_layer(socket);
-        stream.socket().assign(TCP::v4(), copy, ec);
+        sockaddr_storage address{};
+        socklen_t address_size = sizeof(address);
+        if (::getsockname(copy, reinterpret_cast<sockaddr*>(&address), &address_size) != 0 ||
+            (address.ss_family != AF_INET && address.ss_family != AF_INET6)) {
+            ::close(copy);
+            return;
+        }
+        stream.socket().assign(address.ss_family == AF_INET6 ? TCP::v6() : TCP::v4(), copy, ec);
         if (ec) {
             ::close(copy);
             return;
@@ -268,6 +298,7 @@ class Connection {
                 fail("worker_busy", "Worker is busy; retry later", 1013);
                 return;
             }
+            owner.emplace(1);
             arm_read(true);
             read();
         });

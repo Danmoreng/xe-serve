@@ -197,6 +197,10 @@ If upstream authentication is enabled, inject credentials at the proxy.
    Version 1 adds `input_id`, `unit_index`, `turn_id` and `epoch`, followed by
    `xe.unit.committed` even for silent or cancelled output. On
    `xe.context_reset` clear conversational assumptions about prior history.
+   If a context rollover interrupts an open turn, both modes first send
+   `response.done` with `reason:"context_reset"` for the old turn. Only
+   version 1 signals a rollover between turns. Its `xe.context_reset`
+   identifies the unit and turn after the reset, before new output.
 4. To interrupt, stop local playback immediately, discard pending output for
    the current epoch and send e.g.
    `{"type":"xe.interrupt","epoch":1,"turn_id":1,"played_samples":12000}`.
@@ -212,7 +216,8 @@ If upstream authentication is enabled, inject credentials at the proxy.
 
 One conversation reserves the model. Ordinary generation gets HTTP 503
 during a call. A busy upgrade returns `worker_busy` and closes with 1013.
-The socket admits four queued inputs plus a terminal close, up to 1 MiB per
+The socket admits four queued inputs, two additional interrupt or reset
+commands (up to 4 KiB each) and a terminal close, up to 1 MiB per
 message, and 24 outbound events / 2 MiB. Overload terminates the connection.
 The initialization, subsequent input and write deadlines are 10, 35 and
 5 seconds. The client must continue reading while sending.

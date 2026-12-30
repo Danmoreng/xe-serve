@@ -96,8 +96,11 @@ template <class Headers> bool allow_origin(const Headers& headers, int port, con
     if (!headers.count("host")) return false;
     const auto& host = headers.at("host");
     auto suffix = ":" + std::to_string(port);
-    return (host == "localhost" + suffix || host == "127.0.0.1" + suffix || host == "[::1]" + suffix) &&
-           o->second == "http://" + host;
+    for (const std::string name : {"localhost", "127.0.0.1", "[::1]"}) {
+        if (host != name + suffix && !(port == 80 && host == name)) continue;
+        if (o->second == "http://" + host || (port == 80 && o->second == "http://" + name)) return true;
+    }
+    return false;
 }
 
 template <class Headers> bool valid_upgrade(const Headers& headers) {
@@ -105,7 +108,7 @@ template <class Headers> bool valid_upgrade(const Headers& headers) {
     if (!has("host") || !has("upgrade") || !has("connection") || !has("sec-websocket-key") ||
         !has("sec-websocket-version") || !has("sec-websocket-protocol"))
         return false;
-    auto token = [](std::string_view list, std::string_view wanted) {
+    auto token = [](std::string_view list, std::string_view wanted, bool exact = false) {
         while (!list.empty()) {
             auto sep = list.find(',');
             auto part = list.substr(0, sep);
@@ -114,7 +117,7 @@ template <class Headers> bool valid_upgrade(const Headers& headers) {
             bool match = part.size() == wanted.size();
             for (size_t j = 0; match && j < part.size(); ++j) {
                 char c = part[j];
-                match = (c >= 'A' && c <= 'Z' ? c + 32 : c) == wanted[j];
+                match = (!exact && c >= 'A' && c <= 'Z' ? c + 32 : c) == wanted[j];
             }
             if (match) return true;
             if (sep == std::string_view::npos) break;
@@ -124,7 +127,7 @@ template <class Headers> bool valid_upgrade(const Headers& headers) {
     };
     const auto& key = headers.at("sec-websocket-key");
     return token(headers.at("connection"), "upgrade") && token(headers.at("upgrade"), "websocket") &&
-           headers.at("sec-websocket-protocol") == "map.realtime" &&
+           token(headers.at("sec-websocket-protocol"), "map.realtime", true) &&
            headers.at("sec-websocket-version") == "13" && key.size() == 24 &&
            key.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/") == 22 &&
            key.ends_with("==") && std::string_view("AQgw").find(key[21]) != std::string_view::npos;
