@@ -335,7 +335,11 @@ inline bool parse_minicpm4_xml_call_impl(
         }
         if (t == "array" || t == "object") {
             try {
-                const JsonVal parsed = JsonParser::parse(s);
+                JsonVal parsed;
+                if (s.find('\0') != std::string::npos || !JsonParser::try_parse_strict(s, parsed, true)) {
+                    err = "invalid JSON for " + t + " parameter";
+                    return false;
+                }
                 if ((t == "array" && parsed.type != JsonVal::Array) ||
                     (t == "object" && parsed.type != JsonVal::Object)) {
                     err = "JSON literal did not match expected type '" + t + "'";

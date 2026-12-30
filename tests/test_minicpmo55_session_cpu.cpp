@@ -218,6 +218,11 @@ void layout() {
     cfg.audio.pool_step = 4;
     assert(plan(10, 512).audio_rows == 12);
     cfg.audio.pool_step = 5;
+    assert(mcpo_live::minimum_fc_rows(cfg, false) == 14);
+    in.width = in.height = 32;
+    in.rgb.resize(32 * 32 * 3);
+    assert(int(plan(10, 1024).ids.size()) == mcpo_live::minimum_fc_rows(cfg, true));
+    in.rgb.clear();
     in.width = 512;
     in.height = 384;
     reject();

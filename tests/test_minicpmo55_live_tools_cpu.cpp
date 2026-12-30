@@ -207,10 +207,21 @@ void rollover() {
     LiveTools fc(opt);
     Trace trace;
     trace.unit(fc, true, {t.no_action});
-    fc.retire(true, true);
+    assert(fc.rollover_turn() == 0);
     assert(fc.ctrl.snapshot().remaining_force_listen == 1);
     fc.retire(true);
     assert(fc.ctrl.snapshot().remaining_force_listen == 2);
+    for (bool cut : {false, true}) {
+        LiveTools open(options());
+        trace.unit(open, true, {22, t.chunk_eos, t.no_action});
+        assert(open.ctrl.open_turn());
+        if (cut) {
+            assert(open.ctrl.interrupt(1));
+            open.retire(false);
+        }
+        assert(open.rollover_turn() == (cut ? 0u : 1u));
+        assert(open.rollover_turn() == 0);
+    }
     int limit = fc.ctrl.config().max_event_rows_per_unit;
     reject([&] { fc.ctrl.lease_pending_events(limit - 1); });
     assert(fc.ctrl.lease_pending_events(limit - 2).count == 0);

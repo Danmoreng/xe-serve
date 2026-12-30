@@ -84,12 +84,17 @@ template <class Test> void fixture(const Process& process, Test test, bool admit
 
 int main() {
     std::signal(SIGPIPE, SIG_IGN);
+    string dense = R"({"type":"input.tool_result","content":{"values":[0)";
+    for (int i = 0; i < 700; i++) dense += ",0";
+    assert(bounded_json(dense + "]}}"));
+    const auto tool = frame(dense + "]}}");
+    for (int i = 0; i < 3500; i++) dense += ",0";
+    assert(!bounded_json(dense + "]}}"));
     const auto init = frame(R"({"type":"session.init","payload":{"xe":{"version":1}}})");
     const auto media = frame(R"({"type":"input.append"})");
     const auto cut = frame(R"({"type":"xe.interrupt","epoch":1})");
     const auto stop = frame(R"({"type":"session.close"})");
     const auto reset = frame(R"({"type":"xe.reset","epoch":2})");
-    const auto tool = frame(R"({"type":"input.tool_result"})");
     for (int overflow : {0, 1, 2, 3, 4, 5}) {
         std::promise<void> release;
         auto allow = release.get_future();

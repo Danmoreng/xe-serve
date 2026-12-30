@@ -219,6 +219,13 @@ class LiveTools {
         }
     }
 
+    uint64_t rollover_turn() {
+        // A cut or cap retires output immediately, before the next media
+        // unit closes the grammar. Never report that turn as aborted twice.
+        const auto abandoned = ctrl.open_turn() && !close_speech ? ctrl.turn_id() : 0;
+        retire(true, true);
+        return abandoned;
+    }
     void retire(bool reset, bool rollover = false) {
         if (reset) {
             ctrl.reset_context(rollover);

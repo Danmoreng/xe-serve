@@ -34,7 +34,8 @@ constexpr size_t max_message = 1024u * 1024;
 constexpr size_t max_output = 2u * 1024 * 1024;
 
 // Bound the size of the parsed tree independently of the encoded media.
-// A normal input has only a handful of fields, including any base64 strings.
+// Allow all eight flat tool schemas (16 parameters each) and dense 1600-byte
+// tool results. The wire byte quota still applies independently.
 bool bounded_json(const std::string& raw) {
     unsigned nodes = 0;
     bool quoted = false, escaped = false;
@@ -48,7 +49,7 @@ bool bounded_json(const std::string& raw) {
             continue;
         }
         if (c == '"') quoted = !quoted;
-        if (!quoted && (c == '[' || c == '{' || c == ',' || c == ':') && ++nodes > 512) return false;
+        if (!quoted && (c == '[' || c == '{' || c == ',' || c == ':') && ++nodes > 4096) return false;
     }
     return !quoted;
 }

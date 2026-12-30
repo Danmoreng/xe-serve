@@ -19,6 +19,23 @@ struct UnitPlan {
     bool rollover = false;
 };
 
+inline int microphone_rows(const MiniCPMO55Config& cfg) {
+    if (cfg.audio.pool_step < 1 || cfg.audio.pool_step > 50)
+        throw std::invalid_argument("MiniCPM-o: invalid audio pool step");
+    return 50 / cfg.audio.pool_step;
+}
+
+// FC init must at least admit a complete microphone unit. Omni always
+// requires one frame. A larger grid is checked before each actual append.
+inline int minimum_fc_rows(const MiniCPMO55Config& cfg, bool omni) {
+    const auto& spec = cfg.vision;
+    int rows = 4 + microphone_rows(cfg);
+    if (omni)
+        rows += 4 + compute_minicpmo55_vision_grid(32, 32, 448, spec.patch_size, spec.downsample_16x)
+                        .num_vision_rows();
+    return rows;
+}
+
 template <class Controller>
 inline UnitPlan plan_unit(const MiniCPMO55Input& in, std::span<const int> text,
                           const std::unordered_set<std::string>& seen, const Controller& ctrl,
@@ -53,9 +70,7 @@ inline UnitPlan plan_unit(const MiniCPMO55Input& in, std::span<const int> text,
         ids.insert(ids.end(), {t.image_end, t.user_video_slot_end});
     }
     if (!in.audio.empty()) {
-        if (cfg.audio.pool_step < 1 || cfg.audio.pool_step > 50)
-            throw std::invalid_argument("MiniCPM-o: invalid audio pool step");
-        plan.audio_rows = 50 / cfg.audio.pool_step;
+        plan.audio_rows = microphone_rows(cfg);
         ids.push_back(t.user_audio_slot_start);
         plan.aud_start = int(ids.size());
         ids.insert(ids.end(), plan.audio_rows, t.audio_placeholder);

@@ -67,7 +67,8 @@ struct MiniCPMO55Session::Impl {
         }
         prefix.insert(prefix.begin(), t.im_start);
         prefix.push_back(t.im_end);
-        const int room = fc ? fc->ctrl.max_unit_rows(3) : ctrl.max_unit_rows(3);
+        const int room = fc ? fc->ctrl.max_unit_rows(mcpo_live::minimum_fc_rows(engine.config(), opt.omni))
+                            : ctrl.max_unit_rows(3);
         if (int(prefix.size()) + room > engine.max_seq())
             throw std::invalid_argument("MiniCPM-o: system prompt exceeds context");
         flush.fc_mode = opt.fc_duplex;
@@ -147,8 +148,7 @@ struct MiniCPMO55Session::Impl {
         seen.insert(in.id);
         if (out.context_reset) {
             if (fc) {
-                if (fc->ctrl.open_turn()) out.aborted_turn = fc->ctrl.turn_id();
-                fc->retire(true, true);
+                out.aborted_turn = fc->rollover_turn();
                 fc->ctrl.validate_media_geometry(bool(plan.img_start), plan.grid.out_h, plan.grid.out_w);
             } else {
                 out.aborted_turn = mcpo_live::rollover_turn(ctrl);

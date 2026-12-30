@@ -116,6 +116,11 @@ console.log('speech',samples,spoken);
 assert.ok(samples>0 && spoken.trim() && !/<(think|tool_call|function|param)\b/.test(spoken));
 assert.ok(call && consumed===1,'fixture must elicit one committed note and one consumed result');
 await result(call,'','duplicate after commit',false);
+send({type:'input.append',input:{input_id:'typed',text:'Goodbye.',
+     audio_base64:Buffer.alloc(64000).toString('base64'),video_frames:image?[image]:[]}});
+const typed=await take('response.unit.started');
+assert.deepEqual(typed.standalone_events,[{event_id:'typed'}]);
+while((await take()).type!=='response.unit.committed') {}
 send({type:'session.close'});
 await take('session.closed');
 assert.equal((await closed).code,1000);
