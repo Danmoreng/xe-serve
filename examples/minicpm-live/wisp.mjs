@@ -8,13 +8,15 @@ import { connect, isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import ipaddr from 'ipaddr.js';
 
+const maxFrame = 64 * 1024;
 const server = new WebSocketServer({
-  noServer: true, clientTracking: false, perMessageDeflate: false, maxPayload: 65536 + 5,
+  noServer: true, clientTracking: false, perMessageDeflate: false, maxPayload: maxFrame + 5,
 });
 const grants = new Map();
 const resolver = new Resolver({ timeout: 1700, tries: 2 });
 const blocked = /(?:^|\.)(?:localhost|local|localdomain|lan|home|internal|corp|intranet|invalid|test|onion|arpa|fritz\.box)$/;
 const maxOutgoing = 256 * 1024, maxIncoming = 3 * 1024 * 1024, windowSize = 12;
+const pauseAt = 512 * 1024, resumeAt = 128 * 1024, hardLimit = 1024 * 1024;
 
 export function eligibleHost(host) {
   return typeof host === 'string' && host.length <= 253 && !blocked.test(host) &&
@@ -48,6 +50,42 @@ export function bindWebAccess(key, peer, tunnel) {
   return true;
 }
 
+// All remote downloads share one WebSocket. Stop reading from TCP well
+// before the hard limit, leaving room for the current read and Wisp control
+// frames. The ws write callbacks wake the streams without a polling timer.
+export function createDownlink(ws, sockets) {
+  let paused = false;
+  function addRemote(remote) {
+    sockets.add(remote);
+    if (paused) remote.pause();
+  }
+  function written(error) {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (error) return ws.terminate();
+    if (!paused || ws.bufferedAmount > resumeAt) return;
+    paused = false;
+    for (const remote of sockets) {
+      if (!remote.destroyed) remote.resume();
+    }
+  }
+  function send(type, id, data) {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (ws.bufferedAmount + data.length + 5 > hardLimit) return ws.terminate();
+    const p = Buffer.allocUnsafe(data.length + 5);
+    p[0] = type;
+    p.writeUInt32LE(id, 1);
+    data.copy(p, 5);
+    ws.send(p, { binary: true }, written);
+    if (!paused && ws.bufferedAmount >= pauseAt) {
+      paused = true;
+      for (const remote of sockets) {
+        if (!remote.destroyed) remote.pause();
+      }
+    }
+  }
+  return { addRemote, send };
+}
+
 export function acceptWebAccess(request, socket, head, key) {
   const grant = grants.get(key);
   if (!grant || grant.client || grant.peer !== socket.remoteAddress || grant.tunnel.destroyed ||
@@ -59,15 +97,7 @@ export function acceptWebAccess(request, socket, head, key) {
     if (grant.client || grant.tunnel.destroyed) return ws.terminate();
     grant.client = ws;
     const active = new Map();
-    function send(type, id, data) {
-      if (ws.readyState !== WebSocket.OPEN) return;
-      if (ws.bufferedAmount > 1024 * 1024) return ws.terminate();
-      const p = Buffer.allocUnsafe(data.length + 5);
-      p[0] = type;
-      p.writeUInt32LE(id, 1);
-      data.copy(p, 5);
-      ws.send(p, { binary: true }, error => { if (error) ws.terminate(); });
-    }
+    const { addRemote, send } = createDownlink(ws, grant.sockets);
     function credit(id, count) {
       const buf = Buffer.alloc(4);
       buf.writeUInt32LE(count);
@@ -100,9 +130,9 @@ export function acceptWebAccess(request, socket, head, key) {
         const address = await resolvePublic(host);
         if (active.get(id) !== item || grant.tunnel.destroyed) return;
         if (!address) return finish(id, 72, item);
-        const remote = connect({ host: address, family: 4, port: 443, timeout: 7500 });
+        const remote = connect({ host: address, family: 4, port: 443, timeout: 7500, highWaterMark: maxFrame });
         item.socket = remote;
-        grant.sockets.add(remote);
+        addRemote(remote);
         remote.on('timeout', () => finish(id, 71, item));
         remote.on('error', () => finish(id, 66, item));
         remote.on('close', () => finish(id, 2, item));
@@ -117,7 +147,7 @@ export function acceptWebAccess(request, socket, head, key) {
           grant.received += data.length;
           if (item.received > maxIncoming || grant.received > 40 * 1024 * 1024)
             return finish(id, 73, item);
-          for (let i=0; i<data.length; i+=65536) send(2, id, data.subarray(i, i + 65536));
+          for (let i = 0; i < data.length; i += maxFrame) send(2, id, data.subarray(i, i + maxFrame));
         });
       } catch {
         finish(id, 66, item);

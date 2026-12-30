@@ -861,7 +861,7 @@ async function begin(text='',cameraQuestion=false){
       agent=new PersonalAgent(options.web && useWeb.checked,cam);
       await Promise.all([agent.start(),loadTerminal()]);
       if(id!==requestId)return;
-      agentSettings=config(agent.web,language(),options.voice);
+      agentSettings=config(agent.web,options,language());
       watchGuest(agent);
       navigator.storage.persist?.().catch(()=>{});
       refreshAgent();

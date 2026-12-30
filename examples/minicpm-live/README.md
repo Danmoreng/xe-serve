@@ -133,8 +133,10 @@ Add both `--minicpm-asr "$DATA/nano"` and `--minicpm-vad "$DATA/vad.safetensors"
 Open **Settings** before a call to choose automatic detection, English,
 German or off. MiniCPM receives the original 16 kHz microphone stream.
 Silero segments it and Cohere revises a single chat bubble per utterance
-through `xe.transcript`. The UI never sends a transcript back as a typed
-prompt. A final short microphone block on hang-up goes only to captions.
+through `xe.transcript`. Both conversation modes omit the transcription
+field when the worker does not advertise microphone captions. The UI
+never sends a transcript back as a typed prompt. A final short microphone
+block on hang-up goes only to captions.
 
 ## Optional browser Linux
 
@@ -191,11 +193,15 @@ page reader can return a partial excerpt of a large document.
 
 The Wisp relay limits guest TCP connections to public IPv4 destinations
 on port 443 while the associated model connection is open. It blocks IP
-literals and local destinations. This permits outbound data and does not
-inspect the content inside TLS. A web page can influence a model. Only
-enable this on a trusted network with a disposable workspace. The default
-server has no relay. Disable web access at the server by omitting
-`--allow-web`.
+literals and local destinations. Downloads share a WebSocket. When the
+send queue reaches 512 KiB, the relay pauses TCP reads, including for
+new streams. It resumes them at 128 KiB or less. The 1 MiB queue limit
+and per-stream transfer limits still apply.
+
+The relay permits outbound data and does not inspect the content inside
+TLS. A web page can influence a model. Only enable this on a trusted
+network with a disposable workspace. The default server has no relay.
+Disable web access at the server by omitting `--allow-web`.
 
 ## Connection options
 

@@ -11,12 +11,17 @@ export function features({ realtime = {}, example = {} } = {}) {
   };
 }
 
-export function conversation(options, language) {
-  // Older conversation-only workers reject unknown fields, even when off.
+export function sessionOptions(options, language) {
+  // Both conversation modes must omit extensions that the worker did not
+  // advertise. Older workers reject unknown fields even when set to "off".
   const xe = { version: 1 };
   if (options.captions) xe.transcription = language;
+  return { generate_audio: options.voice, xe };
+}
+
+export function conversation(options, language) {
   return {
-    fc_duplex: false, generate_audio: options.voice, xe,
+    ...sessionOptions(options, language), fc_duplex: false,
     system_prompt: 'Streaming Omni Conversation. Always reply in English. ' +
       'Keep your answers brief and conversational. You have no live web or weather access.',
   };

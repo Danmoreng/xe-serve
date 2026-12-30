@@ -150,8 +150,28 @@ test('negotiate voice, video, ASR and client tools independently', () => {
   const enabled = { agent: true, web: true };
   assert.equal(features({ example: enabled, realtime: basic }).web, false);
   assert.equal(features({ example: enabled, realtime: full }).web, true);
-  assert.equal(config(false, 'off', false).generate_audio, false);
-  const names = web => config(web, 'off', true).tools.map(t => t.function.name);
+  assert.equal(config(false, off, 'off').generate_audio, false);
+  const names = web => config(web, media, 'off').tools.map(t => t.function.name);
   assert.deepEqual(names(false), ['show_note', 'read_notes', 'linux_shell']);
   assert.ok(names(true).includes('fetch_url'));
+});
+
+test('both session modes omit unsupported ASR and preserve an explicit off for capable workers', () => {
+  const example = { agent: true, web: true };
+  const withoutASR = { ...full };
+  delete withoutASR.transcription;
+  for (const realtime of [withoutASR, { ...full, transcription: false }, full]) {
+    const options = features({ realtime, example });
+    assert.equal(options.agent, true);
+    for (const language of ['auto', 'de', 'en', 'off']) {
+      const expected = realtime.transcription ? { version: 1, transcription: language } : { version: 1 };
+      assert.deepEqual(conversation(options, language).xe, expected);
+      for (const web of [false, true]) {
+        const payload = config(web, options, language);
+        assert.equal(payload.fc_duplex, true);
+        assert.equal(payload.generate_audio, true);
+        assert.deepEqual(payload.xe, expected);
+      }
+    }
+  }
 });

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { sessionOptions } from './options.mjs';
+
 // UI-side owner for the isolated Linux worker. It accepts completed typed
 // calls only, never raw model text. No backend command or file endpoint.
 function tool(name,description,field,maxLength){
@@ -7,7 +9,7 @@ function tool(name,description,field,maxLength){
     required:field?[field]:[],additionalProperties:false
   }}};
 }
-export function config(web,transcription,voice){
+export function config(web,options,language){
   const tools=[
     tool('show_note','Save a requested note or list to notes.txt for future calls. Include the actual note in text.','text',2000),
     tool('read_notes','Read the previously saved notes from notes.txt.'),
@@ -29,9 +31,9 @@ export function config(web,transcription,voice){
     web?'Report facts with their source.':'There is no web access in this conversation.',
     'Your voice speaks English only. Keep all replies in English, even for German questions.',
   ];
-  return {fc_duplex:true,generate_audio:voice,tools,decode_mode:'greedy',
+  return {...sessionOptions(options,language),fc_duplex:true,tools,decode_mode:'greedy',
     decoding_policy:'constrained_decoding',tts_pad_protocol:'revised',
-    system_prompt:instructions.join(' '),xe:{version:1,transcription}};
+    system_prompt:instructions.join(' ')};
 }
 const encoder=new TextEncoder();
 const limited=(text,bytes)=>{
