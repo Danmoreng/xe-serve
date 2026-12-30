@@ -117,7 +117,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/ccache
@@ -137,6 +138,17 @@ jobs:
         run: >-
           python3 tests/cpu_suites.py --group cpp --jobs "$(nproc)"
           --shard-index ${{ matrix.shard }} --shard-count 4
+
+      # A pull request cannot read another pull request's cache; saving on every PR only evicts
+      # main's entries from the repository's 10 GB cache quota.
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
   python-and-binary:
     needs: changes
