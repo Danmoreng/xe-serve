@@ -5,7 +5,7 @@ description: Use before downloading Hugging Face checkpoints — zero-shard comp
 
 # xe-serve quant finder
 
-> **Jump:** §1 Zero-shard inspector & 6 compatibility gates · §2 NemoChonk `params.json` · §3 Quality Pareto & `doctor` fit · §4 Public checkpoints & red flags
+> **Jump:** §1 Zero-shard inspector & 7 compatibility gates · §2 NemoChonk `params.json` · §3 Quality Pareto & `doctor` fit · §4 Public checkpoints & red flags
 
 ## 1. Inspect metadata before downloading shards
 
@@ -14,12 +14,13 @@ python3 tools/xe_check_hf_quant.py <hf_repo_or_local_dir> [--vram-gb 32 --gpus 2
 ```
 
 Reads only `config.json`/`params.json`, `quantization_config.json`, and safetensors index headers:
-1. **Family:** `model_type` (or NemoChonk `params.json`) must match one of the 10 engines (incl. `muse_glimmer` / `muse_glimmer_text`); never trust repo titles.
+1. **Family:** `model_type` (or NemoChonk `params.json`) must match one of the 12 engines (incl. `muse_glimmer` / `muse_glimmer_text`); never trust repo titles.
 2. **EXL3 codebook:** `quant_method: exl3` + **`codebook: mul1`** only (`mcg` and `3inst` fail closed).
 3. **Tensors & bitrates:** matching `.trellis`, `.suh`, `.svh`, `.mul1` groups; routed experts in `{2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0}` bpw.
 4. **MTP / DSpark:** require **both** `mtp.*` tensors and `mtp_bits` (omit `--dspark` / `--mtp-k` when `mtp.*` is absent).
 5. **Qwen4 PLE:** bundled `ngram_embedding.safetensors` must declare `format=exl3_ngram_trellis, codebook=mul1`; otherwise pair external exact `LM4` / `INT8` / `BF16` PLE (never count-pruned).
 6. **DeepSeek Engram:** match `1214`↔`1214` and `1017`↔`1017` external FP8 shards (`model-00047/00048-of-00048.safetensors`, `~189 GiB`); never mix releases.
+7. **`KroQ` (`KRQ1`/`KRZ1` canonical; legacy `XEV4`/`XEZ4` compat):** require `quant_method` in `{kroq, kroq_v1, xefitq_v4p1, xefitq_v4}` (or `kroq_version`), valid `uint32[12]` `KRQ1` (`0x3151524B` LE, `wire_ver=1` or `41`) or legacy `XEV4` (`0x58455634`) headers (`n16 ∈ [24, 96]`, `state_bits ∈ {16, 18}`, `hdr[9]` bits `[23:16]` bijection with `0xFF` sentinel for `n16 ∈ [88, 96]`, `codebook_id ∈ {0,1,2,3}` with `3` only at `<= 2.25 bpw`; explicitly reject broken magic `0x34564558` `"4VEX"`), `FLAG_SUH_IS_FP16` (`1 << 10`) set whenever non-unit `in_scales` are folded into FP16 `suh`, `warped_lut_s8` absent when `FLAG_ZEROSLM_3600` is set, and `KRZ1` (`0x315A524B`) / legacy `XEZ4` (`0x58455A34`) `row_tier_block_prefix` present when using Zipf-MCKP tied `embed_tokens`/`lm_head`. Count **all** bytes (metadata + Zipf tables + alignment + safetensors header) when comparing `effective_bpw`. See `docs/KROQ-GUIDE.md`.
 
 ## 2. Mistral 5 / NemoChonk `params.json` rules (`Nano 95B` & `Flash 422B`)
 
@@ -41,4 +42,4 @@ Prefer held-out KL/Top-1 vs BF16, `-cc 4096` calibration on hybrid/sparse models
 - **DeepSeek-V4.1 `1214`:** `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000` (`2.5 bpw`, `171.4 + 189 GiB` Engram + `3 bpw` DSpark) · `...-EXL3-v3-2.9bpw` (`199 + 189 GiB`) · `joaosump/...-EXL3-2.25bpw` (`150 + 189 GiB`, **no `mtp.*`**).
 - **Qwen4-35B-A3B EXL3 v3 (`Mia-AiLab/...-EXL3-v3-*`):** `12GB`/`16GB`/`3.0bpw`/`3.5bpw`/`24GB` (bundle vision, MTP, `exl3_ngram_trellis`).
 - **Mistral 5 / NemoChonk:** `NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL` (`58 GiB`) · `...Flash.422BA24B.MXFP4-MiSTRAL` (`241 GiB`).
-- **Red flags:** missing `quantization_config.json`, `codebook: mcg|3inst`, `mtp_bits` without `mtp.*`, unverified `1214`/`1017` Engram match, missing NemoChonk `params.json`, disk quotes omitting PLE/Engram, greedy `T=0` speed marketing, mixed-regime headline numbers (GSM8K-only / copy-lookup / chat blended into one rate), undisclosed `top_k`/thinking/output length/concurrency or `T=0` vs `T>0` conflation, and speculative `ndiff = 0` claims with no `T > 0` seeded/KL distribution proof.
+- **Red flags:** missing `quantization_config.json`, `codebook: mcg|3inst`, `mtp_bits` without `mtp.*`, unverified `1214`/`1017` Engram match, missing NemoChonk `params.json`, disk quotes omitting PLE/Engram, `0x4B000000` custom bias shaders, `codebook_id=3` above `2.25 bpw`, broken `0x34564558` (`"4VEX"`) magic, `KRQ1`/`XEV4` checkpoints omitting `svh`/`suh`/`g_scale` or binarizing `suh` when `in_scales != 1` (requiring `FLAG_SUH_IS_FP16`), `total_model_bytes` quotes hiding Zipf index/scale/header bytes, greedy `T=0` speed marketing, mixed-regime headline numbers (GSM8K-only / copy-lookup / chat blended into one rate), undisclosed `top_k`/thinking/output length/concurrency or `T=0` vs `T>0` conflation, and speculative `ndiff = 0` claims with no `T > 0` seeded/KL distribution proof.

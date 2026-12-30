@@ -26,6 +26,7 @@ moe_host_gb_max = min(model_missing_gb, floor(host_ram_gb - max(12, host_ram_gb 
 | **96 / 128 / 256+ GB** | **`<= 72 / 96 / 208`** | `60` GLM-5.3 (100% VRAM+RAM); `96` DeepSeek / NemoChonk Flash (`--ulimit memlock=-1:-1` in Docker) |
 
 - Never lowball `--max-seq` to `128K` when VRAM fits more (up to `1M` on Qwen4, Muse Glimmer 1.5, and NemoChonk). Keep `--moe-cpu-cold` **OFF by default** (opt in only on many-core fast-RAM hosts where `doctor` confirms CPU `>= 1.25×` BCS; dense models like Muse Glimmer 1.5 never use CPU-cold). Cap runaway reasoning with `--thinking-token-budget <N> --thinking-budget-message default` (plus `reasoning_effort` `off|low|medium|high|xhigh` on Muse Glimmer 1.5).
+- **`KroQ` (`KRQ1`/`KRZ1` canonical; legacy `XEV4`/`XEZ4` compat; see `docs/KROQ-GUIDE.md`):** wired across all 12 engines; checkpoints auto-run with `0x3600` zero-SLM decode + `367 TOPS` `s8×s8` prefill ON by default on `xe-serve serve --model <dir>` (exact FP16 auto on `Gemma-4 12B`; no `XE_*` flags needed; live Xe2 E2E silicon validation pending final run). On `> VRAM` MoE (`GLM-5.3`, etc.), `4 KiB`-aligned raw expert slabs give `0 B` `O_DIRECT` pad across all `37` `1/8 bpw` rungs — keep `--moe-host-gb` inside the table above. On `10–16 GB` cards (`B570`/`B580`/`Pro B50`), `Zipf-MCKP 5.0` tied `lm_head` frees significant VRAM (`~343 MiB` on `LFM3-1.7B`, `~1.72 GiB` on `Muse-30B`), reinvested into higher linear `1/8 bpw` rungs at iso-total-bytes.
 
 ## 2. Heterogeneous multi-GPU picker (e.g. `2× B70 + 1× B580`, `76 GB`)
 

@@ -1,10 +1,12 @@
-# Quantizing & Converting Models for `xe-serve` (`XeBit` Pipeline)
+# Quantizing & Converting Models for `xe-serve` (`KroQ`, `EXL3` & `XeBit` Pipelines)
 
-> Complete, reproducible quantization, tier-cutting, PLE N-gram export, Vision extraction, and verification guide for `xe-serve v0.5.0` (`Qwen4-35B-A3B` 4-tier `XeBit4.3` → `XeBit8.6` ladder).
+> **Flagship format — `KroQ` (`KRQ1`/`KRZ1`, Apache-2.0):** For new BF16 → sub-4-bit conversions across all 12 `xe-serve` engines (2-sided Kronecker-Fisher, `1/8 bpw` Bresenham, `Lever F`, `Zipf-MCKP`, `+0 B` Forward-KL healing, `0x3600` zero-SLM, `4 KiB` MoE slabs), use **[`KROQ-GUIDE.md`](KROQ-GUIDE.md)** and the standalone Apache-2.0 **[`kroq`](https://github.com/SergiioB/kroq)** repository.
+>
+> **Open `EXL3 (mul1)` checkpoints:** load directly with zero conversion; see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md).
+>
+> **This page** documents the in-repo `XeBit`, `gptq_sym4_g64`, `nvfp4_modelopt`, Vision extraction, and shared PLE N-gram export pipelines.
 
-> **`v0.15.0`:** open EXL3 (`mul1`) checkpoints load directly with no conversion. To make or pick one, use [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md); this page covers the XeBit pipeline.
-
-All conversion scripts live in [`tools/`](../tools/) and are standalone Python CLIs requiring only `torch`, `numpy`, and `safetensors`:
+All in-repo conversion scripts live in [`tools/`](../tools/) and are standalone Python CLIs requiring only `torch`, `numpy`, and `safetensors`:
 
 | Tool | Purpose | Output |
 |---|---|---|

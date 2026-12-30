@@ -1,0 +1,49 @@
+name: CI Watchdog
+
+# Keeps the `ci: *` labels and sticky status comments on open pull requests truthful, and makes
+# the invisible state visible: GitHub holds the workflow runs of first-time contributors in
+# `action_required` until a maintainer approves them, and a held run shows up nowhere in the
+# pull request list. This is the safety net for that case.
+#
+#   workflow_run  after each CI run: refreshes only the pull request that run belongs to
+#   schedule      every 30 minutes: refreshes every open pull request
+#
+# SECURITY: runs in the base-repository context with write access. It never checks out or
+# executes pull request code and never echoes a PR title or body into a comment.
+
+on:
+  workflow_run:
+    workflows: ["Static & CPU Regression Gates"]
+    types: [completed]
+  schedule:
+    - cron: "17,47 * * * *"   # off the hour: GitHub drops cron jobs that all fire at :00
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: ci-watchdog
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    if: github.repository == 'SergiioB/xe-serve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@v4
+
+      - name: Refresh labels, status comments and held-run approvals
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional. A fine-grained PAT with `actions: write` lets the bot approve CI runs that
+          # GitHub holds for first-time contributors. Without it such runs are labelled only.
+          CI_APPROVER_TOKEN: ${{ secrets.CI_APPROVER_TOKEN }}
+          # Optional Discord webhook: one digest line per pull request that needs attention.
+          DISCORD_CI_WEBHOOK: ${{ secrets.DISCORD_CI_WEBHOOK }}
+        run: python3 scripts/ci/ci_watchdog.py

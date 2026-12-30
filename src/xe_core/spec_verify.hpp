@@ -45,6 +45,13 @@ inline XeSpecVerifyResult xe_verify_greedy_rows(const int* next_toks, const int*
     return r;
 }
 
+// Coupled Gumbel-Max verification: given target tokens [0..k] sampled with the exact same position-keyed
+// Coupled Gumbel-Max law as serial decode (gen_pos = pos + 1 + r), accept the longest matching prefix
+// and return target_toks[accepted] as the bonus token. Guarantees bit-exact ndiff == 0 vs serial decode.
+inline XeSpecVerifyResult xe_verify_coupled_gumbel_rows(const int* target_toks, const int* drafts, int k) noexcept {
+    return xe_verify_greedy_rows(target_toks, drafts, k);
+}
+
 // Point-mass target-sample matching over pre-extracted GPU top-K rows [1 + k, stride_k].
 template <class SamplerT, class ParamsT>
 inline XeSpecVerifyResult xe_verify_topk_rows(SamplerT& sampler, const float* tk_v, const int* tk_i,

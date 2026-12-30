@@ -1744,6 +1744,99 @@ def check_subgroup_reqd_size():
     print(f"[PASS] Subgroup intel_reqd_sub_group_size gate ({len(cl_files)} .cl files, 0 unannotated subgroup kernels)")
 
 
+
+
+def check_math_family_consistency(kernels_dir=None):
+    """Enforce consistent fast-math & FP_CONTRACT semantics within each // @parity-family: <name>."""
+    kdir = kernels_dir or os.path.join(ROOT, "kernels")
+    families = {}
+    for path in sorted(glob.glob(os.path.join(kdir, "*.cl"))):
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+        m = re.search(r"//\s*@parity-family:\s*([A-Za-z0-9_.-]+)", text)
+        if not m:
+            continue
+        fam = m.group(1)
+        # Strip line comments before checking math primitives.
+        code = re.sub(r"//.*", "", text)
+        uses_native_exp = bool(re.search(r"\bnative_exp\s*\(", code))
+        uses_std_exp = bool(re.search(r"(?<![A-Za-z0-9_])exp\s*\(", code))
+        uses_native_recip = bool(re.search(r"\bnative_recip\s*\(", code))
+        uses_std_div = bool(re.search(r"\b1\.0f\s*/\s*[A-Za-z_(]", code))
+        fp_contract_off = bool(re.search(r"#\s*pragma\s+OPENCL\s+FP_CONTRACT\s+OFF\b", text))
+        families.setdefault(fam, []).append(
+            {
+                "file": os.path.basename(path),
+                "native_exp": uses_native_exp,
+                "std_exp": uses_std_exp,
+                "native_recip": uses_native_recip,
+                "std_div": uses_std_div,
+                "fp_contract_off": fp_contract_off,
+            }
+        )
+
+    errors = []
+    for fam, members in sorted(families.items()):
+        if len(members) < 2:
+            continue
+        if any(m["native_exp"] for m in members) and any(m["std_exp"] for m in members):
+            errors.append(
+                f"parity-family '{fam}' mixes native_exp() and exp(): "
+                + ", ".join(f"{m['file']}(native={m['native_exp']},std={m['std_exp']})" for m in members)
+            )
+        if any(m["native_recip"] for m in members) and any(m["std_div"] for m in members):
+            errors.append(
+                f"parity-family '{fam}' mixes native_recip() and 1.0f/: "
+                + ", ".join(f"{m['file']}(native_recip={m['native_recip']},std_div={m['std_div']})" for m in members)
+            )
+        contracts = {m["fp_contract_off"] for m in members}
+        if len(contracts) > 1:
+            errors.append(
+                f"parity-family '{fam}' mismatches '#pragma OPENCL FP_CONTRACT OFF': "
+                + ", ".join(f"{m['file']}(off={m['fp_contract_off']})" for m in members)
+            )
+    if errors:
+        raise AssertionError("OpenCL parity-family math drift detected:\n  " + "\n  ".join(errors))
+    print(f"[PASS] OpenCL parity-family math consistency ({len(families)} tagged families, 0 mismatches)")
+
+
+def check_skill_budget(skills_dir=None, max_kb=None):
+    """Enforce active skills/**/*.md stays compact and all 3 elemental skills exist."""
+    import json
+
+    sdir = skills_dir or os.path.join(ROOT, "skills")
+    if max_kb is None:
+        goals_path = os.path.join(ROOT, "perf", "goals.json")
+        if os.path.exists(goals_path):
+            with open(goals_path, encoding="utf-8") as f:
+                max_kb = float(json.load(f)["global_invariants"]["skills_markdown_budget_kb"])
+        else:
+            max_kb = 95.0
+
+    required = [
+        os.path.join("design-principles", "SKILL.md"),
+        os.path.join("project-goals", "SKILL.md"),
+        os.path.join("empirical-research", "SKILL.md"),
+    ]
+    missing = [r for r in required if not os.path.isfile(os.path.join(sdir, r)) or os.path.getsize(os.path.join(sdir, r)) == 0]
+    if missing:
+        raise AssertionError(f"Missing or empty elemental skills under {sdir}: {missing}")
+
+    md_files = []
+    for dirpath, _dirnames, filenames in os.walk(sdir):
+        for fn in filenames:
+            if fn.endswith(".md"):
+                md_files.append(os.path.join(dirpath, fn))
+    total_bytes = sum(os.path.getsize(p) for p in md_files)
+    total_kb = total_bytes / 1024.0
+    if total_kb > max_kb:
+        raise AssertionError(
+            f"Active skills/**/*.md budget exceeded: {total_kb:.1f} KB > {max_kb:.1f} KB across {len(md_files)} files. "
+            "Move reference material to docs/reference/ or docs/models/."
+        )
+    print(f"[PASS] Active skills budget ({len(md_files)} files, {total_kb:.1f}/{max_kb:.1f} KB, 3 elemental skills present)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -1770,4 +1863,6 @@ if __name__ == "__main__":
     check_igc_2d_block_vector_ptr_bug()
     check_slm_reduction_result_slot()
     check_qwen4_slot_tables_sized()
+    check_math_family_consistency()
+    check_skill_budget()
     print("ALL STATIC STABILITY GATES PASSED!")

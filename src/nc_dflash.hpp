@@ -6,6 +6,7 @@
 #include "env_flag.hpp"
 #include "int8_vnni_upload.hpp"
 #include "nc_dflash_config.hpp"
+#include "nc_dflash_prefix.hpp"
 #include "nc_dflash_replay.hpp"
 #include "nc_dflash_head.hpp"
 #include "nc_dflash_layout.hpp"
@@ -438,6 +439,37 @@ public:
     }
     void capture(int block_index, const void* src, int row_offset, int m) {
         nc_dflash_capture(rt, k_readout, taps, tap_capacity, block_index, src, row_offset, m);
+    }
+    NcDraftPrefixLayout prefix_layout(int target_pos) const {
+        static_assert(KV == NcDraftPrefixLayout::heads && D == NcDraftPrefixLayout::head_dim);
+        NcDraftPrefixLayout layout{target_pos, max_seq, kv_i8, {}};
+        for (size_t i = 0; i < layers.size(); ++i) layout.caps[i] = layers[i].cap;
+        return layout;
+    }
+    void* prefix_plane(size_t layer, size_t plane) const {
+        const auto& w = layers.at(layer);
+        const auto ptr = std::array<void*, 4>{w.key, w.value, w.k_sc, w.v_sc}.at(plane);
+        if (!ptr) throw std::logic_error("Nano DFlash2: missing prefix plane");
+        return ptr;
+    }
+    // Called inside the stage DMA guard. The owner synchronizes before the
+    // snapshot leaves scope or the next forward reads the restored rows.
+    void capture_prefix(NcDraftPrefix& snap, int target_pos) {
+        graphs.require_healthy(rt);
+        if (pos != target_pos) throw std::logic_error("Nano DFlash2: target and draft prefix positions differ");
+        snap.layout = prefix_layout(target_pos);
+        snap.data.resize(snap.layout.bytes());
+        snap.layout.spans([&](size_t i, size_t plane, size_t off, size_t n) {
+            rt.d2h(snap.data.data() + off, prefix_plane(i, plane), n);
+        });
+    }
+    void restore_prefix(const NcDraftPrefix& snap, int target_pos) {
+        graphs.require_healthy(rt);
+        snap.validate(prefix_layout(target_pos));
+        snap.layout.spans([&](size_t i, size_t plane, size_t off, size_t n) {
+            rt.h2d(prefix_plane(i, plane), snap.data.data() + off, n); // h2d-batch-synced
+        });
+        pos = target_pos;
     }
     void reset() {
         graphs.require_healthy(rt);

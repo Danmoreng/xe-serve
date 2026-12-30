@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.19.0 LANGUAGES CXX)
+project(xe_serve VERSION 0.20.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -128,12 +128,13 @@ if(WIN32)
     if(NOT XE_LEVEL_ZERO_LIB)
         set(XE_LEVEL_ZERO_LIB "ze_loader")
     endif()
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
     set(XE_WIN32_INC "${CMAKE_CURRENT_SOURCE_DIR}/src/win32_compat")
     set(XE_WIN32_FI "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform_compat.hpp")
     set(XE_CLI_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
     set(XE_HTTP_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
     set(XE_ENGINE_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
-    set(XE_LINK_LIBS ${XE_LEVEL_ZERO_LIB} ws2_32 Threads::Threads)
+    set(XE_LINK_LIBS ${XE_LEVEL_ZERO_LIB} ws2_32 delayimp.lib Threads::Threads)
 else()
     set(XE_CLI_FLAGS -Os -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
     set(XE_HTTP_FLAGS -O2 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
@@ -152,6 +153,7 @@ target_compile_options(xe_serve_cli_os PRIVATE ${XE_CLI_FLAGS})
 add_library(xe_serve_http_o2 OBJECT
     src/http_server.cpp
     src/launcher_server.cpp
+    src/router_server.cpp
     src/checkpoint_inspect.cpp
     src/xecores_bench.cpp
 )
@@ -169,6 +171,10 @@ add_executable(xe-serve
     src/nemochonk_model.cpp
     src/muse_glimmer_model.cpp
     src/muse_glimmer_vision.cpp
+    src/minicpmo55_model.cpp
+    src/minicpmo55_vision.cpp
+    src/minicpmo55_audio.cpp
+    src/minicpmo55_talker.cpp
     src/nemochonk_vision.cpp
     src/vision_sidecar.cpp
     src/gemma4_model.cpp
@@ -193,11 +199,15 @@ add_executable(xe-serve
     src/tokenizer.cpp
     src/structured_output.cpp
     src/safetensors.cpp
+    src/xefitq_v4_runtime.cpp
     src/l0_runtime.cpp
 )
 target_include_directories(xe-serve PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
 target_compile_options(xe-serve PRIVATE ${XE_ENGINE_FLAGS})
 target_link_libraries(xe-serve PRIVATE ${XE_LINK_LIBS})
+if(WIN32)
+    target_link_options(xe-serve PRIVATE /DELAYLOAD:ze_loader.dll)
+endif()
 if(XE_FAST_LINKER_FLAG AND NOT WIN32)
     target_link_options(xe-serve PRIVATE ${XE_FAST_LINKER_FLAG})
 endif()
@@ -296,6 +306,35 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
     target_link_libraries(test_qwen4_vision_residency_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
+# Optional two-slot MTP and rejection check against serial, full-vocabulary logits.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_nemochonk_pair_gpu.cpp")
+    add_executable(check_nemochonk_pair_gpu EXCLUDE_FROM_ALL
+        tests/check_nemochonk_pair_gpu.cpp
+        src/nemochonk_model.cpp
+        src/qwen4_model.cpp
+        src/l0_runtime.cpp
+        src/safetensors.cpp
+    )
+    target_include_directories(check_nemochonk_pair_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(check_nemochonk_pair_gpu PRIVATE ${XE_ENGINE_FLAGS})
+    target_link_libraries(check_nemochonk_pair_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
+
+# Optional single-GPU check of Nano DFlash2 prefix restoration after sliding KV wraparound.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_nemochonk_dflash_prefix_gpu.cpp")
+    add_executable(check_nemochonk_dflash_prefix_gpu EXCLUDE_FROM_ALL
+        tests/check_nemochonk_dflash_prefix_gpu.cpp
+        src/nemochonk_model.cpp
+        src/qwen4_model.cpp
+        src/l0_runtime.cpp
+        src/safetensors.cpp
+        src/xefitq_v4_runtime.cpp
+    )
+    target_include_directories(check_nemochonk_dflash_prefix_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(check_nemochonk_dflash_prefix_gpu PRIVATE ${XE_ENGINE_FLAGS})
+    target_link_libraries(check_nemochonk_dflash_prefix_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
+
 # GPU check of the NemoChonk Pixtral vision encoder against reference embeddings (no text model loaded).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_vision_gpu.cpp")
     add_executable(test_nemochonk_vision_gpu EXCLUDE_FROM_ALL
@@ -360,8 +399,10 @@ foreach(turbo_test test_agentic_turbo_cpu test_agentic_turbo_loop_cpu)
     endif()
 endforeach()
 foreach(q4_cpu_test
+    test_3plane_int8_attn_cpu
     test_bandwidth_drafting_cpu
     test_dspine_b16_cpu
+    test_certified_lm_head_cpu
     test_q4_asymmetric_kv_cpu
     test_qwen4_swarm_scheduler_cpu
     test_gdn_bf16_sstate_cpu
@@ -449,3 +490,45 @@ foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
         target_link_libraries(${nh_gpu} PRIVATE ze_loader Threads::Threads)
     endif()
 endforeach()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_certified_lm_head_gpu.cpp")
+    add_executable(bench_certified_lm_head_gpu EXCLUDE_FROM_ALL
+        tests/bench_certified_lm_head_gpu.cpp
+        src/l0_runtime.cpp
+    )
+    target_include_directories(bench_certified_lm_head_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(bench_certified_lm_head_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(bench_certified_lm_head_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_xefitq_v4_cpu.cpp")
+    add_executable(test_xefitq_v4_cpu EXCLUDE_FROM_ALL tests/test_xefitq_v4_cpu.cpp src/safetensors.cpp)
+    target_include_directories(test_xefitq_v4_cpu PRIVATE src)
+    target_compile_options(test_xefitq_v4_cpu PRIVATE -O2 -Wall -Wextra -Wuninitialized -Werror)
+    target_compile_definitions(test_xefitq_v4_cpu PRIVATE XE_SAFETENSORS_CPU_ONLY)
+    target_link_libraries(test_xefitq_v4_cpu PRIVATE Threads::Threads)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zero_wait_sampler_cpu.cpp")
+    add_executable(test_zero_wait_sampler_cpu EXCLUDE_FROM_ALL tests/test_zero_wait_sampler_cpu.cpp)
+    target_include_directories(test_zero_wait_sampler_cpu PRIVATE src)
+    target_compile_options(test_zero_wait_sampler_cpu PRIVATE -O2 -Wall -Wextra -Wuninitialized -Werror)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_zero_wait_l0_gpu.cpp")
+    add_executable(bench_zero_wait_l0_gpu EXCLUDE_FROM_ALL tests/bench_zero_wait_l0_gpu.cpp src/l0_runtime.cpp)
+    target_include_directories(bench_zero_wait_l0_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(bench_zero_wait_l0_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(bench_zero_wait_l0_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_qsa_3plane_verify_gpu.cpp")
+    add_executable(bench_qsa_3plane_verify_gpu EXCLUDE_FROM_ALL
+        tests/bench_qsa_3plane_verify_gpu.cpp
+        src/l0_runtime.cpp
+    )
+    target_include_directories(bench_qsa_3plane_verify_gpu PRIVATE src)
+    target_compile_options(bench_qsa_3plane_verify_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(bench_qsa_3plane_verify_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_p2p_mailbox_vs_bcs_gpu.cpp")
+    add_executable(bench_p2p_mailbox_vs_bcs_gpu EXCLUDE_FROM_ALL tests/bench_p2p_mailbox_vs_bcs_gpu.cpp src/l0_runtime.cpp)
+    target_include_directories(bench_p2p_mailbox_vs_bcs_gpu PRIVATE src ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(bench_p2p_mailbox_vs_bcs_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(bench_p2p_mailbox_vs_bcs_gpu PRIVATE ${XE_LINK_LIBS})
+endif()

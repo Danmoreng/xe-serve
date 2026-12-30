@@ -1242,8 +1242,10 @@ void test_mistral_tools(int port, const Tokenizer& tok, bool constrained) {
             check(has(status_of(part), " 200 ") && clean(part) && !has(part, "[TOOL_") && has(part, R"("finish_reason":"stop")"),
                   label + " hides a native opener cut by a stop sequence", part);
             const auto second = send(good + "[TOOL_CALLS]read", R"(,"stop":["CALLS]read"])");
-            check(clean(second) && !has(second, "[TOOL_") && has(second, R"("finish_reason":"stop")"),
-                  label + " withholds the batch if a stop splits the next opener", second);
+            check(has(status_of(second), " 200 ") && has(second, c.call) && has(second, R"("name":"edit")") &&
+                      has(second, R"("finish_reason":"tool_calls")") && !has(second, "[TOOL_") &&
+                      !has(second, "[TOOL_CALLS]") && !has(second, "[ARGS]") && !has(second, R"("error")"),
+                  label + " preserves the valid sibling and hides a stop-cut opener", second);
             const auto example = send(good, R"(,"stop":["CALLS]"])", false);
             check(has(example, "[TOOL_") && !has(example, c.call),
                   label + " keeps a literal opener fragment before a stop", example);
@@ -1284,8 +1286,9 @@ void test_mistral_tools(int port, const Tokenizer& tok, bool constrained) {
                   has(cut, R"("reason":"max_output_tokens")") && !has(cut, c.error),
               label + " preserves the token limit without exposing a partial edit", cut);
         const auto mixed = send(good + "[TOOL_CALLS]read");
-        check(clean(mixed) && has(mixed, c.error) && !has(mixed, c.done) && !has(mixed, "response.function_call_arguments"),
-              label + " withholds the first call when the second lacks [ARGS]", mixed);
+        check(has(mixed, c.done) && has(mixed, c.call) && has(mixed, "response.function_call_arguments") &&
+                  !has(mixed, "[TOOL_CALLS]") && !has(mixed, "[ARGS]") && !has(mixed, c.error),
+              label + " preserves the first call and sanitizes a sibling lacking [ARGS]", mixed);
         const auto literal = send(good, "", false);
         check(has(literal, c.done) && has(literal, json_escape(good)) && !has(literal, c.call),
               label + " keeps the same spelling encoded as ordinary bytes in text", literal);

@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
+# Disciplined command wrapper for local/agent runs:
+#   - enforces a wall-clock timeout
+#   - caps noisy terminal output while preserving the full log file
+#   - supports --cpu-only guard (blocks accidental GPU execution)
+#   - supports --gpu-lock <id> advisory flock so concurrent runs never collide on one GPU
+#
+# Usage:
+#   ./scripts/xe-exec [--cpu-only] [--gpu-lock <id>] [--timeout <sec>] [--max-lines <n>] -- <cmd...>
+
+set -euo pipefail
+
+CPU_ONLY=0
+GPU_LOCK=""
+TIMEOUT_SEC=600
+MAX_LINES=120
+LOG_DIR="${TMPDIR:-/tmp}"
+
+usage() {
+  echo "Usage: ./scripts/xe-exec [--cpu-only] [--gpu-lock <id>] [--timeout <sec>] [--max-lines <n>] -- <cmd...>"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cpu-only)
+      CPU_ONLY=1
+      shift
+      ;;
+    --gpu-lock)
+      [ $# -ge 2 ] || { echo "[xe-exec] --gpu-lock requires a GPU index" >&2; exit 2; }
+      GPU_LOCK="$2"
+      shift 2
+      ;;
+    --timeout)
+      [ $# -ge 2 ] || { echo "[xe-exec] --timeout requires seconds" >&2; exit 2; }
+      TIMEOUT_SEC="$2"
+      shift 2
+      ;;
+    --max-lines)
+      [ $# -ge 2 ] || { echo "[xe-exec] --max-lines requires an integer" >&2; exit 2; }
+      MAX_LINES="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      echo "[xe-exec] unknown option: $1 (did you forget '--'?)" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ $# -eq 0 ]; then
+  echo "[xe-exec] missing command after '--'" >&2
+  usage >&2
+  exit 2
+fi
+
+if [ "$CPU_ONLY" -eq 1 ] && [ -n "$GPU_LOCK" ]; then
+  echo "[xe-exec] cannot combine --cpu-only and --gpu-lock" >&2
+  exit 2
+fi
+
+CMD_STR="$*"
+if [ "$CPU_ONLY" -eq 1 ]; then
+  if printf '%s' "$CMD_STR" | grep -Eq '(^|[ /])(xe-serve|xe_exact_parity_harness\.py|xe_release_bench\.py)($| )'; then
+    echo "[xe-exec] BLOCKED: GPU binary/harness requested under --cpu-only: $CMD_STR" >&2
+    exit 3
+  fi
+  export ZE_AFFINITY_MASK=""
+fi
+
+TS="$(date +%Y%m%d_%H%M%S)_$$"
+LOG_FILE="${LOG_DIR}/xe-exec-${TS}.log"
+T0="$(date +%s)"
+
+run_inner() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=10 "${TIMEOUT_SEC}" "$@"
+  else
+    "$@"
+  fi
+}
+
+RC=0
+if [ -n "$GPU_LOCK" ]; then
+  LOCK_FILE="${LOG_DIR}/xe-gpu-${GPU_LOCK}.lock"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+      echo "[xe-exec] BLOCKED: GPU ${GPU_LOCK} lock (${LOCK_FILE}) is held by another run." >&2
+      exit 4
+    fi
+  fi
+  export ZE_AFFINITY_MASK="${GPU_LOCK}"
+  set +e
+  run_inner "$@" >"$LOG_FILE" 2>&1
+  RC=$?
+  set -e
+else
+  set +e
+  run_inner "$@" >"$LOG_FILE" 2>&1
+  RC=$?
+  set -e
+fi
+
+T1="$(date +%s)"
+ELAPSED=$((T1 - T0))
+TOTAL_LINES="$(wc -l <"$LOG_FILE" | tr -d ' ')"
+
+if [ "$TOTAL_LINES" -le "$MAX_LINES" ]; then
+  cat "$LOG_FILE"
+else
+  HEAD_N=$((MAX_LINES / 3))
+  TAIL_N=$((MAX_LINES - HEAD_N))
+  head -n "$HEAD_N" "$LOG_FILE"
+  echo "... [xe-exec truncated $((TOTAL_LINES - MAX_LINES)) lines; full log: ${LOG_FILE}] ..."
+  tail -n "$TAIL_N" "$LOG_FILE"
+fi
+
+echo "[xe-exec] rc=${RC} elapsed=${ELAPSED}s lines=${TOTAL_LINES} log=${LOG_FILE}"
+exit "$RC"
