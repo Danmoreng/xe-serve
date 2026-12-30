@@ -274,6 +274,8 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
         raw_map.emplace(name, std::move(desc));
     }
     manifest_ = validate_minicpmo55_manifest(cfg_, raw_map, opts.model_dir, base_meta);
+    if (!opts.voice_file.empty() && (!opts.load_talker || !manifest_.has_tts))
+        throw std::invalid_argument("MiniCPM-o: native voice requires Talker weights");
 
     l0_.allow_kernel_spills_ = opts.allow_spills;
 
@@ -514,6 +516,8 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
         talker_ = std::make_unique<MiniCPMO55Talker>(
             l0_, cfg_, st_, manifest_, mod_vis_, mod_q4_, mod_q4_128_, mod_mcpo_, mod_ops_);
     }
+    if (!opts.voice_file.empty())
+        voice_ = std::make_unique<MiniCPMO55Voice>(l0_, mod_mcpo_, opts.voice_file);
 
     reset_state();
 
@@ -525,6 +529,7 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
 }
 
 MiniCPMO55Engine::~MiniCPMO55Engine() {
+    voice_.reset();
     talker_.reset();
     audio_.reset();
     vision_.reset();

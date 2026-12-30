@@ -93,3 +93,36 @@ acoustic IDs with any lookahead. For example, a short padded final turn is
 `1 2 6 30 0 4218 4218 4218 1709 719 2573 867 6380`. A new turn starts after
 each final batch. Output is raw mono float32 at 24,000 samples per second.
 `tests/test_minicpmo55_voice_cpu.cpp` covers the DSP and input contracts.
+
+## 6. Conversation mode
+
+Set `MiniCPMO55LoadOptions::load_audio` for realtime input. For speech also
+enable `load_talker` and set `voice_file` to the prepared voice. The engine
+loads it into its existing Level Zero runtime and counts its allocations in
+`vram_bytes()`. A session owns exclusive use of the engine. Append a unique ID
+and at least one of RGB888, 16,000 normalized mono samples or ordinary text.
+A text-only append does not fabricate microphone frames. A listen decision
+may produce an empty answer. Continue sending units at the microphone cadence.
+
+The implementation reserves the complete unit before advancing streaming
+encoders. A full context starts a fresh system prefix and reports
+`context_reset`. Previous history is lost. At the Talker limit the turn
+finishes with `turn_limit`. Interrupts are idempotent and take effect on a
+closed unit boundary. A failed device operation requires a fresh session.
+No partial GDN rollback or mid-token audio cancellation is attempted.
+The text sampler reads full FP32 logits for the untruncated EOS draw and
+uses a separate 512-token repetition window. Native RNG streams are
+deterministic for a given seed and build. They do not reproduce PyTorch RNG.
+
+```sh
+cmake --build build --target check_minicpmo55_session_gpu
+scripts/xe-exec --gpu-lock 0 --timeout 150 -- build/check_minicpmo55_session_gpu \
+    "$MODEL" "$BASE" kernels voice.safetensors question.raw answer.f32
+```
+
+Provide a synthetic mono 16 kHz signed 16-bit little-endian fixture asking
+about a camera image. The test generates a red circle, checks a caption-only
+reset, invalid-input isolation and interruption, then feeds the question with
+one frame per second. It runs unpaced, prints generated text locally and
+writes mono 24 kHz float32. Inspect the caption and recording for semantic
+correctness. The probe checks ordering, sample validity and a final event.

@@ -147,7 +147,7 @@ struct MiniCPMO55Voice::Impl {
     }
     void copy(DevicePtr dst, DevicePtr src, int n) { rt.d2d(dst, src, static_cast<size_t>(n) * 4); }
 
-    Impl(L0Runtime& r, const string& kernel_dir, const string& file) : rt(r), mem(r) {
+    Impl(L0Runtime& r, ze_module_handle_t module, const string& file) : rt(r), mem(r) {
         SafetensorsStore st;
         st.open_file(file);
         auto it = st.metadata().find("format");
@@ -164,7 +164,6 @@ struct MiniCPMO55Voice::Impl {
         std::copy_n(codes.begin(), 3, codes.end() - 3);
         prefix = 2 * static_cast<int>(ids.shape[0]);
         capacity = prefix + history_limit;
-        auto module = rt.load_module(kernel_dir, "minicpmo55_ops");
         gemm = rt.get_kernel(module, "mcpo_voice_matmul");
         small = rt.get_kernel(module, "mcpo_voice_dot");
         normalize = rt.get_kernel(module, "mcpo_voice_norm");
@@ -572,7 +571,13 @@ struct MiniCPMO55Voice::Impl {
 };
 
 MiniCPMO55Voice::MiniCPMO55Voice(L0Runtime& rt, const string& kernel_dir, const string& path)
-    : impl_(std::make_unique<Impl>(rt, kernel_dir, path)) {}
+    : MiniCPMO55Voice(
+          rt,
+          rt.load_module(kernel_dir, "minicpmo55_ops",
+                         "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread"),
+          path) {}
+MiniCPMO55Voice::MiniCPMO55Voice(L0Runtime& rt, ze_module_handle_t module, const string& path)
+    : impl_(std::make_unique<Impl>(rt, module, path)) {}
 MiniCPMO55Voice::~MiniCPMO55Voice() = default;
 void MiniCPMO55Voice::reset() { impl_->reset(); }
 size_t MiniCPMO55Voice::vram_bytes() const noexcept { return impl_->mem.bytes; }

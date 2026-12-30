@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#pragma once
+
+#include "minicpmo55_duplex.hpp"
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+class Tokenizer;
+namespace xe2 {
+class MiniCPMO55Engine;
+
+struct MiniCPMO55SessionOptions {
+    bool generate_audio = true;
+    bool greedy = false;
+    uint32_t seed = 1;
+    double speak_threshold = 0.3;
+    int force_listen_count = 0;
+    std::string system_prompt = "Streaming Omni Conversation.";
+};
+
+// A sealed input unit. Empty audio is distinct from a second of silence.
+// RGB888 is unsliced. No client file names, raw token IDs or precomputed embeddings.
+struct MiniCPMO55Input {
+    std::string id, text;
+    std::vector<float> audio;
+    std::vector<uint8_t> rgb;
+    int width = 0, height = 0;
+};
+
+struct MiniCPMO55Output {
+    std::string input_id;
+    uint64_t epoch = 0, unit = 0, turn = 0;
+    MiniCPMO55LsDecision decision;
+    std::string text;
+    std::vector<float> pcm;
+    bool turn_end = false, turn_limit = false, context_reset = false;
+    int image_rows = 0, audio_rows = 0, kv = 0;
+};
+
+// One exclusive owner of a resident MiniCPMO55Engine. Serialize calls on the
+// inference thread. Close at unit boundaries. After an execution failure only
+// close is legal. Invalid inputs rejected before prefill do not mutate caches.
+class MiniCPMO55Session {
+  public:
+    using Ack = MiniCPMO55NoFcController::InterruptAck;
+    MiniCPMO55Session(MiniCPMO55Engine& engine, const Tokenizer& tok,
+                      const MiniCPMO55SessionOptions& options);
+    ~MiniCPMO55Session();
+    MiniCPMO55Session(const MiniCPMO55Session&) = delete;
+    MiniCPMO55Session& operator=(const MiniCPMO55Session&) = delete;
+
+    MiniCPMO55Output append(const MiniCPMO55Input& input);
+    Ack interrupt(uint64_t epoch);
+    void close();
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+} // namespace xe2

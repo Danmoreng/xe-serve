@@ -176,6 +176,7 @@ add_executable(xe-serve
     src/minicpmo55_audio.cpp
     src/minicpmo55_talker.cpp
     src/minicpmo55_voice.cpp
+    src/minicpmo55_session.cpp
     src/nemochonk_vision.cpp
     src/vision_sidecar.cpp
     src/gemma4_model.cpp
@@ -318,6 +319,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
     target_include_directories(test_qwen4_vision_residency_gpu PRIVATE src)
     target_compile_options(test_qwen4_vision_residency_gpu PRIVATE -O2 -Wall -Wextra)
     target_link_libraries(test_qwen4_vision_residency_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+
+# Optional streaming integration check with the W4 checkpoint and a prepared voice.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_minicpmo55_session_gpu.cpp")
+    add_executable(check_minicpmo55_session_gpu EXCLUDE_FROM_ALL
+        tests/check_minicpmo55_session_gpu.cpp
+        src/minicpmo55_model.cpp src/minicpmo55_audio.cpp src/minicpmo55_talker.cpp
+        src/minicpmo55_vision.cpp src/minicpmo55_voice.cpp src/minicpmo55_session.cpp
+        src/qwen4_vision.cpp src/vision_sidecar.cpp src/tokenizer.cpp
+        src/structured_output.cpp src/l0_runtime.cpp src/safetensors.cpp
+    )
+    target_include_directories(check_minicpmo55_session_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(check_minicpmo55_session_gpu PRIVATE ${XE_ENGINE_FLAGS})
+    target_link_libraries(check_minicpmo55_session_gpu PRIVATE ${XE_LINK_LIBS})
 endif()
 
 # Optional deterministic kernel and waveform checks with no LLM weights.
