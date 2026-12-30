@@ -3169,7 +3169,9 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             const ToolParseOut opened = tool_parser.push(tc_prefill);
             if (tool_parser.streams_calls()) emit_tool_out(opened);
         }
-        if (cfg.model_family.starts_with("qwen4") || tool_format == ToolFormat::MistralV15)
+        if (cfg.model_family.starts_with("qwen4") ||
+            cfg.model_family == "minicpmo" || cfg.model_family == "minicpmo55" ||
+            tool_format == ToolFormat::MistralV15)
             tool_parser.use_control_tokens(tok);
     }
 

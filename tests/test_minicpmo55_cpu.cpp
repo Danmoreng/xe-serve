@@ -286,9 +286,53 @@ void test_config_and_manifest() {
     assert(std::fabs(mcpo_bf16_to_f32(w_out[0]) - 3.0f) < 1e-3f);
     assert(std::fabs(mcpo_bf16_to_f32(w_out[1]) - 4.0f) < 1e-3f);
 
-    // Fail-closed tool-calling support for minicpmo family
+    // Native Qwen-XML tool-calling support for minicpmo family (matches upstream chat_template.jinja)
     Tokenizer tok_check;
-    assert(!tok_check.supports_tool_calling("minicpmo"));
+    assert(tok_check.supports_tool_calling("minicpmo"));
+    assert(tok_check.supports_tool_calling("minicpmo55"));
+    {
+        ChatTemplateOptions opt;
+        opt.add_generation_prompt = true;
+        opt.enable_thinking = false;
+        opt.tools_json = {
+            R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})"
+        };
+        std::vector<ChatMessage> msgs;
+        msgs.push_back({"system", "Be concise.", ""});
+        msgs.push_back({"user", "First question", ""});
+        ChatMessage old_asst;
+        old_asst.role = "assistant";
+        old_asst.reasoning = "old secret thought";
+        old_asst.content = "First answer";
+        msgs.push_back(std::move(old_asst));
+        msgs.push_back({"user", "Weather in Madrid?", ""});
+        ChatMessage call_asst;
+        call_asst.role = "assistant";
+        call_asst.reasoning = "need weather tool";
+        ChatToolCall tc;
+        tc.id = "call_1";
+        tc.name = "get_weather";
+        tc.arguments_json = R"({"city":"Madrid"})";
+        call_asst.tool_calls.push_back(tc);
+        msgs.push_back(std::move(call_asst));
+        msgs.push_back({"tool", R"({"temp_c":22})", ""});
+
+        const std::string rendered = tok_check.apply_chat_template("minicpmo", msgs, opt);
+        assert(rendered.find("# Tools\n\nYou have access to the following functions:\n\n<tools>\n") != std::string::npos);
+        assert(rendered.find("Be concise.<|im_end|>\n") != std::string::npos);
+        // Historical turn before last_query_index strips thinking into empty <think> block; post-query turn preserves it.
+        assert(rendered.find("old secret thought") == std::string::npos);
+        assert(rendered.find("<|im_start|>assistant\n<think>\n\n</think>\n\nFirst answer<|im_end|>\n") != std::string::npos);
+        assert(rendered.find("<think>\nneed weather tool\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nMadrid\n</parameter>\n</function>\n</tool_call><|im_end|>\n") != std::string::npos);
+        assert(rendered.find("<|im_start|>user\n<tool_response>\n{\"temp_c\":22}\n</tool_response><|im_end|>\n") != std::string::npos);
+        assert(rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+
+        opt.tool_choice_mode = "function";
+        opt.tool_choice_name = "get_weather";
+        const std::string forced = tok_check.apply_chat_template("minicpmo", msgs, opt);
+        assert(forced.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=get_weather>\n"));
+        assert(tok_check.chat_tool_choice_prefill("minicpmo", opt) == "<tool_call>\n<function=get_weather>\n");
+    }
     std::printf("[PASS] test_config_and_manifest\n");
 }
 

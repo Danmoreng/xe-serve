@@ -2286,9 +2286,9 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 }
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
-    if (model_family == "inkling2_loop" || model_family == "inkling2" ||
-        model_family == "minicpmo" || model_family == "minicpmo55") return false;
-    return model_family == "lfm3" || model_family == "hy_v4_flash" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
+    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
+    return model_family == "minicpmo" || model_family == "minicpmo55" ||
+           model_family == "lfm3" || model_family == "hy_v4_flash" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
            model_family == "glm5_next" || model_family == "glm5_next_text" ||
            model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
            model_family == "nemochonk" || model_family == "nemochonk_text" || model_family == "mistral5" || model_family == "mistral_large5" ||
@@ -4654,29 +4654,159 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 }
             }
         };
-        for (const auto& m : messages) {
-            std::string role = (m.role == "developer") ? "system" : m.role;
-            sp("<|im_start|>" + role + "\n");
-            if (role == "user") {
-                emit_mcpo_content(m);
-            } else if (role == "assistant") {
-                if (!m.reasoning.empty()) {
-                    sp("<think>\n");
-                    dt(m.reasoning);
-                    sp("\n</think>\n\n");
-                } else {
-                    sp("<think>\n\n</think>\n\n");
-                }
-                dt(m.content);
-            } else {
-                dt(m.content);
+        auto mcpo_preview_trimmed = [](const ChatMessage& msg) -> std::string {
+            if (msg.parts.empty()) return py_strip(msg.content);
+            std::string raw;
+            for (size_t pi = 0; pi < msg.parts.size(); ++pi) {
+                if (pi > 0) raw += "\n";
+                if (msg.parts[pi].kind == ChatContentPart::Kind::Text) raw += msg.parts[pi].text;
             }
+            return py_strip(raw);
+        };
+
+        size_t num_sys = 0;
+        std::string merged_system;
+        while (num_sys < messages.size() &&
+               (messages[num_sys].role == "system" || messages[num_sys].role == "developer")) {
+            const std::string piece = py_strip(messages[num_sys].content);
+            if (!piece.empty()) {
+                if (!merged_system.empty()) merged_system += "\n\n";
+                merged_system += piece;
+            }
+            ++num_sys;
+        }
+
+        const bool has_tools = !opt.tools_json.empty();
+        if (has_tools) {
+            sp("<|im_start|>system\n");
+            sp("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+            for (const auto& tj : opt.tools_json) {
+                dt(tj + "\n");
+            }
+            std::string choice_note;
+            append_tool_choice_note(choice_note);
+            const std::string note_body = choice_note.empty() ? std::string() : choice_note.substr(2);
+            const std::string after_tools =
+                "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+                "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+                "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+                "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within "
+                "<tool_call></tool_call> XML tags\n"
+                "- Required parameters MUST be specified\n"
+                "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                "</IMPORTANT>";
+            if (!note_body.empty()) {
+                sp(after_tools + "\n\n");
+                dt(note_body + (!merged_system.empty() ? "\n\n" : ""));
+            } else {
+                sp(after_tools + (!merged_system.empty() ? "\n\n" : ""));
+            }
+            if (!merged_system.empty()) dt(merged_system);
             sp("<|im_end|>\n");
+        } else if (num_sys > 0) {
+            sp("<|im_start|>system\n");
+            if (!merged_system.empty()) dt(merged_system);
+            sp("<|im_end|>\n");
+        }
+
+        int last_query_index = (int)messages.size() - 1;
+        for (size_t rev = messages.size(); rev-- > num_sys;) {
+            if (messages[rev].role == "user") {
+                const std::string c = mcpo_preview_trimmed(messages[rev]);
+                const bool is_tr = c.size() >= 31 &&
+                                   c.compare(0, 15, "<tool_response>") == 0 &&
+                                   c.compare(c.size() - 16, 16, "</tool_response>") == 0;
+                if (!is_tr) {
+                    last_query_index = (int)rev;
+                    break;
+                }
+            }
+        }
+
+        for (size_t i = num_sys; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            const std::string role = (m.role == "developer") ? "system" : m.role;
+            if (role == "user") {
+                sp("<|im_start|>user\n");
+                emit_mcpo_content(m);
+                sp("<|im_end|>\n");
+            } else if (role == "assistant") {
+                std::string reasoning = py_strip(m.reasoning);
+                std::string content = py_strip(m.content);
+                if (reasoning.empty()) {
+                    const size_t close = content.find("</think>");
+                    if (close != std::string::npos) {
+                        std::string head = content.substr(0, close);
+                        const size_t open = head.rfind("<think>");
+                        if (open != std::string::npos) head = head.substr(open + 7);
+                        reasoning = py_strip(head);
+                        content = py_strip(content.substr(close + 8));
+                    }
+                }
+                if ((int)i > last_query_index && !reasoning.empty()) {
+                    sp("<|im_start|>assistant\n<think>\n");
+                    dt(reasoning + "\n");
+                    sp("</think>\n\n");
+                } else {
+                    sp("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+                }
+                if (!content.empty()) {
+                    dt(content);
+                    if (!m.tool_calls.empty()) sp("\n\n");
+                }
+                for (size_t tci = 0; tci < m.tool_calls.size(); ++tci) {
+                    const auto& tc = m.tool_calls[tci];
+                    if (tc.name.empty()) {
+                        throw std::invalid_argument("Tool call is missing a function name.");
+                    }
+                    sp(tci == 0 ? "<tool_call>\n" : "\n<tool_call>\n");
+                    std::string body = "<function=" + tc.name + ">\n";
+                    body += tc.arguments_raw.empty()
+                                ? render_o11y_json_arguments(tc.arguments_json, tc.name, false)
+                                : render_o11y_json_arguments(tc.arguments_raw, tc.name, true);
+                    body += "</function>\n";
+                    dt(body);
+                    sp("</tool_call>");
+                }
+                sp("<|im_end|>\n");
+            } else if (role == "tool") {
+                if (i == num_sys || messages[i - 1].role != "tool") {
+                    sp("<|im_start|>user");
+                }
+                const std::string c = py_strip(m.content);
+                if (c.empty()) {
+                    sp("\n<tool_response>\n\n</tool_response>");
+                } else {
+                    sp("\n<tool_response>\n");
+                    dt(c);
+                    sp("\n</tool_response>");
+                }
+                if (i + 1 == messages.size() || messages[i + 1].role != "tool") {
+                    sp("<|im_end|>\n");
+                }
+            } else {
+                sp("<|im_start|>" + role + "\n");
+                dt(m.content);
+                sp("<|im_end|>\n");
+            }
         }
         if (add_gen) {
             sp("<|im_start|>assistant\n");
-            if (thinking) sp("<think>\n");
-            else sp("<think>\n\n</think>\n\n");
+            if (thinking) {
+                sp("<think>\n");
+            } else {
+                sp("<think>\n\n</think>\n\n");
+                if (has_tools) {
+                    if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+                        sp("<tool_call>\n");
+                        dt("<function=" + opt.tool_choice_name + ">\n");
+                    } else if (opt.tool_choice_mode == "required") {
+                        sp("<tool_call>\n");
+                    }
+                }
+            }
         }
         return;
     }
@@ -4890,6 +5020,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         return prefix;
     }
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4" ||
+        model_family == "minicpmo" || model_family == "minicpmo55" ||
         model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
         (is_o11y_flash_ && (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next"))) {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {

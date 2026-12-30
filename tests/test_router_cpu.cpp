@@ -174,6 +174,17 @@ private:
                                         ",\"model\":" + json_escape(profile_id_) +
                                         ",\"input_items\":" + std::to_string(input_count) +
                                         ",\"output_text\":\"reply_from_" + profile_id_ + "\"}";
+                if (req_j.has("stream") && req_j.at("stream").as_bool(false)) {
+                    const std::string head =
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    const std::string ev1 = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n";
+                    const std::string ev2 = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + out + "}\n\n";
+                    (void)::send(cfd, head.data(), head.size(), 0);
+                    (void)::send(cfd, ev1.data(), ev1.size(), 0);
+                    (void)::send(cfd, ev2.data(), ev2.size(), 0);
+                    ::close(cfd);
+                    continue;
+                }
                 const std::string r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                                       std::to_string(out.size()) + "\r\nConnection: close\r\n\r\n" + out;
                 (void)::send(cfd, r.data(), r.size(), 0);
@@ -548,6 +559,182 @@ void test_queue_limit_429() {
     std::printf("[PASS] test_queue_limit_429\n");
 }
 
+void test_router_e2e_regressions() {
+    // 1. CLI `--flag=value` parsing + `--cors-origin` forwarding into worker argv.
+    {
+        std::vector<std::string> arg_storage = {
+            "--profiles=/tmp/demo.json",
+            "--port=8099",
+            "--cors-origin=https://app.local",
+            "--idle-timeout-s=45",
+            "--load-timeout-s=90",
+            "--max-queue=12",
+            "--default-model=m_a",
+            "--allow-control"
+        };
+        std::vector<char*> argv;
+        for (auto& s : arg_storage) argv.push_back(s.data());
+        RouterServerConfig parsed;
+        std::string perr;
+        assert(parse_router_args(static_cast<int>(argv.size()), argv.data(), parsed, perr) == 0);
+        assert(parsed.profiles_path == "/tmp/demo.json");
+        assert(parsed.port == 8099);
+        assert(parsed.cors_origin == "https://app.local");
+        assert(parsed.idle_timeout_s_override == 45);
+        assert(parsed.load_timeout_s_override == 90);
+        assert(parsed.max_queue_override == 12);
+        assert(parsed.default_model_override == "m_a");
+        assert(parsed.allow_control);
+
+        ProfileSpec ps;
+        ps.id = "m_a";
+        ps.model = "/models/a";
+        ps.devices = {0};
+        const auto wargv = build_worker_argv("/bin/xe-serve", ps, 12345, "key1", "/kernels", "https://app.local");
+        bool found_cors = false;
+        for (size_t i = 0; i + 1 < wargv.size(); ++i) {
+            if (wargv[i] == "--cors-origin" && wargv[i + 1] == "https://app.local") found_cors = true;
+        }
+        assert(found_cors);
+    }
+
+    // 2. Write a temp profiles file to test `POST /v1/router/reload` with `{}` body, worker removal & spec update.
+    const std::string tmp_path = "/tmp/xe_router_regression_" + std::to_string(::getpid()) + ".json";
+    auto write_file = [&](const std::string& content) {
+        FILE* f = std::fopen(tmp_path.c_str(), "wb");
+        assert(f != nullptr);
+        assert(std::fwrite(content.data(), 1, content.size(), f) == content.size());
+        std::fclose(f);
+    };
+    const std::string cat_v1 = R"({
+      "version": 1,
+      "activation": "on_demand",
+      "max_queue": 8,
+      "profiles": [
+        {"id": "m_a", "model": "/models/a_v1", "devices": [0]},
+        {"id": "m_alias", "alias_of": "m_a"},
+        {"id": "m_b", "model": "/models/b", "devices": [1]}
+      ]
+    })";
+    write_file(cat_v1);
+
+    RouterCatalog cat;
+    std::string err;
+    assert(load_router_catalog_file(tmp_path, cat, err, 1));
+
+    auto spawner_up = std::make_unique<MockSpawner>();
+    MockSpawner* spawner = spawner_up.get();
+
+    RouterServerConfig cfg;
+    cfg.profiles_path = tmp_path;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.cors_origin = "*";
+    cfg.allow_control = true;
+    cfg.max_queue_override = 16;
+
+    RouterServer srv(cfg, std::move(cat), std::move(spawner_up));
+    assert(srv.start(err));
+    const int port = srv.bound_port();
+    assert(port > 0);
+
+    // 3. `GET /v1/models` includes `created`, and `GET /v1/models/<id>` works for canonical & alias.
+    const auto list_r = http_call(port, "GET", "/v1/models");
+    assert(list_r.status == 200);
+    assert(list_r.body.find("\"created\":") != std::string::npos);
+    assert(list_r.headers.find("Access-Control-Allow-Origin: *") != std::string::npos);
+
+    const auto one_r = http_call(port, "GET", "/v1/models/m_a");
+    assert(one_r.status == 200 && one_r.body.find("\"id\":\"m_a\"") != std::string::npos &&
+           one_r.body.find("\"created\":") != std::string::npos);
+    const auto alias_r = http_call(port, "GET", "/v1/models/m_alias");
+    assert(alias_r.status == 200 && alias_r.body.find("\"canonical_id\":\"m_a\"") != std::string::npos);
+    assert(http_call(port, "GET", "/v1/models/does_not_exist").status == 404);
+
+    // 4. CORS preflight allows Anthropic & OpenAI SDK headers and echoes safe stainless headers.
+    const auto opt_def = http_call(port, "OPTIONS", "/v1/messages");
+    assert(opt_def.status == 204);
+    assert(opt_def.headers.find("anthropic-version") != std::string::npos);
+    const auto opt_echo = http_call(port, "OPTIONS", "/v1/chat/completions", {},
+                                    "Access-Control-Request-Headers: authorization, content-type, x-stainless-os");
+    assert(opt_echo.status == 204);
+    assert(opt_echo.headers.find("x-stainless-os") != std::string::npos);
+
+    // 5. Streaming `/v1/responses` (`stream: true`) captures `response.completed` so Turn-2
+    //    `previous_response_id` succeeds even after worker unload/eviction!
+    const auto s1 = http_call(port, "POST", "/v1/responses",
+                              R"({"model":"m_a","input":"turn 1 stream","stream":true})");
+    assert(s1.status == 200);
+    assert(s1.body.find("event: response.completed") != std::string::npos);
+    const size_t id_pos = s1.body.find("\"id\":\"resp_m_a_");
+    assert(id_pos != std::string::npos);
+    const size_t id_start = id_pos + 6;
+    const size_t id_end = s1.body.find('"', id_start);
+    const std::string stream_rid = s1.body.substr(id_start, id_end - id_start);
+
+    // Unload m_a, then continue using the streamed response ID -> must reload m_a and materialize 3 items!
+    assert(http_call(port, "POST", "/v1/router/unload", R"({"model":"m_a"})").status == 200);
+    const auto s2 = http_call(port, "POST", "/v1/responses",
+                              "{\"previous_response_id\":" + json_escape(stream_rid) +
+                              ",\"input\":\"turn 2 after stream\"}");
+    assert(s2.status == 200);
+    const JsonVal s2j = JsonParser::parse(s2.body);
+    assert(s2j.at("model").str == "m_a");
+    assert(s2j.at("input_items").as_int() == 3);
+
+    // 6. Start m_b, then reload with `{}` from updated file that removes m_b and changes m_a's model_path.
+    assert(http_call(port, "POST", "/v1/chat/completions", R"({"model":"m_b"})").status == 200);
+    const std::string cat_v2 = R"({
+      "version": 1,
+      "activation": "on_demand",
+      "max_queue": 4,
+      "profiles": [
+        {"id": "m_a", "model": "/models/a_v2", "devices": [0]}
+      ]
+    })";
+    write_file(cat_v2);
+    const auto rel_empty = http_call(port, "POST", "/v1/router/reload", "{}");
+    assert(rel_empty.status == 200 && rel_empty.body.find("\"applied\":true") != std::string::npos);
+    // m_b must be stopped & erased from status; m_a must be unloaded so next request spawns fresh v2;
+    // max_queue_override (16) must survive reload!
+    const auto st_after = http_call(port, "GET", "/v1/router/status");
+    assert(st_after.status == 200);
+    assert(st_after.body.find("\"id\":\"m_b\"") == std::string::npos);
+    assert(st_after.body.find("\"id\":\"m_a\",\"phase\":\"stopped\"") != std::string::npos);
+    assert(st_after.body.find("\"max_queue\":16") != std::string::npos);
+
+    int m_a_starts_before = 0;
+    {
+        std::lock_guard<std::mutex> lk(spawner->mu);
+        m_a_starts_before = spawner->start_counts["m_a"];
+    }
+    assert(http_call(port, "POST", "/v1/chat/completions", R"({"model":"m_a"})").status == 200);
+    {
+        std::lock_guard<std::mutex> lk(spawner->mu);
+        assert(spawner->start_counts["m_a"] == m_a_starts_before + 1);
+    }
+
+    // 7. Open an idle TCP client that never sends bytes and verify `srv.stop()` finishes promptly (< 1.5s).
+    const int idle_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(idle_fd >= 0);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(static_cast<uint16_t>(port));
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(::connect(idle_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const auto t_stop0 = std::chrono::steady_clock::now();
+    srv.stop();
+    const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t_stop0).count();
+    ::close(idle_fd);
+    std::remove(tmp_path.c_str());
+    assert(stop_ms < 1500);
+    std::printf("[PASS] test_router_e2e_regressions (stop_with_idle_client=%lld ms)\n",
+                static_cast<long long>(stop_ms));
+}
+
 } // namespace
 
 int main() {
@@ -555,6 +742,7 @@ int main() {
     test_responses_store_isolation();
     test_router_server_end_to_end();
     test_queue_limit_429();
+    test_router_e2e_regressions();
     std::printf("ALL ROUTER MODE CPU TESTS PASSED!\n");
     return 0;
 }

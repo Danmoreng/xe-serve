@@ -435,7 +435,8 @@ inline std::vector<std::string> build_worker_argv(const std::string& xe_serve_ex
                                                   const ProfileSpec& canonical,
                                                   int port,
                                                   const std::string& kernels_dir,
-                                                  const std::string& internal_api_key) {
+                                                  const std::string& internal_api_key,
+                                                  const std::string& cors_origin = {}) {
     std::vector<std::string> argv;
     argv.push_back(xe_serve_exe);
     argv.push_back("serve");
@@ -461,6 +462,10 @@ inline std::vector<std::string> build_worker_argv(const std::string& xe_serve_ex
     if (!internal_api_key.empty()) {
         argv.push_back("--api-key");
         argv.push_back(internal_api_key);
+    }
+    if (!cors_origin.empty()) {
+        argv.push_back("--cors-origin");
+        argv.push_back(cors_origin);
     }
     for (const auto& a : canonical.args) argv.push_back(a);
     return argv;

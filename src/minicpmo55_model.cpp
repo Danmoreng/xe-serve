@@ -8,7 +8,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace xe2 {
 
@@ -113,82 +116,131 @@ void MiniCPMO55Engine::load_layer_w4_experts(int layer_idx, LayerWeights& lw,
     const std::string lprefix = "llm.model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
     st_.advise_prefix_willneed(lprefix);
 
-    // Pack 32 experts per host staging batch (32 MiB max per batch) to avoid 40,960 tiny H2D calls.
+    // Pre-resolve and validate all expert TensorViews before launching I/O threads or DMA.
+    struct ExpertViews {
+        const TensorView* gp = nullptr;
+        const TensorView* up = nullptr;
+        const TensorView* gs = nullptr;
+        const TensorView* us = nullptr;
+        const TensorView* dp = nullptr;
+        const TensorView* ds = nullptr;
+    };
+    std::vector<ExpertViews> evs(static_cast<size_t>(E));
+    for (int e = 0; e < E; ++e) {
+        const std::string ep = lprefix + std::to_string(e) + ".";
+        auto& v = evs[static_cast<size_t>(e)];
+        v.gp = &st_.get(ep + "gate_proj.weight_packed");
+        v.up = &st_.get(ep + "up_proj.weight_packed");
+        v.gs = &st_.get(ep + "gate_proj.weight_scale");
+        v.us = &st_.get(ep + "up_proj.weight_scale");
+        v.dp = &st_.get(ep + "down_proj.weight_packed");
+        v.ds = &st_.get(ep + "down_proj.weight_scale");
+        if (v.gp->nbytes != gate_p_bytes || v.up->nbytes != gate_p_bytes) {
+            throw std::runtime_error("MiniCPMO55Engine: gate/up packed size mismatch at " + ep);
+        }
+        if (v.gs->nbytes != gate_s_bytes || v.us->nbytes != gate_s_bytes) {
+            throw std::runtime_error("MiniCPMO55Engine: gate/up scale size mismatch at " + ep);
+        }
+        if (v.dp->nbytes != dn_p_exp) {
+            throw std::runtime_error("MiniCPMO55Engine: down packed size mismatch at " + ep);
+        }
+        if (v.ds->nbytes != dn_s_exp) {
+            throw std::runtime_error("MiniCPMO55Engine: down scale size mismatch at " + ep);
+        }
+    }
+
+    // Double-buffered 32-expert staging (2 * 49.5 MiB): overlap parallel pread() of batch b+1
+    // with batched 4-tensor H2D DMA of batch b (cuts GPU sync barriers 4x: 1280 -> 320).
     constexpr int kBatch = 32;
-    const size_t need_stage = static_cast<size_t>(kBatch) * gu_p_exp;
-    if (stage.size() < need_stage) stage.resize(need_stage);
+    const size_t off_gu_p = 0;
+    const size_t off_gu_s = static_cast<size_t>(kBatch) * gu_p_exp;
+    const size_t off_dn_p = off_gu_s + static_cast<size_t>(kBatch) * gu_s_exp;
+    const size_t off_dn_s = off_dn_p + static_cast<size_t>(kBatch) * dn_p_exp;
+    const size_t bank_bytes = off_dn_s + static_cast<size_t>(kBatch) * dn_s_exp;
+    if (stage.size() < 2u * bank_bytes) stage.resize(2u * bank_bytes);
 
-    for (int e0 = 0; e0 < E; e0 += kBatch) {
-        const int ec = std::min(kBatch, E - e0);
-
-        // 1. gate_proj + up_proj packed [ec, 2*I, H/8]
-        for (int i = 0; i < ec; ++i) {
-            const std::string ep = lprefix + std::to_string(e0 + i) + ".";
-            const TensorView& gp = st_.get(ep + "gate_proj.weight_packed");
-            const TensorView& up = st_.get(ep + "up_proj.weight_packed");
-            if (gp.nbytes != gate_p_bytes || up.nbytes != gate_p_bytes) {
-                throw std::runtime_error("MiniCPMO55Engine: gate/up packed size mismatch at " + ep);
-            }
-            uint8_t* dst = stage.data() + static_cast<size_t>(i) * gu_p_exp;
-            st_.read_tensor(gp, dst);
-            st_.read_tensor(up, dst + gate_p_bytes);
+    auto read_range = [&](int e0, int i_begin, int i_end, uint8_t* bank) {
+        for (int i = i_begin; i < i_end; ++i) {
+            const auto& v = evs[static_cast<size_t>(e0 + i)];
+            uint8_t* dst_gp = bank + off_gu_p + static_cast<size_t>(i) * gu_p_exp;
+            uint8_t* dst_gs = bank + off_gu_s + static_cast<size_t>(i) * gu_s_exp;
+            uint8_t* dst_dp = bank + off_dn_p + static_cast<size_t>(i) * dn_p_exp;
+            uint8_t* dst_ds = bank + off_dn_s + static_cast<size_t>(i) * dn_s_exp;
+            st_.read_tensor(*v.gp, dst_gp);
+            st_.read_tensor(*v.up, dst_gp + gate_p_bytes);
+            st_.read_tensor(*v.gs, dst_gs);
+            st_.read_tensor(*v.us, dst_gs + gate_s_bytes);
+            st_.read_tensor(*v.dp, dst_dp);
+            st_.read_tensor(*v.ds, dst_ds);
         }
-        {
-            L0Runtime::DmaUnwindGuard guard(l0_);
+    };
+
+    const int n_readers = std::clamp<int>(static_cast<int>(std::thread::hardware_concurrency()), 1, 4);
+    auto read_batch_parallel = [&](int e0, int ec, uint8_t* bank) {
+        const int workers = std::min(n_readers, ec);
+        if (workers <= 1) {
+            read_range(e0, 0, ec, bank);
+            return;
+        }
+        std::vector<std::thread> th;
+        th.reserve(static_cast<size_t>(workers));
+        std::mutex err_mu;
+        std::exception_ptr first_err;
+        for (int w = 0; w < workers; ++w) {
+            const int b = (ec * w) / workers;
+            const int e = (ec * (w + 1)) / workers;
+            th.emplace_back([&, b, e]() {
+                try {
+                    read_range(e0, b, e, bank);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                }
+            });
+        }
+        for (auto& t : th) t.join();
+        if (first_err) std::rethrow_exception(first_err);
+    };
+
+    const int n_batches = (E + kBatch - 1) / kBatch;
+    if (n_batches > 0) {
+        read_batch_parallel(0, std::min(kBatch, E), stage.data());
+        L0Runtime::DmaUnwindGuard guard(l0_);
+        for (int b = 0; b < n_batches; ++b) {
+            const int e0 = b * kBatch;
+            const int ec = std::min(kBatch, E - e0);
+            uint8_t* cur_bank = stage.data() + static_cast<size_t>(b & 1) * bank_bytes;
+
             l0_.h2d(static_cast<uint8_t*>(lw.gu_packed) + static_cast<size_t>(e0) * gu_p_exp,
-                    stage.data(), static_cast<size_t>(ec) * gu_p_exp);
-            l0_.sync();
-        }
-
-        // 2. gate_proj + up_proj scale [ec, 2*I, H/128]
-        for (int i = 0; i < ec; ++i) {
-            const std::string ep = lprefix + std::to_string(e0 + i) + ".";
-            const TensorView& gs = st_.get(ep + "gate_proj.weight_scale");
-            const TensorView& us = st_.get(ep + "up_proj.weight_scale");
-            if (gs.nbytes != gate_s_bytes || us.nbytes != gate_s_bytes) {
-                throw std::runtime_error("MiniCPMO55Engine: gate/up scale size mismatch at " + ep);
-            }
-            uint8_t* dst = stage.data() + static_cast<size_t>(i) * gu_s_exp;
-            st_.read_tensor(gs, dst);
-            st_.read_tensor(us, dst + gate_s_bytes);
-        }
-        {
-            L0Runtime::DmaUnwindGuard guard(l0_);
+                    cur_bank + off_gu_p, static_cast<size_t>(ec) * gu_p_exp); // h2d-batch-synced
             l0_.h2d(static_cast<uint8_t*>(lw.gu_scale) + static_cast<size_t>(e0) * gu_s_exp,
-                    stage.data(), static_cast<size_t>(ec) * gu_s_exp);
-            l0_.sync();
-        }
-
-        // 3. down_proj packed [ec, H, I/8]
-        for (int i = 0; i < ec; ++i) {
-            const std::string ep = lprefix + std::to_string(e0 + i) + ".";
-            const TensorView& dp = st_.get(ep + "down_proj.weight_packed");
-            if (dp.nbytes != dn_p_exp) {
-                throw std::runtime_error("MiniCPMO55Engine: down packed size mismatch at " + ep);
-            }
-            st_.read_tensor(dp, stage.data() + static_cast<size_t>(i) * dn_p_exp);
-        }
-        {
-            L0Runtime::DmaUnwindGuard guard(l0_);
+                    cur_bank + off_gu_s, static_cast<size_t>(ec) * gu_s_exp); // h2d-batch-synced
             l0_.h2d(static_cast<uint8_t*>(lw.down_packed) + static_cast<size_t>(e0) * dn_p_exp,
-                    stage.data(), static_cast<size_t>(ec) * dn_p_exp);
-            l0_.sync();
-        }
-
-        // 4. down_proj scale [ec, H, I/128]
-        for (int i = 0; i < ec; ++i) {
-            const std::string ep = lprefix + std::to_string(e0 + i) + ".";
-            const TensorView& ds = st_.get(ep + "down_proj.weight_scale");
-            if (ds.nbytes != dn_s_exp) {
-                throw std::runtime_error("MiniCPMO55Engine: down scale size mismatch at " + ep);
-            }
-            st_.read_tensor(ds, stage.data() + static_cast<size_t>(i) * dn_s_exp);
-        }
-        {
-            L0Runtime::DmaUnwindGuard guard(l0_);
+                    cur_bank + off_dn_p, static_cast<size_t>(ec) * dn_p_exp); // h2d-batch-synced
             l0_.h2d(static_cast<uint8_t*>(lw.down_scale) + static_cast<size_t>(e0) * dn_s_exp,
-                    stage.data(), static_cast<size_t>(ec) * dn_s_exp);
+                    cur_bank + off_dn_s, static_cast<size_t>(ec) * dn_s_exp); // h2d-batch-synced
+
+            std::exception_ptr next_err;
+            std::thread next_loader;
+            struct ThreadJoinGuard {
+                std::thread& t;
+                ~ThreadJoinGuard() { if (t.joinable()) t.join(); }
+            } join_guard{next_loader};
+            if (b + 1 < n_batches) {
+                const int next_e0 = (b + 1) * kBatch;
+                const int next_ec = std::min(kBatch, E - next_e0);
+                uint8_t* next_bank = stage.data() + static_cast<size_t>((b + 1) & 1) * bank_bytes;
+                next_loader = std::thread([&, next_e0, next_ec, next_bank]() {
+                    try {
+                        read_batch_parallel(next_e0, next_ec, next_bank);
+                    } catch (...) {
+                        next_err = std::current_exception();
+                    }
+                });
+            }
             l0_.sync();
+            if (next_loader.joinable()) next_loader.join();
+            if (next_err) std::rethrow_exception(next_err);
         }
     }
     st_.drop_pages_prefix(lprefix);

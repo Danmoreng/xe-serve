@@ -2938,6 +2938,222 @@ static std::vector<xe2::MiniCPMO55MediaRowSpan> align_minicpmo55_vision_spans(
     return spans;
 }
 
+struct MiniCPMO55ImageSig {
+    int start_index = 0; // first <unk> token index (immediately after <image>)
+    int end_index = 0;   // </image> token index
+    int num_tokens = 0;  // count of <unk> tokens
+    uint64_t hash = 0;   // 64-bit FNV-1a hash of raw image bytes
+};
+
+static uint64_t mcpo_fnv1a_bytes(const uint8_t* data, size_t n) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::vector<MiniCPMO55ImageSig> locate_minicpmo55_image_sigs(
+    int img_start_id, int unk_id, int img_end_id,
+    const std::vector<int>& prompt,
+    const std::vector<RequestImage>& images) {
+    std::vector<MiniCPMO55ImageSig> sigs;
+    if (images.empty()) return sigs;
+    if (img_start_id < 0 || unk_id < 0 || img_end_id < 0) {
+        throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 tokenizer missing <image>/<unk>/</image> token IDs");
+    }
+    sigs.reserve(images.size());
+    size_t pos = 0;
+    for (size_t idx = 0; idx < images.size(); ++idx) {
+        while (pos < prompt.size() && prompt[pos] != img_start_id) ++pos;
+        if (pos >= prompt.size()) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision alignment found fewer <image> blocks than images");
+        }
+        const size_t start = pos + 1;
+        size_t end = start;
+        while (end < prompt.size() && prompt[end] == unk_id) ++end;
+        if (end >= prompt.size() || prompt[end] != img_end_id) {
+            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision placeholder block missing </image>");
+        }
+        MiniCPMO55ImageSig sig;
+        sig.start_index = (int)start;
+        sig.end_index = (int)end;
+        sig.num_tokens = (int)(end - start);
+        sig.hash = mcpo_fnv1a_bytes(images[idx].bytes.data(), images[idx].bytes.size());
+        sigs.push_back(sig);
+        pos = end + 1;
+    }
+    return sigs;
+}
+
+class MiniCPMO55PrefixCache {
+public:
+    MiniCPMO55PrefixCache(bool enabled, uint64_t max_bytes, int im_end_id)
+        : enabled_(enabled), max_bytes_(max_bytes), im_end_id_(im_end_id) {}
+
+    bool enabled() const noexcept { return enabled_; }
+    int im_end_id() const noexcept { return im_end_id_; }
+
+    void clear_live() noexcept {
+        live_tokens_.clear();
+        live_imgs_.clear();
+    }
+
+    static bool imgs_match_prefix(const std::vector<MiniCPMO55ImageSig>& cached,
+                                  const std::vector<MiniCPMO55ImageSig>& cur,
+                                  int prefix_len) noexcept {
+        std::vector<MiniCPMO55ImageSig> a, b;
+        for (const auto& s : cached) {
+            if (s.end_index < prefix_len) a.push_back(s);
+        }
+        for (const auto& s : cur) {
+            const int grp_start = std::max(0, s.start_index - 1);
+            if (grp_start < prefix_len && s.end_index >= prefix_len) return false; // straddles boundary
+            if (s.end_index < prefix_len) b.push_back(s);
+        }
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].start_index != b[i].start_index || a[i].end_index != b[i].end_index ||
+                a[i].num_tokens != b[i].num_tokens || a[i].hash != b[i].hash) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool tokens_match_prefix(const std::vector<int>& prefix, const std::vector<int>& prompt) noexcept {
+        if (prefix.empty() || prefix.size() >= prompt.size()) return false;
+        return std::equal(prefix.begin(), prefix.end(), prompt.begin());
+    }
+
+    int peek_match_len(const std::vector<int>& prompt,
+                       const std::vector<MiniCPMO55ImageSig>& cur_imgs) const noexcept {
+        if (!enabled_) return 0;
+        if (tokens_match_prefix(live_tokens_, prompt) &&
+            imgs_match_prefix(live_imgs_, cur_imgs, (int)live_tokens_.size())) {
+            return (int)live_tokens_.size();
+        }
+        int best = 0;
+        for (const auto& e : entries_) {
+            if ((int)e.tokens.size() > best && tokens_match_prefix(e.tokens, prompt) &&
+                imgs_match_prefix(e.imgs, cur_imgs, (int)e.tokens.size())) {
+                best = (int)e.tokens.size();
+            }
+        }
+        return best;
+    }
+
+    int restore_or_reset(xe2::MiniCPMO55Engine& engine,
+                         const std::vector<int>& prompt,
+                         const std::vector<MiniCPMO55ImageSig>& cur_imgs,
+                         bool& is_live_out) {
+        is_live_out = false;
+        if (!enabled_) {
+            engine.reset_state();
+            clear_live();
+            return 0;
+        }
+        if (tokens_match_prefix(live_tokens_, prompt) &&
+            imgs_match_prefix(live_imgs_, cur_imgs, (int)live_tokens_.size())) {
+            is_live_out = true;
+            return (int)live_tokens_.size();
+        }
+        size_t best_idx = entries_.size();
+        size_t best_len = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            if (e.tokens.size() > best_len && tokens_match_prefix(e.tokens, prompt) &&
+                imgs_match_prefix(e.imgs, cur_imgs, (int)e.tokens.size())) {
+                best_len = e.tokens.size();
+                best_idx = i;
+            }
+        }
+        if (best_idx < entries_.size()) {
+            auto& e = entries_[best_idx];
+            engine.restore_kv_snapshot(e.snap);
+            e.last_use = ++clock_;
+            live_tokens_ = e.tokens;
+            live_imgs_ = e.imgs;
+            return (int)e.tokens.size();
+        }
+        engine.reset_state();
+        clear_live();
+        return 0;
+    }
+
+    void append_live_segment(const int* toks, size_t n,
+                             const std::vector<MiniCPMO55ImageSig>& all_imgs,
+                             int seg_start, int seg_end) {
+        if (!enabled_) return;
+        live_tokens_.insert(live_tokens_.end(), toks, toks + n);
+        for (const auto& s : all_imgs) {
+            if (s.start_index >= seg_start && s.end_index < seg_end) {
+                live_imgs_.push_back(s);
+            }
+        }
+    }
+
+    void append_live_token(int tid) {
+        if (!enabled_) return;
+        live_tokens_.push_back(tid);
+    }
+
+    void store_checkpoint(xe2::MiniCPMO55Engine& engine) {
+        if (!enabled_ || max_bytes_ == 0 || live_tokens_.size() < 32) return;
+        for (auto& e : entries_) {
+            if (e.tokens == live_tokens_ &&
+                imgs_match_prefix(e.imgs, live_imgs_, (int)live_tokens_.size()) &&
+                e.imgs.size() == live_imgs_.size()) {
+                e.last_use = ++clock_;
+                return;
+            }
+        }
+        xe2::MiniCPMO55KvSnapshot snap = engine.capture_kv_snapshot();
+        uint64_t bytes = 0;
+        for (const auto& v : snap.k_caches)   bytes += v.size() * sizeof(uint16_t);
+        for (const auto& v : snap.v_caches)   bytes += v.size() * sizeof(uint16_t);
+        for (const auto& v : snap.conv_rings) bytes += v.size() * sizeof(uint16_t);
+        for (const auto& v : snap.s_states)   bytes += v.size() * sizeof(float);
+        if (bytes == 0 || bytes > max_bytes_) return;
+
+        while (used_bytes_ + bytes > max_bytes_ && !entries_.empty()) {
+            size_t victim = 0;
+            for (size_t i = 1; i < entries_.size(); ++i) {
+                if (entries_[i].last_use < entries_[victim].last_use) victim = i;
+            }
+            used_bytes_ -= entries_[victim].bytes;
+            entries_.erase(entries_.begin() + (ptrdiff_t)victim);
+        }
+        Entry e;
+        e.tokens = live_tokens_;
+        e.imgs = live_imgs_;
+        e.snap = std::move(snap);
+        e.bytes = bytes;
+        e.last_use = ++clock_;
+        used_bytes_ += bytes;
+        entries_.push_back(std::move(e));
+    }
+
+private:
+    struct Entry {
+        std::vector<int> tokens;
+        std::vector<MiniCPMO55ImageSig> imgs;
+        xe2::MiniCPMO55KvSnapshot snap;
+        uint64_t bytes = 0;
+        uint64_t last_use = 0;
+    };
+
+    bool enabled_ = false;
+    uint64_t max_bytes_ = 0;
+    uint64_t used_bytes_ = 0;
+    uint64_t clock_ = 0;
+    int im_end_id_ = -1;
+    std::vector<int> live_tokens_;
+    std::vector<MiniCPMO55ImageSig> live_imgs_;
+    std::vector<Entry> entries_;
+};
+
 static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
                                   const std::vector<int>& prompt,
                                   const std::vector<xe2::MiniCPMO55MediaRowSpan>& media_spans,
@@ -2946,7 +3162,9 @@ static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
                                   const std::set<int>& eos_ids,
                                   const xe2::SamplingParams& sp,
                                   const std::string& dump_logits_path,
-                                  const SessionIO& io_in = {}) {
+                                  const SessionIO& io_in = {},
+                                  MiniCPMO55PrefixCache* prefix_cache = nullptr,
+                                  const std::vector<MiniCPMO55ImageSig>* img_sigs = nullptr) {
     if (prompt.empty() || (int)prompt.size() >= engine.max_seq()) {
         throw std::runtime_error("minicpmo: prompt must be 1.." + std::to_string(engine.max_seq() - 1) + " tokens");
     }
@@ -2958,6 +3176,12 @@ static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
                              xe2::Sampler::nucleus_from_topk_ok(sp);
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits_host;
+
+    struct LiveGuard {
+        MiniCPMO55PrefixCache* pc = nullptr;
+        bool ok = false;
+        ~LiveGuard() { if (pc && !ok) pc->clear_live(); }
+    } live_guard{prefix_cache, false};
 
     auto select_next = [&](int argmax_tok, bool is_prefill_step) -> int {
         if (!dump_logits_path.empty() && is_prefill_step) {
@@ -2984,43 +3208,119 @@ static int run_minicpmo55_session(xe2::MiniCPMO55Engine& engine,
         return xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
     };
 
-    engine.reset_state();
+    const std::vector<MiniCPMO55ImageSig> empty_sigs;
+    const auto& cur_sigs = img_sigs ? *img_sigs : empty_sigs;
+
     const auto t0 = std::chrono::steady_clock::now();
-    if (!report_prefill_progress(io, 0, (int)prompt.size(), t0, 0)) {
-        prefill_aborted(io, 0, (int)prompt.size(), t0, 0);
+    bool is_live_hit = false;
+    const int cached_tokens = (prefix_cache && prefix_cache->enabled())
+                                  ? prefix_cache->restore_or_reset(engine, prompt, cur_sigs, is_live_hit)
+                                  : (engine.reset_state(), 0);
+    (void)is_live_hit;
+
+    if (io.cache_read_tokens && cached_tokens > 0) {
+        io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
+    }
+    if (!report_prefill_progress(io, cached_tokens, (int)prompt.size(), t0, cached_tokens)) {
+        prefill_aborted(io, cached_tokens, (int)prompt.size(), t0, cached_tokens);
         return 0;
     }
-    const int pre_argmax = media_spans.empty()
-        ? engine.prefill_tokens(prompt)
-        : engine.prefill_multimodal(prompt, media_spans);
-    report_prefill_progress(io, (int)prompt.size(), (int)prompt.size(), t0, 0);
+
+    // Build segment boundaries: capture host snapshots at the first and last <|im_end|>
+    // boundaries so multi-turn chats & shared system/tools prompts hit the cache even when
+    // trailing <think>...</think> tags change between turns.
+    std::vector<int> seg_ends;
+    if (prefix_cache && prefix_cache->enabled() && prefix_cache->im_end_id() >= 0) {
+        const int im_end = prefix_cache->im_end_id();
+        auto inside_media = [&](int split_pos) {
+            for (const auto& sp_m : media_spans) {
+                const int grp_s = std::max(0, sp_m.start_index - 1);
+                const int grp_e = sp_m.start_index + sp_m.num_tokens + 1;
+                if (split_pos > grp_s && split_pos < grp_e) return true;
+            }
+            for (const auto& sig : cur_sigs) {
+                const int grp_s = std::max(0, sig.start_index - 1);
+                const int grp_e = sig.end_index + 1;
+                if (split_pos > grp_s && split_pos < grp_e) return true;
+            }
+            return false;
+        };
+        int first_split = -1;
+        int last_split = -1;
+        for (int idx = std::max(31, cached_tokens); idx + 1 < (int)prompt.size(); ++idx) {
+            if (prompt[(size_t)idx] == im_end) {
+                const int s = idx + 1;
+                if (!inside_media(s)) {
+                    if (first_split < 0) first_split = s;
+                    last_split = s;
+                }
+            }
+        }
+        if (first_split > cached_tokens) seg_ends.push_back(first_split);
+        if (last_split > cached_tokens && last_split != first_split) seg_ends.push_back(last_split);
+    }
+    seg_ends.push_back((int)prompt.size());
+
+    int seg_start = cached_tokens;
+    int pre_argmax = 0;
+    for (int seg_end : seg_ends) {
+        if (prefill_aborted(io, seg_start, (int)prompt.size(), t0, cached_tokens)) {
+            return 0;
+        }
+        std::vector<int> delta(prompt.begin() + seg_start, prompt.begin() + seg_end);
+        std::vector<xe2::MiniCPMO55MediaRowSpan> seg_spans;
+        for (const auto& sp_m : media_spans) {
+            if (sp_m.start_index >= seg_start && sp_m.start_index < seg_end) {
+                auto shifted = sp_m;
+                shifted.start_index -= seg_start;
+                seg_spans.push_back(shifted);
+            }
+        }
+        pre_argmax = seg_spans.empty()
+                         ? engine.prefill_tokens(delta)
+                         : engine.prefill_multimodal(delta, seg_spans);
+        if (prefix_cache && prefix_cache->enabled()) {
+            prefix_cache->append_live_segment(delta.data(), delta.size(), cur_sigs, seg_start, seg_end);
+            if (seg_end < (int)prompt.size()) {
+                prefix_cache->store_checkpoint(engine);
+            }
+        }
+        seg_start = seg_end;
+        if (!report_prefill_progress(io, seg_start, (int)prompt.size(), t0, cached_tokens)) {
+            prefill_aborted(io, seg_start, (int)prompt.size(), t0, cached_tokens);
+            return 0;
+        }
+    }
     const auto t1 = std::chrono::steady_clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     int next_tok = select_next(pre_argmax, true);
     int gen = 0;
+    bool hit_eos = false;
     const auto td0 = std::chrono::steady_clock::now();
     while (gen < max_tokens && engine.kv_pos() < engine.max_seq()) {
-        if (stop_on_eos && eos_ids.count(next_tok)) break;
-        if (io.should_abort()) break;
+        if (stop_on_eos && eos_ids.count(next_tok)) { hit_eos = true; break; }
+        if (io.should_abort()) { hit_eos = true; break; }
         ++gen;
         sampler.record_penalties(next_tok, sp);
-        if (io.on_token && !io.on_token(next_tok, nullptr)) break;
+        if (io.on_token && !io.on_token(next_tok, nullptr)) { hit_eos = true; break; }
         if (gen >= max_tokens || engine.kv_pos() >= engine.max_seq()) break;
         const int step_argmax = engine.step_token(next_tok);
+        if (prefix_cache && prefix_cache->enabled()) {
+            prefix_cache->append_live_token(next_tok);
+        }
         next_tok = select_next(step_argmax, false);
     }
     const auto td1 = std::chrono::steady_clock::now();
     const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
-    if (io.stats) {
-        io.stats->prompt_tokens = (int)prompt.size();
-        io.stats->prefill_tokens = (int)prompt.size();
-        io.stats->completion_tokens = gen;
-        io.stats->prefill_ms = prefill_ms;
-        io.stats->decode_ms = decode_ms;
-    } else if (!io.quiet) {
-        std::fprintf(stderr, "\n[MiniCPM-o 5.5] prompt=%zu (%.1f tok/s) gen=%d (%.2f tok/s) | kv_pos=%d canvas_pos=%d\n",
-                     prompt.size(), prefill_ms > 0 ? prompt.size() * 1000.0 / prefill_ms : 0.0,
+    live_guard.ok = true;
+
+    fill_stats(io, (int)prompt.size(), gen, prefill_ms, decode_ms, hit_eos, 0, 0, cached_tokens);
+    if (!io.stats && !io.quiet) {
+        const int pre_toks = (int)prompt.size() - cached_tokens;
+        std::fprintf(stderr, "\n[MiniCPM-o 5.5] prompt=%zu cached=%d prefill=%d (%.1f tok/s) gen=%d (%.2f tok/s) | kv_pos=%d canvas_pos=%d\n",
+                     prompt.size(), cached_tokens, pre_toks,
+                     prefill_ms > 0 ? pre_toks * 1000.0 / prefill_ms : 0.0,
                      gen, decode_ms > 0 ? gen * 1000.0 / decode_ms : 0.0,
                      engine.kv_pos(), engine.canvas_pos());
     }
@@ -11929,7 +12229,8 @@ static int run_main(int argc, char** original_argv) {
         if (cmd == "router") return run_router_subcommand(argc, original_argv, 2);
         if (cmd == "serve") {
             for (int i = 2; i < argc; ++i) {
-                if (std::string_view(original_argv[i]) == "--profiles") {
+                const std::string_view arg(original_argv[i]);
+                if (arg == "--profiles" || arg.rfind("--profiles=", 0) == 0) {
                     return run_router_subcommand(argc, original_argv, 2);
                 }
             }
@@ -13797,7 +14098,9 @@ static int run_main(int argc, char** original_argv) {
     }
 
     // Load native C++ tokenizer when needed (--serve, --chat, --prompt, or a budget: its reasoning tags)
-    const std::string& meta_dir = (minicpmo_type && !base_metadata_dir.empty()) ? base_metadata_dir : model_dir;
+    const std::string resolved_mcpo_meta =
+        minicpmo_type ? xe2::resolve_minicpmo55_base_metadata_dir(model_dir, base_metadata_dir) : std::string{};
+    const std::string meta_dir = !resolved_mcpo_meta.empty() ? resolved_mcpo_meta : model_dir;
     Tokenizer tok;
     const bool text_mode = !chat_text.empty() || !prompt_text.empty();
     if (serve_mode || text_mode || thinking_token_budget >= 0) {
@@ -14591,7 +14894,11 @@ static int run_main(int argc, char** original_argv) {
         const int mcpo_img_s = tok.is_loaded() ? tok.token_to_id("<image>") : 248078;
         const int mcpo_unk   = tok.is_loaded() ? tok.token_to_id("<unk>")   : 248077;
         const int mcpo_img_e = tok.is_loaded() ? tok.token_to_id("</image>") : 248079;
+        const int mcpo_im_end = tok.is_loaded() ? tok.token_to_id("<|im_end|>") : 248046;
         if (serve_mode) {
+            const uint64_t mcpo_pc_budget =
+                (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
+            MiniCPMO55PrefixCache mcpo_pc(prefix_cache_enabled, mcpo_pc_budget, mcpo_im_end);
             HttpServerConfig hc;
             hc.host = host;
             hc.port = port;
@@ -14623,7 +14930,7 @@ static int run_main(int argc, char** original_argv) {
             hc.idle_exit_seconds = idle_exit_seconds;
             hc.version = XE_SERVE_VERSION;
             hc.drafter = "none";
-            hc.prefix_cache = false;
+            hc.prefix_cache = prefix_cache_enabled;
             hc.vision = engine.has_vision();
             if (engine.has_vision()) {
                 hc.vision_vram_mib = (int)std::lround((double)engine.vision()->vram_bytes() / (1024.0 * 1024.0));
@@ -14643,23 +14950,40 @@ static int run_main(int argc, char** original_argv) {
             return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
+                std::vector<MiniCPMO55ImageSig> img_sigs;
                 std::vector<xe2::MiniCPMO55EncodedImage> enc_imgs;
                 std::vector<xe2::MiniCPMO55MediaRowSpan> media_spans;
                 if (!req.images.empty()) {
                     if (!engine.has_vision()) {
                         throw std::runtime_error("Fail-closed: image request received on MiniCPM-o 5.5 with vision disabled");
                     }
+                    img_sigs = locate_minicpmo55_image_sigs(mcpo_img_s, mcpo_unk, mcpo_img_e, req.prompt_ids, req.images);
+                    const int cached_len = mcpo_pc.peek_match_len(req.prompt_ids, img_sigs);
                     enc_imgs.reserve(req.images.size());
                     const int max_px = engine.config().vision.scale_resolution * engine.config().vision.scale_resolution;
-                    for (const auto& rimg : req.images) {
-                        enc_imgs.push_back(engine.vision()->encode_image_bytes(
-                            rimg.bytes.data(), rimg.bytes.size(), max_px));
+                    for (size_t i = 0; i < req.images.size(); ++i) {
+                        // Skip SigLIP encoding for images completely covered by the prefix cache hit.
+                        if (img_sigs[i].end_index + 1 <= cached_len) continue;
+                        auto enc = engine.vision()->encode_image_bytes(
+                            req.images[i].bytes.data(), req.images[i].bytes.size(), max_px);
+                        if (enc.num_tokens != img_sigs[i].num_tokens) {
+                            throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision placeholder mismatch (got " +
+                                                     std::to_string(img_sigs[i].num_tokens) + " <unk> tokens, expected " +
+                                                     std::to_string(enc.num_tokens) + ")");
+                        }
+                        enc_imgs.push_back(std::move(enc));
+                        xe2::MiniCPMO55MediaRowSpan span;
+                        span.start_index = img_sigs[i].start_index;
+                        span.embeds_bf16 = enc_imgs.back().embeds_bf16.data();
+                        span.num_tokens = enc_imgs.back().num_tokens;
+                        span.grid_h = enc_imgs.back().grid_h;
+                        span.grid_w = enc_imgs.back().grid_w;
+                        media_spans.push_back(span);
                     }
-                    media_spans = align_minicpmo55_vision_spans(
-                        mcpo_img_s, mcpo_unk, mcpo_img_e, req.prompt_ids, enc_imgs);
                 }
                 run_minicpmo55_session(engine, req.prompt_ids, media_spans, req.max_tokens,
-                                       req.stop_on_eos, eos_ids, req.sampling, "", io);
+                                       req.stop_on_eos, eos_ids, req.sampling, "", io,
+                                       &mcpo_pc, &img_sigs);
                 return st;
             });
         }

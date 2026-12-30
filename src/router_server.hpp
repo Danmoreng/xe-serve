@@ -132,11 +132,14 @@ private:
         int64_t last_used_ms = 0;
         std::string last_error;
         uint64_t catalog_revision = 0;
+        bool removed = false;
+        bool stale_spec = false;
     };
 
     void accept_loop();
     void reaper_loop();
     void handle_client(int client_fd, std::string peer_addr);
+    void apply_cli_overrides_locked();
 
     // Worker lifecycle helpers.
     bool acquire_worker(const std::string& canonical_id,
@@ -157,12 +160,14 @@ private:
     // JSON status/models/capabilities builders.
     std::string build_health_json() const;
     std::string build_models_json() const;
+    std::string build_single_model_json(const std::string& model_id) const;
     std::string build_capabilities_json(const std::string& model_filter) const;
     std::string build_router_status_json() const;
 
     RouterServerConfig cfg_;
     std::unique_ptr<WorkerSpawner> spawner_;
     RouterResponsesStore responses_;
+    int64_t created_epoch_s_ = 0;
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
