@@ -393,6 +393,7 @@ SUITES = [
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table
+    py("test_xe_exec_and_check_pr"),  # xe-exec lock path, multi-GPU locks, disk preflight, check-pr jobs
     py("test_ratchet"),  # monotonic debt ratchet for src/ (try_get_kernel / getenv)
     py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
     py("test_v021_p0_static"),  # static wiring of #575/#536/#199/#535 fixes in src/
