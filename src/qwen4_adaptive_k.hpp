@@ -619,7 +619,7 @@ public:
 
     double ema_acc(int d) const { return ema_acc_[d]; }
 
-private:
+protected:
     static constexpr double kAccPrior = 0.78, kAccPriorN = 4.0, kAccAlpha = 0.12, kRhoAlpha = 0.25;
 
     static unsigned upto(int k) { return ((2u << k) - 1u) & ~1u; } // bits 1..k
