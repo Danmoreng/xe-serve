@@ -44,6 +44,7 @@ struct NemotronHTensorSpec {
     std::string dtype;  // safetensors dtype string
     std::vector<int64_t> shape;
     std::string key;    // engine key, e.g. "L0.mamba.in_proj.qweight", "embed", "lm_head"
+    std::string alt_dtype = {};  // a second accepted dtype, or empty
 };
 
 struct NemotronHTensorInfo {
@@ -168,6 +169,7 @@ inline std::vector<NemotronHTensorSpec> nemotron_h_expected_tensors(const Nemotr
             const std::string m = p + "mixer.", k = L + "moe.";
             add(v, m + "gate.weight", nv ? "F32" : x3 ? "F16" : "BF16", {c.n_routed_experts, H}, k + "router");
             add(v, m + "gate.e_score_correction_bias", x3 ? "F16" : "F32", {c.n_routed_experts}, k + "router_bias");
+            if (x3) v.back().alt_dtype = "F32";  // exllamav3 1.7.4 and later keep the routing bias in FP32
             add_linear(v, c, Role::Expert, m + "shared_experts.up_proj", k + "shared.up", H, c.shared_intermediate_size);
             add_linear(v, c, Role::Expert, m + "shared_experts.down_proj", k + "shared.down", c.shared_intermediate_size, H);
             if (c.quant == NemotronHQuant::GptqSym4G64) {
@@ -326,11 +328,14 @@ inline NemotronHLayoutReport validate_nemotron_h_tensors(const NemotronHConfig& 
     for (const auto& s : want) {
         auto it = have.find(s.name);
         if (it == have.end()) fail("missing tensor '" + s.name + "'");
-        if (it->second.dtype != s.dtype) fail("tensor '" + s.name + "' dtype " + it->second.dtype + ", expected " + s.dtype);
+        if (it->second.dtype != s.dtype && (s.alt_dtype.empty() || it->second.dtype != s.alt_dtype)) {
+            fail("tensor '" + s.name + "' dtype " + it->second.dtype + ", expected " + s.dtype +
+                 (s.alt_dtype.empty() ? "" : " or " + s.alt_dtype));
+        }
         if (it->second.shape != s.shape) {
             fail("tensor '" + s.name + "' shape " + shape_str(it->second.shape) + ", expected " + shape_str(s.shape));
         }
-        uint64_t n = item(s.dtype);
+        uint64_t n = item(it->second.dtype);
         for (int64_t d : s.shape) n *= (uint64_t)d;
         r.bytes += n;
         ++r.matched;

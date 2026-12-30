@@ -437,13 +437,13 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
                 L.sh_down = lin({m + "shared_experts.down_proj"});
             }
             if (exl3_) {
-                // F16 router weight -> BF16 (the router GEMV's input format), F16 bias -> F32 (exact).
+                // F16 router weight -> BF16 (the router GEMV's input format); bias F16 -> F32 (exact), or F32 as stored.
                 const TensorView& gw = st.get(m + "gate.weight");
                 const TensorView& gb = st.get(m + "gate.e_score_correction_bias");
                 std::vector<uint16_t> wb((size_t)E * H);
                 router_changed += nh_exl3_f16_to_bf16(reinterpret_cast<const uint16_t*>(gw.data), wb.size(), wb.data());
                 std::vector<float> bf((size_t)E);
-                for (int e = 0; e < E; ++e) bf[(size_t)e] = exl3_f16_to_f32(reinterpret_cast<const uint16_t*>(gb.data)[e]);
+                nh_exl3_router_bias(gb.dtype, gb.data, bf.size(), bf.data());
                 L.router = l0_.alloc_device(wb.size() * 2, 64);
                 L.router_bias = l0_.alloc_device(bf.size() * 4, 64);
                 l0_.h2d(L.router, wb.data(), wb.size() * 2);
