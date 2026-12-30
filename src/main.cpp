@@ -83,6 +83,7 @@
 #include "muse_batch.hpp"
 #include "muse_glimmer_vision.hpp"
 #include "minicpmo55_model.hpp"
+#include "minicpmo55_realtime.hpp"
 #include "glm5_spec.hpp"
 #include "lineage_parking.hpp"
 #include "lineage_prefix_cache.hpp"
@@ -11769,6 +11770,7 @@ static void print_usage() {
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--vision-residency auto|vram|ram] [--image <path>] [--base-metadata <dir>]\n"
+        "           [--minicpm-realtime [--minicpm-voice <voice.safetensors>]]\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all|auto]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
@@ -12480,6 +12482,8 @@ static int run_main(int argc, char** original_argv) {
     std::string frame_socket_path; // --frame-socket <path>: optional AF_UNIX XEF1 binary frame ingest socket
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
     std::string base_metadata_dir;            // --base-metadata <dir> (base metadata overlay for W4 bundles e.g. MiniCPM-o 5.5)
+    bool minicpm_realtime = false;
+    std::string minicpm_voice;
     std::string verify_vision_png;
     std::string verify_vision_ref;
     std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head: raw int32 path, "auto", or "" (sidecar)
@@ -12701,6 +12705,11 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--served-model-name") served_model_name = next_val(a, i);
         else if (a == "--model") model_dir = next_val(a, i);
         else if (a == "--base-metadata") base_metadata_dir = next_val(a, i);
+        else if (a == "--minicpm-realtime") minicpm_realtime = true;
+        else if (a == "--minicpm-voice") {
+            minicpm_voice = next_val(a, i);
+            if (minicpm_voice.empty()) throw std::runtime_error("--minicpm-voice requires a prepared voice file");
+        }
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
         else if (a == "--device") { device_idx = parse_int(a, next_val(a, i)); device_set = true; }
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
@@ -13335,6 +13344,15 @@ static int run_main(int argc, char** original_argv) {
     const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
     const bool hy41_type = (model_type == "hy_v4_flash");
     const bool minicpmo_type = (model_type == "minicpmo");
+    if (minicpm_realtime || !minicpm_voice.empty()) {
+        if (!minicpmo_type || !serve_mode || repl_mode || !minicpm_realtime)
+            throw std::runtime_error("MiniCPM realtime options require serve --minicpm-realtime and a minicpmo checkpoint");
+#if !defined(XE_SERVE_REALTIME)
+        throw std::runtime_error("Rebuild with -DXE_SERVE_REALTIME=ON to use --minicpm-realtime");
+#endif
+        if (!minicpm_voice.empty() && !fs::is_regular_file(minicpm_voice))
+            throw std::runtime_error("--minicpm-voice requires a prepared safetensors file");
+    }
     if (!base_metadata_dir.empty()) {
         if (!minicpmo_type) {
             throw std::runtime_error("Fail-closed: --base-metadata is only supported on minicpmo checkpoints (got model_type=" + model_type + ")");
@@ -14943,8 +14961,9 @@ static int run_main(int argc, char** original_argv) {
         mopt.max_seq = max_seq;
         if (prefill_chunk > 0) mopt.prefill_chunk = prefill_chunk;
         mopt.load_vision = !no_vision;
-        mopt.load_audio = xe2::env_flag_on("XE_MCPO_AUDIO");
-        mopt.load_talker = xe2::env_flag_on("XE_MCPO_TALKER");
+        mopt.load_audio = minicpm_realtime || xe2::env_flag_on("XE_MCPO_AUDIO");
+        mopt.load_talker = !minicpm_voice.empty() || xe2::env_flag_on("XE_MCPO_TALKER");
+        mopt.voice_file = minicpm_voice;
         xe2::MiniCPMO55Engine engine(mopt);
         if (!cli_image_paths.empty() && !engine.has_vision()) {
             throw std::runtime_error("Fail-closed: --image on MiniCPM-o 5.5 requires vision weights (remove --no-vision)");
@@ -14990,6 +15009,10 @@ static int run_main(int argc, char** original_argv) {
             hc.drafter = "none";
             hc.prefix_cache = prefix_cache_enabled;
             hc.vision = engine.has_vision();
+#if defined(XE_SERVE_REALTIME)
+            if (minicpm_realtime)
+                xe2::configure_minicpmo55_realtime(hc, engine, tok, [&mcpo_pc] { mcpo_pc.clear_live(); });
+#endif
             if (engine.has_vision()) {
                 hc.vision_vram_mib = (int)std::lround((double)engine.vision()->vram_bytes() / (1024.0 * 1024.0));
                 const auto vcfg = engine.config().vision;

@@ -106,6 +106,7 @@ SUITES = [
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_manifold_kv_cpu"),
     cpp("test_minicpmo55_cpu", srcs=TOK),
+    cpp("test_realtime_wire_cpu"),
     cpp("test_minicpmo55_session_cpu"),
     cpp("test_minicpmo55_voice_cpu"),
     cpp("test_moe_cpu_cold_cpu", flags=PTHREAD),

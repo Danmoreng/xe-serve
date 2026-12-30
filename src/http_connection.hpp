@@ -23,6 +23,7 @@ struct HttpRequest {
     std::unordered_map<std::string, std::string> headers;
     std::string body;
     bool has_query = false;
+    std::string realtime_query{};
 };
 
 inline std::string to_lower_ascii(std::string s) {

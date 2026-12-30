@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-namespace xe2 { class MistralToolConstraint; }
+namespace xe2 { class MistralToolConstraint; struct HttpRequest; }
 
 struct RequestImage {
     std::vector<uint8_t> bytes;
@@ -148,6 +148,10 @@ struct HttpServerConfig {
     // kv_pool_vram_bytes reports the physical pages currently held by unified KV pools. Both optional.
     std::function<uint64_t()> vram_bytes;
     std::function<uint64_t()> kv_pool_vram_bytes;
+    // Optional realtime implementation. It runs under a residency pin and
+    // exclusive GPU lease. A busy upgrade only sends a protocol-level refusal.
+    std::function<void(int, const xe2::HttpRequest&, bool)> realtime;
+    std::string realtime_capabilities;
     int max_seq = 4096;
     int n_ctx_train = 0;
     int default_max_tokens = 0; // --default-max-tokens N (0 = fill remaining context up to max_seq / KV pool)

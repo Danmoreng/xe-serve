@@ -63,7 +63,7 @@ class MiniCPMO55Session {
     MiniCPMO55Session& operator=(const MiniCPMO55Session&) = delete;
 
     MiniCPMO55Output append(const MiniCPMO55Input& input);
-    Ack interrupt(uint64_t epoch);
+    Ack interrupt(uint64_t epoch, bool reset_context = false);
     void close();
 
   private:

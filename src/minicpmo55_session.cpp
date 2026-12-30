@@ -177,12 +177,20 @@ struct MiniCPMO55Session::Impl {
         if (out.turn_end) talker.reset_session();
     }
 
-    Ack interrupt(uint64_t epoch) {
+    Ack interrupt(uint64_t epoch, bool reset_context) {
         if (failed || closed) throw std::logic_error("MiniCPM-o: inactive session");
         auto ack = ctrl.interrupt(epoch);
         if (ack.recovery == "closed_unit") {
             failed = true;
             discard_turn();
+            if (reset_context) {
+                begin_context();
+                auto state = ctrl.snapshot();
+                state.remaining_force_listen = ctrl.config().force_listen_count;
+                state.turn_interrupted = false;
+                ctrl.restore(state);
+                ack.recovery = "fresh_context";
+            }
             failed = false;
         }
         return ack;
@@ -208,6 +216,8 @@ MiniCPMO55Session::~MiniCPMO55Session() {
     }
 }
 MiniCPMO55Output MiniCPMO55Session::append(const MiniCPMO55Input& in) { return impl_->append(in); }
-MiniCPMO55Session::Ack MiniCPMO55Session::interrupt(uint64_t epoch) { return impl_->interrupt(epoch); }
+MiniCPMO55Session::Ack MiniCPMO55Session::interrupt(uint64_t epoch, bool reset_context) {
+    return impl_->interrupt(epoch, reset_context);
+}
 void MiniCPMO55Session::close() { impl_->close(); }
 } // namespace xe2

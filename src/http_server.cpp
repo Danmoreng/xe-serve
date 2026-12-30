@@ -9,6 +9,7 @@
 #include "gemma_tool_format.hpp"
 #include "mistral_tool_constraint.hpp"
 #include "http_connection.hpp"
+#include "realtime_upgrade.hpp"
 #include "http_metrics.hpp"
 #include "http_observability.hpp"
 #include "http_sse.hpp"
@@ -389,7 +390,11 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         req.keep_alive = version == "HTTP/1.1";
         size_t qpos = req.path.find('?');
         req.has_query = qpos != std::string::npos;
-        if (req.has_query) req.path = req.path.substr(0, qpos);
+        if (req.has_query) {
+            if (req.path.compare(0, qpos, "/v1/realtime") == 0)
+                req.realtime_query = req.path.substr(qpos + 1);
+            req.path.resize(qpos);
+        }
     }
 
     size_t pos = (line_end == std::string::npos) ? hdr_block.size() : line_end + 2;
@@ -397,6 +402,11 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         size_t next = hdr_block.find("\r\n", pos);
         std::string line = (next == std::string::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, next - pos);
         pos = (next == std::string::npos) ? hdr_block.size() : next + 2;
+        if (req.path == "/v1/realtime") {
+            const auto key = to_lower_ascii(line.substr(0, line.find(':')));
+            if (req.headers.contains(key) && (key == "host" || key == "origin" ||
+                key == "upgrade" || key == "authorization" || key.starts_with("sec-websocket-"))) return 400;
+        }
         if (!xe2::add_request_header(req.headers, line)) return 400;
     }
     if (auto it = req.headers.find("connection"); it != req.headers.end())
@@ -410,6 +420,12 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         req.keep_alive = false;
         return 0;
     }
+
+    // Upgrades are HTTP/1.1 GETs without a body. Do not lose pipelined
+    // bytes when switching to WebSocket framing. Wait for 101 first.
+    if (req.path == "/v1/realtime" && req.method != "OPTIONS" && (!req.keep_alive || req.method != "GET" || !rest.empty() ||
+        req.headers.contains("transfer-encoding") || (req.headers.contains("content-length") &&
+        req.headers.at("content-length") != "0"))) return 400;
 
     if (residency && residency_route(req.path)) {
         req.keep_alive = false;
@@ -3492,6 +3508,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"default_reasoning_effort\":" + json_escape(eff_def_name) +
            ",\"prefix_cache\":" + (cfg.prefix_cache ? "true" : "false") +
            ",\"prompt_progress\":true" +
+           (cfg.realtime ? ",\"realtime\":" + cfg.realtime_capabilities : std::string{}) +
            ",\"vision\":" + (cfg.vision ? "true" : "false") +
            ",\"vision_vram_mib\":" + std::to_string(cfg.vision ? cfg.vision_vram_mib : 0) +
            ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
@@ -3607,6 +3624,7 @@ int run_openai_http_server(
                                                               cfg.prefix_cache_idle_persist);
     const auto& listener = cfg;
     xe2::GpuRequestGate gpu_gate;
+    xe2::realtime::Admission realtime_admission;
     const auto& history_limits = cfg.response_history;
     xe2::responses::ResponseHistory response_history(history_limits);
     xe2::responses::HistoryAdmission response_admission(history_limits.in_flight_bytes);
@@ -3732,7 +3750,16 @@ int run_openai_http_server(
                     if (armed && cfg.prefix_idle_request_end) cfg.prefix_idle_request_end();
                 }
             } idle_guard{cfg};
-            if (!is_probe_path(req.path)) idle_guard.arm();
+            if (!is_probe_path(req.path) && req.path != "/v1/realtime/status") idle_guard.arm();
+            std::optional<xe2::realtime::Admission::Lease> http_access;
+            if (cfg.realtime && req.method == "POST" && !tokenize && !detokenize &&
+                req.path != "/v1/messages/count_tokens") {
+                http_access.emplace(realtime_admission, false);
+                if (!*http_access) {
+                    send_http_error(cfd, 503, "Service Unavailable", "Realtime session active", cfg.cors_origin);
+                    return;
+                }
+            }
             if (req.method == "GET" && is_health) {
                 const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
                 const double kv_pool_gib = cfg.kv_pool_vram_bytes ? (double)cfg.kv_pool_vram_bytes() / 1073741824.0 : 0.0;
@@ -3761,6 +3788,33 @@ int run_openai_http_server(
                 const std::string& body = req.path == "/v1/models" ? models_list : model_info;
                 reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 return;
+            }
+
+            if (req.method == "GET" && cfg.realtime && req.path == "/v1/realtime/status") {
+                guard.touch = false;
+                const std::string body = "{\"state\":\"ready\",\"busy\":" +
+                    std::string(realtime_admission.busy() ? "true" : "false") +
+                    ",\"model\":" + json_escape(cfg.model_id) +
+                    ",\"context\":" + std::to_string(cfg.max_seq) +
+                    ",\"realtime\":" + cfg.realtime_capabilities + "}";
+                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
+                return;
+            }
+            if (req.method == "GET" && cfg.realtime && req.path == "/v1/realtime") {
+                if (!xe2::realtime::allow_origin(req.headers, cfg.port, cfg.cors_origin)) {
+                    send_http_error(cfd, 403, "Forbidden", "Realtime origin not permitted", "");
+                    return;
+                }
+                xe2::realtime::Query query;
+                if (!xe2::realtime::valid_upgrade(req.headers) ||
+                    !xe2::realtime::parse_query(req.realtime_query, query) ||
+                    (query.contains("model") && query.at("model") != cfg.model_id)) {
+                    send_http_error(cfd, 400, "Bad Request", "Invalid realtime upgrade or model", cfg.cors_origin);
+                    return;
+                }
+                xe2::realtime::Admission::Lease lease(realtime_admission, true);
+                if (!stop_requested()) cfg.realtime(cfd, req, bool(lease));
+                return; // The connection can no longer be reused for HTTP.
             }
 
             if (req.method == "GET" && req.path == "/v1/capabilities") {
