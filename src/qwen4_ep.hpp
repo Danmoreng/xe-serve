@@ -77,10 +77,14 @@ inline bool q4_ep_no_shared_store(const char* val) {
     throw std::runtime_error("Fail-closed: XE_NO_EP_SHARED_STORE must be 0 or 1 (got '" + s + "')");
 }
 
+inline constexpr bool q4_ep_size_supported(int ep_size) noexcept {
+    return ep_size == 1 || ep_size == 2 || ep_size == 4;
+}
+
 inline bool q4_ep_use_shared_store(int ep_size, const char* xe_no_ep_shared_store) {
     if (ep_size == 1) return false;
-    if (ep_size != 2) {
-        throw std::runtime_error("Fail-closed: --ep must be 1 or 2 for Qwen4 (got " + std::to_string(ep_size) + ")");
+    if (!q4_ep_size_supported(ep_size)) {
+        throw std::runtime_error("Fail-closed: --ep must be 1, 2, or 4 for Qwen4 (got " + std::to_string(ep_size) + ")");
     }
     return !q4_ep_no_shared_store(xe_no_ep_shared_store);
 }
@@ -91,69 +95,92 @@ struct Q4EpRankLoadPlan {
     bool rank0_first = false;
 };
 
-// CPU-load coordination contract for --ep 2. The shared Level-Zero context itself remains
+// CPU-load coordination contract for --ep 2/4. The shared Level-Zero context itself remains
 // serialized by the owner; this plan covers only host-side metadata/page-cache/weight reads.
 inline Q4EpRankLoadPlan q4_ep_rank_load_plan(int ep_size, const char* xe_no_ep_par_load) {
     if (ep_size == 1) return {};
-    if (ep_size != 2) {
-        throw std::runtime_error("Fail-closed: --ep must be 1 or 2 for Qwen4 (got " + std::to_string(ep_size) + ")");
+    if (!q4_ep_size_supported(ep_size)) {
+        throw std::runtime_error("Fail-closed: --ep must be 1, 2, or 4 for Qwen4 (got " + std::to_string(ep_size) + ")");
     }
     const bool serial = q4_ep_no_parallel_load(xe_no_ep_par_load);
     return Q4EpRankLoadPlan{!serial, true, true};
 }
 
-// Runs rank-local host load callbacks either serially or with rank 0 on the caller and rank 1 on one
-// joined helper thread. Each rank gets a distinct exception slot, the helper is always joined before
-// rethrowing, and joining synchronizes publication of rank 1's exception (TSan-clean by construction).
+// Runs rank-local host load callbacks either serially or with rank 0 on the caller and ranks
+// 1..ep_size-1 on joined helper threads. Each rank gets a distinct exception slot, all helpers are
+// always joined before rethrowing, and joining synchronizes publication of exceptions (TSan-clean).
 inline void q4_ep_run_rank_loads(int ep_size, bool parallel, const std::function<void(int)>& load_rank) {
     if (!load_rank) throw std::runtime_error("Fail-closed: Qwen4 EP rank load callback is empty");
     if (ep_size == 1) {
         load_rank(0);
         return;
     }
-    if (ep_size != 2) {
-        throw std::runtime_error("Fail-closed: Qwen4 EP parallel load supports rank count 2 (got " + std::to_string(ep_size) + ")");
+    if (!q4_ep_size_supported(ep_size)) {
+        throw std::runtime_error("Fail-closed: Qwen4 EP parallel load supports rank count 2 or 4 (got " +
+                                 std::to_string(ep_size) + ")");
     }
     if (!parallel) {
-        load_rank(0);
-        load_rank(1);
+        for (int r = 0; r < ep_size; ++r) load_rank(r);
         return;
     }
 
-    std::exception_ptr err0;
-    std::exception_ptr err1;
+    std::vector<std::exception_ptr> errs(static_cast<size_t>(ep_size));
     std::mutex start_mu;
     std::condition_variable start_cv;
     bool rank0_entered = false;
-    std::thread rank1([&]() {
-        try {
+    std::vector<std::thread> helpers;
+    helpers.reserve(static_cast<size_t>(ep_size - 1));
+    struct JoinGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& entered;
+        std::vector<std::thread>& threads;
+        ~JoinGuard() noexcept {
             {
-                std::unique_lock<std::mutex> lk(start_mu);
-                start_cv.wait(lk, [&] { return rank0_entered; });
+                std::lock_guard<std::mutex> lk(mu);
+                entered = true;
             }
-            load_rank(1);
-        } catch (...) {
-            err1 = std::current_exception();
+            cv.notify_all();
+            for (auto& th : threads) {
+                if (th.joinable()) th.join();
+            }
         }
-    });
+    } guard{start_mu, start_cv, rank0_entered, helpers};
+
+    for (int r = 1; r < ep_size; ++r) {
+        helpers.emplace_back([&, r]() {
+            try {
+                {
+                    std::unique_lock<std::mutex> lk(start_mu);
+                    start_cv.wait(lk, [&] { return rank0_entered; });
+                }
+                load_rank(r);
+            } catch (...) {
+                errs[static_cast<size_t>(r)] = std::current_exception();
+            }
+        });
+    }
     try {
         {
             std::lock_guard<std::mutex> lk(start_mu);
             rank0_entered = true;
         }
-        start_cv.notify_one();
+        start_cv.notify_all();
         load_rank(0);
     } catch (...) {
         {
             std::lock_guard<std::mutex> lk(start_mu);
             rank0_entered = true;
         }
-        start_cv.notify_one();
-        err0 = std::current_exception();
+        start_cv.notify_all();
+        errs[0] = std::current_exception();
     }
-    rank1.join();
-    if (err0) std::rethrow_exception(err0);
-    if (err1) std::rethrow_exception(err1);
+    for (auto& th : helpers) {
+        if (th.joinable()) th.join();
+    }
+    for (auto& err : errs) {
+        if (err) std::rethrow_exception(err);
+    }
 }
 
 // Validates Qwen4 pure EP geometry. Returns one line per violation; empty means valid.
@@ -161,42 +188,48 @@ inline std::vector<std::string> q4_ep_geometry_errors(const Q4MlpGeometry& g, in
                                                       int hidden_size, int hc_lowrank) {
     std::vector<std::string> bad;
     if (ep_size == 1) return bad;
-    if (ep_size != 2) {
-        bad.push_back("--ep must be 1 or 2 for Qwen4 (got " + std::to_string(ep_size) + ")");
+    if (!q4_ep_size_supported(ep_size)) {
+        bad.push_back("--ep must be 1, 2, or 4 for Qwen4 (got " + std::to_string(ep_size) + ")");
         return bad;
     }
+    const std::string ep_s = std::to_string(ep_size);
     if (g.dense() || g.num_experts < ep_size) {
-        bad.push_back("--ep 2 requires routed experts (num_experts >= 2, got " + std::to_string(g.num_experts) + ")");
+        bad.push_back("--ep " + ep_s + " requires routed experts (num_experts >= " + ep_s +
+                      ", got " + std::to_string(g.num_experts) + ")");
     }
     if (g.num_experts % ep_size != 0) {
-        bad.push_back("--ep 2 requires num_experts divisible by 2 for exact 50/50 split (got " +
-                      std::to_string(g.num_experts) + ")");
+        bad.push_back("--ep " + ep_s + " requires num_experts divisible by " + ep_s +
+                      " for exact equal split (got " + std::to_string(g.num_experts) + ")");
     }
     if ((hidden_size & 127) != 0 || hidden_size <= 0 || hidden_size > 4096) {
-        bad.push_back("--ep 2 requires hidden_size % 128 == 0 and <= 4096 (got " + std::to_string(hidden_size) + ")");
+        bad.push_back("--ep " + ep_s + " requires hidden_size % 128 == 0 and <= 4096 (got " +
+                      std::to_string(hidden_size) + ")");
     }
     if (hc_lowrank != 256 && hc_lowrank != 320) {
-        bad.push_back("--ep 2 requires hc_lowrank in {256, 320} (got " + std::to_string(hc_lowrank) + ")");
+        bad.push_back("--ep " + ep_s + " requires hc_lowrank in {256, 320} (got " +
+                      std::to_string(hc_lowrank) + ")");
     }
     return bad;
 }
 
 // Validates speculative/batching feature combinations for Qwen4 pure EP. MTP K=1..7 is
-// rank-symmetric and legal; DFlash and multi-slot batching remain fail-closed on --ep 2.
+// rank-symmetric and legal; DFlash and multi-slot batching remain fail-closed on --ep 2/4.
 inline std::vector<std::string> q4_ep_speculative_errors(int ep_size, int mtp_k, bool want_dflash,
                                                          int max_concurrent) {
     std::vector<std::string> bad;
     if (ep_size == 1) return bad;
-    if (ep_size != 2) {
-        bad.push_back("--ep must be 1 or 2 for Qwen4 (got " + std::to_string(ep_size) + ")");
+    if (!q4_ep_size_supported(ep_size)) {
+        bad.push_back("--ep must be 1, 2, or 4 for Qwen4 (got " + std::to_string(ep_size) + ")");
         return bad;
     }
+    const std::string ep_s = std::to_string(ep_size);
     if (mtp_k < 0 || mtp_k > 7) {
-        bad.push_back("--mtp-k must be in 0..7 with Qwen4 --ep 2 (got " + std::to_string(mtp_k) + ")");
+        bad.push_back("--mtp-k must be in 0..7 with Qwen4 --ep " + ep_s + " (got " + std::to_string(mtp_k) + ")");
     }
-    if (want_dflash) bad.push_back("Qwen4 --ep 2 cannot combine with --dflash");
+    if (want_dflash) bad.push_back("Qwen4 --ep " + ep_s + " cannot combine with --dflash");
     if (max_concurrent != 1) {
-        bad.push_back("Qwen4 --ep 2 supports --max-concurrent 1 only (got " + std::to_string(max_concurrent) + ")");
+        bad.push_back("Qwen4 --ep " + ep_s + " supports --max-concurrent 1 only (got " +
+                      std::to_string(max_concurrent) + ")");
     }
     return bad;
 }

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 xe-serve contributors
 
-name: Build & Upload Prebuilt Linux Release Bundle
+name: Build & Upload Prebuilt Release Bundles (Linux & Windows)
 
 on:
   release:
@@ -9,8 +9,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach the Linux x86_64 prebuilt bundle to (e.g. v0.17.1)"
+        description: "Release tag to build and attach Linux & Windows x86_64 prebuilt bundles to (e.g. v0.20.1)"
         required: true
+      ref:
+        description: "Optional git ref to check out instead of tag (defaults to tag)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -19,6 +23,8 @@ env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 1G
   CCACHE_COMPRESS: "1"
+  LEVEL_ZERO_WIN_SDK_VERSION: "1.37.0"
+  LEVEL_ZERO_WIN_SDK_SHA256: "2a8c1b8c1de476c61954f688a39cbe6c97fb71a5f569721993b45300f1e70752"
 
 jobs:
   prebuilt-linux-x86_64:
@@ -37,12 +43,17 @@ jobs:
             echo "Error: could not resolve release tag" >&2
             exit 1
           fi
+          ref="${{ inputs.ref }}"
+          if [ -z "${ref}" ]; then
+            ref="${tag}"
+          fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout release tag
+      - name: Checkout release ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.rel.outputs.tag }}
+          ref: ${{ steps.rel.outputs.ref }}
 
       - name: Restore ccache
         uses: actions/cache@v4
@@ -124,4 +135,122 @@ jobs:
             "dist/xe-serve-${tag}-linux-x86_64.tar.gz" \
             "dist/xe-serve-${tag}-linux-x86_64.tar.gz.sha256" \
             --repo "${GITHUB_REPOSITORY}" \
+            --clobber
+
+  prebuilt-windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve release tag
+        id: rel
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag) -and "${{ github.event_name }}" -eq "release") {
+            $tag = "${{ github.event.release.tag_name }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Could not resolve release tag"
+          }
+          $ref = "${{ inputs.ref }}"
+          if ([string]::IsNullOrWhiteSpace($ref)) {
+            $ref = $tag
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ref=$ref" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.rel.outputs.ref }}
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download & SHA-256 verify Intel Level Zero Windows SDK
+        shell: pwsh
+        run: |
+          $ver = $env:LEVEL_ZERO_WIN_SDK_VERSION
+          $expected = $env:LEVEL_ZERO_WIN_SDK_SHA256.ToLowerInvariant()
+          $zipPath = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk-$ver.zip"
+          $sdkDir = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk"
+          $url = "https://github.com/oneapi-src/level-zero/releases/download/v$ver/level-zero-win-sdk-$ver.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $expected) {
+            throw "Level Zero Windows SDK SHA-256 mismatch (got $got, expected $expected)"
+          }
+          if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
+          Expand-Archive -Path $zipPath -DestinationPath $sdkDir -Force
+          "L0_SDK_DIR=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Resolve kernel pack metadata from install.sh
+        id: pack
+        shell: pwsh
+        run: |
+          $inst = Get-Content -Raw -Path "install.sh"
+          $ver = ([regex]::Match($inst, '(?m)^XE_SERVE_VERSION="([^"]+)"')).Groups[1].Value
+          $packVer = ([regex]::Match($inst, '(?m)^KERNEL_PACK_VERSION="([^"]+)"')).Groups[1].Value
+          if ([string]::IsNullOrWhiteSpace($packVer)) { $packVer = $ver }
+          $sha = ([regex]::Match($inst, '(?m)^KERNELS_SHA256="([^"]+)"')).Groups[1].Value
+          if ([string]::IsNullOrWhiteSpace($sha)) { throw "KERNELS_SHA256 is empty in install.sh" }
+          "pack_ver=$packVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Download & SHA-256 verify kernel pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $packVer = "${{ steps.pack.outputs.pack_ver }}"
+          $expected = "${{ steps.pack.outputs.sha }}".ToLowerInvariant()
+          $tarball = "xe-serve-kernels-$packVer.tar.gz"
+          $url = "https://github.com/${{ github.repository }}/releases/download/$packVer/$tarball"
+          $tmp = Join-Path $env:RUNNER_TEMP $tarball
+          Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+          $got = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $expected) {
+            throw "Kernel pack SHA-256 mismatch (got $got, expected $expected)"
+          }
+          tar.exe -xzf $tmp -C kernels
+
+      - name: Build Windows x86_64 Release binary (MSVC + Ninja)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $inc = (Join-Path $env:L0_SDK_DIR "include").Replace('\', '/')
+          $lib = (Join-Path $env:L0_SDK_DIR "lib\ze_loader.lib").Replace('\', '/')
+          cmake -G Ninja -S . -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DXE_LEVEL_ZERO_INCLUDE_DIR=$inc" `
+            "-DXE_LEVEL_ZERO_LIB=$lib"
+          cmake --build build --parallel --target xe-serve
+          .\build\xe-serve.exe --version
+
+      - name: Package Windows x86_64 prebuilt bundle + SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -File tools/package_release_bundle.ps1 `
+            -Version "${{ steps.rel.outputs.tag }}" `
+            -Binary "build\xe-serve.exe" `
+            -KernelsDir "kernels" `
+            -OutDir "dist"
+          Get-ChildItem dist
+
+      - name: Upload Windows prebuilt bundle and checksum to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = "${{ steps.rel.outputs.tag }}"
+          gh release upload $tag `
+            "dist/xe-serve-$tag-windows-x86_64.zip" `
+            "dist/xe-serve-$tag-windows-x86_64.zip.sha256" `
+            --repo "${{ github.repository }}" `
             --clobber

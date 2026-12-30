@@ -1,4 +1,4 @@
-# Hardware Setup Guide (`xe-serve v0.19.0`)
+# Hardware Setup Guide (`xe-serve v0.20.0`)
 
 Pick your card and RAM, copy one recipe. Every number carries its provenance tag. For the full universal GPU × RAM × CPU × storage decision engine (including `--moe-host-gb` safety formulas, Meta Muse Glimmer 1.5, Mistral 5 / NemoChonk, DeepSeek-V4.1-Flash, GLM-5.3-Flash PP2 vs EP2, LiquidAI LFM3, and all 11 model families), see **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)**.
 
@@ -25,9 +25,9 @@ Pick your card and RAM, copy one recipe. Every number carries its provenance tag
 ## 1. Prerequisites and upgrade
 
 1. Linux `xe` DRM driver + Intel Level Zero runtime. Your user is in `render` and `video` (`/dev/dri/renderD128` readable). For full usable VRAM on 32 GB Arc Pro B70 cards, use Intel Compute Runtime `>= 26.44` (`libze-intel-gpu1` `26.44.40734.8`) and Level Zero loader `>= 1.37` (`libze1` `1.37.0`); Ubuntu 26.04 `apt` defaults to `26.05.37020.3`, which exposes `30.3 GiB` instead of `31.25 GiB` (`+0.95 GiB`, reported by `@WizardlyBump17`). The official Docker image pins these versions.
-2. **Kernel pack `v0.19.0`**: **`47` modules** (`38` required + `9` optional), **`141` files** (`47` `bmg_g21` + `47` `bmg_g31` + `47` `.spv`), **`1,281` unique kernels**, `0 B` spill on both SKUs, and `0/47` Float64 `.spv` (SHA-256 `b2ced98dc736582aec7a0e07528d64bea842a2da56b3eec087e724fb8ff6af39`). Refresh: `xe-serve update` or `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (`48.75×` incremental `ocloc` cache in `v0.19.0`, `#347`, needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.19.0.md`](AGENT-UPGRADE-v0.19.0.md).
+2. **Kernel pack `v0.20.0`**: **`59` modules** (`38` required + `21` optional), **`177` files** (`59` `bmg_g21` + `59` `bmg_g31` + `59` `.spv`), **`1,719` unique kernels**, `0 B` spill on both SKUs, and `0/59` Float64 `.spv` (SHA-256 `540c9ff88a05590ef2cb5538a01248bca97d2278a07caa190256472df3fee684`). Refresh: `xe-serve update` or `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (`48.75×` incremental `ocloc` cache, `#347`, needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.20.0.md`](AGENT-UPGRADE-v0.20.0.md).
 3. `xe-serve quickstart` detects your GPU and RAM and prints the exact download and launch commands.
-4. **Docker (`#335`, `4.2×` faster dep stage, non-root `xe` user):** the image runs as the non-root `xe` user; pass the host render node's numeric group with `--group-add` so `/dev/dri/renderD*` stays readable without running as root: `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.19.0 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
+4. **Docker (`#335`, `4.2×` faster dep stage, non-root `xe` user):** the image runs as the non-root `xe` user; pass the host render node's numeric group with `--group-add` so `/dev/dri/renderD*` stays readable without running as root: `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.20.0 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
 
 ## 2. Card x RAM picker (Qwen4-35B-A3B)
 
@@ -248,7 +248,7 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 | **EXL3 prefill precision** | `--exl3-prefill-dtype auto\|fp16\|int8` | `auto` uses lossless INT8 L2-Strip on `<= 5 bpw` Qwen3.5/3.8 & Llama, exact FP16 on Gemma-4 12B & `>= 6 bpw`; `fp16` forces exact FP16 everywhere. |
 | **Rollback switches (`v0.19.0`)** | `XE_MOE_UNION=0`, `XE_NO_NH_W8A8_PREFILL=1`, `XE_NC_X3_TIER=1` | Leave unset (all ON by default). Use only to A/B or roll back Union VRAM+RAM residency (`#400`), Cascade-3 INT8 DPAS prefill (`#396`), or NemoChonk GPU-resident EXL3 slabs (`#399`). |
 
-Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md) · Upgrade summary: [`AGENT-UPGRADE-v0.19.0.md`](AGENT-UPGRADE-v0.19.0.md).
+Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md) · Upgrade summary: [`AGENT-UPGRADE-v0.20.0.md`](AGENT-UPGRADE-v0.20.0.md).
 
 ## 9. Submit native results (B570 / B580 / Pro B50 / Pro B60 / B65)
 

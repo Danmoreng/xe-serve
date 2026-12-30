@@ -1,0 +1,39 @@
+name: PR Triage
+
+# Labels every pull request the moment it opens and lints its metadata against the PR rulebook,
+# without waiting for a workflow approval: `pull_request_target` runs in the base-repository
+# context for first-time contributors too. SECURITY: this workflow has write access to labels and
+# comments, so it must never check out or execute pull request code. It checks out the default
+# branch (never the PR head or an old stacked base branch) and talks to the REST API with JSON.
+# Untrusted text (PR title, body, file names) is never expanded into a shell.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: pr-triage-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    if: github.repository == 'SergiioB/xe-serve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the default branch (never the pull request head)
+        uses: actions/checkout@v4
+
+      - name: Label, lint and post the CI status comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional fine-grained PAT with `actions: write`. When set, the bot approves the CI
+          # runs GitHub holds for first-time contributors. Empty = label only.
+          CI_APPROVER_TOKEN: ${{ secrets.CI_APPROVER_TOKEN }}
+        run: python3 scripts/ci/pr_triage.py

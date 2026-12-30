@@ -104,6 +104,7 @@ inline NvmeIdlePersistOptions resolve_nvme_idle_persist_cli(
 class NvmeIdleActivity {
     std::atomic<int> inflight_{0};
     std::atomic<int64_t> last_busy_ns_{now_ns()};
+    std::atomic<uint64_t> seq_{0};
     mutable std::mutex mu_;
     std::condition_variable cv_;
 
@@ -138,18 +139,28 @@ public:
     };
 
     void begin() {
-        inflight_.fetch_add(1, std::memory_order_acq_rel);
-        last_busy_ns_.store(now_ns(), std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            inflight_.fetch_add(1, std::memory_order_acq_rel);
+            last_busy_ns_.store(now_ns(), std::memory_order_release);
+            seq_.fetch_add(1, std::memory_order_acq_rel);
+        }
         cv_.notify_all();
     }
 
     void end() {
-        last_busy_ns_.store(now_ns(), std::memory_order_release);
-        inflight_.fetch_sub(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_busy_ns_.store(now_ns(), std::memory_order_release);
+            inflight_.fetch_sub(1, std::memory_order_acq_rel);
+            seq_.fetch_add(1, std::memory_order_acq_rel);
+        }
         cv_.notify_all();
     }
 
     int inflight() const { return inflight_.load(std::memory_order_acquire); }
+
+    uint64_t seq() const { return seq_.load(std::memory_order_acquire); }
 
     bool busy() const { return inflight() > 0; }
 
@@ -159,7 +170,12 @@ public:
         return elapsed_ms >= idle_ms;
     }
 
-    void notify() { cv_.notify_all(); }
+    void notify() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+        }
+        cv_.notify_all();
+    }
 
     template <class Pred>
     void wait_for(Pred pred, int timeout_ms) {
@@ -177,13 +193,14 @@ class NvmeIdlePersister {
     std::atomic<uint64_t> idle_persisted_{0};
     std::atomic<uint64_t> idle_skipped_dedup_{0};
     std::atomic<uint64_t> idle_write_bytes_{0};
+    std::atomic<uint64_t> pass_count_{0};
 
     mutable std::mutex mu_;
-    std::condition_variable cv_;
     std::thread worker_;
     bool started_ = false;
     std::atomic<bool> stopping_{false};
     std::unordered_set<std::string> persisted_keys_;
+    std::unordered_set<std::string> last_clean_keys_;
     std::vector<std::string> pending_keys_;
     bool pending_flush_ = false;
     uint64_t pending_bytes_before_ = ~uint64_t{0};
@@ -247,48 +264,96 @@ class NvmeIdlePersister {
         pending_spills_before_ = ~uint64_t{0};
     }
 
-    void persist_pass(bool require_idle) {
+    bool persist_pass(bool require_idle, bool skip_if_unchanged = false) {
         // Idle debounce is the write-amplification guard: rapidly extending turns wait until the
         // idle window, then every completed RAM snapshot still resident is persisted by
         // prefill-seconds saved per GB. Ancestors that remain in RAM stay eligible so a later
         // chat sharing only that prefix can restore after restart.
         auto entries = collect_completed();
+        if (skip_if_unchanged) {
+            bool all_known = true;
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& entry : entries) {
+                if (!entry || entry->tokens.empty() || entry->ranks.empty()) continue;
+                if (last_clean_keys_.find(store_.make_entry_key(*entry)) == last_clean_keys_.end()) {
+                    all_known = false;
+                    break;
+                }
+            }
+            if (all_known) return true;
+        }
+        pass_count_.fetch_add(1, std::memory_order_relaxed);
         pending_flush_ = false;
         pending_keys_.clear();
         pending_bytes_before_ = ~uint64_t{0};
         pending_spills_before_ = ~uint64_t{0};
+        std::unordered_set<std::string> seen_keys;
         for (const auto& entry : entries) {
             if (stopping_.load(std::memory_order_acquire) && require_idle) {
                 finish_batch();
-                return;
+                return false;
             }
             if (require_idle && activity_->busy()) {
                 finish_batch();
-                return;
+                return false;
             }
             if (!entry || entry->tokens.empty() || entry->ranks.empty()) continue;
+            seen_keys.insert(store_.make_entry_key(*entry));
             if (!persist_one(entry, require_idle)) {
                 finish_batch();
-                return;
+                return false;
             }
             if (pending_keys_.size() >= 8) finish_batch();
         }
         finish_batch();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_clean_keys_ = std::move(seen_keys);
+        }
+        return true;
     }
 
     void worker_loop() {
-        while (true) {
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait_for(lk, std::chrono::milliseconds(50), [&] {
-                    return stopping_.load(std::memory_order_acquire) || activity_->idle_for_ms(opt_.idle_ms);
-                });
+        bool clean_idle_done = false;
+        uint64_t last_clean_seq = 0;
+        const int recheck_ms = std::clamp(opt_.idle_ms, 50, 5000);
+        while (!stopping_.load(std::memory_order_acquire)) {
+            if (clean_idle_done && activity_->seq() == last_clean_seq) {
+                activity_->wait_for([&] {
+                    return stopping_.load(std::memory_order_acquire) ||
+                           activity_->seq() != last_clean_seq;
+                }, recheck_ms);
                 if (stopping_.load(std::memory_order_acquire)) break;
+                if (activity_->seq() != last_clean_seq) {
+                    clean_idle_done = false;
+                    continue;
+                }
+                if (activity_->busy()) {
+                    clean_idle_done = false;
+                    continue;
+                }
+                const uint64_t seq_before = activity_->seq();
+                const bool done = persist_pass(/*require_idle=*/true, /*skip_if_unchanged=*/true);
+                if (!done || activity_->busy() || activity_->seq() != seq_before) {
+                    clean_idle_done = false;
+                }
+                continue;
             }
+            clean_idle_done = false;
+            activity_->wait_for([&] {
+                return stopping_.load(std::memory_order_acquire) ||
+                       activity_->idle_for_ms(opt_.idle_ms);
+            }, 50);
+            if (stopping_.load(std::memory_order_acquire)) break;
             if (!activity_->idle_for_ms(opt_.idle_ms)) continue;
-            persist_pass(/*require_idle=*/true);
+            const uint64_t seq_before = activity_->seq();
+            const bool done = persist_pass(/*require_idle=*/true, /*skip_if_unchanged=*/false);
+            if (done && !activity_->busy() && activity_->seq() == seq_before) {
+                clean_idle_done = true;
+                last_clean_seq = seq_before;
+            }
         }
-        persist_pass(/*require_idle=*/false);
+        persist_pass(/*require_idle=*/false, /*skip_if_unchanged=*/false);
     }
 
 public:
@@ -325,13 +390,13 @@ public:
     void stop() {
         stopping_.store(true, std::memory_order_release);
         activity_->notify();
-        cv_.notify_all();
         if (worker_.joinable()) worker_.join();
         started_ = false;
     }
 
-    // Test helper: run one persist pass on the caller thread.
-    void persist_now_for_test(bool require_idle) { persist_pass(require_idle); }
+    // Test helpers.
+    uint64_t pass_count() const { return pass_count_.load(std::memory_order_relaxed); }
+    void persist_now_for_test(bool require_idle) { (void)persist_pass(require_idle, false); }
 };
 
 } // namespace xe2

@@ -6,9 +6,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEST="$ROOT/skills/intel-xpu-inference-optimisation"
+DEST="$ROOT/docs/reference/intel-xpu-inference-optimisation"
 UPSTREAM_URL="https://github.com/SergiioB/intel-xpu-inference-optimisation-skill"
-SKILL_REL="skills/intel-xpu-inference-optimisation"
+SKILL_REL="docs/reference/intel-xpu-inference-optimisation"
 
 usage() {
     cat <<USAGE
@@ -47,7 +47,7 @@ import hashlib, json, os, re, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-dest = root / "skills" / "intel-xpu-inference-optimisation"
+dest = root / "docs" / "reference" / "intel-xpu-inference-optimisation"
 manifest_path = dest / ".upstream-sync.json"
 if not manifest_path.is_file():
     raise SystemExit("sync_xpu_skill: missing .upstream-sync.json; run a sync first")
@@ -157,7 +157,7 @@ root = Path(sys.argv[1])
 src = Path(sys.argv[2])
 base_sha = sys.argv[3]
 tree_state = sys.argv[4]
-dest = root / "skills" / "intel-xpu-inference-optimisation"
+dest = root / "docs" / "reference" / "intel-xpu-inference-optimisation"
 
 def hx(s):
     return bytes.fromhex(s).decode("ascii")

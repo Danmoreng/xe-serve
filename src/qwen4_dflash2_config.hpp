@@ -16,6 +16,15 @@
 
 namespace xe2 {
 
+// q4df_topk16_s1 indexes contiguous chunks and uses the full vocabulary
+// as its row stride. A partial chunk would read past the projected prefix.
+inline int q4_dflash_exl3_prefix_chunks(int cols, int vocab) {
+    constexpr int chunk = 1024;
+    if (cols < 0 || cols % chunk || (cols && cols >= vocab))
+        throw std::invalid_argument("XE_DFLASH_EXL3_COLS must be 0 or a multiple of 1024 below the vocabulary");
+    return cols / chunk;
+}
+
 struct Q4DFlash2Config {
     int hidden_size = 2048;
     int intermediate_size = 6144;

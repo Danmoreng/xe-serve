@@ -1,0 +1,106 @@
+name: Active Workstream Claim
+description: Register a short-lived topic/area so parallel agents and contributors do not collide on the xe-serve billboard.
+title: "[workstream] <short topic>"
+labels: ["active-workstream"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Commits and PR updates appear on the [live billboard](https://sergiiob.github.io/xe-serve/) automatically for 2 minutes** — use this form only for a pinned claim when you are working locally without commits, from a fork, or without write access. Full guide: **[docs/ACTIVE-WORKSTREAMS.md](https://github.com/SergiioB/xe-serve/blob/main/docs/ACTIVE-WORKSTREAMS.md)**.
+
+        Each issue is one optional pinned claim with a TTL. **No repo write access or local clone needed** — anyone with a GitHub account can open this issue from a fork or worktree, and the billboard never touches your checkout. It highlights overlapping areas with live pulses and other claims; renew with a comment, or **close the issue when the work finishes or pauses**.
+
+        Keep this issue public-safe: no private host paths, IP addresses, credentials, or internal prompts.
+
+  - type: input
+    id: topic
+    attributes:
+      label: Topic
+      description: Short, specific name of the workstream.
+      placeholder: "Nemochonk batched decode on B70"
+    validations:
+      required: true
+
+  - type: input
+    id: agent
+    attributes:
+      label: Agent / owner
+      description: Display name or GitHub handle responsible for this claim.
+      placeholder: "@handle or agent name"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: Status
+      options:
+        - active
+        - review
+        - blocked
+      default: 0
+    validations:
+      required: true
+
+  - type: textarea
+    id: areas
+    attributes:
+      label: Areas (paths, globs or tags)
+      description: "One per line. Paths, globs, and tags are matched for overlap detection: e.g. `src/nemochonk_*`, `kernels/nemochonk*`, `engine:nemochonk`, `runtime:kv`. Clicking an area chip on the board filters by it."
+      placeholder: |
+        src/nemochonk_batch.cpp
+        kernels/nemochonk*
+        engine:nemochonk
+    validations:
+      required: true
+
+  - type: input
+    id: branch
+    attributes:
+      label: Branch / worktree (public name)
+      description: Public branch or worktree name only — never a local filesystem path (the CLI auto-fills this from your current checkout).
+      placeholder: "perf/nemochonk-batched-decode"
+
+  - type: input
+    id: pr
+    attributes:
+      label: Pull request
+      description: Optional PR number or URL.
+      placeholder: "544"
+
+  - type: input
+    id: gpu
+    attributes:
+      label: Hardware / GPU
+      description: Optional public hardware scope (never private hostnames or paths).
+      placeholder: "1× B70 / CPU only"
+
+  - type: dropdown
+    id: ttl
+    attributes:
+      label: Lease (TTL)
+      description: The claim fades from the active board if not renewed or closed within this window.
+      options:
+        - 4h
+        - 8h
+        - 24h
+        - 72h
+        - 168h
+      default: 2
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Optional public context or coordination notes (cleanroom link, what you will not touch, etc.).
+      placeholder: "Cleanroom comparison notes: ..."
+
+  - type: checkboxes
+    id: ack
+    attributes:
+      label: Public-safety check
+      options:
+        - label: This claim contains no private paths, IP addresses, credentials, or internal prompts, and I will close it when the work finishes or pauses.
+          required: true
