@@ -393,6 +393,7 @@ SUITES = [
     py("test_ratchet"),  # monotonic debt ratchet for src/ (try_get_kernel / getenv)
     py("test_cancel_prefix_hygiene"),  # cancelled-prompt prefix-cache abort drain + fail-closed lineage
     py("test_v021_p0_static"),  # static wiring of #575/#536/#199/#535 fixes in src/
+    py("test_parity_family_tags"),  # @parity-family tags stay present, non-lonely and drift-checked
     py("test_async_prefix_snapshot_protocol"),  # CCS drain before BCS snapshot readback
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself

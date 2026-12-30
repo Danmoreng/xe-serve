@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
+// @parity-family: kroq_decode_verify
 //
 // XeFITQ-KFC v4.1 (wire_ver=4.0/4.1, XEV4/XEZ4) Xe2 Decode, Speculative Verify,
 // Zipf-MCKP Embedding Gather & Rotated LoRA Merge Kernels.

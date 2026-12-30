@@ -411,7 +411,9 @@ static void run_multirank_overlap_case(int tp_size, int M, int H, bool p2p, bool
     }
 
     std::vector<std::vector<uint16_t>> outputs((size_t)tp_size, std::vector<uint16_t>((size_t)M * H, 0));
-    std::vector<bool> ran_overlap((size_t)tp_size, false);
+    // One byte per rank: std::vector<bool> packs ranks into a shared machine word, so concurrent
+    // writes from different rank threads are a data race (and can drop a rank's flag under load).
+    std::vector<char> ran_overlap((size_t)tp_size, 0);
     std::vector<std::thread> threads;
 
     for (int r = 0; r < tp_size; ++r) {
