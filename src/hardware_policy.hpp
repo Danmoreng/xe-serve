@@ -161,12 +161,14 @@ inline HostMemory detect_host_memory(const std::string& proc_root = "/proc", con
     HostMemory m;
     std::ifstream f(fs::path(proc_root) / "meminfo");
     std::string key, unit;
-    uint64_t kb = 0;
+    uint64_t kb = 0, gpu_pool = 0;
     while (f >> key >> kb) {
         std::getline(f, unit);
         if (key == "MemTotal:") m.total = kb * 1024ULL;
         else if (key == "MemAvailable:") m.available = kb * 1024ULL;
+        else if (key == "GPUReclaim:") gpu_pool = kb * 1024ULL;
     }
+    if (m.available > 0) m.available += gpu_pool; // reclaimable, see mem_available_from_meminfo (host_util.hpp)
     const fs::path cg = fs::path(sys_root) / "fs" / "cgroup";
     uint64_t limit = parse_u64_or_zero(read_first_line(cg / "memory.max"));                 // cgroup v2 ("max" parses to 0)
     uint64_t used = parse_u64_or_zero(read_first_line(cg / "memory.current"));

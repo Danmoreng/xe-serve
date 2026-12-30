@@ -209,10 +209,6 @@ WAIVERS = {
     ("minicpmo55", "spec_clamp_or_driver"): (
         "MiniCPM-o 5.5 ships zero MTP/drafter tensors in its published safetensors shards."
     ),
-    ("minicpmo55", "tool_calling"): (
-        "Tokenizer::supports_tool_calling() explicitly refuses minicpmo fail-closed until "
-        "full-duplex FC tool-calling HTTP/WS endpoints ship (RFC #561 §12)."
-    ),
 }
 
 

@@ -31,38 +31,7 @@ const TensorView& resolve_canonical_tv(const SafetensorsStore& st,
     return st.get(canonical_name);
 }
 
-void resize_rgb_bilinear(const uint8_t* src, int sw, int sh,
-                         int dw, int dh, std::vector<float>& dst_rgb_f32) {
-    dst_rgb_f32.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 3u);
-    const float sx_scale = static_cast<float>(sw) / static_cast<float>(dw);
-    const float sy_scale = static_cast<float>(sh) / static_cast<float>(dh);
-    for (int y = 0; y < dh; ++y) {
-        const float fy = (static_cast<float>(y) + 0.5f) * sy_scale - 0.5f;
-        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
-        const int y1 = std::min(y0 + 1, sh - 1);
-        const float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
-        for (int x = 0; x < dw; ++x) {
-            const float fx = (static_cast<float>(x) + 0.5f) * sx_scale - 0.5f;
-            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
-            const int x1 = std::min(x0 + 1, sw - 1);
-            const float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
-            const size_t i00 = (static_cast<size_t>(y0) * static_cast<size_t>(sw) + static_cast<size_t>(x0)) * 3u;
-            const size_t i01 = (static_cast<size_t>(y0) * static_cast<size_t>(sw) + static_cast<size_t>(x1)) * 3u;
-            const size_t i10 = (static_cast<size_t>(y1) * static_cast<size_t>(sw) + static_cast<size_t>(x0)) * 3u;
-            const size_t i11 = (static_cast<size_t>(y1) * static_cast<size_t>(sw) + static_cast<size_t>(x1)) * 3u;
-            const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(dw) + static_cast<size_t>(x)) * 3u;
-            for (int c = 0; c < 3; ++c) {
-                const float v0 = static_cast<float>(src[i00 + c]) * (1.0f - wx) +
-                                 static_cast<float>(src[i01 + c]) * wx;
-                const float v1 = static_cast<float>(src[i10 + c]) * (1.0f - wx) +
-                                 static_cast<float>(src[i11 + c]) * wx;
-                const float px = (v0 * (1.0f - wy) + v1 * wy) / 255.0f;
-                // preprocessor_config.json: norm_mean=[0.5, 0.5, 0.5], norm_std=[0.5, 0.5, 0.5]
-                dst_rgb_f32[o + c] = (px - 0.5f) * 2.0f;
-            }
-        }
-    }
-}
+// Uses xe2::vision::resize_rgb_bicubic (PIL/torchvision BICUBIC with antialias on downsample).
 
 void lookup_pos_2d_nearest_bf16(const std::vector<float>& table_f32, int side, int D,
                                 int hp, int wp, std::vector<uint16_t>& out_bf16) {
@@ -263,6 +232,10 @@ void MiniCPMO55VisionEncoder::ensure_scratch(int max_n0) {
         vram_bytes_ -= it->second;
     }
     scratch_allocs_.clear();
+    scratch_cap_n0_ = 0;
+    d_patches_ = d_pos_ = d_hidden_ = d_norm_ = d_qkv_ = nullptr;
+    d_q_ = d_k_ = d_v_ = d_attn_out_ = d_mlp_ = nullptr;
+    d_merged4_ = d_merged4_norm_ = d_vm_mid_ = d_res_mid_ = d_out_embeds_ = nullptr;
 
     const int n0 = max_n0;
     const int padded_n0 = ((n0 + 63) / 64) * 64;
@@ -272,29 +245,56 @@ void MiniCPMO55VisionEncoder::ensure_scratch(int max_n0) {
     const int I = cfg_.vision.intermediate_size; // 4304
     const int H_llm = cfg_.hidden_size;          // 2048
 
+    std::vector<std::pair<void*, size_t>> staged_allocs;
+    size_t staged_bytes = 0;
     auto mk = [&](size_t elems) -> void* {
         const size_t bytes = std::max<size_t>(elems * sizeof(uint16_t), 256u);
         void* p = l0_.alloc_device(bytes);
-        scratch_allocs_.push_back({p, bytes});
-        vram_bytes_ += bytes;
+        staged_allocs.push_back({p, bytes});
+        staged_bytes += bytes;
         return p;
     };
-    d_patches_      = mk(static_cast<size_t>(n0) * kPatchInPad);
-    d_pos_          = mk(static_cast<size_t>(n0) * D);
-    d_hidden_       = mk(static_cast<size_t>(n0) * D);
-    d_norm_         = mk(static_cast<size_t>(n0) * D);
-    d_qkv_          = mk(static_cast<size_t>(n0) * 3u * D);
-    d_q_            = mk(static_cast<size_t>(cfg_.vision.num_attention_heads) * padded_n0 * 96u);
-    d_k_            = mk(static_cast<size_t>(cfg_.vision.num_attention_heads) * padded_n0 * 96u);
-    d_v_            = mk(static_cast<size_t>(cfg_.vision.num_attention_heads) * padded_n0 * 96u);
-    d_attn_out_     = mk(static_cast<size_t>(n0) * D);
-    d_mlp_          = mk(static_cast<size_t>(n0) * I);
-    d_merged4_      = mk(static_cast<size_t>(n1) * 4u * D);
-    d_merged4_norm_ = mk(static_cast<size_t>(n1) * 4u * D);
-    d_vm_mid_       = mk(static_cast<size_t>(n1) * 17216u);
-    d_res_mid_      = mk(static_cast<size_t>(n_tok) * 4u * D);
-    d_out_embeds_   = mk(static_cast<size_t>(n_tok) * H_llm);
-    scratch_cap_n0_ = n0;
+    try {
+        void* patches      = mk(static_cast<size_t>(n0) * kPatchInPad);
+        void* pos          = mk(static_cast<size_t>(n0) * D);
+        void* hidden       = mk(static_cast<size_t>(n0) * D);
+        void* norm         = mk(static_cast<size_t>(n0) * D);
+        void* qkv          = mk(static_cast<size_t>(n0) * 3u * D);
+        void* q            = mk(static_cast<size_t>(cfg_.vision.num_attention_heads) * padded_n0 * 96u);
+        void* k            = mk(static_cast<size_t>(cfg_.vision.num_attention_heads) * padded_n0 * 96u);
+        void* v            = mk(static_cast<size_t>(cfg_.vision.num_attention_heads) * padded_n0 * 96u);
+        void* attn_out     = mk(static_cast<size_t>(n0) * D);
+        void* mlp          = mk(static_cast<size_t>(n0) * I);
+        void* merged4      = mk(static_cast<size_t>(n1) * 4u * D);
+        void* merged4_norm = mk(static_cast<size_t>(n1) * 4u * D);
+        void* vm_mid       = mk(static_cast<size_t>(n1) * 17216u);
+        void* res_mid      = mk(static_cast<size_t>(n_tok) * 4u * D);
+        void* out_embeds   = mk(static_cast<size_t>(n_tok) * H_llm);
+
+        scratch_allocs_ = std::move(staged_allocs);
+        vram_bytes_ += staged_bytes;
+        d_patches_      = patches;
+        d_pos_          = pos;
+        d_hidden_       = hidden;
+        d_norm_         = norm;
+        d_qkv_          = qkv;
+        d_q_            = q;
+        d_k_            = k;
+        d_v_            = v;
+        d_attn_out_     = attn_out;
+        d_mlp_          = mlp;
+        d_merged4_      = merged4;
+        d_merged4_norm_ = merged4_norm;
+        d_vm_mid_       = vm_mid;
+        d_res_mid_      = res_mid;
+        d_out_embeds_   = out_embeds;
+        scratch_cap_n0_ = n0;
+    } catch (...) {
+        for (auto it = staged_allocs.rbegin(); it != staged_allocs.rend(); ++it) {
+            l0_.free_device(it->first, it->second);
+        }
+        throw;
+    }
 }
 
 void MiniCPMO55VisionEncoder::launch_gemm(void* A, void* W, void* bias, void* Y,
@@ -359,8 +359,9 @@ MiniCPMO55EncodedImage MiniCPMO55VisionEncoder::encode_rgb(const uint8_t* rgb,
 
     ensure_scratch(n0);
 
-    std::vector<float> resized;
-    resize_rgb_bilinear(rgb, width, height, dw, dh, resized);
+    // Match OpenBMB processing_minicpmo.py: PIL Image.BICUBIC resize + (px/255 - 0.5) / 0.5.
+    std::vector<uint8_t> resized_u8;
+    xe2::vision::resize_rgb_bicubic(rgb, width, height, dw, dh, resized_u8);
 
     // Pack [hp, wp, 3, 14, 14] into [n0, 592] BF16 (channel-first per patch matches Conv2d[1152,3,14,14])
     std::vector<uint16_t> patches_bf16(static_cast<size_t>(n0) * kPatchInPad, 0);
@@ -374,7 +375,8 @@ MiniCPMO55EncodedImage MiniCPMO55VisionEncoder::encode_rgb(const uint8_t* rgb,
                     const int iy = py * ps + dy;
                     for (int dx = 0; dx < ps; ++dx) {
                         const int ix = px * ps + dx;
-                        const float v = resized[(static_cast<size_t>(iy) * static_cast<size_t>(dw) + static_cast<size_t>(ix)) * 3u + static_cast<size_t>(c)];
+                        const uint8_t px_u8 = resized_u8[(static_cast<size_t>(iy) * static_cast<size_t>(dw) + static_cast<size_t>(ix)) * 3u + static_cast<size_t>(c)];
+                        const float v = (static_cast<float>(px_u8) / 255.0f - 0.5f) * 2.0f;
                         dst[(c * ps + dy) * ps + dx] = f32_to_bf16_rn(v);
                     }
                 }

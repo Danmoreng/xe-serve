@@ -16,6 +16,7 @@
 // by the engine, on the scheduler worker thread.
 
 #include "dense_batch_scheduler.hpp"
+#include "host_util.hpp"
 #include "inkling2_model.hpp"
 #include "nvme_host_blob_store.hpp"
 
@@ -185,27 +186,7 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
-    static size_t mem_available_bytes() {
-#if defined(_WIN32)
-        MEMORYSTATUSEX m{};
-        m.dwLength = sizeof(m);
-        return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
-#else
-        std::FILE* f = std::fopen("/proc/meminfo", "r");
-        if (f == nullptr) return 0;
-        char line[256];
-        size_t avail = 0;
-        while (std::fgets(line, sizeof(line), f) != nullptr) {
-            unsigned long long kb = 0;
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-                avail = (size_t)kb * 1024ull;
-                break;
-            }
-        }
-        std::fclose(f);
-        return avail;
-#endif
-    }
+    static size_t mem_available_bytes() { return static_cast<size_t>(xe2::mem_available_bytes()); }
 
     struct Entry {
         std::vector<int32_t> tokens;

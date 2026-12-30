@@ -374,7 +374,13 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
             std::unordered_map<std::string, MiniCPMO55TensorDesc> raw_map;
             raw_map.reserve(store.tensors().size());
             for (const auto& [tname, ti] : store.tensors()) {
-                raw_map.emplace(tname, MiniCPMO55TensorDesc{ti.dtype, ti.shape, ti.nbytes});
+                MiniCPMO55TensorDesc desc{ti.dtype, ti.shape, ti.nbytes, std::nullopt};
+                if (tname.ends_with(".weight_shape") && ti.dtype == "I64" && ti.nbytes == 2 * sizeof(int64_t)) {
+                    std::array<int64_t, 2> ws{};
+                    store.read_tensor(ti, ws.data());
+                    desc.weight_shape_vals = ws;
+                }
+                raw_map.emplace(tname, std::move(desc));
             }
             mcpo_manifest = validate_minicpmo55_manifest(mcpo_cfg, raw_map, model_dir, base_meta);
             mcpo_ok = mcpo_manifest.valid;
@@ -409,9 +415,11 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
                 out << "Modalities: vision=" << (mcpo_manifest.has_vision ? "yes" : "no")
                     << " audio=" << (mcpo_manifest.has_audio ? "yes" : "no")
                     << " tts=" << (mcpo_manifest.has_tts ? "yes" : "no")
+                    << " vocoder_assets=" << (mcpo_manifest.has_vocoder_assets ? "yes" : "no")
                     << " mtp=" << (mcpo_manifest.has_mtp ? "yes" : "no")
                     << " (remapped=" << mcpo_manifest.remapped_count
                     << ", obsolete_discarded=" << mcpo_manifest.discarded_obsolete_tensors << ")\n";
+                out << "Tokenizer check: " << mcpo_manifest.tokenizer_status << '\n';
             }
         }
         if (is_muse) {
@@ -500,7 +508,10 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
                 << ",\"has_vision\":" << (mcpo_manifest.has_vision ? "true" : "false")
                 << ",\"has_audio\":" << (mcpo_manifest.has_audio ? "true" : "false")
                 << ",\"has_tts\":" << (mcpo_manifest.has_tts ? "true" : "false")
+                << ",\"has_vocoder_assets\":" << (mcpo_manifest.has_vocoder_assets ? "true" : "false")
                 << ",\"has_mtp\":" << (mcpo_manifest.has_mtp ? "true" : "false")
+                << ",\"tokenizer_validated\":" << (mcpo_manifest.tokenizer_validated ? "true" : "false")
+                << ",\"tokenizer_status\":" << json_escape(mcpo_manifest.tokenizer_status)
                 << ",\"remapped_tensors\":" << mcpo_manifest.remapped_count
                 << ",\"discarded_obsolete_tensors\":" << mcpo_manifest.discarded_obsolete_tensors;
             if (!mcpo_ok) out << ",\"error\":" << json_escape(mcpo_err);

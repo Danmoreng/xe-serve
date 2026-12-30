@@ -2995,11 +2995,12 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             e.message = "Muse batching does not support repetition_guard or max_generation_seconds";
             return false;
         }
-        if (greq.structured || sampling.has_penalties() || sampling.reports_logprobs() ||
+        const bool penalties_ok = !sampling.has_penalties() || xe2::PenalizedTopK::eligible(sampling);
+        if (greq.structured || !penalties_ok || sampling.reports_logprobs() ||
             sampling.suppressed_token_id >= 0 ||
             (sampling.temperature > 0 && (sampling.top_k <= 0 || sampling.top_k > 64))) {
-            e.message = "Muse EXL3 batching supports greedy or top_k 1..64, "
-                        "without penalties, logit bias, structured output or logprobs";
+            e.message = "Muse batching supports greedy or top_k 1..64, without negative penalties, "
+                        "repetition_penalty below 1, logit bias, structured output or logprobs";
             return false;
         }
         if (!greq.images.empty()) {
@@ -3169,7 +3170,9 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             const ToolParseOut opened = tool_parser.push(tc_prefill);
             if (tool_parser.streams_calls()) emit_tool_out(opened);
         }
-        if (cfg.model_family.starts_with("qwen4") || tool_format == ToolFormat::MistralV15)
+        if (cfg.model_family.starts_with("qwen4") ||
+            cfg.model_family == "minicpmo" || cfg.model_family == "minicpmo55" ||
+            tool_format == ToolFormat::MistralV15)
             tool_parser.use_control_tokens(tok);
     }
 
@@ -3506,7 +3509,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"sessions\":false" +  // POST /v1/sessions/{id}/branches answers 501 until COW branching ships
            ",\"kernel_pack\":{\"version\":\"" XE_SERVE_KERNEL_PACK_VERSION "\",\"schema\":" +
            std::to_string(XE_SERVE_KERNEL_PACK_SCHEMA) + ",\"sha256\":\"" XE_SERVE_KERNEL_PACK_SHA256 "\"}" +
-           ",\"build\":{\"version\":\"" XE_SERVE_VERSION "\",\"commit\":\"" XE_SERVE_BUILD_COMMIT "\"}}";
+           ",\"build\":{\"version\":\"" XE_SERVE_VERSION "\",\"commit\":" + json_escape(xe_serve_build_commit()) + "}}";
 }
 
 } // namespace

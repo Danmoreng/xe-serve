@@ -11,7 +11,7 @@ PRs `#411` and `#415` added `lnl_m` and `ptl` PCI classification, UMA memory cap
 | Lunar Lake | Arc 130V / 140V | `0x64A0..0x64BF` | `lnl_m` | 8 (Xe2-LPG) | `136 GB/s` LPDDR5X UMA | 16 / 32 GB | Detected + SPIR-V JIT; not natively benchmarked yet |
 | Panther Lake | Arc B390 | `0xB080..0xB0BF` | `ptl` | 12 (Xe3-LPG) | `136 GB/s` LPDDR5X UMA | 32 / 64 GB | Detected + SPIR-V JIT; Qwen4 measured on Linux |
 
-`src/l0_runtime.cpp` caps `total_vram_bytes_` on integrated devices to `MemAvailable - 2 GiB` (`kUmaOsHeadroom`) so model allocations do not starve the kernel and desktop. Earlier non-Xe2 integrated GPUs (for example Alder Lake / Raptor Lake Iris Xe) remain rejected.
+`src/l0_runtime.cpp` caps `total_vram_bytes_` on integrated devices to `MemAvailable - 2 GiB` (`kUmaOsHeadroom`) so model allocations do not starve the kernel and desktop. On Linux 7.1+ every `MemAvailable` figure in `xe-serve` includes `GPUReclaim`, the freed GPU memory that the driver keeps for reuse and the kernel can take back. Earlier non-Xe2 integrated GPUs (for example Alder Lake / Raptor Lake Iris Xe) remain rejected.
 
 ## 2. `xe-serve` vs Cascadia
 

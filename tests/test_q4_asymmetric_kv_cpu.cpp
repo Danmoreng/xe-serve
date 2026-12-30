@@ -1253,21 +1253,41 @@ static void test_xmx_prefill_ki8_vmf4_oracle() {
     }
 }
 
+static void test_auto_int8_kv_policy() {
+    const Q4KvLayout bf16 = Q4KvLayout::symmetric(Q4KvQuant::Bf16);
+    const Q4KvLayout int4 = Q4KvLayout::symmetric(Q4KvQuant::Int4);
+    // Resident UMA iGPU defaults to INT8 KV across contexts unless --kv-quant is explicit.
+    CHECK(q4_should_auto_int8_kv(false, bf16, false, true, 16384, true));
+    CHECK(q4_should_auto_int8_kv(false, bf16, false, true, 131072, true));
+    CHECK(q4_should_auto_int8_kv(false, bf16, true, true, 16384, true));
+    CHECK(!q4_should_auto_int8_kv(true, bf16, false, true, 131072, true));
+    CHECK(!q4_should_auto_int8_kv(false, int4, false, true, 131072, true));
+    CHECK(!q4_should_auto_int8_kv(false, kQ4KvLayoutKInt8VM4b, false, true, 131072, true));
+    CHECK(!q4_should_auto_int8_kv(false, bf16, false, true, 131072, false));
+    // Discrete GPU defaults are unchanged: BF16 when resident, INT8 only for MoE offload >= 32K.
+    CHECK(!q4_should_auto_int8_kv(false, bf16, false, false, 131072, true));
+    CHECK(!q4_should_auto_int8_kv(false, bf16, true, false, 16384, true));
+    CHECK(q4_should_auto_int8_kv(false, bf16, true, false, 32768, true));
+    CHECK(!q4_should_auto_int8_kv(true, bf16, true, false, 32768, true));
+}
+
 int main() {
-    std::printf("[1/7] geometry, slot bytes, 1M budget\n");
+    std::printf("[1/8] geometry, slot bytes, 1M budget\n");
     test_geometry_and_budget();
-    std::printf("[2/7] snapshot v2\n");
+    std::printf("[2/8] snapshot v2\n");
     test_snapshot_v2();
-    std::printf("[3/7] K=int8 / V=manifold_4b oracle\n");
+    std::printf("[3/8] K=int8 / V=manifold_4b oracle\n");
     test_asymmetric_oracle();
-    std::printf("[4/7] BF16 directed rounding\n");
+    std::printf("[4/8] BF16 directed rounding\n");
     test_bf16_directed_rounding();
-    std::printf("[5/7] Quest envelope admissibility\n");
+    std::printf("[5/8] Quest envelope admissibility\n");
     test_quest_admissible();
-    std::printf("[6/7] engine wiring contract: CLI, serve guards, per-side sizing, B70 max context, env switch\n");
+    std::printf("[6/8] engine wiring contract: CLI, serve guards, per-side sizing, B70 max context, env switch\n");
     test_engine_wiring_contract();
-    std::printf("[7/7] XMX prefill ki8_vmf4 oracle (dense, sinks, non-16-aligned, sparse QSA)\n");
+    std::printf("[7/8] XMX prefill ki8_vmf4 oracle (dense, sinks, non-16-aligned, sparse QSA)\n");
     test_xmx_prefill_ki8_vmf4_oracle();
+    std::printf("[8/8] Qwen4 auto INT8 KV policy (UMA iGPU and MoE offload)\n");
+    test_auto_int8_kv_policy();
     if (g_fail == 0) std::printf("ALL PASSED: %d checks passed, 0 failed\n", g_pass);
     else std::printf("FAILED: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

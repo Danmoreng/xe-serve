@@ -184,34 +184,51 @@ MiniCPMO55EncodedAudio MiniCPMO55AudioEncoder::encode_pcm_chunk(const float* pcm
     if (chunk.num_mel_frames == 0) {
         MiniCPMO55EncodedAudio empty;
         empty.whisper_cache_reset = chunk.whisper_cache_reset;
+        if (chunk.whisper_cache_reset) {
+            cached_pos_ = 0;
+        }
         return empty;
     }
-    auto res = encode_mel_frames(chunk.mel_80xT.data(), chunk.num_mel_frames, chunk.whisper_cache_reset);
-    res.whisper_cache_reset = chunk.whisper_cache_reset;
-    return res;
+    return encode_mel_frames(chunk.mel_80xT.data(),
+                             chunk.num_mel_frames,
+                             chunk.whisper_cache_reset,
+                             chunk.left_trim_cnn,
+                             chunk.right_trim_cnn);
 }
 
 MiniCPMO55EncodedAudio MiniCPMO55AudioEncoder::encode_mel_frames(const float* mel_80xT,
                                                                  int mel_frames,
-                                                                 bool reset_before) {
+                                                                 bool reset_before,
+                                                                 int left_trim_cnn,
+                                                                 int right_trim_cnn) {
     MiniCPMO55EncodedAudio out;
-    if (!mel_80xT || mel_frames <= 0) return out;
+    if (!mel_80xT || mel_frames <= 0) {
+        if (reset_before) {
+            cached_pos_ = 0;
+            out.whisper_cache_reset = true;
+        }
+        return out;
+    }
     const int D = cfg_.audio.d_model; // 1024
     const int F = cfg_.audio.encoder_ffn_dim; // 4096
     const int heads = cfg_.audio.encoder_attention_heads; // 16
     const int max_pos = cfg_.audio.max_source_positions;  // 1500
     const int mel_bins = cfg_.audio.num_mel_bins;         // 80
-    const int T2 = (mel_frames + 1) / 2;
+    const int step = std::max(1, cfg_.audio.pool_step);   // 5
 
-    if (reset_before || cached_pos_ + T2 >= max_pos) {
+    const auto plan = plan_minicpmo55_whisper_chunk(
+        cached_pos_, mel_frames, left_trim_cnn, right_trim_cnn, reset_before, max_pos, step);
+    if (plan.whisper_cache_reset) {
         cached_pos_ = 0;
         out.whisper_cache_reset = true;
     }
-    if (T2 > max_pos) {
-        throw std::runtime_error("MiniCPMO55AudioEncoder: chunk exceeds max_source_positions=1500");
+    const int T2_valid = plan.valid_cnn_frames;
+    if (T2_valid <= 0) {
+        return out;
     }
 
-    // 1. Whisper Conv1d(80 -> 1024, k=3, pad=1, stride=1) + GELU
+    // 1. Whisper Conv1d(80 -> 1024, k=3, pad=1, stride=1) + GELU over all mel_frames
+    // (including boundary redundancy frames so Conv2's receptive field matches OpenBMB).
     std::vector<float> c1(static_cast<size_t>(mel_frames) * D, 0.0f);
     for (int t = 0; t < mel_frames; ++t) {
         for (int o = 0; o < D; ++o) {
@@ -229,11 +246,13 @@ MiniCPMO55EncodedAudio MiniCPMO55AudioEncoder::encode_mel_frames(const float* me
         }
     }
 
-    // 2. Whisper Conv1d(1024 -> 1024, k=3, pad=1, stride=2) + GELU + positional embedding
-    std::vector<uint16_t> h0_bf16(static_cast<size_t>(T2) * D, 0);
-    for (int t2 = 0; t2 < T2; ++t2) {
-        const int t_center = t2 * 2;
-        const int pos_idx = cached_pos_ + t2;
+    // 2. Whisper Conv1d(1024 -> 1024, k=3, pad=1, stride=2) + GELU, trimmed post-Conv2 to
+    // [left_trim_cnn .. pre_trim_cnn - right_trim_cnn), then add positional embeddings at [cached_pos_ .. +T2_valid).
+    std::vector<uint16_t> h0_bf16(static_cast<size_t>(T2_valid) * D, 0);
+    for (int t_out = 0; t_out < T2_valid; ++t_out) {
+        const int t2_pre = left_trim_cnn + t_out;
+        const int t_center = t2_pre * 2;
+        const int pos_idx = cached_pos_ + t_out;
         const uint16_t* pos_row = embed_pos_bf16_.data() + static_cast<size_t>(pos_idx) * D;
         for (int o = 0; o < D; ++o) {
             float acc = conv2_b_[static_cast<size_t>(o)];
@@ -247,14 +266,14 @@ MiniCPMO55EncodedAudio MiniCPMO55AudioEncoder::encode_mel_frames(const float* me
                 }
             }
             const float v = gelu_exact_f32(acc) + mcpo_aud_bf16_to_f32(pos_row[o]);
-            h0_bf16[static_cast<size_t>(t2) * D + static_cast<size_t>(o)] = f32_to_bf16_rn(v);
+            h0_bf16[static_cast<size_t>(t_out) * D + static_cast<size_t>(o)] = f32_to_bf16_rn(v);
         }
     }
 
-    const int kv_start = cached_pos_;
-    const int kv_total = cached_pos_ + T2;
+    const int kv_start = plan.kv_start;
+    const int kv_total = plan.kv_total;
     const int H_llm = cfg_.hidden_size; // 2048
-    std::vector<uint16_t> proj_out(static_cast<size_t>(T2) * H_llm);
+    std::vector<uint16_t> proj_out(static_cast<size_t>(T2_valid) * H_llm);
 
     {
         L0Runtime::DmaUnwindGuard guard(l0_);
@@ -264,53 +283,50 @@ MiniCPMO55EncodedAudio MiniCPMO55AudioEncoder::encode_mel_frames(const float* me
         constexpr float kLnEps = 1e-5f;
         for (int i = 0; i < cfg_.audio.encoder_layers; ++i) {
             const auto& lw = layers_[static_cast<size_t>(i)];
-            l0_.launch(k_layernorm_, static_cast<uint32_t>(T2), 1u, 1u, 256u, 1u, 1u,
-                       d_hidden_, lw.ln1_w, lw.ln1_b, d_norm_, T2, D, kLnEps);
-            launch_gemm(d_norm_, lw.qkv_w, lw.qkv_b, d_qkv_, T2, 3 * D, D, 0);
-            l0_.launch(k_kv_store_, static_cast<uint32_t>(heads), static_cast<uint32_t>(T2), 1u,
+            l0_.launch(k_layernorm_, static_cast<uint32_t>(T2_valid), 1u, 1u, 256u, 1u, 1u,
+                       d_hidden_, lw.ln1_w, lw.ln1_b, d_norm_, T2_valid, D, kLnEps);
+            launch_gemm(d_norm_, lw.qkv_w, lw.qkv_b, d_qkv_, T2_valid, 3 * D, D, 0);
+            l0_.launch(k_kv_store_, static_cast<uint32_t>(heads), static_cast<uint32_t>(T2_valid), 1u,
                        64u, 1u, 1u,
-                       d_qkv_, d_q_, lw.k_cache, lw.v_cache, T2, kv_start, heads);
-            l0_.launch(k_sdpa_d64_, static_cast<uint32_t>(heads), static_cast<uint32_t>(T2), 1u,
+                       d_qkv_, d_q_, lw.k_cache, lw.v_cache, T2_valid, kv_start, heads);
+            l0_.launch(k_sdpa_d64_, static_cast<uint32_t>(heads), static_cast<uint32_t>(T2_valid), 1u,
                        16u, 1u, 1u,
-                       d_q_, lw.k_cache, lw.v_cache, d_attn_out_, T2, kv_start, kv_total, heads, 0);
-            launch_gemm(d_attn_out_, lw.out_w, lw.out_b, d_hidden_, T2, D, D, 3);
+                       d_q_, lw.k_cache, lw.v_cache, d_attn_out_, T2_valid, kv_start, kv_total, heads, 0);
+            launch_gemm(d_attn_out_, lw.out_w, lw.out_b, d_hidden_, T2_valid, D, D, 3);
 
-            l0_.launch(k_layernorm_, static_cast<uint32_t>(T2), 1u, 1u, 256u, 1u, 1u,
-                       d_hidden_, lw.ln2_w, lw.ln2_b, d_norm_, T2, D, kLnEps);
-            launch_gemm(d_norm_, lw.fc1_w, lw.fc1_b, d_ffn_, T2, F, D, 2); // exact GELU
-            launch_gemm(d_ffn_, lw.fc2_w, lw.fc2_b, d_hidden_, T2, D, F, 3);
+            l0_.launch(k_layernorm_, static_cast<uint32_t>(T2_valid), 1u, 1u, 256u, 1u, 1u,
+                       d_hidden_, lw.ln2_w, lw.ln2_b, d_norm_, T2_valid, D, kLnEps);
+            launch_gemm(d_norm_, lw.fc1_w, lw.fc1_b, d_ffn_, T2_valid, F, D, 2); // exact GELU
+            launch_gemm(d_ffn_, lw.fc2_w, lw.fc2_b, d_hidden_, T2_valid, D, F, 3);
         }
 
         // Final LayerNorm + audio_projection_layer (linear1 -> ReLU -> linear2)
-        l0_.launch(k_layernorm_, static_cast<uint32_t>(T2), 1u, 1u, 256u, 1u, 1u,
-                   d_hidden_, d_final_ln_w_, d_final_ln_b_, d_norm_, T2, D, kLnEps);
-        launch_gemm(d_norm_, d_proj1_w_, d_proj1_b_, d_proj_mid_, T2, H_llm, D, 0);
-        // ReLU on host or GPU? Let's read d_proj_mid_ or do ReLU cleanly:
-        // Actually audio_projection_layer is linear1 -> ReLU -> linear2; let's apply ReLU then linear2.
-        std::vector<uint16_t> mid_h(static_cast<size_t>(T2) * H_llm);
+        l0_.launch(k_layernorm_, static_cast<uint32_t>(T2_valid), 1u, 1u, 256u, 1u, 1u,
+                   d_hidden_, d_final_ln_w_, d_final_ln_b_, d_norm_, T2_valid, D, kLnEps);
+        launch_gemm(d_norm_, d_proj1_w_, d_proj1_b_, d_proj_mid_, T2_valid, H_llm, D, 0);
+        std::vector<uint16_t> mid_h(static_cast<size_t>(T2_valid) * H_llm);
         l0_.d2h(mid_h.data(), d_proj_mid_, mid_h.size() * sizeof(uint16_t));
         l0_.sync();
         for (uint16_t& v : mid_h) {
-            if (v & 0x8000u) v = 0; // BF16 negative -> 0 (exact ReLU!)
+            if (v & 0x8000u) v = 0; // BF16 negative -> 0 (exact ReLU)
         }
         l0_.h2d(d_proj_mid_, mid_h.data(), mid_h.size() * sizeof(uint16_t));
-        launch_gemm(d_proj_mid_, d_proj2_w_, d_proj2_b_, d_proj_out_, T2, H_llm, H_llm, 0);
+        launch_gemm(d_proj_mid_, d_proj2_w_, d_proj2_b_, d_proj_out_, T2_valid, H_llm, H_llm, 0);
         l0_.d2h(proj_out.data(), d_proj_out_, proj_out.size() * sizeof(uint16_t));
         l0_.sync();
     }
 
     cached_pos_ = kv_total;
 
-    // 3. AvgPool1d(audio_pool_step = 5, ceil_mode = true)
-    const int step = std::max(1, cfg_.audio.pool_step);
-    const int n_tok = (T2 + step - 1) / step;
-    out.whisper_frames = T2;
+    // 3. AvgPool1d(audio_pool_step = 5, stride = 5, ceil_mode = false) -> floor(T2_valid / 5) rows.
+    const int n_tok = plan.num_audio_tokens;
+    out.whisper_frames = T2_valid;
     out.num_tokens = n_tok;
     out.embeds_bf16.resize(static_cast<size_t>(n_tok) * H_llm);
+    const float inv = 1.0f / static_cast<float>(step);
     for (int p = 0; p < n_tok; ++p) {
         const int f0 = p * step;
-        const int f1 = std::min(T2, f0 + step);
-        const float inv = 1.0f / static_cast<float>(f1 - f0);
+        const int f1 = f0 + step;
         uint16_t* dst = out.embeds_bf16.data() + static_cast<size_t>(p) * H_llm;
         for (int d = 0; d < H_llm; ++d) {
             float s = 0.0f;

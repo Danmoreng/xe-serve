@@ -627,14 +627,16 @@ inline Meminfo read_meminfo(const fs::path& path) {
     std::ifstream f(path);
     Meminfo mi;
     std::string key, unit;
-    uint64_t kb = 0;
+    uint64_t kb = 0, gpu_pool = 0;
     while (f >> key >> kb) {
         std::getline(f, unit);
         if (key == "MemTotal:") mi.total = kb * 1024ULL;
         else if (key == "MemAvailable:") mi.available = kb * 1024ULL;
         else if (key == "SwapTotal:") mi.swap_total = kb * 1024ULL;
         else if (key == "SwapFree:") mi.swap_free = kb * 1024ULL;
+        else if (key == "GPUReclaim:") gpu_pool = kb * 1024ULL;
     }
+    if (mi.available > 0) mi.available += gpu_pool; // reclaimable, see mem_available_from_meminfo (host_util.hpp)
     return mi;
 }
 

@@ -36,11 +36,12 @@ struct MiniCPMO55VisionGrid {
 };
 
 // Exact MiniCPM-o 5.5 unsliced aspect-preserving vision grid (Appendix D.1).
-// Matches OpenBMB processing_minicpmo.py:
-//   448x448  -> patch 32x32 -> out 8x8  (64 rows)
-//   1280x720 -> patch 24x44 -> out 6x11 (66 rows)
-//   640x480  -> patch 28x36 -> out 7x9  (63 rows)
-//   720x1280 -> patch 44x24 -> out 11x6 (66 rows)
+// Matches OpenBMB processing_minicpmo.py (int truncation before ensure_divide rounding):
+//   448x448   -> patch 32x32 -> out 8x8  (64 rows)
+//   1130x1000 -> target 475x421 -> out 8x8  (64 rows)
+//   1280x720  -> patch 24x44 -> out 6x11 (66 rows)
+//   640x480   -> patch 28x36 -> out 7x9  (63 rows)
+//   720x1280  -> patch 44x24 -> out 11x6 (66 rows)
 inline MiniCPMO55VisionGrid compute_minicpmo55_vision_grid(int width, int height,
                                                            int scale_resolution = 448,
                                                            int patch_size = 14,
@@ -53,15 +54,25 @@ inline MiniCPMO55VisionGrid compute_minicpmo55_vision_grid(int width, int height
     const int step_px = patch_size * merge_factor; // 56 for 16x, 28 for 4x
     const double area = static_cast<double>(scale_resolution) * static_cast<double>(scale_resolution);
     const double ratio = static_cast<double>(width) / static_cast<double>(height);
-    const double target_h = std::sqrt(area / ratio);
-    const double target_w = target_h * ratio;
+    const int target_h_px = std::max(1, static_cast<int>(std::sqrt(area / ratio)));
+    const int target_w_px = std::max(1, static_cast<int>(static_cast<double>(target_h_px) * ratio));
+
+    // Match Python round() (round half to even) on target_px / step_px.
+    auto round_half_even = [](double x) -> int {
+        const double fl = std::floor(x);
+        const double frac = x - fl;
+        if (frac < 0.5) return static_cast<int>(fl);
+        if (frac > 0.5) return static_cast<int>(fl) + 1;
+        const int n = static_cast<int>(fl);
+        return (n & 1) ? (n + 1) : n;
+    };
 
     MiniCPMO55VisionGrid g;
     g.input_w = width;
     g.input_h = height;
     g.downsample_16x = downsample_16x;
-    g.out_h = std::max(1, static_cast<int>(std::llround(target_h / static_cast<double>(step_px))));
-    g.out_w = std::max(1, static_cast<int>(std::llround(target_w / static_cast<double>(step_px))));
+    g.out_h = std::max(1, round_half_even(static_cast<double>(target_h_px) / static_cast<double>(step_px)));
+    g.out_w = std::max(1, round_half_even(static_cast<double>(target_w_px) / static_cast<double>(step_px)));
     g.patch_h = g.out_h * merge_factor;
     g.patch_w = g.out_w * merge_factor;
     g.resized_h = g.patch_h * patch_size;
@@ -393,25 +404,63 @@ private:
         std::array<float, kNfft> frame{};
         float max_val = -1e30f;
 
-        // Precompute trig table once per call (400-point DFT over 201 positive freqs)
+        // Exact 400-point (16 x 25) Cooley-Tukey FFT over 201 positive frequencies.
+        // Matches naive 400-point DFT to <1e-12 while cutting block-29 compute ~10x.
+        std::array<double, 16> c16{}, s16{};
+        for (int k = 0; k < 16; ++k) {
+            const double a = kTwoPi * static_cast<double>(k) / 16.0;
+            c16[static_cast<size_t>(k)] = std::cos(a);
+            s16[static_cast<size_t>(k)] = std::sin(a);
+        }
+        std::array<double, 25> c25{}, s25{};
+        for (int k = 0; k < 25; ++k) {
+            const double a = kTwoPi * static_cast<double>(k) / 25.0;
+            c25[static_cast<size_t>(k)] = std::cos(a);
+            s25[static_cast<size_t>(k)] = std::sin(a);
+        }
+        std::array<double, kNfft> c400{}, s400{};
+        for (int k = 0; k < kNfft; ++k) {
+            const double a = kTwoPi * static_cast<double>(k) / static_cast<double>(kNfft);
+            c400[static_cast<size_t>(k)] = std::cos(a);
+            s400[static_cast<size_t>(k)] = std::sin(a);
+        }
+        std::array<double, kNfft> tmp_re{}, tmp_im{};
+
         for (int t = 0; t < num_frames; ++t) {
             const int center = t * kHop;
             for (int n = 0; n < kNfft; ++n) {
                 frame[static_cast<size_t>(n)] = sample_reflect(center - pad + n) * hann_[static_cast<size_t>(n)];
             }
+            // Stage 1: 16 DFTs of length 25 (stride 16) with twiddle factor W_400^(n1 * k2).
+            for (int n1 = 0; n1 < 16; ++n1) {
+                for (int k2 = 0; k2 < 25; ++k2) {
+                    double re = 0.0, im = 0.0;
+                    for (int n2 = 0; n2 < 25; ++n2) {
+                        const double x = static_cast<double>(frame[static_cast<size_t>(n1 + 16 * n2)]);
+                        const int idx = (n2 * k2) % 25;
+                        re += x * c25[static_cast<size_t>(idx)];
+                        im -= x * s25[static_cast<size_t>(idx)];
+                    }
+                    const int tw = (n1 * k2) % kNfft;
+                    const double cr = c400[static_cast<size_t>(tw)];
+                    const double sr = s400[static_cast<size_t>(tw)];
+                    tmp_re[static_cast<size_t>(k2 * 16 + n1)] = re * cr + im * sr;
+                    tmp_im[static_cast<size_t>(k2 * 16 + n1)] = im * cr - re * sr;
+                }
+            }
+            // Stage 2: 25 DFTs of length 16 to produce X[k = k2 + 25*k1] for k in [0, 200].
             for (int k = 0; k < n_freqs; ++k) {
+                const int k2 = k % 25;
+                const int k1 = k / 25;
                 double re = 0.0, im = 0.0;
-                const double step = kTwoPi * static_cast<double>(k) / static_cast<double>(kNfft);
-                const double cstep = std::cos(step), sstep = std::sin(step);
-                double cs = 1.0, sn = 0.0;
-                for (int n = 0; n < kNfft; ++n) {
-                    const double x = static_cast<double>(frame[static_cast<size_t>(n)]);
-                    re += x * cs;
-                    im -= x * sn;
-                    const double ncs = cs * cstep - sn * sstep;
-                    const double nsn = sn * cstep + cs * sstep;
-                    cs = ncs;
-                    sn = nsn;
+                const double* tr = tmp_re.data() + static_cast<size_t>(k2 * 16);
+                const double* ti = tmp_im.data() + static_cast<size_t>(k2 * 16);
+                for (int n1 = 0; n1 < 16; ++n1) {
+                    const int idx = (n1 * k1) & 15;
+                    const double cr = c16[static_cast<size_t>(idx)];
+                    const double sr = s16[static_cast<size_t>(idx)];
+                    re += tr[n1] * cr + ti[n1] * sr;
+                    im += ti[n1] * cr - tr[n1] * sr;
                 }
                 power[static_cast<size_t>(k)] = static_cast<float>(re * re + im * im);
             }
@@ -432,5 +481,55 @@ private:
         return log_mel;
     }
 };
+
+// Pure-CPU Whisper streaming chunk geometry & KV-reset planner shared by MiniCPMO55AudioEncoder and CPU tests.
+// Matches OpenBMB modeling_minicpmo.py:
+//   1. Pre-trim Conv2 length = ceil(mel_frames / 2) governs the 1500-pos reset threshold.
+//   2. Post-Conv2 trim removes left_trim_cnn + right_trim_cnn redundant CNN boundary frames.
+//   3. Positional embeddings & Whisper KV cache advance by valid_cnn_frames (50 per 1s block).
+//   4. AvgPool1d(pool_step, stride=pool_step) uses floor division -> 10 LLM rows per 1s block.
+struct MiniCPMO55WhisperChunkPlan {
+    int pre_trim_cnn = 0;
+    int left_trim_cnn = 0;
+    int right_trim_cnn = 0;
+    int valid_cnn_frames = 0;
+    bool whisper_cache_reset = false;
+    int kv_start = 0;
+    int kv_total = 0;
+    int num_audio_tokens = 0;
+};
+
+inline MiniCPMO55WhisperChunkPlan plan_minicpmo55_whisper_chunk(
+    int cached_pos,
+    int mel_frames,
+    int left_trim_cnn = 0,
+    int right_trim_cnn = 0,
+    bool reset_before = false,
+    int max_source_positions = MiniCPMO55RollingMel::kMaxWhisperPos,
+    int pool_step = 5) {
+    if (mel_frames < 0 || left_trim_cnn < 0 || right_trim_cnn < 0 || max_source_positions <= 0 || pool_step <= 0) {
+        throw std::invalid_argument("plan_minicpmo55_whisper_chunk: invalid parameters");
+    }
+    MiniCPMO55WhisperChunkPlan p;
+    p.left_trim_cnn = left_trim_cnn;
+    p.right_trim_cnn = right_trim_cnn;
+    if (mel_frames == 0) {
+        p.whisper_cache_reset = reset_before;
+        p.kv_start = reset_before ? 0 : cached_pos;
+        p.kv_total = p.kv_start;
+        return p;
+    }
+    p.pre_trim_cnn = (mel_frames + 1) / 2;
+    if (p.pre_trim_cnn > max_source_positions) {
+        throw std::runtime_error("MiniCPMO55AudioEncoder: chunk exceeds max_source_positions=" +
+                                 std::to_string(max_source_positions));
+    }
+    p.whisper_cache_reset = reset_before || (cached_pos + p.pre_trim_cnn >= max_source_positions);
+    p.kv_start = p.whisper_cache_reset ? 0 : cached_pos;
+    p.valid_cnn_frames = std::max(0, p.pre_trim_cnn - left_trim_cnn - right_trim_cnn);
+    p.kv_total = p.kv_start + p.valid_cnn_frames;
+    p.num_audio_tokens = p.valid_cnn_frames / pool_step;
+    return p;
+}
 
 } // namespace xe2

@@ -1320,14 +1320,9 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     }
 
     if (is_exl3_ && !cfg_.enable_moe && !cfg_.per_layer_input) {
-        constexpr int kExl3DenseDefaultChunk = 1536; // >= kExl3DpMinRowsFp16 so FP16 L2-Strip prefill fires by default
-        if (requested_prefill_chunk_ == 0) {
-            max_batch_ = kExl3DenseDefaultChunk;
-        } else if (requested_prefill_chunk_ >= 1 && requested_prefill_chunk_ <= 2048) {
-            max_batch_ = std::max(128, requested_prefill_chunk_);
-        } else {
-            throw std::runtime_error("Fail-closed: Gemma-4 EXL3 --prefill-chunk must be in [1, 2048]");
-        }
+        // Explicit bounds checked up front; auto mode starts at 1536 and is clamped against exact
+        // EXL3 weight + full-KV headroom once Exl3Config is loaded below.
+        max_batch_ = gemma4_exl3_dense_prefill_chunk(cfg_, requested_prefill_chunk_, UINT64_MAX);
     } else {
         max_batch_ = gemma4_prefill_max_batch(cfg_, requested_prefill_chunk_, max_batch_);
         if (requested_prefill_chunk_ == 0 && !cfg_.enable_moe) {
@@ -1408,14 +1403,11 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
                                  gemma4_model_label(cfg_) + " has no routed experts");
     }
 
-    auto estimate_kv_bytes = [&]() -> size_t {
-        int sliding_ring = gemma4_sliding_ring_cap(cfg_.sliding_window, max_batch_);
+    auto estimate_full_kv_bytes = [&]() -> size_t {
         size_t est_kv = 0;
         for (int l = 0; l < cfg_.num_layers; ++l) {
-            if (cfg_.kv_source[l] != l) continue;
-            if (cfg_.is_sliding[l]) {
-                est_kv += 2ULL * (size_t)sliding_ring * cfg_.num_kv_heads_sliding * cfg_.head_dim_sliding * 2ULL;
-            } else if (cfg_.attention_k_eq_v && kv_dtype_ == KvDtype::BF16_SHARED) {
+            if (cfg_.kv_source[l] != l || cfg_.is_sliding[l]) continue;
+            if (cfg_.attention_k_eq_v && kv_dtype_ == KvDtype::BF16_SHARED) {
                 est_kv += (size_t)max_seq_ * cfg_.num_kv_heads_full * cfg_.head_dim_full * 2ULL;
             } else if (cfg_.attention_k_eq_v && kv_dtype_ == KvDtype::INT8_SHARED) {
                 est_kv += (size_t)max_seq_ * cfg_.num_kv_heads_full * (cfg_.head_dim_full + 4ULL);
@@ -1426,7 +1418,17 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         return est_kv * (size_t)num_slots_;
     };
 
-    if (is_xefitq_ckpt) {
+    auto estimate_kv_bytes = [&]() -> size_t {
+        const int sliding_ring = gemma4_sliding_ring_cap(cfg_.sliding_window, max_batch_);
+        size_t est_sw = 0;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            if (cfg_.kv_source[l] != l || !cfg_.is_sliding[l]) continue;
+            est_sw += 2ULL * (size_t)sliding_ring * cfg_.num_kv_heads_sliding * cfg_.head_dim_sliding * 2ULL;
+        }
+        return estimate_full_kv_bytes() + est_sw * (size_t)num_slots_;
+    };
+
+if (is_xefitq_ckpt) {
         if (cfg_.enable_moe) {
             throw std::runtime_error(
                 "Fail-closed: Gemma-4 XeFITQ v4.1 dense engine supports dense Gemma-4 (12B / 31B / E4B); "
@@ -1570,6 +1572,18 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         {
             const size_t est_weights = ple_residency_adjust(
                 (size_t)gemma4_exl3_weight_bytes(cfg_, exl3_cfg, pfx, has_drafter_));
+            if (requested_prefill_chunk_ == 0 && !cfg_.enable_moe && !cfg_.per_layer_input) {
+                const uint64_t fixed = (uint64_t)est_weights + (uint64_t)estimate_full_kv_bytes() +
+                                       (uint64_t)decode_rows_ * (uint64_t)cfg_.vocab_size * 4ULL + (384ULL << 20);
+                const uint64_t avail = l0_.total_vram_bytes_ > fixed ? (l0_.total_vram_bytes_ - fixed) : 0ULL;
+                const int clamped = gemma4_exl3_dense_prefill_chunk(cfg_, 0, avail);
+                if (clamped < max_batch_) {
+                    std::fprintf(stderr,
+                                 "[gemma4] clamping default EXL3 prefill chunk %d -> %d for VRAM headroom (%.2f GiB est free)\n",
+                                 max_batch_, clamped, avail / 1073741824.0);
+                    max_batch_ = clamped;
+                }
+            }
             const size_t extra_chunk_scratch = (max_batch_ > 512) ? (size_t)(max_batch_ - 512) * 262144ULL : 0ULL;
             const std::string what = gemma4_model_label(cfg_) + " EXL3 (weights + KV + scratch)";
             l0_.check_vram_budget(est_weights + estimate_kv_bytes() + (384ULL << 20) + extra_chunk_scratch, what.c_str());

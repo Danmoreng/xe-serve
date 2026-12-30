@@ -1,0 +1,21 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {
+      "name": "Audit Static Gates",
+      "command": "python3 tests/audit_static.py",
+      "icon": "lint"
+    },
+    {
+      "name": "CPU Suites",
+      "command": "python3 tests/cpu_suites.py",
+      "icon": "test"
+    },
+    {
+      "name": "Build Release",
+      "command": "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel",
+      "icon": "build"
+    }
+  ]
+}

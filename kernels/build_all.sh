@@ -296,10 +296,11 @@ TARGETS = [
     # 102 = 98 + 4 (exl3_quad_rot_asum_mwg + exl3_quad_dec_b{6,8,10}).
     # 103 = 102 + 1 (exl3_input_had128_silu_mul_actq_row_reg 1-pass reg-only SwiGLU+H128+INT8 row prep).
     # 106 = 103 + 3 (exl3_input_had128_{actq_row_reg,gdn_norm_sig_actq_row,silu_gu_actq_row_reg}).
-    # 109 = 106 + 3 (exl3_mul1_lmhead_dec_b{5,6,7}; dec32 twins live in the main stem only).
+    # 110 = 106 + 4 (NemoChonk EXL3 three-bit expert decode).
+    # 113 = 110 + 3 (exl3_mul1_lmhead_dec_b{5,6,7}; dec32 twins live in the main stem only).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     109, False, (
+     113, False, (
          "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
@@ -321,7 +322,7 @@ TARGETS = [
      120, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     82, False, ("nc_",)),
+     91, False, ("nc_",)),  # 82 + paired GDP, grouped scoring, 4 full-tile FP8 GEMVs
     # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
     # 8 = 1 + 7 (nc_exl3_plan_small, nc_exl3_plan_m16, nc_exl3_pair_slots, nc_exl3_expert_rot_f16, nc_exl3_expert_rot_f16_wg, nc_exl3_expert_rot_f16_asum, nc_exl3_expert_rot_i8_g128).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
@@ -332,10 +333,10 @@ TARGETS = [
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     142, True, None),  # 141 + fused BF16 vision FC1 (bias + exact GELU)
+     143, True, None),  # 142 + INT4 m16 verify on tiles with inline scales
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     112, False, ("mg_",)),
+     113, False, ("mg_",)),
     # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
     # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",
@@ -496,23 +497,41 @@ if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
 selected = [t for t in TARGETS if not only or t[0] in only]
 
-def memtotal_gb():
+def mem_available_gb():
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) / (1024.0 * 1024.0)
+        info = Path("/proc/meminfo").read_text()
+        for prefix in ("MemAvailable:", "MemTotal:"):
+            for line in info.splitlines():
+                if line.startswith(prefix):
+                    return int(line.split()[1]) / (1024.0 * 1024.0)
     except OSError:
         pass
     return 0.0
 
 def default_jobs():
     cpus = os.cpu_count() or 4
-    mem_gb = memtotal_gb()
+    mem_gb = mem_available_gb()
     mem_cap = int(mem_gb // 2) if mem_gb else cpus
-    return max(1, min(cpus, 32, max(2, mem_cap)))
+    return max(1, min(cpus, 32, max(1, mem_cap)))
+
+def default_cache_root():
+    env_dir = os.environ.get("XE_KERNEL_BUILD_CACHE", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    home = os.environ.get("HOME", "").strip()
+    base = Path(xdg) if xdg else (Path(home) / ".cache" if home else None)
+    if base is not None:
+        shared = base / "xe-serve" / "kernel-build-cache"
+        try:
+            shared.mkdir(parents=True, exist_ok=True)
+            return shared
+        except OSError:
+            pass
+    return outdir / "cache"
 
 max_jobs = int(os.environ.get("BUILD_ALL_JOBS", str(default_jobs())))
-cache_root = Path(os.environ.get("XE_KERNEL_BUILD_CACHE", str(outdir / "cache")))
+cache_root = default_cache_root()
 cache_root.mkdir(parents=True, exist_ok=True)
 (cache_root / "locks").mkdir(parents=True, exist_ok=True)
 (cache_root / "tmp").mkdir(parents=True, exist_ok=True)
@@ -880,7 +899,7 @@ print(
     f"({cache_hits} cache hits, {cache_misses} compiled)"
 )
 if FORCE:
-    print("CACHE: --force used; every selected module/target pair was recompiled and re-gated")
+    print("CACHE: --force used; every selected module/target pair was recompiled and re-gated (note: cache key already hashes source, includes, flags, and ocloc version)")
 if skipped_igpu:
     print(f"SKIPPED iGPU TARGET(S): {', '.join(skipped_igpu)} (unsupported by host ocloc; portable SPIR-V JIT available)")
 if missing:
