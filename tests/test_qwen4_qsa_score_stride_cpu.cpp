@@ -65,4 +65,18 @@ static_assert(check_verify_boundary({2, 2048}, 2049));
 static_assert(Q4QsaIndexGeometry{4, 2048}.cap_verify_draft(127, 3) == 3);
 static_assert(Q4QsaIndexGeometry{4, 2048}.cap_verify_draft(8191, 7) == 7);
 
+// E3: position-aware sub-bucket score stride kills the 4x bucket 2->3 jump (2048 -> 8192).
+using xe2::qwen4_qsa_pos_score_stride;
+static_assert(qwen4_qsa_pos_score_stride(9000, max_seq, ratio, true) == 3072);
+static_assert(qwen4_qsa_pos_score_stride(11700, max_seq, ratio, true) == 3072);
+static_assert(qwen4_qsa_pos_score_stride(16000, max_seq, ratio, true) == 4096);
+static_assert(qwen4_qsa_pos_score_stride(20000, max_seq, ratio, true) == 6144);
+static_assert(qwen4_qsa_pos_score_stride(32767, max_seq, ratio, true) == 8192);
+static_assert(qwen4_qsa_pos_score_stride(40000, max_seq, ratio, true) == 12288);
+static_assert(qwen4_qsa_pos_score_stride(65535, max_seq, ratio, true) == 16384);
+static_assert(qwen4_qsa_pos_score_stride(131071, max_seq, ratio, true) == 32768);
+static_assert(qwen4_qsa_pos_score_stride(262143, max_seq, ratio, true) == 65536);
+static_assert(qwen4_qsa_pos_score_stride(9000, max_seq, ratio, false) == 2304);
+static_assert(qwen4_qsa_pos_score_stride(11700, 10000, ratio, true) == 2500);
+
 int main() {}

@@ -27,7 +27,9 @@ limit and slot count that fit the GPU.
   use one device, `--max-concurrent 2..32`, `--kv-quant int4|bf16`,
   automatic prefill chunk size, and no TP or PP.
 - With the per-slot prefix cache, the scheduler prefers the free slot with
-  the longest reusable text prefix. It estimates prefill work from the
+  the longest reusable text prefix. Without a hit it replaces a cached
+  conversation below 1,024 tokens first, then the one that was idle longest.
+  It estimates prefill work from the
   uncached suffix until the worker validates the cache hit. Use
   `--no-prefix-cache` to disable reuse.
 - The context limit is **per slot**. KV memory grows with the configured slot
@@ -39,24 +41,30 @@ limit and slot count that fit the GPU.
   for `1..6` active decoders (each joint proposal fits 16 rows including
   anchors), and automatically steps down to target-only (`K=0`) above `6`
   active decoders while `commit_batch` keeps each slot's DFlash context ring
-  synchronized so DFlash resumes when concurrency drops. An explicit
+  synchronized so DFlash resumes when concurrency drops. `XE_MUSE_C1_K` and
+  `XE_MUSE_C2_K` set the limit for one and two active decoders (default 7, at
+  most 15). An explicit
   `--dflash-k` supports `1..15` with `(K + 1) * max_concurrent <= 64`. The
   existing speculative backoff can temporarily disable drafts after repeated
   rejections.
 - Use greedy decoding or sampling with top_k from 1 through 64.
-  For structured output, logprobs, penalties, logit bias, or thinking
+  Presence, frequency and repetition penalties work with drafts, unless they
+  can raise a logit (negative values, or `repetition_penalty` below 1).
+  For those, structured output, logprobs, logit bias, or thinking
   budgets, use the single-slot server. Enabling
   `repetition_guard` or `max_generation_seconds` also requires one slot.
   The multi-slot server rejects these options at startup or with HTTP 400
   before a stream starts. Explicit false and zero remain valid.
 - One prompt chunk can run between decode steps. A prompt that fits in one
-  chunk may bypass a runnable long prompt once. The last chunk of a long
+  chunk may bypass a runnable long prompt once. A longer prompt with at most
+  a quarter of the work left alternates chunks with it. The last chunk of a long
   prompt keeps its original priority. Long
   prefills can still increase inter-token latency. During active decode,
   a 4,096-row prefill chunk yields after 2,048 rows if at least 1,536 rows
   remain in that chunk. Subsequent chunks keep their original boundaries.
 - When two multi-chunk requests compete for decode and prefill, the worker
-  normally reserves 100 ms of decode time between chunks. If pending input
+  normally reserves as much decode time between chunks as the last chunk
+  took, at least 100 ms and at most 1 s. If pending input
   reaches 128 rows per remaining output token of the closest-to-finished
   decoder, the worker favors finishing one prompt and allows 400 ms between
   chunks or up to 4 s after a prompt completes. These B70 heuristics trade
@@ -78,7 +86,8 @@ limit and slot count that fit the GPU.
 
 Remove `--no-vision` for checkpoints with embedded Muse vision weights. The
 server loads one vision encoder for all slots. Allow room for the encoder and
-temporary image buffers in addition to the KV pool. Check `/v1/capabilities`
+temporary image buffers in addition to the KV pool. If the buffers for one image
+do not fit, only that request fails; the other slots keep running. Check `/v1/capabilities`
 for vision availability. Text-only checkpoints and `--no-vision` reject images.
 
 The HTTP thread validates image geometry and ordered patch runs. Up to four

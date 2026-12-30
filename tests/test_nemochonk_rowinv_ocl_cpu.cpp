@@ -135,6 +135,19 @@ void test_gemv(Cl& cl, Gemv kind, int N, int K, uint32_t seed) {
             expect_same(what, ref.data() + (size_t)r * c_row_bytes, got.data() + (size_t)r * c_row_bytes, c_row_bytes, 0);
         }
     }
+    if (kind == Gemv::Fp8 && N % 8 == 0 && K % 256 == 0) {
+        for (int M = 1; M <= 4; ++M) {
+            std::string name = std::string(gemv_name(kind)) + "_full_m" + std::to_string(M);
+            Kern full(cl.kernel(name.c_str()));
+            Mem a(cl.buf((size_t)M * a_stride * 2, A.data()));
+            std::vector<uint8_t> got((size_t)M * c_row_bytes, 0);
+            Mem c(cl.buf(got.size(), got.data()));
+            full.args(a, dW, dWs, c, M, N, K, a_stride, c_stride, c_col_off);
+            cl.run(full.k, (size_t)N / 8, 1, 64);
+            cl.read(c.m, got.data(), got.size());
+            expect_same(name.c_str(), ref.data(), got.data(), got.size(), M);
+        }
+    }
     std::printf("  %-26s%s N=%-5d K=%-5d rows of M=2..4 == M=1\n", gemv_name(kind), out_f32 ? " (f32)" : "      ", N, K);
 }
 
@@ -497,6 +510,8 @@ int main(int argc, char** argv) {
         test_gemv(cl, Gemv::Bf16NarrowF32, 512, 3072, 3u);
         test_gemv(cl, Gemv::Fp8, 300, 3072, 4u);
         test_gemv(cl, Gemv::Fp8, 96, 4096, 5u);
+        test_gemv(cl, Gemv::Fp8, 1032, 3072, 501u);
+        test_gemv(cl, Gemv::Fp8, 1032, 1280, 502u);  // five 256-wide input tiles
         test_gemv(cl, Gemv::Fp8Narrow, 768, 3072, 6u);
         test_gemv(cl, Gemv::Fp8SmallK, 1000, 768, 7u);
         test_gemv(cl, Gemv::I8RowF32, 2050, 3072, 8u);   // lm_head shard rows
