@@ -240,7 +240,7 @@ struct Conversation {
             if (data.type == JsonVal::String)
                 content = data.str;
             else if (kind == R::Complete && data.type == JsonVal::Object)
-                content = json_stringify(data);
+                content = json_stringify_ordered(data);
             else
                 throw ProtocolError{"invalid_request", "Expected tool result text"};
         }
@@ -265,13 +265,11 @@ struct Conversation {
         if (result.context_reset) {
             reset = ",\"context_reset\":true";
             if (result.aborted_turn) reset += ",\"aborted_turn\":" + to_string(result.aborted_turn);
-        }
-        events.push_back({"{\"type\":\"response.unit.started\",\"tool_events\":" + tools +
-                          "],\"standalone_events\":" + standalone + reset + meta + "}"});
-        if (result.context_reset) {
             turn_text.clear();
             if (extended) events.push_back({"{\"type\":\"xe.context_reset\"" + meta + "}"});
         }
+        events.push_back({"{\"type\":\"response.unit.started\",\"tool_events\":" + tools +
+                          "],\"standalone_events\":" + standalone + reset + meta + "}"});
         if (!result.text.empty() || !result.pcm.empty()) {
             string steps = result.text.empty()
                                ? "[]"

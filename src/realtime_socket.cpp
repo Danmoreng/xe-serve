@@ -225,7 +225,7 @@ class Connection {
             auto raw = beast::buffers_to_string(input.data());
             input.consume(input.size());
             JsonVal cmd;
-            if (!bounded_json(raw) || !JsonParser::try_parse_strict(raw, cmd, true) || !cmd.has("type") ||
+            if (!bounded_json(raw) || !JsonParser::try_parse_wire(raw, cmd) || !cmd.has("type") ||
                 cmd.at("type").type != JsonVal::String) {
                 fail("invalid_request", "Invalid realtime message", 1008);
                 return;

@@ -48,6 +48,28 @@ void numbers() {
     assert(!parse(std::string("1\0", 2) + ",\"other\":2"));
 }
 
+void structured_values() {
+    std::unordered_map<std::string, MiniCPMO55ToolDefinition> specs;
+    specs["record"] = {"record", {{"x", {"object"}}}, {"x"}};
+    auto parse = [&](const std::string& value) {
+        const auto xml = R"(<function name="record"><param name="x"><![CDATA[)" + value +
+                         "]]></param></function>";
+        std::string name, args, error;
+        if (!parse_minicpm4_xml_call_impl(xml, name, args, &error, &specs)) return false;
+        JsonVal object;
+        assert(JsonParser::try_parse_wire(args, object) && object.at("x").type == JsonVal::Object);
+        return true;
+    };
+    assert(parse(R"({"ok":[true,null,"line\nbreak","\ud83d\ude00",42]})"));
+    for (auto bad : {R"({"a":[1e999]})", R"({"a":"\x20"})", R"({"a":"\ud800"})",
+                     R"({"a":"\udc00"})", R"({"a":"\ud800\u0000"})", R"({"a":1,"a":2})",
+                     "{\"a\":\"bad\ntext\"}", "{\"a\":\"\xc0\x80\"}", R"({"a":2} {"b":1})"})
+        assert(!parse(bad));
+    JsonVal legacy;
+    assert(JsonParser::try_parse_strict(R"({"a":"\x20"})", legacy));
+    assert(!JsonParser::try_parse_wire(R"({"a":"\x20"})", legacy));
+}
+
 void schemas() {
     auto valid = definitions(defs);
     assert(valid.size() == 1 && valid.front().properties.at("text").max_length == 5);
@@ -189,6 +211,20 @@ void calls() {
     assert(!fc.submit(42, b, R::Complete, "duplicate", encode, now));
     auto next = trace.unit(fc, false, {t.tool_call_start, 70, t.tool_call_end, t.non_spoken_eos});
     auto id = next.calls.at(0).id;
+    MiniCPMO55Input in;
+    in.id = "invalid";
+    LiveTools::Events batch;
+    std::unordered_set<std::string> seen;
+    auto plan = [&](const auto& ctrl, const auto& ids) {
+        return plan_unit(in, ids, seen, ctrl, MiniCPMO55Config{}, false, 10, 10, 4096);
+    };
+    // Empty and malformed media may not admit an expired call as input,
+    // advance its deadline state or acquire a committed result lease.
+    reject([&] { fc.preflight(in, {}, batch, plan, encode, now + 31s); });
+    in.audio.resize(15999);
+    reject([&] { fc.preflight(in, {}, batch, plan, encode, now + 31s); });
+    assert(fc.prepare({}, encode, now).lease.count == 0);
+    assert(batch.lease.count == 0);
     assert(!fc.submit(42, id, R::Complete, "late", encode, now + 31s));
     assert(fc.prepare({}, encode, now + 31s).lease.events.at(0).content.find("timeout") != std::string::npos);
     fc.retire(true);
@@ -196,6 +232,11 @@ void calls() {
     auto fresh = trace.unit(fc, false, {t.tool_call_start, 70, t.tool_call_end, t.non_spoken_eos});
     assert(fresh.calls.at(0).id != id);
     assert(fc.submit(42, fresh.calls.at(0).id, R::Cancel, "", encode, now));
+    in.audio.clear();
+    reject([&] { fc.preflight(in, {}, batch, plan, encode, now); });
+    in.audio.resize(16000);
+    assert(fc.preflight(in, {}, batch, plan, encode, now).audio_rows == 10);
+    assert(batch.lease.count == 1);
     assert(fc.prepare({}, encode, now).lease.events.at(0).content.find("cancelled") != std::string::npos);
     trace.payload = R"(<function name="show_note"><param name="text">toobig</param></function>)";
     auto bad = trace.unit(fc, false, {t.tool_call_start, 70, t.tool_call_end, t.non_spoken_eos});
@@ -265,6 +306,7 @@ void budget() {
 } // namespace
 int main() {
     numbers();
+    structured_values();
     schemas();
     rollover();
     calls();

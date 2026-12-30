@@ -369,6 +369,10 @@ to `greedy`. `max_spoken_tokens` defaults to 24 (2–64),
 unit. The non-spoken track may continue a call across units. A tool call
 never enters the Talker queue. A unit returns these events in order.
 
+On rollover, the negotiated `xe.context_reset` event precedes the new
+unit. A tool callback alone cannot create a unit. Send real input, such as
+the next one-second microphone block, even when a tool result is waiting.
+
 1. `response.unit.started` identifies the zero-based unit and the
    accepted `tool_events` entering this unit. Typed input is reported in
    `standalone_events` with its `input_id` as `event_id`. An automatic
@@ -416,6 +420,11 @@ bytes and 200 content tokens per result, 64 delta packets and eight
 outstanding calls. A 30-second timeout becomes a tool error on the next
 unit. Pace deltas using acknowledgements. The socket reserves eight
 queued result packets (12 KiB each) independently of media and controls.
+The frame parser also limits structural punctuation outside strings to 4,096
+opening brackets, opening braces, commas and colons in total. Invalid
+frames, including non-finite numeric values or malformed JSON escapes, are
+protocol errors. A valid frame that exceeds the smaller tool result budget
+receives a negative acknowledgement.
 
 An ordinary `xe.interrupt` stops speech and abandons partial tool syntax.
 It preserves already committed calls and their results. A fresh

@@ -5,6 +5,7 @@
 
 #include "minicpmo55_fc.hpp"
 #include "minicpmo55_session.hpp"
+#include "minicpmo55_session_plan.hpp"
 #include <chrono>
 #include <map>
 #include <span>
@@ -43,7 +44,8 @@ inline void description(const JsonVal& item) {
 inline std::vector<Fc::ToolDefinition> definitions(const std::string& source) {
     schema_check(source.size() <= 8192);
     JsonVal tools;
-    schema_check(JsonParser::try_parse_strict(source, tools, true) && tools.type == JsonVal::Array &&
+    schema_check(minicpmo55_xml_text(source, std::string::npos) && JsonParser::try_parse_wire(source, tools) &&
+                 tools.type == JsonVal::Array &&
                  tools.arr.size() <= 8);
     std::vector<Fc::ToolDefinition> defs;
     std::unordered_set<std::string> names;
@@ -202,6 +204,26 @@ class LiveTools {
         if (int(ids.size()) > ctrl.config().max_event_rows_per_unit)
             throw std::logic_error("MiniCPM-o: event reservation mismatch");
         return events;
+    }
+
+    // A queued callback can add event rows, but never substitutes for the
+    // input itself. Stage timeout sealing and first-frame geometry with the
+    // bounded control state until all validation including row limits passes.
+    template <class Plan, class Encode>
+    UnitPlan preflight(const MiniCPMO55Input& in, std::span<const int> text, Events& events, Plan&& plan,
+                       Encode&& encode, Clock::time_point now = Clock::now()) {
+        if (in.audio.empty() && in.rgb.empty() && text.empty())
+            throw std::invalid_argument("MiniCPM-o: empty input");
+        auto staged = *this;
+        auto batch = staged.prepare(text, encode, now);
+        auto unit = plan(staged.ctrl, batch.ids);
+        if (unit.rollover && (!staged.ctrl.outstanding_calls().empty() ||
+                              (staged.ctrl.has_partial_track() && !staged.drain_partial)))
+            throw std::length_error("MiniCPM-o: pending tool context cannot roll");
+        staged.ctrl.validate_media_geometry(bool(unit.img_start), unit.grid.out_h, unit.grid.out_w);
+        events = std::move(batch);
+        *this = std::move(staged);
+        return unit;
     }
 
     void commit(const Events& events, MiniCPMO55Output& out, Clock::time_point now = Clock::now()) {

@@ -147,6 +147,21 @@ int main() {
             });
         assert(units == (overflow ? 1 : 5));
     }
+    for (auto body : {R"({"nested":[{"result":1e999}]})", R"({"value":"\x20"})",
+                      R"({"value":"\ud800"})", "{\"control\":\"a\nb\"}"}) {
+        fixture(
+            [](const JsonVal& cmd) -> Reply {
+                assert(cmd.at("type").str == "session.init");
+                return {{"ready"}};
+            },
+            [&](Client& c) {
+                c.send(init);
+                assert(receive(c) == "ready");
+                c.send(frame(string(R"({"type":"input.tool_result","content":)") + body + "}"));
+                assert(receive(c).find("invalid_request") != string::npos);
+                closed(c, 1008);
+            });
+    }
     auto unused = [](const JsonVal&) -> Reply {
         assert(false);
         return {};

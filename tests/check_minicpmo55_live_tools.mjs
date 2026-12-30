@@ -55,7 +55,13 @@ for(let n=0;n<audioUnits+24;n++) {
     block[j]=fixture.readInt16LE(n*32000+2*j)/32768;
   send({type:'input.append',input:{input_id:String(n+1),audio_base64:Buffer.from(block.buffer).toString('base64'),
                                    video_frames:image?[image]:[]}});
-  const start=await take('response.unit.started');
+  let start=await take();
+  if(start.type==='xe.context_reset') {
+    assert.equal(start.unit_index,n);
+    start=await take('response.unit.started');
+    assert.equal(start.context_reset,true);
+  }
+  assert.equal(start.type,'response.unit.started');
   assert.equal(start.unit_index,n);
   for(const tool of start.tool_events) {
     assert.equal(tool.tool_call_id,call);
@@ -118,7 +124,9 @@ assert.ok(call && consumed===1,'fixture must elicit one committed note and one c
 await result(call,'','duplicate after commit',false);
 send({type:'input.append',input:{input_id:'typed',text:'Goodbye.',
      audio_base64:Buffer.alloc(64000).toString('base64'),video_frames:image?[image]:[]}});
-const typed=await take('response.unit.started');
+let typed=await take();
+if(typed.type==='xe.context_reset') typed=await take('response.unit.started');
+assert.equal(typed.type,'response.unit.started');
 assert.deepEqual(typed.standalone_events,[{event_id:'typed'}]);
 while((await take()).type!=='response.unit.committed') {}
 send({type:'session.close'});

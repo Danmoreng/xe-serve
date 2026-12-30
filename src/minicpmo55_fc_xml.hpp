@@ -334,23 +334,18 @@ inline bool parse_minicpm4_xml_call_impl(
             return true;
         }
         if (t == "array" || t == "object") {
-            try {
-                JsonVal parsed;
-                if (s.find('\0') != std::string::npos || !JsonParser::try_parse_strict(s, parsed, true)) {
-                    err = "invalid JSON for " + t + " parameter";
-                    return false;
-                }
-                if ((t == "array" && parsed.type != JsonVal::Array) ||
-                    (t == "object" && parsed.type != JsonVal::Object)) {
-                    err = "JSON literal did not match expected type '" + t + "'";
-                    return false;
-                }
-                out_json = s;
-                return true;
-            } catch (...) {
+            JsonVal parsed;
+            if (!minicpmo55_xml_text(s, std::string::npos) || !JsonParser::try_parse_wire(s, parsed)) {
                 err = "invalid JSON for " + t + " parameter";
                 return false;
             }
+            if ((t == "array" && parsed.type != JsonVal::Array) ||
+                (t == "object" && parsed.type != JsonVal::Object)) {
+                err = "JSON literal did not match expected type '" + t + "'";
+                return false;
+            }
+            out_json = json_stringify_ordered(parsed);
+            return true;
         }
         err = "unsupported parameter schema type '" + t + "'";
         return false;

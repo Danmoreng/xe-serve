@@ -124,18 +124,13 @@ struct MiniCPMO55Session::Impl {
         if (failed || closed) throw std::logic_error("MiniCPM-o: inactive session");
         const auto text = ordinary(in.text, 256);
         mcpo_live::LiveTools::Events events;
-        if (fc) events = fc->prepare(text, [this](const auto& s, int max) { return ordinary(s, max); });
         auto prepare = [&](const auto& policy, const auto& ids) {
             return mcpo_live::plan_unit(in, ids, seen, policy, engine.config(), engine.has_vision(),
                                         int(prefix.size()), engine.kv_pos(), engine.max_seq());
         };
-        const auto plan = fc ? prepare(fc->ctrl, events.ids) : prepare(ctrl, text);
-        if (fc) {
-            // Never move a result into a new context without its call.
-            if (plan.rollover && (!fc->ctrl.outstanding_calls().empty() || fc->ctrl.has_partial_track()))
-                throw std::length_error("MiniCPM-o: pending tool context cannot roll");
-            fc->ctrl.validate_media_geometry(bool(plan.img_start), plan.grid.out_h, plan.grid.out_w);
-        }
+        const auto plan = fc ? fc->preflight(in, text, events, prepare,
+                                             [this](const auto& s, int max) { return ordinary(s, max); })
+                             : prepare(ctrl, text);
         MiniCPMO55Output out;
         out.input_id = in.id;
         out.context_reset = plan.rollover;
