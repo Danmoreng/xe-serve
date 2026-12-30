@@ -62,6 +62,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **`DenseBatchScheduler` multi-slot decode drops (`src/dense_batch_scheduler.hpp`, `src/dense_scheduler_prefix_glue.hpp`):** splits `runnable()` into `prefill_runnable()` and `decode_runnable()` so active multi-slot decode lanes never drop out of the batch on `probe_due` or transient callback jitter (`in_flight < 64`). Rollback: `XE_DISABLE_DENSE_BATCH_INFLIGHT=1`.
 
+### Performance
+- NemoChonk Nano aligns three-bit EXL3 expert windows at bit zero on the B70 small-row decode path.
+- NemoChonk Nano batches GDP and sparse attention across two speculative streams. Small FP8 projections and three-bit EXL3 expert kernels reduce decode time on Arc Pro B70. Older kernel packs retain the existing paths and report missing variants at load time.
+
 ---
 
 ## [0.20.1] - 2026-12-29

@@ -1692,23 +1692,27 @@ kernel void nc_q4_0_gemv_f32(
     }
 }
 
-// 128-GRF 0-SLM 0-Barrier 2-Rows/SG 256B-Burst FP8 E4M3 (1x32 UE8M0) Decode/Verify GEMV (M = 1..4)!
-// * 8 SGs/WG (Local=128) x 2 rows/SG = 16 rows/WG -> converts A[0..M-1] ONCE per 2 rows (2x less A L1 & ALU!),
-//   ZERO SLM, ZERO barriers, 100% 256B contiguous weight bursts, identical kb0 += 8 order across M=1..4 (ndiff=0)!
-// Grid: (ceil(N / 16), 1, 1), Local: (128, 1, 1)
-__attribute__((reqd_work_group_size(128, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(NC_SG)))
-kernel void nc_fp8_u8_gemv_bf16(
+// Intel's BF16 conversion on complete tiles. Keep the bit-shift path on tails.
+inline __attribute__((always_inline)) float8 nc_expand_bf8(ushort8 v, int full) {
+    if (!full) return as_float8(convert_uint8(v) << 16);
+    return (float8)(xe2_bf16_to_f32(v.s0), xe2_bf16_to_f32(v.s1), xe2_bf16_to_f32(v.s2), xe2_bf16_to_f32(v.s3),
+                    xe2_bf16_to_f32(v.s4), xe2_bf16_to_f32(v.s5), xe2_bf16_to_f32(v.s6), xe2_bf16_to_f32(v.s7));
+}
+
+// Each subgroup shares its BF16 input between two output channels. Both the
+// general kernel and the full tiles use the same lane assignment and K order.
+inline __attribute__((always_inline)) void nc_fp8_u8_gemv_impl(
     global const ushort* restrict A,     // [M, a_stride] BF16
     global const uchar*  restrict W,     // [N, K] E4M3FN
     global const uchar*  restrict W_sc,  // [N, K/32] UE8M0
     global ushort*       restrict C,     // [M, c_stride] BF16
-    const int M, const int N, const int K, const int a_stride, const int c_stride, const int c_col_off
+    const int M, const int N, const int K, const int a_stride, const int c_stride, const int c_col_off,
+    const int groups, const int full
 ) {
-    const int n0 = ((int)get_group_id(0) * 8 + (int)get_sub_group_id()) * 2;
+    const int n0 = ((int)get_group_id(0) * groups + (int)get_sub_group_id()) * 2;
     const int lane = (int)get_sub_group_local_id();
-    if (n0 >= N) return;
-    const int has1 = (n0 + 1 < N);
+    if (!full && n0 >= N) return;
+    const int has1 = full || n0 + 1 < N;
     const int n1 = has1 ? (n0 + 1) : n0;
 
     const int K32 = K >> 5;
@@ -1720,9 +1724,10 @@ kernel void nc_fp8_u8_gemv_bf16(
 
     if (M == 1) {
         float acc0 = 0.0f, acc1 = 0.0f;
+        #pragma unroll 2
         for (int kb0 = 0; kb0 < K32; kb0 += 8) {
             const int kb = kb0 + bsub;
-            if (kb < K32) {
+            if (full || kb < K32) {
                 const int k = (kb << 5) + (hh << 4);
                 const float sc0 = nc_e8m0_to_f((uint)srow0[kb]) * 256.0f;
                 const float sc1 = nc_e8m0_to_f((uint)srow1[kb]) * 256.0f;
@@ -1730,10 +1735,8 @@ kernel void nc_fp8_u8_gemv_bf16(
                 const uint4 wq1 = *(global const uint4*)(wrow1 + k);
                 global const uint4* ap = (global const uint4*)(A + k);
                 const ushort8 a0 = as_ushort8(ap[0]), a1 = as_ushort8(ap[1]);
-                const float8 af0 = (float8)(nc_bf2f(a0.s0), nc_bf2f(a0.s1), nc_bf2f(a0.s2), nc_bf2f(a0.s3),
-                                            nc_bf2f(a0.s4), nc_bf2f(a0.s5), nc_bf2f(a0.s6), nc_bf2f(a0.s7));
-                const float8 af1 = (float8)(nc_bf2f(a1.s0), nc_bf2f(a1.s1), nc_bf2f(a1.s2), nc_bf2f(a1.s3),
-                                            nc_bf2f(a1.s4), nc_bf2f(a1.s5), nc_bf2f(a1.s6), nc_bf2f(a1.s7));
+                const float8 af0 = nc_expand_bf8(a0, full);
+                const float8 af1 = nc_expand_bf8(a1, full);
                 {
                     const float8 p = af0 * nc_e4m3_u32x2_to_f8(wq0.x, wq0.y)
                                    + af1 * nc_e4m3_u32x2_to_f8(wq0.z, wq0.w);
@@ -1760,7 +1763,7 @@ kernel void nc_fp8_u8_gemv_bf16(
     float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
     for (int kb0 = 0; kb0 < K32; kb0 += 8) {
         const int kb = kb0 + bsub;
-        if (kb < K32) {
+        if (full || kb < K32) {
             const int k = (kb << 5) + (hh << 4);
             const float sc0 = nc_e8m0_to_f((uint)srow0[kb]) * 256.0f;
             const float sc1 = nc_e8m0_to_f((uint)srow1[kb]) * 256.0f;
@@ -1772,11 +1775,11 @@ kernel void nc_fp8_u8_gemv_bf16(
             const float8 w1_hi = nc_e4m3_u32x2_to_f8(wq1.z, wq1.w);
             #define NC_FP8_2R_DOT(ROW, ACC0, ACC1) { \
                 global const uint4* ap = (global const uint4*)(A + (size_t)(ROW) * (size_t)a_stride + k); \
-                const ushort8 u0 = as_ushort8(ap[0]), u1 = as_ushort8(ap[1]); \
-                const float8 af0 = (float8)(nc_bf2f(u0.s0), nc_bf2f(u0.s1), nc_bf2f(u0.s2), nc_bf2f(u0.s3), \
-                                            nc_bf2f(u0.s4), nc_bf2f(u0.s5), nc_bf2f(u0.s6), nc_bf2f(u0.s7)); \
-                const float8 af1 = (float8)(nc_bf2f(u1.s0), nc_bf2f(u1.s1), nc_bf2f(u1.s2), nc_bf2f(u1.s3), \
-                                            nc_bf2f(u1.s4), nc_bf2f(u1.s5), nc_bf2f(u1.s6), nc_bf2f(u1.s7)); \
+                const ushort16 wide = M == 4 && full ? as_ushort16(vload8(0, (global const uint*)ap)) : \
+                                         (ushort16)(as_ushort8(ap[0]), as_ushort8(ap[1])); \
+                const ushort8 u0 = wide.lo, u1 = wide.hi; \
+                const float8 af0 = nc_expand_bf8(u0, full); \
+                const float8 af1 = nc_expand_bf8(u1, full); \
                 { float8 p = af0 * w0_lo + af1 * w0_hi; ACC0 += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc0; } \
                 { float8 p = af0 * w1_lo + af1 * w1_hi; ACC1 += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc1; } \
             }
@@ -1807,6 +1810,36 @@ kernel void nc_fp8_u8_gemv_bf16(
         }
     }
 }
+
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_fp8_u8_gemv_bf16(
+    global const ushort* restrict A,     // [M, a_stride] BF16
+    global const uchar*  restrict W,     // [N, K] E4M3FN
+    global const uchar*  restrict W_sc,  // [N, K/32] UE8M0
+    global ushort*       restrict C,     // [M, c_stride] BF16
+    const int M, const int N, const int K, const int a_stride, const int c_stride, const int c_col_off
+) {
+    nc_fp8_u8_gemv_impl(A, W, W_sc, C, M, N, K, a_stride, c_stride, c_col_off, 8, 0);
+}
+
+#ifdef NC_DECODE128_ONLY
+// Specialize complete 8 x 256 output/input tiles by token count. The general
+// entry point above still handles edge tiles and older packs keep working.
+#define NC_FP8_FULL(NAME, ROWS) \
+__attribute__((reqd_work_group_size(64, 1, 1))) \
+__attribute__((intel_reqd_sub_group_size(NC_SG))) \
+kernel void NAME(global const ushort* restrict A, global const uchar* restrict W, \
+                 global const uchar* restrict W_sc, global ushort* restrict C, \
+                 const int M, const int N, const int K, const int a_stride, const int c_stride, const int c_col_off) { \
+    nc_fp8_u8_gemv_impl(A, W, W_sc, C, ROWS, N, K, a_stride, c_stride, c_col_off, 4, 1); \
+}
+NC_FP8_FULL(nc_fp8_u8_gemv_bf16_full_m1, 1)
+NC_FP8_FULL(nc_fp8_u8_gemv_bf16_full_m2, 2)
+NC_FP8_FULL(nc_fp8_u8_gemv_bf16_full_m3, 3)
+NC_FP8_FULL(nc_fp8_u8_gemv_bf16_full_m4, 4)
+#undef NC_FP8_FULL
+#endif
 
 // 128-GRF High-MBU Narrow FP8 E4M3 (1x32 UE8M0) Decode/Verify GEMV (N <= 1024, M = 1..4, K % 512 == 0).
 // 1 output row per WG with 4 subgroups cooperatively splitting K -> 768 WGs on moe_down (8x higher occupancy, >=85% MBU!).
@@ -2820,6 +2853,47 @@ kernel void nc_gdp_recur_tree_bf16(
     nc_gdp_recur_h3_bf16_impl(qkv_conv, db_raw, a_log, dt_bias, S_state, S_snap, out_bf16, M, n_heads, db_stride, db_off, has_lb, lb,
         0, first + 1, capacity, ancestors);
 }
+
+#ifdef NC_DECODE128_ONLY
+// Two independent causal spans per launch. The spans share the projected
+// inputs, but keep separate history and five-entry rollback rings. A single
+// row commits directly, just as in the one-slot path.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_conv_pair_bf16(
+    global const ushort* qkv_in, global const ushort* conv_w,
+    global ushort* ring_a, global ushort* ring_b, global ushort* qkv_out,
+    const int M, const int split, const int cur_a, const int cur_b,
+    const int C, const int stride
+) {
+    const int b = (int)get_group_id(1);
+    const int off = b ? split : 0, count = b ? M - split : split;
+    const int cur = b ? cur_b : cur_a;
+    global ushort* ring = b ? ring_b : ring_a;
+    const int snap = count > 1 ? (cur + 1) % 5 + 1 : 0;
+    nc_gdp_conv_silu_bf16_impl(qkv_in + (long)off * stride, conv_w, ring + (long)cur * 3 * C, ring,
+        qkv_out + (long)off * C, count, C, stride, 1, !snap, snap, 5, (global const uint*)0);
+}
+
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_recur_h3_pair_bf16(
+    global const ushort* qkv_conv, global const ushort* db_raw,
+    global const ushort* a_log, global const ushort* dt_bias,
+    global float* state_a, global float* state_b, global ushort* out_bf16,
+    const int M, const int split, const int cur_a, const int cur_b,
+    const int heads, const int stride, const int db_off, const int has_lb, const float lb
+) {
+    const int b = (int)get_group_id(1);
+    const int off = b ? split : 0, count = b ? M - split : split;
+    const int cur = b ? cur_b : cur_a;
+    global float* state = b ? state_b : state_a;
+    const int snap = count > 1 ? (cur + 1) % 5 + 1 : 0;
+    nc_gdp_recur_h3_bf16_impl(qkv_conv + (long)off * heads * (128 + 384 + 192), db_raw + (long)off * stride,
+        a_log, dt_bias, state + (long)cur * heads * 64 * 128, state, out_bf16 + (long)off * heads * 64,
+        count, heads, stride, db_off, has_lb, lb, !snap, snap, 5, (global const uint*)0);
+}
+#endif
 
 // Device-slot ring Gated DeltaProduct recurrence (dk=128, dv=64, H=3) for L0 graph replay (reads cur_slot = pos_dev[4]).
 __attribute__((reqd_work_group_size(32, 1, 1)))
@@ -5887,6 +5961,114 @@ kernel void nc_dsa_idx_score_fp8_bm(
     }
 }
 
+#ifdef NC_DECODE128_ONLY
+typedef struct {
+    float8 q0, q1, q2, q3;
+    float4 w;
+} NcIndexQuery4;
+
+inline NcIndexQuery4 nc_load_index_query4(global const uchar* q_fp8, global const float* w_scaled, int m, int lane) {
+    global const uchar* qb = q_fp8 + (long)m * 512L + lane * 8;
+    const uint2 qv0 = *(global const uint2*)(qb + 0);
+    const uint2 qv1 = *(global const uint2*)(qb + 128);
+    const uint2 qv2 = *(global const uint2*)(qb + 256);
+    const uint2 qv3 = *(global const uint2*)(qb + 384);
+    const float8 q0 = nc_e4m3_u32x2_to_f8(qv0.x, qv0.y);
+    const float8 q1 = nc_e4m3_u32x2_to_f8(qv1.x, qv1.y);
+    const float8 q2 = nc_e4m3_u32x2_to_f8(qv2.x, qv2.y);
+    const float8 q3 = nc_e4m3_u32x2_to_f8(qv3.x, qv3.y);
+    NcIndexQuery4 q = {q0, q1, q2, q3, vload4(m, w_scaled)};
+    return q;
+}
+
+// The product of two raw E4M3 values is exact in FP32, even at their
+// smallest nonzero magnitude. Contract only these products. The per-lane
+// accumulation order, subgroup reduction and head weighting are unchanged.
+inline float nc_index_dot8(float8 q, float8 k) {
+    float dot = q.s0 * k.s0;
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) dot = fma(q[i], k[i], dot);
+    return sub_group_reduce_add(dot);
+}
+
+inline float nc_score_index_query4(NcIndexQuery4 q, float8 kf) {
+    const float d0 = nc_index_dot8(q.q0, kf), d1 = nc_index_dot8(q.q1, kf);
+    const float d2 = nc_index_dot8(q.q2, kf), d3 = nc_index_dot8(q.q3, kf);
+    return (d0 > 0.0f ? q.w.s0 * d0 : 0.0f) + (d1 > 0.0f ? q.w.s1 * d1 : 0.0f)
+         + (d2 > 0.0f ? q.w.s2 * d2 : 0.0f) + (d3 > 0.0f ? q.w.s3 * d3 : 0.0f);
+}
+
+// Consecutive queries of one sequence read the same cache. Unpack each
+// FP8 key just once. Each row still has its own causal limit.
+inline __attribute__((always_inline)) void nc_score_query_group(
+    global const uchar* q_fp8, global const float* w_scaled, global const uchar* k_fp8,
+    global const float* k_scale, global float* scores,
+    int first, int count, int pos, int sl, uint k_blk, uint sc_blk
+) {
+    const int s0 = (int)get_group_id(0) * (int)get_local_size(0) + (int)get_sub_group_id() * 16;
+    const int stop = min(s0 + 16, min(pos + count, sl));
+    if (s0 >= stop) return;
+    const int lane = (int)get_sub_group_local_id();
+    NcIndexQuery4 q[3];
+    float lane_dot[3];
+    #pragma unroll
+    for (int r = 0; r < count; ++r) {
+        q[r] = nc_load_index_query4(q_fp8, w_scaled, first + r, lane);
+        lane_dot[r] = 0.f;
+    }
+    // A group of 16 keys starts at a multiple of 16 so it cannot cross a
+    // 128-token KV block. Every lane keeps one key's score for the final
+    // contiguous store instead of serializing all stores through lane zero.
+    const global uchar* kp = k_fp8 + nc_kv_off(s0, k_blk, 128u) + lane * 8;
+    const global float* scp = (global const float*)((global const uchar*)k_scale + nc_kv_off(s0, sc_blk, 4u));
+    const float scale = s0 + lane < stop ? scp[lane] * 65536.f : 0.f;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int j = 0; j < stop - s0; ++j) {
+        const uint2 kv = *(global const uint2*)(kp + j * 128);
+        const float8 kf = nc_e4m3_u32x2_to_f8(kv.x, kv.y);
+        #pragma unroll
+        for (int r = 0; r < count; ++r) {
+            const float dot = nc_score_index_query4(q[r], kf);
+            if (lane == j) lane_dot[r] = dot;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < count; ++r) {
+        if (s0 + lane <= pos + r && s0 + lane < stop)
+            scores[(long)(first + r) * sl + s0 + lane] = lane_dot[r] * scale;
+    }
+}
+
+#define NC_SCORE_GROUP(NAME, ROWS, WG) \
+__attribute__((reqd_work_group_size(WG, 1, 1))) \
+__attribute__((intel_reqd_sub_group_size(NC_SG))) \
+kernel void NAME(global const uchar* q, global const float* w, global const uchar* k, global const float* sc, \
+                 global float* scores, int start, int seq_len, global const int* ptr, \
+                 uint k_blk, uint sc_blk) { \
+    const int first = (int)get_group_id(1) * ROWS; \
+    const int sp = ptr[0] >= 0 ? ptr[0] : start; \
+    const int sl = ptr[0] >= 0 ? ptr[1] : seq_len; \
+    nc_score_query_group(q, w, k, sc, scores, first, ROWS, sp + first, sl, k_blk, sc_blk); \
+}
+NC_SCORE_GROUP(nc_dsa_idx_score_fp8_rows2, 2, 16)
+NC_SCORE_GROUP(nc_dsa_idx_score_fp8_rows3, 3, 64)
+#undef NC_SCORE_GROUP
+
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_dsa_idx_score_fp8_rows2_slots(
+    global const uchar* q, global const float* w, global const ulong* idxk_tab, global const ulong* idxsc_tab,
+    global float* scores, global const int* row_slot, global const int* row_pos,
+    int stride, uint k_blk, uint sc_blk
+) {
+    const int first = (int)get_group_id(1) * 2;
+    const int slot = row_slot[first];
+    if (slot < 0) return;
+    nc_score_query_group(q, w, (global const uchar*)idxk_tab[max(slot, 0)], (global const float*)idxsc_tab[max(slot, 0)],
+                         scores, first, 2, row_pos[first], stride, k_blk, sc_blk);
+}
+#endif
+
 // Multi-slot DSA indexer causal score: row m scores session row_slot[m]'s keys 0..row_pos[m] into scores[m, :].
 // Same arithmetic as nc_dsa_idx_score_fp8 for that session alone (M = 1, start_pos = row_pos[m]).
 // Grid: (ceil(max(row_pos) + 1, 128), M, 1), Local: (128, 1, 1)
@@ -6635,6 +6817,15 @@ kernel void nc_dsa_topk_sorted_slots(
 // Produces BIT-FOR-BIT IDENTICAL ascending-position orow[0..topk-1] as nc_dsa_topk_sorted (ndiff=0)!
 // meta[m*8 + 0..5] = {prefix, pmask, need, k, all, reserved}
 // Pass 0/1/2 Histogram: Grid: (32, M, 1), Local: (256, 1, 1)
+// Slot batches use a fixed stride and a separate position per request or
+// draft. A regular replay instead supplies the start and stride in pos_ptr.
+inline int2 nc_radix_row_bounds(int m, int start, int seq_len, global const int* pos_ptr) {
+    if (start == -1) return (int2)(seq_len, clamp(pos_ptr[m] + 1, 0, seq_len));
+    const int sp = pos_ptr[0] >= 0 ? pos_ptr[0] : start;
+    const int sl = pos_ptr[0] >= 0 ? pos_ptr[1] : seq_len;
+    return (int2)(sl, min(sl, sp + m + 1));
+}
+
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(NC_SG)))
 kernel void nc_dsa_topk_hist_wg(
@@ -6644,12 +6835,11 @@ kernel void nc_dsa_topk_hist_wg(
     const int start_pos, const int seq_len, const int pass,
     global const int*   restrict pos_ptr
 ) {
-    const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
-    const int sl = (pos_ptr[0] >= 0) ? pos_ptr[1] : seq_len;
     const int w = (int)get_group_id(0);
     const int m = (int)get_group_id(1);
     const int lid = (int)get_local_id(0);
-    const int lim = min(sl, sp + m + 1);
+    const int2 bounds = nc_radix_row_bounds(m, start_pos, seq_len, pos_ptr);
+    const int sl = bounds.x, lim = bounds.y;
     const uint prefix = (pass == 0) ? 0u : meta[m * 8 + 0];
     const uint pmask  = (pass == 0) ? 0u : meta[m * 8 + 1];
     if (pass > 0 && meta[m * 8 + 4] != 0u) return;
@@ -6778,12 +6968,11 @@ kernel void nc_dsa_topk_wg_count(
     const int start_pos, const int seq_len,
     global const int*   restrict pos_ptr
 ) {
-    const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
-    const int sl = (pos_ptr[0] >= 0) ? pos_ptr[1] : seq_len;
     const int w = (int)get_group_id(0);
     const int m = (int)get_group_id(1);
     const int lid = (int)get_local_id(0);
-    const int lim = min(sl, sp + m + 1);
+    const int2 bounds = nc_radix_row_bounds(m, start_pos, seq_len, pos_ptr);
+    const int sl = bounds.x, lim = bounds.y;
     const uint thr = meta[m * 8 + 0];
     const int all = (meta[m * 8 + 4] != 0u) ? 1 : 0;
 
@@ -6821,14 +7010,13 @@ kernel void nc_dsa_topk_wg_scatter(
     const int start_pos, const int seq_len, const int topk,
     global const int*   restrict pos_ptr
 ) {
-    const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
-    const int sl = (pos_ptr[0] >= 0) ? pos_ptr[1] : seq_len;
     const int w = (int)get_group_id(0);
     const int m = (int)get_group_id(1);
     const int lid = (int)get_local_id(0);
     const int sg = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int lim = min(sl, sp + m + 1);
+    const int2 bounds = nc_radix_row_bounds(m, start_pos, seq_len, pos_ptr);
+    const int sl = bounds.x, lim = bounds.y;
     const uint thr = meta[m * 8 + 0];
     const int all = (meta[m * 8 + 4] != 0u) ? 1 : 0;
     const int tie_take = all ? 0 : (int)meta[m * 8 + 2];

@@ -504,6 +504,12 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_NC_KV_POOL_TOKENS` | NemoChonk with `--max-concurrent >= 2`: size in tokens of the KV memory the slots share (default: `--max-seq` plus 32K for every further slot); pages are mapped as they fill |
 | `XE_NC_SHARED_PREFIX` | NemoChonk with `--max-concurrent >= 2` and the prefix cache on (default `1`): a request whose prompt begins like a checkpoint of another slot copies that slot's KV rows on the GPU instead of computing them, and waits while another request is computing the same system prefix; `0` keeps every slot to its own prefixes |
 | `XE_NC_SLOTS_PER_ROW` | NemoChonk with `--max-concurrent >= 2`, diagnostic: `1` runs GDP/DSA of a shared step slot by slot with the serial kernels instead of the `*_slots` kernels (also lets several slots load with a kernel pack that lacks them) |
+| `XE_NC_NO_PAIR_GDP` | Set to `1` to run the GDP convolution and recurrence separately for each slot during two-slot speculative verification. The paired kernels keep independent rollback states. |
+| `XE_NC_NO_PAIR_DSA` | Set to `1` to run DSA separately per slot when verifying drafts. Steps without drafts can still batch slots. |
+| `XE_NC_NO_IDX_REUSE` | Set to `1` to disable reuse of FP8 index keys across adjacent queries. This also disables the associated parallel radix and shared draft paths. |
+| `XE_NC_NO_DECODE_RADIX` | Set to `1` to disable the 32-group DSA top-k selection for up to four decode rows above 4,096 positions on `bmg_g31`. This also disables grouped query scoring and shared draft DSA above eight times the indexer's top-k. |
+| `XE_NC_NO_FP8_FULL` | Set to `1` to disable the specialized full-tile FP8 projections for one to four decode rows. |
+| `XE_NC_NO_X3_SMALL` | Set to `1` to use the general EXL3 expert kernels for small decode batches on `bmg_g31`. The specialized kernels handle three-bit expert projections with dimensions 768 and 4,096. |
 | `XE_NC_TP_NO_SLOT_MTP` | NemoChonk `--tp 2` with `--max-concurrent >= 2`: `1` turns off the batched MTP draft of shared steps |
 | `XE_NC_PROFILE_STEPS` | NemoChonk `--moe-hot-profile`: decode steps between two saves of the expert counts (default `2000`) |
 | `XE_NC_STEP_PROF=1` | NemoChonk: one stderr line per decode step with wall time, experts read from RAM and transfer wait |
