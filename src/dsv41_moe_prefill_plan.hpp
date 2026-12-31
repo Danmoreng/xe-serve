@@ -33,14 +33,14 @@ struct Dsv41Exl3PathCfg {
 };
 
 inline constexpr Dsv41Exl3Path dsv41_exl3_path(const Dsv41Exl3PathCfg& c, int M, int N, int K, int bits2, bool out_f32) noexcept {
-    const bool is_b3 = bits2 == 3;
-    if (!is_b3 && !out_f32 && c.strip_on) {
+    const bool is_low = (bits2 == 2 || bits2 == 3);
+    if (!is_low && !out_f32 && c.strip_on) {
         const Exl3PrefillDtype pol = c.prefill_i8 ? Exl3PrefillDtype::Int8 : Exl3PrefillDtype::Fp16;
         const Exl3DpPath p = exl3_dp_choose(pol, /*auto_int8=*/true, bits2, M, N, K, /*is_lm_head=*/false);
         if (p == Exl3DpPath::StripInt8) return Dsv41Exl3Path::StripI8;
         if (p == Exl3DpPath::StripFp16) return Dsv41Exl3Path::StripF16;
     }
-    if (!is_b3 && c.prefill_i8 && M > 16 && exl3_i8_bits2_index(bits2) >= 0) return Dsv41Exl3Path::PreI8;
+    if (!is_low && c.prefill_i8 && M > 16 && exl3_i8_bits2_index(bits2) >= 0) return Dsv41Exl3Path::PreI8;
     return M <= 16 ? Dsv41Exl3Path::Dec : Dsv41Exl3Path::PreF16;
 }
 

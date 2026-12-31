@@ -19,7 +19,8 @@ Inspect before download: `python3 tools/xe_check_hf_quant.py <repo> --vram-gb 32
 |---|---:|---|---|
 | `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000` | `171.4 GiB` (`2.5 bpw`) | **`3 bpw` incl.** | Default sweet spot for `1×/2×/4× 32 GB` + `64–128 GB` RAM (`~365 GiB` disk). |
 | `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` | `199 GiB` (`2.9 bpw`) | Included | Max quality for `128+ GB` RAM or `2×–4× 32 GB`. |
-| `joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw` | `150 GiB` (`2.25 bpw`) | **Absent** | Smallest `1214` (`~340 GiB` disk); omit `--dspark`. |
+| `joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw` | `150 GiB` (`2.25 bpw`) | **Absent** | Small `1214` (`~340 GiB` disk); omit `--dspark`. |
+| `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` | `108.5 GiB` (`1.55 bpw`, mixed `1.0–2.5` experts + `5–6` spine) | **`1.5 bpw` incl.** | Smallest `1214` (`~298 GiB` disk); uses `1.0`/`1.5 bpw` EXL3 kernels. |
 | `turboderp/DeepSeek-V4.1-Flash-1017-exl3` (`2.25bpw`) | `~145 GiB` | Included | Fast `1017` option with matching `1017` Engram. |
 
 Safe host budget: `--moe-host-gb <= Total_RAM - 24` (`36–40` desktop / **`42` headless** on `64 GB`; **`96`** on `128 GB`; never `> 44` on `64 GB`):

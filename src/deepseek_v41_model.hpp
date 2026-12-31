@@ -585,6 +585,8 @@ private:
     ze_module_handle_t mod_exl3_128_ = nullptr;
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_in_i8_ = nullptr;
+    ze_kernel_handle_t k_exl3_dense_dec_b2_ = nullptr;
+    ze_kernel_handle_t k_exl3_dense_pre_f16_b2_ = nullptr;
     ze_kernel_handle_t k_exl3_dense_dec_b3_ = nullptr;
     ze_kernel_handle_t k_exl3_dense_pre_f16_b3_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_dec_{};
@@ -598,6 +600,7 @@ private:
     static constexpr int kGroupedMoeMaxRows = 16;   // EXL3_DENSE_DEC_BODY covers 1..16 rows per expert
     bool grouped_moe_ = true;
     ze_kernel_handle_t k_exl3_moe_rot_slab_ = nullptr;
+    ze_kernel_handle_t k_exl3_moe_dec_slab_b2_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_dec_slab_b3_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_moe_dec_slab_{};
     // Grouped routed MoE for S > kGroupedMoeMaxRows (src/dsv41_moe_prefill_plan.hpp; XE_DSV41_GROUPED_PREFILL=0 keeps the

@@ -166,12 +166,12 @@ static void test_offload_replay_invariants() {
 }
 
 static void test_exl3_b5_b7_and_multirow_parity() {
-    // Support matrix check (must accept b5=2.5bpw, b7=3.5bpw and reject unsupported rates).
-    for (int b : {4, 5, 6, 7, 8, 10, 12}) {
+    // Support matrix check (must accept b2=1.0bpw, b3=1.5bpw, b5=2.5bpw, b7=3.5bpw and reject unsupported rates).
+    for (int b : {2, 3, 4, 5, 6, 7, 8, 10, 12}) {
         CHECK(cpu_cold_exl3_bits2_supported(b), "bits2=%d supported", b);
         CHECK(cpu_cold_exl3_layer_eligible(b, b, b, 10, 2560, 640), "180B layer eligible bits2=%d", b);
     }
-    for (int b : {0, 1, 2, 3, 9, 11, 14, 16}) {
+    for (int b : {0, 1, 9, 11, 14, 16}) {
         CHECK(!cpu_cold_exl3_bits2_supported(b), "bits2=%d rejected", b);
     }
 
@@ -181,8 +181,8 @@ static void test_exl3_b5_b7_and_multirow_parity() {
     std::vector<uint16_t> x_bf16(static_cast<size_t>(8 * H));
     for (auto& v : x_bf16) v = cpu_cold_f32_to_bf16_rtne(xd(rng));
 
-    // Check scalar vs AVX2/AVX-512 multi-row parity across ALL 7 bitrates including fractional b5 & b7!
-    for (int b : {4, 5, 6, 7, 8, 10, 12}) {
+    // Check scalar vs AVX2/AVX-512 multi-row parity across ALL 9 bitrates including b2/b3/b5/b7!
+    for (int b : {2, 3, 4, 5, 6, 7, 8, 10, 12}) {
         auto proj = make_exl3_proj(H, I, b, static_cast<uint32_t>(1000 + b));
         std::vector<float> x_rot(static_cast<size_t>(8 * H));
         for (int r = 0; r < 8; ++r) {
@@ -211,8 +211,8 @@ static void test_exl3_b5_b7_and_multirow_parity() {
         }
     }
 
-    // End-to-end CpuColdMoePool grouped multi-row parity for fractional b5 (2.5bpw) & b7 (3.5bpw).
-    for (int b : {5, 7}) {
+    // End-to-end CpuColdMoePool grouped multi-row parity for low/fractional b2 (1.0bpw), b3 (1.5bpw), b5 (2.5bpw) & b7 (3.5bpw).
+    for (int b : {2, 3, 5, 7}) {
         auto wg = make_exl3_proj(H, I, b, 2000u + b);
         auto wu = make_exl3_proj(H, I, b, 3000u + b);
         auto wd = make_exl3_proj(I, H, b, 4000u + b);
@@ -239,11 +239,33 @@ static void test_exl3_b5_b7_and_multirow_parity() {
                                            x_bf16.data() + static_cast<size_t>(m * H),
                                            tasks[static_cast<size_t>(m)], I, H, ref.data());
             int mismatches = 0;
+            float max_abs_diff = 0.0f;
             for (int c = 0; c < H; ++c) {
                 const uint16_t r_bf16 = cpu_cold_f32_to_bf16_rtne(ref[static_cast<size_t>(c)]);
-                if (r_bf16 != out_pool[static_cast<size_t>(m * H + c)]) ++mismatches;
+                const uint16_t p_bf16 = out_pool[static_cast<size_t>(m * H + c)];
+                if (r_bf16 != p_bf16) ++mismatches;
+                max_abs_diff = std::max(max_abs_diff,
+                                        std::fabs(cpu_cold_bf16_to_f32(r_bf16) - cpu_cold_bf16_to_f32(p_bf16)));
             }
-            CHECK(mismatches == 0, "CpuColdMoePool grouped b%d M=%d row=%d exact BF16 mismatches=%d", b, M, m, mismatches);
+            if (b >= 4) {
+                CHECK(mismatches == 0, "CpuColdMoePool grouped b%d M=%d row=%d exact BF16 mismatches=%d", b, M, m, mismatches);
+            } else {
+                // For low-bit b2/b3, verify exact BF16 parity against same-ISA single-row sync
+                // and tight FP32 error bound vs Scalar (handles FMA vs non-FMA near-zero cancellation).
+                std::vector<float> ref_auto(static_cast<size_t>(H), 0.0f);
+                cpu_cold_eval_exl3_expert_sync(CpuColdIsa::Auto,
+                                               x_bf16.data() + static_cast<size_t>(m * H),
+                                               tasks[static_cast<size_t>(m)], I, H, ref_auto.data());
+                int auto_mismatches = 0;
+                for (int c = 0; c < H; ++c) {
+                    const uint16_t ra_bf16 = cpu_cold_f32_to_bf16_rtne(ref_auto[static_cast<size_t>(c)]);
+                    if (ra_bf16 != out_pool[static_cast<size_t>(m * H + c)]) ++auto_mismatches;
+                }
+                CHECK(auto_mismatches == 0, "CpuColdMoePool grouped b%d M=%d row=%d exact Auto BF16 mismatches=%d",
+                      b, M, m, auto_mismatches);
+                CHECK(max_abs_diff < 1e-4f, "CpuColdMoePool grouped b%d M=%d row=%d vs Scalar max_abs_diff=%.3e",
+                      b, M, m, max_abs_diff);
+            }
         }
         // Check direct FP32 raw-trellis reference cosine for fractional b5/b7 (catches Hadamard block bugs).
         auto rg = ref_exl3_matvec(x_bf16.data(), wg);

@@ -82,6 +82,8 @@ void test_paths() {
     check(dsv41_exl3_path({false, true}, 512, I, H, 4, false) == Dsv41Exl3Path::PreI8, "strip engine off -> INT8 prefill");
     check(dsv41_exl3_path({true, false}, 17, I, H, 4, false) == Dsv41Exl3Path::PreF16, "FP16 policy -> FP16 prefill");
     check(dsv41_exl3_path({true, false}, kExl3DpMinRowsFp16, I, H, 4, false) == Dsv41Exl3Path::StripF16, "FP16 policy -> FP16 strip");
+    check(dsv41_exl3_path(kOn, 16, I, H, 2, false) == Dsv41Exl3Path::Dec, "b2 at <= 16 rows -> Dec");
+    check(dsv41_exl3_path(kOn, 512, I, H, 2, false) == Dsv41Exl3Path::PreF16, "b2 above 16 rows -> FP16 prefill");
     check(dsv41_exl3_path(kOn, 512, I, H, 3, false) == Dsv41Exl3Path::PreF16, "b3 above 16 rows -> FP16 prefill");
     check(dsv41_exl3_path(kOn, 512, I, H, 12, false) == Dsv41Exl3Path::PreF16, "b12 below the FP16 strip minimum -> FP16 prefill");
     check(dsv41_exl3_path(kOn, kExl3DpMinRowsFp16, I, H, 12, false) == Dsv41Exl3Path::StripF16, "b12 -> FP16 strip");
@@ -93,9 +95,12 @@ void test_refusals() {
     const std::vector<int> f17 = {0, 17, 40};
     check(dsv41_moe_plan(f17, 8, H, I, kBits4, kOn, kLim, plan), "17 + 23 rows plan");
     check(!dsv41_moe_plan(f17, 8, H, I, kBits4, {true, false}, kLim, plan), "FP16 prefill tiles are refused");
+    const int b2[3] = {2, 2, 2};
+    check(!dsv41_moe_plan(f17, 8, H, I, b2, kOn, kLim, plan), "b2 above 16 rows is refused");
     const int b3[3] = {3, 3, 3};
     check(!dsv41_moe_plan(f17, 8, H, I, b3, kOn, kLim, plan), "b3 above 16 rows is refused");
     const std::vector<int> f16 = {0, 16, 30};
+    check(dsv41_moe_plan(f16, 8, H, I, b2, kOn, kLim, plan), "b2 at <= 16 rows is planned (Dec)");
     check(dsv41_moe_plan(f16, 8, H, I, b3, kOn, kLim, plan), "b3 at <= 16 rows is planned (Dec)");
     const int mixed[3] = {4, 4, 12};
     const std::vector<int> f300 = {0, 300};

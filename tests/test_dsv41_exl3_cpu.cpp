@@ -134,9 +134,9 @@ int main() {
         fs::remove(p);
     }
 
-    // 6. All bitrates (1.5 bpw b3 through 6.0 bpw b12) repack cleanly via exl3_pack_supertile
-    for (int bits2 : {3, 4, 5, 8, 12}) {
-        assert(xe2::exl3_valid_bits2_with_b3(bits2));
+    // 6. All bitrates (1.0 bpw b2 and 1.5 bpw b3 through 6.0 bpw b12) repack and decode cleanly
+    for (int bits2 : {2, 3, 4, 5, 8, 12}) {
+        assert(xe2::exl3_valid_bits2_low(bits2));
         const int K = 256, N = 256;
         const size_t n_u16 = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(8 * bits2);
         std::vector<uint16_t> raw(n_u16);
@@ -145,6 +145,19 @@ int main() {
         xe2::exl3_pack_supertile(raw.data(), K, N, bits2, w_pack, 1);
         assert(w_pack.size() == xe2::exl3_supertile_words(K, N, bits2));
         assert(w_pack.size() * sizeof(uint32_t) == raw.size() * sizeof(uint16_t));
+        std::vector<float> T;
+        xe2::exl3_decode_raw_trellis_to_T(raw.data(), K, N, bits2, T);
+        assert(T.size() == (size_t)K * (size_t)N);
+    }
+    // Exl3Config::parse_json accepts 1.0/1.5 bpw metadata (for inspect / DeepSeek), while require_exl3_mul1 stays fail-closed
+    {
+        const std::string low_json = R"({"quant_method":"exl3","codebook":"mul1","tensor_storage":{"e0":{"quant_format":"exl3","bits_per_weight":1.0,"stored_tensors":{"e0.trellis":{},"e0.mul1":{}}},"e1":{"quant_format":"exl3","bits_per_weight":1.5,"stored_tensors":{"e1.trellis":{},"e1.mul1":{}}}}})";
+        const xe2::Exl3Config cfg = xe2::Exl3Config::parse_json(low_json);
+        assert(cfg.find_matrix("e0") && cfg.find_matrix("e0")->bits2 == 2);
+        assert(cfg.find_matrix("e1") && cfg.find_matrix("e1")->bits2 == 3);
+        bool threw_b2 = false;
+        try { (void)cfg.require_exl3_mul1("e0"); } catch (const std::exception&) { threw_b2 = true; }
+        assert(threw_b2);
     }
 
     // 7. Fail-closed active shared-attention ratio mismatch (P0.5) & non-positive o_groups

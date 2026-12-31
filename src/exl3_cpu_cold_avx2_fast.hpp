@@ -99,7 +99,7 @@ static __attribute__((target("avx2,fma,f16c"))) void exl3_cpu_cold_projection_nb
     const uint16_t* __restrict__ svh,
     int K, int N, int nb,
     float* __restrict__ y_out_base) {
-    static_assert(Bits2 == 4 || Bits2 == 5 || Bits2 == 6 || Bits2 == 7 ||
+    static_assert(Bits2 == 2 || Bits2 == 3 || Bits2 == 4 || Bits2 == 5 || Bits2 == 6 || Bits2 == 7 ||
                   Bits2 == 8 || Bits2 == 10 || Bits2 == 12, "unsupported EXL3 bits2");
     constexpr int nwords = 4 * Bits2;
     constexpr int rpb = 2 * Bits2;
@@ -224,6 +224,8 @@ inline bool exl3_cpu_cold_projection_nblock_fast_avx2_multi(
     float* y_out_base) {
 #if defined(XE_EXL3_CPU_COLD_HAS_AVX2_TARGET)
     switch (bits2) {
+        case 2:  exl3_cpu_cold_projection_nblock_avx2_fast_multi<2>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return true;
+        case 3:  exl3_cpu_cold_projection_nblock_avx2_fast_multi<3>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return true;
         case 4:  exl3_cpu_cold_projection_nblock_avx2_fast_multi<4>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return true;
         case 5:  exl3_cpu_cold_projection_nblock_avx2_fast_multi<5>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return true;
         case 6:  exl3_cpu_cold_projection_nblock_avx2_fast_multi<6>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return true;
