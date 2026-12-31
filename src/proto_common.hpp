@@ -238,12 +238,16 @@ inline bool parse_duration_seconds(const std::string& raw, double& out_seconds, 
         out_seconds = 0.0;
         return true;
     }
+    // Largest duration whose millisecond representation still fits in int64_t (idle-exit timers compute
+    // seconds * 1000 and cast to long long). Rejecting anything above this also rejects +inf from segment overflow.
+    constexpr double kMaxDurationSeconds = 9.0e15;
     // Plain numeric seconds (integer or decimal)
     {
         char* endp = nullptr;
         double v = std::strtod(s.c_str(), &endp);
         if (endp == s.c_str() + s.size()) {
             if (!std::isfinite(v) || v < 0.0) { err = "duration must be >= 0"; return false; }
+            if (v > kMaxDurationSeconds) { err = "duration is too large"; return false; }
             out_seconds = v;
             return true;
         }
@@ -274,6 +278,10 @@ inline bool parse_duration_seconds(const std::string& raw, double& out_seconds, 
         else if (unit == 'd') total += val * 86400.0;
         else {
             err = "unknown duration unit '" + std::string(1, unit) + "' in '" + raw + "' (use s, m, h, or d)";
+            return false;
+        }
+        if (!std::isfinite(total) || total > kMaxDurationSeconds) {
+            err = "duration is too large";
             return false;
         }
     }

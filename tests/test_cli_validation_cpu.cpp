@@ -158,6 +158,10 @@ int main() {
         dur("m15", 0.0, false, "a unit with no number is rejected");
         dur("", 0.0, false, "an empty duration is rejected");
         dur("1h30", 0.0, false, "a trailing number with no unit is rejected");
+        dur(std::string(308, '9') + "d", 0.0, false, "suffixed duration overflow to infinity is rejected");
+        dur(std::string(309, '9') + "s", 0.0, false, "oversized suffixed seconds are rejected");
+        dur("1e308", 0.0, false, "plain duration above the millisecond timer bound is rejected");
+        dur("10000000000000000s", 0.0, false, "duration whose millisecond timer overflows int64 is rejected");
     }
 
     check(cli_value("log-requests") == CliValue::Flag, "log-requests is a boolean flag, so --config accepts it");
