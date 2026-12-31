@@ -196,6 +196,11 @@ void NemotronHEngine::verify_body(int M) {
                 int r1 = r0 + 1;
                 while (r1 < M && nh_split_bucket(verify_pos_ + r1) == b) ++r1;
                 const int ns = kNhSplits[b], n = r1 - r0;
+                if (k_attn_x_ != nullptr) {
+                    attn_xmx_rows(L, ns, r0, 1, n, nullptr, d_vmid_o_, d_vmid_ml_);
+                    r0 = r1;
+                    continue;
+                }
                 void* q = static_cast<uint16_t*>(d_q_) + (size_t)r0 * Hq * D;
                 void* pp = static_cast<int*>(d_pos_) + r0;
                 void* out = static_cast<uint16_t*>(d_attn_) + (size_t)r0 * Hq * D;

@@ -550,6 +550,7 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     const std::vector<float> ones(R, 1.0f);
     l0_.h2d(ones_, ones.data(), R * 4);
     l0_.sync();
+    if (!env_flag_on("XE_NO_NH_XMX_ATTN")) load_xmx_attn(kernel_dir);
     h_tok_ = static_cast<int*>(l0_.alloc_host(256 * sizeof(int), 64));
     h_pos_ = static_cast<int*>(l0_.alloc_host(256 * sizeof(int), 64));
     h_graph_tok_ = static_cast<int*>(l0_.alloc_host(64, 64));
@@ -672,6 +673,34 @@ void NemotronHEngine::xefitq_linear_rows(const XeFitqV4Linear& lin, const void* 
                                      /*is_gemma4_12b=*/false, env);
 }
 
+void NemotronHEngine::load_xmx_attn(const std::string& kernel_dir) {
+    const NemotronHConfig& c = cfg_;
+    if (c.head_dim != 128 || c.num_heads / c.num_kv_heads > 16) return;  // other shapes keep attn_gqa_bf16_d128
+    auto mod = l0_.load_module(kernel_dir, "qwen4_dflash2",
+                               "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    // The optimized path requires a matching kernel pack; XE_NO_NH_XMX_ATTN=1 selects the legacy path.
+    k_attn_x_ = l0_.get_kernel(mod, "q4df_cache_attn_xmx_rows_bf16");
+    k_attn_xm_ = l0_.get_kernel(mod, "q4df_attn_merge_bf16");
+    d_slot0_ = l0_.alloc_device(64, 64);
+    l0_.memset_zero(d_slot0_, 64);
+    l0_.sync();
+    std::printf("[nemotron_h] XMX attention: one K/V pass for up to 8 rows of a sequence (XE_NO_NH_XMX_ATTN=1 turns it off)\n");
+}
+
+// d_attn_ rows [r0, r0 + n * B) <- attention over the K/V cache, which already holds the rows' own K/V: n groups of B
+// consecutive rows of one sequence, all in one split bucket. slots: the device slot ids of the groups, or null for
+// slot 0. A row gives the same bits for every n and B (the kernel's split of the keys depends on their positions and
+// the split count only), which keeps serial, speculative and multi-slot decode token-identical.
+void NemotronHEngine::attn_xmx_rows(const Layer& L, int splits, int r0, int n, int B, void* slots, void* part_o, void* part_ml) {
+    const int Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads, D = cfg_.head_dim, S = kNhXmxSplits[nh_split_index(splits)];
+    void* q = static_cast<uint16_t*>(d_q_) + (size_t)r0 * Hq * D;
+    void* pos = static_cast<int*>(d_pos_) + r0;
+    void* out = static_cast<uint16_t*>(d_attn_) + (size_t)r0 * Hq * D;
+    l0_.launch(k_attn_x_, (uint32_t)(Hkv * ((Hq / Hkv + 7) / 8)), (uint32_t)S, (uint32_t)n, 256u, 1u, 1u, q, L.k_cache, L.v_cache,
+               part_o, part_ml, pos, slots ? slots : d_slot0_, B, Hq, Hkv, (long)max_seq_ * Hkv * D, 1.0f / std::sqrt((float)D));
+    l0_.launch(k_attn_xm_, (uint32_t)Hq, (uint32_t)(n * B), 1u, 16u, 1u, 1u, part_o, part_ml, out, Hq, S);
+}
+
 // One token through every layer. Hidden stream BF16; each mixer writes d_delta_, which the next norm adds.
 void NemotronHEngine::step_body(int num_splits, bool head) {
     const NemotronHConfig& c = cfg_;
@@ -729,10 +758,14 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
             }
             l0_.launch(k_qkv_store_, (uint32_t)(Hq + Hkv), 1u, 1u, (uint32_t)(D / 2), 1u, 1u, d_qkv_, d_pos_, zero_inv_freq_,
                        dummy_, dummy_, d_q_, L.k_cache, L.v_cache, Hq, Hkv, D, 0, eps);
-            l0_.launch(k_attn_, (uint32_t)num_splits, (uint32_t)Hkv, 1u, (uint32_t)(Hq / Hkv * 16), 1u, 1u, d_q_, L.k_cache,
-                       L.v_cache, d_pos_, d_mid_o_, d_mid_ml_, d_attn_, Hq, Hkv, D, num_splits, 0, 0,
-                       1.0f / std::sqrt((float)D));
-            if (num_splits > 1) {
+            if (k_attn_x_ != nullptr) {
+                attn_xmx_rows(L, num_splits, 0, 1, 1, nullptr, d_mid_o_, d_mid_ml_);
+            } else {
+                l0_.launch(k_attn_, (uint32_t)num_splits, (uint32_t)Hkv, 1u, (uint32_t)(Hq / Hkv * 16), 1u, 1u, d_q_, L.k_cache,
+                           L.v_cache, d_pos_, d_mid_o_, d_mid_ml_, d_attn_, Hq, Hkv, D, num_splits, 0, 0,
+                           1.0f / std::sqrt((float)D));
+            }
+            if (k_attn_x_ == nullptr && num_splits > 1) {
                 l0_.launch(k_attn_s2_, (uint32_t)Hq, 1u, 1u, (uint32_t)D, 1u, 1u, d_mid_o_, d_mid_ml_, d_attn_, Hq, D, num_splits);
             }
             if (L.xf_o.valid()) {
@@ -1349,6 +1382,11 @@ void NemotronHEngine::step_rows(int M, bool head, const SlotRun* runs, int n_run
             // at its position, so its attention is the serial step's bit for bit.
             for (int i = 0, r0 = 0; i < n_runs; ++i) {
                 const int r1 = runs[i].r1, ns = runs[i].splits, n = r1 - r0;
+                if (k_attn_x_ != nullptr) {
+                    attn_xmx_rows(L, ns, r0, n, 1, static_cast<int*>(d_slot_) + r0, d_vmid_o_, d_vmid_ml_);
+                    r0 = r1;
+                    continue;
+                }
                 void* q = static_cast<uint16_t*>(d_q_) + (size_t)r0 * Hq * D;
                 void* out = static_cast<uint16_t*>(d_attn_) + (size_t)r0 * Hq * D;
                 l0_.launch(k_attn_slots_, (uint32_t)ns, (uint32_t)Hkv, (uint32_t)n, (uint32_t)(Hq / Hkv * 16), 1u, 1u, q,
