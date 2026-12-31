@@ -182,6 +182,8 @@ ENGINES = {
             "src/minicpmo55_session.cpp",
             "src/minicpmo55_session.hpp",
             "src/minicpmo55_spoken.hpp",
+            "src/minicpmo55_realtime.cpp",
+            "src/minicpmo55_realtime.hpp",
         ),
         "sessions": ("run_minicpmo55_session",),
         "tok_family": "minicpmo",

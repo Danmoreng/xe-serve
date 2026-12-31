@@ -30,8 +30,9 @@
   - **Talker (`src/minicpmo55_talker.{hpp,cpp}`, opt-in `XE_MCPO_TALKER=1`):** `20L` Llama-style GQA (`Hq=12, Hkv=12, D=64`, `H=768`, `I=3072`), `emb_text[248144]` + ReLU projector + `normalize_projected_hidden_type` (`l2_norm` default or `layer_norm`), separate plain `emb_text` rows for `text_eos` / `audio_bos`, 26-draw chunk loop keeping the discarded 26th draw out of Talker KV (`KV delta = L + emitted_codes`), and `min_new_tokens` EOS masking.
   - **Duplex controllers & flush policy (`src/minicpmo55_duplex.hpp`, `src/minicpmo55_fc.hpp`):** `MiniCPMO55NoFcController`, `MiniCPMO55FcController` (`minicpm4_xml` attribute parser with schema casting, `AfterPad` / `EosOwed` FSM states, duplicate terminal callback guard, exact 512-row event budget accounting), and `MiniCPMO55Token2WavFlushPolicy` (No-FC early first flush at 3 silence + 7 codes with mel-floor carryover and one-shot tail drain; separate FC policy).
   - **Speech synthesis** in `MiniCPMO55Voice` consumes the above flush batches. See §5.
+  - **Realtime conversation** with microphone, camera, typed input, caption and speech deltas, and interrupts. Build with `XE_SERVE_REALTIME=ON` and see §6–7.
 - **Still to wire up (tracked under open issue `#561`):**
-  - Live full-duplex `/v1/realtime` WebSocket session loop driving microphone PCM, camera frames, listen/speak decisions, Talker chunks, and interruptions.
+  - Duplex function calling over the wire, conversation resumption and user-provided reference audio.
   - MiniCPM-specific `xe-frame://` camera ingest resolver and multi-tile still-image slicing (`max_slice_nums > 1`).
 
 ## 4. Kernels & verified B70 receipts
@@ -141,3 +142,92 @@ reset, invalid-input isolation and interruption, then feeds the question with
 one frame per second. It runs unpaced, prints generated text locally and
 writes mono 24 kHz float32. Inspect the caption and recording for semantic
 correctness. The probe checks ordering, sample validity and a final event.
+
+## 7. Live WebSocket API (experimental)
+
+Build with Linux, Boost 1.81+ headers, CMake and the normal xe-serve kernel
+pack. Rebuild the MiniCPM kernels after adding speech support. The default
+build has no Boost dependency. The server requires no Python runtime.
+Configure an English voice as in §5 for speech output. Omit the voice flag
+and set `generate_audio` to false for captions alone. To skip the camera
+encoder, use `--no-vision` and `mode=audio`.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DXE_SERVE_REALTIME=ON
+cmake --build build --parallel 4
+scripts/xe-exec --gpu-lock 0 --timeout 300 -- build/xe-serve serve \
+  --host 127.0.0.1 --port 8000 --model "$MODEL" --base-metadata "$BASE" \
+  --served-model-name omni --max-seq 32768 --prefill-chunk 192 \
+  --minicpm-realtime --minicpm-voice voice.safetensors
+```
+
+Connect to `ws://127.0.0.1:8000/v1/realtime?mode=omni&model=omni&ref_audio_lang=en`
+with the `map.realtime` subprotocol. All query fields are optional. If present,
+`model` must match the served ID. This is a bounded **conversation subset**
+of the OpenBMB 2.0.6 protocol. It does not negotiate function calling,
+resumption, custom reference audio, arbitrary file paths, variable-duration
+PCM, multi-image tiling or video containers. Unsupported options fail closed.
+Discover `realtime` via `GET /v1/capabilities` or read `GET /v1/realtime/status`
+for readiness and `busy`. Normal API-key checks apply. No credentials in URLs.
+Browser origins must match the loopback server or the exact configured
+`--cors-origin`. A wildcard does not authorize an arbitrary browser origin.
+For remote microphones use HTTPS and a trusted same-origin WebSocket proxy.
+Keep the worker on loopback. Preserve Origin and the selected subprotocol.
+If upstream authentication is enabled, inject credentials at the proxy.
+
+1. Wait for HTTP 101 and `session.queue_done`. Send a JSON text message
+   `{"type":"session.init","payload":{"fc_duplex":false,"generate_audio":true,"xe":{"version":1}}}`.
+   Wait for `session.created`. Supported overrides include `system_prompt`
+   (up to 1,024 ordinary tokens), `decode_mode` (`sampling` or `greedy`),
+   `max_slice_nums:1` and, inside `xe`, `seed` (uint32), `force_listen_count`
+   (0–60) and `speak_threshold` (0–1). Omit `xe` for the base event set.
+2. Send `{"type":"input.append","input":{"input_id":"u1","text":"Hello"}}`.
+   Every message seals one time unit. Use a unique nonempty string ID
+   (128 bytes maximum, 16,384 units/session). Include any combination of
+   `text` (or `text_list`, up to 256 ordinary tokens in total),
+   `audio_base64` (16,000 float32 little-endian mono samples within [-1,1]
+   or a one-second mono 16 kHz PCM16 / float32 WAV) and `video_frames`
+   (one base64 JPEG or PNG of at most 640 KiB, 32–1,920 pixels/side,
+   aspect ratio at most 4:1, up to 2,073,600 pixels). Use standard padded
+   base64 without a data URL. Keep sending microphone units, including
+   silence, while receiving replies. A listen decision can be silent.
+3. Handle `response.output.delta` with `kind` equal to `listen`, `text`
+   (append the `text` field verbatim) or `audio` (`audio` is base64 mono
+   float32 LE at `sample_rate:24000`). `response.done` ends a turn.
+   Version 1 adds `input_id`, `unit_index`, `turn_id` and `epoch`, followed by
+   `xe.unit.committed` even for silent or cancelled output. On
+   `xe.context_reset` clear conversational assumptions about prior history.
+   If a context rollover interrupts an open turn, both modes first send
+   `response.done` with `reason:"context_reset"` for the old turn. Only
+   version 1 signals a rollover between turns. Its `xe.context_reset`
+   identifies the unit and turn after the reset, before new output.
+4. To interrupt, stop local playback immediately, discard pending output for
+   the current epoch and send e.g.
+   `{"type":"xe.interrupt","epoch":1,"turn_id":1,"played_samples":12000}`.
+   Provide the last known turn (0 before speech) and played 24 kHz samples.
+   Pending inputs still commit. `xe.interrupted` includes the next epoch,
+   `last_committed_input_id`, playback receipt and recovery mode. Playback
+   counts are diagnostic. The server retains committed context. Use
+   `xe.reset` with the same fields for a fresh context. Repeated interrupts
+   of a retired epoch are idempotent.
+5. Send `{"type":"session.close"}` and wait for `session.closed` and close
+   code 1000. Disconnects discard pending work after the in-flight unit.
+   Reconnect with a fresh session on `error` or transport failure.
+
+One conversation reserves the model. Ordinary generation gets HTTP 503
+during a call. A busy upgrade returns `worker_busy` and closes with 1013.
+The socket admits four queued inputs, two additional interrupt or reset
+commands (up to 4 KiB each) and a terminal close, up to 1 MiB per
+message, and 24 outbound events / 2 MiB. Overload terminates the connection.
+The initialization, subsequent input and write deadlines are 10, 35 and
+5 seconds. The client must continue reading while sending.
+
+Use Node 22+ on an isolated loopback worker to exercise admission, invalid
+requests, interruption, disconnects, cleanup and HTTP/SSE interoperation.
+The optional last three arguments exercise a complete camera turn. Use
+the same microphone fixture as §6 and a JPEG of the red circle.
+
+```sh
+TEST_TIMEOUTS=1 node tests/check_minicpmo55_realtime.mjs \
+    'ws://127.0.0.1:8000/v1/realtime?mode=omni&model=omni' question.raw card.jpg answer.f32
+```
