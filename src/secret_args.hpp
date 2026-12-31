@@ -21,7 +21,7 @@ namespace xe2 {
 // remains the least-leaky route: /proc/<pid>/environ is owner-only.
 
 inline bool is_secret_cli_flag(std::string_view flag) {
-    return flag == "api-key" || flag == "hf-token";
+    return flag == "api-key" || flag == "control-api-key" || flag == "hf-token";
 }
 
 // Masks the value of every secret-carrying flag in both `--flag value` and `--flag=value`

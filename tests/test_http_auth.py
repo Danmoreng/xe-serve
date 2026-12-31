@@ -207,8 +207,10 @@ def test_non_loopback_warning(binary: Path):
 
 def test_startup_checks(xe_serve: Path):
     """main.cpp refuses unusable keys before it opens a device or a model."""
-    def run(args, env_key=None):
-        env = {k: v for k, v in os.environ.items() if k != "XE_API_KEY"}
+    def run(args, env_key=None, **extra):
+        keys = ("XE_API_KEY", "XE_SERVE_API_KEY", "XE_ROUTER_CONTROL_API_KEY")
+        env = {k: v for k, v in os.environ.items() if k not in keys}
+        env.update(extra)
         if env_key is not None:
             env["XE_API_KEY"] = env_key
         r = subprocess.run([str(xe_serve), *args], capture_output=True, text=True, env=env, timeout=60)
@@ -219,6 +221,35 @@ def test_startup_checks(xe_serve: Path):
     check("startup: empty --api-key is refused", rc == 1 and "--api-key is set but empty" in err, err.strip()[:200])
     rc, err = run(["serve", "--model", missing], env_key="")
     check("startup: empty XE_API_KEY is refused", rc == 1 and "XE_API_KEY is set but empty" in err, err.strip()[:200])
+    rc, err = run(["serve", "--model", missing], XE_SERVE_API_KEY="")
+    check("startup: empty legacy key is refused", rc == 1 and "XE_SERVE_API_KEY is set but empty" in err,
+          err.strip()[:200])
+
+    # The missing catalog is checked after key resolution, before any worker starts.
+    for command in ("router", "serve"):
+        args = [command, "--profiles", missing]
+        rc, err = run(args, env_key="", XE_SERVE_API_KEY=KEY)
+        check(f"{command}: empty primary key is refused", rc == 2 and "XE_API_KEY is set but empty" in err,
+              err.strip()[:200])
+        rc, err = run(args, env_key=KEY, XE_ROUTER_CONTROL_API_KEY="")
+        check(f"{command}: empty controller key is refused",
+              rc == 2 and "XE_ROUTER_CONTROL_API_KEY is set but empty" in err, err.strip()[:200])
+        rc, err = run(args, env_key=KEY, XE_ROUTER_CONTROL_API_KEY="controller")
+        check(f"{command}: valid environment keys reach catalog loading",
+              rc == 2 and "cannot open profiles file" in err and KEY not in err, err.strip()[:200])
+        rc, err = run([*args, "--api-key", KEY, "--control-api-key=controller"],
+                      env_key="", XE_ROUTER_CONTROL_API_KEY="")
+        check(f"{command}: CLI overrides invalid environment keys",
+              rc == 2 and "cannot open profiles file" in err and KEY not in err, err.strip()[:200])
+
+    # Use a later argument check to stop deterministically before GPU initialization.
+    invalid_seq = ["--model", missing, "--max-seq", "0"]
+    rc, err = run(["serve", *invalid_seq], XE_ROUTER_CONTROL_API_KEY="")
+    check("startup: standalone serve ignores the controller setting",
+          rc != 0 and "--max-seq must be" in err, err.strip()[:200])
+    rc, err = run([*invalid_seq, "--chat", "hi"], XE_SERVE_API_KEY="", XE_ROUTER_CONTROL_API_KEY="")
+    check("startup: non-serve ignores legacy and controller settings",
+          rc != 0 and "--max-seq must be" in err, err.strip()[:200])
     rc, err = run(["serve", "--model", missing, "--api-key", "two words"])
     check("startup: key with whitespace is refused", rc == 1 and "whitespace" in err, err.strip()[:200])
     rc, err = run(["--model", missing, "--chat", "hi", "--api-key", KEY])

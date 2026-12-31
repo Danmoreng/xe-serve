@@ -93,10 +93,14 @@ inline bool xe_ascii_iequals(std::string_view a, std::string_view b) noexcept {
 // Merge override variables over a base environment with case-insensitive key replacement,
 // then serialize a sorted, null-terminated environment block for CreateProcessA.
 inline std::string xe_win_merge_env_block(const std::vector<std::pair<std::string, std::string>>& base_env,
-                                          const std::vector<std::pair<std::string, std::string>>& overrides) {
+                                          const std::vector<std::pair<std::string, std::string>>& overrides,
+                                          std::initializer_list<std::string_view> omit_keys = {}) {
     std::vector<std::pair<std::string, std::string>> vars;
     auto put = [&](const std::string& key, const std::string& value) {
         if (key.empty()) return;
+        for (auto name : omit_keys) {
+            if (xe_ascii_iequals(key, name)) return;
+        }
         for (auto& e : vars) {
             if (xe_ascii_iequals(e.first, key)) { e.second = value; return; }
         }
@@ -153,7 +157,8 @@ inline std::string xe_win_cmdline(const std::string& exe, const std::vector<std:
     return line;
 }
 
-inline std::string xe_win_build_env(const std::vector<std::pair<std::string, std::string>>& env_vars) {
+inline std::string xe_win_build_env(const std::vector<std::pair<std::string, std::string>>& env_vars,
+                                    std::initializer_list<std::string_view> omit_keys = {}) {
     std::vector<std::pair<std::string, std::string>> base;
     LPCH env = GetEnvironmentStringsA();
     if (env) {
@@ -165,7 +170,7 @@ inline std::string xe_win_build_env(const std::vector<std::pair<std::string, std
         }
         FreeEnvironmentStringsA(env);
     }
-    return xe_win_merge_env_block(base, env_vars);
+    return xe_win_merge_env_block(base, env_vars, omit_keys);
 }
 
 #endif // _WIN32
@@ -265,11 +270,12 @@ inline pid_t xe_spawn_captured(const std::string& path, const std::vector<std::s
 }
 
 // Spawn a child with stdin=/dev/null (NUL), stdout+stderr captured on `out_fd`, and `env_vars`
-// merged onto the child's environment without mutating the parent process.
+// merged onto the child's environment without mutating the parent process. Exclusions
+// apply to both the inherited environment and explicit overrides.
 inline pid_t xe_spawn_captured_env(const std::string& path, const std::vector<std::string>& argv,
                                    const std::vector<std::pair<std::string, std::string>>& env_vars,
-                                   int& out_fd, std::string& error) {
-    if (env_vars.empty()) return xe_spawn_captured(path, argv, out_fd, error);
+                                   int& out_fd, std::string& error, std::initializer_list<std::string_view> omit_keys = {}) {
+    if (env_vars.empty() && omit_keys.size() == 0) return xe_spawn_captured(path, argv, out_fd, error);
     out_fd = -1;
 #if defined(_WIN32)
     SECURITY_ATTRIBUTES sa{};
@@ -293,7 +299,7 @@ inline pid_t xe_spawn_captured_env(const std::string& path, const std::vector<st
     std::string cmdline = xe_win_cmdline(path, argv);
     std::vector<char> cmd(cmdline.begin(), cmdline.end());
     cmd.push_back('\0');
-    std::string env_block = xe_win_build_env(env_vars);
+    std::string env_block = xe_win_build_env(env_vars, omit_keys);
     const BOOL ok = CreateProcessA(path.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
                                    env_block.empty() ? nullptr : &env_block[0], nullptr, &si, &pi);
     const DWORD create_err = ok ? 0 : GetLastError();
@@ -321,12 +327,16 @@ inline pid_t xe_spawn_captured_env(const std::string& path, const std::vector<st
     cargv.push_back(nullptr);
 
     // Prepare child envp before fork() so the child calls only async-signal-safe execve().
+    auto omitted = [&](std::string_view key) {
+        return std::find(omit_keys.begin(), omit_keys.end(), key) != omit_keys.end();
+    };
     std::vector<std::string> env_storage;
     if (environ) {
         for (char** ep = environ; *ep != nullptr; ++ep) {
             const std::string_view entry(*ep);
             const size_t eq = entry.find('=');
             const std::string_view key = (eq == std::string_view::npos) ? entry : entry.substr(0, eq);
+            if (omitted(key)) continue;
             bool overridden = false;
             for (const auto& kv : env_vars) {
                 if (kv.first == key) { overridden = true; break; }
@@ -335,6 +345,7 @@ inline pid_t xe_spawn_captured_env(const std::string& path, const std::vector<st
         }
     }
     for (const auto& kv : env_vars) {
+        if (omitted(kv.first)) continue;
         env_storage.push_back(kv.first + "=" + kv.second);
     }
     std::vector<char*> cenvp;

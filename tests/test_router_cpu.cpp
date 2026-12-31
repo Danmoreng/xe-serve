@@ -6,6 +6,7 @@
 // concurrency, single-flight lazy loading, queue limits, SSE streaming proxy, previous_response_id
 // survival across eviction, unconfirmed device release, and loopback controller routes.
 
+#include "../src/platform_process.hpp"
 #include "../src/router_config.hpp"
 #include "../src/router_responses_store.hpp"
 #include "../src/router_server.hpp"
@@ -21,6 +22,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -980,6 +982,121 @@ void test_queue_limit_429() {
     std::printf("[PASS] test_queue_limit_429\n");
 }
 
+void test_router_credentials() {
+    constexpr const char* var = "XE_ROUTER_CONTROL_API_KEY";
+    constexpr const char* primary = "XE_API_KEY";
+    constexpr const char* legacy = "XE_SERVE_API_KEY";
+    auto parse = [](std::vector<std::string> args, bool valid,
+                    const char* expected_control = "", const char* expected_inference = "") {
+        args.insert(args.begin(), "--profiles=test.json");
+        std::vector<char*> argv;
+        for (auto& s : args) argv.push_back(s.data());
+        RouterServerConfig cfg;
+        std::string error;
+        assert(parse_router_args(static_cast<int>(argv.size()), argv.data(), cfg, error) == (valid ? 0 : 2));
+        if (valid) {
+            assert(cfg.control_api_key == expected_control);
+            assert(cfg.api_key == expected_inference);
+        } else {
+            assert(!error.empty() && error.find("test-value") == std::string::npos);
+        }
+        return cfg;
+    };
+    for (auto name : {var, primary, legacy}) assert(::unsetenv(name) == 0);
+    parse({}, true);
+    for (auto name : {var, primary, legacy}) {
+        for (const char* bad : {"", "test-value ", "\ttest-value", "test-value\n", "test-value\x7f"}) {
+            assert(::setenv(name, bad, 1) == 0);
+            parse({}, false);
+        }
+        assert(::unsetenv(name) == 0);
+    }
+    assert(::setenv(legacy, "legacy", 1) == 0);
+    parse({}, true, "", "legacy");
+    assert(::setenv(primary, "", 1) == 0);
+    parse({}, false);  // Never fall through to legacy on an empty primary.
+    parse({"--api-key", "override"}, true, "", "override");
+    assert(::setenv(primary, "infer", 1) == 0);
+    assert(::setenv(legacy, "", 1) == 0);
+    parse({}, true, "", "infer");  // An unselected source is ignored.
+    assert(::setenv(var, "", 1) == 0);
+    parse({}, false);  // An empty controller key cannot fall back to inference.
+    parse({"--control-api-key", "override"}, true, "override", "infer");
+    assert(::setenv(var, "test-value", 1) == 0);
+    assert(!parse({}, true, "test-value", "infer").allow_control);
+    parse({"--control-api-key=ctrl", "--api-key=cli"}, true, "ctrl", "cli");
+    for (const auto& flag : {std::string("--api-key"), std::string("--control-api-key")}) {
+        parse({flag + "="}, false);
+        parse({flag, "test-value "}, false);
+        parse({flag}, false);
+    }
+    auto cfg = parse({"--allow-control"}, true, "test-value", "infer");
+
+    // Re-exec this test as a short-lived real worker. It exits before
+    // readiness and reports only the result of its credential checks.
+    assert(::unsetenv("ROUTER_TEST_EXTRA") == 0);
+    cfg.xe_serve_exe = "/proc/self/exe";
+    auto spawner = make_process_worker_spawner();
+    ProfileSpec spec;
+    spec.id = "env-test";
+    spec.devices = {0};
+    for (const char* inherited : {"test-value", ""}) {
+        for (auto name : {var, primary, legacy}) assert(::setenv(name, inherited, 1) == 0);
+        for (bool with_overrides : {false, true}) {
+            // A dedicated pipe avoids depending on asynchronous worker log collection.
+            int report[2];
+            assert(::pipe(report) == 0);
+            spec.model = "env-check:" + std::to_string(report[1]);
+            spec.env.clear();
+            if (with_overrides) {
+                spec.env = {{var, "override"}, {primary, "a"}, {legacy, "b"}, {"ROUTER_TEST_EXTRA", "keep"}};
+            }
+            WorkerHandle child;
+            std::string error;
+            const std::atomic<bool> cancel{false};
+            assert(!spawner->start(spec, cfg, 3000, cancel, child, error));
+            ::close(report[1]);
+            char result = 0;
+            assert(::read(report[0], &result, 1) == 1);
+            ::close(report[0]);
+            assert(result == (with_overrides ? '1' : '0'));
+        }
+    }
+    const auto block = xe_win_merge_env_block({{"xe_router_control_api_key", "test-value"}, {"Xe_Api_Key", "a"}},
+                                              {{var, "override"}, {"xe_serve_api_key", "b"}, {"OTHER", "keep"}},
+                                              {primary, legacy, var});
+    assert(block == std::string("OTHER=keep\0\0", 12));
+    assert(xe_win_merge_env_block({{var, ""}}, {{legacy, ""}}, {primary, legacy, var}) == std::string(2, '\0'));
+    for (auto name : {var, primary, legacy}) {
+        assert(std::getenv(name) && std::getenv(name)[0] == '\0');
+        assert(::unsetenv(name) == 0);
+    }
+    cfg.port = 0;
+    RouterCatalog cat;
+    std::string err;
+    assert(parse_router_catalog_json(R"({"profiles":[{"id":"a","model":"/a"}]})", cat, err));
+    RouterServer srv(cfg, std::move(cat), std::make_unique<MockSpawner>());
+    assert(srv.start(err));
+    const auto port = srv.bound_port();
+    assert(http_call(port, "GET", "/v1/router/status").status == 401);
+    assert(http_call(port, "GET", "/v1/router/status", {}, "Authorization: Bearer infer").status == 401);
+    assert(http_call(port, "GET", "/v1/router/status", {}, "Authorization: Bearer test-value").status == 200);
+    assert(http_call(port, "GET", "/v1/models").status == 401);
+    assert(http_call(port, "GET", "/v1/models", {}, "Authorization: Bearer test-value").status == 401);
+    assert(http_call(port, "GET", "/v1/models", {}, "x-api-key: infer").status == 200);
+    srv.stop();
+
+    // Without a separate controller credential the existing fallback applies.
+    cfg.control_api_key.clear();
+    RouterCatalog fallback;
+    assert(parse_router_catalog_json(R"({"profiles":[{"id":"a","model":"/a"}]})", fallback, err));
+    RouterServer shared(cfg, std::move(fallback), std::make_unique<MockSpawner>());
+    assert(shared.start(err));
+    assert(http_call(shared.bound_port(), "GET", "/v1/router/status").status == 401);
+    assert(http_call(shared.bound_port(), "GET", "/v1/router/status", {}, "Authorization: Bearer infer").status == 200);
+    shared.stop();
+}
+
 void test_router_e2e_regressions() {
     // 1. CLI `--flag=value` parsing + `--response-history-mb` + `--cors-origin` forwarding into worker argv.
     {
@@ -1736,12 +1853,34 @@ void test_unsorted_preload_waves() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "serve") == 0) {
+        if (std::getenv("XE_ROUTER_CONTROL_API_KEY") || std::getenv("XE_API_KEY") ||
+            std::getenv("XE_SERVE_API_KEY")) return 1;
+        // The worker needs its own non-empty token, distinct from both
+        // parent credentials. Report success only when it is present once.
+        const char* token = nullptr;
+        for (int i = 2; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--api-key") != 0) continue;
+            if (token || i + 1 == argc) return 1;
+            token = argv[++i];
+        }
+        if (!token || !*token || std::strcmp(token, "infer") == 0 ||
+            std::strcmp(token, "test-value") == 0) return 1;
+        const auto* extra = std::getenv("ROUTER_TEST_EXTRA");
+        if (extra && std::strcmp(extra, "keep") != 0) return 1;
+        int report = -1;
+        if (argc < 4 || std::strcmp(argv[2], "--model") != 0 ||
+            std::sscanf(argv[3], "env-check:%d", &report) != 1 || report < 3) return 1;
+        const char result = extra ? '1' : '0';
+        return ::write(report, &result, 1) == 1 ? 0 : 1;
+    }
     test_catalog_validation_and_rewrites();
     test_responses_store_isolation();
     test_named_worker_probes();
     test_router_server_end_to_end();
     test_queue_limit_429();
+    test_router_credentials();
     test_router_e2e_regressions();
     test_competing_switch_no_deadlock_and_drain_cancel();
     test_responses_tool_calls_store_default_and_model_switch();

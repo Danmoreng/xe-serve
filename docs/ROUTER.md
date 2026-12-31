@@ -191,18 +191,87 @@ cannot stop a worker.
 - **Model pinning:** follow-ups using `previous_response_id` verify both the canonical profile ID and backing checkpoint path (preventing silent swaps if an alias is repointed via hot reload), returning `409 response_model_mismatch` on mismatch.
 - **Explicit model handoff (`allow_model_switch`):** pass `"allow_model_switch": true` together with an explicit `"model"` on a `previous_response_id` request to intentionally replay structured history onto another profile. The router strips `allow_model_switch` before forwarding to the worker, binds the new response ID to the target profile, and leaves the prior response ID bound to its original model.
 
+## Router credentials
+
+Both `xe-serve router` and `xe-serve serve --profiles` use the following
+precedence, from left to right.
+
+| Purpose | CLI | Environment | Fallback |
+| --- | --- | --- | --- |
+| Inference and protected metadata | `--api-key` | `XE_API_KEY` | `XE_SERVE_API_KEY`, then no authentication |
+| Local controller | `--control-api-key` | `XE_ROUTER_CONTROL_API_KEY` | The resolved inference key, if any |
+
+**Upgrade note.** A router now honors existing `XE_API_KEY` and
+`XE_SERVE_API_KEY` settings just like standalone `serve`. Check your
+launch environment before upgrading. An empty selected key or one
+containing whitespace or control characters stops startup. A higher
+priority setting masks lower ones, including invalid values.
+
+Use independent keys for clients and management. Setting a key alone
+does not enable the controller. It requires `--allow-control` and a
+loopback client. Health checks stay public. Workers receive their own
+internal tokens. The router filters all three variables out of the
+inherited environment and profile overrides.
+
+### Docker and service managers
+
+The launcher loads the environment file. xe-serve never searches the
+working directory for `.env`. Keep the file private and outside version
+control. Use two different random values in place of the placeholders.
+Recreate the container or restart the service after rotating keys.
+
+```dotenv
+XE_API_KEY=<inference-token>
+XE_ROUTER_CONTROL_API_KEY=<controller-token>
+```
+
+Run `docker build -t xe-serve:router-local .` from this checkout.
+In a separate directory, save the settings as `router.env` (mode `0600`)
+alongside `profiles.json` and `models/`. Use paths under `/models` in the
+catalog. Make the catalog and weights readable by the image's `xe` user.
+Choose the render node for your GPU.
+
+```bash
+export RENDER_GID="$(stat -c %g /dev/dri/renderD128)"
+docker run --rm --env-file ./router.env --device /dev/dri --group-add "$RENDER_GID" \
+  -p 127.0.0.1:8000:8000 -v "$PWD/profiles.json:/profiles.json:ro" \
+  -v "$PWD/models:/models:ro" xe-serve:router-local \
+  router --profiles /profiles.json --host 0.0.0.0 --port 8000 --allow-control
+```
+
+For Compose, use the same exported `RENDER_GID` and this `compose.yaml`.
+The project's default `.env` supplies interpolation values. Use `env_file`
+to pass settings to the container.
+
+```yaml
+services:
+  router:
+    image: xe-serve:router-local
+    env_file: ./router.env
+    devices: ["/dev/dri:/dev/dri"]
+    group_add: ["${RENDER_GID:?Set RENDER_GID to the render node group ID}"]
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: ["./profiles.json:/profiles.json:ro", "./models:/models:ro"]
+    command: ["router", "--profiles", "/profiles.json", "--host", "0.0.0.0", "--port", "8000", "--allow-control"]
+```
+
+With Docker bridge networking, send controller requests from inside the
+container to `127.0.0.1:8000`. Publishing a port does not grant loopback
+access. Omit `--allow-control` if you only need inference. With systemd,
+set `EnvironmentFile=/etc/xe-serve/router.env` under `[Service]`.
+
 ## Endpoints
 
 | Route | Behavior |
 |---|---|
 | `GET /health`, `GET /v1/health` | Public non-blocking router liveness + per-profile phase summary (never triggers a load). |
 | `GET /`, `GET /ui` | Public built-in single-file chat Web UI (never triggers a load). |
-| `GET /metrics` | Prometheus text exposition of router counters, queue depth, worker phases, and stored response bytes (subject to `--api-key` if set). |
+| `GET /metrics` | Prometheus text exposition of router counters, queue depth, worker phases, and stored response bytes (uses the resolved inference key). |
 | `GET /v1/models`, `GET /v1/models/{id}` | Lists all configured profiles and aliases. |
 | `GET /v1/capabilities[?model=<id>]` | Reports router capabilities or configured profile metadata. |
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/tokenize`, `/tokenize`, `/v1/detokenize`, `/detokenize`, `/v1/frame_ingest` | Routes by `model` (resolving `previous_response_id` first on `/v1/responses`), with transparent HTTP/SSE/chunked streaming and client-disconnect propagation. |
 | `GET /v1/realtime/status[?model=<id>]`, `WS /v1/realtime[?model=<id>]` | Optional Linux build. Routes to an already active MiniCPM realtime worker. |
-| `POST /v1/sessions/{id}/branches` | Reserved (`501 Not Implemented`, authenticated when `--api-key` is set). |
+| `POST /v1/sessions/{id}/branches` | Reserved (`501 Not Implemented`, uses the resolved inference key). |
 | `GET /v1/router/status` | Opt-in (`--allow-control`, loopback-only): catalog revision, queue depth, stored response counts/bytes, active workers. |
 | `POST /v1/router/validate` | Opt-in: validates candidate catalog JSON and profile configs without applying. |
 | `POST /v1/router/reload` | Opt-in: atomically publishes a validated catalog; rejected updates leave the active catalog intact. |
