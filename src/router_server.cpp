@@ -334,6 +334,21 @@ std::string query_param(const std::string& query, const std::string& key) {
     return {};
 }
 
+// Keep legacy URL decoding permissive for its existing callers. A live
+// worker selector must be unambiguous, including escaped percent signs.
+std::string worker_probe_model(std::string_view query) {
+    constexpr std::string_view prefix = "model=";
+    if (!query.starts_with(prefix) || query.find('&') != std::string_view::npos) return {};
+    query.remove_prefix(prefix.size());
+    for (size_t i = 0; i < query.size(); ++i) {
+        if (query[i] != '%') continue;
+        if (i + 2 >= query.size() || !std::isxdigit(static_cast<unsigned char>(query[i + 1])) ||
+            !std::isxdigit(static_cast<unsigned char>(query[i + 2]))) return {};
+        i += 2;
+    }
+    return url_decode(query);
+}
+
 bool poll_readable_interruptible(int fd, int total_timeout_ms, const std::atomic<bool>& stop_flag,
                                  bool& stopped_out) noexcept {
     stopped_out = false;
@@ -2453,6 +2468,45 @@ std::string RouterServer::build_metrics_text() const {
     return out;
 }
 
+// Resolve aliases and pin the ready generation in one critical section.
+// A probe never starts a worker, evicts another model or resets the idle timer.
+void RouterServer::proxy_worker_probe(int client_fd, const std::string& model, const std::string& path) {
+    WorkerHandle handle;
+    std::string canonical_id;
+    bool pinned = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (const auto* profile = catalog_.find_canonical(model)) {
+            canonical_id = profile->id;
+            auto it = workers_.find(canonical_id);
+            if (it != workers_.end() && !it->second.removed && !it->second.stale_spec &&
+                it->second.phase == WorkerPhase::Ready && spawner_->is_alive(it->second.handle)) {
+                handle = it->second.handle;
+                ++it->second.active_requests;
+                pinned = true;
+            }
+        }
+    }
+    if (!pinned) {
+        const bool unknown = canonical_id.empty();
+        return send_json_response(client_fd, unknown ? 404 : 409,
+            make_api_error_body(false, unknown ? "model_not_found" : "model_not_active",
+                                unknown ? "Unknown profile" : "Preload or activate the profile first"),
+            cfg_.cors_origin);
+    }
+    struct Pin {
+        RouterServer* self;
+        const std::string& id;
+        ~Pin() { self->release_worker(id, RequestKind::Probe); }
+    } pin{this, canonical_id};
+    // Forward only the fixed probe path. The worker has its own credential.
+    std::string err;
+    if (!proxy_http_request(client_fd, handle.port, handle.internal_api_key, "GET", path,
+                            {}, {}, stop_flag_, nullptr, err))
+        send_json_response(client_fd, 502, make_api_error_body(false, "upstream_error",
+                           "No response from the worker"), cfg_.cors_origin);
+}
+
 void RouterServer::handle_client(int client_fd, std::string peer_addr) {
     ParsedHttpRequest req;
     int parse_status = 400;
@@ -2710,6 +2764,20 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         return;
     }
 
+    if (req.method == "GET" && req.path.starts_with("/v1/worker/")) {
+        const char* target = req.path == "/v1/worker/health" ? "/health" :
+                             req.path == "/v1/worker/metrics" ? "/metrics" :
+                             req.path == "/v1/worker/models" ? "/v1/models" :
+                             req.path == "/v1/worker/capabilities" ? "/v1/capabilities" : nullptr;
+        if (!target)
+            return send_json_response(client_fd, 404, make_api_error_body(false, "not_found",
+                                      "Unknown worker probe"), cfg_.cors_origin);
+        const auto model = worker_probe_model(req.query);
+        if (model.empty() || has_ctl_or_space(model) || !req.body.empty())
+            return send_json_response(client_fd, 400, make_api_error_body(false, "invalid_request",
+                                      "Expected a single model query parameter"), cfg_.cors_origin);
+        return proxy_worker_probe(client_fd, model, target);
+    }
     if (req.method == "GET" && req.path == "/metrics") {
         send_raw_response(client_fd, 200, "text/plain; version=0.0.4; charset=utf-8",
                           build_metrics_text(), cfg_.cors_origin, "Cache-Control: no-store\r\n");

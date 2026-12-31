@@ -217,6 +217,18 @@ private:
             }
             if (body.size() > cl) body.resize(cl);
 
+            if (hdrs.rfind("GET /metrics ", 0) == 0 || hdrs.rfind("GET /v1/models ", 0) == 0 ||
+                hdrs.rfind("GET /v1/capabilities ", 0) == 0) {
+                assert(hdrs.find("Bearer infer") == std::string::npos);
+                assert(hdrs.find("Authorization: Bearer mock-worker") != std::string::npos);
+                const std::string out = "{\"worker\":" + json_escape(profile_id_) + "}";
+                const std::string r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                      std::to_string(out.size()) + "\r\nConnection: close\r\n\r\n" + out;
+                (void)::send(cfd, r.data(), r.size(), 0);
+                ::close(cfd);
+                continue;
+            }
+
             if (hdrs.rfind("GET /health ", 0) == 0) {
                 const std::string ok = "{\"status\":\"ok\"}";
                 const std::string r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
@@ -443,6 +455,7 @@ public:
         auto w = std::make_shared<MockHttpWorker>(canonical.id, on_request);
         out.port = w->port();
         out.pid = 10000 + w->port();
+        out.internal_api_key = "mock-worker";
         out.opaque = w;
         return true;
     }
@@ -644,6 +657,75 @@ void test_responses_store_isolation() {
     assert(small_store.lookup("k3", "s").status == ResolveResponseStatus::Ok);
 
     std::printf("[PASS] test_responses_store_isolation\n");
+}
+
+void test_named_worker_probes() {
+    RouterServerConfig cfg;
+    cfg.port = 0;
+    cfg.api_key = "infer";
+    cfg.control_api_key = "control";
+    cfg.allow_control = true;
+    const std::string auth = "Authorization: Bearer infer", ctrl = "Authorization: Bearer control";
+    RouterCatalog cat;
+    std::string err;
+    // On-demand mode with a default is intentional. Probes must not load it.
+    assert(parse_router_catalog_json(R"({"default_model":"a","profiles":[
+        {"id":"a","model":"/a"},{"id":"b","model":"/b","devices":[1]},
+        {"id":"group/chat","alias_of":"a"},{"id":"a%2","alias_of":"a"},
+        {"id":"cold","model":"/cold"}]})", cat, err));
+    auto spawner = std::make_unique<MockSpawner>();
+    auto* mock = spawner.get();
+    RouterServer srv(cfg, std::move(cat), std::move(spawner));
+    assert(srv.start(err));
+    const int port = srv.bound_port();
+    auto probe = [&](const std::string& suffix) {
+        return http_call(port, "GET", "/v1/worker/" + suffix, {}, auth);
+    };
+    assert(http_call(port, "GET", "/health").status == 200);
+    assert(http_call(port, "GET", "/v1/worker/health?model=a").status == 401);
+    assert(probe("health").status == 400 && probe("health?model=").status == 400);
+    assert(probe("metrics?model=a&model=b").status == 400);
+    assert(probe("models?model=a&extra=true").status == 400);
+    for (const auto* invalid : {"a%", "a%2", "a%ZZ", "a%00", "a%20", "a+b", "a%7F"})
+        assert(probe(std::string("health?model=") + invalid).status == 400);
+    assert(probe("load?model=a").status == 404);
+    assert(probe("models?model=unknown").status == 404);
+    assert(probe("capabilities?model=a").status == 409);
+    assert(http_call(port, "GET", "/v1/capabilities?model=a", {}, auth).status == 200);
+    assert(http_call(port, "POST", "/v1/router/activate", R"({"model":"a"})", ctrl).status == 200);
+    assert(http_call(port, "POST", "/v1/router/activate", R"({"model":"b"})", ctrl).status == 200);
+    assert(probe("health?model=a").body == R"({"status":"ok"})");
+    assert(probe("health?model=a%2").status == 400);
+    assert(probe("health?model=a%252").status == 200);
+    for (const std::string kind : {"metrics", "models", "capabilities"}) {
+        assert(probe(kind + "?model=group%2Fchat").body == R"({"worker":"a"})");
+        assert(probe(kind + "?model=b").body == R"({"worker":"b"})");
+        assert(probe(kind + "?model=cold").status == 409);
+    }
+    assert(http_call(port, "GET", "/metrics", {}, auth).body.find("xe_serve_router_") != std::string::npos);
+    assert(http_call(port, "GET", "/v1/models", {}, auth).body.find("group/chat") != std::string::npos);
+    {
+        std::lock_guard<std::mutex> lk(mock->mu);
+        assert(mock->start_counts["a"] == 1 && mock->start_counts["b"] == 1);
+        assert(!mock->start_counts.count("cold") && mock->stop_counts.empty());
+    }
+    assert(http_call(port, "POST", "/v1/router/unload", R"({"model":"a"})", ctrl).status == 200);
+    assert(probe("health?model=group%2Fchat").status == 409);
+    assert(probe("health?model=b").status == 200);
+    srv.stop();
+
+    // Explicit mode likewise requires the selector. No implicit routing for
+    // model-less inference, even with exactly one worker running.
+    assert(parse_router_catalog_json(R"({"activation":"explicit","profiles":[{"id":"a","model":"/a"}]})", cat, err));
+    RouterServer explicit_srv(cfg, std::move(cat), std::make_unique<MockSpawner>());
+    assert(explicit_srv.start(err));
+    const int single = explicit_srv.bound_port();
+    assert(http_call(single, "GET", "/v1/worker/health?model=a", {}, auth).status == 409);
+    assert(http_call(single, "POST", "/v1/router/activate", R"({"model":"a"})", ctrl).status == 200);
+    assert(http_call(single, "GET", "/v1/worker/metrics", {}, auth).status == 400);
+    assert(http_call(single, "GET", "/v1/worker/metrics?model=a", {}, auth).status == 200);
+    assert(http_call(single, "POST", "/tokenize", R"({"prompt":"test"})", auth).status == 400);
+    explicit_srv.stop();
 }
 
 void test_router_server_end_to_end() {
@@ -1657,6 +1739,7 @@ void test_unsorted_preload_waves() {
 int main() {
     test_catalog_validation_and_rewrites();
     test_responses_store_isolation();
+    test_named_worker_probes();
     test_router_server_end_to_end();
     test_queue_limit_429();
     test_router_e2e_regressions();

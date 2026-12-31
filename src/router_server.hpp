@@ -158,6 +158,7 @@ private:
     void accept_loop();
     void reaper_loop();
     void handle_client(int client_fd, std::string peer_addr);
+    void proxy_worker_probe(int client_fd, const std::string& model, const std::string& path);
     void apply_cli_overrides_locked();
     bool validate_catalog_profiles(const RouterCatalog& cat, std::string& err_out) const;
     bool devices_transition_busy_locked(const std::vector<int>& devs, const std::string& self_id) const;

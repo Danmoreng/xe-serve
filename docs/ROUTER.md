@@ -59,6 +59,31 @@ xe-serve serve --profiles profiles.json --host 127.0.0.1 --port 8000 --allow-con
 xe-serve router --profiles profiles.json --response-history-mb 128
 ```
 
+## Inspect a specific worker
+
+Ordinary `GET /health`, `/metrics`, `/v1/models` and `/v1/capabilities`
+describe the router or its catalog, even when no worker is ready.
+`GET /v1/capabilities?model=<id>` still returns configured profile metadata.
+For live worker data, supply one URL-encoded profile ID or alias. These
+routes require the router inference key when one is configured, including
+the worker health route.
+
+| Request | Worker endpoint |
+| --- | --- |
+| `GET /v1/worker/health?model=<id>` | `/health` |
+| `GET /v1/worker/metrics?model=<id>` | `/metrics` |
+| `GET /v1/worker/models?model=<id>` | `/v1/models` |
+| `GET /v1/worker/capabilities?model=<id>` | `/v1/capabilities` |
+
+A probe pins the selected worker for the request. It cannot load or evict
+a model and does not reset the idle timeout. No default is assumed. The
+router returns 400 for missing, empty or repeated selectors, malformed
+percent escapes or extra parameters, 404 for an unknown profile and 409
+when the selected worker is unavailable. The worker's own HTTP status and
+response body pass through. Worker capabilities describe its internal
+authentication and routes. Use the router API for public endpoints and
+access requirements.
+
 ## MiniCPM-o 5.5 realtime conversations
 
 Build with `-DXE_SERVE_REALTIME=ON` on Linux. Follow the
