@@ -42,8 +42,13 @@ public:
     // Project tap rows r0 .. r0+n-1 of the target's last forward into the context K/V of every draft layer, for
     // target positions [pos0, pos0 + n). Call only for committed rows.
     void ingest_context(int pos0, int n, int r0);
-    // Greedy drafts: K tokens after anchor_tok at anchor_pos (context holds positions < anchor_pos).
-    void propose(int anchor_tok, int anchor_pos, int K, int* draft_out);
+    // Prompt rows r0 .. r0+n-1 at [pos0, pos0 + n) of a prompt that ends at n_prompt, with a cache checkpoint at
+    // sys_end (<= 0: none). A sliding-window drafter reads only the window before the position it drafts at, and
+    // drafting starts or resumes only at those two ends, so the rows outside both windows are counted, not projected.
+    void ingest_prompt(int pos0, int n, int r0, int n_prompt, int sys_end);
+    // Greedy drafts: K tokens after anchor_tok at anchor_pos (context holds positions < anchor_pos). Returns how many
+    // of them to verify: K, or fewer when a DFlash2 selector's confidence drops below XE_NH_DFLASH2_CONF.
+    int propose(int anchor_tok, int anchor_pos, int K, int* draft_out);
 
 private:
     NemotronHEngine& target_;
@@ -70,6 +75,10 @@ private:
         core::XeLinear o;        // [H, Hq * D]
         core::XeLinear gate_up;  // [2 I, H]
         core::XeLinear down;     // [H, I]
+        void* attn_base = nullptr;  // DFlash2: BF16 [2 (before, after), 2 taps, H]
+        void* mlp_base = nullptr;
+        core::XeLinear attn_conv;   // DFlash2: [2 * 2 * H / group, H]
+        core::XeLinear mlp_conv;
         void* k_cache = nullptr;  // BF16 [max_seq, Hkv, D]
         void* v_cache = nullptr;
     };
@@ -111,6 +120,25 @@ private:
     int* h_anchor_ = nullptr;
     int* h_out_tok_ = nullptr;
 
+    // DFlash2 (cfg_.dflash2)
+    ze_kernel_handle_t k_gconv_ = nullptr, k_topk16_s1_ = nullptr, k_topk16_s2_ = nullptr, k_score_edges_ = nullptr;
+    void* sel_hidden_ = nullptr;  // BF16 [256, H]
+    void* sel_pred_ = nullptr;    // BF16 [V, 256]
+    void* sel_succ_ = nullptr;    // BF16 [V, 256]
+    void* d_coeff_ = nullptr;     // BF16 [8, 2 * 2 * H / group]
+    void* d_conv_out_ = nullptr;  // BF16 [8, H]
+    void* d_part_val_ = nullptr;
+    void* d_part_idx_ = nullptr;
+    void* d_cand_val_ = nullptr;
+    void* d_cand_idx_ = nullptr;
+    void* d_sel_h_ = nullptr;
+    void* d_edges_ = nullptr;     // FP32 [8, 16, 16]
+    int* h_cand_idx_ = nullptr;
+    float* h_edges_ = nullptr;
+    float conf_min_ = 0.5f;       // XE_NH_DFLASH2_CONF
+
+    void ingest_rows(int pos0, int n, int r0);
+    void gconv(void* x, void* base, void* y, int B, int side);
     void load_weights(const std::string& draft_dir);
     void alloc_scratch();
     void launch_proj(void* x, const core::XeLinear& w, void* y, int B);

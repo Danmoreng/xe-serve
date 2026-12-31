@@ -6207,7 +6207,7 @@ int q4_sparse_verify_xmx_splits(int num_splits) {
 }
 
 int q4_sparse_verify_xmx_min_m_override() {
-    // 0 (unset) = auto via xe2::core::qsa_shared_verify_min_m (1 for XQ-I8 only, 2 for INT4/Manifold/k8v4/BF16).
+    // 0 (unset) = auto via xe2::core::qsa_shared_verify_min_m (2 for every format).
     return static_cast<int>(env_int("XE_QSA_SPARSE_XMX_MIN_M", 0, 1, 64));
 }
 
@@ -6617,7 +6617,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_idx_topk_collect_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_collect");
     k_qsa_sparse_s1_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
     use_shared_kv_verify_ = attn_xmx_ && !env_flag_on("XE_DISABLE_SHARED_KV_VERIFY") && !env_flag_on("XE_NO_QSA_SPARSE_XMX");
-    use_3plane_i8_attn_   = use_shared_kv_verify_ && !env_flag_on("XE_DISABLE_3PLANE_INT8_ATTN");
+    // Opt-in (=0): XQ-I8 rounds differently from the per-row FP32 INT8 kernels that serial, multi-slot and zero-copy use.
+    use_3plane_i8_attn_   = use_shared_kv_verify_ && !env_switch("XE_DISABLE_3PLANE_INT8_ATTN", true);
     q4_set_sparse_verify_xmx_kernel(
         this,
         use_shared_kv_verify_

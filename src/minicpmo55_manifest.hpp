@@ -28,6 +28,8 @@ struct MiniCPMO55TokenTable {
     int32_t im_end = 248046;
     int32_t tool_call_start = 248058;
     int32_t tool_call_end = 248059;
+    int32_t tool_response_start = 248066;
+    int32_t tool_response_end = 248067;
     int32_t think_start = 248068;
     int32_t think_end = 248069;
     int32_t unk_image_placeholder = 248077; // FC display alias: image placeholder (<unk>)
@@ -144,6 +146,12 @@ struct MiniCPMO55TokenTable {
         req("</user_audio_slot>", t.user_audio_slot_end);
         req("<input_event_slot>", t.input_event_slot_start);
         req("</input_event_slot>", t.input_event_slot_end);
+        req("<tool_call>", t.tool_call_start);
+        req("</tool_call>", t.tool_call_end);
+        req("<think>", t.think_start);
+        req("</think>", t.think_end);
+        req("<tool_response>", t.tool_response_start);
+        req("</tool_response>", t.tool_response_end);
         req("<tool_response_event>", t.tool_response_event_start);
         req("</tool_response_event>", t.tool_response_event_end);
         req("<tool_call_id>", t.tool_call_id_start);

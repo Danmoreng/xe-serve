@@ -68,6 +68,7 @@ public:
                                                bool force_no_stop = false);
 
     int cursor() const noexcept { return cursor_; }
+    int capacity() const noexcept { return max_seq_; }
     size_t vram_bytes() const noexcept { return vram_bytes_; }
 
 private:

@@ -58,6 +58,7 @@ RUN --mount=type=cache,id=xe-serve-builder-apt,target=/var/cache/apt,sharing=loc
         ccache \
         cmake \
         g++ \
+        libboost-dev \
         libze-dev \
         mold \
         ninja-build \
@@ -73,7 +74,7 @@ COPY src ./src/
 COPY third_party ./third_party/
 RUN --mount=type=cache,id=xe-serve-ccache,target=/ccache \
     --mount=type=cache,id=xe-serve-cmake-build,target=/build,sharing=locked \
-    cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DXE_SERVE_REALTIME=ON \
     && cmake --build /build --target xe-serve --parallel "$(nproc)" \
     && ccache -s \
     && install -D -m 0755 /build/xe-serve /out/xe-serve \

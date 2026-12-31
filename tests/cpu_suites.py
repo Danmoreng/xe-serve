@@ -107,6 +107,12 @@ SUITES = [
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_manifold_kv_cpu"),
     cpp("test_minicpmo55_cpu", srcs=TOK),
+    cpp("test_minicpmo55_live_tools_cpu"),
+    cpp("test_microphone_captions_cpu"),
+    cpp("test_realtime_wire_cpu", flags=PTHREAD),
+    cpp("test_realtime_socket_cpu", flags=PTHREAD),
+    cpp("test_minicpmo55_session_cpu"),
+    cpp("test_minicpmo55_voice_cpu"),
     cpp("test_moe_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_moe_kv_lend_hot_profile_cpu", flags=PTHREAD),
     cpp("test_moe_residency_cpu"),
@@ -303,6 +309,8 @@ SUITES = [
     cpp("test_launcher_catalog_cpu"),
     cpp("test_launcher_server_cpu", srcs=["src/launcher_server.cpp"], flags=PTHREAD),
     cpp("test_router_cpu", srcs=["src/router_server.cpp"], flags=PTHREAD),
+    cpp("test_router_realtime_cpu", srcs=["src/router_server.cpp"],
+        flags=PTHREAD + (["-DXE_SERVE_REALTIME=1"] if sys.platform == "linux" else [])),
     cpp("test_nemotron_h_dflash_cpu"),
     cpp("test_nemotron_h_cli_cpu"),
     cpp("test_nemotron_h_prefix_cache_cpu"),
@@ -403,6 +411,7 @@ SUITES = [
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_build_muse_vocab_map"),  # Muse XeDraft-v2 static+ring vocab-map builder
     py("test_collapse_qwen4_moe_lora"),
+    py("test_minicpmo55_assets_cpu"),
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
     py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
     py("test_audit_static_parallel"),  # shared gcc -E cache & deterministic parallel C++ warning gate
@@ -462,6 +471,7 @@ EXCLUDED = {
     "test_nemotron_h_moe_gpu": "needs a GPU and the kernel pack (NemotronH XeBit4 relu^2 expert chain vs CPU reference)",
     "test_nemotron_h_ops_gpu": "needs a GPU and the kernel pack (NemotronH Mamba-2 / router / norm kernels vs CPU reference)",
     "test_nemotron_h_verify_gpu": "needs a GPU, the kernel pack and a NemotronH model directory (verify + Mamba state commit vs serial decode)",
+    "test_nemotron_h_xmx_attn_gpu": "needs a GPU and the kernel pack (NemotronH XMX attention: rows alone vs in a block, byte parity)",
     "test_nemotron_h_slots_ops_gpu": "needs a GPU and the kernel pack (NemotronH multi-slot kernels vs their single-sequence kernels, bit for bit)",
     "test_nemotron_h_slots_gpu": "needs a GPU, the kernel pack and a NemotronH model directory (multi-slot prefill + batched decode vs serial decode)",
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",

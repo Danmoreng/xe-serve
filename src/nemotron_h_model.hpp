@@ -41,6 +41,13 @@ namespace xe2 {
 // Split-KV decode attention: split count per position bucket. Serial decode and every verify row use the bucket of
 // their own position, so a row's attention arithmetic does not depend on the batch.
 inline constexpr int kNhSplits[6] = {1, 8, 16, 32, 64, 128};
+// Key splits of the shared-pass XMX attention for the same position buckets (work-groups of 256).
+inline constexpr int kNhXmxSplits[6] = {2, 8, 16, 32, 64, 64};
+inline int nh_split_index(int splits) {
+    int b = 0;
+    while (b < 5 && kNhSplits[b] != splits) ++b;
+    return b;
+}
 inline int nh_split_bucket(int pos) {
     return pos < 128 ? 0 : pos < 2048 ? 1 : pos < 8192 ? 2 : pos < 32768 ? 3 : pos < 65536 ? 4 : 5;
 }
@@ -309,6 +316,13 @@ private:
     std::vector<int> tap_slot_;     // per layer: tap slot or -1
     std::vector<int> tap_layers_;
     void* d_taps_ = nullptr;        // [n_taps][kMaxChunk][H] BF16
+    // Decode and verify attention through q4df_cache_attn_xmx_rows_bf16, which reads the K/V cache of a sequence once for
+    // up to 8 rows instead of once per row. Same function as attn_gqa_bf16_d128 up to FP32 rounding.
+    // XE_NO_NH_XMX_ATTN=1 keeps the per-row kernels.
+    ze_kernel_handle_t k_attn_x_ = nullptr, k_attn_xm_ = nullptr;
+    void* d_slot0_ = nullptr;  // I32: slot id 0
+    void load_xmx_attn(const std::string& kernel_dir);
+    void attn_xmx_rows(const Layer& L, int splits, int r0, int n, int B, void* slots, void* part_o, void* part_ml);
     std::vector<void*> v_zx_;       // per Mamba layer: verify rows of in_proj's output [kMaxVerifyRows, NP] BF16
     std::vector<void*> v_conv_;     // per Mamba layer: verify rows of the conv output [kMaxVerifyRows, CD] BF16
     std::vector<void*> v_ssm_;      // XE_NH_SSM_CHECKPOINTS: per Mamba layer, one FP32 state per verify row

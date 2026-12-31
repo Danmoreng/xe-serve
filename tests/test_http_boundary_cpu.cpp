@@ -206,6 +206,74 @@ void with_server(const Tokenizer& tok, HttpServerConfig cfg, const std::function
     check(exit_code == 0, "server exits cleanly");
 }
 
+// Exercise routing/authentication without Boost or a device. Substitute the
+// upgrade callback after all parser, header and admission decisions.
+void test_realtime_admission(const Tokenizer& tok) {
+    HttpServerConfig cfg;
+    cfg.api_key = "socket-test";
+    cfg.cors_origin = "https://example.test";
+    cfg.realtime_capabilities = R"({"protocol":"map.realtime"})";
+    cfg.realtime = [](int fd, const xe2::HttpRequest&, bool accepted) {
+        const std::string reply = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n" + std::string(accepted ? "Y" : "N");
+        assert(::send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) == (ssize_t)reply.size());
+        if (accepted) {
+            char byte;
+            (void)::recv(fd, &byte, 1, 0); // Keep the exclusive lease until the client releases it.
+        }
+    };
+    with_server(tok, cfg, [&](int port) {
+        auto exchange = [&](const std::string& raw) {
+            Client c(port);
+            c.send(raw);
+            return c.response();
+        };
+        const std::string auth = "X-Api-Key: socket-test\r\n";
+        const std::string base = "GET /v1/realtime?mode=omni&model=stub HTTP/1.1\r\nHost: localhost\r\n"
+                                 "Upgrade: websocket\r\nConnection: Upgrade, close\r\n"
+                                 "Sec-WebSocket-Protocol: another\r\nSec-WebSocket-Protocol: map.realtime\r\n"
+                                 "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        const std::string valid = base + auth + "Origin: https://example.test\r\n\r\n";
+        auto status_req = "GET /v1/realtime/status HTTP/1.1\r\nHost: localhost\r\n";
+        check(has(status_of(exchange(base + "\r\n")), "401"), "realtime requires a key");
+        check(has(status_of(exchange(std::string(status_req)+"\r\n")), "401"), "status requires a key");
+        check(has(status_of(exchange(base + auth + auth + "\r\n")), "400"), "duplicate API key rejected");
+        check(has(status_of(exchange(base + auth + "Origin: null\r\n\r\n")), "403"), "bad origin rejected");
+        check(has(status_of(exchange(base + auth + "Origin: null\r\nOrigin: https://example.test\r\n\r\n")), "400"),
+              "ambiguous origin rejected");
+        for (auto duplicate : {"Host: localhost", "Upgrade: websocket", "Sec-WebSocket-Version: 13",
+                               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="})
+            check(has(status_of(exchange(base + auth + duplicate + "\r\n\r\n")), "400"),
+                  "ambiguous upgrade rejected");
+        check(has(status_of(exchange(base + auth + "Content-Length: 1\r\n\r\n")), "400"),
+              "body-bearing upgrade rejected");
+        check(has(status_of(exchange("POST" + valid.substr(3))), "400"), "non-GET upgrade rejected");
+        check(has(status_of(exchange(valid + "x")), "400"), "pipelined input rejected before 101");
+        std::string old = valid;
+        old.replace(old.find("1.1"), 3, "1.0");
+        check(has(status_of(exchange(old)), "400"), "HTTP/1.0 rejected");
+        const auto caps = exchange("GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\n" + auth + "\r\n");
+        check(has(body_of(caps), "\"/v1/realtime/status\"") && has(body_of(caps), "\"map.realtime\""),
+              "realtime routes advertised");
+        Client first(port);
+        first.send(base + auth + "Sec-WebSocket-Extensions: unknown\r\n"
+                                 "Sec-WebSocket-Extensions: another\r\nOrigin: https://example.test\r\n\r\n");
+        check(body_of(first.response()) == "Y", "upgrade admitted with multiple extension offers");
+        check(body_of(exchange(valid)) == "N", "second upgrade refused");
+        check(has(body_of(exchange(status_req + auth + "\r\n")), "\"busy\":true"), "status readable while busy");
+        for (auto path : {"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"}) {
+            const auto response = exchange("POST " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\n" + auth +
+                                           "Content-Length: 2\r\n\r\n{}");
+            check(has(status_of(response), "503"), "generation rejected during call", status_of(response));
+            check(has(body_of(response), std::string_view(path)=="/v1/messages"?"\"type\":\"error\"":"\"server_error\""),
+                  "protocol-correct busy response", body_of(response));
+        }
+        first.send("x");
+        first.until_closed();
+        check(has(body_of(exchange(status_req + auth + "\r\n")), "\"busy\":false"), "call lease released");
+    });
+}
+
+
 std::string request(int port, std::string_view path, std::string_view json) {
     Client c(port);
     c.send(post(json, path));
@@ -1653,6 +1721,7 @@ int main() {
     assert(tok.load(temp.string()));
     std::filesystem::remove_all(temp);
     test_model_residency(tok);
+    test_realtime_admission(tok);
     with_server(tok, HttpServerConfig{}, [](int port) {
         test_schema_hardening_http(port);
         g_backend.reset();

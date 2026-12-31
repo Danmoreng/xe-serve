@@ -155,6 +155,8 @@ public:
         std::lock_guard lock(mu_);
         auto cfg = active_->config;
         cfg.vram_bytes = {};
+        cfg.realtime = {};
+        cfg.realtime_capabilities.clear();
         cfg.kv_pool_vram_bytes = {};
         cfg.kv_pool_capacity_tokens = {};
         cfg.kv_pool_free_tokens = {};

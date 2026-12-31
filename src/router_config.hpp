@@ -107,8 +107,12 @@ inline bool is_reserved_worker_flag(std::string_view arg) noexcept {
 // Rejects unknown flags, `--flag=value` syntax (not accepted by `xe-serve serve`), non-serve CLI
 // modes (`--help`, `--repl`, `--prompt`, `--eval-*`, etc.), and missing required flag values
 // BEFORE any worker eviction or process spawn.
-inline bool validate_worker_args(const std::vector<std::string>& args, std::string& error) {
+inline bool validate_worker_args(const std::vector<std::string>& args, std::string& error,
+                                 std::map<std::string, std::string>* values = nullptr) {
     static const std::set<std::string_view> kZeroArgFlags = {
+#if defined(XE_SERVE_REALTIME)
+        "--minicpm-realtime",
+#endif
         "--kv-unified", "--no-kv-unified", "--log-requests", "--no-vision", "--vision-sidecar",
         "--dflash-int4", "--solospec", "--verify-w4a8", "--dpas-m1",
         "--bf16-hc", "--bf16-head", "--no-bf16-hc", "--bf16-lmh", "--no-int8-lm-head",
@@ -122,6 +126,9 @@ inline bool validate_worker_args(const std::vector<std::string>& args, std::stri
         "--dflash", "--dflash-model", "--loop", "--loop-adapter", "--vision",
     };
     static const std::set<std::string_view> kOneArgFlags = {
+#if defined(XE_SERVE_REALTIME)
+        "--minicpm-voice", "--minicpm-asr", "--minicpm-vad",
+#endif
         "--config", "--cors-origin", "--idle-exit", "--base-metadata", "--kernels",
         "--tp", "--tp-ratio", "--tp-collective-dtype", "--prefill-precision", "--exl3-prefill-dtype",
         "--pp", "--pp-split", "--ep",
@@ -154,8 +161,17 @@ inline bool validate_worker_args(const std::vector<std::string>& args, std::stri
         "--min-p", "--presence-penalty", "--frequency-penalty", "--repetition-penalty",
     };
 
+#if defined(XE_SERVE_REALTIME)
+    std::set<std::string_view> realtime_args;
+#endif
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
+#if defined(XE_SERVE_REALTIME)
+        if (a.starts_with("--minicpm-") && !realtime_args.insert(a).second) {
+            error = "duplicate worker arg '" + a + "'";
+            return false;
+        }
+#endif
         if (is_reserved_worker_flag(a)) {
             error = "worker arg '" + a +
                     "' is router-managed (set profile 'model'/'devices' instead of --model/--device/--devices)";
@@ -184,14 +200,39 @@ inline bool validate_worker_args(const std::vector<std::string>& args, std::stri
                 error = "missing value for worker flag '" + a + "'";
                 return false;
             }
+#if defined(XE_SERVE_REALTIME)
+            // Later code detects the opt-in by exact flag. Do not let an
+            // option consumed as another flag's value enable the relay.
+            if (args[i + 1].starts_with("--minicpm-") ||
+                (a.starts_with("--minicpm-") && (args[i + 1].empty() || args[i + 1].starts_with("--")))) {
+                error = "missing value for worker flag '" + a + "'";
+                return false;
+            }
+#endif
+            // Asset validation uses the same arity rules and the same
+            // last-value-wins convention as the worker command line.
+            if (values) (*values)[a] = args[i + 1];
             ++i;
             continue;
         }
         error = "unknown or unsupported xe-serve serve flag in profile args: '" + a + "'";
         return false;
     }
+#if defined(XE_SERVE_REALTIME)
+    if ((!realtime_args.empty() && !realtime_args.contains("--minicpm-realtime")) ||
+        (realtime_args.contains("--minicpm-asr") != realtime_args.contains("--minicpm-vad"))) {
+        error = "MiniCPM speech assets require --minicpm-realtime and paired --minicpm-asr/--minicpm-vad";
+        return false;
+    }
+#endif
     return true;
 }
+
+#if defined(XE_SERVE_REALTIME)
+inline bool realtime_profile(const ProfileSpec& profile) {
+    return std::find(profile.args.begin(), profile.args.end(), "--minicpm-realtime") != profile.args.end();
+}
+#endif
 
 inline bool devices_overlap(const std::vector<int>& a, const std::vector<int>& b) noexcept {
     size_t i = 0, j = 0;
@@ -537,6 +578,9 @@ inline std::vector<std::string> build_worker_argv(const std::string& xe_serve_ex
     std::vector<std::string> argv;
     argv.push_back(xe_serve_exe);
     argv.push_back("serve");
+#if defined(XE_SERVE_REALTIME)
+    if (realtime_profile(canonical)) argv.push_back("--no-auto");
+#endif
     argv.push_back("--model");
     argv.push_back(canonical.model);
     argv.push_back("--host");

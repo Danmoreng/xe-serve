@@ -10,6 +10,7 @@ option(XE_SERVE_USE_PCH "Use precompiled headers to accelerate C++ builds" ON)
 option(XE_SERVE_USE_CCACHE "Use ccache or sccache compiler launcher when available" ON)
 option(XE_SERVE_USE_FAST_LINKER "Use mold or lld linker when available" ON)
 option(XE_SERVE_LTO "Enable interprocedural optimization (LTO) for release builds" OFF)
+option(XE_SERVE_REALTIME "Enable the MiniCPM-o WebSocket endpoint (Linux, header-only Boost.Beast)" OFF)
 
 set(XE_SERVE_PCH_ENABLED OFF)
 if(XE_USE_PCH AND XE_SERVE_USE_PCH)
@@ -175,6 +176,10 @@ add_executable(xe-serve
     src/minicpmo55_vision.cpp
     src/minicpmo55_audio.cpp
     src/minicpmo55_talker.cpp
+    src/minicpmo55_voice.cpp
+    src/minicpmo55_session.cpp
+    src/cohere_asr.cpp
+    src/silero_vad.cpp
     src/nemochonk_vision.cpp
     src/vision_sidecar.cpp
     src/gemma4_model.cpp
@@ -205,6 +210,23 @@ add_executable(xe-serve
 target_include_directories(xe-serve PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
 target_compile_options(xe-serve PRIVATE ${XE_ENGINE_FLAGS})
 target_link_libraries(xe-serve PRIVATE ${XE_LINK_LIBS})
+if(XE_SERVE_REALTIME)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "XE_SERVE_REALTIME currently requires Linux socket descriptors")
+    endif()
+    find_package(Boost 1.81 CONFIG QUIET)
+    if(NOT TARGET Boost::headers)
+        find_package(Boost 1.81 REQUIRED)
+    endif()
+    target_compile_definitions(xe_serve_cli_os PRIVATE XE_SERVE_REALTIME=1)
+    target_compile_definitions(xe_serve_http_o2 PRIVATE XE_SERVE_REALTIME=1)
+    add_library(xe_serve_realtime OBJECT src/realtime_socket.cpp src/minicpmo55_realtime.cpp)
+    target_include_directories(xe_serve_realtime PRIVATE src ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_definitions(xe_serve_realtime PRIVATE XE_SERVE_REALTIME=1)
+    target_compile_options(xe_serve_realtime PRIVATE ${XE_HTTP_FLAGS})
+    target_link_libraries(xe_serve_realtime PRIVATE Boost::headers Threads::Threads)
+    target_sources(xe-serve PRIVATE $<TARGET_OBJECTS:xe_serve_realtime>)
+endif()
 if(WIN32)
     target_link_options(xe-serve PRIVATE /DELAYLOAD:ze_loader.dll)
 endif()
@@ -318,6 +340,48 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
     target_compile_options(test_qwen4_vision_residency_gpu PRIVATE -O2 -Wall -Wextra)
     target_link_libraries(test_qwen4_vision_residency_gpu PRIVATE ze_loader Threads::Threads)
 endif()
+
+# Optional streaming integration check with the W4 checkpoint and a prepared voice.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_minicpmo55_session_gpu.cpp")
+    add_executable(check_minicpmo55_session_gpu EXCLUDE_FROM_ALL
+        tests/check_minicpmo55_session_gpu.cpp
+        src/minicpmo55_model.cpp src/minicpmo55_audio.cpp src/minicpmo55_talker.cpp
+        src/minicpmo55_vision.cpp src/minicpmo55_voice.cpp src/minicpmo55_session.cpp
+        src/cohere_asr.cpp src/silero_vad.cpp
+        src/qwen4_vision.cpp src/vision_sidecar.cpp src/tokenizer.cpp
+        src/structured_output.cpp src/l0_runtime.cpp src/safetensors.cpp
+    )
+    target_include_directories(check_minicpmo55_session_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+    target_compile_options(check_minicpmo55_session_gpu PRIVATE ${XE_ENGINE_FLAGS})
+    target_link_libraries(check_minicpmo55_session_gpu PRIVATE ${XE_LINK_LIBS})
+endif()
+
+foreach(check check_cohere_asr_gpu check_microphone_captions_gpu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${check}.cpp")
+        add_executable(${check} EXCLUDE_FROM_ALL
+            tests/${check}.cpp src/cohere_asr.cpp src/silero_vad.cpp
+            src/l0_runtime.cpp src/safetensors.cpp
+        )
+        target_include_directories(${check} PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+        target_compile_options(${check} PRIVATE ${XE_ENGINE_FLAGS})
+        target_link_libraries(${check} PRIVATE ${XE_LINK_LIBS})
+    endif()
+endforeach()
+
+# Optional deterministic kernel and waveform checks with no LLM weights.
+foreach(check check_minicpmo55_voice_gpu check_minicpmo55_token2wav_gpu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${check}.cpp")
+        add_executable(${check} EXCLUDE_FROM_ALL
+            tests/${check}.cpp
+            src/minicpmo55_voice.cpp
+            src/l0_runtime.cpp
+            src/safetensors.cpp
+        )
+        target_include_directories(${check} PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+        target_compile_options(${check} PRIVATE ${XE_ENGINE_FLAGS})
+        target_link_libraries(${check} PRIVATE ${XE_LINK_LIBS})
+    endif()
+endforeach()
 
 # Optional two-slot MTP and rejection check against serial, full-vocabulary logits.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_nemochonk_pair_gpu.cpp")
@@ -486,6 +550,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_slots_ops_gpu.cpp")
     target_include_directories(test_nemotron_h_slots_ops_gpu PRIVATE src)
     target_compile_options(test_nemotron_h_slots_ops_gpu PRIVATE -O2 -Wall -Wextra)
     target_link_libraries(test_nemotron_h_slots_ops_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+# NemotronH XMX attention: a row gives the same bytes alone, in a block and beside other slots (GPU, kernel dir, random inputs).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_xmx_attn_gpu.cpp")
+    add_executable(test_nemotron_h_xmx_attn_gpu EXCLUDE_FROM_ALL tests/test_nemotron_h_xmx_attn_gpu.cpp src/l0_runtime.cpp)
+    target_include_directories(test_nemotron_h_xmx_attn_gpu PRIVATE src)
+    target_compile_options(test_nemotron_h_xmx_attn_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_nemotron_h_xmx_attn_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 # NemotronH multi-slot decode (prefill_slot / decode_slots) vs serial decode on the real checkpoint (GPU, model dir).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_slots_gpu.cpp")

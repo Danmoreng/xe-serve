@@ -10,6 +10,7 @@
 #include "safetensors.hpp"
 
 #include <cstdint>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -46,7 +47,7 @@ public:
     MiniCPMO55EncodedImage encode_image_bytes(const uint8_t* bytes, size_t len,
                                               int max_pixels = 448 * 448);
 
-    size_t vram_bytes() const noexcept { return vram_bytes_; }
+    size_t vram_bytes() const noexcept { return vram_bytes_.load(std::memory_order_relaxed); }
 
 private:
     struct SigLipLayer {
@@ -99,7 +100,8 @@ private:
 
     L0Runtime& l0_;
     MiniCPMO55Config cfg_;
-    size_t vram_bytes_ = 0;
+    // The health listener reads this while the live encoder grows scratch.
+    std::atomic<size_t> vram_bytes_{0};
     std::vector<std::pair<void*, size_t>> dev_allocs_;
 
     // Kernels

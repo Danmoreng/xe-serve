@@ -66,6 +66,9 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | Option | Default | Notes |
 |---|---|---|
 | `--model <dir>` | required | Architecture detected fail-closed |
+| `--minicpm-realtime` | off | Enable the experimental MiniCPM-o 5.5 `map.realtime` WebSocket conversation endpoint and load audio input. Requires a Linux build with `-DXE_SERVE_REALTIME=ON` and Boost.Beast headers. See [live API](models/minicpmo/minicpmo55.md#7-live-websocket-api-experimental). |
+| `--minicpm-voice <file>` | none | Also load Talker and a prepared native Token2wav English voice for 24 kHz output. Requires `--minicpm-realtime`. |
+| `--minicpm-asr <dir>` and `--minicpm-vad <file>` | none | Optional [microphone captions](models/minicpmo/minicpmo55.md#8-optional-microphone-captions) with Cohere Transcribe 2 Nano BF16 and a prepared Silero v6 pack. Provide both with `--minicpm-realtime`. |
 | `--base-metadata <dir>` | auto | Optional base MiniCPM-o 5.5 metadata directory (`config.json`, `tokenizer.json`, `chat_template.jinja`, `generation_config.json`, `assets/token2wav_causal_vocoder`) overlaid onto quantized W4 checkpoints whose own `config.json` ships legacy `4.6` metadata (auto-discovered from sibling `MiniCPM-o-5_5-base-meta` / `MiniCPM-o-5_5` / `base_metadata` when omitted) |
 | `--auto` / `--no-auto` | bare `serve --model <dir>`: on | Map GPUs, VRAM, host RAM, and checkpoint via `xe-serve doctor` and auto-apply recommended `--tp`/`--pp`, `--kv-quant`, `--max-seq`, `--moe-host-gb`, and `--mtp-k` flags (explicit CLI flags always win; a bare `xe-serve serve --model <dir>` enables this automatically, and `--no-auto` turns it off). The hardware policy is sized to the selected device budget (`--device 0` = one card, `--devices 0,1` / `--tp 2` = two cards), and local DFlash/assistant sidecars are auto-discovered when present (MTP sidecars are noted, not auto-injected) |
 | `--kernels <dir>` | auto | Override kernel-pack directory |
@@ -114,14 +117,15 @@ Packed execution needs the updated `nemochonk_vision` module and
 `ONLY_STEMS=nemochonk_vision,exl3_dense_prefill_l2 bash kernels/build_all.sh`
 or set `XE_NC_VISION_EXL3=0` with an earlier Pixtral pack.
 
-For two to four NemoChonk slots on **one GPU or `--tp 2`**, pass `--max-concurrent 2`,
-`3` or `4` with `--vision` or an explicit `--vision-residency ram|vram`.
-Multi-slot serving stays text-only by default. Each request binds its own image
-rows during prefill. The encoder is shared and uses the existing image cache.
-Image encoding holds the engine lock, so several uncached images in one prefill
-segment can delay other requests' decode steps. Vision supports at most four
-slots. With `--tp 2` the encoder and its VRAM reserve stay on the first GPU.
-EP and multi-stage PP are unsupported in this mode.
+For NemoChonk slots on **one GPU or `--tp 2`**, pass `--max-concurrent 2..4`
+(one GPU) or `2..16` (`--tp 2`) with `--vision` or an explicit
+`--vision-residency ram|vram`. Multi-slot serving stays text-only by default.
+Each request binds its own image rows during prefill. The encoder is shared and
+uses the existing image cache. Image encoding holds the engine lock, so several
+uncached images in one prefill segment can delay other requests' decode steps.
+Vision supports at most four slots on one GPU and sixteen on `--tp 2`. With
+`--tp 2` the encoder and its VRAM reserve stay on the first GPU. EP and
+multi-stage PP are unsupported in this mode.
 
 ## Memory and cache
 
@@ -361,8 +365,8 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_ZERO_WAIT_SAMPLER`, `XE_DISABLE_ZERO_WAIT_SAMPLER` | Unfiltered `T > 0` (`top_k=0`, `top_p=1`, `min_p=0`, no penalties/grammar/logprobs) zero-wait GPU Coupled Gumbel-Max sampler: default **ON** (`XE_ZERO_WAIT_SAMPLER=1`), reducing logit readback from full FP32 vocab (`V * 4 B`) to a single `64 B` device packet (`XeSamplerOutDev`) per row across first-token, serial decode, and speculative verify/bonus (bit-identical `ndiff = 0` between serial and speculative verification, including Qwen4 `--tp 2` / `--pp` / `--ep`). Set `XE_ZERO_WAIT_SAMPLER=0` or `XE_DISABLE_ZERO_WAIT_SAMPLER=1` to roll back the entire session to the legacy host `Sampler` draw |
 | `XE_L0_IMM_APPEND`, `XE_L0_HOST_VISIBLE_EVENTS` | Level-Zero submission / event diagnostics: `XE_L0_IMM_APPEND=1` (opt-in, default `0`) routes recorded graph replay through `zeCommandListImmediateAppendCommandListsExp` onto the in-order immediate list when supported by the driver (`0` replay-entry host syncs and `0` implicit queue drains); `XE_L0_HOST_VISIBLE_EVENTS=1` (default `0`) forces `ZE_EVENT_POOL_FLAG_HOST_VISIBLE` on internal device-only copy hand-off event pools for debugging |
 | `XE_NO_FAST_QSA_I8` | `1` falls back from cooperative GQA + 16-token double-buffered `qwen4_qsa_sparse_attn_stage1_i8_fast` to `qwen4_qsa_sparse_attn_stage1_i8` (`0 ULP` identical) |
-| `XE_DISABLE_3PLANE_INT8_ATTN` | `1` reverts Qwen4 INT8 KV sparse decode/verify attention only from the 3-plane fixed-point `s8×s8` XMX path (`qwen4_qsa_xq_i8_{q_digits,max,attn,finalize}`, `int64` `P'·V` reduction, `M=1..16` bit-invariant across rows/splits) to the legacy per-row FP32 INT8 sparse path (different accumulation algorithm than legacy FP32; non-INT8 shared-KV verify formats stay unaffected) |
-| `XE_DISABLE_SHARED_KV_VERIFY` | `1` restores all four Qwen4 sparse attention call sites (`launch_qsa`, k8v4 sparse, MTP, multi-slot) across every KV format (`int8` XQ-I8 at `M>=1`, and `bf16` incl. `gqa=12`, `int4`, `manifold_*`, `k8v4` shared-KV verify which activate at `M>=2` while keeping `M=1` serial decode on the proven per-row kernels) to baseline (`XE_NO_QSA_SPARSE_XMX=1` also disables it) |
+| `XE_DISABLE_3PLANE_INT8_ATTN` | Default `1`. `0` opts Qwen4 INT8 KV speculative verify (`M>=2`) into the 3-plane fixed-point `s8×s8` XMX path (`qwen4_qsa_xq_i8_{q_digits,max,attn,finalize}`). That path rounds differently from the per-row FP32 INT8 kernels used by serial, multi-slot and zero-copy decode, so greedy speculative output can then differ from serial. Non-INT8 shared-KV verify formats stay unaffected |
+| `XE_DISABLE_SHARED_KV_VERIFY` | `1` restores all four Qwen4 sparse attention call sites (`launch_qsa`, k8v4 sparse, MTP, multi-slot) across every KV format (opt-in `int8` XQ-I8, and `bf16` incl. `gqa=12`, `int4`, `manifold_*`, `k8v4` shared-KV verify which activate at `M>=2` while keeping `M=1` serial decode on the proven per-row kernels) to baseline (`XE_NO_QSA_SPARSE_XMX=1` also disables it) |
 | `XE_GLM5_MLA_XMX_MIN_M`, `XE_DSV41_XMX_SMALL` | GLM-5.3 `XE_GLM5_MLA_XMX_MIN_M` overrides the minimum row count for absorbed-MLA XMX (default `17` keeps serial `M=1`, MTP verify `M=2..16` and SoloSpec on identical non-XMX arithmetic for greedy `ndiff = 0` `#199`; set `1` to opt into the `+9.6%` sliced/DPAS XMX path across `M=1..16`); DeepSeek-V4.1 `XE_DSV41_XMX_SMALL=1` opts into `S <= 16` XMX linear/indexer kernels (default `0` keeps `S=1..16` 100% `M`-invariant for DSpark greedy parity `#174`) |
 | `XE_SWARM_ROW_ALLOC_DP` | `1` selects the experimental exact finite-DP Qwen4 batched-DFlash row allocator when `--swarm-row-alloc` is absent; unset/`0` keeps the legacy `uniform` planner. Invalid boolean spellings fail closed. Set `XE_SWARM_TRACE=1` with DP mode for one scheduler diagnostic per planned round, including participant count, distinct priority weights, row allocation, and the cumulative active-DP counter |
 | `XE_TOOL_LOOP_GUARD`, `XE_PD_KEY` | Environment defaults for `--tool-loop-guard` (`0\|3..16`) and `--pd-key-env` shared `P4DX v1` authentication secret |
@@ -386,6 +390,8 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_NO_NH_W8A8_PREFILL` | NemotronH / Cascade-3 prompt rows (`M > 16`): `1` restores the BF16-activation DPAS prefill path, bit for bit, for the dense and the routed expert projections; unset/`0` quantizes the rotated activations to INT8 with one scale per 128-block and runs native W8A8 INT8 DPAS. Prompt logits differ slightly between the two; decode and speculative verify arithmetic are the same |
 | `XE_NO_NH_MOE_W4A8` | NemotronH / Cascade-3 XeBit4 routed experts, prompt rows only: `1` keeps the BF16-activation expert tiles while the dense projections stay on INT8; unset/`0` runs W4A8 INT8 DPAS over 128-pair expert tiles |
 | `XE_NH_SSM_CHECKPOINTS` | NemotronH single-slot speculative verify: `1` makes the rows128 verify scan store the exact SSM state after every row, so commit copies the accepted row's checkpoint; default `0` keeps the scan read-only and rescans the accepted prefix in place on commit. Without the rows128 kernel the legacy copy-and-rescan path is used. On the 23-layer Cascade-3 target this reserves 368 MiB for eight FP32 checkpoints; leave it off for minimum memory use |
+| `XE_NO_NH_XMX_ATTN` | NemotronH / Cascade-3 decode and speculative verify: `1` restores the per-row attention kernels (`attn_gqa_bf16_d128`, `attn_gqa_bf16_d128_slots`). Default: the XMX kernel `q4df_cache_attn_xmx_rows_bf16`, which reads the K/V cache of a sequence once for up to 8 rows; the gain grows with the context. Serial, speculative and multi-slot decoding stay token-identical either way; the two modes differ in FP32 rounding |
+| `XE_NH_DFLASH2_CONF` | NemotronH / Cascade-3 with a DFlash2 drafter (`--dflash`): verify the drafts before the first one whose selector probability is below this value, in `[0, 1)`; default `0.5`, `0` verifies all of them. The first draft is always verified. Changes speed only, never the reply |
 | `XE_EXL3_DENSE_I8` | `1` (default): unpack `>= 6 bpw` EXL3 spine to INT8 at load. `0`: keep native (makes `--tp 2` match 1 GPU token for token) |
 | `XE_EXL3_DENSE_STRIP` | `0` restores per-tile dense EXL3 prefill kernels (same-binary A/B) |
 | `XE_NO_EXL3_ROW_I8` | `1` disables pure-`int32` per-row INT8 L2-strip EXL3 prefill (`exl3_dp_gemm_i8_row`) and restores `g128` (`exl3_dp_gemm_i8`) |

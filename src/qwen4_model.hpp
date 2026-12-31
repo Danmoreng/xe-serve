@@ -865,7 +865,7 @@ public:
     ze_kernel_handle_t k_qsa_sparse_s1_i8_fast_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_fast_g12_ = nullptr;
     bool use_fast_qsa_i8_ = true, use_g12_sparse_dec_ = true;
-    bool use_shared_kv_verify_ = true, use_3plane_i8_attn_ = true;
+    bool use_shared_kv_verify_ = true, use_3plane_i8_attn_ = false;
     ze_kernel_handle_t k_qsa_tile8_union_ = nullptr;
     ze_kernel_handle_t k_qsa_xq_i8_q_digits_ = nullptr, k_qsa_xq_i8_max_ = nullptr, k_qsa_xq_i8_attn_ = nullptr, k_qsa_xq_i8_finalize_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;

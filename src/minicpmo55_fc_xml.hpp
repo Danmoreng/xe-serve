@@ -23,6 +23,7 @@ namespace xe2 {
 struct MiniCPMO55ToolParamSchema {
     std::string type = "string"; // "string", "integer", "number", "boolean", "array", "object", "null"
     bool nullable = false;
+    size_t max_length = std::string::npos; // JSON Schema counts Unicode scalar values.
 };
 
 struct MiniCPMO55ToolDefinition {
@@ -30,6 +31,29 @@ struct MiniCPMO55ToolDefinition {
     std::unordered_map<std::string, MiniCPMO55ToolParamSchema> properties;
     std::vector<std::string> required;
 };
+
+// A token boundary can split a UTF-8 sequence. Check only assembled
+// strings before dispatch, including text decoded from XML entities.
+inline bool minicpmo55_xml_text(const std::string& value, size_t max_length) {
+    size_t chars = 0;
+    for (size_t i = 0; i < value.size(); ) {
+        unsigned char c = value[i++];
+        if (++chars > max_length) return false;
+        if (c < 0x80) {
+            if (c < 32 && c != '\t' && c != '\r' && c != '\n') return false;
+            continue;
+        }
+        if (c < 0xc2 || c > 0xf4) return false;
+        size_t rest = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        if (rest > value.size() - i) return false;
+        unsigned char second = value[i];
+        if ((c == 0xe0 && second < 0xa0) || (c == 0xed && second >= 0xa0) ||
+            (c == 0xf0 && second < 0x90) || (c == 0xf4 && second >= 0x90) ||
+            (c == 0xef && second == 0xbf && static_cast<unsigned char>(value[i+1]) >= 0xbe)) return false;
+        while (rest--) if ((value[i++] & 0xc0) != 0x80) return false;
+    }
+    return true;
+}
 
 // Parse OpenBMB minicpm4_xml tool call (fc_protocol.py:939-1011):
 //   <function name="fn"><param name="k">val</param></function>
@@ -258,6 +282,10 @@ inline bool parse_minicpm4_xml_call_impl(
             return false;
         }
         if (t == "string") {
+            if (!minicpmo55_xml_text(s, schema->max_length)) {
+                err = "invalid or oversized string parameter";
+                return false;
+            }
             out_json = json_escape(s);
             return true;
         }
@@ -294,30 +322,30 @@ inline bool parse_minicpm4_xml_call_impl(
                 err = "invalid number literal";
                 return false;
             }
-            char* endp = nullptr;
-            errno = 0;
-            const double dv = std::strtod(s.c_str(), &endp);
-            if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(dv)) {
-                err = "invalid finite number literal '" + s + "'";
+            // The original literal is embedded verbatim in the result. A C
+            // conversion also accepts non-JSON forms and stops at NUL.
+            JsonVal number;
+            if (s.find('\0') != std::string::npos || !JsonParser::try_parse_strict(s, number) ||
+                number.type != JsonVal::Number || !std::isfinite(number.num)) {
+                err = "invalid finite number literal";
                 return false;
             }
             out_json = s;
             return true;
         }
         if (t == "array" || t == "object") {
-            try {
-                const JsonVal parsed = JsonParser::parse(s);
-                if ((t == "array" && parsed.type != JsonVal::Array) ||
-                    (t == "object" && parsed.type != JsonVal::Object)) {
-                    err = "JSON literal did not match expected type '" + t + "'";
-                    return false;
-                }
-                out_json = s;
-                return true;
-            } catch (...) {
+            JsonVal parsed;
+            if (!minicpmo55_xml_text(s, std::string::npos) || !JsonParser::try_parse_wire(s, parsed)) {
                 err = "invalid JSON for " + t + " parameter";
                 return false;
             }
+            if ((t == "array" && parsed.type != JsonVal::Array) ||
+                (t == "object" && parsed.type != JsonVal::Object)) {
+                err = "JSON literal did not match expected type '" + t + "'";
+                return false;
+            }
+            out_json = json_stringify_ordered(parsed);
+            return true;
         }
         err = "unsupported parameter schema type '" + t + "'";
         return false;
@@ -445,7 +473,7 @@ inline bool validate_minicpmo55_show_note_args(const std::string& args_json, std
             return false;
         }
         const std::string& t = v.at("text").as_str();
-        if (t.size() > 2000) return false;
+        if (!minicpmo55_xml_text(t, 2000)) return false;
         out_text = t;
         return true;
     } catch (...) {

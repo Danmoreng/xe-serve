@@ -280,8 +280,8 @@ inline uint q4df_xmx_open_key_mask(
 }
 
 #ifndef QWEN4_DFLASH2_DECODE128_ONLY
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void q4df_block_attn_xmx_bf16(
+__attribute__((always_inline))
+inline void q4df_block_attn_m8_body(
     global const ushort* restrict q,
     global const ushort* restrict k_ctx,
     global const ushort* restrict v_ctx,
@@ -296,11 +296,12 @@ kernel void q4df_block_attn_xmx_bf16(
     const int window,
     const int ring_cap,
     const int causal,
-    const float scale
+    const float scale,
+    const int cyclic,
+    local uint*  k_slm,
+    local uint*  v_slm,
+    local float* x_slm
 ) {
-    local uint  k_slm[2 * Q4DF_XMX_KT] __attribute__((aligned(64))); // 8 KiB
-    local uint  v_slm[2 * Q4DF_XMX_VT] __attribute__((aligned(64))); // 8 KiB
-    local float x_slm[2 * Q4DF_XMX_XT] __attribute__((aligned(64))); // 16 KiB
 
     const int wg0  = (int)get_group_id(0);
     const int s    = (int)get_group_id(1);
@@ -324,7 +325,9 @@ kernel void q4df_block_attn_xmx_bf16(
     const int n_tiles_tot = (n_tot_union + 15) >> 4;
     const int tile0       = (int)(((long)s * n_tiles_tot) / S);
     const int tile1       = (int)(((long)(s + 1) * n_tiles_tot) / S);
-    const int n_tiles     = tile1 - tile0;
+    const int n_tiles     = cyclic ? (n_tiles_tot - s + S - 1) / S : tile1 - tile0;
+    // Tile i of this split: a contiguous range, or every S-th tile from s.
+    #define Q4DF_TILE(I) (cyclic ? s + (I) * S : tile0 + (I))
 
     if (n_tiles <= 0) {
         if (hvalid) {
@@ -398,20 +401,20 @@ kernel void q4df_block_attn_xmx_bf16(
 
     // Prologue: K(tile0), K(tile0+1), V(tile0) into SLM; K(tile0+2) and V(tile0+1) in flight.
     if (sg < 8) {
-        Q4DF_LOAD_K(tile0);
+        Q4DF_LOAD_K(Q4DF_TILE(0));
         Q4DF_STORE_K(0);
-        if (tile0 + 1 < tile1) {
-            Q4DF_LOAD_K(tile0 + 1);
+        if (1 < n_tiles) {
+            Q4DF_LOAD_K(Q4DF_TILE(1));
             Q4DF_STORE_K(1);
         }
-        if (tile0 + 2 < tile1) {
-            Q4DF_LOAD_K(tile0 + 2);
+        if (2 < n_tiles) {
+            Q4DF_LOAD_K(Q4DF_TILE(2));
         }
     } else {
-        Q4DF_LOAD_V(tile0);
+        Q4DF_LOAD_V(Q4DF_TILE(0));
         Q4DF_STORE_V(0);
-        if (tile0 + 1 < tile1) {
-            Q4DF_LOAD_V(tile0 + 1);
+        if (1 < n_tiles) {
+            Q4DF_LOAD_V(Q4DF_TILE(1));
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -429,7 +432,7 @@ kernel void q4df_block_attn_xmx_bf16(
 
     #pragma unroll 1
     for (int i = 0; i < n_tiles; ++i) {
-        const int ti  = tile0 + i;
+        const int ti  = Q4DF_TILE(i);
         const int cur = i & 1;
         float8 sc = (float8)(0.0f);
         if (hvalid) {
@@ -445,11 +448,11 @@ kernel void q4df_block_attn_xmx_bf16(
         barrier(CLK_LOCAL_MEM_FENCE);
 
         if (sg < 8) {
-            if (ti + 2 < tile1) Q4DF_STORE_K(cur);
-            if (ti + 3 < tile1) Q4DF_LOAD_K(ti + 3);
+            if (i + 2 < n_tiles) Q4DF_STORE_K(cur);
+            if (i + 3 < n_tiles) Q4DF_LOAD_K(Q4DF_TILE(i + 3));
         } else {
-            if (ti + 1 < tile1) Q4DF_STORE_V(cur ^ 1);
-            if (ti + 2 < tile1) Q4DF_LOAD_V(ti + 2);
+            if (i + 1 < n_tiles) Q4DF_STORE_V(cur ^ 1);
+            if (i + 2 < n_tiles) Q4DF_LOAD_V(Q4DF_TILE(i + 2));
         }
 
         if (hvalid) {
@@ -489,6 +492,7 @@ kernel void q4df_block_attn_xmx_bf16(
     #undef Q4DF_LOAD_V
     #undef Q4DF_STORE_K
     #undef Q4DF_LOAD_K
+    #undef Q4DF_TILE
 
     if (hvalid) {
         #define Q4DF_STORE_PART(R) if ((R) < B) { \
@@ -505,6 +509,66 @@ kernel void q4df_block_attn_xmx_bf16(
         Q4DF_STORE_PART(4) Q4DF_STORE_PART(5) Q4DF_STORE_PART(6) Q4DF_STORE_PART(7)
         #undef Q4DF_STORE_PART
     }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_block_attn_xmx_bf16(
+    global const ushort* restrict q,
+    global const ushort* restrict k_ctx,
+    global const ushort* restrict v_ctx,
+    global const ushort* restrict k_blk,
+    global const ushort* restrict v_blk,
+    global float*        restrict part_o,
+    global float*        restrict part_ml,
+    global const int*    restrict anchor,  // [2] {anchor_pos, anchor_tok}
+    const int B,
+    const int Hq,
+    const int Hkv,
+    const int window,
+    const int ring_cap,
+    const int causal,
+    const float scale
+) {
+    local uint  k_slm[2 * Q4DF_XMX_KT] __attribute__((aligned(64))); // 8 KiB
+    local uint  v_slm[2 * Q4DF_XMX_VT] __attribute__((aligned(64))); // 8 KiB
+    local float x_slm[2 * Q4DF_XMX_XT] __attribute__((aligned(64))); // 16 KiB
+    q4df_block_attn_m8_body(q, k_ctx, v_ctx, k_blk, v_blk, part_o, part_ml, anchor, B, Hq, Hkv, window, ring_cap, causal, scale,
+                            0, k_slm, v_slm, x_slm);
+}
+
+// 2b'. The same attention for a target's own decode and verify rows, over a linear K/V cache that already holds them.
+//      Work-group dim 2 runs over n groups of B rows: group g reads cache slot[g] and has its rows at pos[g] .. pos[g] + B - 1
+//      (serial and verify: n = 1, B rows; multi-slot decode: n slots, B = 1). A row attends to every position up to its own.
+//      Key tiles are dealt out to the splits in turn (split s takes tiles s, s + S, s + 2S, ...), so which split a key
+//      belongs to depends on its position and S only: a row gives the same bits for every B and n.
+//      Grid: (Hkv * ((G + 7) / 8), S, n), Local: (256, 1, 1). Partials as in 2b, group after group.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_cache_attn_xmx_rows_bf16(
+    global const ushort* restrict q,        // BF16 [n * B, Hq, 128]
+    global const ushort* restrict k_cache,  // BF16 [slots, kv_stride / (Hkv * 128), Hkv, 128]
+    global const ushort* restrict v_cache,
+    global float*        restrict part_o,
+    global float*        restrict part_ml,
+    global const int*    restrict pos,      // [n]
+    global const int*    restrict slot,     // [n]
+    const int  B,
+    const int  Hq,
+    const int  Hkv,
+    const long kv_stride,                   // elements of one slot's K or V cache
+    const float scale
+) {
+    local uint  k_slm[2 * Q4DF_XMX_KT] __attribute__((aligned(64))); // 8 KiB
+    local uint  v_slm[2 * Q4DF_XMX_VT] __attribute__((aligned(64))); // 8 KiB
+    local float x_slm[2 * Q4DF_XMX_XT] __attribute__((aligned(64))); // 16 KiB
+    const int  g    = (int)get_group_id(2);
+    const int  S    = (int)get_num_groups(1);
+    const int  cap  = (int)(kv_stride / ((long)Hkv * 128));
+    const long base = (long)slot[g] * kv_stride;
+    const long own  = base + (long)pos[g] * Hkv * 128;  // the rows' own K/V
+    const long row  = (long)g * B * Hq;
+    q4df_block_attn_m8_body(q + row * 128, k_cache + base, v_cache + base, k_cache + own, v_cache + own,
+                            part_o + row * S * 128, part_ml + row * S * 2, pos + g, B, Hq, Hkv, cap + 1, cap, 1, scale,
+                            1, k_slm, v_slm, x_slm);
 }
 #endif // QWEN4_DFLASH2_DECODE128_ONLY
 
