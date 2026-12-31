@@ -143,6 +143,9 @@ private:
         WorkerPhase phase = WorkerPhase::Stopped;
         WorkerHandle handle;
         int active_requests = 0;
+#if defined(XE_SERVE_REALTIME)
+        int realtime_connections = 0;
+#endif
         int64_t last_used_ms = 0;
         std::string last_error;
         uint64_t catalog_revision = 0;
@@ -167,7 +170,8 @@ private:
                         std::string& error_msg_out,
                         WorkerHandle& handle_out,
                         uint64_t& revision_out);
-    void release_worker(const std::string& canonical_id);
+    enum class RequestKind { Inference, Realtime, Probe };
+    void release_worker(const std::string& canonical_id, RequestKind kind = RequestKind::Inference);
     bool activate_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out);
     bool unload_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out);
     bool stop_conflicting_workers(const ProfileSpec& target,

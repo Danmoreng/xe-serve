@@ -59,6 +59,76 @@ xe-serve serve --profiles profiles.json --host 127.0.0.1 --port 8000 --allow-con
 xe-serve router --profiles profiles.json --response-history-mb 128
 ```
 
+## MiniCPM-o 5.5 realtime conversations
+
+Build with `-DXE_SERVE_REALTIME=ON` on Linux. Follow the
+[direct worker setup](models/minicpmo/minicpmo55.md) to prepare the voice
+and optional caption assets. This example keeps one canonical worker
+resident. The alias shares its device, admission limit and session state.
+Each accepted WebSocket starts a fresh conversation.
+
+```json
+{
+  "version": 1,
+  "default_model": "live",
+  "profiles": [
+    {
+      "id": "minicpm-o5-5-realtime",
+      "model": "/models/minicpm-o-5_5-gptq",
+      "devices": [0],
+      "preload": true,
+      "args": [
+        "--minicpm-realtime", "--base-metadata", "/models/minicpm-o-5_5",
+        "--minicpm-voice", "/models/voice.safetensors",
+        "--minicpm-asr", "/models/transcribe-nano", "--minicpm-vad", "/models/vad.safetensors",
+        "--max-seq", "32768", "--prefill-chunk", "192"
+      ]
+    },
+    { "id": "live", "alias_of": "minicpm-o5-5-realtime" }
+  ]
+}
+```
+
+```sh
+xe-serve router --profiles live.json --kernels kernels --host 127.0.0.1 --port 8000
+curl -fsS 'http://127.0.0.1:8000/v1/realtime/status?model=live'
+node tests/check_minicpmo55_realtime.mjs \
+    'ws://127.0.0.1:8000/v1/realtime?model=live&mode=omni&ref_audio_lang=en' \
+    question.s16le frame.jpg answer.f32
+```
+
+Use the `map.realtime` subprotocol. The router resolves the `model` query
+or catalog default once and forwards only the validated mode and voice
+language. Per-alias text-generation defaults apply only to ordinary HTTP
+requests. The canonical model ID is returned by the worker. Use
+`session.init` to choose realtime options. The ordinary router API key
+applies to both routes. Use a same-origin gateway that supplies it if
+needed, as browser WebSockets cannot set arbitrary request headers. Set
+`--cors-origin` on the router to the exact trusted browser origin for an
+HTTPS gateway. A wildcard does not grant WebSocket access.
+
+Only a ready profile with explicit `--minicpm-realtime` can accept these
+requests. Both routes return 404 for an unknown or non-realtime profile
+and 409 for a cold, draining or stale worker. They never evict a model or
+implicitly start one. Use `preload` or activate a cold profile via the
+controller. Status checks leave the idle timestamp unchanged. The parent
+checks the configured model type, single-device assignment and presence
+of the speech assets before placement. The child validates actual tensors
+and module compatibility at load.
+
+A live call counts as an active request until disconnect. Unload returns
+409, and replacement or eviction waits for the call to drain. The router
+allows room for the worker to return `worker_busy` and WebSocket close
+1013 to a second caller. Further concurrent upgrades receive HTTP 503.
+The router relays frames in both directions with 32 KiB buffers, a 5 s
+worker upgrade deadline, a 10 s write-stall limit and 45 s idle cutoff.
+Abandoning an upgrade cancels the worker handshake. After a half-close
+or failed write, the reverse direction can drain for up to 3 s so a
+terminal frame already in transit can still reach its destination.
+The worker still owns the stricter application timeouts and all media
+processing. There is no migration or replay of a live conversation after
+disconnect. Reconnect and initialize a new session.
+
 ## Placement, Validation & Eviction Rules
 
 - **Pre-eviction validation:** startup, `/v1/router/validate`, `/v1/router/reload`, and every worker load validate profile worker arguments (allowlisted `xe-serve serve` flags) and checkpoint directory existence (`config.json` / `params.json` or `--base-metadata`) **before** draining or evicting any healthy worker.
@@ -82,6 +152,7 @@ xe-serve router --profiles profiles.json --response-history-mb 128
 | `GET /v1/models`, `GET /v1/models/{id}` | Lists all configured profiles and aliases. |
 | `GET /v1/capabilities[?model=<id>]` | Reports router capabilities or configured profile metadata. |
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/tokenize`, `/tokenize`, `/v1/detokenize`, `/detokenize`, `/v1/frame_ingest` | Routes by `model` (resolving `previous_response_id` first on `/v1/responses`), with transparent HTTP/SSE/chunked streaming and client-disconnect propagation. |
+| `GET /v1/realtime/status[?model=<id>]`, `WS /v1/realtime[?model=<id>]` | Optional Linux build. Routes to an already active MiniCPM realtime worker. |
 | `POST /v1/sessions/{id}/branches` | Reserved (`501 Not Implemented`, authenticated when `--api-key` is set). |
 | `GET /v1/router/status` | Opt-in (`--allow-control`, loopback-only): catalog revision, queue depth, stored response counts/bytes, active workers. |
 | `POST /v1/router/validate` | Opt-in: validates candidate catalog JSON and profile configs without applying. |

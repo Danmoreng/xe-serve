@@ -19,9 +19,12 @@ const get = async (path) => {
   assert.equal(r.status,200);
   return r.json();
 };
+const routed=(await get('/health')).mode==='router';
+const statusUrl='/v1/realtime/status'+(routed && url.searchParams.has('model') ?
+  '?model='+encodeURIComponent(url.searchParams.get('model')):'');
 const status = async (wanted) => {
   for (let n=0;n<100;n++) {
-    if ((await get('/v1/realtime/status')).busy === wanted) return;
+    if ((await get(statusUrl)).busy === wanted) return;
     await delay(50);
   }
   throw Error('Unexpected lease state');
@@ -63,7 +66,7 @@ class Channel {
 }
 
 await status(false);
-const {model,realtime}=await get('/v1/realtime/status');
+const {model,realtime}=await get(statusUrl);
 function rejectUpgrade(path,headers,expected) {
   return new Promise((ok,fail)=>{
     const req=request(origin+path,{headers:{
@@ -80,7 +83,7 @@ function rejectUpgrade(path,headers,expected) {
   });
 }
 await rejectUpgrade(url.pathname,{Origin:'https://not-allowed.invalid'},403);
-await rejectUpgrade(url.pathname+'?model=invalid-model',{},400);
+await rejectUpgrade(url.pathname+'?model=invalid-model',{},routed?404:400);
 await rejectUpgrade(url.pathname,{'Sec-WebSocket-Protocol':'invalid'},400);
 const postChat=(stream)=>fetch(origin+'/v1/chat/completions',{
   method:'POST', headers:{'Content-Type':'application/json'},
