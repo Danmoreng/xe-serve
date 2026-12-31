@@ -10,6 +10,7 @@
 #include "host_profile.hpp"
 #include "nemochonk_cpu_cold.hpp"
 #include "nemochonk_exl3.hpp"
+#include "nemochonk_exl3_pack_cache.hpp"
 #include "exl3_repack.hpp"
 #include "nemochonk_tier_io.hpp"
 #include "nemochonk_memory.hpp"
@@ -1258,6 +1259,7 @@ struct NemoChonkModel::Impl {
     L0Runtime* rt = nullptr;
     NemoChonkConfig cfg;
     NemoChonkOptions opt;
+    std::string model_dir;
     int bb = 0, be = 0;
 
     // Kernels
@@ -8704,58 +8706,21 @@ void NemoChonkModel::Impl::x3_load_kernels() {
 
 // All local experts in VRAM, one slab per layer, addressed through slot_map_dev like resident MXFP4 experts.
 // Double-buffered planar staging overlaps CPU packing of batch N+1 with 6 bulk H2D transfers of batch N.
-// Disk cache for repacked EXL3 expert weights. Saves the repacked record to
-// ~/.cache/xe-serve/exl3-packed/{key}_{bits1}_{bits2}.bin so the trellis re-encode
-// runs only once per expert across server restarts.
-// The canonical file layout is the padded host-slot layout (4 KiB-aligned pieces with +8 KiB
-// headroom each), exactly what the tier's zero-copy O_DIRECT / BCS path expects. The resident
-// loader converts to/from its tightly packed slab records through the same geometry.
-struct Exl3PackCacheGeom {
-    size_t off[4] = {0, 0, 0, 0};
-    size_t bytes[4] = {0, 0, 0, 0};
-    size_t slot_bytes = 0;
-};
-
-static inline Exl3PackCacheGeom exl3_pack_cache_geom(size_t w1, size_t w1s, size_t w2, size_t w2s) {
-    auto pad4k = [](size_t n) -> size_t { return (n + 4095ULL) & ~4095ULL; };
-    Exl3PackCacheGeom g;
-    g.bytes[0] = w1; g.bytes[1] = w1s; g.bytes[2] = w2; g.bytes[3] = w2s;
-    const size_t c0 = pad4k(w1 + 8192ULL), c1 = pad4k(w1s + 8192ULL);
-    const size_t c2 = pad4k(w2 + 8192ULL), c3 = pad4k(w2s + 8192ULL);
-    g.off[0] = 0;
-    g.off[1] = g.off[0] + c0;
-    g.off[2] = g.off[1] + c1;
-    g.off[3] = g.off[2] + c2;
-    g.slot_bytes = g.off[3] + c3;
-    return g;
-}
-
-static inline std::string exl3_pack_cache_dir() {
-    std::string dir = xe2::autoprofile::expand_tilde("~/.cache/xe-serve/exl3-packed");
-    if (dir.empty()) dir = ".cache/xe-serve/exl3-packed";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return dir;
-}
-
-static inline std::string exl3_pack_cache_path(const std::string& dir, uint64_t key, int bits1, int bits2) {
-    return dir + "/" + std::to_string(key) + "_" + std::to_string(bits1) + "_" + std::to_string(bits2) + ".bin";
-}
-
-static inline bool exl3_pack_cache_load(const std::string& dir, uint64_t key, int bits1, int bits2,
-                                        uint8_t* slot, size_t slot_bytes) {
-    std::ifstream f(exl3_pack_cache_path(dir, key, bits1, bits2), std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    if (f.tellg() != static_cast<std::streamoff>(slot_bytes)) return false;  // legacy/partial layout -> repack
-    f.seekg(0);
-    f.read(reinterpret_cast<char*>(slot), static_cast<std::streamsize>(slot_bytes));
-    return f.gcount() == static_cast<std::streamsize>(slot_bytes);
-}
-
-static inline void exl3_pack_cache_save(const std::string& dir, uint64_t key, int bits1, int bits2,
-                                        const uint8_t* slot, size_t slot_bytes) {
-    std::ofstream f(exl3_pack_cache_path(dir, key, bits1, bits2), std::ios::binary | std::ios::trunc);
-    f.write(reinterpret_cast<const char*>(slot), static_cast<std::streamsize>(slot_bytes));
+static inline Exl3PackCacheLoc nc_exl3_open_pack_cache(const std::string& model_dir) {
+    const Exl3PackCacheLoc loc = exl3_pack_cache_resolve(model_dir);
+    if (loc.purged_legacy_bytes > 0) {
+        std::printf("[nemochonk] EXL3 pack cache: removed %.2f GiB of legacy flat records from %s\n",
+                    loc.purged_legacy_bytes / 1073741824.0, exl3_pack_cache_legacy_dir().c_str());
+        std::fflush(stdout);
+    }
+    if (loc.persist) {
+        std::printf("[nemochonk] EXL3 pack cache: %s (disk, cap %lld GiB)\n", loc.dir.c_str(),
+                    env_int("XE_NC_EXL3_PACK_CACHE_GB", 64, 0, 4096));
+    } else {
+        std::printf("[nemochonk] EXL3 pack cache: persistence off (no disk directory; tmpfs/ramfs refused)\n");
+    }
+    std::fflush(stdout);
+    return loc;
 }
 
 void NemoChonkModel::Impl::x3_load_experts_resident(SafetensorsStore& st, bool with_mtp) {
@@ -8782,7 +8747,8 @@ void NemoChonkModel::Impl::x3_load_experts_resident(SafetensorsStore& st, bool w
     const int n_thr = std::clamp((int)std::thread::hardware_concurrency(), 1, 16);
     // Keep rollback ability for uniform models; native mixed layers never enter the nearest-row search.
     exl3_prewarm_nearest_rows({3, 4});
-    const std::string pack_cache_dir = exl3_pack_cache_dir();
+    const Exl3PackCacheLoc pack_cache = nc_exl3_open_pack_cache(model_dir);
+    const std::string pack_cache_dir = pack_cache.dir;
     std::atomic<int> packed_count{0};
     const auto stage_layers = nc_exl3_stage_moe_layers(cfg, bb, be, with_mtp);
     const int total_experts = (int)stage_layers.size() * n;
@@ -8973,7 +8939,8 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
         for (auto& x : th) x.join();
         if (err) std::rethrow_exception(err);
     };
-    const std::string pack_cache_dir = exl3_pack_cache_dir();
+    const Exl3PackCacheLoc pack_cache = nc_exl3_open_pack_cache(model_dir);
+    const std::string pack_cache_dir = pack_cache.dir;
     int tot_vram = 0, tot_ram = 0, tot_cold = 0;
     bool all_vram_all = true;
     for (auto& kv : groups) {
@@ -9058,6 +9025,10 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
             tier.host_lru.push_back(key);
             tier.host_map[key] = {hs[(size_t)k], std::prev(tier.host_lru.end())};
         }
+        if (n_cold > 0 && pack_cache_dir.empty()) {
+            throw std::runtime_error(
+                "NemoChonk EXL3: NVMe expert overflow needs a disk pack cache; set XE_NC_EXL3_PACK_CACHE_DIR to a non-tmpfs directory");
+        }
         if (n_cold > 0) {
             // Ensure every cold expert has a canonical padded repacked record on disk before streaming it.
             parallel(n_cold, [&](int k) {
@@ -9100,6 +9071,7 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
 
 void NemoChonkModel::Impl::init(const std::string& model_dir) {
     auto& d = *this;
+    d.model_dir = model_dir;
     L0Runtime& rt = *d.rt;
     const auto& cfg = d.cfg;
     const auto& opt = d.opt;
