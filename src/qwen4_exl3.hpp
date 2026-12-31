@@ -707,11 +707,6 @@ inline void exl3_pack_supertile_slice_block(const uint16_t* raw_u16, int full_K,
     (void)full_K;
 }
 
-inline void exl3_pack_supertile_block(const uint16_t* raw_u16, int K, int N, int bits2,
-                                      int blk_begin, int blk_end, uint32_t* w_pack) {
-    exl3_pack_supertile_slice_block(raw_u16, K, N, bits2, 0, 0, N, blk_begin, blk_end, w_pack);
-}
-
 inline void exl3_pack_supertile_slice_into(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
                                            int k_start, int k_len, int n_start, int n_len,
                                            uint32_t* w_pack, int num_threads = 1) {
@@ -1475,10 +1470,8 @@ struct Exl3PackHeader {
     std::vector<Exl3PackLayerDesc> layers;
 };
 
-inline void exl3_pack_put_u16(uint8_t* dst, uint16_t v) noexcept { std::memcpy(dst, &v, 2); }
 inline void exl3_pack_put_u32(uint8_t* dst, uint32_t v) noexcept { std::memcpy(dst, &v, 4); }
 inline void exl3_pack_put_u64(uint8_t* dst, uint64_t v) noexcept { std::memcpy(dst, &v, 8); }
-inline uint16_t exl3_pack_get_u16(const uint8_t* src) noexcept { uint16_t v; std::memcpy(&v, src, 2); return v; }
 inline uint32_t exl3_pack_get_u32(const uint8_t* src) noexcept { uint32_t v; std::memcpy(&v, src, 4); return v; }
 inline uint64_t exl3_pack_get_u64(const uint8_t* src) noexcept { uint64_t v; std::memcpy(&v, src, 8); return v; }
 

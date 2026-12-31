@@ -409,18 +409,6 @@ inline void xefitq_v4_launch_moe_bucket_actq_gu_tok_g128_s8(
               suh_stride, M, K, top_k, E_total, E_loc, ep_rank, ep_size);
 }
 
-inline void xefitq_v4_launch_moe_bucket_silu_actq_g128_s8(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_gate, const void* d_up,
-    const void* d_perm, const void* d_topk_ids, const void* d_exp_meta, const void* d_suh_all,
-    void* d_a8, void* d_sx, uint32_t suh_stride, int H, int I_local, int P,
-    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
-    if (P <= 0 || I_local <= 0) return;
-    if (!k.k_moe_bucket_silu_actq_g128_s8) throw std::runtime_error("missing xefitq_v4_moe_bucket_silu_actq_g128_s8");
-    l0.launch(k.k_moe_bucket_silu_actq_g128_s8, static_cast<uint32_t>(P), 1u, 1u, 128u, 1u, 1u,
-              d_gate, d_up, d_perm, d_topk_ids, d_exp_meta, d_suh_all, d_a8, d_sx,
-              suh_stride, H, I_local, P, E_total, E_loc, ep_rank, ep_size);
-}
-
 inline void xefitq_v4_launch_moe_pre_m64_g128_pure(
     L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k, bool prefer_t512,
     const void* d_slab, const void* d_exp_meta, const void* d_svh_all,

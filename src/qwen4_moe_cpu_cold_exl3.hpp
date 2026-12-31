@@ -449,49 +449,4 @@ struct Q4Exl3ColdGroup {
     std::array<float, 8> weights{};
 };
 
-inline void q4_cpu_cold_exl3_group_eval_full(
-    Q4Exl3ColdIsa isa,
-    const uint16_t* x_bf16, int H, int I,
-    const uint32_t* W_g, const uint16_t* Suh_g, const uint16_t* Svh_g, int bg,
-    const uint32_t* W_u, const uint16_t* Suh_u, const uint16_t* Svh_u, int bu,
-    const uint32_t* W_d, const uint16_t* Suh_d, const uint16_t* Svh_d, int bd,
-    const int* rows, const float* weights, int n_rows,
-    float* x_rot_g, float* x_rot_u, float* g_out, float* u_out,
-    uint16_t* act_bf16, float* x_rot_d, float* d_out,
-    float* out_f32_accum_or_pair, bool is_pair_out, int pair_stride) {
-    // Process in chunks of up to 8 rows sharing one weight unpack pass.
-    for (int r0 = 0; r0 < n_rows; r0 += 8) {
-        const int nr = std::min(8, n_rows - r0);
-        for (int r = 0; r < nr; ++r) {
-            const uint16_t* xr = x_bf16 + static_cast<size_t>(rows[r0 + r]) * static_cast<size_t>(H);
-            q4_cpu_cold_exl3_prep_xrot(xr, Suh_g, x_rot_g + static_cast<size_t>(r) * static_cast<size_t>(H), H);
-            q4_cpu_cold_exl3_prep_xrot(xr, Suh_u, x_rot_u + static_cast<size_t>(r) * static_cast<size_t>(H), H);
-        }
-        q4_cpu_cold_exl3_gemv_nblks_multi(isa, bg, x_rot_g, nr, W_g, Svh_g, g_out, H, I, 0, I / 128);
-        q4_cpu_cold_exl3_gemv_nblks_multi(isa, bu, x_rot_u, nr, W_u, Svh_u, u_out, H, I, 0, I / 128);
-        for (int r = 0; r < nr; ++r) {
-            float* gr = g_out + static_cast<size_t>(r) * static_cast<size_t>(I);
-            float* ur = u_out + static_cast<size_t>(r) * static_cast<size_t>(I);
-            uint16_t* ar = act_bf16 + static_cast<size_t>(r) * static_cast<size_t>(I);
-            for (int i = 0; i < I; ++i) {
-                const float g = exl3_bf16_to_f32(exl3_f32_to_bf16_rtne(gr[i]));
-                const float u = exl3_bf16_to_f32(exl3_f32_to_bf16_rtne(ur[i]));
-                ar[i] = exl3_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
-            }
-            q4_cpu_cold_exl3_prep_xrot(ar, Suh_d, x_rot_d + static_cast<size_t>(r) * static_cast<size_t>(I), I);
-        }
-        q4_cpu_cold_exl3_gemv_nblks_multi(isa, bd, x_rot_d, nr, W_d, Svh_d, d_out, I, H, 0, H / 128);
-        for (int r = 0; r < nr; ++r) {
-            const float* dr = d_out + static_cast<size_t>(r) * static_cast<size_t>(H);
-            const float w = weights[r0 + r];
-            float* dst = out_f32_accum_or_pair + static_cast<size_t>(r0 + r) * static_cast<size_t>(pair_stride);
-            if (is_pair_out) {
-                for (int c = 0; c < H; ++c) dst[c] = exl3_bf16_to_f32(exl3_f32_to_bf16_rtne(dr[c])) * w;
-            } else {
-                for (int c = 0; c < H; ++c) dst[c] += exl3_bf16_to_f32(exl3_f32_to_bf16_rtne(dr[c])) * w;
-            }
-        }
-    }
-}
-
 } // namespace xe2

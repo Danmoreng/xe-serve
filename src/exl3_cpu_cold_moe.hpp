@@ -473,34 +473,6 @@ inline void exl3_cpu_cold_projection_nblock_multi(
     }
 }
 
-inline void exl3_cpu_cold_projection_nblock(
-    Exl3CpuColdIsa isa,
-    const float* x_rot,
-    const uint32_t* w_pack,
-    const uint16_t* svh,
-    int K, int N, int bits2, int nb,
-    float* y_out) {
-#if defined(XE_EXL3_CPU_COLD_HAS_AVX2_TARGET)
-    if (isa == Exl3CpuColdIsa::Avx2) {
-        switch (bits2) {
-            case 2:  exl3_cpu_cold_projection_nblock_avx2<2>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 3:  exl3_cpu_cold_projection_nblock_avx2<3>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 4:  exl3_cpu_cold_projection_nblock_avx2<4>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 5:  exl3_cpu_cold_projection_nblock_avx2<5>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 6:  exl3_cpu_cold_projection_nblock_avx2<6>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 7:  exl3_cpu_cold_projection_nblock_avx2<7>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 8:  exl3_cpu_cold_projection_nblock_avx2<8>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 10: exl3_cpu_cold_projection_nblock_avx2<10>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 12: exl3_cpu_cold_projection_nblock_avx2<12>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            default: break;
-        }
-    }
-#else
-    (void)isa;
-#endif
-    exl3_cpu_cold_projection_nblock_scalar(x_rot, w_pack, svh, K, N, bits2, nb, y_out);
-}
-
 // =========================================================================
 // Batch Task Descriptor
 // =========================================================================
