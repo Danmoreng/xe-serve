@@ -43,6 +43,28 @@ Consolidated `params.json` + **Tekken v15** (`vocab = 262,144`, untied `FP32` lo
 - **`shortcut_moe_pos1`:** MoE weights live at `layers.<mixer_sublayer>.*` while Dense FFN (`-`) lives at `layers.<ffn_sublayer>.*`.
 - **MTP:** Nano `mtp.shortcut_moe = true` vs Flash `false`; MTP DSA KV is always **BF16** (`mtp.dsa.fp8_kv_cache = false`), unlike main FP8 DSA KV.
 
+### 3.1. Nano EXL3 with per-expert bitrates
+
+The [3.27 bpw KFC checkpoint](https://huggingface.co/spiritbuun/NemoChonk-Nano-95B-A7B-EXL3-KFC-3.27bpw) uses Mistral sublayer names, a BF16 embedding, an EXL3 output head, and independent rates for the two projections of each routed expert. Keep the text shards, `params.json`, tokenizer, MTP and vision files in the original directory. Rebuild both `qwen4_exl3` and `qwen4_exl3_decode128` or install the matching kernel pack.
+
+```bash
+./build/xe-serve serve --model "$MODEL_DIR" --kernels "$KERNEL_DIR" \
+    --device 0 --host 127.0.0.1 --port 8080 \
+    --max-seq 32768 --max-concurrent 1 --moe-host-gb 24 \
+    --mtp-k 2 --vision --vision-residency ram
+```
+
+- The loader checks the `.mul1` markers, derives each bitrate from the tensor geometry, and repacks the original trellis words and F16 scales. A single mixed layer can use 1.5, 2, 2.5, 3, 3.5 and 4 bpw with 768 × 4096 experts. Uniform layers keep their fixed-rate kernels. Both mixed projections share one expert slot, each with its own offset and rate.
+- In this consolidated format, `nemochonk_gdp_reordered=false` describes the plain tensors. The quantized K/V projections are already update-major. Decoding rearranges their output rows into head-major order after the inverse transform. Convolution and beta stay in their original order. Dense layers expand to BF16 by default. Leave `XE_NC_FP8_DENSE` and `XE_NC_HEAD_I8` unset to avoid an extra conversion. To trade dense precision for VRAM, set `XE_NC_FP8_DENSE=1`. This rounds the expanded dense projections to FP8 in memory. The routed EXL3 codes and scales stay unchanged.
+- The model must fit in VRAM plus pinned RAM. Budget for staging and 4 GiB of host headroom. The memory check runs before pinning the expert pool. A smaller KV pool leaves more VRAM for experts. Variable-width records cannot spill into fixed-size disk slots. These kernels require raw FP16 prefill and the small Nano decoder. Overrides that disable either path or force INT8 expert prefill are rejected.
+- The serve log reports the number of variable-rate layers, memory split and disk usage. The standalone CPU checker can reverse every packed expert word and compare all scale bytes, including the MTP layer. It does not need a GPU.
+
+```bash
+c++ -std=c++20 -O3 -pthread -DXE_SAFETENSORS_CPU_ONLY -Isrc -Ithird_party \
+    tests/check_nemochonk_exl3_weights.cpp src/safetensors.cpp -o build/check-nc-exl3
+./build/check-nc-exl3 "$MODEL_DIR" --verify-pack
+```
+
 ## 4. Verified `2× B70` receipts (`T=1.0, P=1.0, min_p=0.005`), scaling (`1× → 8×+`) & dead ends
 
 - **Nano `95B` MXFP4 (`2× B70 --tp 2`, resident `25.5 GiB/GPU`, `--mtp-k 3`, `T=1.0, P=1.0, min_p=0.005`, cold `cached_tokens == 0`):**

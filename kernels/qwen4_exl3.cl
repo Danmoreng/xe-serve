@@ -5829,6 +5829,20 @@ kernel void KNAME( \
     } \
 }
 
+// NemoChonk variable-width expert projections. The low nibble is bits2, the
+// upper bits are the slab offset in K*N/16-byte units. A whole work-group
+// uses one descriptor, including all subgroups participating in its reduction.
+#define EXL3_NC_MIXED_BLOCK(W, H, B, TILE, STEP) do { \
+    switch (nc_bits2) { \
+        case 3: EXL3_BLK_STEP_b3(W, H, B, TILE, STEP); break; \
+        case 4: EXL3_BLK_STEP_b4(W, H, B, TILE, STEP); break; \
+        case 5: EXL3_BLK_STEP_b5(W, H, B, TILE, STEP); break; \
+        case 6: EXL3_BLK_STEP_b6(W, H, B, TILE, STEP); break; \
+        case 7: EXL3_BLK_STEP_b7(W, H, B, TILE, STEP); break; \
+        case 8: EXL3_BLK_STEP_b8(W, H, B, TILE, STEP); break; \
+    } \
+} while (0)
+
 #ifdef EXL3_DECODE128_ONLY
 // Each subgroup half needs four 25-bit windows 12 bits apart.
 // Keep the lowest decoder state at bit zero to avoid a shift per window.
@@ -5845,7 +5859,7 @@ inline void exl3_nc_b6_v4(const uint w0, const uint w1, const uint w2, const int
 #define EXL3_NC_B6_TILE(V0, V1, V2, V3, S0, S1, S2, S3) \
     exl3_tile_f16_raw_from_v4(V0, V1, V2, V3, (S0)-4u, (S1)-4u, (S2)-4u, (S3)-4u)
 
-// EXL3 b6, one projection and at most four input rows per expert. Keep the
+// One projection and at most four input rows per group. Keep the
 // four K partitions (including the order of every partial sum) independent
 // of the physical work-group size. A smaller group can execute two or four
 // of those partitions per subgroup. No second barrier for unpacking routes.
@@ -5857,22 +5871,23 @@ inline float exl3_nc_add8(float s, ushort8 x) {
     return s;
 }
 
-inline __attribute__((always_inline)) void exl3_nc_b6(
+inline __attribute__((always_inline)) void exl3_nc_small(
     global const half* A, global const uint* W, global const half* Svh,
     global ushort* out, global const int* grp, const int gs, const int top_k,
-    const int N, const int K, const int splits, local float part[4][4][8][16]) {
+    const int N, const int K, const int splits, const int mixed, local float part[4][4][8][16]) {
     const int u = (int)get_group_id(2);
     const int e = grp[u];
     const uint mask = (uint)grp[gs + u];
     const uint slots = (uint)grp[2 * gs + u];
-    if (e < 0 || !mask || mask > 15u) return;
+    if (e < 0 || !mask || mask > (mixed ? 65535u : 15u)) return;
+    const uint hi = mixed ? (uint)grp[3 * gs + u] : 0u;
     const int rows = popcount(mask);
     int4 pairs;
     uint rem = mask;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int t = ctz(rem ? rem : mask);
-        pairs[j] = t * top_k + (int)((slots >> (4 * t)) & 15u);
+        pairs[j] = t * top_k + (int)(((t < 8 ? slots : hi) >> (4 * (t & 7))) & 15u);
         rem &= rem - 1;
     }
     const int sg = (int)get_sub_group_id();
@@ -5881,8 +5896,10 @@ inline __attribute__((always_inline)) void exl3_nc_b6(
     const int n0 = (int)get_group_id(0) * 128 + n_sg * 16;
     const int col = n0 + lane;
     const int ch = lane >> 3;
-    const int n_blk = K / 128, height = n_blk * 12;
-    global const uint* We = W + (long)e * height * N;
+    const uint desc = mixed ? (uint)grp[(K == 768 ? 4 : 5) * gs + u] : 0u;
+    const int nc_bits2 = mixed ? (int)(desc & 15u) : 6;
+    const int n_blk = K / 128, height = n_blk * 2 * nc_bits2;
+    global const uint* We = W + (mixed ? (long)(desc >> 4) * (K * N / 64) : (long)e * height * N);
     global const half* a0 = A + (long)pairs[0] * K;
     global const half* a1 = A + (long)pairs[1] * K;
     global const half* a2 = A + (long)pairs[2] * K;
@@ -5895,7 +5912,11 @@ inline __attribute__((always_inline)) void exl3_nc_b6(
             for (int blk = p; blk < n_blk; blk += 4) {
                 const ushort8 xraw = intel_sub_group_block_read_us8((global const ushort*)(a0 + blk * 128));
                 sum = exl3_nc_add8(sum, xraw);
-                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_DEC_M1_STEP);
+                if (mixed) {
+                    EXL3_NC_MIXED_BLOCK(We, height, blk, exl3_tile_f16_raw_from_v4, EXL3_DEC_M1_STEP);
+                } else {
+                    EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_DEC_M1_STEP);
+                }
             }
             const float dot = fma(acc, EXL3_C_MUL1_F32, sub_group_reduce_add(sum) * EXL3_D_MUL1_F32);
             part[p][0][n_sg][lane] = exl3_fwht16_lane(dot, lane);
@@ -5907,7 +5928,11 @@ inline __attribute__((always_inline)) void exl3_nc_b6(
                 const ushort8 x1 = intel_sub_group_block_read_us8((global const ushort*)(a1 + blk * 128));
                 sum.s0 = exl3_nc_add8(sum.s0, x0);
                 sum.s1 = exl3_nc_add8(sum.s1, x1);
-                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_MOE_GRP2_STEP);
+                if (mixed) {
+                    EXL3_NC_MIXED_BLOCK(We, height, blk, exl3_tile_f16_raw_from_v4, EXL3_MOE_GRP2_STEP);
+                } else {
+                    EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_MOE_GRP2_STEP);
+                }
             }
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
@@ -5926,7 +5951,11 @@ inline __attribute__((always_inline)) void exl3_nc_b6(
                 sum.s1 = exl3_nc_add8(sum.s1, x1);
                 sum.s2 = exl3_nc_add8(sum.s2, x2);
                 sum.s3 = exl3_nc_add8(sum.s3, x3);
-                EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_MOE_GRP4_STEP);
+                if (mixed) {
+                    EXL3_NC_MIXED_BLOCK(We, height, blk, exl3_tile_f16_raw_from_v4, EXL3_MOE_GRP4_STEP);
+                } else {
+                    EXL3_B6_M8M4_WITH(exl3_nc_b6_v4, We, height, blk, EXL3_NC_B6_TILE, EXL3_MOE_GRP4_STEP);
+                }
             }
             for (int r = 0; r < rows; ++r) {
                 const float dot = fma(acc4[r], EXL3_C_MUL1_F32, sub_group_reduce_add(sum[r]) * EXL3_D_MUL1_F32);
@@ -5947,20 +5976,24 @@ inline __attribute__((always_inline)) void exl3_nc_b6(
     }
 }
 
-#define EXL3_NC_B6(KNAME, N, K, SPLITS) \
+#define EXL3_NC_SMALL(KNAME, N, K, SPLITS, MIXED) \
 __attribute__((reqd_work_group_size(128 * SPLITS, 1, 1))) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void KNAME(global const half* restrict A, global const uint* restrict W, global const half* restrict Svh, \
                   global ushort* restrict out, global const int* restrict grp, const int gs, const int top_k) { \
     local float part[4][4][8][16]; \
-    exl3_nc_b6(A, W, Svh, out, grp, gs, top_k, N, K, SPLITS, part); \
+    exl3_nc_small(A, W, Svh, out, grp, gs, top_k, N, K, SPLITS, MIXED, part); \
 }
-EXL3_NC_B6(exl3_mul1_moe_dec_b6_nc_up, 4096, 768, 2)
-EXL3_NC_B6(exl3_mul1_moe_dec_b6_nc_down, 768, 4096, 2)
-EXL3_NC_B6(exl3_mul1_moe_dec_b6_nc_down_s1, 768, 4096, 1)
-EXL3_NC_B6(exl3_mul1_moe_dec_b6_nc_down_s4, 768, 4096, 4)
+EXL3_NC_SMALL(exl3_mul1_moe_dec_b6_nc_up, 4096, 768, 2, 0)
+EXL3_NC_SMALL(exl3_mul1_moe_dec_b6_nc_down, 768, 4096, 2, 0)
+EXL3_NC_SMALL(exl3_mul1_moe_dec_b6_nc_down_s1, 768, 4096, 1, 0)
+EXL3_NC_SMALL(exl3_mul1_moe_dec_b6_nc_down_s4, 768, 4096, 4, 0)
+EXL3_NC_SMALL(exl3_mul1_moe_dec_mix_nc_up, 4096, 768, 2, 1)
+EXL3_NC_SMALL(exl3_mul1_moe_dec_mix_nc_down, 768, 4096, 2, 1)
+EXL3_NC_SMALL(exl3_mul1_moe_dec_mix_nc_down_s1, 768, 4096, 1, 1)
+EXL3_NC_SMALL(exl3_mul1_moe_dec_mix_nc_down_s4, 768, 4096, 4, 1)
 #undef EXL3_NC_B6_TILE
-#undef EXL3_NC_B6
+#undef EXL3_NC_SMALL
 #endif
 #undef EXL3_BLK_STEP_b6_M8M4
 #undef EXL3_B6_M8M4_WITH
@@ -7475,7 +7508,34 @@ inline float8 exl3_load_asum8(global const float* A_asum, const int r, const int
     } \
 }
 
-#define EXL3_DEFINE_MOE_PRE_RAW_FAST(KNAME, NHB, TILE_N, PF_W2, FUSED_SILU, ROWS_PER_BLK, BLK_MACRO, TILE_FN) \
+// Keep the width selection outside the K loop. Each variant advances
+// its activation and weight tiles in the same order as the fixed kernels.
+#define EXL3_PRE_FAST_K_LOOP(ROWS, BLK_MACRO, TILE_FN, PF_W2) \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = 0; blk < n_blk; ++blk) { \
+        if (blk + 1 < n_blk) { \
+            const int _ny = (blk + 1) * (ROWS); \
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, _ny)); \
+            if ((PF_W2) && (ROWS) > 8)  intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, _ny + 8)); \
+            if ((PF_W2) && (ROWS) > 16) intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, _ny + 16)); \
+            if (sg < 8 && ((sg & 3) * 32) < len) \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_f16, K * 2, P, K * 2, (int2)((blk + 1) * 128 + (sg >> 2) * 32, start + (sg & 3) * 32)); \
+        } \
+        BLK_MACRO(W_e, total_rows, blk, TILE_FN, EXL3_STEP_SBUF_FAST); \
+    }
+
+#define EXL3_NC_MIX_K_LOOP(ROWS, BLK_MACRO, TILE_FN, PF_W2) \
+    switch (nc_bits2) { \
+        case 3: EXL3_PRE_FAST_K_LOOP(6, EXL3_BLK_STEP_b3, TILE_FN, PF_W2); break; \
+        case 4: EXL3_PRE_FAST_K_LOOP(8, EXL3_BLK_STEP_b4, TILE_FN, PF_W2); break; \
+        case 5: EXL3_PRE_FAST_K_LOOP(10, EXL3_BLK_STEP_b5, TILE_FN, PF_W2); break; \
+        case 6: EXL3_PRE_FAST_K_LOOP(12, EXL3_BLK_STEP_b6, TILE_FN, PF_W2); break; \
+        case 7: EXL3_PRE_FAST_K_LOOP(14, EXL3_BLK_STEP_b7, TILE_FN, PF_W2); break; \
+        case 8: EXL3_PRE_FAST_K_LOOP(16, EXL3_BLK_STEP_b8, TILE_FN, PF_W2); break; \
+    }
+
+#define EXL3_DEFINE_MOE_PRE_RAW_FAST(...) EXL3_DEFINE_MOE_PRE_RAW_FAST_IMPL(__VA_ARGS__, EXL3_PRE_FAST_K_LOOP)
+#define EXL3_DEFINE_MOE_PRE_RAW_FAST_IMPL(KNAME, NHB, TILE_N, PF_W2, FUSED_SILU, ROWS_PER_BLK, BLK_MACRO, TILE_FN, K_LOOP) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void KNAME( \
     global const half*   restrict A_f16, \
@@ -7519,30 +7579,23 @@ kernel void KNAME( \
         return; \
     } \
     const int n_blk      = K >> 7; \
-    const int total_rows = n_blk * (ROWS_PER_BLK); \
-    global const uint* W_e   = W_pack + (long)e * total_rows * N; \
+    const uint desc = (ROWS_PER_BLK) ? 0u : (uint)NTiles[1 + 2 * tile + (K == 768 ? 0 : 1)]; \
+    const int nc_bits2 = (int)(desc & 15u); \
+    const int rows_per_blk = (ROWS_PER_BLK) ? (ROWS_PER_BLK) : 2 * nc_bits2; \
+    const int total_rows = n_blk * rows_per_blk; \
+    const long off = (ROWS_PER_BLK) ? (long)e * total_rows * N : (long)(desc >> 4) * (K * N / 64); \
+    global const uint* W_e = W_pack + off; \
     global const half* Svh_e = Svh    + (long)e * N; \
     intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, 0)); \
-    if ((PF_W2) && (ROWS_PER_BLK) > 8)  intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, 8)); \
-    if ((PF_W2) && (ROWS_PER_BLK) > 16) intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, 16)); \
+    if ((PF_W2) && rows_per_blk > 8)  intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, 8)); \
+    if ((PF_W2) && rows_per_blk > 16) intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, 16)); \
     if (sg < 8 && ((sg & 3) * 32) < len) \
         intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_f16, K * 2, P, K * 2, (int2)((sg >> 2) * 32, start + (sg & 3) * 32)); \
     float8 c0_a = (float8)(0.0f), c1_a = (float8)(0.0f), c2_a = (float8)(0.0f), c3_a = (float8)(0.0f); \
     float8 c4_a = (float8)(0.0f), c5_a = (float8)(0.0f), c6_a = (float8)(0.0f), c7_a = (float8)(0.0f); \
     float8 c8_a = (float8)(0.0f), c9_a = (float8)(0.0f), c10_a = (float8)(0.0f), c11_a = (float8)(0.0f); \
     float8 c12_a = (float8)(0.0f), c13_a = (float8)(0.0f), c14_a = (float8)(0.0f), c15_a = (float8)(0.0f); \
-    __attribute__((opencl_unroll_hint(1))) \
-    for (int blk = 0; blk < n_blk; ++blk) { \
-        if (blk + 1 < n_blk) { \
-            const int _ny = (blk + 1) * (ROWS_PER_BLK); \
-            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, _ny)); \
-            if ((PF_W2) && (ROWS_PER_BLK) > 8)  intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, _ny + 8)); \
-            if ((PF_W2) && (ROWS_PER_BLK) > 16) intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, _ny + 16)); \
-            if (sg < 8 && ((sg & 3) * 32) < len) \
-                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_f16, K * 2, P, K * 2, (int2)((blk + 1) * 128 + (sg >> 2) * 32, start + (sg & 3) * 32)); \
-        } \
-        BLK_MACRO(W_e, total_rows, blk, TILE_FN, EXL3_STEP_SBUF_FAST); \
-    } \
+    K_LOOP(ROWS_PER_BLK, BLK_MACRO, TILE_FN, PF_W2); \
     const float sc = EXL3_INV_SQRT128; \
     const ushort8 svr = intel_sub_group_block_read_us8((global const ushort*)(Svh_e + hb_n0)); \
     float sv0 = (float)as_half(svr.s0) * sc; \
@@ -7601,6 +7654,13 @@ EXL3_DEFINE_MOE_PRE_RAW_FAST(exl3_mul1_moe_pre_raw_t256_silu_b8,  2, 256, 1, 1, 
 EXL3_DEFINE_MOE_PRE_RAW_FAST(exl3_mul1_moe_pre_raw_t256_silu_b10, 2, 256, 1, 1, 20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4)
 EXL3_DEFINE_MOE_PRE_RAW_FAST(exl3_mul1_moe_pre_raw_t256_silu_b12, 2, 256, 1, 1, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw)
 
+// Zero fixed rows selects an additional (w1,w2) descriptor per tile after NTiles[0].
+EXL3_DEFINE_MOE_PRE_RAW_FAST_IMPL(exl3_mul1_moe_pre_raw_t256_nc_mix, 2, 256, 1, 0, 0, unused,
+                                  exl3_tile_f16_raw_from_v4, EXL3_NC_MIX_K_LOOP)
+#undef EXL3_DEFINE_MOE_PRE_RAW_FAST_IMPL
+#undef EXL3_PRE_FAST_K_LOOP
+#undef EXL3_NC_MIX_K_LOOP
+#undef EXL3_NC_MIXED_BLOCK
 #undef EXL3_DEFINE_MOE_PRE_RAW_FAST
 #undef EXL3_FAST_H128_STORE32
 #undef EXL3_STEP_SBUF_FAST

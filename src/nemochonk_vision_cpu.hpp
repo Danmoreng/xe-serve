@@ -28,6 +28,7 @@ namespace xe2 {
 
 struct NcVisionConfig {
     bool exl3 = false;
+    bool consolidated_exl3 = false;
     int hidden_size = 2048;
     int num_hidden_layers = 30;
     int num_attention_heads = 16;
@@ -152,6 +153,8 @@ struct NcVisionConfig {
             c.max_image_size = gi(im, "max_image_size", c.max_image_size);
             c.spatial_merge_size = gi(im, "spatial_merge_size", c.spatial_merge_size);
         }
+        c.consolidated_exl3 = !c.exl3 && NemoChonkConfig::is_consolidated_exl3(p);
+        c.exl3 = c.exl3 || c.consolidated_exl3;
         if (c.exl3 && (c.patch_size != 14 || c.max_image_size != 1540 ||
                        c.hidden_size != 2048 || c.intermediate_size != 6144 || c.num_hidden_layers != 30 ||
                        c.num_attention_heads != 16 || c.text_dim != 3072 || c.rope_theta != 10000.0)) {

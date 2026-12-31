@@ -282,9 +282,10 @@ TARGETS = [
     # 204 = 198 + 6 (exl3_mul1_lmhead_dec_b{5,6,7} + exl3_mul1_lmhead_dec32_b{5,6,7};
     # Honkware 2.12bpw ships head_bits=3 -> bits2=6, below the old b8 minimum).
     # 208 = 204 + 4 (exl3_mul1_{dense_dec,dense_dec_sk,moe_dec_slab,dense_pre_f16}_b2 for 1.0 bpw EXL3).
+    # 209 = 208 + 1 (NemoChonk per-expert EXL3 prefill).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     208, True, None),
+     209, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
     # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
@@ -300,9 +301,10 @@ TARGETS = [
     # 113 = 110 + 3 (exl3_mul1_lmhead_dec_b{5,6,7}; dec32 twins live in the main stem only).
     # 116 = 113 + 3 (exl3_mul1_{dense_dec,dense_dec_sk,moe_dec_slab}_b2 for 1.0 bpw EXL3).
     # 115 = 116 - 1 (exl3_moe_input_had128_gu_tok_i8_k2560 guarded out of decode128).
+    # 119 = 115 + 4 (NemoChonk per-expert EXL3 decode).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     115, False, (
+     119, False, (
          "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",

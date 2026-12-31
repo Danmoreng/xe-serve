@@ -89,12 +89,17 @@ bool add_exl3_vision(SafetensorsStore& st, const NcVisionConfig& c, bool residen
     bool six_bit = true;
     const int D = c.hidden_size, P = c.patch_size, T = c.text_dim;
     auto plain = [&](const std::string& name, const std::string& hf, const std::vector<int64_t>& shape) {
+        if (c.consolidated_exl3) {
+            const auto& t = st.get(name);
+            if (t.dtype != "BF16" || t.shape != shape) nc_exl3_fail("unexpected shape or dtype for " + name);
+            return;
+        }
         if (st.get(hf).shape != shape) nc_exl3_fail("unexpected shape for " + hf);
         nc_exl3_add_plain(st, name, hf, shape);
     };
     plain(kPatchConvKey, kHfPatchConvKey, {D, 3, P, P});
     plain("vision_encoder.ln_pre.weight", "model.vision_tower.ln_pre.weight", {D});
-    const std::string proj = "model.multi_modal_projector.";
+    const std::string proj = c.consolidated_exl3 ? "vision_language_adapter." : "model.multi_modal_projector.";
     plain("pre_mm_projector_norm.weight", proj + "pre_mm_projector_norm.weight", {D});
     plain("patch_merger.merging_layer.weight", proj + "patch_merger.weight", {D, 4 * D});
     nc_exl3_add_linear(st, "vision_language_adapter.w_in", proj + "w_in", T, D);
@@ -105,7 +110,7 @@ bool add_exl3_vision(SafetensorsStore& st, const NcVisionConfig& c, bool residen
         const auto dst = "vision_encoder.transformer.layers." + suffix;
         for (const auto* norm : {"attention_norm.weight", "ffn_norm.weight"}) plain(dst + norm, src + norm, {D});
         for (const auto& p : lay.parts) {
-            const auto hf = src + p.hf;
+            const auto hf = c.consolidated_exl3 ? dst + p.native : src + p.hf;
             nc_exl3_add_linear(st, dst + p.native, hf, p.n, p.k);
             six_bit &= st.get(hf + ".trellis").shape[2] == 8 * kVisionBits2 && exl3_dp_shape_ok(p.n, p.k);
         }
@@ -324,7 +329,7 @@ struct NemoChonkVisionEncoder::Impl {
                 vnni_transpose_bf16_host(scratch.data(), reinterpret_cast<uint16_t*>(dst + p.weight), p.n, p.k);
                 continue;
             }
-            const auto v = nc_exl3_linear(st, src + p.hf, p.k, p.n);
+            const auto v = nc_exl3_linear(st, cfg.consolidated_exl3 ? native + p.native : src + p.hf, p.k, p.n);
             exl3_pack_supertile_into(v.trellis, v.K, v.N, v.bits2, reinterpret_cast<uint32_t*>(dst + p.weight), 4);
             std::memcpy(dst + p.suh, v.suh, sizeof(uint16_t) * p.k);
             std::memcpy(dst + p.svh, v.svh, sizeof(uint16_t) * p.n);

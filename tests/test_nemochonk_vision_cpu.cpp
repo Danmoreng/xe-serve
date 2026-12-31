@@ -537,6 +537,12 @@ int main() {
         std::ofstream(hf / "consolidated.safetensors.index.json")
             << R"({"weight_map":{"vision_encoder.patch_conv.weight":"native.safetensors"}})";
         check(NemoChonkVisionEncoder::has_vision_weights(hf.string()), "native params select consolidated index");
+        auto params = NemoChonkConfig::read_text((hf / "params.json").string());
+        params.insert(1, R"("quantization_config":{"quant_method":"exl3","vision_bits":6},)");
+        std::ofstream(hf / "params.json") << params;
+        const auto mixed = NcVisionConfig::from_dir(hf.string());
+        check(mixed.exl3 && mixed.consolidated_exl3 && mixed.text_dim == 3072, "native EXL3 uses vision_encoder");
+        check(NemoChonkVisionEncoder::has_vision_weights(hf.string()), "native EXL3 uses consolidated index");
     }
 
     // mistral-common _image_to_num_tokens: (w - 1) // 28 + 1, downscale by max(w, h) / 1540 with Python round().

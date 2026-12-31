@@ -8,7 +8,7 @@
 #ifndef XE_SAFETENSORS_CPU_ONLY
 #define XE_SAFETENSORS_CPU_ONLY 1
 #endif
-#include "../src/nemochonk_exl3.hpp"
+#include "../src/nemochonk_exl3_variable.hpp"
 #include "../src/nemochonk_slot_rows.hpp"
 #include "../src/nemochonk_tier_io.hpp"
 #include "../src/xefitq_v4_loader.hpp"
@@ -283,6 +283,108 @@ static void test_mixed_native_layouts_and_tiers() {
     CHECK(mt.buckets.size() == 3);
     CHECK(mt.stage_bytes + mt.host_bytes <= small_host);
     CHECK(mt.buckets[0].ram_experts > mt.buckets[0].host_slots);
+}
+
+static void test_consolidated_gdp_rows() {
+    // Distinct heads, updates and channels, including half of a transform block for V.
+    for (const int width : {64, 128}) {
+        const int heads = 24, updates = 3;
+        const size_t block = (size_t)width * 3;
+        std::vector<uint16_t> src(heads * updates * block), dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) src[i] = (uint16_t)i;
+        nc_exl3_gdp_head_major(dst.data(), src.data(), heads, updates, block);
+        for (size_t i = 0; i < dst.size(); ++i) {
+            const size_t row = i / block;
+            CHECK(dst[i] == ((row % updates) * heads + row / updates) * block + i % block);
+        }
+    }
+}
+
+static void test_per_expert_slots() {
+    using Pool = NcExl3VariablePool;
+    auto layout = [](std::vector<NcExl3Rate> rates, int latent = 768) {
+        return nc_exl3_layout_for_rates(rates, latent, 4096, "test-layer");
+    };
+    CHECK(!layout({{6, 6}, {6, 6}}).variable());
+    CHECK(!layout({{5, 6}, {5, 6}}).variable());
+    CHECK(layout({{3, 3}}).variable());
+    CHECK(layout({{6, 5}, {5, 6}}).variable());
+    CHECK(layout({{8, 3}, {3, 8}}).variable());
+    auto rejects = [&](std::vector<NcExl3Rate> rates, int latent = 768) {
+        try { (void)layout(rates, latent); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    CHECK(rejects({}));
+    CHECK(rejects({{2, 5}, {3, 7}}));
+    CHECK(rejects({{6, 6}, {10, 6}}));
+    CHECK(rejects({{3, 4}, {5, 6}}, 1024));
+    auto c = make_nano_like_config();
+    c.consolidated_exl3 = true;
+    const auto layers = nc_exl3_stage_moe_layers(c, 0, c.num_blocks(), true);
+    CHECK(layers.front().hf_prefix == "mtp_layers.0.");
+    CHECK(layers.at(1).hf_prefix == "layers.5.");
+    std::vector<NcExl3Rate> rates;
+    for (int i = 3; i <= 8; ++i)
+        for (int j = 3; j <= 8; ++j)
+            rates.insert(rates.end(), (size_t)(1 + (i * j) % 17), {i, j});
+    const int n = (int)rates.size();
+    std::reverse(rates.begin(), rates.end());
+    for (const int main : {0, 1, n / 2, n - 1, n}) {
+        NcExl3TierPlan p;
+        p.total_experts = n;
+        p.main_slots = main;
+        p.prob_slots = kNcExl3ProbSlots;
+        p.vram_slots = main + p.prob_slots;
+        p.ram_experts = n - main;
+        p.host_slots = p.ram_experts + kNcExl3SpareHostSlots;
+        Pool pool(rates, p);
+        auto order = pool.source_order(rates);
+        bool short_input = false;
+        try { (void)pool.source_order({rates.front()}); } catch (const std::runtime_error&) { short_input = true; }
+        CHECK(short_input);
+        CHECK(std::set<size_t>(order.begin(), order.end()).size() == rates.size());
+        uint64_t bytes = 0;
+        for (int i = 0; i < n; ++i) {
+            const auto r = rates.at(order[i]);
+            CHECK(r == (i < main ? pool.gpu.at(i).rate : pool.host.at(i - main)));
+            bytes += Pool::payload(r);
+        }
+        uint64_t extra = p.prob_slots * (Pool::payload(Pool::largest) + 2 * Pool::scales);
+        for (size_t i = p.ram_experts; i < pool.host.size(); ++i) extra += Pool::record(pool.host[i]);
+        CHECK(pool.device_bytes() + pool.host_bytes == bytes + n * 2 * Pool::scales + p.ram_experts * Pool::header + extra);
+        for (int proj : {0, 1}) {
+            size_t end = 0;
+            for (int i = 0; i < p.vram_slots; ++i) {
+                const int d = pool.descriptor(i, proj);
+                CHECK((size_t)(d >> 4) == end);
+                end += d & 15;
+            }
+            CHECK(end * Pool::unit == pool.weights[proj]);
+        }
+        // Every pair can be staged without moving its neighbours.
+        std::vector<int> spare;
+        for (int i = p.ram_experts; i < p.host_slots; ++i) spare.push_back(i);
+        for (auto r : rates) {
+            pool.assign(main, r);
+            CHECK((pool.descriptor(main, 0) & 15) == r.up);
+            CHECK((pool.descriptor(main, 1) & 15) == r.down);
+            CHECK(pool.select_spare(r, spare) && pool.host.at(spare.back()) == r);
+        }
+        if (main > 0) {
+            auto bad = pool.gpu.front().rate;
+            bad.up = bad.up == 3 ? 4 : 3;
+            bool caught = false;
+            try { pool.assign(0, bad); } catch (const std::runtime_error&) { caught = true; }
+            CHECK(caught);
+        }
+        bool caught = false;
+        try { pool.assign(main, {2, 6}); } catch (const std::runtime_error&) { caught = true; }
+        CHECK(caught);
+        p.host_slots = p.ram_experts - 1;
+        caught = false;
+        try { (void)Pool(rates, p); } catch (const std::runtime_error&) { caught = true; }
+        CHECK(caught);
+    }
 }
 
 static void test_hot_profile_paths() {
@@ -606,6 +708,8 @@ int main() {
     test_pp_stage_partitioning();
     test_ep_tp_sharding_and_tiers();
     test_mixed_native_layouts_and_tiers();
+    test_consolidated_gdp_rows();
+    test_per_expert_slots();
     test_hot_profile_paths();
     test_slots_config_and_residency_exl3_multigpu();
     test_kroq_geometry_and_tp2_sharding();

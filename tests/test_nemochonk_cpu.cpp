@@ -117,6 +117,25 @@ void test_config_nano_and_flash() {
     assert(!nano.blocks[3].is_gdp && nano.blocks[3].mixer_sublayer == 5 &&
            nano.blocks[3].ffn == xe2::NemoChonkFfnKind::ShortcutMoe && nano.blocks[3].ffn_sublayer == 5);
 
+    // params.json + EXL3 uses native sublayer keys and has no MXFP4 conversion metadata.
+    auto native = nano_json;
+    native.replace(native.find("\"converted\""), native.find_last_of('}') - native.find("\"converted\""),
+                   R"("quantization_config":{"quant_method":"exl3","bits":3.27},"nemochonk_gdp_reordered":false)");
+    const auto mixed = xe2::NemoChonkConfig::from_json_text(native);
+    assert(mixed.exl3_mul1 && mixed.consolidated_exl3 && !mixed.packed_mxfp4_routed_experts);
+    assert(mixed.has_mtp && mixed.num_moe_layers == nano.num_moe_layers);
+    for (auto bad : {R"("quant_method":"exl3","codebook":"unknown")", R"("quant_method":"gptq")"}) {
+        auto wrong = native;
+        wrong.replace(wrong.find("\"quant_method\""), std::string(R"("quant_method":"exl3")").size(), bad);
+        bool failed = false;
+        try { (void)xe2::NemoChonkConfig::from_json_text(wrong); } catch (const std::runtime_error&) { failed = true; }
+        assert(failed);
+    }
+    native.replace(native.rfind("false"), 5, "true");
+    bool reordered = false;
+    try { (void)xe2::NemoChonkConfig::from_json_text(native); } catch (const std::runtime_error&) { reordered = true; }
+    assert(reordered);
+
     const std::string flash_json = R"({
       "dim": 5632, "n_layers": 92, "head_dim": 256, "hidden_dim": 22528,
       "n_heads": 32, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 262144,

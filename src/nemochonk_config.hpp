@@ -173,7 +173,8 @@ struct NemoChonkConfig {
     bool router_bias_on_logits = false; // true = "logit" (Flash), false = "score" (Nano)
     std::string experts_fake_quant;
     bool packed_mxfp4_routed_experts = false;
-    bool exl3_mul1 = false; // EXL3 mul1 checkpoint in the Hugging Face layout (nemochonk_exl3.hpp)
+    bool exl3_mul1 = false;
+    bool consolidated_exl3 = false;  // params.json + native sublayer keys instead of HF block keys
     bool kroq_v1 = false;   // KroQ / XeFITQ v4.1 checkpoint (canonical KRQ1/KRZ1 or legacy XEV4/XEZ4)
 
     // Optional FP8 quantization metadata (present on Nano, absent on Flash)
@@ -209,7 +210,18 @@ struct NemoChonkConfig {
                j.at("residual").type == JsonVal::Object && j.at("residual").has("wide_residual");
     }
 
-    // EXL3 conversions carry the Hugging Face layout (config.json, per-tensor trellis) instead of params.json.
+    static bool is_consolidated_exl3(const JsonVal& j) {
+        if (!j.has("quantization_config") || j.at("quantization_config").type != JsonVal::Object) return false;
+        const auto& q = j.at("quantization_config");
+        if (!q.has("quant_method") || q.at("quant_method").type != JsonVal::String || q.at("quant_method").str != "exl3")
+            return false;
+        // A missing model-wide codebook is fine: each projection must carry a valid .mul1 marker.
+        if (q.has("codebook") && (q.at("codebook").type != JsonVal::String || q.at("codebook").str != "mul1"))
+            throw std::runtime_error("NemoChonk: consolidated EXL3 requires the mul1 codebook");
+        return true;
+    }
+
+    // Transformers EXL3 conversions use config.json and per-block tensor names.
     static bool is_hf_exl3_json(const std::string& json_text) {
         JsonVal j;
         if (!JsonParser::try_parse_strict(json_text, j) || j.type != JsonVal::Object) return false;
@@ -458,6 +470,11 @@ struct NemoChonkConfig {
         else if (bias_space == "score") c.router_bias_on_logits = false;
         else throw std::runtime_error("NemoChonk: unsupported router_bias_space '" + bias_space + "'");
         c.experts_fake_quant = req_str(moe, "experts_fake_quant");
+        if (is_consolidated_exl3(j)) {
+            if (opt_bool(j, "nemochonk_gdp_reordered", false))
+                throw std::runtime_error("NemoChonk: reordered GDP tensors are not supported for consolidated EXL3");
+            c.exl3_mul1 = c.consolidated_exl3 = true;
+        }
 
         if (j.has("converted") && j.at("converted").type == JsonVal::Object) {
             c.packed_mxfp4_routed_experts = opt_bool(j.at("converted"), "PackMxfp4RoutedExperts", false);

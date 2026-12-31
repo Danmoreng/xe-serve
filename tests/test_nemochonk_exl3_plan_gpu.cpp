@@ -201,6 +201,90 @@ int main(int argc, char** argv) {
         for (auto& m : mem) rt.free_device(m.first, m.second);
         mem.clear();
     }
+    // Mixed up/down widths in one dispatch. Use the independent fixed-rate
+    // dense kernels as a four-way reduction oracle, including b3. Each input
+    // uses balanced +/- 1/8 pairs in a rotating K partition. This covers
+    // all blocks without comparing different floating-point reduction trees.
+    // The masks exercise groups of one to four rows in both slot words.
+    {
+        const auto pre = rt.load_module(kd, "qwen4_exl3", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+        const auto pre_mix = rt.get_kernel(pre, "exl3_mul1_moe_pre_raw_t256_nc_mix");
+        constexpr int masks[] = {0x1000, 0x0001, 0x2002, 0x0404, 0x4028, 0x80c0, 0x0b10};
+        constexpr int experts = 6, rows = 16, per_expert = 7, groups = per_expert * experts, pairs = experts * rows;
+        std::mt19937 rng(521);
+        for (int n : {4096, 768}) {
+            const int k = n == 768 ? 4096 : 768;
+            const size_t unit = (size_t)n * k / 64; // u32 per half bit
+            std::vector<uint32_t> w;
+            std::vector<int> tiles, nt(1, experts), grp(6 * groups), perm;
+            std::vector<uint16_t> act(pairs * k), sorted(pairs * k), scales;
+            std::vector<float> sums(pairs);
+            std::vector<int> offset;
+            for (int e = 0; e < experts; ++e) {
+                const int b = n == 4096 ? 3 + e : 8 - e;
+                offset.push_back((int)(w.size() / unit));
+                const int desc = offset.back() * 16 + b;
+                w.resize(w.size() + unit * b);
+                scales.insert(scales.end(), n, (uint16_t)(0x2000 + e * 0x400));
+                tiles.insert(tiles.end(), {e, e * rows, rows});
+                nt.insert(nt.end(), {n == 4096 ? desc : 0, n == 768 ? desc : 0});
+                for (int j = 0; j < per_expert; ++j) {
+                    const int u = per_expert * e + j;
+                    grp[u] = e;
+                    grp[groups + u] = masks[j];
+                    grp[2 * groups + u] = grp[3 * groups + u] = 0x11111111 * e;
+                    grp[(n == 4096 ? 4 : 5) * groups + u] = desc;
+                }
+                for (int t = 0; t < rows; ++t) {
+                    perm.push_back(t * experts + e);
+                    for (int i = 0; i < k; i += 2) {
+                        const uint16_t x = (i / 128) % 4 == t % 4 ? (uint16_t)(0x3000 | (rng() & 0x8000)) : 0;
+                        const int a = (t * experts + e) * k + i, b0 = (e * rows + t) * k + i;
+                        act[a] = sorted[b0] = x;
+                        act[a + 1] = sorted[b0 + 1] = x ^ 0x8000;
+                    }
+                }
+            }
+            for (auto& x : w) x = rng();
+            auto* weights = (uint32_t*)up(w.data(), w.size() * 4);
+            auto* scale = (uint16_t*)up(scales.data(), scales.size() * 2);
+            auto* input = (uint16_t*)up(sorted.data(), sorted.size() * 2);
+            auto act_dev = up(act.data(), act.size() * 2);
+            auto grp_dev = up(grp.data(), grp.size() * 4);
+            const size_t bytes = (size_t)pairs * n * 2;
+            auto* ref = (uint16_t*)dev(bytes);
+            for (int e = 0; e < experts; ++e) {
+                const auto kernel = rt.get_kernel(x3, "exl3_mul1_dense_dec_b" + std::to_string(n == 4096 ? 3 + e : 8 - e));
+                rt.launch(kernel, n / 128, 1, 1, 512, 1, 1, input + e * rows * k, weights + offset[e] * unit,
+                          scale + e * n, ref + e * rows * n, rows, n, k, 1);
+            }
+            const auto dense = down(ref, bytes);
+            std::vector<uint8_t> expected(bytes);
+            for (int i = 0; i < pairs; ++i)
+                std::memcpy(expected.data() + perm[i] * n * 2, dense.data() + i * n * 2, n * 2);
+            std::vector<uint16_t> poison((size_t)pairs * n, 0x7fff);
+            auto out = dev(bytes);
+            for (int split : {1, 2, 4}) {
+                if (n == 4096 && split != 2) continue;
+                const std::string variant = n == 4096 ? "up" : split == 1 ? "down_s1" : split == 4 ? "down_s4" : "down";
+                auto kernel = rt.get_kernel(x3, "exl3_mul1_moe_dec_mix_nc_" + variant);
+                rt.h2d(out, poison.data(), bytes);
+                rt.launch(kernel, n / 128, 1, groups, 128 * split, 1, 1, act_dev, weights, scale, out, grp_dev, groups, experts);
+                check(expected == down(out, bytes), "mixed decode b3..b8 " + variant);
+            }
+            auto tile_dev = up(tiles.data(), tiles.size() * 4);
+            auto count_dev = up(nt.data(), nt.size() * 4);
+            auto sum_dev = up(sums.data(), sums.size() * 4);
+            auto perm_dev = up(perm.data(), perm.size() * 4);
+            void* none = nullptr;
+            rt.h2d(out, poison.data(), bytes);
+            rt.launch(pre_mix, experts * (n / 256), 1, 1, 256, 1, 1, input, sum_dev, weights, scale, perm_dev,
+                      tile_dev, count_dev, none, none, out, none, pairs, n, k, experts, 1);
+            check(expected == down(out, bytes), "mixed prefill b3..b8 N=" + std::to_string(n));
+            for (auto& m : mem) rt.free_device(m.first, m.second);
+            mem.clear();
+        }
+    }
     std::printf("%s test_nemochonk_exl3_plan_gpu\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }

@@ -1,5 +1,7 @@
 # Running mixed-bitrate EXL3 NemoChonk packs (Honkware Uncensored 3.12bpw) on xe-serve
 
+> Historical notes on the original Honkware experiments. Current builds preserve the checkpoint bitrates. See the [current Nano EXL3 loader](models/mistral/nemochonk.md#31-nano-exl3-with-per-expert-bitrates) for per-expert rates, memory limits and verification.
+
 Knowledge base for getting `Honkware/NemoChonk-Nano-95B-A7B-Uncensored-exl3-3.12bpw` (and any
 cross-layer mixed-bitrate EXL3 NemoChonk pack) loaded and served by xe-serve on Intel Arc
 Battlemage (receipt hardware: 1x Arc Pro B65, `bmg_g31`, 31.25 GiB VRAM, 31 GB system RAM,
