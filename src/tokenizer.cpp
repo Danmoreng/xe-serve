@@ -3153,8 +3153,10 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     for (const auto& tc : m.tool_calls) {
                         out += kTcB + tc.name;
                         try {
-                            JsonVal args = JsonParser::parse(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
-                            if (args.type == JsonVal::Object) {
+                            JsonVal args;
+                            if (JsonParser::try_parse_strict(tc.arguments_json.empty() ? "{}" : tc.arguments_json,
+                                                             args, false, JsonParser::Order::All) &&
+                                args.type == JsonVal::Object) {
                                 for (const auto& k : args.key_order) {
                                     const auto& v = args.obj.at(k);
                                     out += kAkB + k + kAkE + kAvB;
