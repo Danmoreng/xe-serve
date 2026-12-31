@@ -2,9 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// EXL3 (mul1) CPU-cold MoE projection kernels supporting ALL Qwen4/Qwen3.8-180B
-// routed bitrates: {2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0} bpw (bits2 in {4,5,6,7,8,10,12}),
-// including fractional b5 (2.5 bpw) and b7 (3.5 bpw).
+// EXL3 (mul1) CPU-cold MoE projection kernels supporting ALL Qwen4/DeepSeek-V4.1
+// routed bitrates: {1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0} bpw (bits2 in {2,3,4,5,6,7,8,10,12}),
+// including 1.0 bpw (b2) and fractional b3/b5/b7 (1.5/2.5/3.5 bpw).
 //
 // Features:
 //   - Reuses canonical bit-window tables from src/exl3_cpu_cold_moe.hpp (single source of truth).
@@ -43,11 +43,11 @@ enum class Q4Exl3ColdIsa : uint8_t {
 };
 
 inline constexpr bool q4_cpu_cold_exl3_bits2_ok(int bits2) noexcept {
-    return exl3_cpu_cold_bits2_supported(bits2); // {4, 5, 6, 7, 8, 10, 12}
+    return exl3_cpu_cold_bits2_supported(bits2); // {2, 3, 4, 5, 6, 7, 8, 10, 12}
 }
 
 // =========================================================================
-// Exact Scalar Multi-Row Reference (bits2 in {4, 5, 6, 7, 8, 10, 12})
+// Exact Scalar Multi-Row Reference (bits2 in {2, 3, 4, 5, 6, 7, 8, 10, 12})
 // =========================================================================
 
 inline void q4_cpu_cold_exl3_nblock_scalar_multi(
@@ -84,7 +84,7 @@ inline void q4_cpu_cold_exl3_nblock_avx2_m8(
     int K, int N, int nb,
     float* __restrict__ y_out_base,
     int y_row_stride) {
-    static_assert(Bits2 == 4 || Bits2 == 5 || Bits2 == 6 || Bits2 == 7 ||
+    static_assert(Bits2 == 2 || Bits2 == 3 || Bits2 == 4 || Bits2 == 5 || Bits2 == 6 || Bits2 == 7 ||
                   Bits2 == 8 || Bits2 == 10 || Bits2 == 12, "unsupported EXL3 bits2");
     constexpr int nwords = 4 * Bits2;
     constexpr int rpb = 2 * Bits2;
@@ -233,7 +233,7 @@ inline void q4_cpu_cold_exl3_nblock_avx512vnni_m8(
     int K, int N, int nb,
     float* __restrict__ y_out_base,
     int y_row_stride) {
-    static_assert(Bits2 == 4 || Bits2 == 5 || Bits2 == 6 || Bits2 == 7 ||
+    static_assert(Bits2 == 2 || Bits2 == 3 || Bits2 == 4 || Bits2 == 5 || Bits2 == 6 || Bits2 == 7 ||
                   Bits2 == 8 || Bits2 == 10 || Bits2 == 12, "unsupported EXL3 bits2");
     constexpr int nwords = 4 * Bits2;
     constexpr int rpb = 2 * Bits2;
@@ -368,7 +368,7 @@ inline void q4_cpu_cold_exl3_nblock_avx512vnni_m8(
 #endif // XE2_Q4_EXL3_CC_HAS_AVX512
 
 // =========================================================================
-// Unified Multi-Row Dispatcher (bits2 in {4, 5, 6, 7, 8, 10, 12}, n_rows >= 1)
+// Unified Multi-Row Dispatcher (bits2 in {2, 3, 4, 5, 6, 7, 8, 10, 12}, n_rows >= 1)
 // =========================================================================
 
 inline void q4_cpu_cold_exl3_nblock_multi(
@@ -384,6 +384,8 @@ inline void q4_cpu_cold_exl3_nblock_multi(
 #if defined(XE2_Q4_EXL3_CC_HAS_AVX512)
     if (isa == Q4Exl3ColdIsa::Avx512Vnni) {
         switch (bits2) {
+            case 2:  q4_cpu_cold_exl3_nblock_avx512vnni_m8<2>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
+            case 3:  q4_cpu_cold_exl3_nblock_avx512vnni_m8<3>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
             case 4:  q4_cpu_cold_exl3_nblock_avx512vnni_m8<4>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
             case 5:  q4_cpu_cold_exl3_nblock_avx512vnni_m8<5>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
             case 6:  q4_cpu_cold_exl3_nblock_avx512vnni_m8<6>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
@@ -398,6 +400,8 @@ inline void q4_cpu_cold_exl3_nblock_multi(
 #if defined(XE2_Q4_EXL3_CC_HAS_AVX2)
     if (isa == Q4Exl3ColdIsa::Avx2 || isa == Q4Exl3ColdIsa::Avx512Vnni) {
         switch (bits2) {
+            case 2:  q4_cpu_cold_exl3_nblock_avx2_m8<2>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
+            case 3:  q4_cpu_cold_exl3_nblock_avx2_m8<3>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
             case 4:  q4_cpu_cold_exl3_nblock_avx2_m8<4>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
             case 5:  q4_cpu_cold_exl3_nblock_avx2_m8<5>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
             case 6:  q4_cpu_cold_exl3_nblock_avx2_m8<6>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base, y_row_stride); return;
