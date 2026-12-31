@@ -22,7 +22,9 @@ inline void run_slot_step_batch(std::vector<Req*>& pending,
                                 Execute&& execute) {
     stepping = engine_busy = true;
     std::vector<Req*> reqs;
-    reqs.swap(pending);
+    reqs.reserve(pending.size());
+    reqs.assign(pending.begin(), pending.end());
+    pending.clear();
     lk.unlock();
     std::exception_ptr error;
     try {
@@ -36,7 +38,9 @@ inline void run_slot_step_batch(std::vector<Req*>& pending,
         r->done = true;
     }
     stepping = engine_busy = false;
+    lk.unlock();
     cv.notify_all();
+    lk.lock();
 }
 
 } // namespace xe2

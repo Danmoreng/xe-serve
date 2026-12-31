@@ -59,34 +59,50 @@ public:
     int restore(int slot, const std::vector<int32_t>& prompt, double* restore_ms = nullptr) override {
         if (!enabled_ || prompt.empty()) return 0;
         const Clock::time_point t0 = Clock::now();
-        if (nvme_promote_) nvme_promote_(prompt);
-        std::lock_guard<std::mutex> lk(mu_);
-        auto best = lru_.end();
-        size_t best_len = 0;
         const size_t limit = prompt.size() - 1;   // the last prompt token is always computed this turn
-        for (auto it = lru_.begin(); it != lru_.end(); ++it) {
-            // A snapshot is a point-in-time state at its full token count, not a truncateable KV
-            // block chain: it is valid only when the complete captured conversation is a strict
-            // prefix of this prompt. Restoring a longer/divergent snapshot would leak future tokens.
-            if (it->tokens.size() != (size_t)it->n_tokens || it->tokens.size() > limit) continue;
-            size_t i = 0;
-            while (i < it->tokens.size() && it->tokens[(size_t)i] == prompt[(size_t)i]) ++i;
-            if (i != it->tokens.size()) continue;
-            if (i > best_len) {
-                best_len = i;
-                best = it;
+
+        auto find_best = [&]() -> std::pair<std::shared_ptr<const Ink2SlotPrefix>, size_t> {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto best = lru_.end();
+            size_t best_len = 0;
+            for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+                // A snapshot is a point-in-time state at its full token count, not a truncateable KV
+                // block chain: it is valid only when the complete captured conversation is a strict
+                // prefix of this prompt. Restoring a longer/divergent snapshot would leak future tokens.
+                if (it->tokens.size() != (size_t)it->n_tokens || it->tokens.size() > limit) continue;
+                size_t i = 0;
+                while (i < it->tokens.size() && it->tokens[(size_t)i] == prompt[(size_t)i]) ++i;
+                if (i != it->tokens.size()) continue;
+                if (i > best_len) {
+                    best_len = i;
+                    best = it;
+                }
             }
+            if (best == lru_.end() || best_len == 0) return {{}, 0};
+            lru_.splice(lru_.begin(), lru_, best);   // most-recently restored entries evict last
+            return {best->snap, best_len};
+        };
+
+        auto [snap, best_len] = find_best();
+        if (!snap && nvme_promote_) {
+            nvme_promote_(prompt);
+            std::tie(snap, best_len) = find_best();
         }
-        if (best == lru_.end() || best_len == 0) return 0;
+        if (!snap || best_len == 0) return 0;
         try {
-            engine_.restore_slot_prefix(slot, *best->snap);
+            engine_.restore_slot_prefix(slot, *snap);
         } catch (...) {
             // A corrupt snapshot must never fail the request: drop it and fall back to a miss.
-            cur_bytes_ -= best->bytes;
-            lru_.erase(best);
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+                if (it->snap == snap) {
+                    cur_bytes_ -= it->bytes;
+                    lru_.erase(it);
+                    break;
+                }
+            }
             return 0;
         }
-        lru_.splice(lru_.begin(), lru_, best);   // most-recently restored entries evict last
         if (restore_ms != nullptr) {
             *restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         }

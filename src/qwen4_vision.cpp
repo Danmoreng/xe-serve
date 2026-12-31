@@ -1114,36 +1114,24 @@ Qwen4VisionEncoder::~Qwen4VisionEncoder() {
 }
 
 bool Qwen4VisionEncoder::init_bcs_events() {
-    if (bcs_ev_pool_ != nullptr) return true;
-    ze_event_pool_desc_t epd{};
-    epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-    epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-    epd.count = 4;
-    if (zeEventPoolCreate(l0_.context_, &epd, 1, &l0_.device_, &bcs_ev_pool_) != ZE_RESULT_SUCCESS) {
-        bcs_ev_pool_ = nullptr;
+    if (bcs_ev_pool_.valid()) return true;
+    try {
+        bcs_ev_pool_ = l0_.create_event_pool(4, L0Runtime::EventScope::DeviceOnly);
+        ev_copy_done_[0] = bcs_ev_pool_.at(0);
+        ev_copy_done_[1] = bcs_ev_pool_.at(1);
+        ev_ccs_done_[0]  = bcs_ev_pool_.at(2);
+        ev_ccs_done_[1]  = bcs_ev_pool_.at(3);
+        return true;
+    } catch (...) {
+        destroy_bcs_events();
         return false;
     }
-    ze_event_desc_t ed{};
-    ed.stype  = ZE_STRUCTURE_TYPE_EVENT_DESC;
-    ed.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
-    ed.wait   = ZE_EVENT_SCOPE_FLAG_DEVICE;
-    ze_event_handle_t* dsts[4] = {&ev_copy_done_[0], &ev_copy_done_[1], &ev_ccs_done_[0], &ev_ccs_done_[1]};
-    for (uint32_t i = 0; i < 4; ++i) {
-        ed.index = i;
-        if (zeEventCreate(bcs_ev_pool_, &ed, dsts[i]) != ZE_RESULT_SUCCESS) {
-            destroy_bcs_events();
-            return false;
-        }
-    }
-    return true;
 }
 
 void Qwen4VisionEncoder::destroy_bcs_events() noexcept {
-    for (int i = 0; i < 2; ++i) {
-        if (ev_copy_done_[i]) { zeEventDestroy(ev_copy_done_[i]); ev_copy_done_[i] = nullptr; }
-        if (ev_ccs_done_[i])  { zeEventDestroy(ev_ccs_done_[i]);  ev_ccs_done_[i]  = nullptr; }
-    }
-    if (bcs_ev_pool_) { zeEventPoolDestroy(bcs_ev_pool_); bcs_ev_pool_ = nullptr; }
+    ev_copy_done_[0] = ev_copy_done_[1] = nullptr;
+    ev_ccs_done_[0]  = ev_ccs_done_[1]  = nullptr;
+    l0_.destroy_event_pool(bcs_ev_pool_);
 }
 
 // MemAvailable in bytes from /proc/meminfo, 0 when the host does not report it.
@@ -1460,14 +1448,14 @@ void Qwen4VisionEncoder::encode_d_qkv_impl(int N, int grid_h, int grid_w, void* 
         }
         const int cur = g & 1;
         const int nxt = cur ^ 1;
+        const L0Runtime::BcsLane bcs_lane = l0_.copy_cl2_ ? L0Runtime::BcsLane::Bcs1 : L0Runtime::BcsLane::Bcs0;
         l0_.ccs_wait(ev_copy_done_[cur]);
-        ze_check(zeCommandListAppendEventReset(l0_.active_cl_, ev_copy_done_[cur]), "EventReset(ccs,vis_copy)");
+        l0_.ccs_reset_event(ev_copy_done_[cur]);
         l0_.barrier(); // Invalidate CCS L1/L2 caches after BCS1 DMA wrote arenas[cur]
         if (g + 1 < total_groups) {
             if (g >= 1) {
                 l0_.bcs2_wait(ev_ccs_done_[nxt]);
-                ze_command_list_handle_t bcl = l0_.copy_cl2_ ? l0_.copy_cl2_ : l0_.copy_cl_;
-                ze_check(zeCommandListAppendEventReset(bcl, ev_ccs_done_[nxt]), "EventReset(bcs,vis_ccs)");
+                l0_.bcs_reset_event(ev_ccs_done_[nxt], bcs_lane);
             }
             size_t noff = 0, nbytes = 0;
             group_span(g + 1, noff, nbytes);
@@ -1485,12 +1473,16 @@ void Qwen4VisionEncoder::encode_d_qkv_impl(int N, int grid_h, int grid_w, void* 
         ensure_transient();
         arenas[0] = d_arena_;
         arenas[1] = d_arena_alt_;
-        bcs_double_buf = (d_arena_alt_ != nullptr && bcs_ev_pool_ != nullptr && l0_.has_copy_engine());
+        bcs_double_buf = (d_arena_alt_ != nullptr && bcs_ev_pool_.valid() && l0_.has_copy_engine());
         if (bcs_double_buf) {
-            l0_.event_host_reset(ev_copy_done_[0]);
-            l0_.event_host_reset(ev_copy_done_[1]);
-            l0_.event_host_reset(ev_ccs_done_[0]);
-            l0_.event_host_reset(ev_ccs_done_[1]);
+            // Reset all 4 DeviceOnly handoff events on the IN_ORDER BCS list strictly before
+            // h2d_bcs2 signals ev_copy_done_[0]; CCS waits on ev_copy_done_[0] before signaling
+            // ev_ccs_done_[*], giving a strict happens-before with zero host-visible event traffic.
+            const L0Runtime::BcsLane bcs_lane = l0_.copy_cl2_ ? L0Runtime::BcsLane::Bcs1 : L0Runtime::BcsLane::Bcs0;
+            l0_.bcs_reset_event(ev_copy_done_[0], bcs_lane);
+            l0_.bcs_reset_event(ev_copy_done_[1], bcs_lane);
+            l0_.bcs_reset_event(ev_ccs_done_[0], bcs_lane);
+            l0_.bcs_reset_event(ev_ccs_done_[1], bcs_lane);
             size_t off0 = 0, bytes0 = 0;
             group_span(0, off0, bytes0);
             l0_.h2d_bcs2(arenas[0], host_weights_ + off0, bytes0, ev_copy_done_[0]);

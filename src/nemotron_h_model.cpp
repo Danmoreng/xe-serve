@@ -1176,13 +1176,13 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
         }
     };
     // One decode step of this slot through the slot kernels (multi-slot engine): one row of step_rows.
-    auto slot_step = [&](int tok, int pos, bool head) {
+    auto slot_step = [&](int tok, int pos, bool head) -> bool {
         alloc_verify();
         h_slot_tok_[0] = tok;
         h_slot_pos_[0] = pos;
         h_slot_ids_[0] = slot;
         const SlotRun run{1, kSplits[split_bucket(pos)]};
-        run_slot_rows(1, &run, 1, head);
+        return run_slot_rows(1, &run, 1, head);
     };
 
     if (M >= 2) {
@@ -1192,7 +1192,8 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
             const int n = std::min(kMaxChunk, M - i0);
             const bool head = compute_lm_head && i0 + n == M;
             const int sslot = chunk_stage_++ % kChunkStaging;
-            if (chunk_idx >= kChunkStaging) l0_.sync();  // the H2D of this ring slot from 4 chunks ago must be done
+            // One sync drains all kChunkStaging ring slots, so only sync when the ring actually wraps.
+            if (chunk_idx >= kChunkStaging && (chunk_idx % kChunkStaging) == 0) l0_.sync();
             int* htok = h_chunk_tok_ + (size_t)sslot * kMaxChunk;
             int* hpos = h_chunk_pos_ + (size_t)sslot * kMaxChunk;
             std::memcpy(htok, tok_ids + i0, (size_t)n * sizeof(int));
@@ -1214,7 +1215,7 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
             } else if (serial) {
                 serial_step(tok_ids[i0], positions[i0], head);
             } else {
-                slot_step(tok_ids[i0], positions[i0], head);
+                (void)slot_step(tok_ids[i0], positions[i0], head);
                 head_is_slot = head;
                 if (head) { row_rank_[0] = 0; last_rows_ = 1; }  // the one slot row: read_topk_logits(1, K) reads it
             }
@@ -1239,11 +1240,13 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
         }
         return;
     }
-    slot_step(tok_ids[0], positions[0], compute_lm_head);
+    const bool synced = slot_step(tok_ids[0], positions[0], compute_lm_head);
     if (compute_lm_head) { row_rank_[0] = 0; last_rows_ = 1; }  // read_topk_logits(1, K) reads this row
     set_pos(slot, positions[0] + 1);
     if (dump_last_logits) l0_.d2h(dump_last_logits, d_vlogits_, (size_t)cfg_.vocab_size * 4);
-    l0_.sync();  // the step's D2H, and its pinned staging before the next call rewrites it
+    if (!synced || dump_last_logits != nullptr) {
+        l0_.sync();  // the step's D2H, and its pinned staging before the next call rewrites it
+    }
     imm_dirty_ = false;
     if (compute_lm_head && out_next_tokens) out_next_tokens[M - 1] = h_slot_out_[0];
 }
@@ -1251,7 +1254,7 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
 // The n rows staged in h_slot_tok_ / h_slot_pos_ / h_slot_ids_ through step_rows. One row with the lm_head replays the
 // recorded step of its attention split bucket (the slot list is an input of the graph); otherwise the rows run on the
 // immediate list. With head, the greedy tokens are in h_slot_out_ once the caller has synced (the graph path syncs).
-void NemotronHEngine::run_slot_rows(int n, const SlotRun* runs, int n_runs, bool head) {
+bool NemotronHEngine::run_slot_rows(int n, const SlotRun* runs, int n_runs, bool head) {
     if (n == 1 && head && use_graph_replay_ && !l0_.ts_mbu_decode(1)) {
         ze_command_list_handle_t& g = slot_graphs_[nh_split_bucket(h_slot_pos_[0])];
         if (g == nullptr) {
@@ -1266,7 +1269,7 @@ void NemotronHEngine::run_slot_rows(int n, const SlotRun* runs, int n_runs, bool
         }
         l0_.execute_recorded(g);
         imm_dirty_ = false;
-        return;
+        return true;
     }
     if (n > 1 && head && use_graph_replay_ && !l0_.ts_enabled_) {
         std::vector<int> key;
@@ -1299,7 +1302,7 @@ void NemotronHEngine::run_slot_rows(int n, const SlotRun* runs, int n_runs, bool
         }
         l0_.execute_recorded(g);
         imm_dirty_ = false;
-        return;
+        return true;
     }
     l0_.h2d(d_tok_, h_slot_tok_, (size_t)n * sizeof(int));
     l0_.h2d(d_pos_, h_slot_pos_, (size_t)n * sizeof(int));
@@ -1314,7 +1317,9 @@ void NemotronHEngine::run_slot_rows(int n, const SlotRun* runs, int n_runs, bool
         imm_dirty_ = false;
         const std::string tag = "nemotron_h slots M=" + std::to_string(n) + " pos0=" + std::to_string(h_slot_pos_[0]);
         l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        return true;
     }
+    return false;
 }
 
 // One decode step of M rows through every layer: the kernel sequence of step_body with an M dimension (the one
@@ -1495,14 +1500,16 @@ void NemotronHEngine::decode_slots(int n, const int* slot_ids, const int* tok_id
         h_slot_pos_[r] = positions[i];
         h_slot_ids_[r] = slot_ids[i];
     }
-    run_slot_rows(n, runs, n_runs, true);
+    const bool synced = run_slot_rows(n, runs, n_runs, true);
     if (out_logits) {  // FP32 logit rows in the caller's order
         for (int i = 0; i < n; ++i) {
             l0_.d2h(out_logits + (size_t)i * cfg_.vocab_size, static_cast<float*>(d_vlogits_) + (size_t)row_rank_[(size_t)i] * cfg_.vocab_size,
                     (size_t)cfg_.vocab_size * 4);
         }
     }
-    l0_.sync();  // the tokens (and the staged inputs of the immediate path) are complete
+    if (!synced || out_logits != nullptr) {
+        l0_.sync();  // the tokens (and the staged inputs of the immediate path) are complete
+    }
     imm_dirty_ = false;
     for (int i = 0; i < n; ++i) {
         out_next_tokens[i] = h_slot_out_[row_rank_[(size_t)i]];

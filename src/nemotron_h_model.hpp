@@ -381,7 +381,7 @@ private:
     // The n rows staged in h_slot_tok_ / h_slot_pos_ / h_slot_ids_ through step_rows: one row with the lm_head replays
     // the recorded step of its split bucket (slot_graphs_), otherwise the immediate list. With head, the greedy tokens
     // are in h_slot_out_ after a sync (the graph path syncs itself).
-    void run_slot_rows(int n, const SlotRun* runs, int n_runs, bool head);
+    bool run_slot_rows(int n, const SlotRun* runs, int n_runs, bool head);
     void i8(const I8Linear& lin, void* x, void* y);
     bool use_w8a8_pre(const I8Linear& lin, int M) const;
     void i8_rows(const I8Linear& lin, void* x, void* y, int M);

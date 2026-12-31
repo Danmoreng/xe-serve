@@ -193,19 +193,19 @@ public:
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         const std::string scope = repo_index_scope_key(key.canonical_path, key.window);
         std::unique_lock<std::shared_mutex> lk(mu_);
-        for (;;) {
+        auto done_or_ready = [&]() -> bool {
             auto it = entries_.find(scope);
-            if (it == entries_.end() || !(it->second->key == key)) return nullptr;
-            if (it->second->state == RepoIndexEntryState::Ready) {
-                touch_locked(scope, it->second);
-                return it->second->index;
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return nullptr;
-            const auto slice = std::min(std::chrono::milliseconds(20),
-                                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now));
-            cv_done_.wait_for(lk, slice);
+            return it == entries_.end() || !(it->second->key == key) ||
+                   it->second->state == RepoIndexEntryState::Ready;
+        };
+        (void)cv_done_.wait_until(lk, deadline, done_or_ready);
+        auto it = entries_.find(scope);
+        if (it == entries_.end() || !(it->second->key == key) ||
+            it->second->state != RepoIndexEntryState::Ready) {
+            return nullptr;
         }
+        touch_locked(scope, it->second);
+        return it->second->index;
     }
 
     void invalidate(const RepoIndexKey& key) {

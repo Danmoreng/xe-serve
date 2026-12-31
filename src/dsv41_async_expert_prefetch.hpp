@@ -696,9 +696,11 @@ public:
         if (eit == L->id_to_index.end()) return {};
         const uint32_t ei = eit->second;
         if (!L->cancelled && !L->failed && !cancelled_ && !claim_locked(*L, ei)) return {};
-        const auto t0 = std::chrono::steady_clock::now();
-        cv_.wait(lk, [&] { return L->state[ei] != ExpertState::Reading || L->failed || L->cancelled || cancelled_; });
-        stats_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (L->state[ei] == ExpertState::Reading && !L->failed && !L->cancelled && !cancelled_) {
+            const auto t0 = std::chrono::steady_clock::now();
+            cv_.wait(lk, [&] { return L->state[ei] != ExpertState::Reading || L->failed || L->cancelled || cancelled_; });
+            stats_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
         if (cancelled_ || L->cancelled) throw std::runtime_error("Dsv41AsyncExpertPrefetcher: cancelled");
         if (L->failed)
             throw std::runtime_error(L->error.empty() ? "Dsv41AsyncExpertPrefetcher: I/O failed" : L->error);
@@ -728,7 +730,6 @@ public:
         if (us.live > 0) --us.live;
         if (us.live == 0 && us.tasks_left == 0) free_unit_locked(*L, L->plan.experts[ei].unit);
         admit_locked();
-        cv_.notify_all();
     }
 
     // Cancels a predicted expert that layer l+1's router did not need: releases its staging credits without ever
@@ -746,7 +747,6 @@ public:
         ++stats_.experts_discarded;
         if (us.live == 0 && us.tasks_left == 0) free_unit_locked(*L, L->plan.experts[ei].unit);
         admit_locked();
-        cv_.notify_all();
         return true;
     }
 
@@ -972,6 +972,7 @@ private:
             --L.inflight;
             --inflight_;
             stats_.io_ms += ms;
+            bool unit_ready = false;
             if (!err.empty()) {
                 if (!L.failed) {
                     L.failed = true;
@@ -984,6 +985,7 @@ private:
                         if (L.state[ei] != ExpertState::Reading) continue;
                         L.state[ei] = ExpertState::Ready;
                         ++stats_.experts_ready;
+                        unit_ready = true;
                     }
                     if (us.live == 0) {
                         free_unit_locked(L, q.unit);
@@ -991,7 +993,13 @@ private:
                     }
                 }
             }
-            cv_.notify_all();
+            const bool should_notify =
+                unit_ready || !err.empty() || L.failed || L.cancelled || cancelled_ || L.inflight == 0 || inflight_ == 0;
+            if (should_notify) {
+                lk.unlock();
+                cv_.notify_all();
+                lk.lock();
+            }
         }
     }
 
@@ -1008,32 +1016,38 @@ private:
     };
 
     void finish_uring_item(UringItem& it, bool ok, const std::string& err_msg) {
-        std::lock_guard<std::mutex> g(m_);
-        LayerState& L = *it.layer;
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - it.t0).count();
-        stats_.io_ms += ms;
-        if (L.inflight > 0) --L.inflight;
-        if (inflight_ > 0) --inflight_;
-        if (!ok && !err_msg.empty()) {
-            if (!L.failed) {
-                L.failed = true;
-                L.error = err_msg;
-            }
-        } else if (ok && !L.cancelled && !L.failed) {
-            UnitState& us = L.units[it.unit];
-            if (us.tasks_left > 0 && --us.tasks_left == 0) {
-                for (uint32_t ei : L.plan.units[it.unit].experts) {
-                    if (L.state[ei] != ExpertState::Reading) continue;
-                    L.state[ei] = ExpertState::Ready;
-                    ++stats_.experts_ready;
+        bool should_notify = false;
+        {
+            std::lock_guard<std::mutex> g(m_);
+            LayerState& L = *it.layer;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - it.t0).count();
+            stats_.io_ms += ms;
+            if (L.inflight > 0) --L.inflight;
+            if (inflight_ > 0) --inflight_;
+            bool unit_ready = false;
+            if (!ok && !err_msg.empty()) {
+                if (!L.failed) {
+                    L.failed = true;
+                    L.error = err_msg;
                 }
-                if (us.live == 0) {
-                    free_unit_locked(L, it.unit);
-                    admit_locked();
+            } else if (ok && !L.cancelled && !L.failed) {
+                UnitState& us = L.units[it.unit];
+                if (us.tasks_left > 0 && --us.tasks_left == 0) {
+                    for (uint32_t ei : L.plan.units[it.unit].experts) {
+                        if (L.state[ei] != ExpertState::Reading) continue;
+                        L.state[ei] = ExpertState::Ready;
+                        ++stats_.experts_ready;
+                        unit_ready = true;
+                    }
+                    if (us.live == 0) {
+                        free_unit_locked(L, it.unit);
+                        admit_locked();
+                    }
                 }
             }
+            should_notify = unit_ready || !ok || L.failed || L.cancelled || cancelled_ || L.inflight == 0 || inflight_ == 0;
         }
-        cv_.notify_all();
+        if (should_notify) cv_.notify_all();
     }
 
     void uring_loop() {

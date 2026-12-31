@@ -31,7 +31,7 @@ public:
     using DsLineageCache = LineagePrefixCache<typename Pipeline::PrefixSnap>;
 
     Dsv41SlotPool(Pipeline& pipe, int slots, bool cache_on, uint64_t cache_bytes_per_slot,
-                  std::chrono::milliseconds coalesce = std::chrono::milliseconds(10))
+                  std::chrono::microseconds coalesce = std::chrono::microseconds(250))
         : pipe_(pipe), max_slots_(slots), coalesce_(coalesce) {
         if (slots < 1 || slots > kDsMaxSlots) {
             throw std::runtime_error("Fail-closed: Dsv41SlotPool slots out of range");
@@ -138,6 +138,7 @@ public:
                     p_.cv_.wait_until(lk, latest);
                 } else {
                     p_.run_step_locked(lk);
+                    break;
                 }
             }
             if (rq.error) std::rethrow_exception(rq.error);
@@ -160,8 +161,10 @@ public:
         struct Unlock {
             Dsv41SlotPool* p;
             ~Unlock() {
-                std::lock_guard<std::mutex> g(p->mu_);
-                p->engine_busy_ = false;
+                {
+                    std::lock_guard<std::mutex> g(p->mu_);
+                    p->engine_busy_ = false;
+                }
                 p->cv_.notify_all();
             }
         } un{this};
@@ -201,16 +204,16 @@ private:
                 steps_.push_back({r->slot, r->token, r->pos});
                 need_logits |= r->want_logits;
             }
-            std::vector<float> batch_logits;
-            const auto out_toks = pipe_.forward_slots(steps_, need_logits ? &batch_logits : nullptr);
+            if (need_logits) batch_logits_.clear();
+            const auto out_toks = pipe_.forward_slots(steps_, need_logits ? &batch_logits_ : nullptr);
             const int vocab = pipe_.config().vocab;
-            if (out_toks.size() != take || (need_logits && (vocab <= 0 || batch_logits.size() != take * (size_t)vocab)))
+            if (out_toks.size() != take || (need_logits && (vocab <= 0 || batch_logits_.size() != take * (size_t)vocab)))
                 throw std::logic_error("deepseek_v41: forward_slots returned wrong output shape");
             for (size_t i = 0; i < take; ++i) {
                 auto* r = reqs[i];
                 r->out_tok = out_toks[i];
                 if (r->want_logits && r->logits_out) {
-                    const float* src = batch_logits.data() + i * (size_t)vocab;
+                    const float* src = batch_logits_.data() + i * (size_t)vocab;
                     r->logits_out->assign(src, src + vocab);
                 }
             }
@@ -223,6 +226,7 @@ private:
             reqs[i]->done = true;
         }
         stepping_ = engine_busy_ = false;
+        lk.unlock();
         cv_.notify_all();
     }
     bool free_slot_locked() const {
@@ -244,7 +248,7 @@ private:
     }
     Pipeline& pipe_;
     int max_slots_ = 1;
-    const std::chrono::milliseconds coalesce_;
+    const std::chrono::microseconds coalesce_;
     std::vector<std::unique_ptr<Slot>> slots_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -253,5 +257,6 @@ private:
     bool engine_busy_ = false, stepping_ = false;
     std::vector<StepReq*> pending_;
     std::vector<DsSlotStep> steps_;
+    std::vector<float> batch_logits_;
 };
 } // namespace xe2

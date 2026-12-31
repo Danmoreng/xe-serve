@@ -195,101 +195,120 @@ inline void dsv41_read_task(const Dsv41ReadTask& task) {
 // Persistent worker pool for parallel_for batches. One batch at a time; the first exception is rethrown to the caller
 // after in-flight tasks finish. `cancel` (optional) stops dispatching further indices.
 class Dsv41WorkerPool {
+    struct BatchSlot {
+        const std::function<void(size_t)>* fn = nullptr;
+        size_t n = 0;
+        const std::atomic<bool>* cancel = nullptr;
+        std::atomic<size_t> next{0}, remaining{0};
+        std::atomic<bool> abort{false}, done_waiter{false};
+        std::atomic<int> refs{0};
+        std::mutex done_mu, err_mu;
+        std::condition_variable done_cv;
+        std::exception_ptr err;
+    };
 public:
     explicit Dsv41WorkerPool(int threads) {
         const int n = std::max(1, threads);
+        slots_.reserve((size_t)n + 1);
+        for (int i = 0; i <= n; ++i) slots_.push_back(std::make_unique<BatchSlot>());
         workers_.reserve((size_t)n);
         for (int i = 0; i < n; ++i) workers_.emplace_back([this] { worker_loop(); });
     }
     ~Dsv41WorkerPool() {
-        {
-            std::lock_guard<std::mutex> g(m_);
-            stop_ = true;
-        }
+        { std::lock_guard<std::mutex> g(m_); stop_ = true; cur_ = nullptr; }
         cv_.notify_all();
-        for (auto& t : workers_)
-            if (t.joinable()) t.join();
+        for (auto& t : workers_) if (t.joinable()) t.join();
     }
     Dsv41WorkerPool(const Dsv41WorkerPool&) = delete;
     Dsv41WorkerPool& operator=(const Dsv41WorkerPool&) = delete;
-
     int threads() const noexcept { return (int)workers_.size(); }
 
     void parallel_for(size_t n, const std::function<void(size_t)>& fn, const std::atomic<bool>* cancel = nullptr) {
         if (n == 0) return;
         if (n == 1 || workers_.empty()) {
-            for (size_t i = 0; i < n; ++i) {
-                if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) break;
-                fn(i);
-            }
+            for (size_t i = 0; i < n; ++i) { if (cancel && cancel->load(std::memory_order_relaxed)) break; fn(i); }
             return;
         }
+        BatchSlot* slot = nullptr;
+        while (!slot) {
+            for (size_t k = 0; k < slots_.size(); ++k) {
+                BatchSlot* cand = slots_[(slot_cursor_ + k) % slots_.size()].get();
+                if (cand->refs.load(std::memory_order_acquire) == 0) {
+                    slot_cursor_ = (slot_cursor_ + k + 1) % slots_.size(); slot = cand; break;
+                }
+            }
+            if (!slot) std::this_thread::yield();
+        }
+        slot->fn = &fn; slot->n = n; slot->cancel = cancel; slot->err = nullptr;
+        slot->abort.store(false, std::memory_order_relaxed); slot->next.store(0, std::memory_order_relaxed);
+        slot->remaining.store(n, std::memory_order_relaxed); slot->done_waiter.store(false, std::memory_order_relaxed);
+        slot->refs.store(1, std::memory_order_release);
         {
             std::lock_guard<std::mutex> g(m_);
-            if (busy_) throw std::logic_error("Dsv41WorkerPool: concurrent parallel_for");
-            fn_ = &fn;
-            n_ = n;
-            next_ = 0;
-            active_ = 0;
-            busy_ = true;
-            abort_ = false;
-            cancel_ = cancel;
-            err_ = nullptr;
+            if (busy_) { slot->refs.store(0, std::memory_order_release); throw std::logic_error("Dsv41WorkerPool: concurrent parallel_for"); }
+            cur_ = slot; busy_ = true; ++gen_;
         }
-        cv_.notify_all();
-        std::unique_lock<std::mutex> lk(m_);
-        done_cv_.wait(lk, [this] { return active_ == 0 && (next_ >= n_ || abort_); });
-        busy_ = false;
-        fn_ = nullptr;
-        cancel_ = nullptr;
-        std::exception_ptr err = err_;
-        err_ = nullptr;
-        lk.unlock();
+        if (n < workers_.size()) { for (size_t w = 0; w < n; ++w) cv_.notify_one(); } else { cv_.notify_all(); }
+        bool done_fast = false;
+        for (int s = 0; s < 256; ++s) {
+            if (slot->remaining.load(std::memory_order_acquire) == 0) { done_fast = true; break; }
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
+        if (!done_fast) {
+            std::unique_lock<std::mutex> dlk(slot->done_mu);
+            slot->done_waiter.store(true, std::memory_order_seq_cst);
+            slot->done_cv.wait(dlk, [slot] { return slot->remaining.load(std::memory_order_seq_cst) == 0; });
+            slot->done_waiter.store(false, std::memory_order_relaxed);
+        }
+        std::exception_ptr err;
+        { std::lock_guard<std::mutex> g(m_); if (cur_ == slot) cur_ = nullptr; busy_ = false; }
+        { std::lock_guard<std::mutex> eg(slot->err_mu); err = std::move(slot->err); }
+        slot->refs.fetch_sub(1, std::memory_order_acq_rel);
         if (err) std::rethrow_exception(err);
     }
 
 private:
     void worker_loop() {
-        std::unique_lock<std::mutex> lk(m_);
+        uint64_t seen_gen = 0;
         for (;;) {
-            cv_.wait(lk, [this] { return stop_ || (busy_ && !abort_ && next_ < n_); });
-            if (stop_) return;
-            if (!busy_ || abort_ || next_ >= n_) continue;
-            if (cancel_ != nullptr && cancel_->load(std::memory_order_relaxed)) {
-                abort_ = true;
-                next_ = n_;
-                if (active_ == 0) done_cv_.notify_all();
-                continue;
+            BatchSlot* slot = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [this, seen_gen] { return stop_ || (cur_ != nullptr && gen_ != seen_gen); });
+                if (stop_) return;
+                seen_gen = gen_; slot = cur_; slot->refs.fetch_add(1, std::memory_order_relaxed);
             }
-            const size_t i = next_++;
-            ++active_;
-            const std::function<void(size_t)>* fn = fn_;
-            lk.unlock();
-            std::exception_ptr local_err;
-            try {
-                (*fn)(i);
-            } catch (...) {
-                local_err = std::current_exception();
+            for (;;) {
+                const size_t i = slot->next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= slot->n) break;
+                const bool stop_now = slot->abort.load(std::memory_order_acquire) ||
+                                      (slot->cancel && slot->cancel->load(std::memory_order_relaxed));
+                if (!stop_now) {
+                    try { (*slot->fn)(i); } catch (...) {
+                        { std::lock_guard<std::mutex> eg(slot->err_mu); if (!slot->err) slot->err = std::current_exception(); }
+                        slot->abort.store(true, std::memory_order_release);
+                    }
+                } else { slot->abort.store(true, std::memory_order_release); }
+                if (slot->remaining.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                    slot->done_waiter.load(std::memory_order_seq_cst)) {
+                    { std::lock_guard<std::mutex> dg(slot->done_mu); }
+                    slot->done_cv.notify_one();
+                }
             }
-            lk.lock();
-            if (local_err && !err_) {
-                err_ = local_err;
-                abort_ = true;
-                next_ = n_;
-            }
-            --active_;
-            if (active_ == 0 && (next_ >= n_ || abort_)) done_cv_.notify_all();
+            slot->refs.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
 
+    std::vector<std::unique_ptr<BatchSlot>> slots_;
+    size_t slot_cursor_ = 0;
     std::vector<std::thread> workers_;
     std::mutex m_;
-    std::condition_variable cv_, done_cv_;
-    const std::function<void(size_t)>* fn_ = nullptr;
-    size_t n_ = 0, next_ = 0, active_ = 0;
-    bool busy_ = false, stop_ = false, abort_ = false;
-    const std::atomic<bool>* cancel_ = nullptr;
-    std::exception_ptr err_;
+    std::condition_variable cv_;
+    BatchSlot* cur_ = nullptr;
+    uint64_t gen_ = 0;
+    bool busy_ = false, stop_ = false;
 };
 
 #ifdef DSV41_HAVE_LINUX_IO_URING
@@ -436,6 +455,7 @@ public:
                 if (res < 0) {
                     const int e = -res;
                     if ((e == EINVAL || e == EFAULT) && t.fd_buf >= 0) {
+                        if (t.direct) direct_broken_ = true;
                         try {
                             Dsv41ReadTask fb = t;
                             fb.fd = t.fd_buf;
@@ -529,10 +549,15 @@ public:
         size_t next = 0, done = 0, outstanding = 0;
         size_t peak_outstanding = 0;
         bool any_done = false, any_submitted = false;
-        auto submit_batch = [&](unsigned m, unsigned& accepted) -> int {
+        auto submit_batch = [&](unsigned m, unsigned& accepted, bool want_wait) -> int {
             accepted = 0;
             while (accepted < m) {
-                const long ret = ::syscall(__NR_io_uring_enter, fd_, (unsigned)(m - accepted), 0, 0, nullptr, 0);
+                const unsigned rem = m - accepted;
+                const bool do_wait = want_wait &&
+                    (__atomic_load_n(cq_head_, __ATOMIC_RELAXED) == __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE));
+                const unsigned min_c = do_wait ? 1u : 0u;
+                const unsigned flags = do_wait ? IORING_ENTER_GETEVENTS : 0u;
+                const long ret = ::syscall(__NR_io_uring_enter, fd_, rem, min_c, flags, nullptr, 0);
                 if (ret < 0) {
                     if (errno == EINTR) continue;
                     if (!any_submitted && !any_done && accepted == 0 &&
@@ -565,21 +590,23 @@ public:
                     for (unsigned i = 0; i < m; ++i) {
                         const size_t ti = next + i;
                         const Dsv41ReadTask& t = tasks[ti];
+                        const bool use_buf = direct_broken_ && t.direct && t.fd_buf >= 0;
                         const unsigned idx = tail + i;
                         const unsigned slot = idx & *sq_mask_;
                         struct io_uring_sqe* sqe = &reinterpret_cast<struct io_uring_sqe*>(sqes_)[slot];
                         std::memset(sqe, 0, sizeof(*sqe));
                         sqe->opcode = IORING_OP_READ;
-                        sqe->fd = t.fd;
+                        sqe->fd = use_buf ? t.fd_buf : t.fd;
                         sqe->off = t.off;
                         sqe->addr = (uint64_t)(uintptr_t)t.dst;
-                        sqe->len = (uint32_t)t.len;
+                        sqe->len = (uint32_t)(use_buf ? t.need : t.len);
                         sqe->user_data = (uint64_t)ti;
                         sq_array_[slot] = slot;
                     }
                     __atomic_store_n(sq_tail_, tail + m, __ATOMIC_RELEASE);
                     unsigned accepted = 0;
-                    const int sr = submit_batch(m, accepted);
+                    const bool want_wait = (next + m == n) || (outstanding + m == max_inflight);
+                    const int sr = submit_batch(m, accepted, want_wait);
                     if (sr == 1) return false;
                     next += accepted;
                     outstanding += accepted;
@@ -617,6 +644,7 @@ public:
                 if (res < 0) {
                     const int e = -res;
                     if ((e == EINVAL || e == EFAULT) && t.fd_buf >= 0) {
+                        if (t.direct) direct_broken_ = true;
                         try {
                             Dsv41ReadTask b = t;
                             b.fd = t.fd_buf;
@@ -690,15 +718,16 @@ private:
         for (unsigned i = 0; i < m; ++i) {
             const size_t ti = b.next + i;
             const Dsv41ReadTask& t = b.tasks[ti];
+            const bool use_buf = direct_broken_ && t.direct && t.fd_buf >= 0;
             const unsigned idx = tail + i;
             const unsigned slot = idx & *sq_mask_;
             struct io_uring_sqe* sqe = &reinterpret_cast<struct io_uring_sqe*>(sqes_)[slot];
             std::memset(sqe, 0, sizeof(*sqe));
             sqe->opcode = IORING_OP_READ;
-            sqe->fd = t.fd;
+            sqe->fd = use_buf ? t.fd_buf : t.fd;
             sqe->off = t.off;
             sqe->addr = (uint64_t)(uintptr_t)t.dst;
-            sqe->len = (uint32_t)t.len;
+            sqe->len = (uint32_t)(use_buf ? t.need : t.len);
             sqe->user_data = (uint64_t)ti;
             sq_array_[slot] = slot;
         }
@@ -748,6 +777,7 @@ private:
 
     int fd_ = -1;
     bool valid_ = false;
+    bool direct_broken_ = false;
     unsigned entries_ = 0;
     size_t peak_inflight_ = 0;
     unsigned cq_entries_ = 0;

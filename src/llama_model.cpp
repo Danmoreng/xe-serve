@@ -2080,7 +2080,7 @@ void LlamaDenseEngine::prefill_slot(int slot, const int* tok_ids, const int* pos
     }
 
     if (slot == 0 && use_graph_replay_ && M == 1 && compute_lm_head && !l0_.ts_mbu_decode(M)) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        l0_.sync_before_recorded_replay(imm_dirty_);
         int p = positions[0];
         int b = split_bucket_for_pos(p);
         h_graph_tok_[0] = tok_ids[0];
@@ -2116,7 +2116,7 @@ void LlamaDenseEngine::prefill_slot(int slot, const int* tok_ids, const int* pos
         return;
     }
     if (slot == 0 && use_graph_replay_ && M >= 2 && M <= max_decode_batch_ && compute_lm_head) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        l0_.sync_before_recorded_replay(imm_dirty_);
         int b = split_bucket_for_pos(positions[M - 1]);
         ze_command_list_handle_t cl = get_or_record_verify_graph(M, b);
         for (int i = 0; i < M; ++i) {

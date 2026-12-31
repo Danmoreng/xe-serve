@@ -770,10 +770,12 @@ public:
                             rt.launch(k_pack_i8_g128, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
                                       src, st.int8_send_dev[slot], nr, H);
                         }
-                        core::tp_bcs_handoff_copy_n(rt, rt.copy_event(kHy41TpBcsEvBase), peer_dsts, n_peers,
-                                                    dma_src, dma_bytes, rt.copy_event(kHy41TpBcsEvDone));
+                        const auto ev_base = core::tp_bcs_handoff_event(rt, kHy41TpBcsEvBase);
+                        const auto ev_done = core::tp_bcs_handoff_event(rt, kHy41TpBcsEvDone);
+                        core::tp_bcs_handoff_copy_n(rt, ev_base, peer_dsts, n_peers,
+                                                    dma_src, dma_bytes, ev_done);
                         core::tp_ccs_finish_bcs_and_barrier(
-                            rt, rt.copy_event(kHy41TpBcsEvDone),
+                            rt, ev_done,
                             [&]() { peer_barrier_l0(rt, rank, st, k_barrier_peer); }, /*cache_invalidate=*/true);
                         reduce_peers_l0(rt, st, slot, chunk_i8, src, 0u, nr, H, k_add_bf16, k_unpack_add_i8_g128);
                         continue;

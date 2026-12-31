@@ -103,6 +103,7 @@ class DenseBatchScheduler {
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> worker_sleeping_{false};
     std::atomic<size_t> cancel_marks_{0};
     std::thread worker_;
 
@@ -156,20 +157,17 @@ class DenseBatchScheduler {
     }
 
     void enqueue_token(const std::shared_ptr<Job>& j, int id, const TokenLogprobInfo* report, bool deliver) {
-        std::lock_guard<std::mutex> lk(j->mu);
-        Token t;
-        t.id = id;
-        t.deliver = deliver;
-        if (report) t.report = *report;
-        j->tokens.push_back(std::move(t));
-        ++j->in_flight;
+        {
+            std::lock_guard<std::mutex> lk(j->mu);
+            Token t{id, report ? std::optional<TokenLogprobInfo>(*report) : std::nullopt, deliver};
+            j->tokens.push_back(std::move(t));
+            j->in_flight.fetch_add(1u, std::memory_order_release);
+        }
         j->cv.notify_one();
     }
 
     void mark_done_locked_job(const std::shared_ptr<Job>& j, std::exception_ptr error = {}) {
-        std::lock_guard<std::mutex> lk(j->mu);
-        if (error) j->error = error;
-        j->done = true;
+        { std::lock_guard<std::mutex> lk(j->mu); if (error) j->error = std::move(error); j->done = true; }
         j->cv.notify_all();
     }
 
@@ -214,7 +212,7 @@ class DenseBatchScheduler {
         if (j->stats.completion_tokens > 0) {
             j->stats.decode_ms = ms_since(j->first, now);
         }
-        mark_done_locked_job(j, error);
+        mark_done_locked_job(j, std::move(error));
         cv_.notify_all();
     }
 
@@ -253,19 +251,18 @@ class DenseBatchScheduler {
                 break;
             }
             auto j = pending_.front();
-            const auto chosen = choose_slot(j->req.prompt_ids);
-            if (chosen.first < 0) break;
             pending_.pop_front();
             --free_slots_;
             queue_stats_->set_gauges(pending_.size(), free_slots_);
-            const int slot = chosen.first;
-            size_t matched = chosen.second;
-            j->slot = slot;
             j->admitted = true;
             j->start = Clock::now();
             queue_stats_->record_admitted(j->wait_reason, ms_since(j->enqueued, j->start) / 1000.0);
-            active_[(size_t)slot] = j;
             lk.unlock();
+            // active_ and prefixes_ are worker-owned: scan prefixes outside mu_.
+            const auto [slot, matched_init] = choose_slot(j->req.prompt_ids);
+            size_t matched = matched_init;
+            j->slot = slot;
+            active_[(size_t)slot] = j;
             queue_stats_->start_begin();
             const auto setup_begin = Clock::now();
             std::exception_ptr admission_error;
@@ -335,7 +332,7 @@ class DenseBatchScheduler {
                 }
             }
             lk.lock();
-            if (admission_error) finish_job(j, admission_error);
+            if (admission_error) finish_job(j, std::move(admission_error));
         }
     }
 
@@ -388,14 +385,14 @@ class DenseBatchScheduler {
         return 2u;
     }
 
-    bool prefill_runnable(const Job& j) const {
-        return !j.probe_due.load(std::memory_order_acquire) &&
-               j.in_flight.load(std::memory_order_acquire) < 2u && !j.cancelled.load(std::memory_order_acquire);
+    bool prefill_runnable(const Job& j, std::memory_order mo = std::memory_order_acquire) const {
+        return !j.probe_due.load(mo) &&
+               j.in_flight.load(mo) < 2u && !j.cancelled.load(mo);
     }
 
-    bool decode_runnable(const Job& j, unsigned cap) const {
+    bool decode_runnable(const Job& j, unsigned cap, std::memory_order mo = std::memory_order_acquire) const {
         // Active decoders must not be evicted by prefill `probe_due`; cancellation is checked directly.
-        return j.in_flight.load(std::memory_order_acquire) < cap && !j.cancelled.load(std::memory_order_acquire);
+        return j.in_flight.load(mo) < cap && !j.cancelled.load(mo);
     }
 
     bool prefill_one() {
@@ -624,7 +621,7 @@ class DenseBatchScheduler {
                     decode_finish_.emplace_back(j, std::current_exception());
                 }
             }
-            for (auto& [j, err] : decode_finish_) finish_job(j, err);
+            for (auto& [j, err] : decode_finish_) finish_job(j, std::move(err));
         } catch (...) {
             const std::exception_ptr shared = std::current_exception();
             for (auto& j : decode_jobs_) finish_job(j, shared);
@@ -662,17 +659,20 @@ class DenseBatchScheduler {
 
             if (!progressed) {
                 std::unique_lock lk(mu_);
+                worker_sleeping_.store(true, std::memory_order_seq_cst);
                 cv_.wait(lk, [&] {
-                    if (stopping_.load() || (free_slots_ && !pending_.empty())) return true;
+                    if (stopping_.load(std::memory_order_seq_cst) || (free_slots_ && !pending_.empty())) return true;
                     const unsigned cap = decode_in_flight_cap();
                     for (const auto& j : active_) {
-                        if (j && (j->cancelled.load(std::memory_order_acquire) ||
-                                  (j->prefill_pos < (int)j->req.prompt_ids.size() ? prefill_runnable(*j)
-                                                                                  : decode_runnable(*j, cap))))
+                        if (j && (j->cancelled.load(std::memory_order_seq_cst) ||
+                                  (j->prefill_pos < (int)j->req.prompt_ids.size()
+                                       ? prefill_runnable(*j, std::memory_order_seq_cst)
+                                       : decode_runnable(*j, cap, std::memory_order_seq_cst))))
                             return true;
                     }
                     return false;
                 });
+                worker_sleeping_.store(false, std::memory_order_relaxed);
             }
         }
 
@@ -872,12 +872,12 @@ public:
                 }
             }
             if (probe || have_token) {
-                {
-                    std::lock_guard lock(mu_);
-                    if (probe) j->probe_due.store(false, std::memory_order_release);
-                    if (have_token) --j->in_flight;
+                if (probe) j->probe_due.store(false, std::memory_order_seq_cst);
+                if (have_token) j->in_flight.fetch_sub(1u, std::memory_order_seq_cst);
+                if (worker_sleeping_.load(std::memory_order_seq_cst)) {
+                    { std::lock_guard lock(mu_); }
+                    cv_.notify_one();
                 }
-                cv_.notify_one();
             }
             if (done && empty) break;
         }

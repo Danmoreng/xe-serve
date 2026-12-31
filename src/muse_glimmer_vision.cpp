@@ -764,15 +764,19 @@ struct MuseGlimmerVisionEncoder::Impl {
         DevBuf d_sin(*rt, sin_tbl.size() * sizeof(float));
 
         L0Runtime::DmaUnwindGuard guard(*rt);
-        upload_vec_synced(*rt, d_q.ptr, patches_bf16);
-        upload_vec_synced(*rt, d_idx4.ptr, idx4);
-        upload_vec_synced(*rt, d_w4.ptr, w4);
-        upload_vec_synced(*rt, d_win_idx.ptr, win_idx);
-        upload_vec_synced(*rt, d_rev_idx.ptr, rev_idx);
-        upload_vec_synced(*rt, d_cu_win.ptr, cu_win);
-        upload_vec_synced(*rt, d_cu_full.ptr, cu_full);
-        upload_vec_synced(*rt, d_cos.ptr, cos_tbl);
-        upload_vec_synced(*rt, d_sin.ptr, sin_tbl);
+        auto queue_vec_h2d = [&](void* dst_dev, const auto& src) {
+            if (!src.empty()) rt->h2d(dst_dev, src.data(), src.size() * sizeof(src[0])); // h2d-batch-synced
+        };
+        queue_vec_h2d(d_q.ptr, patches_bf16);
+        queue_vec_h2d(d_idx4.ptr, idx4);
+        queue_vec_h2d(d_w4.ptr, w4);
+        queue_vec_h2d(d_win_idx.ptr, win_idx);
+        queue_vec_h2d(d_rev_idx.ptr, rev_idx);
+        queue_vec_h2d(d_cu_win.ptr, cu_win);
+        queue_vec_h2d(d_cu_full.ptr, cu_full);
+        queue_vec_h2d(d_cos.ptr, cos_tbl);
+        queue_vec_h2d(d_sin.ptr, sin_tbl);
+        rt->sync();
 
         // 1. Patch embedding + bilinear pos embedding + ln_pre + window gather
         launch_gemm(d_q.ptr, w_patch_emb, d_x.ptr, N_p, pad_k, D);

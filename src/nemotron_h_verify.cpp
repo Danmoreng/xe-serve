@@ -272,7 +272,7 @@ void NemotronHEngine::verify_rows(const int* tok_ids, int pos, int M, int* out_n
     const auto t0 = std::chrono::steady_clock::now();
     const int b = nh_split_bucket(pos);
     if (use_graph_replay_ && !l0_.ts_enabled_ && b == nh_split_bucket(pos + M - 1)) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }  // drain any immediate drafter context ingest before replay uses the taps
+        l0_.sync_before_recorded_replay(imm_dirty_);  // drain any immediate drafter context ingest before replay uses the taps
         replay(l0_, verify_graphs_[b][M - 1], body);
     } else {
         if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times

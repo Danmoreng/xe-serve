@@ -25,6 +25,35 @@ concept HasSingleSlotTreeTurbo = requires(Device& m, MuseTreePlan& plan, vector<
     m.post_verify_commit_slot(0, 0, (const int32_t*)nullptr, 0, false);
 };
 
+struct SingleTurboEnv {
+    bool active = false;
+    bool force_serial = false;
+    int tw_cfg = 0;
+    bool coupled_gumbel_on = true;
+    float tree_temp = 1.0f;
+    float tree_slope = 0.0f;
+    bool use_tree_noise = true;
+
+    static SingleTurboEnv read(MuseQuantFormat quant_format) {
+        SingleTurboEnv e;
+        e.active = true;
+        e.force_serial = env_flag_on("XE_MUSE_DFLASH_SERIAL");
+        const int default_tw = muse_default_tree_width(quant_format);
+        e.tw_cfg = (int)env_int("XE_MUSE_TREE_WIDTH", default_tw, 0, MuseGlimmerModel::kMaxVerify - 1);
+        e.coupled_gumbel_on = (env_int("XE_MUSE_COUPLED_GUMBEL", 1, 0, 1) != 0);
+        e.tree_temp = (float)env_double("XE_MUSE_TREE_TEMP", 1.0, 0.05, 10.0);
+        e.tree_slope = (float)env_double("XE_MUSE_TREE_SLOPE", 0.0, -1.0, 1.0);
+        e.use_tree_noise = (env_int("XE_MUSE_TREE_NOISE", 1, 0, 1) != 0);
+        return e;
+    }
+
+    template<class Device>
+    static SingleTurboEnv for_device(Device& model) {
+        if constexpr (HasSingleSlotTreeTurbo<Device>) return read(model.config().quant_format);
+        else { (void)model; return {}; }
+    }
+};
+
 template<class Device, class SendFn, class CaptureFn>
 bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
                                   const std::set<int>& eos, int K, bool adaptive,
@@ -34,11 +63,12 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
                                   bool ram_cache_on, bool track_ram_tokens,
                                   vector<MuseGlimmerTopKRow>& rows,
                                   SendFn&& send, CaptureFn&& capture_to_cache,
-                                  XeRamNgramPool* ngram_pool = nullptr) {
+                                  XeRamNgramPool* ngram_pool = nullptr,
+                                  const SingleTurboEnv* turbo_env = nullptr) {
     if constexpr (!HasSingleSlotTreeTurbo<Device>) {
         (void)model; (void)cfg; (void)eos; (void)K; (void)adaptive; (void)decoding;
         (void)slots; (void)meta; (void)slot_tick; (void)ram_cache_on; (void)track_ram_tokens;
-        (void)rows; (void)send; (void)capture_to_cache; (void)ngram_pool;
+        (void)rows; (void)send; (void)capture_to_cache; (void)ngram_pool; (void)turbo_env;
         return false;
     } else {
         if (decoding.size() != 1 || K <= 0 || !model.can_spec_tree()) return false;
@@ -47,14 +77,13 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
         const auto& r = j.req;
         const auto& sp = r.sampling;
         const bool greedy = !sp.needs_cpu_selection() && sp.suppressed_token_id < 0;
-        const bool force_serial = env_flag_on("XE_MUSE_DFLASH_SERIAL");
-        const int default_tw = muse_default_tree_width(model.config().quant_format);
-        const int tw_cfg = (int)env_int("XE_MUSE_TREE_WIDTH", default_tw, 0,
-                                        MuseGlimmerModel::kMaxVerify - 1);
+        const SingleTurboEnv local_env = turbo_env ? *turbo_env : SingleTurboEnv::read(model.config().quant_format);
+        const bool force_serial = local_env.force_serial;
+        const int tw_cfg = local_env.tw_cfg;
         const bool coupled_gumbel_req =
             !greedy && !sp.has_penalties() && !sp.reports_logprobs() &&
             sp.suppressed_token_id < 0 && sp.temperature > 0.0f &&
-            (env_int("XE_MUSE_COUPLED_GUMBEL", 1, 0, 1) != 0);
+            local_env.coupled_gumbel_on;
         const bool coupled_gumbel = coupled_gumbel_req && (tw_cfg > 0 || force_serial);
         if (!((tw_cfg > 0 || force_serial) && (greedy || coupled_gumbel))) return false;
 
@@ -127,12 +156,9 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
             MuseTreePlan plan;
             int n_nodes = 0;
             if (k_eff > 0 && tw > 0) {
-                const float tree_temp = (float)env_double("XE_MUSE_TREE_TEMP", 1.0, 0.05, 10.0);
-                const float tree_slope = (float)env_double("XE_MUSE_TREE_SLOPE", 0.0, -1.0, 1.0);
-                const bool use_tree_noise = (env_int("XE_MUSE_TREE_NOISE", 1, 0, 1) != 0);
                 n_nodes = model.dflash_propose_tree_slot(
                     i, anchor_tok, anchor_pos, k_eff, tw, sp,
-                    tree_temp, use_tree_noise, seed_key, plan, tree_slope);
+                    local_env.tree_temp, local_env.use_tree_noise, seed_key, plan, local_env.tree_slope);
             }
             if (n_nodes > 1) {
                 if (!force_serial && j.spec_policy_on && rem_toks > 0) {

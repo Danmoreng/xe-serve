@@ -4450,35 +4450,41 @@ public:
 
         bool enqueue_token(int tid) {
             if (cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) return false;
-            std::lock_guard<std::mutex> lk(q_mu);
-            if (cancelled.load(std::memory_order_relaxed)) return false;
-            if (!guard_stop.empty()) return false;
-            // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
-            // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
-            // - the wall-clock budget from admission to the last token -> "timeout"
-            const auto gs = session_guard.observe_token(tid);
-            if (gs != xe2::core::XeGuardStop::None) {
-                guard_stop = xe2::core::xe_guard_stop_reason(gs);
-                return false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                if (cancelled.load(std::memory_order_relaxed)) return false;
+                if (!guard_stop.empty()) return false;
+                // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
+                // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
+                // - the wall-clock budget from admission to the last token -> "timeout"
+                const auto gs = session_guard.observe_token(tid);
+                if (gs != xe2::core::XeGuardStop::None) {
+                    guard_stop = xe2::core::xe_guard_stop_reason(gs);
+                    return false;
+                }
+                auto& item = tok_queue.emplace_back();
+                streamed_token = true;
+                item.id = tid;
+                if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             }
-            auto& item = tok_queue.emplace_back();
-            streamed_token = true;
-            item.id = tid;
-            if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             q_cv.notify_one();
             return true;
         }
         void finish_with_stats(const GenerateStats& st) {
-            std::lock_guard<std::mutex> lk(q_mu);
-            final_stats = st;
-            has_stats = true;
-            stream_closed = true;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                final_stats = st;
+                has_stats = true;
+                stream_closed = true;
+            }
             q_cv.notify_one();
         }
         void finish_with_error(std::exception_ptr ep) {
-            std::lock_guard<std::mutex> lk(q_mu);
-            err = ep;
-            stream_closed = true;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                err = ep;
+                stream_closed = true;
+            }
             q_cv.notify_one();
         }
 
@@ -5938,6 +5944,7 @@ private:
                                                   engine_.max_seq_, j->cur_pos, 0);
         };
 
+        std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
         while (true) {
             queue_stats_->set_free_slots(free_slots.size());
             std::vector<std::string> deferred_log; // --log-requests lines produced while mu_ is held
@@ -6314,7 +6321,6 @@ private:
             if (active.size() > 1) restore_mtp_after_batch = true;
             bool has_decoding = false, has_prefilling = false;
             for (auto& j : active) (j->prefilling ? has_prefilling : has_decoding) = true;
-            std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
             const bool run_prefill = interleave_.prefill_now(has_prefilling, has_decoding);
             if (run_prefill) interleave_.on_prefill(has_decoding);
 

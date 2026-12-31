@@ -1294,7 +1294,7 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     }
 
     if (use_graph_replay_ && !l0_.ts_enabled_ && M <= max_decode_batch_ && compute_lm_head) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        l0_.sync_before_recorded_replay(imm_dirty_);
         for (int i = 0; i < M; ++i) {
             h_graph_tok_[i] = tok_ids[i];
             h_graph_pos_[i] = positions[i];

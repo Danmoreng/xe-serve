@@ -418,7 +418,7 @@ private:
     void* d_arena_alt_ = nullptr;        // optional 2nd arena for BCS1/CCS double-buffered overlap under `ram`
     size_t arena_bytes_ = 0;
     size_t arena_alt_bytes_ = 0;
-    ze_event_pool_handle_t bcs_ev_pool_ = nullptr;
+    L0Runtime::EventPoolHandle bcs_ev_pool_;
     ze_event_handle_t ev_copy_done_[2] = {};
     ze_event_handle_t ev_ccs_done_[2] = {};
     size_t scratch_bytes_ = 0;

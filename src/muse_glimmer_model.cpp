@@ -3604,7 +3604,7 @@ struct MuseGlimmerModel::Impl {
             const int slot = (int)(ep & 1ULL);
             const uint32_t blk_groups = (uint32_t)((dpp.K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
             const uint32_t gy = (uint32_t)((M + kExl3DpWgTileM - 1) / kExl3DpWgTileM);
-            ze_event_handle_t ev_done = rt->copy_event(15);
+            ze_event_handle_t ev_done = core::tp_bcs_handoff_event(*rt, 15);
 
             for (int si = 0; si < n_strips; ++si) {
                 const int n_begin = si * strip_cols;
@@ -3625,7 +3625,7 @@ struct MuseGlimmerModel::Impl {
                 void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + cur_off;
                 rt->launch(k_tp2_ar_pack_i8_g128_cols_p2p, (uint32_t)M, 1, 1, 128, 1, 1,
                            dpp.out, pack_dst, M, D, n_begin, n_cnt);
-                core::tp_bcs_handoff_copy(*rt, rt->copy_event((uint32_t)si), peer_dst, pack_dst, sb,
+                core::tp_bcs_handoff_copy(*rt, core::tp_bcs_handoff_event(*rt, (uint32_t)si), peer_dst, pack_dst, sb,
                                           is_last ? ev_done : nullptr);
             }
 
@@ -3679,7 +3679,7 @@ struct MuseGlimmerModel::Impl {
 
         const uint64_t ep = ++tp_ar_seq;
         const int slot = (int)(ep & 1ULL);
-        ze_event_handle_t ev_done = rt->copy_event(15);
+        ze_event_handle_t ev_done = core::tp_bcs_handoff_event(*rt, 15);
 
         exl3_dp_launch_part_sliced(
             *rt, exl3_dp, exl3_dp_scratch, dp, dpp, slices,
@@ -3692,7 +3692,7 @@ struct MuseGlimmerModel::Impl {
                 void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + cur_off;
                 void* peer_dst = static_cast<uint8_t*>(tp_peer_recv[slot]) + cur_off;
                 rt->launch(k_tp2_ar_pack_i8_g128_p2p, (uint32_t)nr, 1, 1, 256, 1, 1, s_ptr, pack_dst, nr, D);
-                core::tp_bcs_handoff_copy(*rt, rt->copy_event((uint32_t)si), peer_dst, pack_dst, sb,
+                core::tp_bcs_handoff_copy(*rt, core::tp_bcs_handoff_event(*rt, (uint32_t)si), peer_dst, pack_dst, sb,
                                           is_last ? ev_done : nullptr);
             }
         );

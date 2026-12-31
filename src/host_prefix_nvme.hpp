@@ -788,10 +788,10 @@ private:
                 continue;
             }
             clean_idle_done = false;
-            activity_->wait_for([&] {
+            activity_->wait_until_idle([&] {
                 return stopping_.load(std::memory_order_acquire) ||
                        activity_->idle_for_ms(opt_.idle_ms);
-            }, 50);
+            }, opt_.idle_ms);
             if (stopping_.load(std::memory_order_acquire)) break;
             if (!activity_->idle_for_ms(opt_.idle_ms)) continue;
             const uint64_t seq_before = activity_->seq();

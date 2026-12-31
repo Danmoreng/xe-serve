@@ -213,6 +213,188 @@ public:
         return true;
     }
 
+    // Batched store: acquires mu_ once, queues all block D2D copies, and issues a single trailing
+    // backend_->sync() (128x fewer host sync stalls on 128K prefixes) while keeping exact quarantine
+    // and abandon exception safety.
+    template <class VisitFn>
+    size_t store_many(VisitFn&& visit_blocks, bool pinned = false) {
+        if (!enabled_) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<Entry*> pending;
+        size_t ok = 0;
+
+        auto commit_pending = [&]() {
+            if (pending.empty()) return;
+            try {
+                backend_->sync();
+            } catch (...) {
+                for (Entry* pe : pending) pe->quarantined = true;
+                throw;
+            }
+            for (Entry* pe : pending) pe->valid = true;
+            ok += pending.size();
+            pending.clear();
+        };
+
+        visit_blocks([&](const Key& key, std::span<const int32_t> block_tokens, std::span<const Slice> src) {
+            size_t total = 0;
+            if (block_tokens.size() != kBlockTokens || !slice_geometry(src, &total)) return;
+
+            if (auto existing = entries_.find(key); existing != entries_.end()) {
+                Entry& e = existing->second;
+                if (!e.valid || !same_entry(e, block_tokens, src)) return;
+                touch(e, pinned);
+                ++ok;
+                return;
+            }
+
+            auto placed = entries_.try_emplace(key);
+            if (!placed.second) return;
+            std::list<Key>& lru = pinned ? pinned_lru_ : cold_lru_;
+            try {
+                lru.push_back(key);
+            } catch (...) {
+                entries_.erase(placed.first);
+                commit_pending();
+                throw;
+            }
+            Entry& e = placed.first->second;
+            e.lru_it = std::prev(lru.end());
+            e.pinned = pinned;
+            try {
+                std::memcpy(e.tokens.data(), block_tokens.data(), block_tokens.size_bytes());
+                e.sizes.reserve(src.size());
+                e.witnesses.reserve(src.size());
+                for (const Slice& s : src) {
+                    e.sizes.push_back(s.bytes);
+                    e.witnesses.push_back(s.witness);
+                }
+            } catch (...) {
+                (e.pinned ? pinned_lru_ : cold_lru_).erase(e.lru_it);
+                entries_.erase(placed.first);
+                commit_pending();
+                throw;
+            }
+            e.valid = false;
+
+            auto abandon = [&]() {
+                e.valid = false;
+                release_entry_leases(e);
+                erase_if_unowned(key, e);
+            };
+            try {
+                size_t covered = 0;
+                do {
+                    if (e.leases.size() == e.leases.capacity()) {
+                        const size_t cap = e.leases.capacity();
+                        const size_t max_cap = e.leases.max_size();
+                        const size_t next = cap == 0 ? 4 : (cap > max_cap / 2 ? max_cap : cap * 2);
+                        e.leases.reserve(next);
+                    }
+                    auto lease = backend_->lease(reserve_);
+                    if (!lease || lease->lease_slot < 0) {
+                        abandon();
+                        return;
+                    }
+                    e.leases.push_back(*lease);
+                    if (lease->dev_ptr == nullptr || lease->bytes == 0 || covered > SIZE_MAX - lease->bytes) {
+                        abandon();
+                        return;
+                    }
+                    covered += lease->bytes;
+                } while (covered < total);
+            } catch (...) {
+                abandon();
+                commit_pending();
+                throw;
+            }
+
+            try {
+                copy_packed(e.leases, src, true);
+            } catch (...) {
+                const std::exception_ptr copy_error = std::current_exception();
+                try {
+                    backend_->sync();
+                } catch (...) {
+                    e.quarantined = true;
+                    for (Entry* pe : pending) pe->quarantined = true;
+                    throw;
+                }
+                abandon();
+                for (Entry* pe : pending) pe->valid = true;
+                pending.clear();
+                std::rethrow_exception(copy_error);
+            }
+            pending.push_back(&e);
+        });
+
+        commit_pending();
+        return ok;
+    }
+
+    // Batched restore: acquires mu_ once, queues all matching D2D copies, and issues a single
+    // trailing backend_->sync() (128x fewer host sync stalls on 128K prefixes).
+    template <class VisitFn>
+    bool restore_many(VisitFn&& visit_blocks, std::vector<uint8_t>& hits) {
+        hits.clear();
+        if (!enabled_) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<Entry*> restored;
+        bool any = false;
+
+        visit_blocks([&](const Key& key, std::span<const int32_t> block_tokens, std::span<const Slice> dst) {
+            if (block_tokens.size() != kBlockTokens) {
+                hits.push_back(0);
+                return;
+            }
+            auto it = entries_.find(key);
+            if (it == entries_.end()) {
+                hits.push_back(0);
+                return;
+            }
+            Entry& e = it->second;
+            if (!e.valid || !same_entry(e, block_tokens, dst)) {
+                hits.push_back(0);
+                return;
+            }
+            try {
+                copy_packed(e.leases, dst, false);
+            } catch (...) {
+                const std::exception_ptr copy_error = std::current_exception();
+                try {
+                    backend_->sync();
+                } catch (...) {
+                    e.valid = false;
+                    e.quarantined = true;
+                    for (Entry* re : restored) {
+                        re->valid = false;
+                        re->quarantined = true;
+                    }
+                    throw;
+                }
+                for (Entry* re : restored) touch(*re);
+                std::rethrow_exception(copy_error);
+            }
+            restored.push_back(&e);
+            hits.push_back(1);
+            any = true;
+        });
+
+        if (!restored.empty()) {
+            try {
+                backend_->sync();
+            } catch (...) {
+                for (Entry* re : restored) {
+                    re->valid = false;
+                    re->quarantined = true;
+                }
+                throw;
+            }
+            for (Entry* re : restored) touch(*re);
+        }
+        return any;
+    }
+
     size_t reclaim(size_t needed_chunks) {
         if (!enabled_ || !needed_chunks) return 0;
         std::lock_guard<std::mutex> lk(mu_);
@@ -537,9 +719,9 @@ template<class Engine>
 void q4_remember_vram_prefix(Q4VramRadixCache& cache, Engine& engine, const Q4PrefixEntry& entry,
                              uint64_t model_identity_hash, bool pinned) {
     if (!q4_vram_prefix_eligible(cache, engine, entry)) return;
-    q4_visit_vram_blocks(engine, entry, model_identity_hash, [&](const auto& k, auto toks, auto slices) {
-        (void)cache.store(k, toks, slices, pinned);
-    });
+    (void)cache.store_many([&](auto&& emit) {
+        q4_visit_vram_blocks(engine, entry, model_identity_hash, emit);
+    }, pinned);
 }
 
 // Single-rank fast path using the same rank/COW and staging contract as restore_prefix_entry. The caller
@@ -557,12 +739,9 @@ bool q4_try_restore_vram_prefix(Q4VramRadixCache& cache, Engine& engine, const Q
 
     std::vector<uint8_t> hits;
     hits.reserve(static_cast<size_t>(snap.len) / Q4VramRadixCache::kBlockTokens);
-    bool any = false;
-    q4_visit_vram_blocks(engine, entry, model_identity_hash, [&](const auto& k, auto toks, auto slices) {
-        const bool hit = cache.restore(k, toks, slices);
-        any |= hit;
-        hits.push_back(hit ? uint8_t{1} : uint8_t{0});
-    });
+    const bool any = cache.restore_many([&](auto&& emit) {
+        q4_visit_vram_blocks(engine, entry, model_identity_hash, emit);
+    }, hits);
     if (!any) return false; // no device plane was modified, so the ordinary upload path is unaffected
 
     Q4PrefixEntry state;

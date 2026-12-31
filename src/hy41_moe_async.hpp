@@ -425,11 +425,24 @@ struct Hy41BcsTransfer {
 
 template <class Rt>
 class Hy41BcsExpertMover {
+    static constexpr bool kHasGpuHandoff = requires(Rt& r, uint32_t n) {
+        r.init_copy_gpu_events(n);
+        r.copy_handoff_event(n);
+        r.ccs_reset_event(r.copy_handoff_event(n));
+        r.bcs_reset_event(r.copy_handoff_event(n), Rt::BcsLane::Bcs0);
+    };
+
 public:
     bool init(Rt& rt, bool request_bcs1 = true, uint32_t ev_base = 0) {
         ev_base_ = ev_base;
         if (!rt.has_copy_engine()) (void)rt.init_copy_engine(ev_base_ + 2u);
         engine_ = moe_select_copy_engine({request_bcs1, rt.has_copy_engine(), rt.has_dual_copy_engine()});
+        use_gpu_events_ = false;
+        if constexpr (kHasGpuHandoff) {
+            if (engine_ != MoeCopyEngine::ComputeList) {
+                use_gpu_events_ = rt.init_copy_gpu_events(ev_base_ + 2u);
+            }
+        }
         pending_ = false;
         return engine_ != MoeCopyEngine::ComputeList;
     }
@@ -437,6 +450,7 @@ public:
     MoeCopyEngine engine() const noexcept { return engine_; }
     bool active() const noexcept { return engine_ != MoeCopyEngine::ComputeList; }
     bool using_bcs1() const noexcept { return engine_ == MoeCopyEngine::Bcs1; }
+    bool using_gpu_events() const noexcept { return use_gpu_events_; }
     bool pending() const noexcept { return pending_; }
     uint64_t batches_submitted() const noexcept { return batches_; }
     uint64_t bytes_transferred() const noexcept { return bytes_; }
@@ -451,6 +465,31 @@ public:
             ++batches_;
             pending_ = false;
             return;
+        }
+        if constexpr (kHasGpuHandoff) {
+            if (use_gpu_events_) {
+                auto ev_ccs = rt.copy_handoff_event(ev_base_);
+                auto ev_bcs = rt.copy_handoff_event(ev_base_ + 1u);
+                if (wait_ccs_first) {
+                    rt.ccs_barrier_signal(ev_ccs);
+                    if (engine_ == MoeCopyEngine::Bcs1) {
+                        rt.bcs2_wait(ev_ccs);
+                        rt.bcs_reset_event(ev_ccs, Rt::BcsLane::Bcs1);
+                    } else {
+                        rt.bcs_wait(ev_ccs);
+                        rt.bcs_reset_event(ev_ccs, Rt::BcsLane::Bcs0);
+                    }
+                }
+                for (size_t i = 0; i < n_xfers; ++i) {
+                    auto sig = (i + 1 == n_xfers) ? ev_bcs : decltype(ev_bcs){nullptr};
+                    if (engine_ == MoeCopyEngine::Bcs1) rt.h2d_bcs2(xfers[i].dst_dev, xfers[i].src_host, xfers[i].bytes, sig);
+                    else rt.h2d_bcs(xfers[i].dst_dev, xfers[i].src_host, xfers[i].bytes, sig);
+                    bytes_ += xfers[i].bytes;
+                }
+                ++batches_;
+                pending_ = true;
+                return;
+            }
         }
         auto ev_ccs = rt.copy_event(ev_base_);
         auto ev_bcs = rt.copy_event(ev_base_ + 1u);
@@ -474,6 +513,15 @@ public:
     // Pure GPU-side wait on CCS (zero host sync!) before launching newly-transferred experts.
     void wait_ccs(Rt& rt) {
         if (!pending_) return;
+        if constexpr (kHasGpuHandoff) {
+            if (use_gpu_events_) {
+                auto ev_bcs = rt.copy_handoff_event(ev_base_ + 1u);
+                rt.ccs_wait(ev_bcs);
+                rt.ccs_reset_event(ev_bcs);
+                pending_ = false;
+                return;
+            }
+        }
         rt.ccs_wait(rt.copy_event(ev_base_ + 1u));
         pending_ = false;
     }
@@ -481,6 +529,7 @@ public:
 private:
     MoeCopyEngine engine_ = MoeCopyEngine::ComputeList;
     uint32_t ev_base_ = 0;
+    bool use_gpu_events_ = false;
     bool pending_ = false;
     uint64_t batches_ = 0, bytes_ = 0;
 };

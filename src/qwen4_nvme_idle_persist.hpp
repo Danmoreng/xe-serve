@@ -139,23 +139,23 @@ public:
     };
 
     void begin() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            inflight_.fetch_add(1, std::memory_order_acq_rel);
-            last_busy_ns_.store(now_ns(), std::memory_order_release);
-            seq_.fetch_add(1, std::memory_order_acq_rel);
+        const int prev = inflight_.fetch_add(1, std::memory_order_acq_rel);
+        last_busy_ns_.store(now_ns(), std::memory_order_release);
+        seq_.fetch_add(1, std::memory_order_acq_rel);
+        if (prev == 0) {
+            { std::lock_guard<std::mutex> lk(mu_); }
+            cv_.notify_all();
         }
-        cv_.notify_all();
     }
 
     void end() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            last_busy_ns_.store(now_ns(), std::memory_order_release);
-            inflight_.fetch_sub(1, std::memory_order_acq_rel);
-            seq_.fetch_add(1, std::memory_order_acq_rel);
+        last_busy_ns_.store(now_ns(), std::memory_order_release);
+        const int prev = inflight_.fetch_sub(1, std::memory_order_acq_rel);
+        seq_.fetch_add(1, std::memory_order_acq_rel);
+        if (prev == 1) {
+            { std::lock_guard<std::mutex> lk(mu_); }
+            cv_.notify_all();
         }
-        cv_.notify_all();
     }
 
     int inflight() const { return inflight_.load(std::memory_order_acquire); }
@@ -163,6 +163,13 @@ public:
     uint64_t seq() const { return seq_.load(std::memory_order_acquire); }
 
     bool busy() const { return inflight() > 0; }
+
+    int64_t remaining_idle_ms(int idle_ms) const {
+        if (busy()) return -1;
+        if (idle_ms <= 0) return 0;
+        const int64_t elapsed_ms = (now_ns() - last_busy_ns_.load(std::memory_order_acquire)) / 1000000LL;
+        return elapsed_ms >= idle_ms ? 0 : (idle_ms - elapsed_ms);
+    }
 
     bool idle_for_ms(int idle_ms) const {
         if (busy() || idle_ms <= 0) return false;
@@ -181,6 +188,24 @@ public:
     void wait_for(Pred pred, int timeout_ms) {
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait_for(lk, std::chrono::milliseconds(std::max(timeout_ms, 1)), pred);
+    }
+
+    // Event-driven idle wait: sleeps at 0 Hz while busy() and sleeps once for the exact remaining
+    // idle countdown window instead of polling at 20 Hz.
+    template <class Pred>
+    void wait_until_idle(Pred pred, int idle_ms) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (pred()) return;
+        if (idle_ms <= 0) {
+            cv_.wait(lk, pred);
+            return;
+        }
+        const int64_t rem = remaining_idle_ms(idle_ms);
+        if (rem < 0) {
+            cv_.wait(lk, [&] { return pred() || !busy(); });
+        } else if (rem > 0) {
+            cv_.wait_for(lk, std::chrono::milliseconds(rem), [&] { return pred() || busy(); });
+        }
     }
 };
 
@@ -340,10 +365,9 @@ class NvmeIdlePersister {
                 continue;
             }
             clean_idle_done = false;
-            activity_->wait_for([&] {
-                return stopping_.load(std::memory_order_acquire) ||
-                       activity_->idle_for_ms(opt_.idle_ms);
-            }, 50);
+            activity_->wait_until_idle([&] {
+                return stopping_.load(std::memory_order_acquire);
+            }, opt_.idle_ms);
             if (stopping_.load(std::memory_order_acquire)) break;
             if (!activity_->idle_for_ms(opt_.idle_ms)) continue;
             const uint64_t seq_before = activity_->seq();

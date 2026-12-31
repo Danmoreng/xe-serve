@@ -118,6 +118,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         int cursor = 0;
         bool gave_priority = false;
         DecodeWindow window;
+        const SingleTurboEnv turbo_env = SingleTurboEnv::for_device(model);
+        const SingleTurboEnv* turbo_env_ptr = turbo_env.active ? &turbo_env : nullptr;
+        vector<Model::Span> spans; vector<int> input, decoding; vector<MuseGlimmerTopKRow> rows;
         for (;;) {
             if (parking_on) {
                 for (auto it = parked.begin(); it != parked.end();) {
@@ -263,10 +266,10 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                     }
                 }
-                vector<Model::Span> spans;
-                vector<int> input;
-                vector<MuseGlimmerTopKRow> rows;
-                vector<int> decoding;
+                spans.clear();
+                input.clear();
+                rows.clear();
+                decoding.clear();
                 int pre = -1, short_job = -1, small_job = -1;
                 int pre_left = 0, small_left = INT_MAX;
                 bool long_decoder = false;
@@ -698,7 +701,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 }
                 if (try_single_active_slot_turbo(model, cfg, eos, K, adaptive, decoding, slots, meta, slot_tick,
                                                  ram_cache_on, track_ram_tokens, rows, send, capture_to_cache,
-                                                 ram_cfg.ngram_pool)) {
+                                                 ram_cfg.ngram_pool, turbo_env_ptr)) {
                     continue;
                 }
 
