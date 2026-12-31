@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -104,7 +105,14 @@ struct XeFitqMoeSlabLayout {
     uint64_t total_slab_bytes() const noexcept { return uint64_t(num_experts) * expert_stride_bytes; }
     uint64_t expert_file_offset(uint32_t expert_idx) const {
         if (expert_idx >= num_experts) throw std::out_of_range("XeFitqMoeSlabLayout: expert_idx out of range");
-        return file_base_offset + uint64_t(expert_idx) * expert_stride_bytes;
+        if (expert_idx > 0u && expert_stride_bytes > std::numeric_limits<uint64_t>::max() / uint64_t(expert_idx)) {
+            throw std::overflow_error("XeFitqMoeSlabLayout: expert_file_offset multiplication overflow");
+        }
+        const uint64_t off = uint64_t(expert_idx) * expert_stride_bytes;
+        if (file_base_offset > std::numeric_limits<uint64_t>::max() - off) {
+            throw std::overflow_error("XeFitqMoeSlabLayout: expert_file_offset overflow");
+        }
+        return file_base_offset + off;
     }
 };
 
@@ -124,12 +132,25 @@ inline XeFitqMoeSlabLayout validate_odirect_slab(
     if ((file_base_offset % kMoeIoAlign) != 0) {
         throw std::runtime_error("XeFITQ MoE slab: file_base_offset is not 4 KiB aligned for O_DIRECT");
     }
-    const uint64_t gate_b = shape.gate_payload_bytes();
-    const uint64_t up_b = shape.up_payload_bytes();
-    const uint64_t raw_b = gate_b + up_b + shape.down_payload_bytes();
+    const uint64_t g_tiles = shape.gate_tiles();
+    const uint64_t tile_b = shape.tile_bytes();
+    if (tile_b > 0ULL && g_tiles > std::numeric_limits<uint64_t>::max() / tile_b) {
+        throw std::overflow_error("XeFITQ MoE slab: gate_payload_bytes overflows uint64_t");
+    }
+    const uint64_t gate_b = g_tiles * tile_b;
+    const uint64_t up_b = (shape.n_proj == 2u) ? 0ULL : gate_b;
+    const uint64_t down_b = gate_b;
+    if (gate_b > std::numeric_limits<uint64_t>::max() - up_b ||
+        gate_b + up_b > std::numeric_limits<uint64_t>::max() - down_b) {
+        throw std::overflow_error("XeFITQ MoE slab: expert raw payload bytes overflow uint64_t");
+    }
+    const uint64_t raw_b = gate_b + up_b + down_b;
     const bool zero_pad = (raw_b % kMoeIoAlign) == 0;
     if (require_zero_pad && !zero_pad) {
         throw std::runtime_error("XeFITQ MoE slab: raw_payload % 4096 != 0 (O_DIRECT zero-pad violated)");
+    }
+    if (expert_stride_bytes == 0 && raw_b > std::numeric_limits<uint64_t>::max() - (kMoeIoAlign - 1ULL)) {
+        throw std::overflow_error("XeFITQ MoE slab: raw_payload overflows 4 KiB alignment");
     }
     const uint64_t stride = (expert_stride_bytes == 0) ? moe_align_up(raw_b) : expert_stride_bytes;
     if (stride < raw_b || (stride % kMoeIoAlign) != 0) {
@@ -137,6 +158,13 @@ inline XeFitqMoeSlabLayout validate_odirect_slab(
     }
     if (require_zero_pad && stride != raw_b) {
         throw std::runtime_error("XeFITQ MoE slab: inter-expert padding violates zero-pad O_DIRECT layout");
+    }
+    if (stride > std::numeric_limits<uint64_t>::max() / uint64_t(num_experts)) {
+        throw std::overflow_error("XeFITQ MoE slab: total slab bytes overflow uint64_t");
+    }
+    const uint64_t total_slab = uint64_t(num_experts) * stride;
+    if (file_base_offset > std::numeric_limits<uint64_t>::max() - total_slab) {
+        throw std::overflow_error("XeFITQ MoE slab: file_base_offset + total slab bytes overflow uint64_t");
     }
     XeFitqMoeSlabLayout out;
     out.num_experts = num_experts;
@@ -322,8 +350,11 @@ inline const uint8_t* xefitq_moe_expert_slot_ptr(
     if (expert_idx >= lay.num_experts) {
         throw std::out_of_range("XeFITQ MoE slab: expert_idx out of range");
     }
+    if (expert_idx > 0u && lay.expert_stride_bytes > std::numeric_limits<uint64_t>::max() / uint64_t(expert_idx)) {
+        throw std::overflow_error("XeFITQ MoE slab: expert slot offset overflow");
+    }
     const uint64_t off = uint64_t(expert_idx) * lay.expert_stride_bytes;
-    if (off + lay.expert_stride_bytes > slab.size()) {
+    if (lay.expert_stride_bytes == 0ULL || off > slab.size() || lay.expert_stride_bytes > slab.size() - off) {
         throw std::runtime_error("XeFITQ MoE slab: packed slab shorter than expert stride span");
     }
     return slab.data() + static_cast<size_t>(off);

@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -68,7 +69,9 @@ struct XeFitqZipfHeader {
     bool suh_fp16() const noexcept        { return (flags & kXez4FlagSuhFp16) != 0u; }
     bool zeroslm_3600() const noexcept    { return (flags & kXez4FlagZeroSlm3600) != 0u; }
     bool real_trellis() const noexcept    { return (flags & kXez4FlagRealTrellis) != 0u; }
-    uint32_t num_blocks() const noexcept  { return block_size ? ((vocab_size + block_size - 1u) / block_size) : 0u; }
+    uint32_t num_blocks() const noexcept {
+        return block_size ? (vocab_size == 0u ? 0u : (1u + (vocab_size - 1u) / block_size)) : 0u;
+    }
     size_t row_tier_bytes() const noexcept {
         return nibble_row_tier() ? ((static_cast<size_t>(vocab_size) + 1u) / 2u) : static_cast<size_t>(vocab_size);
     }
@@ -558,7 +561,14 @@ inline bool load_xefitq_zipf_from_store(const SafetensorsStore& st, const std::s
     uint64_t total_u16 = 0u;
     for (uint32_t t = 0; t < zh.num_tiers; ++t) {
         tmp.tier_payload_off[t] = total_u16;
-        total_u16 += static_cast<uint64_t>(tmp.index.tier_payload_bytes(t)) / sizeof(uint16_t);
+        const uint64_t tier_u16 = static_cast<uint64_t>(tmp.index.tier_payload_bytes(t)) / sizeof(uint16_t);
+        if (total_u16 > std::numeric_limits<uint64_t>::max() - tier_u16) {
+            return fail("KroQ Zipf: total payload size overflows uint64_t");
+        }
+        total_u16 += tier_u16;
+    }
+    if (total_u16 > std::numeric_limits<uint64_t>::max() / sizeof(uint16_t)) {
+        return fail("KroQ Zipf: total payload byte count overflows uint64_t");
     }
     const uint64_t total_bytes = total_u16 * sizeof(uint16_t);
     const std::string cat_key = st.has(stem + ".payload_all") ? (stem + ".payload_all")
