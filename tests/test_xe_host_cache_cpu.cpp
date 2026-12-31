@@ -69,6 +69,8 @@ int main() {
             threw = true;
         }
         CHECK(threw);
+        CHECK(xe_warn_disable_ram_cache("/dev/shm", "optional-cache"));
+        CHECK(!xe_warn_disable_ram_cache(disk.string(), "optional-cache"));
         CHECK(!xe_ensure_disk_dir("/dev/shm/xe-host-cache-should-not-exist"));
 
         std::string err;

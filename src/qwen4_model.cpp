@@ -2118,7 +2118,10 @@ static std::string exl3_ensure_pack_file(const SafetensorsStore& st, const std::
     //   2. ${XDG_CACHE_HOME:-$HOME/.cache}/xe-serve/exl3_pack (if already valid or has free space + 1 GiB headroom)
     //   3. model_dir (same NVMe volume as checkpoint — guarantees O_DIRECT + space when / is small)
     std::string chosen_path;
-    const std::string env_dir = env_string("XE_EXL3_PACK_CACHE_DIR");
+    std::string env_dir = env_string("XE_EXL3_PACK_CACHE_DIR");
+    if (!env_dir.empty() && xe_warn_disable_ram_cache(env_dir, "XE_EXL3_PACK_CACHE_DIR")) {
+        env_dir.clear();
+    }
     if (!env_dir.empty()) {
         xe_require_disk_dir(env_dir, "XE_EXL3_PACK_CACHE_DIR");
         std::filesystem::create_directories(env_dir);

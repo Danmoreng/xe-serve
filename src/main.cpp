@@ -13156,10 +13156,14 @@ static int run_main(int argc, char** original_argv) {
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
     if (prefill_chunk < 0 || prefill_chunk > xe2::kDsPrefillMaxChunk)
         throw std::runtime_error("--prefill-chunk must be in 0.." + std::to_string(xe2::kDsPrefillMaxChunk) + " (0 = auto)");
-    const xe2::NvmePrefixCliOptions nvme_prefix_cli = xe2::resolve_nvme_prefix_cli(
+    xe2::NvmePrefixCliOptions nvme_prefix_cli = xe2::resolve_nvme_prefix_cli(
         prefix_cache_enabled,
         prefix_cache_nvme_dir_set, prefix_cache_nvme_dir_arg,
         prefix_cache_nvme_gb_set, prefix_cache_nvme_gb_arg);
+    if (nvme_prefix_cli.enabled &&
+        xe2::xe_warn_disable_ram_cache(nvme_prefix_cli.dir, "--prefix-cache-nvme-dir")) {
+        nvme_prefix_cli.enabled = false;
+    }
     if (nvme_prefix_cli.enabled) {
         xe2::verify_nvme_prefix_dir_writable(nvme_prefix_cli.dir);
     }
@@ -15495,17 +15499,17 @@ static int run_main(int argc, char** original_argv) {
                 };
             }
             xe2::XeRamNgramPool ngram_pool(eff_dflash_k > 0 ? ((size_t)ngram_ram_mb << 20) : 0ULL);
-            const std::string ngram_persist_path = xe2::env_string("XE_RAM_NGRAM_PERSIST");
+            std::string ngram_persist_path = xe2::env_string("XE_RAM_NGRAM_PERSIST");
             uint64_t ngram_fp = 1469598103934665603ULL ^ (uint64_t)pipe.config().vocab_size;
             for (unsigned char c : model_dir) { ngram_fp ^= c; ngram_fp *= 1099511628211ULL; }
             if (ngram_pool.enabled()) {
                 bool loaded_persist = false;
                 if (!ngram_persist_path.empty()) {
-                    if (xe2::xe_path_is_ram_backed(ngram_persist_path)) {
-                        throw std::runtime_error("Fail-closed: XE_RAM_NGRAM_PERSIST '" + ngram_persist_path +
-                                                 "' is on tmpfs/ramfs; persist the n-gram pool on disk");
+                    if (xe2::xe_warn_disable_ram_cache(ngram_persist_path, "XE_RAM_NGRAM_PERSIST")) {
+                        ngram_persist_path.clear();
+                    } else {
+                        loaded_persist = ngram_pool.load_file(ngram_persist_path, ngram_fp);
                     }
-                    loaded_persist = ngram_pool.load_file(ngram_persist_path, ngram_fp);
                 }
                 size_t tot_files = 0, tot_toks = 0;
                 for (const auto& sdir : ngram_seed_dirs) {

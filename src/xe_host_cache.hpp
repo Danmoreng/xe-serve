@@ -69,6 +69,15 @@ inline void xe_require_disk_dir(const std::string& dir, const char* what) {
     }
 }
 
+// Optional caches must not abort serve. Returns true when the caller should skip the cache.
+inline bool xe_warn_disable_ram_cache(const std::string& path, const char* what) {
+    if (path.empty() || !xe_path_is_ram_backed(path)) return false;
+    std::fprintf(stderr,
+                 "[cache] warning: %s '%s' is on tmpfs/ramfs; disabling this cache and continuing\n",
+                 what, path.c_str());
+    return true;
+}
+
 inline std::string xe_home_dir() {
     if (const char* home = env_str("HOME")) return home;
 #if defined(_WIN32)
