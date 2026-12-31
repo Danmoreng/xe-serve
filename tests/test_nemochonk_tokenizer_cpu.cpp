@@ -97,12 +97,18 @@ std::filesystem::path write_fixture() {
 void check_hf_split(const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir);
     // Only tokenizer.json is present. Both groupings have legal HF merges.
-    auto load = [&](const char* pattern) {
+    struct Options {
+        const char* behavior = "Isolated";
+        bool invert = false, add_prefix_space = false, use_regex = false;
+    };
+    auto load = [&](const char* pattern, Options opt = {}) {
         std::ofstream f(dir / "tokenizer.json");
         f << R"json({
           "pre_tokenizer":{"type":"Sequence","pretokenizers":[
-            {"type":"Split","pattern":{"Regex":)json" << pattern << R"json(},"behavior":"Isolated","invert":false},
-            {"type":"ByteLevel","add_prefix_space":false,"use_regex":false,"trim_offsets":false}]},
+            {"type":"Split","pattern":{"Regex":)json" << pattern << R"json(},"behavior":")json" << opt.behavior
+          << R"json(","invert":)json" << std::boolalpha << opt.invert << R"json(},
+            {"type":"ByteLevel","add_prefix_space":)json" << opt.add_prefix_space
+          << R"json(,"use_regex":)json" << opt.use_regex << R"json(,"trim_offsets":false}]},
           "model":{"type":"BPE",
             "vocab":{"0":0,"1":1,"2":2,"20":3,"201":4,"01":5,"011":6,"11":7,"111":8,"012":9,
                      "Ġ":10,"i":11,"t":12,"'":13,"s":14,"it":15,"'s":16,"it's":17,
@@ -116,6 +122,13 @@ void check_hf_split(const std::filesystem::path& dir) {
         return t;
     };
     auto hf = load(kTekkenPatternJson);
+    assert(hf.mode() == Tokenizer::Mode::ByteLevelTekkenV15);
+    // The regex alone is insufficient if either step changes its behavior.
+    for (auto opt : {Options{.behavior = "Removed"}, Options{.invert = true},
+                     Options{.add_prefix_space = true}, Options{.use_regex = true}}) {
+        auto other = load(kTekkenPatternJson, opt);
+        assert(other.mode() == Tokenizer::Mode::ByteLevelO200k);
+    }
     auto check = [&](const std::string& text, const std::vector<int32_t>& expected) {
         const auto ids = hf.encode(text, false, false);
         assert(ids == expected);
