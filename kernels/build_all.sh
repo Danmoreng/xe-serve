@@ -518,20 +518,23 @@ def default_jobs():
     return max(1, min(cpus, 32, max(1, mem_cap)))
 
 def default_cache_root():
+    import sys
+    sys.path.insert(0, str(Path("..").resolve() / "tools"))
+    from xe_host_cache import path_is_ram_backed, pick_disk_dir, user_cache_root
     env_dir = os.environ.get("XE_KERNEL_BUILD_CACHE", "").strip()
     if env_dir:
+        if path_is_ram_backed(env_dir):
+            raise SystemExit("XE_KERNEL_BUILD_CACHE must be a disk directory, not tmpfs/ramfs")
         return Path(env_dir)
-    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-    home = os.environ.get("HOME", "").strip()
-    base = Path(xdg) if xdg else (Path(home) / ".cache" if home else None)
-    if base is not None:
-        shared = base / "xe-serve" / "kernel-build-cache"
-        try:
-            shared.mkdir(parents=True, exist_ok=True)
-            return shared
-        except OSError:
-            pass
-    return outdir / "cache"
+    root = user_cache_root()
+    cands = []
+    if root is not None:
+        cands.append(root / "kernel-build-cache")
+    cands.append(outdir / "cache")
+    picked = pick_disk_dir(cands)
+    if picked is None:
+        raise SystemExit("no disk directory available for the kernel build cache")
+    return picked
 
 max_jobs = int(os.environ.get("BUILD_ALL_JOBS", str(default_jobs())))
 cache_root = default_cache_root()

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "xe_host_cache.hpp"
 #include "platform_compat.hpp"
 #include "l0_module_path.hpp"
 #include "env_num.hpp"
@@ -31,25 +32,13 @@ static void ensure_neo_shader_cache_env() {
             ::setenv("NEO_CACHE_PERSISTENT", "1", 0);
         }
         if (std::getenv("NEO_CACHE_DIR") == nullptr) {
-            const char* xdg = std::getenv("XDG_CACHE_HOME");
-            const char* home = std::getenv("HOME");
-#if defined(_WIN32)
-            if (!home || !home[0]) home = std::getenv("USERPROFILE");
-#endif
-            std::filesystem::path dir;
-            if (xdg != nullptr && xdg[0] != '\0' && std::filesystem::path(xdg).is_absolute()) {
-                dir = std::filesystem::path(xdg) / "neo_compiler_cache";
-            } else if (home != nullptr && home[0] != '\0' && std::filesystem::path(home).is_absolute()) {
-                dir = std::filesystem::path(home) / ".cache" / "neo_compiler_cache";
-            }
-            if (!dir.empty()) {
-                std::error_code ec;
-                std::filesystem::create_directories(dir, ec);
-                if (!ec) {
-                    ::setenv("NEO_CACHE_DIR", dir.string().c_str(), 0);
+            const std::string root = xe_user_cache_root();
+            if (!root.empty()) {
+                const std::string dir = root + "/neo_compiler_cache";
+                if (xe_ensure_disk_dir(dir)) {
+                    ::setenv("NEO_CACHE_DIR", dir.c_str(), 0);
                 } else if (std::getenv("XE_SERVE_L0_DEBUG") != nullptr) {
-                    std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s: %s\n",
-                                 dir.string().c_str(), ec.message().c_str());
+                    std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s\n", dir.c_str());
                 }
             }
         }

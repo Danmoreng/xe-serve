@@ -6,6 +6,7 @@
 // Serving never touches the network. A missing add-on is an error that names the install command.
 #include "json_mini.hpp"
 #include "qwen4_loop_adapter.hpp" // sha256_file_hex, load_qwen4_loop_bundle_host
+#include "xe_host_cache.hpp"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -79,10 +80,10 @@ inline bool known_loop_sha(const std::string& sha) {
 }
 
 inline fs::path addons_root() {
-    if (const char* e = std::getenv("XE_SERVE_ADDONS"); e && *e) return fs::path(e);
-    if (const char* x = std::getenv("XDG_DATA_HOME"); x && *x) return fs::path(x) / "xe-serve" / "addons";
-    const char* h = std::getenv("HOME");
-    return fs::path(h && *h ? h : ".") / ".local" / "share" / "xe-serve" / "addons";
+    if (const char* e = env_str("XE_SERVE_ADDONS")) return fs::path(e);
+    const std::string root = xe_user_data_root();
+    if (root.empty()) return fs::path(".") / "xe-serve" / "addons";
+    return fs::path(root) / "addons";
 }
 
 // Where a bare flag looks, in order: the install folder, then a folder beside the checkpoint

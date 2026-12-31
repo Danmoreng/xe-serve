@@ -146,6 +146,7 @@ private:
 #if defined(XE_SERVE_REALTIME)
         int realtime_connections = 0;
 #endif
+        int64_t ready_since_ms = 0;
         int64_t last_used_ms = 0;
         std::string last_error;
         uint64_t catalog_revision = 0;
@@ -157,6 +158,7 @@ private:
     void accept_loop();
     void reaper_loop();
     void handle_client(int client_fd, std::string peer_addr);
+    void proxy_worker_probe(int client_fd, const std::string& model, const std::string& path);
     void apply_cli_overrides_locked();
     bool validate_catalog_profiles(const RouterCatalog& cat, std::string& err_out) const;
     bool devices_transition_busy_locked(const std::vector<int>& devs, const std::string& self_id) const;
@@ -173,7 +175,9 @@ private:
     enum class RequestKind { Inference, Realtime, Probe };
     void release_worker(const std::string& canonical_id, RequestKind kind = RequestKind::Inference);
     bool activate_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out);
-    bool unload_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out);
+    bool should_reap_locked(const WorkerSlot& slot, int64_t now) const;
+    bool unload_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out,
+                          uint64_t if_generation = 0, bool automatic = false);
     bool stop_conflicting_workers(const ProfileSpec& target,
                                   int client_fd,
                                   int64_t deadline_ms,

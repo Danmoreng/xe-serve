@@ -18,8 +18,8 @@ Needs torch, safetensors and numpy. `--src` is a local checkpoint, single-file o
 
 Optional native CPU RTN solver (no Rust dependencies):
 
-  rustc --edition=2021 --crate-type=cdylib -O tools/quantize_gemma4_rtn.rs -o /tmp/libgemma4_rtn.so
-  # Add --rtn-lib /tmp/libgemma4_rtn.so to the quantizer command.
+  rustc --edition=2021 --crate-type=cdylib -O tools/quantize_gemma4_rtn.rs -o ./libgemma4_rtn.so
+  # Add --rtn-lib ./libgemma4_rtn.so to the quantizer command.
 
 Optional native OpenCL GPU RTN solver:
 

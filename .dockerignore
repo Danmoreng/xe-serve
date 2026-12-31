@@ -16,6 +16,8 @@
 !kernels/*.cl
 !kernels/*.h
 !kernels/build_all.sh
+!tools/
+!tools/xe_host_cache.py
 
 # Belt-and-braces exclusions for scratch files below the re-included source trees.
 **/.git

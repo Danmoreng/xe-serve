@@ -421,7 +421,7 @@ def main():
     ap.add_argument("--traces", nargs="+", required=True)
     ap.add_argument("--eval-traces", nargs="*", default=[])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--head-cache", default="/tmp/xe-w15-eat/qwen4_lmhead_fp16.bin")
+    ap.add_argument("--head-cache", default="xe-w15-eat/qwen4_lmhead_fp16.bin")
     ap.add_argument("--steps", type=int, default=240)
     ap.add_argument("--batch", type=int, default=2)
     ap.add_argument("--context", type=int, default=64)

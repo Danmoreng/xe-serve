@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_model.hpp"
+#include "xe_host_cache.hpp"
+#include "env_num.hpp"
 #include "qwen4_kv_block_table.hpp"
 #include "host_util.hpp"
 #include "host_pin_budget.hpp"
@@ -2116,22 +2118,21 @@ static std::string exl3_ensure_pack_file(const SafetensorsStore& st, const std::
     //   2. ${XDG_CACHE_HOME:-$HOME/.cache}/xe-serve/exl3_pack (if already valid or has free space + 1 GiB headroom)
     //   3. model_dir (same NVMe volume as checkpoint — guarantees O_DIRECT + space when / is small)
     std::string chosen_path;
-    const char* env_dir = std::getenv("XE_EXL3_PACK_CACHE_DIR");
-    if (env_dir != nullptr && env_dir[0] != '\0') {
+    const std::string env_dir = env_string("XE_EXL3_PACK_CACHE_DIR");
+    if (!env_dir.empty()) {
+        xe_require_disk_dir(env_dir, "XE_EXL3_PACK_CACHE_DIR");
         std::filesystem::create_directories(env_dir);
         chosen_path = (std::filesystem::path(env_dir) / fname).string();
         if (!try_existing(chosen_path) && !exl3_dir_has_space(env_dir, file_need + (256ULL << 20))) {
-            throw std::runtime_error("Fail-closed: XE_EXL3_PACK_CACHE_DIR '" + std::string(env_dir) +
+            throw std::runtime_error("Fail-closed: XE_EXL3_PACK_CACHE_DIR '" + env_dir +
                                      "' lacks " + std::to_string((double)file_need / 1073741824.0).substr(0, 5) +
                                      " GiB for EXL3 XEPK Tier-3 backing file");
         }
     } else {
         std::vector<std::string> cands;
-        const char* xdg = std::getenv("XDG_CACHE_HOME");
-        const char* home = std::getenv("HOME");
-        if (xdg && xdg[0] != '\0') cands.push_back(std::string(xdg) + "/xe-serve/exl3_pack");
-        else if (home && home[0] != '\0') cands.push_back(std::string(home) + "/.cache/xe-serve/exl3_pack");
-        if (!model_dir.empty()) cands.push_back(model_dir);
+        const std::string cache_root = xe_user_cache_root();
+        if (!cache_root.empty()) cands.push_back(cache_root + "/exl3_pack");
+        if (!model_dir.empty() && !xe_path_is_ram_backed(model_dir)) cands.push_back(model_dir);
 
         // Prefer an already-built valid XEPK file in any candidate dir first.
         for (const auto& d : cands) {

@@ -11,6 +11,8 @@
 #include <ctime>
 #include <fstream>
 #include <string>
+#include "xe_host_cache.hpp"
+
 #include <sys/stat.h>
 #include <thread>
 
@@ -100,16 +102,8 @@ inline void print_update_banner_if_newer(const std::string& current_ver, const s
 }
 
 inline std::string update_cache_path() {
-    const char* xdg = std::getenv("XDG_CACHE_HOME");
-    std::string base;
-    if (xdg && xdg[0] != '\0') {
-        base = std::string(xdg) + "/xe-serve";
-    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-        base = std::string(home) + "/.cache/xe-serve";
-    } else {
-        return "";
-    }
-    ::mkdir(base.c_str(), 0755);
+    const std::string base = xe_user_cache_root();
+    if (base.empty() || !xe_ensure_disk_dir(base)) return "";
     return base + "/latest_version";
 }
 

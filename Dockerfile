@@ -113,6 +113,8 @@ RUN --mount=type=cache,id=xe-serve-kernel-apt,target=/var/cache/apt,sharing=lock
 WORKDIR /src
 COPY install.sh ./
 COPY kernels/*.cl kernels/*.h kernels/build_all.sh ./kernels/
+# build_all.sh imports tools/xe_host_cache.py so the kernel cache stays off tmpfs.
+COPY tools/xe_host_cache.py ./tools/
 
 RUN set -eux; \
     pack_ver="${KERNEL_PACK_VERSION:-${XE_SERVE_VERSION}}"; \
