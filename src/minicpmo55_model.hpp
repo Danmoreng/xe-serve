@@ -12,6 +12,7 @@
 #include "minicpmo55_manifest.hpp"
 #include "minicpmo55_talker.hpp"
 #include "minicpmo55_vision.hpp"
+#include "minicpmo55_voice.hpp"
 #include "safetensors.hpp"
 #include "sampler_topk.hpp"
 
@@ -52,6 +53,7 @@ struct MiniCPMO55LoadOptions {
     bool load_vision = true;
     bool load_audio = false;
     bool load_talker = false;
+    std::string voice_file; // Optional, prepared by xe_prepare_minicpmo55_voice.py
     bool allow_spills = false;
     bool verbose = true;
 };
@@ -78,7 +80,8 @@ public:
         return vram_bytes_ +
                (vision_ ? vision_->vram_bytes() : 0u) +
                (audio_ ? audio_->vram_bytes() : 0u) +
-               (talker_ ? talker_->vram_bytes() : 0u);
+               (talker_ ? talker_->vram_bytes() : 0u) +
+               (voice_ ? voice_->vram_bytes() : 0u);
     }
     bool has_vision() const noexcept { return vision_ != nullptr; }
     bool has_audio() const noexcept { return audio_ != nullptr; }
@@ -87,8 +90,12 @@ public:
     MiniCPMO55VisionEncoder* vision() noexcept { return vision_.get(); }
     MiniCPMO55AudioEncoder* audio() noexcept { return audio_.get(); }
     MiniCPMO55Talker* talker() noexcept { return talker_.get(); }
+    MiniCPMO55Voice* voice() noexcept { return voice_.get(); }
 
     void reset_state();
+    // Discard the language context and output turn while the microphone
+    // encoder continues its independent 30-second rolling timeline.
+    void rollover_conversation();
 
     using PrefillChunkCallback = std::function<bool(int done_tokens, int total_tokens)>;
 
@@ -337,6 +344,7 @@ private:
     std::unique_ptr<MiniCPMO55VisionEncoder> vision_;
     std::unique_ptr<MiniCPMO55AudioEncoder> audio_;
     std::unique_ptr<MiniCPMO55Talker> talker_;
+    std::unique_ptr<MiniCPMO55Voice> voice_;
 };
 
 } // namespace xe2

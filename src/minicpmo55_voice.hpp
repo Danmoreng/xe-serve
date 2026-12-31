@@ -4,6 +4,7 @@
 #pragma once
 
 #include "minicpmo55_duplex.hpp"
+#include <level_zero/ze_api.h>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -23,10 +24,14 @@ class MiniCPMO55Voice {
     static constexpr int delay = 8 * hop;
 
     MiniCPMO55Voice(L0Runtime& rt, const std::string& kernel_dir, const std::string& voice_file);
+    MiniCPMO55Voice(L0Runtime& rt, ze_module_handle_t module, const std::string& voice_file);
     ~MiniCPMO55Voice();
     MiniCPMO55Voice(const MiniCPMO55Voice&) = delete;
     MiniCPMO55Voice& operator=(const MiniCPMO55Voice&) = delete;
 
+    // Cheap file/format check before uploading the backbone. The complete
+    // tensor inventory and shapes are revalidated on the actual load.
+    static void check_header(const std::string& path);
     void reset();
     // Return only the newly committed waveform, in mono sample order.
     // A turn boundary is a protocol event independent of the sample count.

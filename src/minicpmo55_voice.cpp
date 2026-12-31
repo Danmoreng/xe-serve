@@ -147,9 +147,7 @@ struct MiniCPMO55Voice::Impl {
     }
     void copy(DevicePtr dst, DevicePtr src, int n) { rt.d2d(dst, src, static_cast<size_t>(n) * 4); }
 
-    Impl(L0Runtime& r, const string& kernel_dir, const string& file) : rt(r), mem(r) {
-        SafetensorsStore st;
-        st.open_file(file);
+    static void check_header(const SafetensorsStore& st) {
         auto it = st.metadata().find("format");
         if (it == st.metadata().end() || it->second != "xe-minicpmo55-token2wav-v1" ||
             st.num_tensors() != 854)
@@ -158,13 +156,25 @@ struct MiniCPMO55Voice::Impl {
         if (ids.dtype != "I32" || ids.shape.size() != 1 || ids.shape[0] < 3 || ids.shape[0] > 150 ||
             ids.nbytes != static_cast<size_t>(ids.shape[0]) * 4)
             throw std::runtime_error("Token2wav: invalid reference length");
+    }
+
+    Impl(L0Runtime& r, ze_module_handle_t module, const string& file, const string* kernel_dir = nullptr)
+        : rt(r), mem(r) {
+        SafetensorsStore st;
+        st.open_file(file);
+        check_header(st);
+        if (kernel_dir)
+            module = rt.load_module(
+                *kernel_dir, "minicpmo55_ops",
+                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        if (!module) throw std::invalid_argument("Token2wav: missing Level Zero module");
+        const auto& ids = st.get("voice.codes");
         vector<int32_t> codes(ids.shape[0] + 3);
         std::memcpy(codes.data(), ids.data, ids.nbytes);
         // OpenBMB set_stream_cache wraps the first three prompt codes for lookahead.
         std::copy_n(codes.begin(), 3, codes.end() - 3);
         prefix = 2 * static_cast<int>(ids.shape[0]);
         capacity = prefix + history_limit;
-        auto module = rt.load_module(kernel_dir, "minicpmo55_ops");
         gemm = rt.get_kernel(module, "mcpo_voice_matmul");
         small = rt.get_kernel(module, "mcpo_voice_dot");
         normalize = rt.get_kernel(module, "mcpo_voice_norm");
@@ -572,7 +582,14 @@ struct MiniCPMO55Voice::Impl {
 };
 
 MiniCPMO55Voice::MiniCPMO55Voice(L0Runtime& rt, const string& kernel_dir, const string& path)
-    : impl_(std::make_unique<Impl>(rt, kernel_dir, path)) {}
+    : impl_(std::make_unique<Impl>(rt, nullptr, path, &kernel_dir)) {}
+MiniCPMO55Voice::MiniCPMO55Voice(L0Runtime& rt, ze_module_handle_t module, const string& path)
+    : impl_(std::make_unique<Impl>(rt, module, path)) {}
+void MiniCPMO55Voice::check_header(const std::string& path) {
+    SafetensorsStore st;
+    st.open_file(path);
+    Impl::check_header(st);
+}
 MiniCPMO55Voice::~MiniCPMO55Voice() = default;
 void MiniCPMO55Voice::reset() { impl_->reset(); }
 size_t MiniCPMO55Voice::vram_bytes() const noexcept { return impl_->mem.bytes; }
