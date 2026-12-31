@@ -84,11 +84,39 @@ void test_hy41_tool_arguments_render_in_order(const Tokenizer& tok) {
           "malformed tool-call arguments fail closed without emitting argument tags", bad_out);
 }
 
+bool load_tokenizer_fixture(const std::string& filename, const std::string& body) {
+    static int seq = 0;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("xe-tokenizer-bounds-" + std::to_string(getpid()) + "-" + std::to_string(++seq));
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / filename) << body;
+    Tokenizer tok;
+    const bool ok = tok.load(dir.string());
+    std::filesystem::remove_all(dir);
+    return ok;
+}
+
+void test_tokenizer_id_bounds() {
+    check(!load_tokenizer_fixture(
+              "tokenizer.json",
+              R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]},"added_tokens":[{"id":2147483647,"content":"<huge>","special":true}]})"),
+          "tokenizer rejects an added-token id above the allocation bound");
+    check(!load_tokenizer_fixture(
+              "tokenizer.json",
+              R"({"model":{"type":"BPE","vocab":{"a":2147483647},"merges":[]}})"),
+          "tokenizer rejects a vocab id above the allocation bound");
+    check(!load_tokenizer_fixture(
+              "tekken.json",
+              R"({"config":{"default_vocab_size":2147483647,"default_num_special_tokens":1},"vocab":[],"special_tokens":[]})"),
+          "tekken tokenizer rejects an oversized default_vocab_size");
+}
+
 } // namespace
 
 int main() {
     const Tokenizer tok = make_tokenizer();
     test_hy41_tool_arguments_render_in_order(tok);
+    test_tokenizer_id_bounds();
     if (g_fail) {
         std::fprintf(stderr, "test_hy41_template_cpu: %d FAILED\n", g_fail);
         return 1;

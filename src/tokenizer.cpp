@@ -20,6 +20,10 @@
 
 namespace {
 
+// Largest accepted tokenizer id: id_to_token_ holds one string per id (about 64 MiB at this bound).
+// Real LLM vocabularies are below ~300k; reject malformed checkpoints before allocating from their id.
+constexpr int64_t kMaxTokenizerId = 2'000'000;
+
 // UTF-8 decoding helper: advances idx, returns Unicode codepoint (or 0xFFFD on bad byte)
 inline uint32_t utf8_next(std::string_view s, size_t& idx) {
     unsigned char b0 = (unsigned char)s[idx];
@@ -1234,7 +1238,11 @@ bool Tokenizer::load(const std::string& model_dir) {
                 while (sc.peek() != '}') {
                     std::string ak = sc.read_string();
                     sc.expect(':');
-                    if (ak == "id") at.id = (int32_t)sc.read_int();
+                    if (ak == "id") {
+                        const int64_t raw_id = sc.read_int();
+                        if (raw_id < 0 || raw_id > kMaxTokenizerId) return false;
+                        at.id = static_cast<int32_t>(raw_id);
+                    }
                     else if (ak == "content") at.content = sc.read_string();
                     else if (ak == "special") at.special = sc.read_bool();
                     else if (ak == "lstrip") at.lstrip = sc.read_bool();
@@ -1265,7 +1273,9 @@ bool Tokenizer::load(const std::string& model_dir) {
                     while (sc.peek() != '}') {
                         std::string tok = sc.read_string();
                         sc.expect(':');
-                        int32_t id = (int32_t)sc.read_int();
+                        const int64_t raw_id = sc.read_int();
+                        if (raw_id < 0 || raw_id > kMaxTokenizerId) return false;
+                        int32_t id = static_cast<int32_t>(raw_id);
                         max_id = std::max(max_id, id);
                         vocab_.emplace(std::move(tok), id);
                         if (sc.peek() == ',') sc.expect(',');
@@ -1450,9 +1460,15 @@ bool Tokenizer::load_tekken(const std::string& path) {
             while (sc.peek() != '}') {
                 std::string ck = sc.read_string();
                 sc.expect(':');
-                if (ck == "default_vocab_size") default_vocab_size = (int32_t)sc.read_int();
-                else if (ck == "default_num_special_tokens") default_num_special = (int32_t)sc.read_int();
-                else if (ck == "version") version_str = sc.read_string();
+                if (ck == "default_vocab_size") {
+                    const int64_t v = sc.read_int();
+                    if (v < 0 || v > kMaxTokenizerId) return false;
+                    default_vocab_size = static_cast<int32_t>(v);
+                } else if (ck == "default_num_special_tokens") {
+                    const int64_t v = sc.read_int();
+                    if (v < 0 || v > kMaxTokenizerId) return false;
+                    default_num_special = static_cast<int32_t>(v);
+                } else if (ck == "version") version_str = sc.read_string();
                 else sc.skip_value();
                 if (sc.peek() == ',') sc.expect(',');
             }
@@ -1483,8 +1499,11 @@ bool Tokenizer::load_tekken(const std::string& path) {
                     while (sc.peek() != '}') {
                         std::string sk = sc.read_string();
                         sc.expect(':');
-                        if (sk == "rank") rs.rank = (int32_t)sc.read_int();
-                        else if (sk == "token_str") rs.token_str = sc.read_string();
+                        if (sk == "rank") {
+                            const int64_t v = sc.read_int();
+                            if (v < 0 || v > kMaxTokenizerId) return false;
+                            rs.rank = static_cast<int32_t>(v);
+                        } else if (sk == "token_str") rs.token_str = sc.read_string();
                         else if (sk == "is_control") rs.is_control = sc.read_bool();
                         else sc.skip_value();
                         if (sc.peek() == ',') sc.expect(',');
@@ -1507,8 +1526,11 @@ bool Tokenizer::load_tekken(const std::string& path) {
                 while (sc.peek() != '}') {
                     std::string vk = sc.read_string();
                     sc.expect(':');
-                    if (vk == "rank") rank = (int32_t)sc.read_int();
-                    else if (vk == "token_bytes") b64 = sc.read_string();
+                    if (vk == "rank") {
+                        const int64_t v = sc.read_int();
+                        if (v < 0 || v > kMaxTokenizerId) return false;
+                        rank = static_cast<int32_t>(v);
+                    } else if (vk == "token_bytes") b64 = sc.read_string();
                     else sc.skip_value();
                     if (sc.peek() == ',') sc.expect(',');
                 }
