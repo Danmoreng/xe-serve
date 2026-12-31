@@ -2257,8 +2257,8 @@ struct NemoChonkModel::Impl {
     // One decode step for several sequences: linear layers, experts and head run on all rows together, recurrent state,
     // KV cache and attention per sequence.
     void forward_slots(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
-        if (rows.empty() || (int)rows.size() > kNemoChonkMaxSlotRows || seqs.size() < 2) {
-            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkMaxSlotRows) +
+        if (rows.empty() || (int)rows.size() > kNemoChonkSlotRowsMax || seqs.size() < 2) {
+            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkSlotRowsMax) +
                                      " rows and several slots");
         }
         std::vector<int32_t> toks;
@@ -10348,7 +10348,7 @@ void NemoChonkModel::mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& re
     out_rows.assign(reqs.size(), {});
     ok.assign(reqs.size(), false);
     if (!d.mtp.loaded || reqs.empty()) return;
-    if ((int)reqs.size() > kNemoChonkMaxSlotRows) throw std::runtime_error("NemoChonk: too many slots for one draft pass");
+    if ((int)reqs.size() > kNemoChonkSlotRowsMax) throw std::runtime_error("NemoChonk: too many slots for one draft pass");
     const int was = d.active_seq;
     std::vector<int32_t> toks;
     std::vector<NemoChonkSlotRow> rows;
@@ -11316,8 +11316,8 @@ void NemoChonkPipeline::forward_topk(const std::vector<int32_t>& tokens, int pos
 
 void NemoChonkPipeline::forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
     if (tp_mode_) {
-        if (rows.empty() || (int)rows.size() > kNemoChonkMaxSlotRows) {
-            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkMaxSlotRows) + " rows");
+        if (rows.empty() || (int)rows.size() > kNemoChonkSlotRowsMax) {
+            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkSlotRowsMax) + " rows");
         }
         // Refuse a bad row before either rank runs: a throw inside one rank after a collective would poison the group.
         for (const auto& r : rows) {
