@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -211,6 +212,32 @@ inline Sha256Digest hash_visual_result(int grid_h, int grid_w,
     return sha256_bytes(buf);
 }
 
+// Validates raw-frame dimensions/stride against the bytes actually supplied by the caller before any
+// encoder or cache copies height * stride bytes. A zero or negative stride means tightly packed rows;
+// positive strides too large for the payload fail closed without overflowing size_t.
+inline bool validate_raw_frame_payload(int width, int height, int stride_bytes, RawPixelFormat fmt,
+                                       size_t payload_bytes, int& effective_stride, std::string& err) {
+    constexpr int kMaxRawDimension = 16384;
+    if (width <= 0 || height <= 0 || width > kMaxRawDimension || height > kMaxRawDimension) {
+        err = "SpatialPatchCache: invalid raw frame dimensions";
+        return false;
+    }
+    const size_t ch = static_cast<size_t>(raw_pixel_bytes(fmt));
+    const size_t min_stride = static_cast<size_t>(width) * ch;
+    const size_t stride = stride_bytes > 0 ? static_cast<size_t>(stride_bytes) : min_stride;
+    if (stride < min_stride) {
+        err = "SpatialPatchCache: stride_bytes smaller than row width";
+        return false;
+    }
+    if (stride > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        stride > payload_bytes / static_cast<size_t>(height)) {
+        err = "SpatialPatchCache: pixel buffer smaller than height * stride";
+        return false;
+    }
+    effective_stride = static_cast<int>(stride);
+    return true;
+}
+
 } // namespace spatial
 
 // Session-scoped 32x32 super-patch spatial vision cache for real-time CUA loops.
@@ -239,7 +266,7 @@ public:
 
     bool ingest_raw_frame(Qwen4VisionEncoder& enc,
                           const std::string& session_id,
-                          const uint8_t* pixels, int width, int height, int stride_bytes,
+                          const uint8_t* pixels, size_t pixels_bytes, int width, int height, int stride_bytes,
                           RawPixelFormat fmt,
                           bool force_full_refresh,
                           bool emit_sparse_delta,
@@ -251,16 +278,16 @@ public:
         };
         const auto t0 = Clock::now();
         const int factor = enc.cfg_.patch_size * enc.cfg_.spatial_merge_size; // 32
-        const int ch = raw_pixel_bytes(fmt);
-        if (!pixels || width <= 0 || height <= 0) {
+        if (!pixels) {
             err = "SpatialPatchCache: invalid raw frame dimensions";
             return false;
         }
-        if (stride_bytes <= 0) stride_bytes = width * ch;
-        if (stride_bytes < width * ch) {
-            err = "SpatialPatchCache: stride_bytes smaller than row width";
+        int effective_stride = 0;
+        if (!spatial::validate_raw_frame_payload(width, height, stride_bytes, fmt, pixels_bytes,
+                                                 effective_stride, err)) {
             return false;
         }
+        stride_bytes = effective_stride;
 
         const bool aligned = (width % factor == 0) && (height % factor == 0) &&
                              (int64_t)width * height >= enc.cfg_.min_pixels &&

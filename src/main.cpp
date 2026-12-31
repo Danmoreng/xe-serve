@@ -4139,7 +4139,7 @@ struct Qwen4FrameIngestRuntime {
             [this, enc](const xe2::FrameIngestJobSpec& spec, xe2::SpatialIngestResult& out, std::string& err) -> bool {
                 if (spec.is_raw) {
                     return spatial_cache.ingest_raw_frame(
-                        *enc, spec.session_id, spec.payload.data(), spec.width, spec.height,
+                        *enc, spec.session_id, spec.payload.data(), spec.payload.size(), spec.width, spec.height,
                         spec.stride_bytes, spec.fmt, spec.force_full, spec.sparse_delta, out, err);
                 }
                 auto emb = std::make_shared<std::vector<uint16_t>>();
