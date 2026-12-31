@@ -176,6 +176,29 @@ int main() {
         check("should_delegate false without peer", !dc.should_delegate(4096));
     }
 
+    // 1b. Fail closed at the server boundary: unauthenticated non-loopback or wildcard binds are rejected
+    // even when a caller constructs PdPrefillWorkerServer directly instead of going through main().
+    {
+        auto probe = [&](const std::string& host, const std::string& key, bool want_ok, const char* name) {
+            xe2::pd::PdDisaggConfig cfg;
+            cfg.role = xe2::pd::PdRole::Prefill;
+            cfg.bind_host = host;
+            cfg.bind_port = 0;
+            cfg.shared_key = key;
+            xe2::pd::PdPrefillWorkerServer srv(
+                cfg, exp,
+                [](const xe2::pd::PdPrefillRequest&, xe2::pd::PdFrameWriter&, std::string&) { return false; });
+            std::string err;
+            const bool ok = srv.start(err);
+            if (ok) srv.stop();
+            check(name, ok == want_ok && (want_ok || !err.empty()));
+        };
+        probe("0.0.0.0", "", false, "empty key refuses wildcard 0.0.0.0 PD bind");
+        probe("", "", false, "empty key refuses empty (wildcard) PD bind host");
+        probe("0.0.0.0", "pd-key", true, "non-loopback PD bind with shared key starts");
+        probe("127.0.0.1", "", true, "empty key still allowed on loopback PD bind");
+    }
+
     // 2. Full loopback transfer + bit-exact sink & snapshot + SHA-256 + auth success
     {
         xe2::pd::PdDisaggConfig scfg;
