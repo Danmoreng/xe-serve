@@ -6785,7 +6785,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
             k_qsa_sparse_verify_xmx_s1_mf_ = l0_.get_kernel(mod_kv_mf_, "qwen4_qsa_sparse_verify_xmx_s1_m" + bs);
         }
         if (kv_layout_.v_quant == Q4KvQuant::ManifoldS4d2b) {
-            k_mf_val_coherence_s4d2_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_mf_value_coherence_p16_s4d2");
+            // The online c_b* refinement is part of this layout's stored scale contract, not an optional extra:
+            // required load, so a pack without it fails closed instead of silently serving uncorrected V scales.
+            k_mf_val_coherence_s4d2_ = l0_.get_kernel(mod_kv_mf_128_, "qwen4_mf_value_coherence_p16_s4d2");
         }
         k_attn_dec_s2_mf_    = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_stage2_mf");
         k_ms_qkv_rope_mf_    = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_ms_qkv_gate_rope_store_m" + bs);
