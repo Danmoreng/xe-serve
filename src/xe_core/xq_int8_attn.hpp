@@ -222,8 +222,9 @@ std::vector<uint16_t> xq_attend_row(const XqQPlanes& q, const XqKv& kv, const st
 }
 
 // Shared-KV verify minimum-row dispatch gate (used by Qwen4Engine::launch_qsa_shared_verify and CPU tests).
-// Only XQ-I8 (int64 P'.V accumulation) is mathematically M-invariant across M=1..16, so only Int8Xq allows
-// M=1 by default; INT4 / Manifold / k8v4 / BF16 require M >= 2 so M=1 stays on proven per-row kernels.
+// Every format requires M >= 2, so M=1 stays on the per-row kernels. Int8Xq is also off by default: it is M-invariant
+// in itself, but the serial, multi-slot and zero-copy INT8 paths run per-row FP32 kernels that round differently, so a
+// mix of the two breaks greedy spec-vs-serial parity.
 enum class QsaSharedVerifyFormat : uint8_t {
     Bf16 = 0,
     Int8Xq = 1,
@@ -234,8 +235,8 @@ enum class QsaSharedVerifyFormat : uint8_t {
 
 struct QsaSharedVerifyGate {
     bool shared_kv_enabled = true;  // !XE_DISABLE_SHARED_KV_VERIFY && !XE_NO_QSA_SPARSE_XMX
-    bool xq_i8_enabled = true;      // !XE_DISABLE_3PLANE_INT8_ATTN
-    int min_m_override = 0;         // 0 = auto (1 for Int8Xq, 2 for all others); >= 1 overrides
+    bool xq_i8_enabled = false;     // XE_DISABLE_3PLANE_INT8_ATTN=0 opts in
+    int min_m_override = 0;         // 0 = auto (2 for every format); >= 1 overrides
 };
 
 inline constexpr int qsa_shared_verify_min_m(QsaSharedVerifyFormat fmt, int min_m_override = 0) noexcept {
