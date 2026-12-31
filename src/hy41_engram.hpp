@@ -109,7 +109,6 @@ public:
     bool is_exl3_trellis() const noexcept { return !tables_.empty() && tables_[0].is_exl3_trellis; }
     uint64_t cache_hits() const { return hits_.load(std::memory_order_relaxed); }
     uint64_t cache_misses() const { return misses_.load(std::memory_order_relaxed); }
-    void clear_cache();
 
 private:
     static constexpr int64_t kEmptyKey = std::numeric_limits<int64_t>::min();

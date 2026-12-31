@@ -4085,7 +4085,6 @@ struct Glm5NextModel::Impl {
     // reads x_hc. The producer waits for free only before reusing the target, so the steady-state pipeline does
     // not serialize on the copy. Missing peer access, XE_PP_NO_P2P=1, shape changes during arena rebuilds, or
     // XE_GLM5_PP_HOST_BOUNCE=1 fall back to the synchronized pinned-host relay.
-    static bool link_env_ok() { return glm5_link_env_ok(); }
     void disable_link_consumer(const char* why) {
         if (link_consumer_.exchange(false)) {
             std::fprintf(stderr, "[glm5_next] stage hand-off over P2P off (%s): pinned host relay\n", why);
@@ -5898,13 +5897,6 @@ struct Glm5NextModel::Impl {
                   big1, big3, lw.kda.o_norm, big2, cfg.linear_num_heads, cfg.rms_norm_eps);
         project("kda.o", lw.kda.o, big2, out, M);
         prof_end(kPhKda, M);
-    }
-
-    static float bf16_to_float(uint16_t v) {
-        uint32_t u = (uint32_t)v << 16;
-        float f;
-        std::memcpy(&f, &u, 4);
-        return f;
     }
 
     // Device-side compression: stage the pending tail rows plus the whole chunk contiguously, compress all

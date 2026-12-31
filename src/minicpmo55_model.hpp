@@ -135,13 +135,6 @@ public:
     // Read raw FP32 {listen_logit, speak_logit} from the last logits row for duplex controllers.
     std::pair<float, float> read_last_listen_speak_logits();
 
-    // Binary listen/speak decision over the last logits row (exact FP32 softmax, p_speak > threshold).
-    MiniCPMO55LsDecision eval_last_listen_speak_decision(double threshold = 0.3,
-                                                         bool open_turn = false,
-                                                         bool turn_interrupted = false,
-                                                         int remaining_force_listen = 0,
-                                                         bool revised_open_turn_priority = false);
-
     // Exact host byte size of capture_kv_snapshot() at the current kv_cursor (checked before D2H).
     size_t estimated_kv_snapshot_bytes() const noexcept;
 

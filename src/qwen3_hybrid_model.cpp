@@ -4170,13 +4170,6 @@ void Qwen3HybridEngine::invalidate_m1_sample_cache() {
     m1_topk_consumed_ = false;
 }
 
-void Qwen3HybridEngine::destroy_m1_sample_graphs() {
-    if (!l0_.dma_fault_poisoned_) l0_.sync();
-    for (auto& cl : graph_m1_topk_) { l0_.destroy_recorded(cl); cl = nullptr; }
-    for (auto& cl : graph_m1_mass_) { l0_.destroy_recorded(cl); cl = nullptr; }
-    m1_mass_graph_temp_ = 0.0f;
-}
-
 void Qwen3HybridEngine::invalidate_step_graphs() {
     const int mode = int(use_dpas_m1_) + 2 * int(verify_w4a8_);
     if (mode == graph_mode_) return;

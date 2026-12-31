@@ -76,19 +76,6 @@ inline MiniCPMO55LsDecision evaluate_minicpmo55_ls_decision(float logit_listen,
     return d;
 }
 
-// Speech conditioning pair retained for Talker synthesis (Section 8.1).
-// Stores owned post-final-norm BF16[2048] row aligned with the consumed token_id.
-struct MiniCPMO55SpeechPair {
-    uint64_t session_id = 0;
-    uint64_t epoch = 0;
-    uint64_t unit_index = 0;
-    uint64_t turn_id = 0;
-    int position = 0;
-    int32_t token_id = 0;
-    bool is_turn_end = false;
-    std::vector<uint16_t> norm_hidden_bf16; // 2048 elements
-};
-
 // Exact eager Talker acoustic chunk sampler (Section 8.2 item 3).
 // - Full 6,562-code vocabulary (NO top-k / top-p truncation).
 // - Divide FP32 logits by temperature (default 0.8).

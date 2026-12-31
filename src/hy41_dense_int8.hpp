@@ -147,12 +147,4 @@ inline Hy41Int8Weight quantize_bf16_to_int8(const uint16_t* bf16_w, int N, int K
     return out;
 }
 
-// Dequantize a single element (useful for CPU unit tests and parity checks).
-inline float dequantize_int8_elem(const Hy41Int8Weight& w, int n, int k) noexcept {
-    const float q = static_cast<float>(w.data[static_cast<size_t>(n) * static_cast<size_t>(w.K) + static_cast<size_t>(k)]);
-    if (w.group_size == 0) return q * w.scales[static_cast<size_t>(n)];
-    const int n_groups = (w.K + 127) / 128;
-    return q * w.scales[static_cast<size_t>(n) * static_cast<size_t>(n_groups) + static_cast<size_t>(k / 128)];
-}
-
 }  // namespace xe2

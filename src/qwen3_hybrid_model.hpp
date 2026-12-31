@@ -536,7 +536,6 @@ private:
     ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
     ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
     void invalidate_m1_sample_cache();
-    void destroy_m1_sample_graphs();
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                           bool compute_lm_head, float* dump_last_logits, bool is_verify);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);

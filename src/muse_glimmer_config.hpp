@@ -369,13 +369,6 @@ struct MuseGlimmerConfig {
         return false;
     }
 
-    static bool is_muse_glimmer_dir(const std::string& model_dir) {
-        std::ifstream ifs(std::filesystem::path(model_dir) / "config.json");
-        if (!ifs) return false;
-        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        return is_muse_glimmer_config_json(txt);
-    }
-
     static MuseGlimmerConfig from_dir(const std::string& model_dir) {
         const std::filesystem::path dir(model_dir);
         JsonVal root;

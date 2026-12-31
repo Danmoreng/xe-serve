@@ -122,10 +122,6 @@ inline uint16_t mg_f32_to_f16_cpu(float f) noexcept {
     return (uint16_t)(sign | ((uint32_t)e << 10) | hm);
 }
 
-inline size_t ceil_div(size_t a, size_t b) noexcept {
-    return (a + b - 1) / b;
-}
-
 inline uint32_t ceil_div_u32(int a, int b) noexcept {
     return (uint32_t)((a + b - 1) / b);
 }
@@ -10073,7 +10069,6 @@ void MuseGlimmerModel::reset_kv() {
 
 bool MuseGlimmerModel::has_dflash() const { return impl_->df.loaded; }
 int MuseGlimmerModel::dflash_max_k() const { return impl_->df.loaded ? (impl_->df.cfg.block_size - 1) : 0; }
-int MuseGlimmerModel::dflash_block_size() const { return impl_->df.loaded ? impl_->df.cfg.block_size : 0; }
 void MuseGlimmerModel::dflash_reset() {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
     impl_->df.ctx_pos = 0;
@@ -10261,7 +10256,6 @@ bool MuseGlimmerModel::link_inbox_ready(size_t bytes, int slot) const {
 void MuseGlimmerModel::link_tp_peers() { impl_->link_tp_peers(); }
 float MuseGlimmerModel::last_argmax_val() const { return impl_->last_argmax_v; }
 int MuseGlimmerModel::vocab_shard_offset() const { return impl_->v_off; }
-int MuseGlimmerModel::vocab_shard_size() const { return impl_->v_local; }
 
 std::string MuseGlimmerModel::describe() const {
     char buf[256];

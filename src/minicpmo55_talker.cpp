@@ -11,17 +11,6 @@
 
 namespace xe2 {
 
-namespace {
-
-inline float mcpo_tts_bf16_to_f32(uint16_t b) noexcept {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-} // namespace
-
 void* MiniCPMO55Talker::alloc_dev(size_t bytes) {
     void* p = l0_.alloc_device(bytes);
     dev_allocs_.push_back({p, bytes});

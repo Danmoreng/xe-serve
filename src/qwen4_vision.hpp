@@ -74,15 +74,6 @@ struct Qwen4VisionTiming {
     }
 };
 
-// One encoded image ready to scatter into a Qwen4 prompt.
-struct Qwen4ImageInput {
-    int grid_h = 0;
-    int grid_w = 0;
-    int num_tokens = 0; // (grid_h / 2) * (grid_w / 2)
-    uint64_t content_hash = 0;
-    std::vector<uint16_t> embeds_bf16; // [num_tokens * 2048] BF16
-};
-
 // Prompt-level multimodal attachment passed into Qwen4Engine / Qwen4TPGroup.
 struct Qwen4VisionContext {
     struct RotaryTail {

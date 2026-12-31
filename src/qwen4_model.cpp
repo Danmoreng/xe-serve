@@ -21369,11 +21369,6 @@ bool Qwen4Engine::sam_tree_active() const noexcept {
     return sam_tree_ != nullptr && Qwen4SamTreeSession::env_enabled();
 }
 
-void Qwen4Engine::sync_sam_cost_model(const Qwen4VerifyCost& vc) {
-    if (!sam_tree_) return;
-    sam_tree_->cost_model() = qwen4_make_spec_cost_model(vc, cfg_.num_experts, cfg_.top_k);
-}
-
 void Qwen4Engine::observe_sam_tree_committed(int cur_tok, const int* accepted, int n_acc) noexcept {
     if (!sam_tree_) return;
     sam_tree_->observe_token(static_cast<int32_t>(cur_tok));

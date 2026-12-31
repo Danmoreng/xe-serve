@@ -683,15 +683,6 @@ Hy41EngramStore::~Hy41EngramStore() {
     }
 }
 
-void Hy41EngramStore::clear_cache() {
-    std::lock_guard<std::mutex> lk(io_mu_);
-    for (auto& c : caches_) {
-        c.reset_entries();
-    }
-    hits_.store(0, std::memory_order_relaxed);
-    misses_.store(0, std::memory_order_relaxed);
-}
-
 void Hy41EngramStore::rollback_in_flight_locked() noexcept {
     for (const auto& u : ureads_) {
         LayerCache& c = caches_[(size_t)u.el];

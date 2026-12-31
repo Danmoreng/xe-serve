@@ -1516,7 +1516,6 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_x3_expert_rot = nullptr, k_x3_expert_rot_wg = nullptr;
     ze_kernel_handle_t k_x3_expert_rot_asum = nullptr, k_x3_expert_rot_i8 = nullptr;
     static constexpr int kX3DecPairs = 64;
-    static constexpr int kX3DecInts = 4 * kX3DecPairs;
     static constexpr int kX3MaxPairs = 16 * 16;
     int x3_dec_pairs = kX3DecPairs;
     bool x3_wide_verify = false;
@@ -8750,15 +8749,6 @@ static inline void exl3_pack_cache_save(const std::string& dir, uint64_t key, in
                                         const uint8_t* slot, size_t slot_bytes) {
     std::ofstream f(exl3_pack_cache_path(dir, key, bits1, bits2), std::ios::binary | std::ios::trunc);
     f.write(reinterpret_cast<const char*>(slot), static_cast<std::streamsize>(slot_bytes));
-}
-
-// Packed-slab record <-> padded host-slot layout (pieces copied, padding skipped).
-static inline void exl3_cache_slot_to_record(const Exl3PackCacheGeom& g, const uint8_t* slot, uint8_t* rec) {
-    size_t off = 0;
-    for (int p = 0; p < 4; ++p) {
-        std::memcpy(rec + off, slot + g.off[p], g.bytes[p]);
-        off += g.bytes[p];
-    }
 }
 
 void NemoChonkModel::Impl::x3_load_experts_resident(SafetensorsStore& st, bool with_mtp) {

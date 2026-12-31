@@ -9269,14 +9269,6 @@ void DeepseekV41Pipeline::reset_slot(int slot) {
     stages_.front()->reset_slot(slot);
 }
 
-int DeepseekV41Pipeline::prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
-                                           std::vector<float>* logits, bool seed_dspark,
-                                           std::function<bool()> should_abort, bool skip_output,
-                                           const std::function<bool(int)>& on_progress) {
-    bind_slot(slot);
-    return prefill_from(prompt, start_pos, chunk_size, logits, seed_dspark, std::move(should_abort), skip_output, on_progress);
-}
-
 std::vector<int32_t> DeepseekV41Pipeline::forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits) {
     if (ep_mode_ || stages_.size() != 1) throw std::runtime_error("Fail-closed: deepseek_v41 forward_slots requires single GPU (--pp 1, no --ep)");
     const auto t0 = std::chrono::steady_clock::now();

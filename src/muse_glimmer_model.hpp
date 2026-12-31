@@ -283,7 +283,6 @@ public:
     // Native DFlash-2 assistant API (attached on last stage / 1x GPU / TP2 ranks)
     bool has_dflash() const;
     int dflash_max_k() const;
-    int dflash_block_size() const;
     void dflash_reset();
     void dflash_observe_tokens(const int32_t* ids, int n);
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
@@ -337,7 +336,6 @@ public:
     bool tp2() const { return opt_.tp_size > 1; }
     float last_argmax_val() const;
     int vocab_shard_offset() const;
-    int vocab_shard_size() const;
 
     const MuseGlimmerConfig& config() const { return cfg_; }
     int max_seq_len() const { return opt_.max_seq_len; }
