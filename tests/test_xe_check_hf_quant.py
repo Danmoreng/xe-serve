@@ -299,6 +299,33 @@ def main():
               and mixed["expert_bitrates"] == {"3": 1}
               and mixed["all_bitrates"] == {"2.5": 1, "3": 1, "4": 1})
 
+        ds_low = tmp / "ds-155"
+        ds_low.mkdir()
+        write_json(ds_low / "config.json", {"model_type": "deepseek_v41", "vocab_size": 129280, "num_hidden_layers": 40, "n_routed_experts": 384, "engram_n_heads": 8, "engram_max_ngram_size": 3})
+        write_json(ds_low / "quantization_config.json", {
+            "quant_method": "exl3", "bits": 1.55, "codebook": "mul1",
+            "tensor_storage": {
+                "layers.0.ffn.experts.0.w1": {"bits_per_weight": 1.0, "stored_tensors": {"x": {"n_bytes": 10}}},
+                "layers.0.ffn.experts.1.w1": {"bits_per_weight": 1.5, "stored_tensors": {"x": {"n_bytes": 15}}},
+            },
+        })
+        write_json(ds_low / "model.safetensors.index.json", {"metadata": {"total_size": 1}, "weight_map": {"layers.0.ffn.experts.0.w1.mul1": "a.safetensors", "layers.0.ffn.experts.0.w1.trellis": "a.safetensors"}})
+        ds_low_rep = xq.inspect_target(str(ds_low))
+        check("DeepSeek-V4.1 allows 1.0 and 1.5 bpw EXL3 experts", ds_low_rep["compatibility"]["compatible"] is True)
+
+        q_low = tmp / "qwen-15"
+        q_low.mkdir()
+        write_json(q_low / "config.json", {"model_type": "qwen4_moe"})
+        write_json(q_low / "quantization_config.json", {
+            "quant_method": "exl3", "bits": 1.5, "codebook": "mul1",
+            "tensor_storage": {
+                "model.layers.0.mlp.experts.0.gate_proj": {"bits_per_weight": 1.5, "stored_tensors": {"x": {"n_bytes": 15}}},
+            },
+        })
+        write_json(q_low / "model.safetensors.index.json", {"metadata": {"total_size": 1}, "weight_map": {"w.mul1": "a.safetensors"}})
+        q_low_rep = xq.inspect_target(str(q_low))
+        check("non-DeepSeek families still reject 1.5 bpw EXL3 experts", not q_low_rep["compatibility"]["compatible"])
+
         bad = tmp / "bad-mcg"
         bad.mkdir()
         write_json(bad / "config.json", {"model_type": "qwen4_moe"})

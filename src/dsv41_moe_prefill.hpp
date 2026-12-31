@@ -33,6 +33,7 @@ namespace xe2 {
 struct Dsv41MoePrefillKernels {
     ze_kernel_handle_t actq = nullptr;                              // exl3_moe_input_had128_actq_slab_g128 (decode128)
     ze_kernel_handle_t rot = nullptr;                               // exl3_moe_input_had128_slab_bf16 (decode128)
+    ze_kernel_handle_t dec_b2 = nullptr;                            // exl3_mul1_moe_dec_slab_b2 (decode128)
     ze_kernel_handle_t dec_b3 = nullptr;                            // exl3_mul1_moe_dec_slab_b3 (decode128)
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> dec{};      // exl3_mul1_moe_dec_slab_b4..b16 (decode128)
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> pre_i8{};    // exl3_mul1_moe_pre_i8_slab_b4..b10 (qwen4_exl3)
@@ -46,7 +47,7 @@ struct Dsv41MoePrefillKernels {
 
     ze_kernel_handle_t dec_kernel(int bits2) const {
         const int idx = exl3_bits2_index(bits2);
-        const ze_kernel_handle_t k = bits2 == 3 ? dec_b3 : (idx >= 0 ? dec[(size_t)idx] : nullptr);
+        const ze_kernel_handle_t k = bits2 == 2 ? dec_b2 : (bits2 == 3 ? dec_b3 : (idx >= 0 ? dec[(size_t)idx] : nullptr));
         if (k == nullptr) throw std::runtime_error("Fail-closed: no grouped EXL3 MoE decode kernel for bits2=" + std::to_string(bits2));
         return k;
     }

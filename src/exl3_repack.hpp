@@ -114,7 +114,7 @@ inline uint16_t exl3_nearest_code(int k, uint32_t ctx, float x) {
 // until stable. The result is a valid raw trellis for exl3_pack_supertile_into at dst_bits2.
 inline void exl3_repack_trellis_bits2(const uint16_t* src, int K, int N, int src_bits2, int dst_bits2,
                                       std::vector<uint16_t>& dst) {
-    if (!exl3_valid_bits2_with_b3(src_bits2) || !exl3_moe_valid_bits2(dst_bits2) ||
+    if (!exl3_valid_bits2_low(src_bits2) || !exl3_moe_valid_bits2(dst_bits2) ||
         K <= 0 || (K & 15) != 0 || N <= 0 || (N & 15) != 0) {
         throw std::runtime_error("Fail-closed: exl3_repack_trellis_bits2 invalid geometry/bits2");
     }

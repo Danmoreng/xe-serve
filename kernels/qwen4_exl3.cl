@@ -148,6 +148,16 @@ inline uint4 exl3_tile_u8_from_v4(const uint v0, const uint v1, const uint v2, c
 inline uint exl3_sel_lo(const uint r, const uint rx, const int ch) { return (ch == 0) ? r : rx; }
 inline uint exl3_sel_hi(const uint r, const uint rx, const int ch) { return (ch == 0) ? rx : r; }
 
+// --- b2 (K=1.0): 0.5 row/tile (4 rows/blk), shifts (15, 14, 13, 12); branchless select ---
+inline void exl3_b2_build_v4(const uint w, const int ch, uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint wp = intel_sub_group_shuffle_up(w, w, 1);
+    const uint m0 = (uint)(-(ch == 0));
+    *v0 = select((wp << 20) | (w >> 12), (wp << 16) | (w >> 16), m0);
+    *v1 = select((wp << 28) | (w >>  4), (wp << 24) | (w >>  8), m0);
+    *v2 = select( w <<  4,                w,                     m0);
+    *v3 = select( w << 12,                w <<  8,               m0);
+}
+
 // --- b3 (K=1.5, fractional MASK=0xAAAA): 3 rows per 4 tiles (6 rows/blk), shifts (15, 13, 12, 10) ---
 inline void exl3_b3_build_v4_from_w2(const uint w0, const uint w1, const int ch,
                                      uint* v0, uint* v1, uint* v2, uint* v3) {
@@ -2495,6 +2505,24 @@ kernel void exl3_moe_weighted_reduce(
 //   STEP_PAIR(P_IDX, B0_T, B1_T) runs on each of the 4 pairs P_IDX in 0..3 inside blk.
 // =========================================================================
 
+// --- b2 (rows_per_blk = 4, 1 load of 4 rows -> 4 pairs x 1 row) ---
+#define EXL3_BLK_STEP_b2(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    const uint4 _w = __builtin_IB_subgroup_block_read_flat_u32_m4k16v1( \
+        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 4)); \
+    const uint _wa[4] = {_w.s0, _w.s1, _w.s2, _w.s3}; \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint _r = _wa[_p]; \
+        const uint _rx = sub_group_shuffle_xor(_r, 8); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b2_build_v4(exl3_sel_lo(_r, _rx, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 14u, 13u, 12u); \
+        exl3_b2_build_v4(exl3_sel_hi(_r, _rx, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 14u, 13u, 12u); \
+        STEP_PAIR(_p, _b0, _b1); \
+    } \
+}
+
 // --- b3 (rows_per_blk = 6, 1 load of 6 rows -> 2 halves x 3 rows) ---
 #define EXL3_BLK_STEP_b3(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
     const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
@@ -2846,7 +2874,8 @@ kernel void KNAME( \
 #define EXL3_DEC_MB_STEP(P_IDX, B0_T, B1_T) \
     EXL3_DEC_MB_PAIR(blk * 128 + (P_IDX) * 32, (B0_T), (B1_T))
 
-// 10 Dense Decode Kernels (b3..b16, BF16 output)
+// 11 Dense Decode Kernels (b2..b16, BF16 output)
+EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b2,   4, EXL3_BLK_STEP_b2,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
@@ -2960,6 +2989,7 @@ kernel void KNAME( \
     EXL3_DENSE_DEC_SK_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN, EXL3_DEC_SK_EPI_M1, (int)get_group_id(0) * 128) \
 }
 
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b2,   4, EXL3_BLK_STEP_b2,  exl3_tile_f16_raw_from_v4)
 EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_raw_from_v4)
 EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_raw_from_v4)
 EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4)
@@ -5175,7 +5205,8 @@ EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b10, 20, EXL3_BLK_STEP_b10, exl3_tile
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw,     float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw,     float, EXL3_DEC_STORE_F32)
 
-// 10 slab-addressed grouped routed-MoE Decode Kernels (b3..b16, BF16 output, 1..16 rows per expert + dual projection)
+// 11 slab-addressed grouped routed-MoE Decode Kernels (b2..b16, BF16 output, 1..16 rows per expert + dual projection)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b2,   4, EXL3_BLK_STEP_b2,  exl3_tile_f16_raw_from_v4)
 EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_raw_from_v4)
 EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_raw_from_v4)
 EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4)
@@ -7204,6 +7235,7 @@ kernel void KNAME( \
 }
 
 // 9 Dense Exact FP16 Prefill Kernels (b4..b16)
+EXL3_DEFINE_DENSE_PRE_F16(exl3_mul1_dense_pre_f16_b2,   4, EXL3_BLK_STEP_b2,  exl3_tile_f16_exact_from_v4)
 EXL3_DEFINE_DENSE_PRE_F16(exl3_mul1_dense_pre_f16_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_exact_from_v4)
 EXL3_DEFINE_DENSE_PRE_F16(exl3_mul1_dense_pre_f16_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_exact_from_v4)
 EXL3_DEFINE_DENSE_PRE_F16(exl3_mul1_dense_pre_f16_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_exact_from_v4)

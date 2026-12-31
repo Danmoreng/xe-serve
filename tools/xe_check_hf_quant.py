@@ -26,6 +26,7 @@ from pathlib import Path
 GIB = 1024.0 ** 3
 USER_AGENT = "xe-serve-quant-check/1.0"
 ALLOWED_EXPERT_BPW = {2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0}
+ALLOWED_DEEPSEEK_EXPERT_BPW = {1.0, 1.5} | ALLOWED_EXPERT_BPW
 DEEPSEEK_ENGRAM_GIB = 189.0
 
 
@@ -639,9 +640,12 @@ def compatibility_report(report):
             errors.append(f"EXL3 codebook {q.get('codebook')!r} is not mul1; xe-serve rejects it fail-closed")
         else:
             warnings.append("EXL3 codebook is not declared; inspect .mul1 scalars before serving")
-        if q.get("unsupported_expert_bitrates"):
-            vals = ", ".join(f"{x:g}" for x in q["unsupported_expert_bitrates"])
-            errors.append(f"expert bitrate(s) outside the xe-serve kernel set 2.0..6.0 bpw: {vals}")
+        allowed_bpw = ALLOWED_DEEPSEEK_EXPERT_BPW if family["key"] == "deepseek_v41" else ALLOWED_EXPERT_BPW
+        bad_expert_bpw = [x for x in (q.get("unsupported_expert_bitrates") or []) if float(x) not in allowed_bpw]
+        if bad_expert_bpw:
+            bpw_range = "1.0..6.0" if family["key"] == "deepseek_v41" else "2.0..6.0"
+            vals = ", ".join(f"{x:g}" for x in bad_expert_bpw)
+            errors.append(f"expert bitrate(s) outside the xe-serve kernel set {bpw_range} bpw: {vals}")
         if ws["mcg_entries"]:
             errors.append(f"found {ws['mcg_entries']} .mcg tensor entries; xe-serve is mul1-first")
         if not ws["mul1_entries"]:

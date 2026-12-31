@@ -266,7 +266,7 @@ static void test_small_all_bitrates() {
     const int H = 256, I = 128;
     std::mt19937 rng(20261216u);
     const bool has_avx2 = exl3_cpu_cold_detect_isa() == Exl3CpuColdIsa::Avx2;
-    for (int bits2 : {4, 5, 6, 7, 8, 10, 12}) {
+    for (int bits2 : {2, 3, 4, 5, 6, 7, 8, 10, 12}) {
         std::vector<SynthExpert> experts;
         experts.push_back(make_synth_expert(H, I, bits2, bits2, bits2, 0.25f, 0.55f, rng));
         TaskSpec sp;
@@ -509,8 +509,8 @@ static void test_async_and_validation() {
     expect_throw([&] { pv.submit_async(x.data(), M, &bad, one, 10.0f, vo.data()); }, "misaligned trellis offset");
     bad = tasks[0]; bad.off[1] += 1;
     expect_throw([&] { pv.submit_async(x.data(), M, &bad, one, 10.0f, vo.data()); }, "misaligned suh offset");
-    bad = tasks[0]; bad.bits2[0] = 3;
-    expect_throw([&] { pv.submit_async(x.data(), M, &bad, one, 10.0f, vo.data()); }, "unsupported bits2=3");
+    bad = tasks[0]; bad.bits2[0] = 1;
+    expect_throw([&] { pv.submit_async(x.data(), M, &bad, one, 10.0f, vo.data()); }, "unsupported bits2=1");
     bad = tasks[0]; bad.bits2[1] = 9;
     expect_throw([&] { pv.submit_async(x.data(), M, &bad, one, 10.0f, vo.data()); }, "unsupported bits2=9");
     bad = tasks[0]; bad.bits2[2] = 16;

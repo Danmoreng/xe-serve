@@ -513,6 +513,7 @@ def check_kernel_abi():
             st = var_struct_type[m_mh.group(1)]
             cands = set()
             cands.update(struct_field_amap.get((st, "dec"), set()))
+            cands.update(struct_field_kmap.get((st, "dec_b2"), set()))
             cands.update(struct_field_kmap.get((st, "dec_b3"), set()))
             if cands:
                 return cands

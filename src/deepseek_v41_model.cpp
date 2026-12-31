@@ -1195,7 +1195,7 @@ static int dsv41_check_exl3_trellis(const SafetensorsStore& st, const std::strin
         throw std::runtime_error("Fail-closed: EXL3 trellis " + prefix + ".trellis has invalid dtype/shape");
     }
     const int bits2 = (int)(tr.shape[2] / 8);
-    if (!exl3_valid_bits2_with_b3(bits2)) {
+    if (!exl3_valid_bits2_low(bits2)) {
         throw std::runtime_error("Fail-closed: unsupported EXL3 bitrate bits2=" + std::to_string(bits2) + " at " + prefix);
     }
     if (suh.dtype != "F16" || suh.shape != std::vector<int64_t>{Kd}) {
@@ -1451,6 +1451,8 @@ void DeepseekV41Model::load_exl3_kernels() {
     };
     k_exl3_in_f16_ = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_input_had128_bf16"), "exl3_input_had128_bf16");
     k_exl3_in_i8_  = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
+    k_exl3_dense_dec_b2_ = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b2"), "exl3_mul1_dense_dec_b2");
+    k_exl3_dense_pre_f16_b2_ = assert_zero_spill(rt_->get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b2"), "exl3_mul1_dense_pre_f16_b2");
     k_exl3_dense_dec_b3_ = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b3"), "exl3_mul1_dense_dec_b3");
     k_exl3_dense_pre_f16_b3_ = assert_zero_spill(rt_->get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b3"), "exl3_mul1_dense_pre_f16_b3");
     k_exl3_dense_dec_[0] = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b4"),  "exl3_mul1_dense_dec_b4");
@@ -1509,6 +1511,7 @@ void DeepseekV41Model::load_exl3_kernels() {
     }
     if (grouped_moe_) {
         k_exl3_moe_rot_slab_ = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_moe_input_had128_slab_bf16"), "exl3_moe_input_had128_slab_bf16");
+        k_exl3_moe_dec_slab_b2_ = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_slab_b2"), "exl3_mul1_moe_dec_slab_b2");
         k_exl3_moe_dec_slab_b3_ = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_slab_b3"), "exl3_mul1_moe_dec_slab_b3");
         k_exl3_moe_dec_slab_[0] = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_slab_b4"),  "exl3_mul1_moe_dec_slab_b4");
         k_exl3_moe_dec_slab_[1] = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_slab_b5"),  "exl3_mul1_moe_dec_slab_b5");
@@ -4256,9 +4259,11 @@ void DeepseekV41Model::fp8_linear_bf16in(const void* x, const Fp8Lin& w, void* y
 }
 void DeepseekV41Model::exl3_linear_raw(const void* x, void* w_pack, void* suh, void* svh, void* y,
                                        int M, int N, int Kd, int bits2, bool out_f32, bool reuse_prep) {
+    const bool is_b2 = (bits2 == 2);
     const bool is_b3 = (bits2 == 3);
-    const int slot = is_b3 ? -1 : exl3_bits2_index(bits2);
-    if (!is_b3 && slot < 0) throw std::runtime_error("Fail-closed: exl3_linear_raw invalid bits2=" + std::to_string(bits2));
+    const bool is_low = is_b2 || is_b3;
+    const int slot = is_low ? -1 : exl3_bits2_index(bits2);
+    if (!is_low && slot < 0) throw std::runtime_error("Fail-closed: exl3_linear_raw invalid bits2=" + std::to_string(bits2));
     // The kernel family, shared with the grouped prefill MoE planner (src/dsv41_moe_prefill_plan.hpp).
     const Dsv41Exl3Path path = dsv41_exl3_path(exl3_path_cfg(), M, N, Kd, bits2, out_f32);
     // True when this call may skip its input rotation; records the rotation it is about to run otherwise.
@@ -4289,9 +4294,9 @@ void DeepseekV41Model::exl3_linear_raw(const void* x, void* w_pack, void* suh, v
         exl3_dp_launch_part(*rt_, exl3_dp_, s, dp_path, p);
         return;
     }
-    ze_kernel_handle_t k_dec = is_b3 ? k_exl3_dense_dec_b3_ : k_exl3_dense_dec_[(size_t)slot];
-    ze_kernel_handle_t k_pre = is_b3 ? k_exl3_dense_pre_f16_b3_ : k_exl3_dense_pre_f16_[(size_t)slot];
-    ze_kernel_handle_t k_lmh = is_b3 ? nullptr : k_exl3_lmhead_dec_[(size_t)slot];
+    ze_kernel_handle_t k_dec = is_b2 ? k_exl3_dense_dec_b2_ : (is_b3 ? k_exl3_dense_dec_b3_ : k_exl3_dense_dec_[(size_t)slot]);
+    ze_kernel_handle_t k_pre = is_b2 ? k_exl3_dense_pre_f16_b2_ : (is_b3 ? k_exl3_dense_pre_f16_b3_ : k_exl3_dense_pre_f16_[(size_t)slot]);
+    ze_kernel_handle_t k_lmh = is_low ? nullptr : k_exl3_lmhead_dec_[(size_t)slot];
     const int apply_h128 = 1;
     if (path == Dsv41Exl3Path::PreI8) {
         const int n_blk = Kd / 128;
@@ -5702,7 +5707,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             const auto& em = y.exl3_meta[(size_t)experts[0]];
             auto dec_kernel = [&](int bits2) {
                 const int idx = exl3_bits2_index(bits2);
-                const ze_kernel_handle_t kd = bits2 == 3 ? k_exl3_moe_dec_slab_b3_ : (idx >= 0 ? k_exl3_moe_dec_slab_[(size_t)idx] : nullptr);
+                const ze_kernel_handle_t kd = bits2 == 2 ? k_exl3_moe_dec_slab_b2_ : (bits2 == 3 ? k_exl3_moe_dec_slab_b3_ : (idx >= 0 ? k_exl3_moe_dec_slab_[(size_t)idx] : nullptr));
                 if (kd == nullptr) throw std::runtime_error("Fail-closed: no grouped EXL3 MoE kernel for bits2=" + std::to_string(bits2));
                 return kd;
             };
@@ -6002,6 +6007,7 @@ void DeepseekV41Model::moe_exl3_grouped_prefill(Layer& y, const void* x, int S, 
     Dsv41MoePrefillKernels kp;
     kp.actq = k_exl3_moe_actq_slab_;
     kp.rot = k_exl3_moe_rot_slab_;
+    kp.dec_b2 = k_exl3_moe_dec_slab_b2_;
     kp.dec_b3 = k_exl3_moe_dec_slab_b3_;
     kp.dec = k_exl3_moe_dec_slab_;
     kp.pre_i8 = k_exl3_moe_pre_i8_slab_;

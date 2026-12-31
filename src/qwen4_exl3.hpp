@@ -60,7 +60,10 @@ inline constexpr bool exl3_valid_bits2(int bits2) noexcept {
            bits2 == 8 || bits2 == 10 || bits2 == 12 || bits2 == 14 || bits2 == 16;
 }
 
-// Extended bitrate predicate including 1.5 bpw (bits2 = 3, used by DeepSeek-V4.1-Flash 1.68bpw EXL3).
+// Extended bitrate predicates including 1.0 and 1.5 bpw (bits2 = 2, 3; used by DeepSeek-V4.1-Flash 1.55-1.68bpw EXL3).
+inline constexpr bool exl3_valid_bits2_low(int bits2) noexcept {
+    return bits2 == 2 || bits2 == 3 || exl3_valid_bits2(bits2);
+}
 inline constexpr bool exl3_valid_bits2_with_b3(int bits2) noexcept {
     return bits2 == 3 || exl3_valid_bits2(bits2);
 }
@@ -579,10 +582,10 @@ struct Exl3Config {
                                 meta.is_exl3 = true;
                                 const double b2_d = bpw * 2.0;
                                 const int b2 = static_cast<int>(std::llround(b2_d));
-                                if (bpw <= 0.0 || std::fabs(b2_d - static_cast<double>(b2)) > 1e-6 || !exl3_valid_bits2(b2)) {
+                                if (bpw <= 0.0 || std::fabs(b2_d - static_cast<double>(b2)) > 1e-6 || !exl3_valid_bits2_low(b2)) {
                                     throw std::runtime_error(
                                         "Fail-closed: unsupported EXL3 bits_per_weight=" + std::to_string(bpw) +
-                                        " at '" + base + "' (supported: 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)");
+                                        " at '" + base + "' (supported: 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)");
                                 }
                                 meta.bits2 = b2;
                                 if (has_mul1) {
@@ -712,7 +715,7 @@ inline void exl3_pack_supertile_block(const uint16_t* raw_u16, int K, int N, int
 inline void exl3_pack_supertile_slice_into(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
                                            int k_start, int k_len, int n_start, int n_len,
                                            uint32_t* w_pack, int num_threads = 1) {
-    if (!exl3_valid_bits2_with_b3(bits2)) {
+    if (!exl3_valid_bits2_low(bits2)) {
         throw std::runtime_error("Fail-closed: exl3_pack_supertile_slice unsupported bits2=" + std::to_string(bits2));
     }
     if (full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0) {
@@ -750,7 +753,7 @@ inline void exl3_pack_supertile_slice_into(const uint16_t* raw_u16, int full_K, 
 inline void exl3_pack_supertile_slice(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
                                       int k_start, int k_len, int n_start, int n_len,
                                       std::vector<uint32_t>& w_pack, int num_threads = 0) {
-    if (!exl3_valid_bits2_with_b3(bits2) || full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0 ||
+    if (!exl3_valid_bits2_low(bits2) || full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0 ||
         k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K ||
         n_start < 0 || n_len <= 0 || (n_start & 15) != 0 || (n_len & 15) != 0 || n_start + n_len > full_N) {
         exl3_pack_supertile_slice_into(raw_u16, full_K, full_N, bits2, k_start, k_len, n_start, n_len, nullptr, 1);
@@ -880,7 +883,7 @@ inline void exl3_decode_tile16_fast(const uint16_t* tile, int nwords,
 // Decodes raw HF EXL3 trellis [K/16, N/16, 8*bits2] uint16 -> exact FP32 T[K, N] (pre-H128).
 inline void exl3_decode_raw_trellis_to_T(const uint16_t* raw_u16, int K, int N, int bits2,
                                          std::vector<float>& T_kn) {
-    if (!exl3_valid_bits2_with_b3(bits2) || K <= 0 || (K & 15) != 0 || N <= 0 || (N & 15) != 0) {
+    if (!exl3_valid_bits2_low(bits2) || K <= 0 || (K & 15) != 0 || N <= 0 || (N & 15) != 0) {
         throw std::runtime_error("Fail-closed: exl3_decode_raw_trellis_to_T invalid geometry/bits2");
     }
     const auto& lut  = exl3_mul1_lut();

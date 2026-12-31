@@ -167,7 +167,7 @@ with `.mul1` scalar `0x83DCD12D` on every EXL3 linear tensor) load directly with
   a multiple of 128; non-`mul1` codebooks (`.mcg`, `.3inst`) fail closed.
 - Dense projections (`wq_a`, `wq_b`, `wkv`, `wo_a` or `wo_a.slice.{0..o_groups-1}`, `wo_b`, `compressor.{wkv,wgate}`,
   `indexer.wq_b`, `shared_experts.{w1,w3,w2}`, `head`) and routed experts (`experts.<e>.{w1,w3,w2}`) use `{.trellis,
-  .suh, .svh, .mul1}` with per-tensor bitrates in `{2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0}` bpw (routed experts
+  .suh, .svh, .mul1}` with per-tensor bitrates in `{1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0}` bpw (routed experts
   may vary across layers and are super-tile repacked on the fly across the 3-tier VRAM/RAM/`O_DIRECT` NVMe pool).
 - Small auxiliary tensors stored as `F16` in EXL3 checkpoints (`ffn.gate.{weight,bias}`, `engram.wkv.weight`,
   `indexer.{wk,weights_proj}.weight`) are converted to `BF16`/`F32` at load time; standalone

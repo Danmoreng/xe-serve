@@ -90,6 +90,7 @@ struct Exl3DecSk {
     bool quad_enabled = false;
     bool sh_b8_fused_enabled = false;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pass1{};  // exl3_mul1_dense_dec_sk_b4 .. b16
+    ze_kernel_handle_t pass1_b2 = nullptr;                         // exl3_mul1_dense_dec_sk_b2 (DeepSeek-V4.1 1.0 bpw)
     ze_kernel_handle_t pass1_b3 = nullptr;                         // exl3_mul1_dense_dec_sk_b3 (DeepSeek-V4.1 1.5 bpw)
     ze_kernel_handle_t reduce = nullptr;                           // exl3_mul1_dense_dec_sk_reduce_bf16
     ze_kernel_handle_t reduce_f32 = nullptr;                       // exl3_mul1_dense_dec_sk_reduce_f32
@@ -156,6 +157,7 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
         const std::string nm = "exl3_mul1_dense_dec_sk_b" + std::to_string(kExl3AllBits2[i]);
         s.pass1[i] = l0.get_kernel(mod_decode128, nm);
     }
+    s.pass1_b2 = l0.get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_b2");
     s.pass1_b3 = l0.get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_b3");
     s.reduce = l0.get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_reduce_bf16");
     s.reduce_f32 = l0.get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_reduce_f32");
@@ -544,7 +546,7 @@ inline void exl3_dense_dec_launch(L0Runtime& l0, const Exl3DecSk& s, ze_kernel_h
     const int sk = s.enabled ? exl3_dec_sk_split(N, K, s.target_wgs) : 1;
     if (sk > 1) {
         const int slot = exl3_bits2_index(bits2);
-        ze_kernel_handle_t k1 = bits2 == 3 ? s.pass1_b3 : (slot >= 0 ? s.pass1[(size_t)slot] : nullptr);
+        ze_kernel_handle_t k1 = bits2 == 2 ? s.pass1_b2 : (bits2 == 3 ? s.pass1_b3 : (slot >= 0 ? s.pass1[(size_t)slot] : nullptr));
         ze_kernel_handle_t k2 = out_f32 ? s.reduce_f32 : s.reduce;
         if (k1 == nullptr || k2 == nullptr || s.part == nullptr ||
             exl3_dec_sk_part_bytes(sk, M, N) > exl3_dec_sk_max_part_bytes(s.target_wgs)) {
