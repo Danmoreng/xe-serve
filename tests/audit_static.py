@@ -26,6 +26,7 @@ Catches:
 19. Intel IGC intel_sub_group_2d_block_{write,read} vector-pointer cast miscompile hazard (libigc2 2.28.4 / ze_info 1.73).
 20. Raw host sleep gate across src/** (sleep_for/sleep_until/usleep/nanosleep outside the audited pidfd fallback).
 21. Raw zeMemFree / zeMemAllocDevice gate across src/** (must route through L0Runtime so kernel_dispatch_cache_ is always invalidated).
+22. No std::string construction from env_str(), which returns nullptr when the variable is unset.
 """
 import argparse
 import ast
@@ -1916,6 +1917,34 @@ def check_math_family_consistency(kernels_dir=None):
     print(f"[PASS] OpenCL parity-family math consistency ({len(families)} tagged families, 0 mismatches)")
 
 
+def check_no_null_env_str_to_std_string():
+    """Gate 22: env_str() returns nullptr when unset; std::string(nullptr) throws in libstdc++."""
+    pat = re.compile(
+        r"std::string\s*(?:\w+\s*)?=\s*(?:xe2::)?env_str\s*\("
+        r"|std::string\s*\(\s*(?:xe2::)?env_str\s*\("
+    )
+    bad = []
+    src_root = os.path.join(ROOT, "src")
+    for dirpath, _dirnames, filenames in os.walk(src_root):
+        for fn in filenames:
+            if not fn.endswith((".cpp", ".hpp", ".h")):
+                continue
+            path = os.path.join(dirpath, fn)
+            rel = os.path.relpath(path, ROOT)
+            with open(path, errors="ignore") as f:
+                for ln, line in enumerate(f, 1):
+                    stripped = line.split("//", 1)[0]
+                    if pat.search(stripped):
+                        bad.append(f"{rel}:{ln}: {line.strip()}")
+    if bad:
+        raise AssertionError(
+            "std::string constructed from env_str() (nullptr when unset):\n  "
+            + "\n  ".join(bad)
+            + "\nUse xe2::env_string() so unset/empty maps to \"\"."
+        )
+    print("[PASS] No std::string construction from env_str() nullptr")
+
+
 def check_skill_budget(skills_dir=None, max_kb=None):
     """Enforce active skills/**/*.md stays compact and all 3 elemental skills exist."""
     import json
@@ -1994,5 +2023,6 @@ if __name__ == "__main__":
     check_slm_reduction_result_slot()
     check_qwen4_slot_tables_sized()
     check_math_family_consistency()
+    check_no_null_env_str_to_std_string()
     check_skill_budget()
     print("ALL STATIC STABILITY GATES PASSED!")

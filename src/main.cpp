@@ -15485,7 +15485,7 @@ static int run_main(int argc, char** original_argv) {
                 };
             }
             xe2::XeRamNgramPool ngram_pool(eff_dflash_k > 0 ? ((size_t)ngram_ram_mb << 20) : 0ULL);
-            const std::string ngram_persist_path = xe2::env_str("XE_RAM_NGRAM_PERSIST");
+            const std::string ngram_persist_path = xe2::env_string("XE_RAM_NGRAM_PERSIST");
             uint64_t ngram_fp = 1469598103934665603ULL ^ (uint64_t)pipe.config().vocab_size;
             for (unsigned char c : model_dir) { ngram_fp ^= c; ngram_fp *= 1099511628211ULL; }
             if (ngram_pool.enabled()) {

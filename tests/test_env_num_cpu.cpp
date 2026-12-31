@@ -131,6 +131,51 @@ void test_double_vram_cap_case() {
     unsetenv("XE_TEST_CAP");
 }
 
+void test_env_str_and_env_string() {
+    unsetenv("XE_TEST_S");
+    check(xe2::env_str("XE_TEST_S") == nullptr, "env_str: unset returns nullptr");
+    check(xe2::env_string("XE_TEST_S").empty(), "env_string: unset returns empty string");
+
+    // Muse Glimmer serve used to do `std::string path = env_str("XE_RAM_NGRAM_PERSIST")`.
+    // libstdc++ throws std::logic_error("basic_string: construction from null is not valid").
+#if defined(__GLIBCXX__)
+    bool threw_null = false;
+    std::string thrown;
+    try {
+        const std::string boom = xe2::env_str("XE_TEST_S");
+        (void)boom;
+    } catch (const std::exception& e) {
+        threw_null = true;
+        thrown = e.what();
+    }
+    check(threw_null, "std::string(env_str(unset)) throws instead of producing a path");
+    check(thrown.find("null") != std::string::npos,
+          "null env_str construction reports a basic_string null error");
+#endif
+
+    bool env_string_threw = false;
+    std::string persist;
+    try {
+        persist = xe2::env_string("XE_TEST_S");
+    } catch (const std::exception&) {
+        env_string_threw = true;
+    }
+    check(!env_string_threw && persist.empty(),
+          "env_string(unset) never throws a basic_string null error");
+
+    setenv("XE_TEST_S", "", 1);
+    check(xe2::env_str("XE_TEST_S") == nullptr, "env_str: empty returns nullptr");
+    check(xe2::env_string("XE_TEST_S").empty(), "env_string: empty returns empty string");
+
+    setenv("XE_TEST_S", "/tmp/xe-ngram.persist", 1);
+    const char* raw = xe2::env_str("XE_TEST_S");
+    check(raw != nullptr && std::string(raw) == "/tmp/xe-ngram.persist",
+          "env_str: non-empty value is returned");
+    check(xe2::env_string("XE_TEST_S") == "/tmp/xe-ngram.persist",
+          "env_string: non-empty value is copied");
+    unsetenv("XE_TEST_S");
+}
+
 void test_flags() {
     unsetenv("XE_TEST_B");
     check(!xe2::env_flag_on("XE_TEST_B"), "flag: unset is off");
@@ -166,6 +211,7 @@ int main() {
     test_int_accepts_plain_and_range_boundaries();
     test_double_rejects_nan_inf_and_suffix();
     test_double_vram_cap_case();
+    test_env_str_and_env_string();
     test_flags();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

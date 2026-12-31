@@ -121,4 +121,12 @@ inline const char* env_str(const char* name) {
     return (v != nullptr && v[0] != '\0') ? v : nullptr;
 }
 
+// Optional path/string env reader. Unset or empty -> empty std::string.
+// Never constructs std::string from a null pointer: libstdc++ throws
+// std::logic_error("basic_string: construction from null is not valid").
+inline std::string env_string(const char* name) {
+    const char* v = env_str(name);
+    return v != nullptr ? std::string(v) : std::string();
+}
+
 } // namespace xe2
