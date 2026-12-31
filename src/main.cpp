@@ -1576,7 +1576,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
         engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk, is_last ? prefill_out.data() : nullptr, is_last,
                              (is_last && do_sample) ? logits_host.data() : nullptr);
-        drafter.ingest_context(pos, chunk, 0);
+        drafter.ingest_prompt(pos, chunk, 0, n_prompt, nh_pc ? system_prefix_tokens : 0);
         if (is_last) {
             if (zw_unfiltered) {
                 first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
@@ -1658,11 +1658,11 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int k_cap = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
         const bool bo_blocked = (k_cap > 0 && spec_backoff.blocked());
-        const int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
+        int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
         if (bo_blocked) spec_backoff.tick();
         if (k > 0) {
             const auto td = now();
-            drafter.propose(cur_tok, pos, k, drafts.data());
+            k = drafter.propose(cur_tok, pos, k, drafts.data());
             draft_ms += ms_since(td);
         }
         const auto tv = now();
