@@ -194,7 +194,7 @@ int main() {
         const auto rp32 = recommend(ptl32, m, resolve_cpu_cold(CpuColdRequest::Off, ptl32, m));
         const auto pp32 = plan_from_recommendation(rp32, {"xe-serve", "run", "--model", "/models/qwen4"});
         assert(pp32.profile == "ptl-32gb");
-        assert(contains_pair(pp32.applied_args, "--prefill-chunk", "8"));
+        assert(!contains_pair(pp32.applied_args, "--prefill-chunk", "8"));
         assert(contains_pair(pp32.applied_args, "--ngram-residency", "nvme"));
 
         Topology ptl64;
@@ -204,7 +204,7 @@ int main() {
         const auto rp64 = recommend(ptl64, m, resolve_cpu_cold(CpuColdRequest::Off, ptl64, m));
         const auto pp64 = plan_from_recommendation(rp64, {"xe-serve", "run", "--model", "/models/qwen4"});
         assert(pp64.profile == "ptl-64gb");
-        assert(contains_pair(pp64.applied_args, "--prefill-chunk", "8"));
+        assert(!contains_pair(pp64.applied_args, "--prefill-chunk", "8"));
         assert(contains_pair(pp64.applied_args, "--max-seq", "262144"));
     }
 

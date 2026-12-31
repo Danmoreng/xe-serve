@@ -180,12 +180,13 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
             p.model_dir = "~/models/gemma-4-12B-it-exl3";
             p.ple_repo.clear();
             p.ple_file.clear();
+            p.kv_quant = "int8-shared";
             p.max_seq = 32768;
             p.download_cmds.push_back(
                 "hf download turboderp/gemma-4-12B-it-exl3 --revision 4.00bpw_mul1 --local-dir " + p.model_dir);
             p.serve_cmd =
                 "xe-serve serve --model " + p.model_dir +
-                " --kv-quant int8 --max-seq 32768 --prefill-chunk 512 --port 8000";
+                " --kv-dtype int8-shared --max-seq 32768 --prefill-chunk 512 --port 8000";
             p.notes.push_back("Gemma-4 12B EXL3 4.00 bpw (6.95 GiB) fits comfortably in 16 GB LPDDR5X UMA with OS headroom.");
             p.notes.push_back("Compact alternatives: Inkling-2-Mini EXL3, or Qwen4-35B-A3B EXL3 3.17 + LM4 PLE (ngram_lm4_row128.bin, --ngram-residency nvme --moe-cache-slots auto --moe-host-gb 2 --no-vision --no-mtp).");
         } else if (card.id == "lnl_m_32g") {
@@ -225,8 +226,8 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
                 " --ngram-table ~/models/Qwen4-35B-A3B-PLE/" + p.ple_file +
                 " --ngram-residency nvme"
                 " --mtp-weights ~/models/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2"
-                " --kv-quant int8 --max-seq 65536 --prefill-chunk 8 --no-vision --port 8000";
-            p.notes.push_back("--prefill-chunk 8 preserves exact output under Panther Lake SPIR-V JIT (also defaulted automatically when omitted).");
+                " --kv-quant int8 --max-seq 65536 --no-vision --port 8000";
+            p.notes.push_back("Panther Lake 32 GB UMA runs EXL3 3.65 + LM4 PLE (--ngram-residency nvme) + 1207 MTP-K2 with full M > 8 XMX prefill.");
             p.notes.push_back("Faster/smaller alternatives: Gemma-4 12B EXL3 4.00 bpw (turboderp/gemma-4-12B-it-exl3) or Inkling-2-Mini EXL3.");
         } else {
             p.tier_id = "ptl_64g";
@@ -244,9 +245,9 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
                 "xe-serve serve --model " + p.model_dir +
                 " --ngram-table ~/models/Qwen4-35B-A3B-PLE/" + p.ple_file +
                 " --mtp-weights ~/models/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2"
-                " --kv-quant int8 --max-seq 262144 --prefill-chunk 8 --port 8000";
+                " --kv-quant int8 --max-seq 262144 --port 8000";
             p.notes.push_back("64 GB UMA holds EXL3 4.17 (17.19 GiB) + LM4 PLE (9.54 GiB) + 1207 MTP-K2 + 256K INT8 KV with headroom; swap to ngram_int8_row128.bin (19.37 GiB) for higher PLE fidelity.");
-            p.notes.push_back("--prefill-chunk 8 preserves exact output under Panther Lake SPIR-V JIT; compact alternatives: Gemma-4 12B EXL3 4.00 bpw or Inkling-2-Mini EXL3.");
+            p.notes.push_back("Full M > 8 XMX prefill is enabled on Panther Lake; compact alternatives: Gemma-4 12B EXL3 4.00 bpw or Inkling-2-Mini EXL3.");
         }
     } else if (p.gpus >= 2) {
         p.tp = 2;

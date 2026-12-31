@@ -454,13 +454,13 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         if (ram_gib <= 40) {
             r.profile = "ptl-32gb";
             r.quant = "EXL3 3.65";
-            flags = " --ngram-residency nvme --mtp-k 2 --kv-quant int8 --max-seq 65536 --prefill-chunk 8 --no-vision --mtp-weights <mtp_1207_xebit4.safetensors>";
-            r.notes.push_back("Panther Lake 32 GB UMA uses --prefill-chunk 8 for exact output under SPIR-V JIT.");
+            flags = " --ngram-residency nvme --mtp-k 2 --kv-quant int8 --max-seq 65536 --no-vision --mtp-weights <mtp_1207_xebit4.safetensors>";
+            r.notes.push_back("Panther Lake 32 GB UMA uses EXL3 3.65 + LM4 PLE (--ngram-residency nvme) + 1207 MTP-K2 with full M > 8 XMX prefill.");
         } else {
             r.profile = "ptl-64gb";
             r.quant = "EXL3 4.17";
-            flags = " --mtp-k 2 --kv-quant int8 --max-seq 262144 --prefill-chunk 8 --mtp-weights <mtp_1207_xebit4.safetensors>";
-            r.notes.push_back("Panther Lake 64 GB UMA uses EXL3 4.17 + LM4 PLE + 1207 MTP-K2 and --prefill-chunk 8 for exact output under SPIR-V JIT.");
+            flags = " --mtp-k 2 --kv-quant int8 --max-seq 262144 --mtp-weights <mtp_1207_xebit4.safetensors>";
+            r.notes.push_back("Panther Lake 64 GB UMA uses EXL3 4.17 + LM4 PLE + 1207 MTP-K2 with full M > 8 XMX prefill.");
         }
     } else if (gpus >= 2) {
         r.profile = "qwen4-2gpu-tp";

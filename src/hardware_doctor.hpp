@@ -977,6 +977,8 @@ inline Report collect_report(const Options& input_opts) {
                       "Install a current Linux kernel and Intel xe driver, reboot, then verify `readlink /sys/class/drm/" + g.card + "/device/driver`.");
         }
 
+        if (g.xe_igpu) continue;
+
         const std::vector<std::string> connected = connected_connectors(sys, g.card);
         if (!connected.empty()) {
             std::string names;
@@ -995,8 +997,6 @@ inline Report collect_report(const Options& input_opts) {
                       g.card + " has no connected display output",
                       "The inference GPU is not driving a monitor.");
         }
-
-        if (g.xe_igpu) continue;
 
         const PcieLink link = read_pcie_link(g.device_path);
         const std::string& cur_speed_s = link.cur_speed_s;
@@ -1536,11 +1536,10 @@ inline Report collect_report(const Options& input_opts) {
             std::ostringstream d;
             d << rec.command;
             for (const auto& n : rec.notes) d << " Note: " << n;
+            const std::string gpu_mem_label = ((topo.gpu.arch == "lnl_m" || topo.gpu.arch == "ptl") && topo.gpu.vram_bytes == 0) ? "UMA" : (std::to_string(hwpolicy::gib(topo.gpu.vram_bytes)) + " GiB");
             add_check(r, "recommend.command", "recommend", Status::Pass,
                       "Recommended: " + rec.model + " " + rec.quant + " on " + std::to_string(topo.gpu.count) + "x " + topo.gpu.arch +
-                          " " + std::to_string(hwpolicy::gib(topo.gpu.vram_bytes)) + " GiB, " +
-                          std::to_string(hwpolicy::gib(topo.mem.total)) + " GiB RAM",
-                      d.str());
+                          " " + gpu_mem_label + ", " + std::to_string(hwpolicy::gib(topo.mem.total)) + " GiB RAM", d.str());
         }
     }
 

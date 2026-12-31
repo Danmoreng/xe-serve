@@ -8,7 +8,7 @@ PRs `#411` and `#415` added `lnl_m` and `ptl` PCI classification, UMA memory cap
 
 | Platform | GPU Name | PCI ID Range | Arch Tag | Xe Cores | Nominal Memory BW | Typical RAM | Status in `xe-serve` |
 |---|---|---|---|---:|---:|---|---|
-| Lunar Lake | Arc 130V / 140V | `0x64A0..0x64BF` | `lnl_m` | 8 (Xe2-LPG) | `136 GB/s` LPDDR5X UMA | 16 / 32 GB | Detected + SPIR-V JIT; not natively benchmarked yet |
+| Lunar Lake | Arc 130V / 140V | `0x64A0..0x64BF` | `lnl_m` | 8 (Xe2-LPG) | `136 GB/s` LPDDR5X UMA | 16 / 32 GB | Detected + SPIR-V JIT / optional `lnl_m` AOT; Qwen4 measured on Linux |
 | Panther Lake | Arc B390 | `0xB080..0xB0BF` | `ptl` | 12 (Xe3-LPG) | `136 GB/s` LPDDR5X UMA | 32 / 64 GB | Detected + SPIR-V JIT; Qwen4 measured on Linux |
 
 `src/l0_runtime.cpp` caps `total_vram_bytes_` on integrated devices to `MemAvailable - 2 GiB` (`kUmaOsHeadroom`) so model allocations do not starve the kernel and desktop. On Linux 7.1+ every `MemAvailable` figure in `xe-serve` includes `GPUReclaim`, the freed GPU memory that the driver keeps for reuse and the kernel can take back. Earlier non-Xe2 integrated GPUs (for example Alder Lake / Raptor Lake Iris Xe) remain rejected.
@@ -30,13 +30,14 @@ No greedy (`temp=0`) speeds appear below. Compare numbers strictly within their 
 
 | Hardware & Runtime | Model & Quant | Context / Memory | Decode Speed | Prefill Speed | Provenance & Boundaries |
 |---|---|---|---|---|---|
+| 1x Lunar Lake (`Arc 140V`, Linux, 32 GB UMA), `xe-serve` | `Qwen4-35B-A3B` EXL3 `3.65` + `1207` MTP-K2 | `131K` resident (`16.47 GiB` VRAM, `int8` KV, `nvme` LM4 PLE, `1024 MiB` host prefix cache, `--vision-residency ram`, `6.58 GiB` free @ 126.9K) | `44.3–47.0 tok/s` (`chunk=1024`, 4K–16K); `47.6 tok/s` @ 65K; `50.2 tok/s` @ 126.9K | `1,637 tok/s` @ 4K · `1,553` @ 16K (`chunk=1024`, `nvme` PLE; `1,729` w/ `mmap`) · `1,544` @ 65K · `1,427` @ 126.9K (`chunk=2048`) | Real sampling (`T=1.0, P=0.95, K=20`, `reasoning_effort="off"`, real high-entropy docs+code corpus), native `lnl_m` AOT (`11.25 s` boot; `12.83 s` w/ EXL3 `mul1` vision in RAM, `1.22 s` image encode); Tier-2 host-LRU warm 16K TTFT `1.11 s` (`14,336` cached); internal `eDP-1` display active |
 | 1x Panther Lake (`Arc B390`, Linux), `xe-serve` | `Qwen4-35B-A3B` EXL3 `3.17` | `7.54–9.5 GiB` UMA (`--moe-cache-slots auto --moe-host-gb 1`), `LM4` NVMe PLE, `int8` KV | `20.22 tok/s` serial (`18.85–20.43`); `34.69 tok/s` (`25.94–35.00`) `1207` MTP-K2 | `657.9 tok/s` median (`652.0–777.9`, `775` tok, `chunk=1024`; `727.6 tok/s` @ `910` tok vs `112.3` @ `chunk=8`) | Real sampling (`T=1.0, P=0.95, K=20`, `n=3` median), SPIR-V JIT on Linux after `qwen4_gdn_conv_silu_prefill_bf16` SIMD16 fix; host had idle `ovms` holding `~20 GiB` RAM (so MoE streamed via NVMe rather than full residency); clean-host resident curve pending |
 | 1x Panther Lake (`Arc B390`, Linux), `xe-serve` | `Gemma-4 12B-it` EXL3 (`4.00 bpw`) | `6.31 GiB` VRAM (100% resident), `int8-shared` KV, `max_seq=4096` | `9.87 tok/s` median (`9.75–9.88`) | `589.7 tok/s` median (`568.7–690.3`, `683` tok, `chunk=512`) | Real sampling (`T=1.0, P=0.95, K=64`, `n=3` median), SPIR-V JIT, `0 B` spill after `gemma4_attn_prefill_xmx_su_bf16_d512` fix |
 | 1x Panther Lake (`Arc B390`), OpenVINO `2027.0` | `Qwen4-35B-A3B` INT4 | Single-laptop reference | `30.3–32.7 tok/s` | `1,134–2,012 tok/s` | External OpenVINO `2027.0` reference (different runtime and quant format than EXL3 `3.17`) |
 | 2x 64 GB Panther Lake (`Arc B390`, Windows), Cascadia + OpenVINO GenAI `2027.0` dev preview | `OpenVINO/Qwen4-35B-A3B-int4-ov` | `~24.5 GB`/PC, `6 GB` KV/PC (`~512K` FP16 / `~960K` `u8`) | `37.5 tok/s` (`C=1`) to `310.1 tok/s` (`C=16`, `8+8`) | `3.15x` faster TTFT with prefix cache (`2.89 s -> 0.92 s` @ 808 tok) | Tracked in [`labscommunity/cascadia#209`](https://github.com/labscommunity/cascadia/pull/209) and [`docs/CASCADIA.md`](CASCADIA.md) |
 
 Not yet natively benchmarked on Lunar Lake (`lnl_m`) or Panther Lake (`ptl`) in `xe-serve`:
-- **Lunar Lake (`Arc 130V`/`140V`, 16/32 GB):** PCI detection and SPIR-V 256-GRF flag translation are wired in; native decode/prefill curves are pending.
+- **Clean-host resident Panther Lake (`Arc B390`) Qwen4 curve:** the B390 receipt above ran with an idle service holding ~20 GiB RAM.
 - **Gemma-4 (`E2B`/`E4B`/`26B-A4B`), Muse Glimmer 1.5 (`30B`), Inkling-2:** no native iGPU benchmark receipt yet. As a bandwidth sanity check only (not a measured speed), dense `Muse Glimmer 1.5 30B` INT4 (`~14.1 GiB` LLM) has a hard LPDDR5X read ceiling near `136 / 14.1 ≈ 9.6 tok/s` serial before efficiency losses, so DFlash-2 is required for usable interactive speed on 32/64 GB laptops.
 
 ## 4. Linux Setup
@@ -57,7 +58,7 @@ Not yet natively benchmarked on Lunar Lake (`lnl_m`) or Panther Lake (`ptl`) in 
    xe-serve doctor
    ```
    `xe-serve --list-devices` should print `arch=lnl_m` or `arch=ptl` with `UMA=... GiB (host MemAvailable=... GiB)`. `xe-serve doctor` skips discrete PCIe/ReBAR checks for integrated GPUs (`src/hardware_doctor.hpp`).
-4. Note on `xe-serve quickstart` and `xe-serve run`: `src/hardware_policy.hpp` and `src/quickstart_advisor.hpp` do not yet have dedicated `lnl_m`/`ptl` profiles. On 32/64 GB laptops they classify UMA capacity like a discrete 32 GB card (`bmg_g31`) and emit Pro B70 flags. Use the explicit `xe-serve serve` commands below until iGPU profiles land.
+4. `xe-serve quickstart`, `xe-serve doctor`, and bare `xe-serve serve --model <dir>` now include dedicated `lnl_m_16g`, `lnl_m_32g`, `ptl_32g`, and `ptl_64g` profiles (`src/quickstart_advisor.hpp`, `src/hardware_policy.hpp`). If you have `ocloc` installed locally on Lunar Lake, building native `lnl_m` AOT kernels (`KERNEL_DEVS=lnl_m bash kernels/build_all.sh`) cuts startup to ~11–13 s versus >120 s cold SPIR-V JIT on the full EXL3 module.
 
 ## 5. Recommended Models and Launch Flags
 
@@ -77,15 +78,16 @@ On LPDDR5X UMA, weights, KV cache, PLE tables, and OS pages compete for the same
 
 ### 32 GB Lunar Lake / Panther Lake (`Arc 140V` / `Arc B390`)
 
-- **`Qwen4-35B-A3B` EXL3 `3.17` + `LM4` PLE + `1207` MTP-K2** (measured on Panther Lake `Arc B390` at `19.14` serial / `25.44` avg MTP-K2):
+- **`Qwen4-35B-A3B` EXL3 `3.65` (`131K` resident + vision + host prefix cache, verified on Lunar Lake `Arc 140V` 32 GB UMA at `44–50 tok/s` decode and `1,427–1,637 tok/s` prefill):**
   ```bash
   PLE=~/models/Qwen4-35B-A3B-PLE
-  xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.17 \
-    --ngram-table "$PLE/ngram_lm4_row128.bin" \
+  xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 \
+    --ngram-table "$PLE/ngram_lm4_row128.bin" --ngram-residency nvme \
     --mtp-weights "$PLE/qwen4_mtp_1207_xebit4.safetensors" --mtp-k 2 \
-    --kv-quant int8 --max-seq 65536 --prefix-cache-mb 512 --no-vision --port 8000
+    --kv-quant int8 --max-seq 131072 --prefill-chunk 1024 \
+    --prefix-cache-mb 1024 --vision-residency ram --port 8000
   ```
-  Drop to `ngram_lm4_row128.bin` (`9.54 GiB`) rather than `ngram_int8_row128.bin` (`19.37 GiB`) on 32 GB UMA so desktop RAM and KV cache keep breathing room. Add `--prefill-chunk 512` or `1024` if startup scratch is tight.
+  Use `--ngram-residency nvme` with `ngram_lm4_row128.bin` (`9.54 GiB`) so the PLE table stays in a bounded 256 MiB cache instead of competing for UMA RAM, and pass `--prefill-chunk 1024` (`0.42 GiB` scratch vs `2.40 GiB` at `M=8192`) so host `MemAvailable` stays above 8 GiB for Tier-2 prefix caching. For tighter RAM budgets or `3.17bpw_h4_ng8`, swap `--model` to `Qwen4-35B-A3B-exl3-3.17` and add `--no-vision`.
 - **`Gemma-4 12B` EXL3 or `XeBit4` + DFlash:**
   ```bash
   xe-serve serve --model ~/models/gemma-4-12B-it-XeBit4 \
@@ -130,8 +132,7 @@ Audit baseline: `origin/main` after PRs `#411` and `#415` (`d4a99e8e`).
    `exl3_rot_asum_n_part(K)` returns `min(K / 128, 48)` on every GPU (4–6 tiny 1-subgroup workgroups per Xe core on `lnl_m`/`ptl`). Left unchanged here because `qwen4_model.cpp:16173` checks exact equality and changing it needs native GPU A/B timing.
 5. **Dual UMA accounting (`src/l0_runtime.cpp:291-305`, `src/host_pin_budget.hpp:52-124`):**
    `L0Runtime` caps device memory to `MemAvailable - 2 GiB`, while `HostPinBudget` initializes independently from `mem_available_bytes()` minus `4 GiB`. On UMA laptops both pools draw from the same LPDDR5X RAM. Dynamic `current_available` checks still reject oversized host pins, but startup sizing does not yet subtract reserved device memory from host budget (or vice versa).
-6. **Discrete-only advisor profiles (`src/hardware_policy.hpp:785-806`, `src/quickstart_advisor.hpp:456-470`):**
-   `quickstart` filters out `bmg_g21`/`bmg_g31` first, then accepts any device with `>= 6 GiB` and buckets `32–60 GiB` UMA laptops into `b70_32g` (`608 GB/s`). `hardware_policy.hpp` similarly emits `qwen4-32gb` (`--dflash --max-concurrent 4 --max-seq 262144`) on large UMA laptops. Adding explicit `lnl_m`/`ptl` profiles is a clean follow-up once Lunar Lake and `ptl` prefill land.
+6. **Dedicated advisor profiles (DONE):** `src/quickstart_advisor.hpp` and `src/hardware_policy.hpp` now include `lnl_m_16g`, `lnl_m_32g`, `ptl_32g`, and `ptl_64g` profiles (with Gemma-4 `--kv-dtype int8-shared` on `lnl_m_16g` and full `M > 8` prefill on `ptl`).
 
 ### Per-Model Defaults Matrix
 
@@ -144,8 +145,8 @@ Audit baseline: `origin/main` after PRs `#411` and `#415` (`d4a99e8e`).
 
 ## 7. Next Engineering Steps (Requiring Native iGPU Validation)
 
-1. Collect clean-host resident Panther Lake (`ptl`) and Lunar Lake (`lnl_m`) real-sampling curves across Qwen4-35B-A3B EXL3 `3.17`/`3.65`/`4.17`, Inkling-2-Mini, and Muse Glimmer 1.5 (`30B` + DFlash-2).
-2. Add a conservative `lnl_m` prefill chunk cap (for example `1024` or `2048`) and benchmark `chunk = 512 / 1024 / 2048` on real Arc 130V/140V silicon.
+1. Collect clean-host resident Panther Lake (`ptl`) real-sampling curves for Qwen4-35B-A3B, plus native iGPU curves for Inkling-2-Mini and Muse Glimmer 1.5 (`30B` + DFlash-2) (Lunar Lake `Arc 140V` Qwen4 4K–128K + `chunk = 512 / 1024 / 2048` sweep measured above; `chunk = 1024` is the best `nvme`-PLE balance).
+2. Wire the `lnl_m` auto prefill chunk cap (`1024`) into `src/main.cpp` so 32 GB UMA laptops do not auto-upgrade to `M = 8192` (`2.40 GiB` scratch).
 3. Default `kv_quant = int8` on resident Qwen4 UMA laptops (`l0.is_integrated_`) unless overridden with `--kv-quant bf16`.
 4. Add VRAM headroom clamping to Gemma-4 EXL3 dense (`src/gemma4_model.cpp:1010-1018`) and test core-count-aware `gemma4_use_sk8_wgn1` and `exl3_rot_asum_n_part` splits on an 8–12 core iGPU.
-5. Add dedicated `lnl_m`/`ptl` profiles to `src/hardware_policy.hpp` and `src/quickstart_advisor.hpp`, and coordinate `L0Runtime` UMA caps with `HostPinBudget`.
+5. Coordinate `L0Runtime` UMA caps with `HostPinBudget` (dedicated `lnl_m`/`ptl` advisor profiles are now wired in).
