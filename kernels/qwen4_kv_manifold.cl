@@ -2413,11 +2413,14 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
     local float dks_slm[8];
     local float dvs_slm[8];
     if (G >= 8) {
+        const int ring_step8 = (ring_cap > 0) ? (8 % ring_cap) : 8;
+        const int ring_sg = (ring_cap > 0) ? (sg % ring_cap) : sg;
+        int tb_slot = (ring_cap > 0) ? (s0 % ring_cap) : s0;
         for (int tb = s0; tb < s1; tb += 8) {
             const int ntok = min(8, s1 - tb);
             if (sg < ntok) {
-                const int my_t = tb + sg;
-                const int my_slot = (ring_cap > 0) ? (my_t % ring_cap) : my_t;
+                int my_slot = tb_slot + ring_sg;
+                if (ring_cap > 0 && my_slot >= ring_cap) my_slot -= ring_cap;
                 const long so_ = (long)my_slot * Hkv + hkv;
                 const uint4 kp = intel_sub_group_block_read4((global const uint*)(k_cache + so_ * 256));
                 const uint2 vp = intel_sub_group_block_read2((global const uint*)(v_cache + so_ * 128));
@@ -2429,8 +2432,8 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
                 if (lane == 0) { dks_slm[sg] = ksi; dvs_slm[sg] = vsi; }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
+            int slot = tb_slot;
             for (int j = 0; j < ntok; ++j) {
-                const int slot = (ring_cap > 0) ? ((tb + j) % ring_cap) : (tb + j);
                 const float8 kf0 = q4ki8_dec8(vload2(lane, dk_slm[j]));
                 const float8 kf1 = q4ki8_dec8(vload2(16 + lane, dk_slm[j]));
                 float8 vf0, vf1;
@@ -2452,12 +2455,15 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
                 ov1 = fma(vf1, (float8)(beta * vs), ov1 * alpha);
                 l_sum = fma(l_sum, alpha, beta);
                 m_max = new_m;
+                slot = (ring_cap > 0 && slot + 1 == ring_cap) ? 0 : slot + 1;
             }
             barrier(CLK_LOCAL_MEM_FENCE);
+            tb_slot += ring_step8;
+            if (ring_cap > 0 && tb_slot >= ring_cap) tb_slot -= ring_cap;
         }
     } else {
+        int slot = (ring_cap > 0) ? (s0 % ring_cap) : s0;
         for (int t = s0; t < s1; ++t) {
-            const int slot = (ring_cap > 0) ? (t % ring_cap) : t;
             const long kv_row = (long)slot * Hkv + hkv;
             global const char* kp = k_cache + kv_row * 256;
             const float8 kf0 = convert_float8(vload8(0, kp + lane * 8));
@@ -2483,6 +2489,7 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
             ov1 = fma(vf1, (float8)(beta * vs), ov1 * alpha);
             l_sum = fma(l_sum, alpha, beta);
             m_max = new_m;
+            slot = (ring_cap > 0 && slot + 1 == ring_cap) ? 0 : slot + 1;
         }
     }
     q4mf_fwht256_sg16(&ov0, &ov1, lane);

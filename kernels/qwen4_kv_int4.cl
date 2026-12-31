@@ -286,12 +286,14 @@ kernel void qwen4_attn_gqa_i4_d256(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
+    const int ring_step_bk = use_ring ? (bk % ring_cap) : bk;
+    int pf_slot = use_ring ? ((s0 + sg) % ring_cap) : (s0 + sg);
     uint2 k_pf = (uint2)(0u), v_pf = (uint2)(0u);
     float ks_pf = 0.0f, vs_pf = 0.0f;
     if (n_tiles > 0 && sg < bk) {
         const int t_ld = s0 + sg;
         if (t_ld < s1) {
-            const int slot = use_ring ? (t_ld % ring_cap) : t_ld;
+            const int slot = pf_slot;
             const long kv_row = (long)slot * Hkv + hkv;
             k_pf  = intel_sub_group_block_read2((global const uint*)(k_cache + kv_row * 128));
             v_pf  = intel_sub_group_block_read2((global const uint*)(v_cache + kv_row * 128));
@@ -317,8 +319,10 @@ kernel void qwen4_attn_gqa_i4_d256(
 
         if (ti + 1 < n_tiles && sg < bk) {
             const int t_next = s0 + (ti + 1) * bk + sg;
+            pf_slot += ring_step_bk;
+            if (use_ring && pf_slot >= ring_cap) pf_slot -= ring_cap;
             if (t_next < s1) {
-                const int slot = use_ring ? (t_next % ring_cap) : t_next;
+                const int slot = pf_slot;
                 const long kv_row = (long)slot * Hkv + hkv;
                 k_pf  = intel_sub_group_block_read2((global const uint*)(k_cache + kv_row * 128));
                 v_pf  = intel_sub_group_block_read2((global const uint*)(v_cache + kv_row * 128));
