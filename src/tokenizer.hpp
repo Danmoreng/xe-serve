@@ -133,15 +133,6 @@ inline int muse_glimmer_reasoning_strength(const ChatTemplateOptions& opt) {
     return 512;
 }
 
-inline const char* muse_glimmer_reasoning_tier_name(const ChatTemplateOptions& opt) {
-    if (!opt.enable_thinking || opt.effort == ThinkEffort::Off) return "low";
-    if (!opt.effort_explicit) return "xhigh";
-    if (opt.effort == ThinkEffort::Low) return "low";
-    if (opt.effort == ThinkEffort::High && opt.is_medium_effort) return "medium";
-    if (opt.effort == ThinkEffort::High) return "high";
-    return "xhigh";
-}
-
 class Tokenizer {
     // One piece of a rendered chat prompt. `scaffold` text is template-owned and may contain
     // control tokens; request text (message content / reasoning) is encoded with special tokens

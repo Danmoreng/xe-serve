@@ -107,13 +107,6 @@ inline bool validate_header(const FrameWireHeader& hdr, std::string& err) {
     }
     return true;
 }
-
-inline bool parse_pixel_format(std::string_view name, RawPixelFormat& out) {
-    if (name == "rgb24" || name == "RGB24" || name == "rgb") { out = RawPixelFormat::Rgb24; return true; }
-    if (name == "rgbx32" || name == "RGBX32" || name == "rgba" || name == "RGBA") { out = RawPixelFormat::Rgbx32; return true; }
-    if (name == "bgrx32" || name == "BGRX32" || name == "bgra" || name == "BGRA") { out = RawPixelFormat::Bgrx32; return true; }
-    return false;
-}
 } // namespace frame_wire
 
 struct IngestedFrame {

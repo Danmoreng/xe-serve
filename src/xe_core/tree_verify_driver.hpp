@@ -32,11 +32,6 @@
 
 namespace xe2::core {
 
-// Canonical domain-separated request seed key for universal Coupled Gumbel-Max tree verification.
-inline constexpr uint64_t tree_gumbel_seed_key(uint64_t seed) noexcept {
-    return splitmix64(seed ^ 0x586554726565476dULL);
-}
-
 // Lightweight sampling parameters struct (duck-type compatible with xe2::SamplingParams).
 struct TreeSamplingParams {
     float temperature = 0.0f;

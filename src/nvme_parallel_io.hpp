@@ -285,10 +285,6 @@ inline bool parallel_pwrite_fd(int fd, const uint8_t* src, uint64_t disk_bytes, 
     return true;
 }
 
-inline uint32_t crc32c_buf(const uint8_t* p, size_t n, uint32_t init = 0) {
-    return xe_crc32c(p, n, init);
-}
-
 // Pick a quota victim: never drop a strictly longer snapshot to admit a shorter one.
 // Among eligible entries (token_count <= incoming, or incoming==0 for startup), pick the
 // lowest LRU tick, then the shorter token_count.

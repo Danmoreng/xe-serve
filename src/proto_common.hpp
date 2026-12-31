@@ -48,8 +48,6 @@ struct UsageCounts {
 
 // ---- JsonVal builders ------------------------------------------------------------------------
 
-inline JsonVal jv_null() { return JsonVal{}; }
-
 inline JsonVal jv_str(const std::string& s) {
     JsonVal v;
     v.type = JsonVal::String;
