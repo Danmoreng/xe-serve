@@ -21,50 +21,14 @@ inline void check_raw_logits(std::span<const float> logits) {
         throw std::runtime_error("MiniCPM-o: non-finite device logits");
 }
 
-// cap_duplex.py and utils.StreamDecoder.decode at 360ce87c. The decision
-// logits never pass through this sampler. draw() supplies a uniform on [0,1).
-// Supplying it separately makes the number and order of draws testable.
+// Both protocols use the same bounded top-k/top-p transform. Their
+// control masks, repetition histories and treatment of EOS differ.
 template <class Draw>
-int sample_spoken(std::span<float> logits, const MiniCPMO55NoFcController& controller,
-                  std::span<const int> history, bool greedy, Draw&& draw) {
+int sample_filtered(std::span<float> logits, const MiniCPMO55TokenTable& t, std::span<const int> history,
+                    bool greedy, Draw&& draw) {
     using Table = MiniCPMO55TokenTable;
-    const auto& t = controller.tokens();
-    if (logits.size() != Table::kLlmVocabSize)
-        throw std::invalid_argument("MiniCPM-o: wrong spoken vocabulary");
     constexpr float masked = -std::numeric_limits<float>::infinity();
     constexpr int top_k = 100;
-
-    // Only the six boundary IDs and the strict decision mask apply to
-    // the untruncated T=1 draw. The base tokenizer's bad_token_ids is empty.
-    for (int id : t.nofc_slot_mask_ids()) logits[id] = masked;
-    if (controller.config().strict_decision) logits[t.listen] = logits[t.speak] = masked;
-    float maximum = masked;
-    int best = -1;
-    for (int i = 0; i < Table::kLlmVocabSize; ++i) {
-        const auto f = logits[i];
-        if (!std::isfinite(f) && f != masked) throw std::runtime_error("MiniCPM-o: invalid spoken logit");
-        if (f > maximum) {
-            best = i;
-            maximum = f;
-        }
-    }
-    if (best < 0) throw std::runtime_error("MiniCPM-o: no spoken logits");
-    if (greedy) {
-        if (best == t.chunk_eos) return best;
-    } else {
-        // Only EOS can win this first draw, so its CDF interval suffices.
-        // Include all mass (even tokens removed by top-k or top-p below).
-        double total = 0, before = 0, after = 0;
-        for (int i = 0; i < Table::kLlmVocabSize; ++i) {
-            if (i == t.chunk_eos) before = total;
-            total += std::exp(logits[i] - maximum);
-            if (i == t.chunk_eos) after = total;
-        }
-        const double pos = draw() * total;
-        if (pos >= before && pos < after) return t.chunk_eos;
-    }
-    logits[t.chunk_eos] = masked;
-    if (controller.config().mask_tts_pad) logits[t.tts_pad] = masked;
     std::unordered_set<int> unique;
     for (int id : history.last(std::min<size_t>(history.size(), 512))) {
         if (id >= 0 && id < t.endoftext && unique.insert(id).second) {
@@ -123,6 +87,52 @@ int sample_spoken(std::span<float> logits, const MiniCPMO55NoFcController& contr
     for (const auto& c : k)
         if ((u -= c.logit) < 0) return c.id;
     return k.back().id;
+}
+
+// cap_duplex.py and utils.StreamDecoder.decode at 360ce87c. The decision
+// logits never pass through this sampler. draw() supplies a uniform on [0,1).
+// Supplying it separately makes the number and order of draws testable.
+template <class Draw>
+int sample_spoken(std::span<float> logits, const MiniCPMO55NoFcController& controller,
+                  std::span<const int> history, bool greedy, Draw&& draw) {
+    using Table = MiniCPMO55TokenTable;
+    const auto& t = controller.tokens();
+    if (logits.size() != Table::kLlmVocabSize)
+        throw std::invalid_argument("MiniCPM-o: wrong spoken vocabulary");
+    constexpr float masked = -std::numeric_limits<float>::infinity();
+
+    // Only the six boundary IDs and the strict decision mask apply to
+    // the untruncated T=1 draw. The base tokenizer's bad_token_ids is empty.
+    for (int id : t.nofc_slot_mask_ids()) logits[id] = masked;
+    if (controller.config().strict_decision) logits[t.listen] = logits[t.speak] = masked;
+    float maximum = masked;
+    int best = -1;
+    for (int i = 0; i < Table::kLlmVocabSize; ++i) {
+        const auto f = logits[i];
+        if (!std::isfinite(f) && f != masked) throw std::runtime_error("MiniCPM-o: invalid spoken logit");
+        if (f > maximum) {
+            best = i;
+            maximum = f;
+        }
+    }
+    if (best < 0) throw std::runtime_error("MiniCPM-o: no spoken logits");
+    if (greedy) {
+        if (best == t.chunk_eos) return best;
+    } else {
+        // Only EOS can win this first draw, so its CDF interval suffices.
+        // Include all mass (even tokens removed by top-k or top-p below).
+        double total = 0, before = 0, after = 0;
+        for (int i = 0; i < Table::kLlmVocabSize; ++i) {
+            if (i == t.chunk_eos) before = total;
+            total += std::exp(logits[i] - maximum);
+            if (i == t.chunk_eos) after = total;
+        }
+        const double pos = draw() * total;
+        if (pos >= before && pos < after) return t.chunk_eos;
+    }
+    logits[t.chunk_eos] = masked;
+    if (controller.config().mask_tts_pad) logits[t.tts_pad] = masked;
+    return sample_filtered(logits, t, history, greedy, draw);
 }
 
 struct SpokenChunk {

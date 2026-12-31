@@ -122,7 +122,7 @@ await first.end();
 await status(false);
 
 for(const [event,code] of [
-  [{type:'session.init',payload:{fc_duplex:true}},'invalid_request'],
+  [{type:'session.init',payload:{fc_duplex:true,max_spoken_tokens:1}},'invalid_request'],
   [{type:'session.init',payload:{ref_audio_path:'never-open'}},'unsupported_option'],
   [{type:'session.init',payload:{xe:{version:1,transcription:'bad'}}},'invalid_request'],
   [{type:'input.append',input:{input_id:'bad',audio_base64:'AAAA'}},'invalid_media'],

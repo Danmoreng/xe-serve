@@ -84,12 +84,18 @@ template <class Test> void fixture(const Process& process, Test test, bool admit
 
 int main() {
     std::signal(SIGPIPE, SIG_IGN);
+    string dense = R"({"type":"input.tool_result","content":{"values":[0)";
+    for (int i = 0; i < 700; i++) dense += ",0";
+    assert(bounded_json(dense + "]}}"));
+    const auto tool = frame(dense + "]}}");
+    for (int i = 0; i < 3500; i++) dense += ",0";
+    assert(!bounded_json(dense + "]}}"));
     const auto init = frame(R"({"type":"session.init","payload":{"xe":{"version":1}}})");
     const auto media = frame(R"({"type":"input.append"})");
     const auto cut = frame(R"({"type":"xe.interrupt","epoch":1})");
     const auto stop = frame(R"({"type":"session.close"})");
     const auto reset = frame(R"({"type":"xe.reset","epoch":2})");
-    for (int overflow : {0, 1, 2, 3}) {
+    for (int overflow : {0, 1, 2, 3, 4, 5}) {
         std::promise<void> release;
         auto allow = release.get_future();
         int units = 0;
@@ -98,7 +104,7 @@ int main() {
                 auto type = cmd.at("type").str;
                 if (type == "input.append") {
                     if (++units == 1) assert(allow.wait_for(4s) == std::future_status::ready);
-                    return {{"stale", 1}, {"receipt"}};
+                    return {{"stale", 1}, {"speech and full text", 1, "boundary"}, {"receipt"}};
                 }
                 return {{type}};
             },
@@ -106,6 +112,8 @@ int main() {
                 c.send(init);
                 assert(receive(c) == "session.init");
                 c.send(media + media + media + media + media);
+                if (overflow != 5)
+                    for (int i = 0; i < 8; ++i) c.send(tool);
                 if (overflow == 3)
                     c.send(frame(R"({"type":"xe.reset","epoch":1})" + string(4096, ' ')));
                 else
@@ -113,6 +121,9 @@ int main() {
                 if (overflow) {
                     if (overflow == 1) c.send(media);
                     if (overflow == 2) c.send(cut);
+                    if (overflow == 4) c.send(tool);
+                    if (overflow == 5)
+                        c.send(frame(R"({"type":"input.tool_result.delta"})" + string(12288, ' ')));
                     assert(receive(c).find("input_overflow") != string::npos);
                     release.set_value();
                     closed(c, 1013);
@@ -123,7 +134,11 @@ int main() {
                     assert(receive(c, 10) == "barrier");
                     c.send(stop);
                     release.set_value();
-                    for (int i = 0; i < 5; ++i) assert(receive(c) == "receipt");
+                    for (int i = 0; i < 5; ++i) {
+                        assert(receive(c) == "boundary");
+                        assert(receive(c) == "receipt");
+                    }
+                    for (int i = 0; i < 8; ++i) assert(receive(c) == "input.tool_result");
                     assert(receive(c) == "xe.interrupt");
                     assert(receive(c) == "xe.reset");
                     assert(receive(c) == "session.close");
@@ -131,6 +146,21 @@ int main() {
                 }
             });
         assert(units == (overflow ? 1 : 5));
+    }
+    for (auto body : {R"({"nested":[{"result":1e999}]})", R"({"value":"\x20"})",
+                      R"({"value":"\ud800"})", "{\"control\":\"a\nb\"}"}) {
+        fixture(
+            [](const JsonVal& cmd) -> Reply {
+                assert(cmd.at("type").str == "session.init");
+                return {{"ready"}};
+            },
+            [&](Client& c) {
+                c.send(init);
+                assert(receive(c) == "ready");
+                c.send(frame(string(R"({"type":"input.tool_result","content":)") + body + "}"));
+                assert(receive(c).find("invalid_request") != string::npos);
+                closed(c, 1008);
+            });
     }
     auto unused = [](const JsonVal&) -> Reply {
         assert(false);

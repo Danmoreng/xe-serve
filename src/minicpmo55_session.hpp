@@ -21,6 +21,11 @@ struct MiniCPMO55SessionOptions {
     double speak_threshold = 0.3;
     int force_listen_count = 0;
     std::string system_prompt = "Streaming Omni Conversation.";
+    // Independent FC protocol. The caller supplies OpenAI function schemas.
+    bool fc_duplex = false, omni = true;
+    int spoken_steps = 24, listening_budget = 45, speaking_budget = 25;
+    uint64_t session_id = 1;
+    std::string tools = "[]";
 };
 
 // A sealed input unit. Empty audio is distinct from a second of silence.
@@ -31,6 +36,12 @@ struct MiniCPMO55Input {
     std::vector<uint8_t> rgb;
     int width = 0, height = 0;
 };
+
+struct MiniCPMO55Call {
+    std::string id, name, arguments_json;
+};
+
+enum class MiniCPMO55Result { Complete, Delta, Done, Cancel };
 
 struct MiniCPMO55Output {
     std::string input_id;
@@ -46,6 +57,11 @@ struct MiniCPMO55Output {
     // epoch stays live, and turn_end refers only to the current decision.
     uint64_t aborted_turn = 0;
     int image_rows = 0, audio_rows = 0, kv = 0;
+    // Commit-only FC events. No raw XML or private track content.
+    std::vector<MiniCPMO55Call> calls;
+    std::vector<std::string> results;
+    std::string non_spoken_reason;
+    bool pad = false, muted_close = false, rejected_call = false;
 };
 
 // One exclusive owner of a resident MiniCPMO55Engine. Serialize calls on the
@@ -64,6 +80,8 @@ class MiniCPMO55Session {
 
     MiniCPMO55Output append(const MiniCPMO55Input& input);
     Ack interrupt(uint64_t epoch, bool reset_context = false);
+    bool submit(uint64_t session_id, const std::string& call_id, MiniCPMO55Result kind,
+                const std::string& content);
     void close();
 
   private:

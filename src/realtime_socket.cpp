@@ -34,7 +34,8 @@ constexpr size_t max_message = 1024u * 1024;
 constexpr size_t max_output = 2u * 1024 * 1024;
 
 // Bound the size of the parsed tree independently of the encoded media.
-// A normal input has only a handful of fields, including any base64 strings.
+// Allow all eight flat tool schemas (16 parameters each) and dense 1600-byte
+// tool results. The wire byte quota still applies independently.
 bool bounded_json(const std::string& raw) {
     unsigned nodes = 0;
     bool quoted = false, escaped = false;
@@ -48,7 +49,7 @@ bool bounded_json(const std::string& raw) {
             continue;
         }
         if (c == '"') quoted = !quoted;
-        if (!quoted && (c == '[' || c == '{' || c == ',' || c == ':') && ++nodes > 512) return false;
+        if (!quoted && (c == '[' || c == '{' || c == ',' || c == ':') && ++nodes > 4096) return false;
     }
     return !quoted;
 }
@@ -119,7 +120,7 @@ class Connection {
             }
             ++write_generation;
             outgoing.cancel();
-            pending_bytes -= messages.front().json.size();
+            pending_bytes -= messages.front().bytes();
             messages.pop_front();
             writing = false;
             write_next();
@@ -127,12 +128,18 @@ class Connection {
     }
 
     void emit(Event e) {
-        if (stopped || ending || (e.epoch && e.epoch <= retired)) return;
-        if (messages.size() >= 24 || e.json.size() > max_output - pending_bytes) {
+        if (stopped || ending) return;
+        if (e.epoch && e.epoch <= retired) {
+            if (e.on_retire.empty()) return;
+            e.retire();
+        }
+        // Five media units can each produce several FC events plus captions,
+        // independent of queued callback receipts. Keep the 2 MiB byte cap.
+        if (messages.size() >= 96 || e.bytes() > max_output - pending_bytes) {
             stop();
             return;
         }
-        pending_bytes += e.json.size();
+        pending_bytes += e.bytes();
         messages.push_back(std::move(e));
         write_next();
     }
@@ -164,8 +171,14 @@ class Connection {
         if (writing) ++it;
         while (it != messages.end()) {
             if (it->epoch && it->epoch <= retired) {
-                pending_bytes -= it->json.size();
-                it = messages.erase(it);
+                pending_bytes -= it->bytes();
+                if (it->on_retire.empty()) {
+                    it = messages.erase(it);
+                } else {
+                    it->retire();
+                    pending_bytes += it->bytes();
+                    ++it;
+                }
             } else
                 ++it;
         }
@@ -212,7 +225,7 @@ class Connection {
             auto raw = beast::buffers_to_string(input.data());
             input.consume(input.size());
             JsonVal cmd;
-            if (!bounded_json(raw) || !JsonParser::try_parse_strict(raw, cmd, true) || !cmd.has("type") ||
+            if (!bounded_json(raw) || !JsonParser::try_parse_wire(raw, cmd) || !cmd.has("type") ||
                 cmd.at("type").type != JsonVal::String) {
                 fail("invalid_request", "Invalid realtime message", 1008);
                 return;
@@ -227,15 +240,25 @@ class Connection {
                 init_seen = true;
                 extensions = cmd.has("payload") && cmd.at("payload").has("xe");
             }
-            // Reserve independent space for cancellation at full media
-            // depth. The control messages still commit in FIFO order.
-            auto control = [](const std::string& t) { return t == "xe.interrupt" || t == "xe.reset"; };
+            // A full media queue must still admit a cancellation and the
+            // completions of all eight outstanding calls. Preserve FIFO order.
+            enum class Kind { Media, Control, Result };
+            auto category = [](const std::string& t) {
+                if (t == "xe.interrupt" || t == "xe.reset") return Kind::Control;
+                if (t == "input.tool_result" || t == "input.tool_result.delta" ||
+                    t == "input.tool_result.done" || t == "input.tool_result.cancel")
+                    return Kind::Result;
+                return Kind::Media;
+            };
             if (!finish) {
-                const bool cancel = control(type);
+                const auto kind = category(type);
+                const bool cancel = kind == Kind::Control;
                 size_t used = 0;
                 for (const auto& queued : commands)
-                    if (cancel == control(queued.at("type").str)) ++used;
-                if (used >= (cancel ? 2u : 4u) || (cancel && raw.size() > 4096)) {
+                    if (kind == category(queued.at("type").str)) ++used;
+                const size_t limit = cancel ? 2 : kind == Kind::Result ? 8 : 4;
+                if (used >= limit || (cancel && raw.size() > 4096) ||
+                    (kind == Kind::Result && raw.size() > 12288)) {
                     fail("input_overflow", "Input queue is full", 1013);
                     return;
                 }

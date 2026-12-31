@@ -149,7 +149,7 @@ public:
 
     // Conservative FC unit row budget (Section 11.2):
     //   prefill_rows + event_rows + max_spoken_steps + 2 + 1 + max(listen, speak) + 1 + 2
-    int max_unit_rows(int prefill_rows, int leased_event_rows) const {
+    int max_unit_rows(int prefill_rows, int leased_event_rows = 0) const {
         const int non_spoken_max = std::max(cfg_.max_non_spoken_listen, cfg_.max_non_spoken_speak);
         return prefill_rows + leased_event_rows + cfg_.max_spoken_steps + 2 + 1 + non_spoken_max + 1 + 2;
     }
@@ -183,13 +183,15 @@ public:
         std::vector<PendingToolEvent> events;
     };
 
-    EventLease lease_pending_events() const {
+    EventLease lease_pending_events(int other_rows = 0) const {
+        if (other_rows < 0 || (other_rows && other_rows > cfg_.max_event_rows_per_unit - kOuterEventSlotMarkerRows))
+            throw std::invalid_argument("MiniCPM-o 5.5 FC: invalid standalone event size");
         EventLease lease;
         int rows = 0;
         for (const auto& ev : pending_events_) {
             const int extra = ev.estimated_rows + kPerEventWrapperRows +
                               (lease.count == 0 ? kOuterEventSlotMarkerRows : 0);
-            if (lease.count > 0 && rows + extra > cfg_.max_event_rows_per_unit) break;
+            if (rows + extra > cfg_.max_event_rows_per_unit - other_rows && (other_rows || lease.count)) break;
             if (lease.count == 0 && extra > cfg_.max_event_rows_per_unit) {
                 throw std::invalid_argument("MiniCPM-o 5.5 FC: single event cannot fit in empty event slot");
             }
@@ -603,6 +605,30 @@ public:
         return id >= 0 && id < 248044;
     }
 
+    const MiniCPMO55TokenTable& tokens() const { return tok_; }
+    const Config& config() const { return cfg_; }
+    uint64_t unit_index() const { return unit_index_; }
+    uint64_t turn_id() const { return turn_id_; }
+    size_t tool_bytes() const { return pending_tool_payload_.size(); }
+    size_t staged_calls() const { return uncommitted_calls_.size(); }
+    bool has_tools() const { return !tool_defs_.empty(); }
+    bool has_partial_track() const { return open_tool_wrapper_ || open_think_wrapper_ || non_spoken_eos_owed_; }
+    void discard_uncommitted() { uncommitted_calls_.clear(); }
+    // A user reset discards the entire prefix and all in-flight tools.
+    // Keep counters and call_seq_ monotone so stale callbacks stay invalid.
+    void reset_context(bool rollover = false) {
+        const auto unit = unit_index_, turn = turn_id_;
+        Snapshot fresh;
+        fresh.remaining_force_listen = rollover ? remaining_force_listen_ : cfg_.force_listen_count;
+        fresh.unit_index = unit;
+        fresh.turn_id = turn;
+        restore(fresh);
+        pending_events_.clear();
+        outstanding_calls_.clear();
+        pending_result_call_ids_.clear();
+        spoken_state_ = SpokenState::Closed;
+        non_spoken_state_ = NonSpokenState::Closed;
+    }
     SpokenState spoken_state() const { return spoken_state_; }
     NonSpokenState non_spoken_state() const { return non_spoken_state_; }
     bool open_turn() const { return open_turn_; }

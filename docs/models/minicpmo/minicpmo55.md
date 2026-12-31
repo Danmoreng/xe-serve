@@ -25,14 +25,14 @@
 - **Available via CLI & HTTP (`xe-serve`, `xe-serve serve`):**
   - 40L W4 INT4 g128 / BF16 text + SigLIP2 unsliced-image chat, streaming & non-streaming `/v1/chat/completions`, Qwen-XML tool calling, logprobs, single-recorded history penalties, `repetition_guard` / `max_generation_seconds`, inter-chunk prefill cancellation, and image-aware prefix cache with pre-transfer snapshot byte budget checking (`MiniCPMO55PrefixCache`).
   - **Vision (`src/minicpmo55_vision.{hpp,cpp}`):** SigLIP2-So400m (`27L`, `D=1152`, `16` heads, `D_h=72`, patch `14×14`, PIL-exact bicubic resize + OpenBMB integer-height grid sizing, nearest-bucket 2D position lookup on `70×70`, `vit_merger` after layer 6 with `2×2` window self-attention `mcpo_vit_window2x2_attn_bf16` + `2×2` spatial concat & mean residual `mcpo_vit_concat_2x2_bf16`, `post_layernorm` + Resampler MLP `[4608→4608→2048]`). Live scratch growth is tracked dynamically by `MiniCPMO55Engine::vram_bytes()`.
-- **Components present in `src/` (opt-in load / CPU-verified, not yet wired to a live HTTP/WS loop):**
+- **Optional conversation components in `src/` (sections 5–9):**
   - **Audio (`src/minicpmo55_audio.{hpp,cpp}`, opt-in `XE_MCPO_AUDIO=1`):** Whisper-medium (`24L`, `D=1024`, `16` heads, `D_h=64`), 2× Conv1d front-end, `MiniCPMO55RollingMel` (`16 kHz`, 16×25 FFT `n_fft=400`, `hop=160`, `80` mel bins), pre-trim capacity reset at `>= 1500` (block 30 only), post-Conv2 trimming to 50 valid CNN frames, floor `AvgPool1d(5, 5)` → 10 LLM rows/s, and MLP projector to `2048`.
   - **Talker (`src/minicpmo55_talker.{hpp,cpp}`, opt-in `XE_MCPO_TALKER=1`):** `20L` Llama-style GQA (`Hq=12, Hkv=12, D=64`, `H=768`, `I=3072`), `emb_text[248144]` + ReLU projector + `normalize_projected_hidden_type` (`l2_norm` default or `layer_norm`), separate plain `emb_text` rows for `text_eos` / `audio_bos`, 26-draw chunk loop keeping the discarded 26th draw out of Talker KV (`KV delta = L + emitted_codes`), and `min_new_tokens` EOS masking.
   - **Duplex controllers & flush policy (`src/minicpmo55_duplex.hpp`, `src/minicpmo55_fc.hpp`):** `MiniCPMO55NoFcController`, `MiniCPMO55FcController` (`minicpm4_xml` attribute parser with schema casting, `AfterPad` / `EosOwed` FSM states, duplicate terminal callback guard, exact 512-row event budget accounting), and `MiniCPMO55Token2WavFlushPolicy` (No-FC early first flush at 3 silence + 7 codes with mel-floor carryover and one-shot tail drain; separate FC policy).
   - **Speech synthesis** in `MiniCPMO55Voice` consumes the above flush batches. See §5.
-  - **Realtime conversation** with microphone, camera, typed input, caption and speech deltas, and interrupts. Build with `XE_SERVE_REALTIME=ON` and see §6–7.
+  - **Realtime conversation** with microphone, camera, typed input, caption and speech deltas, and interrupts. Build with `XE_SERVE_REALTIME=ON` and see §6–7. Sections 8 and 9 describe microphone captions and duplex function calling.
 - **Still to wire up (tracked under open issue `#561`):**
-  - Duplex function calling over the wire, conversation resumption and user-provided reference audio.
+  - Conversation resumption and user-provided reference audio.
   - MiniCPM-specific `xe-frame://` camera ingest resolver and multi-tile still-image slicing (`max_slice_nums > 1`).
 
 ## 4. Kernels & verified B70 receipts
@@ -218,7 +218,7 @@ One conversation reserves the model. Ordinary generation gets HTTP 503
 during a call. A busy upgrade returns `worker_busy` and closes with 1013.
 The socket admits four queued inputs, two additional interrupt or reset
 commands (up to 4 KiB each) and a terminal close, up to 1 MiB per
-message, and 24 outbound events / 2 MiB. Overload terminates the connection.
+message, and 96 outbound events / 2 MiB. Overload terminates the connection.
 The initialization, subsequent input and write deadlines are 10, 35 and
 5 seconds. The client must continue reading while sending.
 
@@ -309,3 +309,138 @@ set `TEST_CONTINUOUS_MIC=1` for the WebSocket probe in §7. This exercises
 the caption identity across interruption and reset and verifies that the
 padded close path emits no extra draft or Talker output. Repeat the smoke
 test without the ASR and VAD pair to check refusal of unsupported captions.
+
+## 9. Client-executed tools in full duplex
+
+Check for `realtime.fc_duplex` and `realtime.tool_execution == "client"`
+on the status endpoint. The socket in §7 carries all events, including
+camera and microphone data while a tool runs. Use `?mode=audio` if no
+video is available. In FC `mode=omni`, **every** unit needs one frame
+with the same encoder grid. Keep the capture dimensions constant. To
+change modes start a new session. Tools in chat completions use another
+template and parser.
+
+After `session.queue_done`, send a message like this one.
+
+```json
+{
+  "type": "session.init",
+  "payload": {
+    "fc_duplex": true,
+    "generate_audio": true,
+    "system_prompt": "Use save_note only when asked to write a note.",
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "save_note",
+        "description": "Append a note in the local client.",
+        "parameters": {
+          "type": "object",
+          "properties": {"text": {"type": "string", "maxLength": 1200}},
+          "required": ["text"],
+          "additionalProperties": false
+        }
+      }
+    }],
+    "xe": {"version": 1}
+  }
+}
+```
+
+The supported schema is a flat object with up to 16 named string,
+integer, number or boolean properties, optional descriptions, string
+`maxLength` and `required`. Names are 1–64 ASCII letters, digits,
+underscores or hyphens. Extra arguments are rejected. The server
+accepts up to eight definitions in 8,192 serialized bytes and rejects
+unsupported constraints. The serialized tools including their surrounding
+tags and the caller's system text must each fit 3,072 ordinary tokens.
+The combined FC prefix, including the built-in instructions, is limited
+to 4,096 tokens plus two framing markers. The configured context must
+also leave space for a complete unit. The controller validates the final XML and
+casts arguments before publishing a call. Treat every argument and
+external result as untrusted. Keep an independent allowlist, input
+validation and execution policy in the client. The engine has no shell,
+file, networking or credential bridge to the requested tool.
+
+The constrained decoder uses revised TTS padding. `decode_mode` defaults
+to `greedy`. `max_spoken_tokens` defaults to 24 (2–64),
+`non_spoken_budget_while_listening` to 45 (1–64) and
+`non_spoken_budget_while_speaking` to 25 (1–64). They bound a single
+unit. The non-spoken track may continue a call across units. A tool call
+never enters the Talker queue. A unit returns these events in order.
+
+On rollover, the negotiated `xe.context_reset` event precedes the new
+unit. A tool callback alone cannot create a unit. Send real input, such as
+the next one-second microphone block, even when a tool result is waiting.
+
+1. `response.unit.started` identifies the zero-based unit and the
+   accepted `tool_events` entering this unit. Typed input is reported in
+   `standalone_events` with its `input_id` as `event_id`. An automatic
+   context reset sets `context_reset` and reports any `aborted_turn`,
+   including in base mode. Microphone transcripts
+   can arrive separately. Continue sending `input.append` at 1 Hz.
+2. Append text in `response.spoken.delta.steps` in order. Play optional
+   `audio` as in §7. A silent unit can omit the delta.
+   `response.spoken.end` ends the spoken **slot**. Only `turn_eos`
+   marks normal completion of an entire spoken turn. Other reasons
+   are `listen`, `tts_pad` and `slot_eos`. The engine reports a forced
+   Talker capacity stop once as `turn_limit`. A subsequent silent closure
+   of the model track after a cutoff or interruption uses `muted_close`
+   with both `speak` and `turn_end` false. Every committed unit keeps its
+   slot boundary, even when the socket discards stale deltas and the
+   optional `full_text` snapshot. Ignore retired epochs for playback.
+   The FC renderer uses its own flush schedule without the No-FC early
+   flush or short-turn padding. Sampling keeps a separate rolling
+   512-token spoken history across unit boundaries.
+3. Dispatch each `response.tool_call.done` once, keyed by its opaque
+   `tool_call_id`. Read `call.name` and the object `call.arguments`.
+   No private reasoning or raw XML is returned. A rejected call may
+   emit `response.warning` with code `invalid_tool_call`.
+4. `response.non_spoken.end` and `response.unit.committed` close the unit.
+   With version 1 use `input_id`, `epoch` and `turn_id` for accounting.
+
+Return the exact ID received from the server. An example result follows.
+
+```json
+{"type":"input.tool_result","tool_call_id":"mcpo-<session>-tc_000001","content":{"saved":true}}
+```
+
+The server also accepts string content, streamed text
+(`input.tool_result.delta` then `input.tool_result.done`) or
+`input.tool_result.cancel`. If supplied, `session_id` must match.
+Version 1 returns `xe.tool_result.ack` with `accepted` for each packet.
+Base clients receive `response.warning` with code `rejected_tool_result`
+for a stale, duplicate or invalid submission. An accepted terminal packet
+queues the result for a later input unit. If a streamed result is too
+large to finalize, cancel the pending ID so it cannot block later work.
+Use the `tool_events` IDs to see when it actually entered model context.
+A rejected packet does not execute or retry a tool. Clients should
+bound and summarize long results before sending. Maximums are 1,600
+bytes and 200 content tokens per result, 64 delta packets and eight
+outstanding calls. A 30-second timeout becomes a tool error on the next
+unit. Pace deltas using acknowledgements. The socket reserves eight
+queued result packets (12 KiB each) independently of media and controls.
+The frame parser also limits structural punctuation outside strings to 4,096
+opening brackets, opening braces, commas and colons in total. Invalid
+frames, including non-finite numeric values or malformed JSON escapes, are
+protocol errors. A valid frame that exceeds the smaller tool result budget
+receives a negative acknowledgement.
+
+An ordinary `xe.interrupt` stops speech and abandons partial tool syntax.
+It preserves already committed calls and their results. A fresh
+`xe.reset` or new session retires outstanding calls. Never replay a
+side effect after a disconnect. Conversation reset cannot undo work
+already performed by a client. Stop client jobs and drop late callbacks
+when retiring a session. Stop dispatching new calls as soon as the client
+requests a reset. Units already decoding may commit before its receipt.
+
+Run the native controller and socket fixtures in the CPU suite. For
+optional hardware validation use a 16 kHz mono s16le clip asking for a
+short note, optionally referring to the supplied image. The Node test
+acknowledges a synthetic result and executes no tool.
+
+```sh
+python3 tests/cpu_suites.py --only test_minicpmo55_live_tools_cpu,test_realtime_socket_cpu
+node tests/check_minicpmo55_live_tools.mjs ws://127.0.0.1:8000/v1/realtime note.raw
+node tests/check_minicpmo55_live_tools.mjs ws://127.0.0.1:8000/v1/realtime describe.raw card.jpg
+```

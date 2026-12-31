@@ -3,6 +3,7 @@
 
 #include "minicpmo55_session.hpp"
 #include "minicpmo55_model.hpp"
+#include "minicpmo55_fc_decode.hpp"
 #include "minicpmo55_spoken.hpp"
 #include "minicpmo55_session_plan.hpp"
 #include "minicpmo55_voice.hpp"
@@ -34,6 +35,8 @@ struct MiniCPMO55Session::Impl {
     MiniCPMO55Voice* voice;
     const MiniCPMO55TokenTable& t;
     MiniCPMO55NoFcController ctrl;
+    std::optional<mcpo_live::LiveTools> fc;
+    std::string last_committed;
     MiniCPMO55Token2WavFlushPolicy flush;
     std::optional<Tokenizer::StreamDecoder> decoder;
     std::vector<int> prefix, history;
@@ -50,11 +53,25 @@ struct MiniCPMO55Session::Impl {
         if (!tok.is_loaded() || tok.token_to_id("<ai_spoken_slot>") != t.ai_spoken_slot_start ||
             !engine.has_audio() || (opt.generate_audio && (!engine.has_talker() || !voice)))
             throw std::invalid_argument("MiniCPM-o: missing tokenizer or realtime weights");
-        prefix = ordinary("system\n" + opt.system_prompt, 1024);
+        if (opt.fc_duplex) {
+            if (opt.omni && !engine.has_vision()) throw std::invalid_argument("MiniCPM-o: FC needs vision");
+            fc.emplace(opt, t);
+            for (const auto& text : mcpo_live::fc_prefix(opt, fc->ctrl.has_tools())) {
+                auto ids = ordinary(text, 3072);
+                prefix.insert(prefix.end(), ids.begin(), ids.end());
+            }
+            if (prefix.size() > 4096) throw std::invalid_argument("MiniCPM-o: FC prefix too large");
+        } else {
+            if (opt.tools != "[]") throw std::invalid_argument("MiniCPM-o: tools require FC");
+            prefix = ordinary("system\n" + opt.system_prompt, 1024);
+        }
         prefix.insert(prefix.begin(), t.im_start);
         prefix.push_back(t.im_end);
-        if (int(prefix.size()) + ctrl.max_unit_rows(3) > engine.max_seq())
+        const int room = fc ? fc->ctrl.max_unit_rows(mcpo_live::minimum_fc_rows(engine.config(), opt.omni))
+                            : ctrl.max_unit_rows(3);
+        if (int(prefix.size()) + room > engine.max_seq())
             throw std::invalid_argument("MiniCPM-o: system prompt exceeds context");
+        flush.fc_mode = opt.fc_duplex;
         begin_context();
     }
 
@@ -94,13 +111,26 @@ struct MiniCPMO55Session::Impl {
                                         [this] { return text_rng() * 0x1p-32; });
     }
 
+    bool submit(uint64_t session_id, const std::string& id, MiniCPMO55Result kind,
+                const std::string& content) {
+        if (failed || closed || !fc) return false;
+        return fc->submit(session_id, id, kind, content,
+                          [this](const auto& s, int max) { return ordinary(s, max); });
+    }
+
     // Reserve the entire unit and every forced suffix before advancing
     // either streaming encoder. A camera frame contributes exactly one grid.
     MiniCPMO55Output append(const MiniCPMO55Input& in) {
         if (failed || closed) throw std::logic_error("MiniCPM-o: inactive session");
-        const auto plan =
-            mcpo_live::plan_unit(in, ordinary(in.text, 256), seen, ctrl, engine.config(), engine.has_vision(),
-                                 int(prefix.size()), engine.kv_pos(), engine.max_seq());
+        const auto text = ordinary(in.text, 256);
+        mcpo_live::LiveTools::Events events;
+        auto prepare = [&](const auto& policy, const auto& ids) {
+            return mcpo_live::plan_unit(in, ids, seen, policy, engine.config(), engine.has_vision(),
+                                        int(prefix.size()), engine.kv_pos(), engine.max_seq());
+        };
+        const auto plan = fc ? fc->preflight(in, text, events, prepare,
+                                             [this](const auto& s, int max) { return ordinary(s, max); })
+                             : prepare(ctrl, text);
         MiniCPMO55Output out;
         out.input_id = in.id;
         out.context_reset = plan.rollover;
@@ -112,7 +142,12 @@ struct MiniCPMO55Session::Impl {
         failed = true;
         seen.insert(in.id);
         if (out.context_reset) {
-            out.aborted_turn = mcpo_live::rollover_turn(ctrl);
+            if (fc) {
+                out.aborted_turn = fc->rollover_turn();
+                fc->ctrl.validate_media_geometry(bool(plan.img_start), plan.grid.out_h, plan.grid.out_w);
+            } else {
+                out.aborted_turn = mcpo_live::rollover_turn(ctrl);
+            }
             begin_context(true);
         }
 
@@ -134,16 +169,32 @@ struct MiniCPMO55Session::Impl {
             media.push_back({plan.aud_start, audio.embeds_bf16.data(), audio.num_tokens, 0, 0});
         }
         engine.prefill_multimodal(plan.ids, media);
-        const bool continuing = ctrl.open_turn();
-        auto chunk = mcpo_live::spoken_track(engine, ctrl, [this] { return sample(); }, &history);
-        ctrl.commit_unit(in.id);
+        const bool continuing = fc ? fc->ctrl.open_turn() : ctrl.open_turn();
+        mcpo_live::SpokenChunk chunk;
+        if (fc) {
+            auto next = [&](mcpo_live::FcChoices allowed, std::span<const int> recent) {
+                engine.read_logits(logits);
+                return allowed.sample(logits, t, recent, greedy, [this] { return text_rng() * 0x1p-32; });
+            };
+            chunk = mcpo_live::fc_spoken(engine, *fc, out, voice != nullptr, history, next);
+            mcpo_live::fc_non_spoken(engine, *fc, out, next,
+                                     [this](int id) { return tok.decode_token_raw(id); });
+            fc->commit(events, out);
+            last_committed = in.id;
+            out.turn = fc->ctrl.turn_id();
+            out.unit = fc->ctrl.unit_index();
+            out.epoch = fc->ctrl.epoch();
+        } else {
+            chunk = mcpo_live::spoken_track(engine, ctrl, [this] { return sample(); }, &history);
+            ctrl.commit_unit(in.id);
+            out.turn = ctrl.turn_id();
+            out.unit = ctrl.unit_index();
+            out.epoch = ctrl.epoch();
+        }
         out.decision = chunk.decision;
         out.turn_end = chunk.end;
-        out.turn = ctrl.turn_id();
-        out.unit = ctrl.unit_index();
-        out.epoch = ctrl.epoch();
         out.kv = engine.kv_pos();
-        if (chunk.decision.speak) {
+        if (chunk.decision.speak && !out.muted_close) {
             if (!continuing) {
                 discard_turn();
                 decoder.emplace(tok, true, false);
@@ -162,13 +213,18 @@ struct MiniCPMO55Session::Impl {
     void speak(const mcpo_live::SpokenChunk& chunk, MiniCPMO55Output& out, bool continuing) {
         auto& talker = *engine.talker();
         bool limit = mcpo_live::must_finish(talker.capacity() - talker.cursor(), int(chunk.speech.size()),
-                                            ctrl.config().max_spoken_steps);
+                                            fc ? fc->ctrl.config().max_spoken_steps + 1
+                                               : ctrl.config().max_spoken_steps);
         if (!out.turn_end && limit) {
             out.turn_limit = out.turn_end = true;
-            auto state = ctrl.snapshot();
-            state.open_turn = false;
-            state.turn_interrupted = true;
-            ctrl.restore(state);
+            if (fc) {
+                fc->close_speech = true;
+            } else {
+                auto state = ctrl.snapshot();
+                state.open_turn = false;
+                state.turn_interrupted = true;
+                ctrl.restore(state);
+            }
         }
         talker.feed_text_condition(chunk.speech, chunk.hidden.data(), false, out.turn_end, true);
         const int minimum = continuing && !out.turn_end ? acoustic_rows + 1 : 0;
@@ -179,6 +235,18 @@ struct MiniCPMO55Session::Impl {
 
     Ack interrupt(uint64_t epoch, bool reset_context) {
         if (failed || closed) throw std::logic_error("MiniCPM-o: inactive session");
+        if (fc) {
+            const bool accepted = fc->ctrl.interrupt(epoch);
+            if (!accepted) return {epoch, fc->ctrl.epoch(), last_committed, "already_retired"};
+            failed = true;
+            fc->retire(reset_context);
+            if (reset_context)
+                begin_context();
+            else
+                discard_turn();
+            failed = false;
+            return {epoch, fc->ctrl.epoch(), last_committed, reset_context ? "fresh_context" : "closed_unit"};
+        }
         auto ack = ctrl.interrupt(epoch);
         if (ack.recovery == "closed_unit") {
             failed = true;
@@ -202,6 +270,7 @@ struct MiniCPMO55Session::Impl {
         decoder.reset();
         history.clear();
         seen.clear();
+        fc.reset();
         engine.reset_state();
     }
 };
@@ -219,6 +288,10 @@ MiniCPMO55Session::~MiniCPMO55Session() {
 MiniCPMO55Output MiniCPMO55Session::append(const MiniCPMO55Input& in) { return impl_->append(in); }
 MiniCPMO55Session::Ack MiniCPMO55Session::interrupt(uint64_t epoch, bool reset_context) {
     return impl_->interrupt(epoch, reset_context);
+}
+bool MiniCPMO55Session::submit(uint64_t session_id, const std::string& id, MiniCPMO55Result kind,
+                               const std::string& content) {
+    return impl_->submit(session_id, id, kind, content);
 }
 void MiniCPMO55Session::close() { impl_->close(); }
 } // namespace xe2
