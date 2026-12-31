@@ -358,6 +358,7 @@ private:
     ze_kernel_handle_t k_exl3_plan_slab_small_ = nullptr;
     ze_kernel_handle_t k_fp8_linear_ = nullptr;
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
+    ze_kernel_handle_t k_fp8_xmx_512_ = nullptr;
     ze_kernel_handle_t k_bf16_linear_ = nullptr;
     ze_kernel_handle_t k_bf16_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_xmx_m8_ = nullptr;

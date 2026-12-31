@@ -241,6 +241,7 @@ int main(int argc, char** argv) {
     ze_kernel_handle_t k_glm_fp8_xmx128 = l0.get_kernel(mod_glm128, "glm5_fp8w128_xmx_bf16");
     ze_kernel_handle_t k_glm_fp8_grouped256 = l0.get_kernel(mod_glm256, "glm5_fp8w128_xmx_grouped_bf16");
     ze_kernel_handle_t k_glm_fp8_xmx256 = l0.get_kernel(mod_glm256, "glm5_fp8w128_xmx_bf16");
+    ze_kernel_handle_t k_glm_fp8_xmx512 = l0.get_kernel(mod_glm256, "glm5_fp8w128_xmx_bf16_512");
     ze_kernel_handle_t k_glm_qb_ref     = l0.get_kernel(mod_glm128, "glm5_mla_qback_bf16");
     ze_kernel_handle_t k_glm_qb_xmx128  = l0.get_kernel(mod_glm128, "glm5_mla_qback_xmx_bf16");
     ze_kernel_handle_t k_glm_qb_xmx256  = l0.get_kernel(mod_glm256, "glm5_mla_qback_xmx_bf16");
@@ -252,17 +253,20 @@ int main(int argc, char** argv) {
     ze_kernel_handle_t k_ds_fp8_ref     = l0.get_kernel(mod_ds128,  "dsv41_fp8_linear");
     ze_kernel_handle_t k_ds_fp8_xmx128  = l0.get_kernel(mod_ds128,  "dsv41_fp8_xmx_gemm");
     ze_kernel_handle_t k_ds_fp8_xmx256  = l0.get_kernel(mod_ds256,  "dsv41_fp8_xmx_gemm");
+    ze_kernel_handle_t k_ds_fp8_xmx512  = l0.get_kernel(mod_ds256,  "dsv41_fp8_xmx_gemm_512");
 
     std::printf("\n--- 1. Load-Time zeKernelGetProperties 0-Spill Gate ---\n");
     verify_zero_spill_props(k_glm_fp8_xmx128, "glm5_fp8w128_xmx_bf16 (128-GRF)");
     verify_zero_spill_props(k_glm_fp8_grouped256, "glm5_fp8w128_xmx_grouped_bf16 (256-GRF)");
     verify_zero_spill_props(k_glm_fp8_xmx256, "glm5_fp8w128_xmx_bf16 (256-GRF)");
+    verify_zero_spill_props(k_glm_fp8_xmx512, "glm5_fp8w128_xmx_bf16_512 (256-GRF)");
     verify_zero_spill_props(k_glm_qb_xmx128,  "glm5_mla_qback_xmx_bf16 (128-GRF)");
     verify_zero_spill_props(k_glm_vp_xmx128,  "glm5_mla_vproj_xmx_bf16 (128-GRF)");
     verify_zero_spill_props(k_glm_qb_xmx256,  "glm5_mla_qback_xmx_bf16 (256-GRF)");
     verify_zero_spill_props(k_glm_vp_xmx256,  "glm5_mla_vproj_xmx_bf16 (256-GRF)");
     verify_zero_spill_props(k_ds_fp8_xmx128,  "dsv41_fp8_xmx_gemm (128-GRF)");
     verify_zero_spill_props(k_ds_fp8_xmx256,  "dsv41_fp8_xmx_gemm (256-GRF)");
+    verify_zero_spill_props(k_ds_fp8_xmx512,  "dsv41_fp8_xmx_gemm_512 (256-GRF)");
 
     std::mt19937 rng(20261218);
     std::normal_distribution<float> ndist(0.0f, 0.35f);
@@ -291,16 +295,27 @@ int main(int argc, char** argv) {
                   128u, 1u, 1u, dx.ptr, dw.ptr, dsc.ptr, dy_ref.ptr, M, N, K, 1);
         l0.launch(k_glm_fp8_xmx128, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
                   128u, 1u, 1u, dx.ptr, dw.ptr, dsc.ptr, dy_got.ptr, M, N, K, 1);
-        std::vector<float> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N);
+        DevBuf dy_512(l0, static_cast<size_t>(M) * N * 4);
+        l0.launch(k_glm_fp8_xmx512, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>((M + 255) / 256), 1u,
+                  512u, 1u, 1u, dx.ptr, dw.ptr, dsc.ptr, dy_512.ptr, M, N, K, 1);
+        std::vector<float> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N), y5(static_cast<size_t>(M) * N);
         l0.d2h(yr.data(), dy_ref.ptr, yr.size() * 4);
         l0.d2h(yg.data(), dy_got.ptr, yg.size() * 4);
+        l0.d2h(y5.data(), dy_512.ptr, y5.size() * 4);
         l0.sync();
-        float max_e = 0.0f;
-        for (size_t i = 0; i < yr.size(); ++i) max_e = std::max(max_e, std::fabs(yr[i] - yg[i]));
-        if (max_e > 1e-4f) {
-            throw std::runtime_error("FAIL exhaustive 256-code E4M3 F32 check: max_err=" + std::to_string(max_e));
+        float max_e = 0.0f, max_e5 = 0.0f;
+        size_t bits_diff5 = 0;
+        for (size_t i = 0; i < yr.size(); ++i) {
+            max_e = std::max(max_e, std::fabs(yr[i] - yg[i]));
+            max_e5 = std::max(max_e5, std::fabs(yr[i] - y5[i]));
+            bits_diff5 += (yg[i] != y5[i]);
         }
-        std::printf("  [PASS] Exhaustive 256-code E4M3FN->BF16 XMX F32-out check: max_abs_err=%.3e\n", max_e);
+        if (max_e > 1e-4f || max_e5 > 1e-4f || bits_diff5 != 0) {
+            throw std::runtime_error("FAIL exhaustive 256-code E4M3 F32 check: max_err=" + std::to_string(max_e) +
+                                     " max_err512=" + std::to_string(max_e5) + " bits_diff512=" + std::to_string(bits_diff5));
+        }
+        std::printf("  [PASS] Exhaustive 256-code E4M3FN->BF16 XMX F32-out check: max_abs_err=%.3e xmx512_bits_diff=%zu\n",
+                    max_e, bits_diff5);
     }
 
     // -------------------------------------------------------------------------
@@ -327,6 +342,7 @@ int main(int argc, char** argv) {
         for (auto& v : hsc) v = 0.01f + 0.005f * std::fabs(ndist(rng));
         DevBuf dx(l0, hx.size() * 2), dw(l0, hw.size()), dsc(l0, hsc.size() * 4);
         DevBuf dyr(l0, static_cast<size_t>(M) * N * 2), dyg(l0, static_cast<size_t>(M) * N * 2);
+        DevBuf dy5(l0, static_cast<size_t>(M) * N * 2);
         l0.h2d(dx.ptr, hx.data(), hx.size() * 2);
         l0.h2d(dw.ptr, hw.data(), hw.size());
         l0.h2d(dsc.ptr, hsc.data(), hsc.size() * 4);
@@ -335,16 +351,21 @@ int main(int argc, char** argv) {
                   128u, 1u, 1u, dx.ptr, dw.ptr, dsc.ptr, dyr.ptr, M, N, K, 0);
         l0.launch(k_glm_fp8_xmx128, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
                   128u, 1u, 1u, dx.ptr, dw.ptr, dsc.ptr, dyg.ptr, M, N, K, 0);
-        std::vector<uint16_t> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N);
+        l0.launch(k_glm_fp8_xmx512, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>((M + 255) / 256), 1u,
+                  512u, 1u, 1u, dx.ptr, dw.ptr, dsc.ptr, dy5.ptr, M, N, K, 0);
+        std::vector<uint16_t> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N), y5(static_cast<size_t>(M) * N);
         l0.d2h(yr.data(), dyr.ptr, yr.size() * 2);
         l0.d2h(yg.data(), dyg.ptr, yg.size() * 2);
+        l0.d2h(y5.data(), dy5.ptr, y5.size() * 2);
         l0.sync();
         const auto rep = compare_bf16_rows(yr, yg, M, N);
-        if (rep.cosine < 0.99999 || rep.top1_ndiff != 0 || rep.ulp_gt1 > 0) {
-            throw std::runtime_error("FAIL GLM tail parity");
+        size_t xmx512_ndiff = 0;
+        for (size_t i = 0; i < yg.size(); ++i) xmx512_ndiff += (yg[i] != y5[i]);
+        if (rep.cosine < 0.99999 || rep.top1_ndiff != 0 || rep.ulp_gt1 > 0 || xmx512_ndiff != 0) {
+            throw std::runtime_error("FAIL GLM tail parity: xmx512_ndiff=" + std::to_string(xmx512_ndiff));
         }
-        std::printf("  [PASS] GLM non-aligned tail (M=19,N=300,K=320): max_abs=%.3e cos=%.8f ulp>1=%zu top1_ndiff=%d\n",
-                    rep.max_abs, rep.cosine, rep.ulp_gt1, rep.top1_ndiff);
+        std::printf("  [PASS] GLM non-aligned tail (M=19,N=300,K=320): max_abs=%.3e cos=%.8f ulp>1=%zu top1_ndiff=%d xmx512_bitdiff=%zu\n",
+                    rep.max_abs, rep.cosine, rep.ulp_gt1, rep.top1_ndiff, xmx512_ndiff);
     }
 
     for (const auto& sh : glm_shapes) {
@@ -363,6 +384,7 @@ int main(int argc, char** argv) {
 
         DevBuf dx(l0, hx.size() * 2), dsc(l0, hsc.size() * 4);
         DevBuf dyr(l0, static_cast<size_t>(Mmax) * N * 2), dyg(l0, static_cast<size_t>(Mmax) * N * 2);
+        DevBuf dy5(l0, static_cast<size_t>(Mmax) * N * 2);
         l0.h2d(dx.ptr, hx.data(), hx.size() * 2);
         l0.h2d(dsc.ptr, hsc.data(), hsc.size() * 4);
         std::vector<DevBuf> w_slabs;
@@ -378,13 +400,19 @@ int main(int argc, char** argv) {
                       128u, 1u, 1u, dx.ptr, w_slabs[0].ptr, dsc.ptr, dyr.ptr, M, N, K, 0);
             l0.launch(k_glm_fp8_xmx128, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
                       128u, 1u, 1u, dx.ptr, w_slabs[0].ptr, dsc.ptr, dyg.ptr, M, N, K, 0);
-            std::vector<uint16_t> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N);
+            l0.launch(k_glm_fp8_xmx512, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>((M + 255) / 256), 1u,
+                      512u, 1u, 1u, dx.ptr, w_slabs[0].ptr, dsc.ptr, dy5.ptr, M, N, K, 0);
+            std::vector<uint16_t> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N), y5(static_cast<size_t>(M) * N);
             l0.d2h(yr.data(), dyr.ptr, yr.size() * 2);
             l0.d2h(yg.data(), dyg.ptr, yg.size() * 2);
+            l0.d2h(y5.data(), dy5.ptr, y5.size() * 2);
             l0.sync();
             const auto rep = compare_bf16_rows(yr, yg, M, N);
-            if (rep.cosine < 0.99999 || rep.top1_ndiff != 0) {
-                throw std::runtime_error(std::string("FAIL GLM parity on ") + sh.tag + " M=" + std::to_string(M));
+            size_t bitdiff5 = 0;
+            for (size_t i = 0; i < yg.size(); ++i) bitdiff5 += (yg[i] != y5[i]);
+            if (rep.cosine < 0.99999 || rep.top1_ndiff != 0 || bitdiff5 != 0) {
+                throw std::runtime_error(std::string("FAIL GLM parity on ") + sh.tag + " M=" + std::to_string(M) +
+                                         " bitdiff512=" + std::to_string(bitdiff5));
             }
 
             const int iters = (M >= 1024) ? 9 : 15;
@@ -396,17 +424,17 @@ int main(int argc, char** argv) {
                 l0.launch(k_glm_fp8_xmx128, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
                           128u, 1u, 1u, dx.ptr, w_slabs[sl].ptr, dsc.ptr, dyg.ptr, M, N, K, 0);
             });
-            const double us_256 = bench_cold_us(l0, n_slabs, 2, iters, [&](int sl) {
-                l0.launch(k_glm_fp8_xmx256, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
-                          128u, 1u, 1u, dx.ptr, w_slabs[sl].ptr, dsc.ptr, dyg.ptr, M, N, K, 0);
+            const double us_512 = bench_cold_us(l0, n_slabs, 2, iters, [&](int sl) {
+                l0.launch(k_glm_fp8_xmx512, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>((M + 255) / 256), 1u,
+                          512u, 1u, 1u, dx.ptr, w_slabs[sl].ptr, dsc.ptr, dy5.ptr, M, N, K, 0);
             });
             const double flops = 2.0 * static_cast<double>(M) * N * K;
             const double tflops_ref = (flops / (us_ref * 1e-6)) / 1e12;
             const double tflops_128 = (flops / (us_128 * 1e-6)) / 1e12;
-            const double tflops_256 = (flops / (us_256 * 1e-6)) / 1e12;
-            std::printf("  %-24s M=%4d | scalar=%8.1f us (%5.2f TF/s) | XMX128=%7.1f us (%6.2f TF/s, %5.2fx) | XMX256=%7.1f us (%6.2f TF/s) | max_abs=%.2e cos=%.7f ndiff=%d\n",
-                        sh.tag, M, us_ref, tflops_ref, us_128, tflops_128, us_ref / us_128,
-                        us_256, tflops_256, rep.max_abs, rep.cosine, rep.top1_ndiff);
+            const double tflops_512 = (flops / (us_512 * 1e-6)) / 1e12;
+            std::printf("  %-24s M=%4d | scalar=%8.1f us (%5.2f TF/s) | XMX128=%7.1f us (%6.2f TF/s) | XMX512=%7.1f us (%6.2f TF/s, %5.2fx vs 128) | bitdiff=%zu ndiff=%d\n",
+                        sh.tag, M, us_ref, tflops_ref, us_128, tflops_128,
+                        us_512, tflops_512, us_128 / us_512, bitdiff5, rep.top1_ndiff);
         }
     }
 
@@ -508,6 +536,7 @@ int main(int argc, char** argv) {
         DevBuf dx(l0, hx.size() * 2), dxq(l0, hx.size()), dxs(l0, hx.size() / 32);
         DevBuf dw(l0, hw.size()), dws(l0, hws.size());
         DevBuf dyr(l0, static_cast<size_t>(M) * N * 2), dyg(l0, static_cast<size_t>(M) * N * 2);
+        DevBuf dy5(l0, static_cast<size_t>(M) * N * 2);
         l0.h2d(dx.ptr, hx.data(), hx.size() * 2);
         l0.h2d(dw.ptr, hw.data(), hw.size());
         l0.h2d(dws.ptr, hws.data(), hws.size());
@@ -520,16 +549,21 @@ int main(int argc, char** argv) {
                   16u, 1u, 1u, dxq.ptr, dxs.ptr, dw.ptr, dws.ptr, dyr.ptr, M, N, K, x_stride, group_n, N);
         l0.launch(k_ds_fp8_xmx128, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
                   128u, 1u, 1u, dxq.ptr, dxs.ptr, dw.ptr, dws.ptr, dyg.ptr, M, N, K, x_stride, group_n, N);
-        std::vector<uint16_t> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N);
+        l0.launch(k_ds_fp8_xmx512, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>((M + 255) / 256), 1u,
+                  512u, 1u, 1u, dxq.ptr, dxs.ptr, dw.ptr, dws.ptr, dy5.ptr, M, N, K, x_stride, group_n, N);
+        std::vector<uint16_t> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N), y5(static_cast<size_t>(M) * N);
         l0.d2h(yr.data(), dyr.ptr, yr.size() * 2);
         l0.d2h(yg.data(), dyg.ptr, yg.size() * 2);
+        l0.d2h(y5.data(), dy5.ptr, y5.size() * 2);
         l0.sync();
         const auto rep = compare_bf16_rows(yr, yg, M, N);
-        if (rep.cosine < 0.99999 || rep.top1_ndiff != 0) {
-            throw std::runtime_error("FAIL DSV4.1 grouped wo_a parity");
+        const auto rep5 = compare_bf16_rows(yr, y5, M, N);
+        if (rep.cosine < 0.99999 || rep.top1_ndiff != 0 || rep5.cosine < 0.99999 || rep5.top1_ndiff != 0) {
+            throw std::runtime_error("FAIL DSV4.1 grouped wo_a parity: cos512=" + std::to_string(rep5.cosine) +
+                                     " ndiff512=" + std::to_string(rep5.top1_ndiff));
         }
-        std::printf("  [PASS] DSV4.1 grouped wo_a (M=19,N=4096,K=512,group_n=512): max_abs=%.3e cos=%.8f ulp>1=%zu top1_ndiff=%d\n",
-                    rep.max_abs, rep.cosine, rep.ulp_gt1, rep.top1_ndiff);
+        std::printf("  [PASS] DSV4.1 grouped wo_a (M=19,N=4096,K=512,group_n=512): cos128=%.8f cos512=%.8f ulp512>1=%zu top1_ndiff512=%d\n",
+                    rep.cosine, rep5.cosine, rep5.ulp_gt1, rep5.top1_ndiff);
     }
 
     for (const auto& sh : ds_shapes) {
@@ -548,6 +582,7 @@ int main(int argc, char** argv) {
         DevBuf dx(l0, hx.size() * 2), dxq(l0, hx.size()), dxs(l0, hx.size() / 32);
         DevBuf dws(l0, hws.size());
         DevBuf dyr(l0, static_cast<size_t>(Mmax) * N * 2), dyg(l0, static_cast<size_t>(Mmax) * N * 2);
+        DevBuf dy5(l0, static_cast<size_t>(Mmax) * N * 2);
         l0.h2d(dx.ptr, hx.data(), hx.size() * 2);
         l0.h2d(dws.ptr, hws.data(), hws.size());
         std::vector<DevBuf> w_slabs;
@@ -568,13 +603,18 @@ int main(int argc, char** argv) {
                       16u, 1u, 1u, dxq.ptr, dxs.ptr, w_slabs[0].ptr, dws.ptr, dyr.ptr, M, N, K, K, 0, N);
             l0.launch(k_ds_fp8_xmx128, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
                       128u, 1u, 1u, dxq.ptr, dxs.ptr, w_slabs[0].ptr, dws.ptr, dyg.ptr, M, N, K, K, 0, N);
-            std::vector<uint16_t> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N);
+            l0.launch(k_ds_fp8_xmx512, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>((M + 255) / 256), 1u,
+                      512u, 1u, 1u, dxq.ptr, dxs.ptr, w_slabs[0].ptr, dws.ptr, dy5.ptr, M, N, K, K, 0, N);
+            std::vector<uint16_t> yr(static_cast<size_t>(M) * N), yg(static_cast<size_t>(M) * N), y5(static_cast<size_t>(M) * N);
             l0.d2h(yr.data(), dyr.ptr, yr.size() * 2);
             l0.d2h(yg.data(), dyg.ptr, yg.size() * 2);
+            l0.d2h(y5.data(), dy5.ptr, y5.size() * 2);
             l0.sync();
             const auto rep = compare_bf16_rows(yr, yg, M, N);
-            if (rep.cosine < 0.99999 || rep.top1_ndiff != 0) {
-                throw std::runtime_error(std::string("FAIL DSV4.1 parity on ") + sh.tag + " M=" + std::to_string(M));
+            const auto rep5 = compare_bf16_rows(yr, y5, M, N);
+            if (rep.cosine < 0.99999 || rep.top1_ndiff != 0 || rep5.cosine < 0.99999 || rep5.top1_ndiff != 0) {
+                throw std::runtime_error(std::string("FAIL DSV4.1 parity on ") + sh.tag + " M=" + std::to_string(M) +
+                                         " cos512=" + std::to_string(rep5.cosine) + " ndiff512=" + std::to_string(rep5.top1_ndiff));
             }
 
             const int iters = (M >= 1024) ? 9 : 15;
@@ -586,17 +626,17 @@ int main(int argc, char** argv) {
                 l0.launch(k_ds_fp8_xmx128, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
                           128u, 1u, 1u, dxq.ptr, dxs.ptr, w_slabs[sl].ptr, dws.ptr, dyg.ptr, M, N, K, K, 0, N);
             });
-            const double us_256 = bench_cold_us(l0, n_slabs, 2, iters, [&](int sl) {
-                l0.launch(k_ds_fp8_xmx256, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 31) / 32), 1u,
-                          128u, 1u, 1u, dxq.ptr, dxs.ptr, w_slabs[sl].ptr, dws.ptr, dyg.ptr, M, N, K, K, 0, N);
+            const double us_512 = bench_cold_us(l0, n_slabs, 2, iters, [&](int sl) {
+                l0.launch(k_ds_fp8_xmx512, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>((M + 255) / 256), 1u,
+                          512u, 1u, 1u, dxq.ptr, dxs.ptr, w_slabs[sl].ptr, dws.ptr, dy5.ptr, M, N, K, K, 0, N);
             });
             const double flops = 2.0 * static_cast<double>(M) * N * K;
             const double tflops_ref = (flops / (us_ref * 1e-6)) / 1e12;
             const double tflops_128 = (flops / (us_128 * 1e-6)) / 1e12;
-            const double tflops_256 = (flops / (us_256 * 1e-6)) / 1e12;
-            std::printf("  %-24s M=%4d | scalar=%8.1f us (%5.2f TF/s) | XMX128=%7.1f us (%6.2f TF/s, %5.2fx) | XMX256=%7.1f us (%6.2f TF/s) | max_abs=%.2e cos=%.7f ndiff=%d\n",
-                        sh.tag, M, us_ref, tflops_ref, us_128, tflops_128, us_ref / us_128,
-                        us_256, tflops_256, rep.max_abs, rep.cosine, rep.top1_ndiff);
+            const double tflops_512 = (flops / (us_512 * 1e-6)) / 1e12;
+            std::printf("  %-24s M=%4d | scalar=%8.1f us (%5.2f TF/s) | XMX128=%7.1f us (%6.2f TF/s) | XMX512=%7.1f us (%6.2f TF/s, %5.2fx vs 128) | cos5=%.7f ndiff5=%d\n",
+                        sh.tag, M, us_ref, tflops_ref, us_128, tflops_128,
+                        us_512, tflops_512, us_128 / us_512, rep5.cosine, rep5.top1_ndiff);
         }
     }
 

@@ -947,6 +947,7 @@ private:
     ze_kernel_handle_t try_K(const char* name);
     std::unordered_map<const char*, ze_kernel_handle_t> k_fast_;
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
+    ze_kernel_handle_t k_dsv41_fp8_xmx_512_ = nullptr;
     bool decode128_enable_ = true;
     bool fp8_xmx_enable_ = true;
     int fp8_xmx_min_m_ = 4;

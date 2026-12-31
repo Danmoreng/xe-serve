@@ -243,6 +243,11 @@ private:
     ze_kernel_handle_t k_bf16_gemm_fast_   = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_     = nullptr;
     ze_kernel_handle_t k_bf16_lin_         = nullptr;
+    ze_kernel_handle_t k_bf16_actq_i8_     = nullptr;
+    ze_kernel_handle_t k_bf16_w_strip_i8_  = nullptr;
+    ze_kernel_handle_t k_i8_gemm_s8s8_     = nullptr;
+    bool use_int8_dense_prefill_           = false;
+    bool use_w4a8_moe_prefill_             = true;
 
     // GDN kernels
     ze_kernel_handle_t k_gdn_conv_         = nullptr;
@@ -271,7 +276,12 @@ private:
     ze_kernel_handle_t k_moe_build_wl_     = nullptr;
     ze_kernel_handle_t k_moe_w4_gu_wl_     = nullptr;
     ze_kernel_handle_t k_moe_w4_dn_wl_     = nullptr;
+    ze_kernel_handle_t k_moe_actq_g128_    = nullptr;
+    ze_kernel_handle_t k_moe_build_wl64_   = nullptr;
+    ze_kernel_handle_t k_moe_w4a8_gu_wl_   = nullptr;
+    ze_kernel_handle_t k_moe_w4a8_dn_wl_   = nullptr;
     ze_kernel_handle_t k_moe_reduce_       = nullptr;
+    ze_kernel_handle_t k_moe_reduce_v8_    = nullptr;
 
     // LM head + sampling kernels
     ze_kernel_handle_t k_lm_head_gemv_     = nullptr;
@@ -327,6 +337,15 @@ private:
     void* d_shared_silu_     = nullptr; // [kPrefillChunk, 512] BF16
     void* d_shared_out_      = nullptr; // [kPrefillChunk, 2048] BF16
     void* d_moe_h_           = nullptr; // [kPrefillChunk * 8, 512] BF16
+    void* d_moe_x_i8_        = nullptr; // [kPrefillChunk, 2048] INT8
+    void* d_moe_x_sc_        = nullptr; // [kPrefillChunk, 16] FP32
+    void* d_moe_h_i8_        = nullptr; // [kPrefillChunk * 8, 512] INT8
+    void* d_moe_h_sc_        = nullptr; // [kPrefillChunk * 8, 4] FP32
+    void* d_pre_ai8_         = nullptr; // [kPrefillChunk, 4096] INT8
+    void* d_pre_sx_          = nullptr; // [kPrefillChunk] FP32
+    void* d_pre_wi8_         = nullptr; // 16 MiB L2-resident weight strip INT8
+    void* d_pre_wsc_         = nullptr; // [16384] FP32
+    size_t pre_wi8_bytes_    = 0;
     void* d_moe_partials_    = nullptr; // [kPrefillChunk * 8, 2048] BF16
     void* d_mlp_out_         = nullptr; // [kPrefillChunk, 2048] BF16
     void* d_wl_slots_        = nullptr; // [kPrefillChunk * 8] int32

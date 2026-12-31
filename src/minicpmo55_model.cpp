@@ -2,9 +2,12 @@
 // Copyright 2026 xe-serve contributors
 
 #include "minicpmo55_model.hpp"
+#include "env_num.hpp"
 #include "host_util.hpp"
+#include "prefill_precision.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -309,6 +312,9 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     k_bf16_gemm_fast_   = l0_.get_kernel(mod_q4_,       "qwen4_bf16_gemm_xmx_fast");
     k_bf16_gemm_v2_     = l0_.get_kernel(mod_q4_,       "qwen4_bf16_gemm_xmx_v2");
     k_bf16_lin_         = l0_.get_kernel(mod_q4_,       "qwen4_bf16_linear");
+    k_bf16_actq_i8_     = l0_.get_kernel(mod_q4_,       "qwen4_bf16_actq_i8_row");
+    k_bf16_w_strip_i8_  = l0_.get_kernel(mod_q4_,       "qwen4_bf16_w_strip_to_i8");
+    k_i8_gemm_s8s8_     = l0_.get_kernel(mod_q4_,       "qwen4_i8_gemm_s8s8_32x32");
 
     // GDN kernels
     k_gdn_conv_         = l0_.get_kernel(mod_gdn_,      "qwen3_gdn_conv_silu_bf16");
@@ -337,7 +343,16 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     k_moe_build_wl_     = l0_.get_kernel(mod_mcpo_,     "mcpo_moe_build_worklist");
     k_moe_w4_gu_wl_     = l0_.get_kernel(mod_mcpo_,     "mcpo_xmx32x64_int4_g128_gu_swiglu_wl");
     k_moe_w4_dn_wl_     = l0_.get_kernel(mod_mcpo_,     "mcpo_xmx32x64_int4_g128_down_wl");
+    k_moe_actq_g128_    = l0_.get_kernel(mod_mcpo_,     "mcpo_actq_i8_g128");
+    k_moe_build_wl64_   = l0_.get_kernel(mod_mcpo_,     "mcpo_moe_build_worklist_64");
+    k_moe_w4a8_gu_wl_   = l0_.get_kernel(mod_mcpo_,     "mcpo_xmx64x128_w4a8_gu_swiglu_i8_wl");
+    k_moe_w4a8_dn_wl_   = l0_.get_kernel(mod_mcpo_,     "mcpo_xmx64x256_w4a8_down_wl");
     k_moe_reduce_       = l0_.get_kernel(mod_mcpo_128_, "mcpo_moe_reduce_sorted_add_shared_bf16");
+    k_moe_reduce_v8_    = l0_.get_kernel(mod_mcpo_,     "mcpo_moe_reduce_sorted_add_shared_bf16_v8");
+
+    const PrefillPrecision pp = parse_prefill_precision(env_str("XE_PREFILL_PRECISION"));
+    use_int8_dense_prefill_ = (pp == PrefillPrecision::Int8);
+    use_w4a8_moe_prefill_   = (pp != PrefillPrecision::Bf16);
 
     // LM head + sampling
     k_lm_head_gemv_     = l0_.get_kernel(mod_ops_,      "lm_head_bf16_gemv_softcap");
@@ -486,6 +501,22 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     d_shared_silu_     = alloc_dev(M * static_cast<size_t>(cfg_.shared_expert_intermediate_size) * sizeof(uint16_t));
     d_shared_out_      = alloc_dev(M * H * sizeof(uint16_t));
     d_moe_h_           = alloc_dev(M * static_cast<size_t>(cfg_.num_experts_per_tok) * I * sizeof(uint16_t));
+    if (use_w4a8_moe_prefill_ && manifest_.is_w4 && (H % 128u) == 0u && (I % 128u) == 0u) {
+        const size_t k_top = static_cast<size_t>(cfg_.num_experts_per_tok);
+        d_moe_x_i8_    = alloc_dev(M * H);
+        d_moe_x_sc_    = alloc_dev(M * (H / 128u) * sizeof(float));
+        d_moe_h_i8_    = alloc_dev(M * k_top * I);
+        d_moe_h_sc_    = alloc_dev(M * k_top * (I / 128u) * sizeof(float));
+    }
+    if (use_int8_dense_prefill_) {
+        const size_t max_k = std::max({H, static_cast<size_t>(cfg_.gdn_v_dim()),
+                                       Hq * D, static_cast<size_t>(cfg_.shared_expert_intermediate_size)});
+        pre_wi8_bytes_ = std::max<size_t>(8ULL << 20, 256ULL * max_k);
+        d_pre_ai8_     = alloc_dev(M * max_k);
+        d_pre_sx_      = alloc_dev(M * sizeof(float));
+        d_pre_wi8_     = alloc_dev(pre_wi8_bytes_);
+        d_pre_wsc_     = alloc_dev(16384u * sizeof(float));
+    }
     d_moe_partials_    = alloc_dev(M * static_cast<size_t>(cfg_.num_experts_per_tok) * H * sizeof(uint16_t));
     d_mlp_out_         = alloc_dev(M * H * sizeof(uint16_t));
     d_wl_slots_        = alloc_dev(M * 8u * sizeof(int32_t));
@@ -532,9 +563,12 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     reset_state();
 
     if (opts.verbose) {
-        std::fprintf(stderr, "[minicpmo55] ready on %s (VRAM=%.2f GiB, 0-spill gated)\n",
+        std::fprintf(stderr,
+                     "[minicpmo55] ready on %s (VRAM=%.2f GiB, prefill=%s/%s, 0-spill gated)\n",
                      l0_.device_name_.c_str(),
-                     static_cast<double>(vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
+                     static_cast<double>(vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                     use_int8_dense_prefill_ ? "dense-s8s8" : "dense-bf16",
+                     (d_moe_x_i8_ != nullptr) ? "moe-w4a8" : "moe-bf16");
     }
 }
 
@@ -584,6 +618,19 @@ void MiniCPMO55Engine::launch_bf16_linear(void* x, void* w, void* out, int M, in
     } else if (M <= 8 && (K & 127) == 0) {
         l0_.launch(k_bf16_gemv_m_, static_cast<uint32_t>(N), 1u, 1u, 64u, 1u, 1u,
                    x, w, out, M, N, K);
+    } else if (use_int8_dense_prefill_ && M >= 128 && N > 512 && (K % 64) == 0 && d_pre_ai8_ != nullptr) {
+        l0_.launch(k_bf16_actq_i8_, static_cast<uint32_t>(M), 1u, 1u, 128u, 1u, 1u,
+                   x, d_pre_ai8_, d_pre_sx_, M, K);
+        int strip_n = std::min(16384, static_cast<int>(pre_wi8_bytes_ / static_cast<size_t>(K)) & ~255);
+        if (strip_n < 256) strip_n = 256;
+        const uint32_t gy = static_cast<uint32_t>((M + 255) / 256);
+        for (int n_begin = 0; n_begin < N; n_begin += strip_n) {
+            const int n_cnt = std::min(strip_n, N - n_begin);
+            l0_.launch(k_bf16_w_strip_i8_, static_cast<uint32_t>(n_cnt), 1u, 1u, 128u, 1u, 1u,
+                       w, d_pre_wi8_, d_pre_wsc_, n_begin, n_cnt, K);
+            l0_.launch(k_i8_gemm_s8s8_, static_cast<uint32_t>((n_cnt + 127) / 128), gy, 1u, 512u, 1u, 1u,
+                       d_pre_ai8_, d_pre_sx_, d_pre_wi8_, d_pre_wsc_, out, M, n_cnt, K, N, n_begin);
+        }
     } else if (M >= 128 && N > 512 && (K % 32) == 0) {
         l0_.launch(k_bf16_gemm_v2_,
                    static_cast<uint32_t>((N + 255) / 256),
@@ -781,21 +828,51 @@ void MiniCPMO55Engine::run_moe_layer(const LayerWeights& lw, int M) {
     if (lw.is_w4) {
         const int total_slots = M * K_top;
         if (M > 8) {
-            l0_.launch(k_moe_build_wl_, 1u, 1u, 1u, 256u, 1u, 1u,
-                       d_topk_ids_, d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
-                       total_slots);
-            const uint32_t max_tiles = static_cast<uint32_t>(
-                std::min(total_slots, E + (total_slots + 31) / 32));
-            l0_.launch(k_moe_w4_gu_wl_,
-                       static_cast<uint32_t>((I + 63) / 64), max_tiles, 1u,
-                       128u, 1u, 1u,
-                       d_norm_, d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
-                       lw.gu_packed, lw.gu_scale, d_moe_h_, I, H);
-            l0_.launch(k_moe_w4_dn_wl_,
-                       static_cast<uint32_t>((H + 63) / 64), max_tiles, 1u,
-                       128u, 1u, 1u,
-                       d_moe_h_, d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
-                       lw.down_packed, lw.down_scale, d_moe_partials_, H, I);
+            const bool can_w4a8 = use_w4a8_moe_prefill_ &&
+                                  d_moe_x_i8_ != nullptr && d_moe_h_i8_ != nullptr &&
+                                  (H % 256) == 0 && (I % 128) == 0 &&
+                                  ((reinterpret_cast<uintptr_t>(lw.gu_packed) & 63u) == 0u) &&
+                                  ((reinterpret_cast<uintptr_t>(lw.down_packed) & 63u) == 0u);
+            if (can_w4a8) {
+                const int x_groups = M * (H / 128);
+                l0_.launch(k_moe_actq_g128_,
+                           static_cast<uint32_t>((x_groups + 7) / 8), 1u, 1u,
+                           128u, 1u, 1u,
+                           d_norm_, d_moe_x_i8_, d_moe_x_sc_, x_groups);
+                l0_.launch(k_moe_build_wl64_, 1u, 1u, 1u, 256u, 1u, 1u,
+                           d_topk_ids_, d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
+                           total_slots);
+                const uint32_t max_tiles = static_cast<uint32_t>(
+                    std::min(total_slots, E + (total_slots + 63) / 64));
+                l0_.launch(k_moe_w4a8_gu_wl_,
+                           static_cast<uint32_t>(I / 128), max_tiles, 1u,
+                           256u, 1u, 1u,
+                           d_moe_x_i8_, d_moe_x_sc_,
+                           d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
+                           lw.gu_packed, lw.gu_scale, d_moe_h_i8_, d_moe_h_sc_, I, H);
+                l0_.launch(k_moe_w4a8_dn_wl_,
+                           static_cast<uint32_t>(H / 256), max_tiles, 1u,
+                           256u, 1u, 1u,
+                           d_moe_h_i8_, d_moe_h_sc_,
+                           d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
+                           lw.down_packed, lw.down_scale, d_moe_partials_, H, I);
+            } else {
+                l0_.launch(k_moe_build_wl_, 1u, 1u, 1u, 256u, 1u, 1u,
+                           d_topk_ids_, d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
+                           total_slots);
+                const uint32_t max_tiles = static_cast<uint32_t>(
+                    std::min(total_slots, E + (total_slots + 31) / 32));
+                l0_.launch(k_moe_w4_gu_wl_,
+                           static_cast<uint32_t>((I + 63) / 64), max_tiles, 1u,
+                           128u, 1u, 1u,
+                           d_norm_, d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
+                           lw.gu_packed, lw.gu_scale, d_moe_h_, I, H);
+                l0_.launch(k_moe_w4_dn_wl_,
+                           static_cast<uint32_t>((H + 63) / 64), max_tiles, 1u,
+                           128u, 1u, 1u,
+                           d_moe_h_, d_wl_slots_, d_wl_expert_, d_wl_start_, d_wl_len_, d_wl_count_,
+                           lw.down_packed, lw.down_scale, d_moe_partials_, H, I);
+            }
         } else {
             l0_.launch(k_moe_w4_gu_idx_,
                        static_cast<uint32_t>((I + 15) / 16), static_cast<uint32_t>(total_slots), 1u,
@@ -833,11 +910,19 @@ void MiniCPMO55Engine::run_moe_layer(const LayerWeights& lw, int M) {
     }
 
     // 4. Deterministic ascending-expert-ID reduction + sigmoid-gated shared expert
-    l0_.launch(k_moe_reduce_,
-               static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(M), 1u,
-               256u, 1u, 1u,
-               d_moe_partials_, d_topk_ids_, d_topk_w_, d_shared_out_, d_shared_sig_, d_mlp_out_,
-               M, H);
+    if (M > 8 && (H % 8) == 0) {
+        l0_.launch(k_moe_reduce_v8_,
+                   static_cast<uint32_t>(((H / 8) + 255) / 256), static_cast<uint32_t>(M), 1u,
+                   256u, 1u, 1u,
+                   d_moe_partials_, d_topk_ids_, d_topk_w_, d_shared_out_, d_shared_sig_, d_mlp_out_,
+                   M, H);
+    } else {
+        l0_.launch(k_moe_reduce_,
+                   static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(M), 1u,
+                   256u, 1u, 1u,
+                   d_moe_partials_, d_topk_ids_, d_topk_w_, d_shared_out_, d_shared_sig_, d_mlp_out_,
+                   M, H);
+    }
 }
 
 int MiniCPMO55Engine::run_forward_chunk(const int* tok_ids,
@@ -880,8 +965,10 @@ int MiniCPMO55Engine::run_forward_chunk(const int* tok_ids,
     }
 
     int next_tok = 0;
+    const auto t_ts0 = std::chrono::steady_clock::now();
     {
         L0Runtime::DmaUnwindGuard guard(l0_);
+        if (l0_.ts_enabled_) l0_.ts_begin();
         l0_.h2d(d_tok_ids_, tok_ids, static_cast<size_t>(M) * sizeof(int32_t));
         l0_.h2d(d_positions_, kv_pos, static_cast<size_t>(M) * sizeof(int32_t));
         l0_.h2d(d_mrope_pos_, mrope_pos, static_cast<size_t>(M) * 3u * sizeof(int32_t));
@@ -952,6 +1039,13 @@ int MiniCPMO55Engine::run_forward_chunk(const int* tok_ids,
             l0_.d2h(&next_tok, d_out_tok_, sizeof(int32_t));
         }
         l0_.sync();
+        if (l0_.ts_enabled_) {
+            const double wms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_ts0).count();
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "mcpo M=%d pos0=%d", M, kv_pos[0]);
+            l0_.ts_dump(tag, wms);
+        }
     }
     return next_tok;
 }

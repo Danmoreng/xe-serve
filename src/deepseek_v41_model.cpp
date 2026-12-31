@@ -1669,6 +1669,7 @@ void DeepseekV41Model::init(const std::string& model_dir) {
         k_sparse_attn16_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn");
         k_fp8_xmx_ = (decode128_enable_ && mod_128_) ? rt_->try_get_kernel(mod_128_, "dsv41_fp8_xmx_gemm") : nullptr;
         if (!k_fp8_xmx_) k_fp8_xmx_ = rt_->try_get_kernel(mod_, "dsv41_fp8_xmx_gemm");
+        k_dsv41_fp8_xmx_512_ = try_K("dsv41_fp8_xmx_gemm_512");
         if (topk32_enable_) {
             topk32_hist_ = dev_alloc((size_t)DeepseekV41Model::kMaxVerify * 2048u * 4u, 256);
             topk32_meta_ = dev_alloc((size_t)DeepseekV41Model::kMaxVerify * 8u * 4u, 64);
@@ -4245,6 +4246,13 @@ void DeepseekV41Model::act_qdq(void* x, int M, int Kd) {
 }
 void DeepseekV41Model::fp8_linear(const void* xq, const void* xs, const Fp8Lin& w, void* y, int M, int x_stride, int group_n, int y_stride) {
     if (dsv41_pick_fp8_linear(M, w.K, group_n, fp8_xmx_enable_, k_fp8_xmx_ != nullptr, fp8_xmx_min_m_) == Dsv41Fp8LinKind::Xmx) {
+        if (k_dsv41_fp8_xmx_512_ != nullptr && M >= 64 && (w.K % 64) == 0 && (x_stride % 64) == 0 &&
+            (group_n == 0 || (group_n % 128) == 0) &&
+            (((uintptr_t)xq & 63u) == 0) && (((uintptr_t)w.w & 63u) == 0)) {
+            rt_->launch(k_dsv41_fp8_xmx_512_, (uint32_t)((w.N + 127) / 128), (uint32_t)((M + 255) / 256), 1u,
+                        512u, 1u, 1u, xq, xs, w.w, w.s, y, M, w.N, w.K, x_stride, group_n, y_stride);
+            return;
+        }
         rt_->launch(k_fp8_xmx_, (uint32_t)((w.N + 63) / 64), (uint32_t)((M + 31) / 32), 1u,
                     128u, 1u, 1u, xq, xs, w.w, w.s, y, M, w.N, w.K, x_stride, group_n, y_stride);
         return;

@@ -739,6 +739,191 @@ kernel void glm5_fp8w128_xmx_bf16(
 }
 
 
+// High-throughput prefill Xe2 XMX DPAS FP8 e4m3 [128,128] scale_inv GEMM:
+//   256M x 128N workgroup tile (32 SGs = 8x4, Local=512, 256-GRF, 32Mx32N/SG),
+//   ZERO SLM, ZERO BARRIERS: hardware 2D block read (16b_32r16x2c) on A, hardware 2D block transpose
+//   read (32b_16r8x1c) on W, dual-operand 2D block prefetch (A + W, 2 K-steps ahead), vectorized
+//   2-element E4M3->BF16 register unpack (convert_float2(as_half2(...))), 2D L2 panel swizzle (panel_n=8).
+//   100% bit-exact (0-ULP) with glm5_fp8w128_xmx_bf16.
+//   Requires K % 64 == 0 and 64B-aligned x. Grid: (ceil(N/128), ceil(M/256), 1), Local: (512, 1, 1).
+#ifndef GLM5_DECODE128_ONLY
+inline int g5_e4m3_x2_to_bf16(const uint u16) {
+    const uint p = ((u16 & 0x007Fu) << 7) | ((u16 & 0x0080u) << 8)
+                 | ((u16 & 0x7F00u) << 15) | ((u16 & 0x8000u) << 16);
+    const float2 f = convert_float2(as_half2(p));
+    return (int)((as_uint(f.x) >> 16) | (as_uint(f.y) & 0xFFFF0000u));
+}
+inline int8 g5_w4_e4m3_to_bf16(const uint w0, const uint w1, const uint w2, const uint w3) {
+    return (int8)(
+        g5_e4m3_x2_to_bf16(w0 & 0xFFFFu), g5_e4m3_x2_to_bf16(w0 >> 16),
+        g5_e4m3_x2_to_bf16(w1 & 0xFFFFu), g5_e4m3_x2_to_bf16(w1 >> 16),
+        g5_e4m3_x2_to_bf16(w2 & 0xFFFFu), g5_e4m3_x2_to_bf16(w2 >> 16),
+        g5_e4m3_x2_to_bf16(w3 & 0xFFFFu), g5_e4m3_x2_to_bf16(w3 >> 16));
+}
+
+__attribute__((reqd_work_group_size(512, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_fp8w128_xmx_bf16_512(
+    global const ushort* restrict x,     // [M,K] BF16
+    global const uchar* restrict w,      // [N,K] e4m3
+    global const float* restrict scales, // [ceil(N/128),ceil(K/128)] F32 scale_inv
+    global ushort* restrict y,           // [M,N] BF16 (or F32 when out_f32)
+    const int M, const int N, const int K, const int out_f32
+) {
+    const int gx_tot = (int)get_num_groups(0);
+    const int gy_tot = (int)get_num_groups(1);
+    int wg_x = (int)get_group_id(0);
+    int wg_y = (int)get_group_id(1);
+    if (gx_tot > 1) {
+        const int lin_wg = wg_y * gx_tot + wg_x;
+        const int panel_n = 8;
+        const int wg_per_panel = panel_n * gy_tot;
+        const int panel_id = lin_wg / wg_per_panel;
+        const int rem      = lin_wg - panel_id * wg_per_panel;
+        const int first_nx = panel_id * panel_n;
+        const int pn_w     = min(panel_n, gx_tot - first_nx);
+        wg_y = rem / pn_w;
+        wg_x = first_nx + (rem - wg_y * pn_w);
+    }
+
+    const int n_base = wg_x << 7;
+    const int m_base = wg_y << 8;
+
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int sg_m = sg >> 2;
+    const int sg_n = sg & 3;
+    const int m0   = m_base + (sg_m << 5);
+    const int n0   = n_base + (sg_n << 5);
+    if (m0 >= M || n0 >= N) return;
+    const bool live1 = (n0 + 16 < N);
+    const int  n1_s  = live1 ? (n0 + 16) : n0;
+
+    const int ksb = (K + 127) >> 7;
+    const int x_pitch = K << 1;
+    const global float* sc_row = scales + (size_t)(n_base >> 7) * (size_t)ksb;
+
+    if (sg_n == 0) {
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)x, x_pitch, M, x_pitch, (int2)(0, m0));
+        if (32 < K) {
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)x, x_pitch, M, x_pitch, (int2)(32, m0));
+        }
+    }
+    if (sg_m == 0) {
+        intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w, K, N, K, (int2)(0, n0));
+        if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w, K, N, K, (int2)(0, n1_s));
+        if (64 < K) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w, K, N, K, (int2)(16, n0));
+            if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w, K, N, K, (int2)(16, n1_s));
+        }
+    }
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+    float8 acd0 = (float8)(0.0f), acd1 = (float8)(0.0f), acd2 = (float8)(0.0f), acd3 = (float8)(0.0f);
+
+    #define G5F_MM(AB, OFF, B0, B1, C, D) { \
+        const short8 _a = as_short8(vload8(0, &(AB)[(OFF)])); \
+        C = intel_sub_group_bf16_bf16_matrix_mad_k16(_a, B0, C); \
+        D = intel_sub_group_bf16_bf16_matrix_mad_k16(_a, B1, D); }
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int kb = 0; kb < ksb; ++kb) {
+        const int k_base = kb << 7;
+        float8 blk0 = (float8)(0.0f), blk1 = (float8)(0.0f), blk2 = (float8)(0.0f), blk3 = (float8)(0.0f);
+        float8 bld0 = (float8)(0.0f), bld1 = (float8)(0.0f), bld2 = (float8)(0.0f), bld3 = (float8)(0.0f);
+
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k0 = k_base + (ks << 5);
+            if (k0 >= K) break;
+
+            if (sg_n == 0 && k0 + 64 < K) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)x, x_pitch, M, x_pitch, (int2)(k0 + 64, m0));
+            }
+            if (sg_m == 0 && ((ks & 1) == 0) && k0 + 128 < K) {
+                const int kp = (k0 + 128) >> 2;
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w, K, N, K, (int2)(kp, n0));
+                if (live1) intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)w, K, N, K, (int2)(kp, n1_s));
+            }
+
+            ushort a0[64];
+            uint w0[8], w1[8];
+            intel_sub_group_2d_block_read_16b_32r16x2c((global void*)x, x_pitch, M, x_pitch, (int2)(k0, m0), a0);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)w, K, N, K, (int2)(k0 >> 2, n0),   w0);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)w, K, N, K, (int2)(k0 >> 2, n1_s), w1);
+
+            {
+                const int8 b0 = g5_w4_e4m3_to_bf16(w0[0], w0[1], w0[2], w0[3]);
+                const int8 b1 = g5_w4_e4m3_to_bf16(w1[0], w1[1], w1[2], w1[3]);
+                G5F_MM(a0,  0, b0, b1, blk0, bld0);
+                G5F_MM(a0,  8, b0, b1, blk1, bld1);
+                G5F_MM(a0, 16, b0, b1, blk2, bld2);
+                G5F_MM(a0, 24, b0, b1, blk3, bld3);
+            }
+            {
+                const int8 b0 = g5_w4_e4m3_to_bf16(w0[4], w0[5], w0[6], w0[7]);
+                const int8 b1 = g5_w4_e4m3_to_bf16(w1[4], w1[5], w1[6], w1[7]);
+                G5F_MM(a0, 32, b0, b1, blk0, bld0);
+                G5F_MM(a0, 40, b0, b1, blk1, bld1);
+                G5F_MM(a0, 48, b0, b1, blk2, bld2);
+                G5F_MM(a0, 56, b0, b1, blk3, bld3);
+            }
+        }
+
+        const float sc = sc_row[kb] * 256.0f;
+        acc0 = fma(blk0, (float8)(sc), acc0);
+        acc1 = fma(blk1, (float8)(sc), acc1);
+        acc2 = fma(blk2, (float8)(sc), acc2);
+        acc3 = fma(blk3, (float8)(sc), acc3);
+        acd0 = fma(bld0, (float8)(sc), acd0);
+        acd1 = fma(bld1, (float8)(sc), acd1);
+        acd2 = fma(bld2, (float8)(sc), acd2);
+        acd3 = fma(bld3, (float8)(sc), acd3);
+    }
+
+    #undef G5F_MM
+
+    if (!out_f32 && ((N & 31) == 0) && (m0 + 32 <= M)) {
+        #define G5F_ST2(C, D, ROFF) { \
+            ushort _y0[8], _y1[8]; \
+            _Pragma("unroll") \
+            for (int _r = 0; _r < 8; ++_r) { _y0[_r] = g5_f2bf((C)[_r]); _y1[_r] = g5_f2bf((D)[_r]); } \
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)y, N * 2, M, N * 2, (int2)(n0,      m0 + (ROFF)), _y0); \
+            if (live1) intel_sub_group_2d_block_write_16b_8r16x1c((global void*)y, N * 2, M, N * 2, (int2)(n0 + 16, m0 + (ROFF)), _y1); \
+        }
+        G5F_ST2(acc0, acd0,  0);
+        G5F_ST2(acc1, acd1,  8);
+        G5F_ST2(acc2, acd2, 16);
+        G5F_ST2(acc3, acd3, 24);
+        #undef G5F_ST2
+    } else {
+        const int col0 = n0 + lane;
+        const int col1 = n0 + 16 + lane;
+        const bool ok0 = (col0 < N);
+        const bool ok1 = (col1 < N);
+        #define G5F_SC2(C, D, ROFF) { \
+            _Pragma("unroll") \
+            for (int _r = 0; _r < 8; ++_r) { \
+                const int _gm = m0 + (ROFF) + _r; \
+                if (_gm < M) { \
+                    if (out_f32) { \
+                        if (ok0) ((global float*)y)[(size_t)_gm * (size_t)N + (size_t)col0] = (C)[_r]; \
+                        if (ok1) ((global float*)y)[(size_t)_gm * (size_t)N + (size_t)col1] = (D)[_r]; \
+                    } else { \
+                        if (ok0) y[(size_t)_gm * (size_t)N + (size_t)col0] = g5_f2bf((C)[_r]); \
+                        if (ok1) y[(size_t)_gm * (size_t)N + (size_t)col1] = g5_f2bf((D)[_r]); \
+                    } \
+                } \
+            } \
+        }
+        G5F_SC2(acc0, acd0,  0);
+        G5F_SC2(acc1, acd1,  8);
+        G5F_SC2(acc2, acd2, 16);
+        G5F_SC2(acc3, acd3, 24);
+        #undef G5F_SC2
+    }
+}
+#endif  // GLM5_DECODE128_ONLY
+
 // Grouped multi-expert variant of glm5_fp8w128_xmx_bf16: one y-group per <=32-row expert tile.
 // Grid: (ceil(N/64), n_tiles, 1), Local: (128, 1, 1). Prefill-only: keep the lean decode128 twin free of it.
 #ifndef GLM5_DECODE128_ONLY

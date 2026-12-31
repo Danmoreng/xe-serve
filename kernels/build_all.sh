@@ -232,19 +232,19 @@ TARGETS = [
     # Intel_Symbol_Table_Void_Program.
     # 28 = 26 + 2 (glm5_topk64_mass_s1, glm5_topk64_mass_s2 certified GPU top-64 + mass reduction).
     # 30 = 28 + 2 (glm5_mla_qback_vnni_bf16, glm5_mla_vproj_vnni_bf16 VNNI-packed MLA + single-pass M=9..16).
-    # 32 = 30 + 2 (grouped multi-expert FP8 XMX prefill + pair-row weighted accumulation).
+    # 33 = 32 + 1 (glm5_fp8w128_xmx_bf16_512 Local=512 256Mx128N prefill XMX FP8).
     ("glm5_next_ops", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     32, True, None),
+     33, True, None),
     # Same source without the prefill-only kernels (GLM5_DECODE128_ONLY): the decode and verify kernels at 128 GRF.
     ("glm5_next_ops_decode128", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
      25, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
-    # 64 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8 and 4 32-WG radix top-k kernels).
+    # 65 executable kernels (incl. dsv41_fp8_xmx_gemm + dsv41_fp8_xmx_gemm_512 prefill XMX FP8 and 4 32-WG radix top-k kernels).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     64, True, None),
+     65, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
@@ -395,7 +395,7 @@ TARGETS = [
     # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
     ("minicpmo55_ops", "minicpmo55_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     44, True, None),
+     49, True, None),
     ("minicpmo55_ops_decode128", "minicpmo55_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMINICPMO55_DECODE128_ONLY",
      14, True, None),

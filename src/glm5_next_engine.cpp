@@ -705,6 +705,7 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t fp8_linear_small = nullptr;
         ze_kernel_handle_t fp8_linear = nullptr;
         ze_kernel_handle_t fp8_xmx = nullptr;
+        ze_kernel_handle_t fp8_xmx_512 = nullptr;
         ze_kernel_handle_t fp8_xmx_grouped = nullptr;
         ze_kernel_handle_t gather_rows = nullptr;
         ze_kernel_handle_t moe_accum_pair_rows = nullptr;
@@ -1388,6 +1389,7 @@ struct Glm5NextModel::Impl {
         k_.fp8_linear_small = kg128("glm5_fp8w128_linear_bf16");
         k_.fp8_linear = kg("glm5_fp8w128_linear_bf16");
         k_.fp8_xmx = kg128_try("glm5_fp8w128_xmx_bf16");
+        k_.fp8_xmx_512 = kg_try("glm5_fp8w128_xmx_bf16_512");
         k_.fp8_xmx_grouped = kg128_try("glm5_fp8w128_xmx_grouped_bf16");
         k_.gather_rows = kd128("dsv41_gather_rows_bf16");
         k_.moe_accum_pair_rows = kg128_try("glm5_moe_accum_pair_rows_bf16");
@@ -1500,7 +1502,11 @@ struct Glm5NextModel::Impl {
                           64u, 1u, 1u, x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
             }
         } else if (l.kind == G5Linear::Kind::FP8) {
-            if (fp8_xmx_enable_ && k_.fp8_xmx != nullptr && M >= fp8_xmx_min_m_) {
+            if (fp8_xmx_enable_ && k_.fp8_xmx_512 != nullptr && M >= 128 && M >= fp8_xmx_min_m_ &&
+                (l.K % 64) == 0 && (((uintptr_t)x & 63u) == 0) && (((uintptr_t)l.w & 63u) == 0)) {
+                rt.launch(k_.fp8_xmx_512, (uint32_t)((l.N + 127) / 128), (uint32_t)((M + 255) / 256), 1u,
+                          512u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, out_f32 ? 1 : 0);
+            } else if (fp8_xmx_enable_ && k_.fp8_xmx != nullptr && M >= fp8_xmx_min_m_) {
                 rt.launch(k_.fp8_xmx, (uint32_t)((l.N + 63) / 64), (uint32_t)((M + 31) / 32), 1u,
                           128u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, out_f32 ? 1 : 0);
             } else {

@@ -342,6 +342,7 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_exl3_plan_slab_small_ = l0_.get_kernel(mod_hy41_128_, "hy41_exl3_plan_slab_small");
     k_fp8_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_fp8_b128_linear_bf16");
     k_fp8_xmx_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16");
+    k_fp8_xmx_512_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16_512");
     k_bf16_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_linear_bf16");
     k_bf16_xmx_ = l0_.get_kernel(mod_mg_, "mg_bf16_gemm_xmx_bf16");
     k_lm_head_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_lm_head_f32");
@@ -2351,7 +2352,14 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
         return;
     }
     if (lin.is_fp8) {
-        if (M > 16 && lin.scale_f32) {
+        if (M >= 128 && lin.scale_f32 && k_fp8_xmx_512_ != nullptr &&
+            (lin.K % 64) == 0 && (((uintptr_t)x & 63u) == 0) && (((uintptr_t)lin.w & 63u) == 0)) {
+            const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
+            const uint32_t gy = (uint32_t)((M + 255) / 256);
+            const int out_f32 = 0;
+            l0_.launch(k_fp8_xmx_512_, gx, gy, 1, 512, 1, 1,
+                       x, lin.w, lin.scale_f32, y, M, lin.N, lin.K, out_f32);
+        } else if (M > 16 && lin.scale_f32) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;

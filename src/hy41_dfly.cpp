@@ -448,6 +448,7 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_mla_out_gate_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_mla_out_gate_xmx_m8_bf16");
     k_fp8_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_fp8_b128_linear_bf16");
     k_fp8_xmx_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16");
+    k_fp8_xmx_512_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16_512");
     k_bf16_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_linear_bf16");
     k_bf16_xmx_m8_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_bf16_xmx_m8_bf16");
     k_bf16_xmx_m8_k16_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_bf16_xmx_m8_k16_bf16");
@@ -922,7 +923,14 @@ void Hy41DflyDrafter::launch_linear(const Hy41DflyLinear& lin, void* x, void* y,
     static const bool no_dfly_xmx_m8 = env_flag_on("XE_HY41_NO_DFLY_XMX_M8");
     static const bool use_dfly_f16_dpas = !env_flag_on("XE_HY41_NO_DFLY_F16_DPAS");
     if (lin.is_fp8) {
-        if (M > 16 && lin.scale_f32) {
+        if (M >= 128 && lin.scale_f32 && k_fp8_xmx_512_ != nullptr &&
+            (lin.K % 64) == 0 && (((uintptr_t)x & 63u) == 0) && (((uintptr_t)lin.w & 63u) == 0)) {
+            const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
+            const uint32_t gy = (uint32_t)((M + 255) / 256);
+            const int out_f32 = 0;
+            l0_.launch(k_fp8_xmx_512_, gx, gy, 1, 512, 1, 1,
+                       x, lin.w, lin.scale_f32, y, M, lin.N, lin.K, out_f32);
+        } else if (M > 16 && lin.scale_f32) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;
@@ -1202,7 +1210,15 @@ void Hy41DflyDrafter::enqueue_backbone_and_lm_head(int B,
     static const bool no_dfly_xmx_m8 = env_flag_on("XE_HY41_NO_DFLY_XMX_M8");
     static const bool use_dfly_f16_dpas = !env_flag_on("XE_HY41_NO_DFLY_F16_DPAS");
     if (dfly_lm_head_.w) {
-        if (dfly_lm_head_.is_fp8 && n_drafts > 16 && dfly_lm_head_.scale_f32) {
+        if (dfly_lm_head_.is_fp8 && n_drafts >= 128 && dfly_lm_head_.scale_f32 && k_fp8_xmx_512_ != nullptr &&
+            (H % 64) == 0 && (((uintptr_t)draft_hidden_base & 63u) == 0) && (((uintptr_t)dfly_lm_head_.w & 63u) == 0)) {
+            const uint32_t gx = (uint32_t)((V + 127) / 128);
+            const uint32_t gy = (uint32_t)((n_drafts + 255) / 256);
+            const int out_f32 = 1;
+            l0_.launch(k_fp8_xmx_512_, gx, gy, 1, 512, 1, 1,
+                       draft_hidden_base, dfly_lm_head_.w, dfly_lm_head_.scale_f32, d_base_logits_,
+                       n_drafts, V, H, out_f32);
+        } else if (dfly_lm_head_.is_fp8 && n_drafts > 16 && dfly_lm_head_.scale_f32) {
             const uint32_t gx = (uint32_t)((V + 63) / 64);
             const uint32_t gy = (uint32_t)((n_drafts + 31) / 32);
             const int out_f32 = 1;
