@@ -9,6 +9,7 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -34,6 +35,28 @@ void test_exact_integers() {
     check(json_number_py(v.at("id")) == big, "python integer formatting exact");
     const JsonVal again = JsonParser::parse(json_stringify(v));
     check(again.at("id").num_raw == big, "round-trip of big integer is exact");
+
+    // Strict accessors fail closed outside int64 instead of returning the saturated strtoll value.
+    const JsonVal maxv = JsonParser::parse("9223372036854775807");
+    const JsonVal minv = JsonParser::parse("-9223372036854775808");
+    check(maxv.is_integral_number() && maxv.req_int("max") == std::numeric_limits<int64_t>::max(),
+          "int64 max is a strict integer");
+    check(minv.is_integral_number() && minv.req_int("min") == std::numeric_limits<int64_t>::min(),
+          "int64 min is a strict integer");
+    for (const char* raw : {"9223372036854775808", "-9223372036854775809", "123456789012345678901234567890"}) {
+        const JsonVal over = JsonParser::parse(raw);
+        check(!over.is_integral_number(), "integer token beyond int64 is not a strict integer");
+        bool threw = false;
+        try { (void)over.req_int("id"); } catch (const std::runtime_error&) { threw = true; }
+        check(threw, "req_int rejects integer token beyond int64");
+    }
+    check(!JsonParser::parse("1e19").is_integral_number(), "integral double beyond int64 is rejected");
+    check(!JsonParser::parse("12.5").is_integral_number(), "fractional double is rejected");
+    JsonVal built;
+    built.type = JsonVal::Number;
+    built.is_int = true;
+    built.i64 = 7;
+    check(built.is_integral_number() && built.req_int("built") == 7, "programmatic integer is accepted");
 }
 
 void test_max_length_grammar() {

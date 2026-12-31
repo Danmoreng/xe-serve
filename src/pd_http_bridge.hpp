@@ -375,8 +375,12 @@ public:
 
     bool start(std::string& err) {
         if (running_.load(std::memory_order_acquire)) { err = "server already running"; return false; }
-        if (!handler_ || detail::has_ctl_chars(cfg_.shared_key) || detail::has_ctl_chars(cfg_.kv_layout)) {
-            err = "invalid PD server config"; return false;
+        if (!handler_ || detail::has_ctl_chars(cfg_.shared_key) || detail::has_ctl_chars(cfg_.kv_layout) ||
+            (cfg_.shared_key.empty() && !is_pd_loopback_host(cfg_.bind_host))) {
+            err = cfg_.shared_key.empty() && !is_pd_loopback_host(cfg_.bind_host)
+                      ? "non-loopback PD bind requires a non-empty shared key"
+                      : "invalid PD server config";
+            return false;
         }
         struct addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
         struct addrinfo* res = nullptr;

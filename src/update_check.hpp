@@ -3,6 +3,8 @@
 
 #pragma once
 #include <array>
+#include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,22 +27,46 @@ struct SemVer {
 inline SemVer parse_semver(const std::string& raw) {
     SemVer v;
     const char* s = raw.c_str();
-    while (*s == ' ' || *s == '\t' || *s == 'v' || *s == 'V') ++s;
-    int n_consumed = 0;
-    if (std::sscanf(s, "%d.%d.%d%n", &v.major, &v.minor, &v.patch, &n_consumed) == 3) {
-        v.valid = true;
-        if (s[n_consumed] == '-') {
-            v.prerelease = true;
-            std::string tail(s + n_consumed + 1);
-            const size_t dot = tail.find('.');
-            if (dot != std::string::npos) {
-                v.pre_tag = tail.substr(0, dot);
-                v.pre_num = std::atoi(tail.c_str() + dot + 1);
-            } else {
-                v.pre_tag = tail;
-            }
+    const char* end = s + raw.size();
+    while (s < end && (*s == ' ' || *s == '\t')) ++s;
+    if (s < end && (*s == 'v' || *s == 'V')) ++s;
+    auto parse_num = [&](int& out) -> bool {
+        const char* start = s;
+        while (s < end && *s >= '0' && *s <= '9') ++s;
+        if (s == start) return false;
+        int value = 0;
+        const auto res = std::from_chars(start, s, value);
+        if (res.ec != std::errc{} || res.ptr != s) return false;
+        out = value;
+        return true;
+    };
+    if (!parse_num(v.major) || s >= end || *s != '.') return v;
+    ++s;
+    if (!parse_num(v.minor) || s >= end || *s != '.') return v;
+    ++s;
+    if (!parse_num(v.patch)) return v;
+    if (s < end) {
+        // Only safe SemVer prerelease characters are accepted: the tag is interpolated into release URLs
+        // and the prebuilt upgrade shell command.
+        if (*s != '-' || s + 1 >= end) return v;
+        ++s;
+        const char* tail_start = s;
+        for (; s < end; ++s) {
+            const unsigned char c = static_cast<unsigned char>(*s);
+            if (!(std::isalnum(c) || c == '.' || c == '-')) return v;
+        }
+        if (static_cast<size_t>(s - tail_start) > 128) return v;
+        v.prerelease = true;
+        std::string tail(tail_start, s);
+        const size_t dot = tail.find('.');
+        if (dot != std::string::npos) {
+            v.pre_tag = tail.substr(0, dot);
+            v.pre_num = std::atoi(tail.c_str() + dot + 1);
+        } else {
+            v.pre_tag = tail;
         }
     }
+    v.valid = true;
     return v;
 }
 

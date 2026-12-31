@@ -120,4 +120,38 @@ public:
     void sync_queue() const { rt_->sync_queue(); }
 };
 
+// RAII release for one in-progress recorded command list. An armed guard destroyed by an exception calls
+// abort_record(cl) (L0Runtime destroys the list and erases it from recorded_cls_) or falls back to
+// destroy_recorded(cl), so a failed record can never strand a handle in the runtime's ownership vector.
+template <class Runtime>
+class RecordedListGuard {
+    Runtime* rt_ = nullptr;
+    XeListHandle cl_ = nullptr;
+    bool armed_ = false;
+
+public:
+    RecordedListGuard() noexcept = default;
+    RecordedListGuard(Runtime& rt, XeListHandle cl) noexcept : rt_(&rt), cl_(cl), armed_(true) {}
+    RecordedListGuard(const RecordedListGuard&) = delete;
+    RecordedListGuard& operator=(const RecordedListGuard&) = delete;
+
+    void arm(Runtime& rt, XeListHandle cl) noexcept {
+        rt_ = &rt;
+        cl_ = cl;
+        armed_ = true;
+    }
+    void disarm() noexcept { armed_ = false; }
+    XeListHandle get() const noexcept { return cl_; }
+    explicit operator bool() const noexcept { return armed_; }
+
+    ~RecordedListGuard() {
+        if (!armed_ || !rt_) return;
+        if constexpr (requires(Runtime& r, XeListHandle c) { r.abort_record(c); }) {
+            rt_->abort_record(cl_);
+        } else {
+            rt_->destroy_recorded(cl_);
+        }
+    }
+};
+
 }  // namespace xe2::core

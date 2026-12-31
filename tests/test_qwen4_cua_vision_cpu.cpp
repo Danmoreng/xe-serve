@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <unistd.h>
@@ -112,6 +113,28 @@ void test_spatial_patch_helpers() {
           "drift guard (turns >= max_turns_before_refresh) -> FullRefresh");
     check(xe2::spatial::decide_refresh_mode(2040, 1, 9, 1, true, true, pol) == xe2::SpatialRefreshMode::FullRefresh,
           "force_full_refresh -> FullRefresh");
+
+    // Raw-frame validation: the HTTP ingest path passes header width/height/stride with an arbitrary body,
+    // so a short payload must fail before any encoder/cache copy reads height * stride bytes.
+    int eff = 0;
+    std::string rerr;
+    check(xe2::spatial::validate_raw_frame_payload(64, 32, 64 * 4, xe2::RawPixelFormat::Bgrx32, 64 * 32 * 4, eff, rerr) &&
+              eff == 64 * 4,
+          "raw frame payload validation accepts exact pixel bytes");
+    check(xe2::spatial::validate_raw_frame_payload(64, 32, 0, xe2::RawPixelFormat::Rgb24, 64 * 32 * 3, eff, rerr) &&
+              eff == 64 * 3,
+          "raw frame payload validation derives tightly packed stride from width and format");
+    check(!xe2::spatial::validate_raw_frame_payload(64, 32, 64 * 4, xe2::RawPixelFormat::Bgrx32, 64 * 32 * 4 - 1, eff, rerr),
+          "raw frame payload validation rejects a truncated payload");
+    check(!xe2::spatial::validate_raw_frame_payload(64, 32, 64 * 4, xe2::RawPixelFormat::Bgrx32, 0, eff, rerr),
+          "raw frame payload validation rejects an empty payload");
+    check(!xe2::spatial::validate_raw_frame_payload(64, 32, 128, xe2::RawPixelFormat::Bgrx32, 64 * 32 * 4, eff, rerr),
+          "raw frame payload validation rejects a stride smaller than one row");
+    check(!xe2::spatial::validate_raw_frame_payload(0, 32, 0, xe2::RawPixelFormat::Rgb24, 64 * 32 * 3, eff, rerr),
+          "raw frame payload validation rejects zero width");
+    check(!xe2::spatial::validate_raw_frame_payload(64, 32, std::numeric_limits<int>::max(),
+                                                    xe2::RawPixelFormat::Bgrx32, 64 * 32 * 4, eff, rerr),
+          "raw frame payload validation rejects an oversized stride without multiplication overflow");
 }
 
 void test_frame_ingest_and_unix_socket() {

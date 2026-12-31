@@ -276,11 +276,11 @@ inline bool parse_thinking_token_budget(const JsonVal& body, int default_budget,
     }
 
     if (!val) return true;
-    if (val->type != JsonVal::Number || !std::isfinite(val->num) || std::floor(val->num) != val->num) {
+    if (val->type != JsonVal::Number || !val->is_integral_number()) {
         err = std::string(field) + " must be an integer >= -1";
         return false;
     }
-    const int64_t iv = static_cast<int64_t>(val->num);
+    const int64_t iv = val->i64;
     if (iv < -1 || iv > std::numeric_limits<int>::max()) {
         err = std::string(field) + " must be an integer >= -1";
         return false;

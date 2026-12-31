@@ -146,6 +146,9 @@ int main() {
         check(!parse("{\"thinking_token_budget\": -2}", -1, b, err) && err.find("thinking_token_budget") != std::string::npos, "rejects -2");
         check(!parse("{\"thinking_token_budget\": 1.5}", -1, b, err), "rejects float 1.5");
         check(!parse("{\"thinking_token_budget\": \"64\"}", -1, b, err), "rejects string");
+        check(!parse("{\"thinking_token_budget\": 1e300}", -1, b, err), "rejects huge integral double without cast overflow");
+        check(!parse("{\"thinking_token_budget\": 9223372036854775808}", -1, b, err), "rejects integer beyond int64");
+        check(!parse("{\"thinking_token_budget\": 2147483648}", -1, b, err), "rejects integer beyond int32");
     }
 
     // 9. step(): the serial session step. A forced step never calls pick().

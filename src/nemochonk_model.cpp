@@ -15,6 +15,7 @@
 #include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
+#include "xe_core/command_pipeline.hpp"
 #include "xe_core/tp_prefill_overlap.hpp"
 #include "xefitq_v4_moe_dispatch.hpp"
 #include "xefitq_v4_loader.hpp"
@@ -6692,16 +6693,22 @@ struct NemoChonkModel::Impl {
         ze_command_list_handle_t recording_cl = nullptr;
         uint64_t replay_key = 0;
         struct RecordGuard {
-            L0Runtime* rt = nullptr;
             void** active_pos = nullptr;
             bool armed = false;
-            ~RecordGuard() {
-                if (armed) {
-                    if (active_pos) *active_pos = nullptr;
-                    if (rt) rt->abort_record();
-                }
+            xe2::core::RecordedListGuard<L0Runtime> list;
+            void arm(L0Runtime& rt, void** pos, ze_command_list_handle_t cl) noexcept {
+                active_pos = pos;
+                list.arm(rt, cl);
+                armed = true;
             }
-        } rec_guard{rt, &active_pos_dev, false};
+            void disarm() noexcept {
+                list.disarm();
+                armed = false;
+            }
+            ~RecordGuard() {
+                if (armed && active_pos) *active_pos = nullptr;
+            }
+        } rec_guard;
 
         const bool use_dev_ring_slot = !can_replay_slots && (k_gdp_conv_ring_dev != nullptr && k_gdp_recur_ring_dev != nullptr) &&
                                        (M < 16 || do_verify_snap || active_tree != nullptr);
@@ -6744,8 +6751,8 @@ struct NemoChonkModel::Impl {
                 fwd_replay_cache.clear();
             }
             recording_cl = rt->begin_record();
+            rec_guard.arm(*rt, &active_pos_dev, recording_cl);
             active_pos_dev = dev_pos_buf;
-            rec_guard.armed = true;
             if (slot_kernels_step) {
                 rt->h2d(slot_rows_dev, slot_rows_pinned, 3ULL * kMaxVerify * sizeof(int32_t));
             } else {
@@ -7639,8 +7646,8 @@ struct NemoChonkModel::Impl {
             emit_lm_head_decode_pinned(s_x, M, all_logits, out_mode, out_argmax_vals != nullptr, false);
             rt->end_record(recording_cl);
             active_pos_dev = nullptr;
-            rec_guard.armed = false;
             fwd_replay_cache[replay_key] = recording_cl;
+            rec_guard.disarm();
             if (imm_dirty) { rt->sync(); imm_dirty = false; }
             rt->execute_recorded(recording_cl);
             if (can_replay_slots) {
@@ -10646,6 +10653,7 @@ int NemoChonkModel::mtp_step(int32_t tok, bool from_target_h, int target_h_pos, 
                 d.mtp_replay_cache.clear();
             }
             cl = rt_->begin_record();
+            xe2::core::RecordedListGuard<L0Runtime> list_guard(*rt_, cl);
             d.active_pos_dev = d.dev_pos_buf;
             try {
                 rt_->h2d(d.dev_pos_buf, d.pos_pinned_host, 2 * sizeof(int32_t));
@@ -10656,10 +10664,10 @@ int NemoChonkModel::mtp_step(int32_t tok, bool from_target_h, int target_h_pos, 
                 d.active_pos_dev = nullptr;
             } catch (...) {
                 d.active_pos_dev = nullptr;
-                rt_->abort_record();
                 throw;
             }
             d.mtp_replay_cache[rkey] = cl;
+            list_guard.disarm();
         }
         if (d.imm_dirty) { rt_->sync(); d.imm_dirty = false; }
         rt_->execute_recorded(cl);
@@ -10722,6 +10730,7 @@ bool NemoChonkModel::mtp_step_topk(int32_t tok, bool from_target_h, int target_h
                 d.mtp_replay_cache.clear();
             }
             cl = rt_->begin_record();
+            xe2::core::RecordedListGuard<L0Runtime> list_guard(*rt_, cl);
             d.active_pos_dev = d.dev_pos_buf;
             try {
                 rt_->h2d(d.dev_pos_buf, d.pos_pinned_host, 2 * sizeof(int32_t));
@@ -10732,10 +10741,10 @@ bool NemoChonkModel::mtp_step_topk(int32_t tok, bool from_target_h, int target_h
                 d.active_pos_dev = nullptr;
             } catch (...) {
                 d.active_pos_dev = nullptr;
-                rt_->abort_record();
                 throw;
             }
             d.mtp_replay_cache[rkey] = cl;
+            list_guard.disarm();
         }
         if (d.imm_dirty) { rt_->sync(); d.imm_dirty = false; }
         rt_->execute_recorded(cl);

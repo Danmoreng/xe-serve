@@ -273,6 +273,24 @@ void test_sampler_zero_alloc() {
               "sample_from_topk/sample_small_logits: expected 0 allocs, got " + std::to_string(allocs));
     }
 
+    // top_p=0 is a valid HTTP setting meaning "keep only the best token"; the filtered draft sampler must
+    // apply the same nucleus cut as the full sampler instead of returning the whole candidate distribution.
+    {
+        Sampler sampler(7ULL);
+        SamplingParams p;
+        p.temperature = 1.0f;
+        p.top_p = 0.0f;
+        p.top_k = 0;
+        const float scores[8] = {0.05f, 0.04f, 0.03f, -1.0f, 2.0f, 1.9f, -5.0f, -6.0f};
+        float probs[8] = {};
+        bool ok = true;
+        for (int i = 0; i < 32; ++i) {
+            const int chosen = sampler.sample_small_logits_filtered(scores, 8, p, probs);
+            if (chosen != 4 || probs[4] != 1.0f || probs[0] != 0.0f) ok = false;
+        }
+        check(ok, "sample_small_logits_filtered top_p=0 draws only the argmax with one-hot probabilities");
+    }
+
     if (g_failed == before) {
         pass("Sampler::sample_nucleus_from_topk (top_p & min_p+nucleus) + topk/small_logits: 0 heap allocs / 500 steps");
     }

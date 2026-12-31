@@ -870,7 +870,7 @@ public:
             for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
             return best;
         }
-        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        if (sp.top_p < 1.0f) {
             double cum = 0.0;
             double kept_sum = 0.0;
             int cut = keep_n;

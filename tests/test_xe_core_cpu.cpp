@@ -34,6 +34,7 @@
 #include <queue>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -72,12 +73,13 @@ struct FakeRuntime {
     };
     std::vector<Launch> launches;
     uint64_t submit_seq_ = 0, synced_seq_ = 0;
-    int records = 0, ends = 0, executes = 0, destroys = 0, syncs = 0, queue_syncs = 0;
+    int records = 0, ends = 0, executes = 0, destroys = 0, aborts = 0, syncs = 0, queue_syncs = 0;
     XeListHandle begin_record() { ++records; return reinterpret_cast<XeListHandle>(uintptr_t(0x1000 + records)); }
     void end_record(XeListHandle) { ++ends; }
     void submit_recorded(XeListHandle) { ++submit_seq_; }
     void execute_recorded(XeListHandle) { ++executes; }
     void destroy_recorded(XeListHandle) { ++destroys; }
+    void abort_record(XeListHandle) { ++aborts; }
     void sync() { ++syncs; }
     void sync_queue() { ++queue_syncs; synced_seq_ = submit_seq_; }
     void wait_submission(uint64_t seq) { if (seq > synced_seq_) sync_queue(); }
@@ -143,6 +145,45 @@ static_assert(std::is_same_v<XeListHandle, ze_command_list_handle_t>);
 static_assert(std::is_same_v<XeKernelHandle, ze_kernel_handle_t>);
 static_assert(std::is_same_v<XeEventHandle, ze_event_handle_t>);
 #endif
+
+// ---------------------------------------------------------------- RecordedListGuard
+void test_recorded_list_guard() {
+    {
+        FakeRuntime rt;
+        bool threw = false;
+        try {
+            XeListHandle cl = rt.begin_record();
+            RecordedListGuard<FakeRuntime> guard(rt, cl);
+            throw std::runtime_error("record failed");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw && rt.records == 1 && rt.aborts == 1 && rt.destroys == 0,
+              "recorded-list guard: armed guard aborts/destroys the list on unwind");
+    }
+    {
+        FakeRuntime rt;
+        XeListHandle cl = rt.begin_record();
+        {
+            RecordedListGuard<FakeRuntime> guard;
+            guard.arm(rt, cl);
+            check(static_cast<bool>(guard) && guard.get() == cl, "recorded-list guard: arm exposes the list");
+            guard.disarm();
+        }
+        check(rt.aborts == 0 && rt.destroys == 0, "recorded-list guard: disarmed guard releases nothing");
+    }
+    struct DestroyOnlyRuntime {
+        int destroys = 0;
+        void destroy_recorded(XeListHandle) { ++destroys; }
+    };
+    {
+        DestroyOnlyRuntime rt;
+        {
+            RecordedListGuard<DestroyOnlyRuntime> guard(rt, reinterpret_cast<XeListHandle>(uintptr_t(0x55)));
+        }
+        check(rt.destroys == 1, "recorded-list guard: fallback runtime uses destroy_recorded");
+    }
+}
 
 // ---------------------------------------------------------------- StepGraphCache
 void test_step_graph_cache() {
@@ -1013,6 +1054,7 @@ void test_tp_int8_layout_and_bcs_overlap() {
 }  // namespace
 
 int main() {
+    test_recorded_list_guard();
     test_step_graph_cache();
     test_command_pipeline();
     test_draft_pipeline();

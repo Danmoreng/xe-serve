@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <latch>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -101,6 +102,38 @@ HttpReply http_call(int port,
     assert(sp1 != std::string::npos);
     r.status = std::atoi(r.headers.c_str() + sp1 + 1);
     return r;
+}
+
+int http_status_of(const std::string& raw_response) {
+    const size_t sp = raw_response.find(' ');
+    assert(sp != std::string::npos);
+    return std::atoi(raw_response.c_str() + sp + 1);
+}
+
+std::string raw_http_exchange(int port, const std::string& wire) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(static_cast<uint16_t>(port));
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+    size_t off = 0;
+    while (off < wire.size()) {
+        const ssize_t n = ::send(fd, wire.data() + off, wire.size() - off, 0);
+        assert(n > 0);
+        off += static_cast<size_t>(n);
+    }
+    ::shutdown(fd, SHUT_WR);
+    std::string raw;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return raw;
 }
 
 std::string encode_chunked(const std::string& payload, size_t chunk_sz = 19) {
@@ -792,6 +825,28 @@ void test_router_server_end_to_end() {
     assert(met1.status == 200 && met1.body.find("xe_serve_router_evictions_total ") != std::string::npos &&
            met1.body.find("xe_serve_router_worker_phase{profile=\"m_gpu1\",phase=\"ready\"} 1") != std::string::npos);
 
+    // 11. Strict HTTP/1.1 body framing: malformed chunk sizes/lengths/conflicts return 4xx and keep the
+    // router process alive instead of stranding or aborting on a size_t wrap in the chunked decoder.
+    {
+        const std::string head = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+        auto status = [&](const std::string& headers, const std::string& body) {
+            return http_status_of(raw_http_exchange(port, head + headers + "\r\n" + body));
+        };
+        assert(status("Transfer-Encoding: chunked\r\n", "0\r\n\r\n") == 200);
+        assert(status("Transfer-Encoding: chunked\r\n", "1;a=b\r\nA\r\n0\r\n\r\n") == 200);
+        // Old parser: 1 + SIZE_MAX wrapped past the body cap, chunk_sz + 2 wrapped to 1, and append(SIZE_MAX)
+        // threw std::length_error uncaught in a detached connection thread (process abort).
+        assert(status("Transfer-Encoding: chunked\r\n", "1\r\nA\r\nffffffffffffffff\r\nX") == 413);
+        assert(status("Transfer-Encoding: chunked\r\n", "1\r\nA\r\n-1\r\nX") == 400);
+        assert(status("Transfer-Encoding: chunked\r\n", "1\r\nAQQ\r\n0\r\n\r\n") == 400);
+        assert(status("Transfer-Encoding: chunked\r\n", "1\r\nAXX0\r\n\r\n") == 400);
+        assert(status("Transfer-Encoding: chunked\r\nContent-Length: 1\r\n", "0\r\n\r\n") == 400);
+        assert(status("Transfer-Encoding: xchunked\r\n", "0\r\n\r\n") == 400);
+        assert(status("Content-Length: 1abc\r\n", "X") == 400);
+        assert(status("Content-Length: 1\r\nContent-Length: 1\r\n", "X") == 400);
+        assert(http_call(port, "GET", "/health").status == 200);
+    }
+
     srv.stop();
     std::printf("[PASS] test_router_server_end_to_end\n");
 }
@@ -1384,10 +1439,17 @@ void test_pre_eviction_validation_and_single_flight_failure() {
     }
 
     // 3. Single-flight failure sharing: 4 concurrent requests to `broken_start` share ONE spawn attempt.
+    // Hold the spawn long enough that all four racers queue behind the same attempt before it fails.
+    {
+        std::lock_guard<std::mutex> lk(spawner->mu);
+        spawner->start_delay_ms = 500;
+    }
+    std::latch fail_racers_go{4};
     std::vector<std::thread> fail_racers;
     std::atomic<int> got_503{0};
     for (int i = 0; i < 4; ++i) {
         fail_racers.emplace_back([&]() {
+            fail_racers_go.arrive_and_wait();
             const auto rep = http_call(port, "POST", "/v1/chat/completions", R"({"model":"broken_start"})");
             if (rep.status == 503) ++got_503;
         });
