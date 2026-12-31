@@ -24,6 +24,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <latch>
 #include <map>
 #include <mutex>
@@ -153,7 +155,8 @@ std::string encode_chunked(const std::string& payload, size_t chunk_sz = 19) {
 // Lightweight loopback mock worker HTTP server.
 class MockHttpWorker {
 public:
-    explicit MockHttpWorker(std::string profile_id) : profile_id_(std::move(profile_id)) {
+    explicit MockHttpWorker(std::string profile_id, std::function<void()> on_request = {})
+        : on_request_(std::move(on_request)), profile_id_(std::move(profile_id)) {
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         assert(listen_fd_ >= 0);
         int one = 1;
@@ -223,6 +226,7 @@ private:
                 continue;
             }
 
+            if (on_request_) on_request_();
             JsonVal req_j;
             try { req_j = JsonParser::parse_document(body, false, JsonParser::Order::Arguments); } catch (...) {}
 
@@ -360,6 +364,7 @@ private:
         }
     }
 
+    std::function<void()> on_request_;
     std::string profile_id_;
     int listen_fd_ = -1;
     int port_ = 0;
@@ -377,6 +382,8 @@ public:
     std::string fail_validate_id;
     std::string fail_start_id;
     std::string fail_stop_id;
+    std::function<void()> on_request;
+    std::function<void()> on_stop;
     int start_delay_ms = 0;
 
     bool validate_profile(const ProfileSpec& canonical,
@@ -433,7 +440,7 @@ public:
             error = "simulated load failure for " + canonical.id;
             return false;
         }
-        auto w = std::make_shared<MockHttpWorker>(canonical.id);
+        auto w = std::make_shared<MockHttpWorker>(canonical.id, on_request);
         out.port = w->port();
         out.pid = 10000 + w->port();
         out.opaque = w;
@@ -448,6 +455,7 @@ public:
             blocked = fail_stop_id;
             ++stop_counts["all"];
         }
+        if (on_stop) on_stop();
         if (w) w->stop();
         handle = WorkerHandle{};
         if (!blocked.empty()) {
@@ -1333,6 +1341,120 @@ void test_responses_tool_calls_store_default_and_model_switch() {
     std::printf("[PASS] test_responses_tool_calls_store_default_and_model_switch\n");
 }
 
+void test_guarded_worker_unload() {
+    RouterServerConfig cfg;
+    cfg.port = 0;
+    cfg.allow_control = true;
+    cfg.control_api_key = "control";
+    const std::string ctrl = "Authorization: Bearer control";
+    RouterCatalog cat;
+    std::string err;
+    assert(parse_router_catalog_json(R"({"activation":"explicit","profiles":[
+        {"id":"a","model":"/a"},{"id":"alias","alias_of":"a"}]})", cat, err));
+    auto spawner = std::make_unique<MockSpawner>();
+    auto* mock = spawner.get();
+    std::promise<void> request_started;
+    auto started = request_started.get_future();
+    std::latch release_request{1};
+    mock->on_request = [&] {
+        request_started.set_value();
+        release_request.wait();
+    };
+    RouterServer srv(cfg, std::move(cat), std::move(spawner));
+    assert(srv.start(err));
+    const int port = srv.bound_port();
+    auto generation = [&](bool ready = true) {
+        auto status = http_call(port, "GET", "/v1/router/status", {}, ctrl);
+        assert(status.status == 200);
+        const auto json = JsonParser::parse_document(status.body);
+        const auto& workers = json.at("workers").arr;
+        assert(workers.size() == 1 && workers[0].at("id").str == "a");
+        assert(workers[0].at("phase").str == (ready ? "ready" : "stopped"));
+        const auto uptime = workers[0].at("uptime_s").as_int(-1);
+        assert(ready ? uptime >= 0 : uptime == 0);
+        return workers[0].at("generation").as_int();
+    };
+    auto action = [&](const std::string& verb, std::string value = {}) {
+        std::string body = R"({"model":"alias")";
+        if (!value.empty()) body += ",\"if_generation\":" + value;
+        return http_call(port, "POST", "/v1/router/" + verb, body + "}", ctrl).status;
+    };
+    assert(action("activate") == 200);
+    const auto first = generation();
+    assert(first > 0);
+    for (const auto* invalid : {"0", "-1", "1.5", "true", "null", "\"1\"", "9223372036854775808",
+                                "1,\"if_generation\":1"})
+        assert(action("unload", invalid) == 400);
+    assert(action("activate", "1") == 400);
+    for (const auto* path : {"/v1/router/unload", "/v1/router/activate"}) {
+        for (const auto* body : {R"({"model":"alias","generation":1})",
+                                 R"({"model":"alias","if_generaton":1})",
+                                 R"({"model":"alias","if_generation":1,"extra":false})"})
+            assert(http_call(port, "POST", path, body, ctrl).status == 400);
+    }
+    assert(generation() == first);
+    std::thread busy([&] {
+        assert(http_call(port, "POST", "/v1/chat/completions", R"({"model":"a"})").status == 200);
+    });
+    assert(started.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    assert(action("unload", std::to_string(first)) == 409);
+    release_request.count_down();
+    busy.join();
+    assert(action("unload", std::to_string(first)) == 200);
+    generation(false);
+    assert(action("activate") == 200);
+    const auto second = generation();
+    assert(second > first);
+    assert(action("unload", std::to_string(first)) == 409);
+    assert(generation() == second);
+    {
+        std::lock_guard<std::mutex> lk(mock->mu);
+        assert(mock->start_counts["a"] == 2 && mock->stop_counts["all"] == 1);
+    }
+    assert(action("unload", std::to_string(second)) == 200);
+    assert(action("unload") == 200);
+    srv.stop();
+}
+
+// Let the reaper collect two idle workers in one pass. Disabling eviction
+// while it stops the first must protect the second, even at the same generation.
+void test_deferred_worker_reap() {
+    RouterServerConfig cfg;
+    cfg.port = 0;
+    cfg.allow_control = true;
+    const auto catalog = [](int timeout) {
+        return R"({"idle_timeout_s":)" + std::to_string(timeout) + R"(,"profiles":[
+            {"id":"a","model":"/a","devices":[0]}, {"id":"b","model":"/b","devices":[1]}]})";
+    };
+    RouterCatalog cat;
+    std::string err;
+    assert(parse_router_catalog_json(catalog(0), cat, err));
+    std::promise<void> refreshed;
+    auto done = refreshed.get_future();
+    auto spawner = std::make_unique<MockSpawner>();
+    std::atomic<int> port{0};
+    std::atomic<int> automatic_stops{0};
+    const auto main_thread = std::this_thread::get_id();
+    spawner->on_stop = [&] {
+        if (std::this_thread::get_id() == main_thread) return; // Normal server shutdown.
+        if (++automatic_stops == 1) {
+            assert(http_call(port, "POST", "/v1/router/reload", catalog(0)).status == 200);
+            refreshed.set_value();
+        }
+    };
+    RouterServer srv(cfg, std::move(cat), std::move(spawner));
+    assert(srv.start(err));
+    port = srv.bound_port();
+    for (const auto* body : {R"({"model":"a"})", R"({"model":"b"})"})
+        assert(http_call(port, "POST", "/v1/router/activate", body).status == 200);
+    // Both workers must already qualify before the first reaper tick with a timeout.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1010));
+    assert(http_call(port, "POST", "/v1/router/reload", catalog(1)).status == 200);
+    assert(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    srv.stop(); // Joins the full reaper pass before stopping the remaining worker.
+    assert(automatic_stops == 1);
+}
+
 // Reproduces Issue #525 Bug 3 (pre-eviction validation), single-flight failure sharing,
 // real ProcessWorkerSpawner::validate_profile filesystem checks, and reload-during-Starting orphan cleanup.
 void test_pre_eviction_validation_and_single_flight_failure() {
@@ -1540,6 +1662,8 @@ int main() {
     test_router_e2e_regressions();
     test_competing_switch_no_deadlock_and_drain_cancel();
     test_responses_tool_calls_store_default_and_model_switch();
+    test_guarded_worker_unload();
+    test_deferred_worker_reap();
     test_pre_eviction_validation_and_single_flight_failure();
     test_unsorted_preload_waves();
     std::printf("ALL ROUTER MODE CPU TESTS PASSED!\n");
