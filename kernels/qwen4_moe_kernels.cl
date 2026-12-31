@@ -5273,9 +5273,6 @@ kernel void qwen4_moe_bucket_slm_scatter(
 //   token = id / (H / 512), chunk = id % (H / 512). H % 512 == 0. top_k = 8 runs the unrolled body
 //   with all 9 row chunks in flight; any other top_k runs the per-row loop.
 // =========================================================================
-inline ushort q4rw_f32_to_bf16(float f) {
-    return intel_convert_bfloat16_as_ushort(f);
-}
 // acc[OFF + 2j], acc[OFF + 2j + 1] += W * the BF16 pair in element j of X (low half first).
 #define Q4RW_ADD(W, X, OFF) {                                                                              \
     const float _w = (W); const ushort16 _x = as_ushort16(X);                                              \

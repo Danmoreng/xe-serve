@@ -480,54 +480,6 @@ kernel void hy41_kv_rope_store_bf16(const global ushort* kv_latent_normed,
 }
 
 // ------------------------------------------------------------------------------------------------------------
-// 8. Absorbed Q projection: q_nope [M, H, nope=192] @ W_k [H, nope=192, kv_lora=512] -> q_full [M, H, 576]
-//    (also copies q_rot [M, H, 64] into trailing 64 channels of q_full).
-//    W_k is stored as [H, nope + v_dim, kv_lora] (directly from kv_b_proj.weight [H*(nope+v_dim), kv_lora]!).
-//    8-SG coalesced block-read kernel: Grid (ceil(576 / 128), M * n_heads, 1), Local (128, 1, 1).
-//    Each SG (16 lanes) computes 16 consecutive output cols (col0..col0+15) with coalesced 32B loads of W_k[h, d, col0..col0+15]
-//    and sub_group_broadcast of q_nope[d] (100% coalesced across lanes, 0 SLM, 0 barriers, 0 spills!).
-// ------------------------------------------------------------------------------------------------------------
-__attribute__((reqd_work_group_size(128, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(SG)))
-kernel void hy41_mla_absorb_q_bf16(const global ushort* q_b,
-                                   const global ushort* kv_b_weight,
-                                   global ushort* q_full,
-                                   const int M, const int n_heads,
-                                   const int nope_dim, const int rope_dim,
-                                   const int v_dim, const int kv_lora) {
-    const int mh = (int)get_group_id(1);
-    const int col = (int)get_group_id(0) * 128 + (int)get_local_id(0);
-    const int kv_dim = kv_lora + rope_dim;
-    if (mh >= M * n_heads || col >= kv_dim) return;
-    const int row = mh / n_heads;
-    const int h = mh % n_heads;
-    const int qk_dim = nope_dim + rope_dim;
-    const global ushort* qr = q_b + ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)qk_dim;
-    global ushort* dst = q_full + ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)kv_dim;
-    if (col >= kv_lora) {
-        dst[col] = qr[nope_dim + (col - kv_lora)];
-        return;
-    }
-    const int lane = (int)get_sub_group_local_id();
-    const size_t w_head_base = (size_t)h * (size_t)(nope_dim + v_dim) * (size_t)kv_lora + (size_t)col;
-    float acc = 0.0f;
-    int d = 0;
-    for (; d + 15 < nope_dim; d += 16) {
-        const float qv = bf2f(qr[d + lane]);
-        #pragma unroll 4
-        for (int j = 0; j < 16; ++j) {
-            const float qj = sub_group_broadcast(qv, (uint)j);
-            const float wj = bf2f(kv_b_weight[w_head_base + (size_t)(d + j) * (size_t)kv_lora]);
-            acc = fma(qj, wj, acc);
-        }
-    }
-    for (; d < nope_dim; ++d) {
-        acc = fma(bf2f(qr[d]), bf2f(kv_b_weight[w_head_base + (size_t)d * (size_t)kv_lora]), acc);
-    }
-    dst[col] = f2bf(acc);
-}
-
-// ------------------------------------------------------------------------------------------------------------
 // 9. Absorbed MLA Attention with Learnable Sink (supports SWA ring buffer, DSA dense, and DSA sparse indices).
 //    One WG (128 WI = 8 SGs) per (row, head).
 //    q_full [M, n_heads, 576], kv_cache [cap, 576], sinks [n_heads] (fp32), out_latent [M, n_heads, 512].
@@ -1024,6 +976,7 @@ kernel void hy41_mla_out_gate_bf16(const global ushort* out_latent,
     }
 }
 
+#ifndef HY41_DECODE128_ONLY
 // ------------------------------------------------------------------------------------------------------------
 // 11. Compressed Indexer: pool complete groups of kpool=4 normalized token keys -> group_keys [n_groups, 128]
 //     with key_norm + interleaved RoPE at group's first token position.
@@ -1104,6 +1057,7 @@ kernel void hy41_idx_pool_groups_bf16(const global ushort* token_keys,
     }
     group_keys_out[(size_t)gid * (size_t)head_dim + (size_t)d] = f2bf(out_v);
 }
+#endif // !HY41_DECODE128_ONLY
 
 // ------------------------------------------------------------------------------------------------------------
 // 12. Compressed Indexer score: compute fp32 score[row, g] = sum_h head_w[row, h] * relu(q[row, h] . gk[g])
@@ -3314,34 +3268,9 @@ kernel void hy41_router_topk_fast_f32(
 }
 
 // ------------------------------------------------------------------------------------------------------------
-// 28. Dynamic-Position (*_dynpos) Interleaved RoPE & MLA Attention Kernels for L0 Recorded Graphs.
+// 28. Dynamic-Position (*_dynpos) MLA Attention & KV Store Kernels for L0 Recorded Graphs.
 //     All read `start_pos = pos_buf[0]` from device memory so recorded command lists need zero host arg patching!
 // ------------------------------------------------------------------------------------------------------------
-__attribute__((intel_reqd_sub_group_size(SG)))
-kernel void hy41_interleaved_rope_dynpos_bf16(
-    global ushort*       restrict x,
-    const global float*  restrict inv_freq,
-    const global int*    restrict pos_buf,
-    const int M, const int n_heads,
-    const int head_dim, const int nope_dim, const int rope_dim
-) {
-    const int half_r = rope_dim >> 1;
-    const int gid = (int)get_global_id(0);
-    const int total = M * n_heads * half_r;
-    if (gid >= total) return;
-    const int pair = gid % half_r;
-    const int tmp = gid / half_r;
-    const int h = tmp % n_heads;
-    const int row = tmp / n_heads;
-    const float ang = (float)(pos_buf[0] + row) * inv_freq[pair];
-    const float c = cos(ang);
-    const float s = sin(ang);
-    const size_t base = ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)head_dim + (size_t)nope_dim + (size_t)(pair * 2);
-    const float e = bf2f(x[base]);
-    const float o = bf2f(x[base + 1]);
-    x[base]     = f2bf(e * c - o * s);
-    x[base + 1] = f2bf(o * c + e * s);
-}
 
 // 28b. Dynamic-position 8-Head Shared-KV Split-KV MLA Attention (exact match with hy41_mla_attn_g8_split_bf16).
 //      Grid: (n_heads / 8, n_splits, M), Local: (128, 1, 1).

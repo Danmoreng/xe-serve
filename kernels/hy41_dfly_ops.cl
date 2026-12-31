@@ -879,35 +879,6 @@ kernel void hy41_dfly_build_idx_table(const global int* src_row,
 }
 
 // ------------------------------------------------------------------------------------------------------------
-// 14. Position-indirect interleaved RoPE reading start_pos = step_meta[0] (enables graph replay).
-//     Grid: (ceil(M * n_heads * (rope_dim / 2) / 128), 1, 1), Local: (128, 1, 1).
-// ------------------------------------------------------------------------------------------------------------
-__attribute__((intel_reqd_sub_group_size(SG)))
-kernel void hy41_dfly_rope_meta_bf16(global ushort* x,
-                                     const global float* inv_freq,
-                                     const global int* step_meta,
-                                     const int M, const int n_heads,
-                                     const int head_dim, const int nope_dim, const int rope_dim) {
-    const int half_r = rope_dim >> 1;
-    const int gid = (int)get_global_id(0);
-    const int total = M * n_heads * half_r;
-    if (gid >= total) return;
-    const int start_pos = step_meta[0];
-    const int pair = gid % half_r;
-    const int tmp = gid / half_r;
-    const int h = tmp % n_heads;
-    const int row = tmp / n_heads;
-    const float ang = (float)(start_pos + row) * inv_freq[pair];
-    const float c = cos(ang);
-    const float s = sin(ang);
-    const size_t base = ((size_t)row * (size_t)n_heads + (size_t)h) * (size_t)head_dim + (size_t)nope_dim + (size_t)(pair * 2);
-    const float e = dfly_bf2f(x[base]);
-    const float o = dfly_bf2f(x[base + 1]);
-    x[base]     = dfly_f2bf(e * c - o * s);
-    x[base + 1] = dfly_f2bf(o * c + e * s);
-}
-
-// ------------------------------------------------------------------------------------------------------------
 // 15. Position-indirect latent KV + RoPE store reading start_pos = step_meta[0] (enables graph replay).
 //     Grid: (ceil(M * (kv_lora + rope_dim) / 128), 1, 1), Local: (128, 1, 1).
 // ------------------------------------------------------------------------------------------------------------

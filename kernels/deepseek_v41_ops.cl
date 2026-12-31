@@ -935,6 +935,7 @@ kernel void dsv41_hc_mix_split_p1(const global ushort* x, const global float* fn
     }
 }
 
+#ifndef DSV41_GRF128
 // Batched (1..8 rows) split-D mHC phase-1. Same G = 32 half-subgroup partition, lane
 // order, multiply-add and subgroup reduction as dsv41_hc_mix_split_p1. Each FP32 weight
 // is read once and applied to every row in the chunk, so each row stays bit-identical
@@ -1010,6 +1011,7 @@ kernel void dsv41_hc_mix_split_p1_b8(const global ushort* x, const global float*
         }
     }
 }
+#endif // !DSV41_GRF128
 
 __attribute__((reqd_work_group_size(32, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
@@ -2139,32 +2141,6 @@ kernel void dsv41_engram_inject(global ushort* x, const global ushort* kv, const
     for (int d = lid; d < H; d += 256) xr[d] = f2bf(bf2f(xr[d]) + gate * bf2f(val[d]));
 }
 
-// argmax over fp32 logits (one work-group of 256), ties -> lower id
-__attribute__((reqd_work_group_size(256, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(SG)))
-kernel void dsv41_argmax(const global float* logits, global int* out, const int V) {
-    const int lid = get_local_id(0);
-    local float bv[16];
-    local int bi[16];
-    float best = -INFINITY;
-    int besti = 0x7FFFFFFF;
-    for (int i = lid; i < V; i += 256) {
-        const float v = logits[i];
-        if (v > best) { best = v; besti = i; }
-    }
-    for (int off = 1; off < SG; off <<= 1) {
-        const float ov = sub_group_shuffle_xor(best, off);
-        const int oi = sub_group_shuffle_xor(besti, off);
-        if (ov > best || (ov == best && oi < besti)) { best = ov; besti = oi; }
-    }
-    if (get_sub_group_local_id() == 0) { bv[get_sub_group_id()] = best; bi[get_sub_group_id()] = besti; }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (lid == 0) {
-        for (int g = 1; g < 16; ++g) if (bv[g] > best || (bv[g] == best && bi[g] < besti)) { best = bv[g]; besti = bi[g]; }
-        out[0] = besti;
-    }
-}
-
 // Per-row argmax over `rows` contiguous FP32 rows of V logits (same semantics as the host argmax_row: non-finite
 // values are skipped, ties keep the lower index, all non-finite -> 0). Grid: (rows, 1, 1), Local: (256, 1, 1).
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -2235,6 +2211,7 @@ kernel void dsv41_slice_copy_bf16(const global ushort* src, global ushort* dst,
         src[(size_t)r * (size_t)src_stride + (size_t)(src_col0 + col)];
 }
 
+#ifndef DSV41_GRF128
 // Index tables of a grouped projection (src/dsv41_exl3_group.hpp) over rows x G pairs, pair p = r * G + g:
 // ids[p] = g; perm[g * rows + r] = p (group-major order of the prefill GEMM); tiles[t] = (group, first group-major pair,
 // count) of at most 128 pairs; n_tiles[0] = G * ceil(rows / 128). Grid: ceil(rows * G / 256) x 256.
@@ -2255,6 +2232,7 @@ kernel void dsv41_group_pairs(global int* ids, global int* perm, global int* til
     }
     if (i == 0) n_tiles[0] = G * tpg;
 }
+#endif // !DSV41_GRF128
 
 // GPU-side EXL3 128-K super-tile repacker for one whole expert (w1, w3, w2 in a single launch), byte-for-byte identical
 // to exl3_pack_supertile_slice_block, with the suh/svh copy fused in. Input per projection: raw_u16 [K/16, N/16, 8*bits2]
@@ -2386,8 +2364,9 @@ kernel void dsv41_moe_finish_bf16(const global float* acc, const global ushort* 
     out[(size_t)t * (size_t)H + (size_t)d] = f2bf(acc[(size_t)t * (size_t)H + (size_t)d] + bf2f(shared[(size_t)t * (size_t)H + (size_t)d]));
 }
 
+#ifndef DSV41_GRF128
 // ============================================================================================================
-// Xe2 XMX (DPAS) prefill acceleration kernels — 0-spill in both 256-GRF and 128-GRF builds on bmg_g21/bmg_g31.
+// Xe2 XMX (DPAS) prefill acceleration kernels - 256-GRF only (pruned from deepseek_v41_ops_decode128).
 // ============================================================================================================
 
 // XMX BF16-weight linear: y[M, N] = x[M, K] @ w[N, K]^T (out_f32=1 -> fp32, out_f32=0 -> bf16).
@@ -2609,6 +2588,7 @@ kernel void dsv41_bf16_linear_xmx_blk(const global ushort* x, const global ushor
         }
     }
 }
+#endif // !DSV41_GRF128
 
 // Indexer queries in DPAS A-tile order for dsv41_indexer_score_xmx: qt[s / 8][h][c][r][k] = q[s / 8 * 8 + r][h][c * 16 + k]
 // (r < 8, k < 16); rows at or past n_rows are 0. One work-item per element of the padded tile set.

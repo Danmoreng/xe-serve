@@ -100,12 +100,7 @@ inline float8 mg_load_f8_bounded(const global float* p, int n) {
     );
 }
 
-// Exact OCP E2M1 (4-bit) -> fp32 unscaled (2^-14 * val) and packed 8-nibble unpack.
-inline float mg_e2m1_raw(uint c) {
-    ushort h = (ushort)(((c & 7u) << 9) | ((c & 8u) << 12));
-    return convert_float(as_half(h));
-}
-
+// Exact OCP E2M1 (4-bit) -> packed 8-nibble unpack (2^-14 * val).
 inline float8 mg_e2m1_u32_to_f8_raw(uint w) { return convert_float8(xe2_e2m1_u32_to_h8(w)); }
 
 // Exact FP8 E4M3FN (8-bit) -> fp32 (full value = raw * 256.0f).

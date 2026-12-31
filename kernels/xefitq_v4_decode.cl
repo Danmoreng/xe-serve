@@ -223,116 +223,6 @@ inline ushort v4_extract_u16_endbit(
     return (ushort)(pair >> (16u - bit_in));
 }
 
-// Same extractor against a subgroup-local SLM tile (filled by coalesced loads).
-inline ushort v4_extract_u16_endbit_local(
-    __local const ushort *__restrict tw16,
-    const uint end_bit,
-    const uint total_bits,
-    const uint total_u16
-) {
-    const int sb = (int)end_bit - 16;
-    const uint start_bit = (uint)select(sb, sb + (int)total_bits, sb < 0);
-    const uint u16_idx = start_bit >> 4;
-    const uint bit_in  = start_bit & 15u;
-    const uint u16_nxt = select(u16_idx + 1u, 0u, u16_idx + 1u == total_u16);
-    const uint pair = ((uint)tw16[u16_idx] << 16) | (uint)tw16[u16_nxt];
-    return (ushort)(pair >> (16u - bit_in));
-}
-
-// Compile-time n16 extract: end_off is a constant Bresenham prefix, so the
-// Horner inner loop issues zero ka/mask arithmetic and zero subgroup shuffles.
-inline ushort v4_extract_n16_const(
-    __local const ushort *__restrict tw16,
-    const uint lane_base_bit,
-    const uint end_off,
-    const uint n16
-) {
-    return v4_extract_u16_endbit_local(tw16, lane_base_bit + end_off, n16 << 4, n16);
-}
-
-// Coalesced subgroup fill of one n16-word tile into SLM (n16 in [24, 96]).
-// Even tiles use vectorized ushort2/ushort4 loads; odd 1/16-grid tiles stay
-// coalesced ushort. Zero scalar gather, zero non-uniform shuffles.
-inline void v4_fill_tile_u16_slm(
-    __global const ushort *__restrict tw16,
-    __local ushort *__restrict slm_tw,
-    const uint total_u16,
-    const int lane
-) {
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    const uint ulane = (uint)lane;
-    if ((total_u16 & 3u) == 0u) {
-        const uint n4 = total_u16 >> 2;
-        #pragma unroll
-        for (int s = 0; s < 2; ++s) {
-            const uint i4 = ulane + (uint)s * 16u;
-            if (i4 < n4) {
-                const ushort4 v = vload4(i4, tw16);
-                const uint dst = i4 << 2;
-                slm_tw[dst + 0u] = v.x;
-                slm_tw[dst + 1u] = v.y;
-                slm_tw[dst + 2u] = v.z;
-                slm_tw[dst + 3u] = v.w;
-            }
-        }
-    } else if ((total_u16 & 1u) == 0u) {
-        const uint n2 = total_u16 >> 1;
-        #pragma unroll
-        for (int s = 0; s < 3; ++s) {
-            const uint i2 = ulane + (uint)s * 16u;
-            if (i2 < n2) {
-                const ushort2 v = vload2(i2, tw16);
-                const uint dst = i2 << 1;
-                slm_tw[dst + 0u] = v.x;
-                slm_tw[dst + 1u] = v.y;
-            }
-        }
-    } else {
-        #pragma unroll
-        for (int s = 0; s < 6; ++s) {
-            const uint idx = ulane + (uint)s * 16u;
-            if (idx < total_u16) slm_tw[idx] = tw16[idx];
-        }
-    }
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-}
-
-// Exact B=16 circular state extraction from 3 contiguous u16 words + prev_u16 (K=3.0)
-inline ushort v4_extract_4u16_end(const uint w_hi, const uint w_lo, const uint end_bit_64) {
-    const uint start_64 = end_bit_64 - 16u;
-    const uint idx = start_64 >> 4;     // 0..3
-    const uint bi  = start_64 & 15u;    // 0..15
-    const uint a0 = (idx == 0u) ? (w_hi >> 16)
-                  : (idx == 1u) ? (w_hi & 0xFFFFu)
-                  : (idx == 2u) ? (w_lo >> 16)
-                  : (w_lo & 0xFFFFu);
-    const uint a1 = (idx == 0u) ? (w_hi & 0xFFFFu)
-                  : (idx == 1u) ? (w_lo >> 16)
-                  : (w_lo & 0xFFFFu);
-    return (ushort)(((a0 << 16) | a1) >> (16u - bi));
-}
-
-// Extract 16-bit state for K=5.0 from 6 uint16 words (prev_u16, u0..u4) -> 96-bit window.
-inline ushort v4_extract_6u16_end(
-    const uint p_hi, const uint p_mid, const uint p_lo,
-    const uint start_96
-) {
-    const uint idx = start_96 >> 4;     // 0..4
-    const uint bi  = start_96 & 15u;    // 0..15
-    const uint w0 = (idx == 0u) ? (p_hi >> 16)
-                  : (idx == 1u) ? (p_hi & 0xFFFFu)
-                  : (idx == 2u) ? (p_mid >> 16)
-                  : (idx == 3u) ? (p_mid & 0xFFFFu)
-                  : (idx == 4u) ? (p_lo >> 16)
-                  : (p_lo & 0xFFFFu);
-    const uint w1 = (idx == 0u) ? (p_hi & 0xFFFFu)
-                  : (idx == 1u) ? (p_mid >> 16)
-                  : (idx == 2u) ? (p_mid & 0xFFFFu)
-                  : (idx == 3u) ? (p_lo >> 16)
-                  : (p_lo & 0xFFFFu);
-    return (ushort)(((w0 << 16) | w1) >> (16u - bi));
-}
-
 // ---------------------------------------------------------------------------
 // Register-Only Codebook Decode Primitives (ZERO SLM, ZERO ushort2!)
 // ---------------------------------------------------------------------------
@@ -342,15 +232,6 @@ inline uint v4_bsum_b16_6400(const ushort s) {
     return 0x6400u + (p & 0xFFu) + ((p >> 8) & 0xFFu) + ((p >> 16) & 0xFFu) + ((p >> 24) & 0xFFu);
 #else
     return dot_acc_sat(as_uchar4((uint)s * EXL3_MUL1_MULT), (uchar4)(1, 1, 1, 1), 0x6400u);
-#endif
-}
-
-inline uint v4_bsum_b16_0(const ushort s) {
-#ifdef XEFITQ_PORTABLE_CPU
-    const uint p = (uint)s * EXL3_MUL1_MULT;
-    return (p & 0xFFu) + ((p >> 8) & 0xFFu) + ((p >> 16) & 0xFFu) + ((p >> 24) & 0xFFu);
-#else
-    return dot_acc_sat(as_uchar4((uint)s * EXL3_MUL1_MULT), (uchar4)(1, 1, 1, 1), 0u);
 #endif
 }
 
@@ -370,15 +251,6 @@ inline half2 v4_pair_raw1024_h2(const ushort s0, const ushort s1) {
     return as_half2(v4_pack_u16_pair(b0, b1));
 }
 
-// 2. Baseline EXL3 3INST pair -> FP16 linear y = fma(b, c, d)
-inline half2 v4_pair_3inst_f16(const ushort s0, const ushort s1) {
-    const uint b0 = v4_bsum_b16_6400(s0);
-    const uint b1 = v4_bsum_b16_6400(s1);
-    const half2 c_h = (half2)(as_half((ushort)EXL3_C_H_BITS), as_half((ushort)EXL3_C_H_BITS));
-    const half2 d_h = (half2)(as_half((ushort)EXL3_D_H_BITS), as_half((ushort)EXL3_D_H_BITS));
-    return fma(as_half2(v4_pack_u16_pair(b0, b1)), c_h, d_h);
-}
-
 // 3. XeTrellis-v4 Horner cubic_warp(0.02) -> exact 0-ULP FP16 half2 (NO ushort2)
 inline half2 v4_pair_cubic02_f16(const ushort s0, const ushort s1) {
     const uint b0 = v4_bsum_b16_6400(s0);
@@ -390,21 +262,6 @@ inline half2 v4_pair_cubic02_f16(const ushort s0, const ushort s1) {
     const half2 t    = fma(as_half2(v4_pack_u16_pair(b0, b1)), c_h, d_h);
     const half2 t2   = t * t;
     return t * fma(c1_h, t2, c0_h);
-}
-
-// 3b. Scalar-half Horner cubic_warp(0.02) -> packed int32 (avoids half2 pack/unpack churn)
-inline int v4_pair_cubic02_i32(const ushort s0, const ushort s1) {
-    const uint b0   = v4_bsum_b16_6400(s0);
-    const uint b1   = v4_bsum_b16_6400(s1);
-    const half c_h  = as_half((ushort)EXL3_C_H_BITS);
-    const half d_h  = as_half((ushort)EXL3_D_H_BITS);
-    const half c0_h = as_half((ushort)V4_CUBIC_C0_BITS);
-    const half c1_h = as_half((ushort)V4_CUBIC_C1_BITS);
-    const half t0   = fma(as_half((ushort)b0), c_h, d_h);
-    const half t1   = fma(as_half((ushort)b1), c_h, d_h);
-    const half y0   = t0 * fma(c1_h, t0 * t0, c0_h);
-    const half y1   = t1 * fma(c1_h, t1 * t1, c0_h);
-    return as_int(v4_pack_u16_pair((uint)as_ushort(y0), (uint)as_ushort(y1)));
 }
 
 // Scalar single-state Horner cubic_warp(0.02) -> FP32
@@ -556,76 +413,6 @@ inline void v4_tile16_accum_k4(
         v4_extract_k4_b16(w1, w0,    20u), v4_extract_k4_b16(w1, w0,    16u),
         v4_extract_k4_b16(w1, w0,    12u), v4_extract_k4_b16(w1, w0,     8u),
         v4_extract_k4_b16(w1, w0,     4u), v4_extract_k4_b16(w1, w0,     0u),
-        xlo, xhi, a0, a1);
-    *acc0 = a0; *acc1 = a1;
-}
-
-// Canonical 16x16 K=2.0 (16 u32/tile = 64 B = 1 cache line, coalesced block_read + 1 shuffle)
-inline void v4_tile16_accum_k2(
-    __global const uint *__restrict tw,
-    const float4 xlo, const float4 xhi,
-    const int lane,
-    float *acc0, float *acc1
-) {
-    V4_READ_TILE_K2(tw, lane, w0);
-    const uint prev0 = v4_shfl_prev_u32(w0, sub_group_broadcast(w0, 15u), lane);
-    float a0 = *acc0, a1 = *acc1;
-    V4_ACCUM_16_STATES(
-        v4_extract_k2_b16(w0, prev0, 30u), v4_extract_k2_b16(w0, prev0, 28u),
-        v4_extract_k2_b16(w0, prev0, 26u), v4_extract_k2_b16(w0, prev0, 24u),
-        v4_extract_k2_b16(w0, prev0, 22u), v4_extract_k2_b16(w0, prev0, 20u),
-        v4_extract_k2_b16(w0, prev0, 18u), v4_extract_k2_b16(w0, prev0, 16u),
-        v4_extract_k2_b16(w0, prev0, 14u), v4_extract_k2_b16(w0, prev0, 12u),
-        v4_extract_k2_b16(w0, prev0, 10u), v4_extract_k2_b16(w0, prev0,  8u),
-        v4_extract_k2_b16(w0, prev0,  6u), v4_extract_k2_b16(w0, prev0,  4u),
-        v4_extract_k2_b16(w0, prev0,  2u), v4_extract_k2_b16(w0, prev0,  0u),
-        xlo, xhi, a0, a1);
-    *acc0 = a0; *acc1 = a1;
-}
-
-// Canonical 16x16 K=3.0 (48 u16/tile = 96 B, 3 u16/lane + 1 shuffle -> 64-bit register window)
-inline void v4_tile16_accum_k3(
-    __global const ushort *__restrict tw16,
-    const float4 xlo, const float4 xhi,
-    const int lane,
-    float *acc0, float *acc1
-) {
-    const uint u0 = (uint)tw16[lane * 3 + 0];
-    const uint u1 = (uint)tw16[lane * 3 + 1];
-    const uint u2 = (uint)tw16[lane * 3 + 2];
-    const uint prev_u = v4_shfl_prev_u16(u2, sub_group_broadcast(u2, 15u), lane);
-    const ulong win = ((ulong)prev_u << 48) | ((ulong)u0 << 32) | ((ulong)u1 << 16) | (ulong)u2;
-    float a0 = *acc0, a1 = *acc1;
-    V4_ACCUM_16_STATES(
-        (ushort)(win >> 45), (ushort)(win >> 42), (ushort)(win >> 39), (ushort)(win >> 36),
-        (ushort)(win >> 33), (ushort)(win >> 30), (ushort)(win >> 27), (ushort)(win >> 24),
-        (ushort)(win >> 21), (ushort)(win >> 18), (ushort)(win >> 15), (ushort)(win >> 12),
-        (ushort)(win >>  9), (ushort)(win >>  6), (ushort)(win >>  3), (ushort)(win >>  0),
-        xlo, xhi, a0, a1);
-    *acc0 = a0; *acc1 = a1;
-}
-
-// Canonical 16x16 K=5.0 (80 u16/tile = 160 B, 5 u16/lane + 1 shuffle -> two 64-bit register windows)
-inline void v4_tile16_accum_k5(
-    __global const ushort *__restrict tw16,
-    const float4 xlo, const float4 xhi,
-    const int lane,
-    float *acc0, float *acc1
-) {
-    const uint u0 = (uint)tw16[lane * 5 + 0];
-    const uint u1 = (uint)tw16[lane * 5 + 1];
-    const uint u2 = (uint)tw16[lane * 5 + 2];
-    const uint u3 = (uint)tw16[lane * 5 + 3];
-    const uint u4 = (uint)tw16[lane * 5 + 4];
-    const uint prev_u = v4_shfl_prev_u16(u4, sub_group_broadcast(u4, 15u), lane);
-    const ulong win0 = ((ulong)prev_u << 48) | ((ulong)u0 << 32) | ((ulong)u1 << 16) | (ulong)u2;
-    const ulong win1 = ((ulong)u1     << 48) | ((ulong)u2 << 32) | ((ulong)u3 << 16) | (ulong)u4;
-    float a0 = *acc0, a1 = *acc1;
-    V4_ACCUM_16_STATES(
-        (ushort)(win0 >> 43), (ushort)(win0 >> 38), (ushort)(win0 >> 33), (ushort)(win0 >> 28),
-        (ushort)(win0 >> 23), (ushort)(win0 >> 18), (ushort)(win0 >> 13), (ushort)(win0 >>  8),
-        (ushort)(win1 >> 35), (ushort)(win1 >> 30), (ushort)(win1 >> 25), (ushort)(win1 >> 20),
-        (ushort)(win1 >> 15), (ushort)(win1 >> 10), (ushort)(win1 >>  5), (ushort)(win1 >>  0),
         xlo, xhi, a0, a1);
     *acc0 = a0; *acc1 = a1;
 }

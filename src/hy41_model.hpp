@@ -327,11 +327,9 @@ private:
     ze_kernel_handle_t k_ihc_dot_multiwg_ = nullptr;
     ze_kernel_handle_t k_ihc_reduce_collapse_rmsnorm_ = nullptr;
     ze_kernel_handle_t k_rope_ = nullptr;
-    ze_kernel_handle_t k_rope_dynpos_ = nullptr;
     ze_kernel_handle_t k_kv_store_ = nullptr;
     ze_kernel_handle_t k_kv_norm_rope_store_ = nullptr;
     ze_kernel_handle_t k_kv_norm_rope_store_dynpos_ = nullptr;
-    ze_kernel_handle_t k_mla_absorb_q_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_mr_ = nullptr;

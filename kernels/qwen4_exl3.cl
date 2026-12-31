@@ -1965,6 +1965,7 @@ kernel void exl3_moe_input_had128_gu_tok_i8(
     }
 }
 
+#ifndef EXL3_DECODE128_ONLY
 // 1.3e Token-order dual Gate+Up MoE input rotation -> per-row symmetric INT8 + Sx + Asum for K == 2560, top_k <= 10.
 //      1 WG per token (Local=320, 20 SGs, 1 block/SG): reads X_bf16[tok] ONCE across all top_k experts (vs 20x in 2-pass gu_pos_i8!),
 //      processes 2 experts per barrier (5 barriers for top_k=10), runs BF16 XMX DPAS H_16, scatters via InvPerm[orig].
@@ -2165,6 +2166,7 @@ kernel void exl3_moe_input_had128_gu_tok_i8_k2560(
         }
     }
 }
+#endif // !EXL3_DECODE128_ONLY
 
 // 1.4 Routed MoE input rotation + per-128-group INT8 quantization (supports Perm==0 and Perm!=0)
 //     Grid: (P, 1, 1), Local: (128, 1, 1)

@@ -429,7 +429,6 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     k_argmax_val_s2_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_argmax_val_s2_f32");
     k_verify_from_argmax_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_verify_from_argmax");
     k_build_idx_table_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_build_idx_table");
-    k_rope_meta_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_rope_meta_bf16");
     k_kv_store_meta_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_kv_store_meta_bf16");
     k_mla_attn_g8_split_meta_ = l0_.get_kernel(mod_dfly_, "hy41_dfly_mla_attn_g8_split_meta_bf16");
     k_tp2_argmax_p2p_ = l0_.try_get_kernel(mod_dfly_, "hy41_dfly_tp2_argmax_p2p_f32");
@@ -437,7 +436,6 @@ void Hy41DflyDrafter::load_kernels(const std::string& kernel_dir) {
     // Shared Hy4.1 / Xe2 kernels
     k_rmsnorm_ = l0_.get_kernel(mod_hy41_128_, "hy41_rmsnorm_bf16");
     k_kv_norm_rope_store_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_dynpos_bf16");
-    k_mla_absorb_q_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_bf16");
     k_mla_absorb_q_rope_t_mr_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_rope_t_mr_dynpos_bf16");
     k_mla_absorb_q_rope_t_xmx_m8_dynpos_ = l0_.try_get_kernel(mod_hy41_xmx_128_, "hy41_mla_absorb_q_rope_t_xmx_m8_dynpos_bf16");
     k_mla_attn_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_bf16");

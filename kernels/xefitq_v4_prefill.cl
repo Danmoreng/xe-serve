@@ -57,7 +57,6 @@ xf_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int wi
 #define V4_C0_3600_BITS     0x1F6Cu      //  7.2479248046875e-3h
 #define V4_C1_3600_BITS     0x08BFu      //  1.4483928680419922e-4h
 #define V4_BIAS_3600        0x3600u      //  0.375h
-#define V4_BIAS_6600        0x6600u      //  1536.0h (ULP = 1.0, small-rmax activation path)
 #define V4_SW_3600_F32      0.031926673228f // exact q_s8 -> normalized cubic02 scale (4.0546875 / 127)
 #define FP32_MAGIC_BIAS     12582912.0f  //  0x4B400000 = 1.5 * 2^23 (exact IEEE RNE to low byte)
 #define INV_SQRT16_F32      0.25f
@@ -186,61 +185,6 @@ inline ushort xf_extract_k2_b16(const uint cur_be, const uint prev_be, const uin
         : (ushort)(cur_be >> r);
 }
 
-// Generic circular 16-bit window reader for ALL 1/8 & 1/16 bpw Bresenham rungs.
-// end_bit is exclusive in [1..total_bits], reading ring bits [end_bit-16 .. end_bit-1] mod total_bits.
-inline ushort xf_read_b16_circ(
-    __global const ushort *__restrict tw16,
-    const int n_u16,
-    const int end_bit,
-    const int total_bits
-) {
-    const int eb_m1 = (end_bit - 1 >= 0) ? (end_bit - 1) : (end_bit - 1 + total_bits);
-    const int wi    = eb_m1 >> 4;
-    const int pwi   = (wi == 0) ? (n_u16 - 1) : (wi - 1);
-    const int ppwi  = (pwi == 0) ? (n_u16 - 1) : (pwi - 1);
-    const uint b    = (uint)(eb_m1 & 15);
-    const uint r    = 15u - b;
-    const uint w0   = (uint)tw16[wi];
-    const uint w1   = (uint)tw16[pwi];
-    const uint w2   = (uint)tw16[ppwi];
-    const ulong win = ((ulong)w2 << 32) | ((ulong)w1 << 16) | (ulong)w0;
-    return (ushort)(win >> r);
-}
-
-// Generic circular 18-bit window reader for ALL 1/8 & 1/16 bpw Bresenham rungs (B=18).
-// r in [0..15] -> r + 17 <= 32 < 48 bits in the 3-word window, 100% UB-free.
-inline uint xf_read_b18_circ(
-    __global const ushort *__restrict tw16,
-    const int n_u16,
-    const int end_bit,
-    const int total_bits
-) {
-    const int eb_m1 = (end_bit - 1 >= 0) ? (end_bit - 1) : (end_bit - 1 + total_bits);
-    const int wi    = eb_m1 >> 4;
-    const int pwi   = (wi == 0) ? (n_u16 - 1) : (wi - 1);
-    const int ppwi  = (pwi == 0) ? (n_u16 - 1) : (pwi - 1);
-    const uint b    = (uint)(eb_m1 & 15);
-    const uint r    = 15u - b;
-    const uint w0   = (uint)tw16[wi];
-    const uint w1   = (uint)tw16[pwi];
-    const uint w2   = (uint)tw16[ppwi];
-    const ulong win = ((ulong)w2 << 32) | ((ulong)w1 << 16) | (ulong)w0;
-    return ((uint)(win >> r)) & 0x3FFFFu;
-}
-
-inline uint xf_read_bsum_circ(
-    __global const ushort *__restrict tw16,
-    const int n_u16,
-    const int end_bit,
-    const int total_bits,
-    const int is_b18
-) {
-    if (is_b18 != 0) {
-        return xf_bsum_b18_6400(xf_read_b18_circ(tw16, n_u16, end_bit, total_bits));
-    }
-    return xf_bsum_b16_6400(xf_read_b16_circ(tw16, n_u16, end_bit, total_bits));
-}
-
 // ---------------------------------------------------------------------------
 // Register-only H_16 & H_128 FWHT butterflies (0 B SLM, 0 barriers, 0 spills)
 // ---------------------------------------------------------------------------
@@ -356,172 +300,6 @@ inline float xf_suh_decode(const ushort u, const int use_suh) {
     if (use_suh == 2) return (float)as_half(u);
     if (use_suh != 0) return xf_bf16_to_f32(u);
     return 1.0f;
-}
-
-// Shared core for H_16 / H_128 + quantizer mode:
-//   QMODE 0: FP32 magic-bias 0x4B400000 zero-clamp FMA (100% bit-exact vs sat_rte, full range)
-//   QMODE 1: convert_char_sat_rte(clamp(v * inv_s, -127, 127)) reference
-//   QMODE 2: FP16 magic-bias 0x3600 (folded) / 0x6600 (small rmax) with FP32 out-of-range guard
-//   use_suh: 0 = none, 1 = BF16 Suh, 2 = exact IEEE-754 FP16 Suh
-inline void xf_actq_row_core(
-    __global const ushort *__restrict X_bf16,
-    __global const ushort *__restrict Suh_bf16,
-    __global char         *__restrict Out_s8,
-    __global float        *__restrict Sx,
-    __local float         *slm_red,
-    __local float         *slm_row,
-    const int M,
-    const int K,
-    const int use_suh,
-    const int use_h128,
-    const int qmode
-) {
-    const int m = (int)get_group_id(0);
-    if (m >= M) return;
-    const int sg   = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    const int n128 = K >> 7;
-    const bool use_slm = (K <= 8192);
-    __global const ushort *xp = X_bf16 + (long)m * K;
-    __global char *op = Out_s8 + (long)m * K;
-
-    float sg_max = 0.0f;
-    for (int blk = sg; blk < n128; blk += 8) {
-        const int k0 = blk * 128;
-        const ushort8 xr = xf_sg_load_us8(xp + k0, lane);
-        const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
-        float v[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const float xv = xf_bf16_to_f32(xr[j]);
-            const float sv = xf_suh_decode(sr[j], use_suh);
-            v[j] = xv * sv;
-        }
-        if (use_h128 != 0) {
-            xf_fwht128_sg16(v, lane);
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
-            }
-        }
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            sg_max = fmax(sg_max, fabs(v[j]));
-            if (use_slm) slm_row[k0 + j * 16 + lane] = v[j];
-        }
-    }
-    sg_max = sub_group_reduce_max(sg_max);
-    if (lane == 0) slm_red[sg] = sg_max;
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float rmax = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) rmax = fmax(rmax, slm_red[i]);
-    const bool valid_rmax = isfinite(rmax) && (rmax > 1e-12f);
-    const float scale = valid_rmax ? fmax(rmax * (1.0f / 127.0f), 1e-12f) : 1e-12f;
-    const float inv_s = valid_rmax ? (127.0f / rmax) : 0.0f;
-
-    // FP16 magic-bias fast path (qmode == 2):
-    //   - 0x3600 (0.375h, ULP=2^-12) when rmax in [1.0, 500.0] (inv_s/4096 strictly normal >= 6.2e-5).
-    //   - 0x6600 (1536.0h, ULP=1.0)  when rmax in [2e-3, 1.0) or (500.0, 65504.0] (inv_s strictly normal).
-    //   - Outside [2e-3, 65504.0] or non-finite: fall through cleanly to FP32 0x4B400000 magic-bias RNE.
-    const bool use_f16_bias = (qmode == 2) && valid_rmax && (rmax >= 2.0e-3f) && (rmax <= 65504.0f);
-    if (use_f16_bias) {
-        const bool use_3600 = (rmax >= 1.0f) && (rmax <= 500.0f);
-        const half bias_h = as_half((ushort)(use_3600 ? V4_BIAS_3600 : V4_BIAS_6600));
-        const half inv_h  = (half)(use_3600 ? (inv_s * (1.0f / 4096.0f)) : inv_s);
-        if (sg == 0 && lane == 0) {
-            Sx[m] = use_3600 ? (1.0f / ((float)inv_h * 4096.0f)) : (1.0f / (float)inv_h);
-        }
-        if (use_slm) {
-            for (int blk = sg; blk < n128; blk += 8) {
-                const int k0 = blk * 128;
-                uchar8 ob;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float val = slm_row[k0 + j * 16 + lane];
-                    const ushort b = as_ushort(fma((half)val, inv_h, bias_h));
-                    ob[j] = (uchar)(b & 0xFFu);
-                }
-                xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
-            }
-        } else {
-            for (int blk = sg; blk < n128; blk += 8) {
-                const int k0 = blk * 128;
-                const ushort8 xr = xf_sg_load_us8(xp + k0, lane);
-                const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
-                float v[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    v[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
-                }
-                if (use_h128 != 0) {
-                    xf_fwht128_sg16(v, lane);
-                } else {
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
-                }
-                uchar8 ob;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const ushort b = as_ushort(fma((half)v[j], inv_h, bias_h));
-                    ob[j] = (uchar)(b & 0xFFu);
-                }
-                xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
-            }
-        }
-        return;
-    }
-
-    if (sg == 0 && lane == 0) Sx[m] = scale;
-
-    if (use_slm) {
-        for (int blk = sg; blk < n128; blk += 8) {
-            const int k0 = blk * 128;
-            uchar8 ob;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float val = valid_rmax ? slm_row[k0 + j * 16 + lane] : 0.0f;
-                if (qmode != 1) {
-                    const uint b = as_uint(fma(val, inv_s, FP32_MAGIC_BIAS));
-                    ob[j] = (uchar)(b & 0xFFu);
-                } else {
-                    ob[j] = (uchar)convert_char_sat_rte(clamp(val * inv_s, -127.0f, 127.0f));
-                }
-            }
-            xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
-        }
-    } else {
-        for (int blk = sg; blk < n128; blk += 8) {
-            const int k0 = blk * 128;
-            const ushort8 xr = xf_sg_load_us8(xp + k0, lane);
-            const ushort8 sr = (use_suh != 0) ? xf_sg_load_us8(Suh_bf16 + k0, lane) : (ushort8)(0x3F80u);
-            float v[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                v[j] = xf_bf16_to_f32(xr[j]) * xf_suh_decode(sr[j], use_suh);
-            }
-            if (use_h128 != 0) {
-                xf_fwht128_sg16(v, lane);
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) v[j] = xf_fwht16_lane(v[j], lane) * INV_SQRT16_F32;
-            }
-            uchar8 ob;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float vj = valid_rmax ? v[j] : 0.0f;
-                if (qmode != 1) {
-                    const uint b = as_uint(fma(vj, inv_s, FP32_MAGIC_BIAS));
-                    ob[j] = (uchar)(b & 0xFFu);
-                } else {
-                    ob[j] = (uchar)convert_char_sat_rte(clamp(vj * inv_s, -127.0f, 127.0f));
-                }
-            }
-            xf_sg_store_uc8((__global uchar *)(op + k0), ob, lane);
-        }
-    }
 }
 
 // Register-buffered core for qmode == 0 (0x4B400000 zero-clamp FMA, 100% bit-exact):
@@ -733,38 +511,6 @@ __kernel void xefitq_v4_prefill_had16_actq_s8(
 ) {
     __local float slm_red[8];
     xf_actq_row_reg_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, M, K, use_suh, 0);
-}
-
-// (A2) Reference: convert_char_sat_rte(clamp(...))
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
-__kernel void xefitq_v4_prefill_had16_actq_s8_sat(
-    __global const ushort *__restrict X_bf16,
-    __global const ushort *__restrict Suh_bf16,
-    __global char         *__restrict Out_s8,
-    __global float        *__restrict Sx,
-    const int M,
-    const int K,
-    const int use_suh
-) {
-    __local float slm_red[8];
-    __local float slm_row[8192];
-    xf_actq_row_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, slm_row, M, K, use_suh, 0, 1);
-}
-
-// (A3) FP16 0x3600 / 0x6600 magic-bias FMA fast path with FP32 out-of-range fallback
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
-__kernel void xefitq_v4_prefill_had16_actq_s8_f16bias(
-    __global const ushort *__restrict X_bf16,
-    __global const ushort *__restrict Suh_bf16,
-    __global char         *__restrict Out_s8,
-    __global float        *__restrict Sx,
-    const int M,
-    const int K,
-    const int use_suh
-) {
-    __local float slm_red[8];
-    __local float slm_row[8192];
-    xf_actq_row_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, slm_row, M, K, use_suh, 0, 2);
 }
 
 // (A4) Full XeFITQ v4.0/v4.1 H_128 fused activation quantizer (0x4B400000 zero-clamp FMA, 32 B SLM)
@@ -2707,10 +2453,6 @@ XF_DEFINE_STRIP_EVEN_CONST(xefitq_v4_strip_s8_zeroslm_k5p125, 82u, 5u, 0x8080u)
 #undef XF_STRIP_UNPACK_EVEN_C
 #undef XF_EXTR16_C
 #undef XF_SEL_W
-
-inline uint xf_load_u32_be16_wrap(__global const uint *__restrict tu, const uint n32, const uint idx) {
-    return xf_load_be16(tu[xf_wrap_idx_once(idx, n32)]);
-}
 
 inline uint xf_load_u16_pair_wrap(__global const ushort *__restrict tw, const uint n16, const uint idx) {
     const uint i0 = xf_wrap_idx_once(idx, n16);

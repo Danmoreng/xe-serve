@@ -2830,9 +2830,6 @@ inline void q4mf_slm_unpack_v_4b_lut256(const local uint* row, const local uint*
     *out0 = q4mf_bf16pairs_to_f8(dlut[v0 & 0xFFu], dlut[(v0 >> 8) & 0xFFu], dlut[(v0 >> 16) & 0xFFu], dlut[(v0 >> 24) & 0xFFu]);
     *out1 = q4mf_bf16pairs_to_f8(dlut[v1 & 0xFFu], dlut[(v1 >> 8) & 0xFFu], dlut[(v1 >> 16) & 0xFFu], dlut[(v1 >> 24) & 0xFFu]);
 }
-inline uint4 q4mf_dec8_4b_lut256_u4(uint v, const local uint* dlut) {
-    return (uint4)(dlut[v & 0xFFu], dlut[(v >> 8) & 0xFFu], dlut[(v >> 16) & 0xFFu], dlut[(v >> 24) & 0xFFu]);
-}
 
 // 1-pass GQA-12 sparse QSA stage 1, 1 Q head/SG (12 SGs = 192 thr), 1 KiB lut256 -> 7,616 B SLM (vs 22,976 B).
 // Eliminates the 16 KiB per-WG LUT fill on short decode/verify splits; 0-ULP bit-identical to g12.
