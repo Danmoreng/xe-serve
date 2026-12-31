@@ -9924,6 +9924,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             t.main_slots = plan.main_slots;
             t.stripe_cap = plan.stripe_cap;
             t.exclusive = x3_pool;
+            t.dec_promote_override = dec_promote;
             t.small_head[0] = head1;
             t.small_head[1] = head2;
             const size_t hslot_b = t.host_slot_bytes;
@@ -9997,7 +9998,6 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
                 int dfd = ::open(st.file_path(fi).c_str(), O_RDONLY | O_DIRECT);
                 t.shard_direct_fds[fi] = dfd; // -1 on tmpfs/FUSE -> falls back cleanly to buffered + DONTNEED
             }
-            t.dec_promote_override = dec_promote;
             t.io_pool = std::make_unique<ExpertTierPool::NvmeReadPool>(io_threads, pw1, pw1s, pw2, pw2s);
             if (!env_flag_on("XE_NC_NO_URING")) {
                 t.uring_reader = std::make_unique<NemoChonkIoUringReader>(pw1, pw1s, pw2, pw2s, 256);

@@ -5879,9 +5879,9 @@ inline __attribute__((always_inline)) void exl3_nc_small(
     const int e = grp[u];
     const uint mask = (uint)grp[gs + u];
     const uint slots = (uint)grp[2 * gs + u];
-    if (e < 0 || !mask || mask > (mixed ? 65535u : 15u)) return;
-    const uint hi = mixed ? (uint)grp[3 * gs + u] : 0u;
     const int rows = popcount(mask);
+    if (e < 0 || !mask || mask > (mixed ? 65535u : 15u) || (mixed && rows > 4)) return;
+    const uint hi = mixed ? (uint)grp[3 * gs + u] : 0u;
     int4 pairs;
     uint rem = mask;
     #pragma unroll
