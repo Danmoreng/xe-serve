@@ -10277,7 +10277,7 @@ std::string MuseGlimmerModel::describe() const {
                   opt_.tp_rank, opt_.tp_size,
                   impl_->weight_vram_bytes / 1073741824.0,
                   kv_gib,
-                  impl_->df.loaded ? "dflash2=on" : "dflash2=off");
+                  impl_->df.loaded ? "dflash=on" : "dflash=off");
     return buf;
 }
 

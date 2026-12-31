@@ -21,7 +21,7 @@ Muse Glimmer 1.5 is a **52-layer dense hybrid-attention model** (`13` global NoP
 | `SharkQuant/Muse-Glimmer-1.5-30B-EXL3-5.0bpw` | `EXL3` (`mul1`, `5.0 bpw` + `6 bpw` padded `lm_head`) | `20.89 GiB` LLM (+ `1.55 GiB` EXL3 assistant) | Higher-bpw EXL3 (EXL3 `mul1` vision runs from host RAM, `3.57 GiB`; `--no-vision` skips it; exact FP16 L2-Strip prefill default, 128-aligned `--tp 2`) |
 | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` | `NVFP4` | `~16 GiB` | 100% resident on `1× 24–32 GB` or `2×+` GPUs |
 | `meta-models/Muse-Glimmer-1.5-30B` | `BF16` | `~56 GiB` LLM | Fits `2× 32 GB` (`--tp 2`) or `4×/8×` (`--pp auto`) |
-| `SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw` / `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` | `DFlash-2` drafter (`EXL3` `mul1` or `fractional_q4`) | `1.55 GiB` EXL3 / `1.44 GiB` INT4 | Paired via `--dflash <assistant-dir> --dflash-k 11` (`1×`) or `--dflash-k 15` (`--tp 2`, `ndiff = 0`). Must be a `1.5` assistant with `dflash_config` |
+| `SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw` / `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` | `DFlash-2` drafter (`EXL3` `mul1` or `fractional_q4`) | `1.55 GiB` EXL3 / `1.44 GiB` INT4 | Paired via `--dflash <assistant-dir> --dflash-k 11` (`1×`) or `--dflash-k 15` (`--tp 2`, `ndiff = 0`). Use `--dflash`, not `--dflash2`. Must be a `1.5` assistant with `dflash_config` |
 
 ---
 

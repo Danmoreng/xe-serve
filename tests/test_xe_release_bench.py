@@ -44,8 +44,8 @@ def test_parse_cli_metrics() -> None:
 
     muse_log = """
 [L0] Device 0: Intel(R) Graphics [0xe223] (pci=0xe223, ip=20.2.0, arch=bmg_g31, VRAM=30.30 GiB)
-[MuseGlimmer] gpu0[Intel(R) Graphics] layers=0..52 fmt=fractional_q4 kv=q4_global tp=0/2 weights=8.42GiB kv=1.96GiB dflash2=on
-[MuseGlimmer] gpu1[Intel(R) Graphics] layers=0..52 fmt=fractional_q4 kv=q4_global tp=1/2 weights=6.85GiB kv=1.96GiB dflash2=on
+[MuseGlimmer] gpu0[Intel(R) Graphics] layers=0..52 fmt=fractional_q4 kv=q4_global tp=0/2 weights=8.42GiB kv=1.96GiB dflash=on
+[MuseGlimmer] gpu1[Intel(R) Graphics] layers=0..52 fmt=fractional_q4 kv=q4_global tp=1/2 weights=6.85GiB kv=1.96GiB dflash=on
 [prefill] 4096 tokens (0 cached) in 1086.01 ms (3771.6 tok/s)
 
 [decode] 255 tokens (63 steps) in 2342.89 ms -> 108.84 tok/s
