@@ -135,7 +135,7 @@ static void test_geometry_and_budget() {
     CHECK(throws([&] { q4_kv_geometry(qwen4_35b_is_linear(), 2, 128, 256, 4, false); }));  // head_dim / idx swapped
     CHECK(throws([&] { q4_kv_geometry(qwen4_35b_is_linear(), 2, 256, 128, 0, false); }));
 
-    // Only the K=int8 / V=manifold_4b mixed pair has kernels.
+    // Supported mixed pairs: K=int8 / V=manifold_4b (k8v4) and K=manifold_4b / V=manifold_s4d2b (manifold_4b_s4d2b).
     const Q4KvQuant all_q[] = {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b,
                                Q4KvQuant::ManifoldS4d2b, Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b};
     int supported_mixed = 0;
@@ -143,12 +143,13 @@ static void test_geometry_and_budget() {
         for (Q4KvQuant vq : all_q) {
             const Q4KvLayout l{kq, vq};
             if (l.asymmetric() && q4_kv_layout_supported(l)) ++supported_mixed;
-            CHECK(q4_kv_layout_supported(l) == (kq == vq || l == kQ4KvLayoutKInt8VM4b));
+            CHECK(q4_kv_layout_supported(l) == (kq == vq || l == kQ4KvLayoutKInt8VM4b || l == kQ4KvLayoutKM4bVS4d2b));
             CHECK(throws([&] { q4_kv_slot_bytes(g, l, 4096); }) == !q4_kv_layout_supported(l));
         }
     }
-    CHECK(supported_mixed == 1);
+    CHECK(supported_mixed == 2);
     CHECK(q4_kv_layout_name(kQ4KvLayoutKInt8VM4b) == "k_int8_v_manifold_4b");
+    CHECK(q4_kv_layout_name(kQ4KvLayoutKM4bVS4d2b) == "k_manifold_4b_v_manifold_s4d2b");
     CHECK(q4_kv_layout_name(Q4KvLayout::symmetric(Q4KvQuant::Int8)) == "int8");
 
     // Gate KV-1 regression: symmetric layouts give the pre-split formula's bytes, to the byte.
@@ -753,12 +754,17 @@ static void test_quest_admissible() {
 }
 
 static void test_engine_wiring_contract() {
-    // --kv-quant parsing: k8v4 (alias asym) is the one mixed layout, every symmetric name round-trips.
+    // --kv-quant parsing: k8v4 (alias asym) and manifold_4b_s4d2b are supported mixed layouts; every symmetric name round-trips.
     CHECK(q4_kv_layout_from_cli("k8v4") == kQ4KvLayoutKInt8VM4b);
     CHECK(q4_kv_layout_from_cli("asym") == kQ4KvLayoutKInt8VM4b);
     CHECK(q4_kv_layout_name(q4_kv_layout_from_cli("k8v4")) == "k_int8_v_manifold_4b");
-    for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b, Q4KvQuant::Manifold3b,
-                        Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b}) {
+    CHECK(q4_kv_layout_from_cli("manifold_4b_s4d2b") == kQ4KvLayoutKM4bVS4d2b);
+    CHECK(q4_kv_layout_from_cli("k_manifold_4b_v_manifold_s4d2b") == kQ4KvLayoutKM4bVS4d2b);
+    CHECK(q4_kv_layout_is_manifold(kQ4KvLayoutKM4bVS4d2b));
+    CHECK(!q4_kv_layout_is_manifold(kQ4KvLayoutKInt8VM4b));
+    CHECK(std::string(q4_kv_manifold_layout_suffix(kQ4KvLayoutKM4bVS4d2b)) == "4_s4d2");
+    for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b,
+                        Q4KvQuant::ManifoldS4d2b, Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b}) {
         const Q4KvLayout l = q4_kv_layout_from_cli(q4_kv_quant_name(q));
         CHECK(l == Q4KvLayout::symmetric(q));
         CHECK(!l.asymmetric());
@@ -767,9 +773,12 @@ static void test_engine_wiring_contract() {
         CHECK(throws([&] { q4_kv_layout_from_cli(bad); }));
     }
 
-    // Serving options: a symmetric layout is never restricted here; k8v4 supports TP/PP sharding but refuses each unwired option on its own.
+    // Serving options: symmetric layouts are never restricted here; manifold_4b_s4d2b has full ManifoldKV kernel
+    // coverage (mRoPE + multi-slot) and only requires Qwen4 MoE; k8v4 refuses multi-slot and vision.
     const Q4KvServeOptions ok{};
     CHECK(!throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKInt8VM4b, ok); }));
+    CHECK(!throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKM4bVS4d2b, {true, 2, 2, 8, true}); }));
+    CHECK(throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKM4bVS4d2b, {false, 1, 1, 1, false}); }));
     for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold4b}) {
         CHECK(!throws([&] { q4_kv_layout_check_serve(Q4KvLayout::symmetric(q), {false, 2, 2, 8, true}); }));
     }

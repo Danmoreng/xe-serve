@@ -5,8 +5,8 @@
 // Qwen4 QSA KV cache layout, CPU side. No Level-Zero dependency.
 //
 //   1. Per-row storage formats (Q4KvQuant, q4_kv_row) and the per-side layout Q4KvLayout: K and V may use different
-//      formats. The one mixed pair with kernels is K = INT8 / V = Manifold4b (qwen4_*_ki8_vmf4 in
-//      kernels/qwen4_kv_manifold.cl); every other mixed pair is refused.
+//      formats. Supported mixed pairs: K = INT8 / V = Manifold4b (qwen4_*_ki8_vmf4) and K = Manifold4b /
+//      V = ManifoldS4d2b (qwen4_*_m4_s4d2 in kernels/qwen4_kv_manifold.cl); every other mixed pair is refused.
 //   2. The exact VRAM byte model of one serving slot. Only full-attention (QSA) layers own a KV cache, so the model
 //      takes the layer-type list and counts them; a caller cannot pass "all decoder layers" by mistake.
 //   3. Q4RankSnapshotV2: a versioned, checksummed header that names both KV formats and the geometry a snapshot was
@@ -139,9 +139,21 @@ struct Q4KvLayout {
 
 // 1M-context single-card layout: 260 B K row (256 INT8 + FP32 scale) + 132 B V row (128 B codes + FP32 scale).
 inline constexpr Q4KvLayout kQ4KvLayoutKInt8VM4b{Q4KvQuant::Int8, Q4KvQuant::Manifold4b};
+// ManifoldKV v4/v5 headline asymmetric layout: K = Manifold4b (132 B) + V = S4D-2b++ (68 B) = 200 B/tok/head (~5.12x vs BF16).
+inline constexpr Q4KvLayout kQ4KvLayoutKM4bVS4d2b{Q4KvQuant::Manifold4b, Q4KvQuant::ManifoldS4d2b};
+
+constexpr bool q4_kv_layout_is_manifold(Q4KvLayout layout) {
+    return q4_kv_is_manifold(layout.k_quant) && q4_kv_is_manifold(layout.v_quant);
+}
+
+constexpr const char* q4_kv_manifold_layout_suffix(Q4KvLayout layout) {
+    if (!layout.asymmetric()) return q4_kv_manifold_suffix(layout.k_quant);
+    if (layout == kQ4KvLayoutKM4bVS4d2b) return "4_s4d2";
+    return "";
+}
 
 constexpr bool q4_kv_layout_supported(Q4KvLayout layout) {
-    return !layout.asymmetric() || layout == kQ4KvLayoutKInt8VM4b;
+    return !layout.asymmetric() || layout == kQ4KvLayoutKInt8VM4b || layout == kQ4KvLayoutKM4bVS4d2b;
 }
 
 inline std::string q4_kv_layout_name(Q4KvLayout layout) {
@@ -152,23 +164,26 @@ inline std::string q4_kv_layout_name(Q4KvLayout layout) {
 inline void q4_kv_layout_check(Q4KvLayout layout) {
     if (!q4_kv_layout_supported(layout)) {
         throw std::runtime_error("Fail-closed: KV layout " + q4_kv_layout_name(layout) +
-                                 " has no kernels (supported mixed pair: K=int8 / V=manifold_4b)");
+                                 " has no kernels (supported mixed pairs: K=int8 / V=manifold_4b, "
+                                 "K=manifold_4b / V=manifold_s4d2b)");
     }
 }
 
 // Every supported layout has the same scale row on both sides, so one K/V scale size serves both (the engine relies
 // on it: Qwen4Engine::kv_scale_row()).
 static_assert(q4_kv_row(kQ4KvLayoutKInt8VM4b.k_quant, 256).scale == q4_kv_row(kQ4KvLayoutKInt8VM4b.v_quant, 256).scale);
+static_assert(q4_kv_row(kQ4KvLayoutKM4bVS4d2b.k_quant, 256).scale == q4_kv_row(kQ4KvLayoutKM4bVS4d2b.v_quant, 256).scale);
 
-// --kv-quant value. "k8v4" (alias "asym") is the K = INT8 / V = Manifold4b layout; the rest are symmetric.
+// --kv-quant value. "k8v4" (alias "asym") is K=INT8 / V=Manifold4b; "manifold_4b_s4d2b" is K=Manifold4b / V=S4D-2b++.
 inline Q4KvLayout q4_kv_layout_from_cli(const std::string& s) {
     if (s == "k8v4" || s == "asym") return kQ4KvLayoutKInt8VM4b;
+    if (s == "manifold_4b_s4d2b" || s == "k_manifold_4b_v_manifold_s4d2b") return kQ4KvLayoutKM4bVS4d2b;
     for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b,
                         Q4KvQuant::ManifoldS4d2b, Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b}) {
         if (s == q4_kv_quant_name(q)) return Q4KvLayout::symmetric(q);
     }
-    throw std::runtime_error("--kv-quant must be bf16, int8, int4, manifold_2b, manifold_s4d2b, manifold_3b, manifold_4b, manifold_5b "
-                             "or k8v4 (got " + s + ")");
+    throw std::runtime_error("--kv-quant must be bf16, int8, int4, manifold_2b, manifold_s4d2b, manifold_3b, "
+                             "manifold_4b, manifold_4b_s4d2b, manifold_5b or k8v4 (got " + s + ")");
 }
 
 // Serving options an asymmetric layout cannot run with yet. The K = INT8 / V = Manifold4b kernels cover plain-RoPE
@@ -200,6 +215,13 @@ inline constexpr bool q4_k8v4_use_xmx_prefill(bool xmx_enabled, int M, int step_
 inline void q4_kv_layout_check_serve(Q4KvLayout layout, const Q4KvServeOptions& o) {
     q4_kv_layout_check(layout);
     if (!layout.asymmetric()) return;
+    if (layout == kQ4KvLayoutKM4bVS4d2b) {
+        if (!o.qwen4_moe) {
+            throw std::runtime_error("Fail-closed: --kv-quant manifold_4b_s4d2b (" + q4_kv_layout_name(layout) +
+                                     ") is supported on Qwen4 MoE models only");
+        }
+        return;
+    }
     const std::string name = "Fail-closed: --kv-quant k8v4 (" + q4_kv_layout_name(layout) + ") ";
     if (!o.qwen4_moe) throw std::runtime_error(name + "is supported on Qwen4 MoE models only");
     if (o.max_concurrent != 1) {
@@ -576,5 +598,121 @@ constexpr bool q4_should_auto_int8_kv(bool kv_quant_explicit,
            is_qwen4_moe &&
            (is_integrated_gpu || (moe_cache_enabled && max_seq >= 32768));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. ManifoldKV v4/v5 contracts: NoPE / high-gain Erasure-Zeroing guard, online Value-Coherence c_b*,
+//    and APC-safe Causal Anchor-Page (P=16, M=4) geometry.
+// ---------------------------------------------------------------------------------------------------------------
+
+struct Q4NoPEHighGainPolicy {
+    bool is_nope = false;
+    bool is_high_gain = false;
+    double gain_index = 1.0;
+    bool skip_fast_band_phase_alu = false;
+    bool enforce_erasure_zeroing = false;
+    int min_key_bits = 2;
+};
+
+// ManifoldKV v5 NoPE / High-Gain sensitivity detector:
+//   gain_index = qk_scale_factor^2 * (gqa_ratio / 8.0) * (128.0 / head_dim).
+// On NoPE layers (rope_theta == 0) or high-gain layers (gain_index > 4.0), enforces exact
+// erasure-zeroing scale guards and locks Keys to >= 4 bits (e.g. manifold_4b_s4d2b / manifold_4b).
+inline Q4NoPEHighGainPolicy q4_detect_nope_high_gain_sensitivity(
+    double rope_theta,
+    double qk_scale_factor = 1.0,
+    double gqa_ratio = 8.0,
+    int head_dim = 256,
+    double high_gain_threshold = 4.0) {
+    const double hd = std::max(1.0, static_cast<double>(head_dim));
+    const double gqa = std::max(1.0, gqa_ratio);
+    const double gamma = std::isfinite(qk_scale_factor) ? qk_scale_factor : 1.0;
+    const bool is_nope = (rope_theta == 0.0);
+    const double gain_index = (gamma * gamma) * (gqa / 8.0) * (128.0 / hd);
+    const bool is_high_gain = gain_index > high_gain_threshold;
+    const bool protect = is_nope || is_high_gain;
+    return Q4NoPEHighGainPolicy{
+        is_nope,
+        is_high_gain,
+        gain_index,
+        is_nope,
+        protect,
+        protect ? 4 : 2,
+    };
+}
+
+// ManifoldKV v4/v5 online per-block Value-coherence scale c_b* (Prop. 1(3), 0 extra wire bytes):
+//   c_b* = clip(1 / (1 - delta_b + delta_b * (rho_eta / max(rho_V, 1))), 1.0, 1 / (1 - delta_b)).
+// Identical tokens (rho_eta == rho_V), empty/zero blocks, or non-finite inputs cleanly return 1.0.
+inline float q4_compute_online_value_coherence_scale(
+    const float* y_v,
+    const float* y_hat_ols,
+    size_t n_tok,
+    size_t head_dim) {
+    if (!y_v || !y_hat_ols || n_tok == 0 || head_dim == 0) return 1.0f;
+    std::vector<double> sum_y(head_dim, 0.0);
+    std::vector<double> sum_h(head_dim, 0.0);
+    double sig_e = 0.0;
+    double err_e = 0.0;
+    double hh_e = 0.0;
+    double hy_e = 0.0;
+    for (size_t t = 0; t < n_tok; ++t) {
+        for (size_t d = 0; d < head_dim; ++d) {
+            const float yf = y_v[t * head_dim + d];
+            const float hf = y_hat_ols[t * head_dim + d];
+            const double y = std::isfinite(yf) ? static_cast<double>(yf) : 0.0;
+            const double h = std::isfinite(hf) ? static_cast<double>(hf) : 0.0;
+            sig_e += y * y;
+            hh_e += h * h;
+            hy_e += h * y;
+            const double diff = y - h;
+            err_e += diff * diff;
+            sum_y[d] += y;
+            sum_h[d] += h;
+        }
+    }
+    if (!(sig_e > 1e-12)) return 1.0f;
+    const double delta_b = std::clamp(err_e / sig_e, 0.0, 0.99);
+    if (!(delta_b > 1e-9)) return 1.0f;
+    const double omd = 1.0 - delta_b;
+    const double eta_e = std::max(0.0, hh_e - 2.0 * omd * hy_e + omd * omd * sig_e);
+    double sum_y_sq = 0.0;
+    double sum_eta_sq = 0.0;
+    for (size_t d = 0; d < head_dim; ++d) {
+        sum_y_sq += sum_y[d] * sum_y[d];
+        const double se = sum_h[d] - omd * sum_y[d];
+        sum_eta_sq += se * se;
+    }
+    const double rho_v = sum_y_sq / sig_e;
+    const double rho_eta = (eta_e > 1e-12) ? (sum_eta_sq / eta_e) : rho_v;
+    const double denom = omd + delta_b * (rho_eta / std::max(rho_v, 1.0));
+    const double max_gain = 1.0 / std::max(omd, 1e-2);
+    const double c_star = std::clamp(1.0 / std::max(denom, 1e-6), 1.0, max_gain);
+    return std::isfinite(c_star) ? static_cast<float>(c_star) : 1.0f;
+}
+
+// APC-safe Causal Anchor-Page (P=16, M=4) geometry:
+// Anchor pages (page_idx % M == 0) own a rotated FP16 DC mean (4 * head_dim bytes per anchor per head);
+// follower pages causally inherit their ancestor anchor DC mean, giving 100% prefix invariance at P-token
+// granularity and exact alignment with Q4CowBuf::kBlockTokens (1024 = 16 macro-blocks of 64 tokens).
+struct Q4CausalAnchorConfig {
+    int head_dim = 256;
+    int page_size = 16;
+    int macro_period = 4;
+
+    constexpr int macro_tokens() const { return page_size * macro_period; }
+    constexpr int anchor_page_index(int logical_page_idx) const {
+        return (logical_page_idx / macro_period) * macro_period;
+    }
+    constexpr bool is_anchor_page(int logical_page_idx) const {
+        return logical_page_idx >= 0 && (logical_page_idx % macro_period) == 0;
+    }
+    constexpr size_t dc_slab_bytes_per_head() const { return static_cast<size_t>(head_dim) * 4u; }
+    constexpr double dc_amortized_bytes_per_head_per_tok() const {
+        return static_cast<double>(dc_slab_bytes_per_head()) / static_cast<double>(macro_tokens());
+    }
+    constexpr bool aligns_with_cow_block(int cow_block_tokens) const {
+        return macro_tokens() > 0 && cow_block_tokens > 0 && (cow_block_tokens % macro_tokens()) == 0;
+    }
+};
 
 } // namespace xe2
