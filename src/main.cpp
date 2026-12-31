@@ -26,6 +26,7 @@
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
 #include "proto_common.hpp"
+#include "api_key.hpp"
 #include "secret_args.hpp"
 #include "update_check.hpp"
 #include "updater.hpp"
@@ -13126,26 +13127,11 @@ static int run_main(int argc, char** original_argv) {
                          "[host] warning: only %.2f GiB memory available; the pinned-memory budget keeps a %.0f MiB (%.2f GiB) floor "
                          "(override with XE_HOST_PIN_HEADROOM_MB=<MiB>)\n",
                          mem_now / 1073741824.0, pin_hr / 1048576.0, pin_hr / 1073741824.0);
-        const char* api_key_env = std::getenv("XE_API_KEY");
-        const char* legacy_env = std::getenv("XE_SERVE_API_KEY");
-        const char* env_src = nullptr;
-        const char* env_val = nullptr;
-        if (api_key_env != nullptr) { env_src = "XE_API_KEY"; env_val = api_key_env; }
-        else if (legacy_env != nullptr) { env_src = "XE_SERVE_API_KEY"; env_val = legacy_env; }
-        const bool api_key_set = api_key_flag || env_val != nullptr;
-        if (!api_key_flag && env_val != nullptr) api_key = env_val;
-        if (api_key_set) {
-            const char* src = api_key_flag ? "--api-key" : env_src;
-            if (api_key.empty()) {
-                std::fprintf(stderr, "Error: %s is set but empty (refusing to serve without authentication; unset it to disable)\n", src);
-                return 1;
-            }
-            for (unsigned char c : api_key) {
-                if (c <= 0x20 || c == 0x7f) {
-                    std::fprintf(stderr, "Error: %s must not contain whitespace or control characters\n", src);
-                    return 1;
-                }
-            }
+        try {
+            xe2::resolve_api_key(api_key, api_key_flag, xe2::ApiKeyRole::Inference);
+        } catch (const std::runtime_error& e) {
+            std::fprintf(stderr, "Error: %s\n", e.what());
+            return 1;
         }
     }
     if (max_seq <= 0) throw std::runtime_error("--max-seq must be > 0");

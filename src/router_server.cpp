@@ -6,6 +6,7 @@
 #include "router_realtime.hpp"
 #endif
 
+#include "api_key.hpp"
 #include "platform_compat.hpp"
 #include "platform_process.hpp"
 #include "version.hpp"
@@ -975,7 +976,10 @@ public:
             build_worker_argv(cfg.xe_serve_exe, canonical, port, cfg.kernels_dir, token, cfg.cors_origin);
 
         int pipe_fd = -1;
-        const pid_t pid = xe_spawn_captured_env(cfg.xe_serve_exe, argv, canonical.env, pipe_fd, error);
+        // Each worker gets its own internal token. Neither inherited nor
+        // profile-supplied router credentials belong in the child.
+        const pid_t pid = xe_spawn_captured_env(cfg.xe_serve_exe, argv, canonical.env, pipe_fd, error,
+                                               {kApiKeyEnv, kLegacyApiKeyEnv, kRouterControlKeyEnv});
         if (pid <= 0) {
             return false;
         }
@@ -1114,9 +1118,9 @@ std::string router_usage() {
         "  --profiles <file.json>       Path to profiles catalog JSON (required)\n"
         "  --host <addr>                Listen address (default: 127.0.0.1)\n"
         "  --port <N>                   Listen port (default: 8000)\n"
-        "  --api-key <key>              Bearer / x-api-key required for inference routes\n"
+        "  --api-key <key>              Inference key (overrides XE_API_KEY, then XE_SERVE_API_KEY)\n"
         "  --allow-control              Enable loopback-only /v1/router/* control routes\n"
-        "  --control-api-key <key>      Separate bearer key for /v1/router/* control routes\n"
+        "  --control-api-key <key>      Controller key (overrides XE_ROUTER_CONTROL_API_KEY)\n"
         "  --default-model <id>         Override catalog default_model\n"
         "  --max-queue <N>              Override max queued waiting requests (1..4096)\n"
         "  --load-timeout-s <N>         Override worker load timeout seconds (1..3600)\n"
@@ -1128,6 +1132,7 @@ std::string router_usage() {
 
 int parse_router_args(int argc, char** argv, RouterServerConfig& out, std::string& error) {
     error.clear();
+    bool api_key_flag = false, control_api_key_flag = false;
     auto parse_int = [&](const std::string& s, int lo, int hi, const char* flag, int& dst) -> bool {
         if (s.empty()) { error = std::string("invalid integer for ") + flag; return false; }
         char* end = nullptr;
@@ -1172,8 +1177,13 @@ int parse_router_args(int argc, char** argv, RouterServerConfig& out, std::strin
         else if (a == "--profiles") { if (!need_val("--profiles", out.profiles_path)) return 2; }
         else if (a == "--host") { if (!need_val("--host", out.host)) return 2; }
         else if (a == "--port") { if (!need_val("--port", v) || !parse_int(v, 0, 65535, "--port", out.port)) return 2; }
-        else if (a == "--api-key") { if (!need_val("--api-key", out.api_key)) return 2; }
-        else if (a == "--control-api-key") { if (!need_val("--control-api-key", out.control_api_key)) return 2; }
+        else if (a == "--api-key") {
+            if (!need_val("--api-key", out.api_key)) return 2;
+            api_key_flag = true;
+        } else if (a == "--control-api-key") {
+            if (!need_val("--control-api-key", out.control_api_key)) return 2;
+            control_api_key_flag = true;
+        }
         else if (!has_inline && a == "--allow-control") { out.allow_control = true; }
         else if (a == "--default-model") { if (!need_val("--default-model", out.default_model_override)) return 2; }
         else if (a == "--max-queue") { if (!need_val("--max-queue", v) || !parse_int(v, 1, 4096, "--max-queue", out.max_queue_override)) return 2; }
@@ -1190,6 +1200,13 @@ int parse_router_args(int argc, char** argv, RouterServerConfig& out, std::strin
             error = "unknown router CLI flag: " + raw;
             return 2;
         }
+    }
+    try {
+        resolve_api_key(out.api_key, api_key_flag, ApiKeyRole::Inference);
+        resolve_api_key(out.control_api_key, control_api_key_flag, ApiKeyRole::RouterControl);
+    } catch (const std::runtime_error& e) {
+        error = e.what();
+        return 2;
     }
     if (out.profiles_path.empty()) {
         error = "missing required --profiles <file.json>";

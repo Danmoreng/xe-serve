@@ -51,6 +51,11 @@ int main(int argc, char** argv) {
     check(cmdline.find(std::string("--hf-token=") + std::string(inline_token.size(), '*') + sep) != std::string::npos,
           "inline --hf-token=value not masked");
     check(cmdline.find(inline_token) == std::string::npos, "raw --hf-token value visible in /proc/self/cmdline");
+    check(cmdline.find("router_split") == std::string::npos &&
+          cmdline.find("router_inline") == std::string::npos, "raw controller key visible in cmdline");
+    check(cmdline.find(std::string("--control-api-key") + sep + std::string(12, '*') + sep) != std::string::npos &&
+          cmdline.find(std::string("--control-api-key=") + std::string(13, '*') + sep) != std::string::npos,
+          "controller key not masked with original length");
     check(cmdline.find(std::string("--model") + sep + "/keep/me" + sep) != std::string::npos,
           "non-secret --model value was modified");
     check(cmdline.find(std::string("--port") + sep + "8000" + sep) != std::string::npos,
@@ -80,7 +85,8 @@ def main() -> int:
             return 1
         run = subprocess.run(
             [str(exe), "serve", "--api-key", "SUPERSECRET123", "--model", "/keep/me",
-             "--hf-token=hf_inline_token", "--port", "8000"],
+             "--hf-token=hf_inline_token", "--port", "8000",
+             "--control-api-key", "router_split", "--control-api-key=router_inline"],
             capture_output=True, text=True,
         )
         print(run.stdout, end="")

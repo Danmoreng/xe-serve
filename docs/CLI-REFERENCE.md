@@ -30,6 +30,12 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 
 `--config <file.json>` loads one JSON object before the command line. Keys map to long option names (`snake_case` becomes kebab-case); unknown keys, wrong types and duplicates fail closed; explicit flags win. Typed options live in `src/cli_config.hpp`.
 
+For `serve`, `router` and `serve --profiles`, inference uses `--api-key`,
+then `XE_API_KEY`, then `XE_SERVE_API_KEY`. For the router controller,
+`--control-api-key` overrides `XE_ROUTER_CONTROL_API_KEY`, which defaults
+to the resolved inference key when unset. Management still requires
+`--allow-control` and a loopback client. See [Router credentials](ROUTER.md#router-credentials).
+
 ## Hardware and setup diagnostics
 
 `xe-serve doctor` is a zero-dependency host audit for the Linux pitfalls that most often break or slow Arc Battlemage serving. It checks the `xe`/`i915` DRM binding, `/dev/dri/renderD*` permissions and render/video groups, displays connected to the inference GPU (issue `#29`), PCIe link speed/width, Resizable BAR aperture, power-cap and thermal telemetry, Level-Zero device visibility, host RAM/swap, `vm.max_map_count`, `RLIMIT_MEMLOCK`, model-disk tier/free space/`O_DIRECT`, CPU ISA, physical cores and L3, host memory read bandwidth, NVMe link generation and drive fullness, and the required 105-file kernel pack (`114` total incl. optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, and `qwen4_tree`). It ends with the `--moe-cpu-cold` decision and the exact `xe-serve serve` command for your GPU x RAM x CPU. Every warning or failure carries a one-line remediation or verification command.

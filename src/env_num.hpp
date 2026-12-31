@@ -131,10 +131,13 @@ inline bool env_01(const char* name, bool dflt = false,
 }
 
 // Non-empty string env reader for enum/path parsers that perform their own strict validation.
-// Returns nullptr when unset or empty.
-inline const char* env_str(const char* name) {
+// Unset always returns nullptr. Empty values can be rejected for required secrets.
+inline const char* env_str(const char* name, EmptyIs empty = EmptyIs::Default) {
     const char* v = std::getenv(name);
-    return (v != nullptr && v[0] != '\0') ? v : nullptr;
+    if (!v || *v) return v;
+    if (empty == EmptyIs::Error)
+        throw std::runtime_error(std::string(name) + " is set but empty");
+    return nullptr;
 }
 
 // Optional path/string env reader. Unset or empty -> empty std::string.
