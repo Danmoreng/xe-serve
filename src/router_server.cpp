@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <sstream>
 
@@ -398,6 +399,43 @@ std::string build_cors_allow_headers(const std::unordered_map<std::string, std::
     return echoed.empty() ? std::string(kRouterCorsDefaultHeaders) : echoed;
 }
 
+// Strict RFC 9112 chunk-size / Content-Length tokens: digits only, no sign or trailing junk, no overflow.
+bool parse_hex_size(std::string_view raw, size_t& out) {
+    if (raw.empty() || raw.size() > 16) return false;
+    size_t v = 0;
+    for (const unsigned char c : raw) {
+        unsigned d = 0;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10u;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10u;
+        else return false;
+        if (v > (std::numeric_limits<size_t>::max() >> 4)) return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_chunk_size_line(std::string_view line, size_t& out) {
+    if (const size_t semi = line.find(';'); semi != std::string_view::npos) line = line.substr(0, semi);
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+    return parse_hex_size(line, out);
+}
+
+bool parse_decimal_size(std::string_view raw, size_t& out) {
+    if (raw.empty()) return false;
+    size_t v = 0;
+    for (const unsigned char c : raw) {
+        if (c < '0' || c > '9') return false;
+        const unsigned d = c - '0';
+        if (v > (std::numeric_limits<size_t>::max() - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    out = v;
+    return true;
+}
+
 bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
                        ParsedHttpRequest& req, int& err_status, std::string& err_msg) {
     req = ParsedHttpRequest{};
@@ -492,6 +530,10 @@ bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
                 }
             }
 #endif
+            if ((k == "content-length" || k == "transfer-encoding") && req.headers.contains(k)) {
+                err_msg = "duplicate " + k + " header";
+                return false;
+            }
             req.headers[k] = v;
         }
     }
@@ -506,7 +548,15 @@ bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
         return false;
     }
 #endif
-    if (te_it != req.headers.end() && lower_ascii(te_it->second).find("chunked") != std::string::npos) {
+    if (te_it != req.headers.end() && cl_it != req.headers.end()) {
+        err_msg = "conflicting Transfer-Encoding and Content-Length";
+        return false;
+    }
+    if (te_it != req.headers.end() && lower_ascii(trim_ascii(te_it->second)) != "chunked") {
+        err_msg = "unsupported Transfer-Encoding";
+        return false;
+    }
+    if (te_it != req.headers.end()) {
         // Decode chunked request body up to kMaxBodyBytes.
         std::string decoded;
         size_t off = 0;
@@ -525,22 +575,20 @@ bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
                 if (rem.size() > kMaxBodyBytes + 65536) { err_status = 413; err_msg = "body too large"; return false; }
             }
             const size_t crlf = rem.find("\r\n", off);
-            const std::string sz_str = trim_ascii(std::string_view(rem.data() + off, crlf - off));
             size_t chunk_sz = 0;
-            try {
-                chunk_sz = std::stoull(sz_str, nullptr, 16);
-            } catch (...) {
+            if (!parse_chunk_size_line(std::string_view(rem.data() + off, crlf - off), chunk_sz)) {
                 err_msg = "invalid chunk size";
                 return false;
             }
             off = crlf + 2;
             if (chunk_sz == 0) break;
-            if (decoded.size() + chunk_sz > kMaxBodyBytes) {
+            if (chunk_sz > kMaxBodyBytes || decoded.size() > kMaxBodyBytes - chunk_sz) {
                 err_status = 413;
                 err_msg = "request body too large";
                 return false;
             }
-            while (rem.size() - off < chunk_sz + 2) {
+            const size_t need_chunk = chunk_sz + 2; // chunk_sz <= kMaxBodyBytes, so no overflow
+            while (rem.size() - off < need_chunk) {
                 bool stopped = false;
                 if (!poll_readable_interruptible(fd, 30000, stop_flag, stopped)) {
                     if (stopped) err_status = 0;
@@ -552,15 +600,17 @@ bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
                 if (n <= 0) { err_msg = "truncated chunked body"; return false; }
                 rem.append(buf, static_cast<size_t>(n));
             }
+            if (rem[off + chunk_sz] != '\r' || rem[off + chunk_sz + 1] != '\n') {
+                err_msg = "malformed chunk terminator";
+                return false;
+            }
             decoded.append(rem.data() + off, chunk_sz);
-            off += chunk_sz + 2;
+            off += need_chunk;
         }
         req.body = std::move(decoded);
     } else if (cl_it != req.headers.end()) {
         size_t need = 0;
-        try {
-            need = std::stoull(cl_it->second);
-        } catch (...) {
+        if (!parse_decimal_size(cl_it->second, need)) {
             err_msg = "invalid Content-Length";
             return false;
         }
@@ -731,16 +781,15 @@ bool proxy_http_request(int client_fd,
             const size_t crlf = chunk_raw_buf.find("\r\n", off);
             if (crlf == std::string::npos) break;
             std::string sz_s = trim_ascii(std::string_view(chunk_raw_buf.data() + off, crlf - off));
-            if (const size_t semi = sz_s.find(';'); semi != std::string::npos) sz_s.resize(semi);
-            try {
-                chunk_rem = std::stoull(sz_s, nullptr, 16);
-            } catch (...) {
+            size_t parsed_sz = 0;
+            if (!parse_chunk_size_line(sz_s, parsed_sz)) {
                 capture_overflow = true;
                 if (capture_response_body) capture_response_body->clear();
                 capture_json = false;
                 capture_sse = false;
                 break;
             }
+            chunk_rem = parsed_sz;
             off = crlf + 2;
             if (chunk_rem == 0) {
                 chunk_done = true;
