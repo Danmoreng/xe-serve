@@ -273,12 +273,14 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
     L0Runtime* rt_ = nullptr;
     std::unique_ptr<L0Runtime> owned_rt_;
     NemoChonkConfig cfg_;
     NemoChonkOptions opt_;
     int bb_ = 0, be_ = 0;
+    // Impl drains queues and frees buffers through rt_. Destroy it before owned_rt_,
+    // including when init() throws during construction of a standalone model.
+    std::unique_ptr<Impl> impl_;
 };
 
 struct NemoChonkPipelineOptions {
