@@ -1795,10 +1795,11 @@ kernel void mg_gqa_splitkv_s1_bf16_d128(
             const global uint4* qptr = (const global uint4*)(Q + ((size_t)m * (size_t)H_q + (size_t)hq) * 128ULL);
             qv = mg_unpack_bf16_8(qptr[lane]) * attn_scale;
         }
+        const int ring_step16 = (ring_cap > 0) ? (16 % ring_cap) : 16;
+        int t_ld = sp_start + sg;
+        int sl = (ring_cap > 0) ? (t_ld % ring_cap) : t_ld;
         for (int t0 = sp_start; t0 < sp_end; t0 += 16) {
-            const int t_ld = t0 + sg;
             if (t_ld < sp_end) {
-                const int sl = (ring_cap > 0) ? (t_ld % ring_cap) : t_ld;
                 const size_t off = ((size_t)sl * (size_t)H_kv + (size_t)hkv) * 128ULL;
                 sm_k[sg][lane] = ((const global uint4*)(K_cache + off))[lane];
                 sm_v[sg][lane] = ((const global uint4*)(V_cache + off))[lane];
@@ -1830,6 +1831,9 @@ kernel void mg_gqa_splitkv_s1_bf16_d128(
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
+            t_ld += 16;
+            sl += ring_step16;
+            if (ring_cap > 0 && sl >= ring_cap) sl -= ring_cap;
         }
     }
 

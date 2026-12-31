@@ -7857,12 +7857,15 @@ kernel void attn_gqa_slm_bf16_d256(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
+    const int ring_step8 = use_ring ? (8 % ring_cap) : 8;
+    int pref_sl = s0 + sg;
+    if (use_ring && sg < 8) pref_sl %= ring_cap;
     uint4 kp0 = (uint4)(0u), kp1 = (uint4)(0u);
     uint4 vp0 = (uint4)(0u), vp1 = (uint4)(0u);
     if (n_tiles > 0 && sg < 8) {
         const int t_l = s0 + sg;
         if (t_l < s1) {
-            const int sl = use_ring ? (t_l % ring_cap) : t_l;
+            const int sl = pref_sl;
             const long off = ((long)sl * Hkv + hkv) * 256;
             global const uint4* kp = (global const uint4*)(k_cache + off);
             global const uint4* vp = (global const uint4*)(v_cache + off);
@@ -7883,8 +7886,10 @@ kernel void attn_gqa_slm_bf16_d256(
 
         if (ti + 1 < n_tiles && sg < 8) {
             const int t_l = s0 + (ti + 1) * 8 + sg;
+            pref_sl += ring_step8;
+            if (use_ring && pref_sl >= ring_cap) pref_sl -= ring_cap;
             if (t_l < s1) {
-                const int sl = use_ring ? (t_l % ring_cap) : t_l;
+                const int sl = pref_sl;
                 const long off = ((long)sl * Hkv + hkv) * 256;
                 global const uint4* kp = (global const uint4*)(k_cache + off);
                 global const uint4* vp = (global const uint4*)(v_cache + off);
@@ -8086,12 +8091,15 @@ kernel void attn_gqa_slm_bf16_d256_slots(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
+    const int ring_step8 = use_ring ? (8 % ring_cap) : 8;
+    int pref_sl = s0 + sg;
+    if (use_ring && sg < 8) pref_sl %= ring_cap;
     uint4 kp0 = (uint4)(0u), kp1 = (uint4)(0u);
     uint4 vp0 = (uint4)(0u), vp1 = (uint4)(0u);
     if (n_tiles > 0 && sg < 8) {
         const int t_l = s0 + sg;
         if (t_l < s1) {
-            const int sl = use_ring ? (t_l % ring_cap) : t_l;
+            const int sl = pref_sl;
             const long off = ((long)sl * Hkv + hkv) * 256;
             global const uint4* kp = (global const uint4*)(k_cache + off);
             global const uint4* vp = (global const uint4*)(v_cache + off);
@@ -8112,8 +8120,10 @@ kernel void attn_gqa_slm_bf16_d256_slots(
 
         if (ti + 1 < n_tiles && sg < 8) {
             const int t_l = s0 + (ti + 1) * 8 + sg;
+            pref_sl += ring_step8;
+            if (use_ring && pref_sl >= ring_cap) pref_sl -= ring_cap;
             if (t_l < s1) {
-                const int sl = use_ring ? (t_l % ring_cap) : t_l;
+                const int sl = pref_sl;
                 const long off = ((long)sl * Hkv + hkv) * 256;
                 global const uint4* kp = (global const uint4*)(k_cache + off);
                 global const uint4* vp = (global const uint4*)(v_cache + off);
@@ -9059,6 +9069,13 @@ kernel void attn_gqa_slm_i8_d256(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
+    const int ring_step8 = use_ring ? (8 % ring_cap) : 8;
+    int pref_sl = s0 + sg;
+    int scale_sl = s0 + (lane & 7);
+    if (use_ring) {
+        if (sg < 8) pref_sl %= ring_cap;
+        if (sg < G) scale_sl %= ring_cap;
+    }
     uint2 ku0 = (uint2)(0u), ku1 = (uint2)(0u);
     uint2 vu0 = (uint2)(0u), vu1 = (uint2)(0u);
     float kvs_nxt = 0.0f;
@@ -9066,7 +9083,7 @@ kernel void attn_gqa_slm_i8_d256(
         if (sg < 8) {
             const int t_l = s0 + sg;
             if (t_l < s1) {
-                const int sl = use_ring ? (t_l % ring_cap) : t_l;
+                const int sl = pref_sl;
                 const long sc_i = (long)sl * Hkv + hkv;
                 global const uint2* kp = (global const uint2*)(k_cache + sc_i * 256);
                 global const uint2* vp = (global const uint2*)(v_cache + sc_i * 256);
@@ -9079,7 +9096,7 @@ kernel void attn_gqa_slm_i8_d256(
         if (sg < G) {
             const int t_s = s0 + (lane & 7);
             if (t_s < s1) {
-                const int sl_s = use_ring ? (t_s % ring_cap) : t_s;
+                const int sl_s = scale_sl;
                 const long sc_s = (long)sl_s * Hkv + hkv;
                 kvs_nxt = (lane < 8) ? k_scale[sc_s] : v_scale[sc_s];
             }
@@ -9101,8 +9118,10 @@ kernel void attn_gqa_slm_i8_d256(
             const int nb_base = s0 + (ti + 1) * 8;
             if (sg < 8) {
                 const int t_l = nb_base + sg;
+                pref_sl += ring_step8;
+                if (use_ring && pref_sl >= ring_cap) pref_sl -= ring_cap;
                 if (t_l < s1) {
-                    const int sl = use_ring ? (t_l % ring_cap) : t_l;
+                    const int sl = pref_sl;
                     const long sc_i = (long)sl * Hkv + hkv;
                     global const uint2* kp = (global const uint2*)(k_cache + sc_i * 256);
                     global const uint2* vp = (global const uint2*)(v_cache + sc_i * 256);
@@ -9114,8 +9133,10 @@ kernel void attn_gqa_slm_i8_d256(
             }
             if (sg < G) {
                 const int t_s = nb_base + (lane & 7);
+                scale_sl += ring_step8;
+                if (use_ring && scale_sl >= ring_cap) scale_sl -= ring_cap;
                 if (t_s < s1) {
-                    const int sl_s = use_ring ? (t_s % ring_cap) : t_s;
+                    const int sl_s = scale_sl;
                     const long sc_s = (long)sl_s * Hkv + hkv;
                     kvs_nxt = (lane < 8) ? k_scale[sc_s] : v_scale[sc_s];
                 }

@@ -12780,6 +12780,9 @@ kernel void qwen4_attn_gqa_i8_d256(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
+    const int ring_step_bk = use_ring ? (bk % ring_cap) : bk;
+    int pf_slot = use_ring ? ((s0 + sg) % ring_cap) : (s0 + sg);
+    int sc_slot = use_ring ? ((s0 + (lane & 7)) % ring_cap) : (s0 + (lane & 7));
     uint2 ku0 = (uint2)(0u), ku1 = (uint2)(0u);
     uint2 vu0 = (uint2)(0u), vu1 = (uint2)(0u);
     float kvs_nxt = 0.0f;
@@ -12787,7 +12790,7 @@ kernel void qwen4_attn_gqa_i8_d256(
         if (sg < bk) {
             const int t_ld = s0 + sg;
             if (t_ld < s1) {
-                const int slot = use_ring ? (t_ld % ring_cap) : t_ld;
+                const int slot = pf_slot;
                 const long kv_row = (long)slot * Hkv + hkv;
                 global const uint2* kp = (global const uint2*)(k_cache + kv_row * 256);
                 global const uint2* vp = (global const uint2*)(v_cache + kv_row * 256);
@@ -12799,7 +12802,7 @@ kernel void qwen4_attn_gqa_i8_d256(
         }
         const int t_s = s0 + (lane & 7);
         if ((lane & 7) < bk && t_s < s1) {
-            const int slot = use_ring ? (t_s % ring_cap) : t_s;
+            const int slot = sc_slot;
             const long kv_row = (long)slot * Hkv + hkv;
             kvs_nxt = (lane < 8) ? k_scale[kv_row] : v_scale[kv_row];
         }
@@ -12822,8 +12825,10 @@ kernel void qwen4_attn_gqa_i8_d256(
             const int nb_base = s0 + (ti + 1) * bk;
             if (sg < bk) {
                 const int t_next = nb_base + sg;
+                pf_slot += ring_step_bk;
+                if (use_ring && pf_slot >= ring_cap) pf_slot -= ring_cap;
                 if (t_next < s1) {
-                    const int slot = use_ring ? (t_next % ring_cap) : t_next;
+                    const int slot = pf_slot;
                     const long kv_row = (long)slot * Hkv + hkv;
                     global const uint2* kp = (global const uint2*)(k_cache + kv_row * 256);
                     global const uint2* vp = (global const uint2*)(v_cache + kv_row * 256);
@@ -12834,10 +12839,14 @@ kernel void qwen4_attn_gqa_i8_d256(
                 }
             }
             const int t_s = nb_base + (lane & 7);
-            if ((lane & 7) < bk && t_s < s1) {
-                const int slot = use_ring ? (t_s % ring_cap) : t_s;
-                const long kv_row = (long)slot * Hkv + hkv;
-                kvs_nxt = (lane < 8) ? k_scale[kv_row] : v_scale[kv_row];
+            if ((lane & 7) < bk) {
+                sc_slot += ring_step_bk;
+                if (use_ring && sc_slot >= ring_cap) sc_slot -= ring_cap;
+                if (t_s < s1) {
+                    const int slot = sc_slot;
+                    const long kv_row = (long)slot * Hkv + hkv;
+                    kvs_nxt = (lane < 8) ? k_scale[kv_row] : v_scale[kv_row];
+                }
             }
         }
 

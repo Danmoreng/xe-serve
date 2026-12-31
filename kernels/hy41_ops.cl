@@ -539,13 +539,18 @@ kernel void hy41_mla_attn_bf16(const global ushort* q_full,
     for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
 
     const global int* row_idx = use_indices ? (idx_table + (size_t)row * (size_t)idx_width) : 0;
+    const int ring_step8 = (ring_cap > 0) ? (8 % ring_cap) : 8;
+    int ring_slot = 0;
+    if (!use_indices && ring_cap > 0) ring_slot = (key_start + sg) % ring_cap;
     for (int k = sg; k < n_keys; k += 8) {
         int slot;
         if (use_indices) {
             slot = row_idx[k];
             if (slot < 0) continue;
         } else if (ring_cap > 0) {
-            slot = (key_start + k) % ring_cap;
+            slot = ring_slot;
+            ring_slot += ring_step8;
+            if (ring_slot >= ring_cap) ring_slot -= ring_cap;
         } else {
             slot = key_start + k;
         }

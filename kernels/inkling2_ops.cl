@@ -1425,8 +1425,8 @@ __kernel void ink2_rel_attn_local_1pass(
     float l_i = 0.0f;
     float8 acc = (float8)(0.0f);
 
+    int slot = (ks < ke) ? (ks % kv_cap) : 0;
     for (int kp = ks; kp < ke; ++kp) {
-        int slot = kp % kv_cap;
         long kv_off = ((long)hkv * kv_cap + slot) * 128;
         float8 kv = unpack_bf16_8(((__global const uint4*)(kc + kv_off))[lane]);
         float s = sub_group_reduce_add(dot8(qv, kv)) + bf16_to_f32(rb[q_pos - kp]) * LOG2E;
@@ -1437,6 +1437,7 @@ __kernel void ink2_rel_attn_local_1pass(
         m_i = m_new;
         float8 vv = unpack_bf16_8(((__global const uint4*)(vc + kv_off))[lane]);
         acc = fma(acc, (float8)(alpha), vv * p);
+        slot = (slot + 1 == kv_cap) ? 0 : slot + 1;
     }
 
     __local float s_o[8][128];
