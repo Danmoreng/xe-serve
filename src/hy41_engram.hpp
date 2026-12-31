@@ -140,7 +140,6 @@ private:
         }
 
         void init(int capacity, int dim);
-        void reset_entries();
         int ht_find(int64_t row) const noexcept;
         void ht_insert(int64_t row, int slot) noexcept;
         void ht_erase(int64_t row) noexcept;
