@@ -1,0 +1,204 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101112">
+  <meta name="color-scheme" content="dark">
+  <title>MiniCPM Live · xe-serve</title>
+  <link rel="icon" href="./icon.svg">
+  <link id="live-style" rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <div class="brand"><span data-i="audio" aria-hidden="true"></span><h1>MiniCPM Live</h1></div>
+      <div class="actions">
+        <span id="web-indicator" hidden title="The agent can access public websites for this call"><span data-i="globe"></span>Web on</span>
+        <button id="status" class="pill" data-state="loading"><i></i><span>Connecting…</span></button>
+        <span class="divider"></span>
+        <button class="icon" id="help" aria-haspopup="dialog" aria-controls="guide" aria-label="Help" title="Help" data-i="help"></button>
+        <button class="icon" id="settings" aria-haspopup="dialog" aria-controls="preferences" aria-label="Settings" title="Settings" data-i="settings"></button>
+      </div>
+    </header>
+    <main>
+      <section id="stage" aria-label="Call">
+        <video id="preview" playsinline muted autoplay></video>
+        <div class="ambience"></div>
+        <canvas id="orb" aria-hidden="true"></canvas>
+        <div class="stage-head">
+          <div class="stream-badge"><span class="model-name">MiniCPM-o 5.5</span><span id="led"></span><span id="phase">Preview</span><time id="clock" hidden>00:00</time></div>
+          <div class="stage-tools">
+            <button id="flip" class="icon" data-i="flip" title="Switch camera" aria-label="Switch camera" hidden></button>
+            <button id="expand" class="icon" data-i="expand" title="Expand view" aria-label="Expand view"></button>
+          </div>
+        </div>
+        <div class="stage-center">
+          <div class="hero">
+            <h2 id="headline">Talk to MiniCPM</h2>
+            <p id="subtitle">Use your voice, camera or keyboard.</p>
+          </div>
+        </div>
+        <div class="onair">
+          <div id="subtitles" hidden></div>
+          <button id="interrupt" hidden><span data-i="square"></span>Interrupt</button>
+        </div>
+        <div class="stage-foot">
+          <div class="meter" id="meter" hidden aria-label="Microphone level"></div>
+          <div class="controls">
+            <button class="round tool" id="mic" aria-pressed="true" aria-label="Microphone" title="Microphone" data-i="mic"></button>
+            <button class="round tool" id="cam" aria-pressed="true" aria-label="Camera" title="Camera" data-i="cam"></button>
+            <button class="primary" id="start"><span data-i="phone"></span><span id="call-text">Start call</span></button>
+            <button class="round tool" id="sound" aria-pressed="true" aria-label="Speaker" title="Speaker" data-i="volume"></button>
+            <button type="button" id="terminal-toggle" title="Show terminal" aria-label="Show terminal" aria-controls="workspace" aria-expanded="false">
+              <span data-i="terminal"></span><span>Show terminal</span>
+            </button>
+          </div>
+        </div>
+      </section>
+      <div id="height-split" class="divider-handle" role="separator" aria-orientation="horizontal"
+           aria-label="Call height" aria-controls="stage workspace" tabindex="0" title="Resize terminal · Double-click to reset"></div>
+      <section id="workspace" aria-labelledby="linux-title" hidden>
+        <div class="chat-head">
+          <h2 id="linux-title"><span data-i="terminal"></span>Agent terminal</h2>
+          <div>
+            <button type="button" class="icon" id="trace-clear" title="Clear terminal" aria-label="Clear terminal" data-i="clear" disabled></button>
+            <button type="button" class="icon" id="terminal-expand" data-i="expand" title="Expand terminal" aria-label="Expand terminal"></button>
+          </div>
+        </div>
+        <div id="terminal-info">
+          <span id="kernel">Unkernel · Alpine Linux</span>
+          <span id="trace-state" role="status">Idle</span>
+        </div>
+        <div id="activity" role="log" aria-label="Agent commands and output" aria-live="off" tabindex="0">
+          <div id="trace-empty">
+            <h3>No commands yet</h3>
+            <p id="trace-hint">MiniCPM’s commands and their output will appear here.</p>
+          </div>
+          <div id="trace-log"></div>
+        </div>
+      </section>
+      <div id="width-split" class="divider-handle" role="separator" aria-orientation="vertical"
+           aria-label="Call width" aria-controls="stage chat" tabindex="0" title="Resize conversation · Double-click to reset"></div>
+      <section id="chat" aria-label="Conversation">
+        <div class="chat-head">
+          <h2>Conversation</h2>
+          <div>
+            <button class="icon" id="copy" data-i="copy" aria-label="Copy conversation" title="Copy conversation" disabled></button>
+            <button class="icon" id="reset" data-i="new" aria-label="New conversation" title="New conversation" disabled></button>
+          </div>
+        </div>
+        <div class="feed">
+          <div id="empty">
+            <div class="bubble-art" data-i="bubble"></div>
+            <h3>Start a conversation</h3>
+            <p>Your messages and MiniCPM’s replies will appear here.</p>
+          </div>
+          <div id="messages" role="log" aria-live="polite" aria-label="Messages"></div>
+        </div>
+        <div id="ideas">
+          <button data-ask="Briefly describe what you see on camera."><span data-i="eye"></span>What do you see?</button>
+          <button data-ask="Tell me a surprising fact about space."><span data-i="spark"></span>Surprise me</button>
+        </div>
+        <form id="composer" autocomplete="off">
+          <textarea id="input" placeholder="Type a message…" rows="1" maxlength="256" aria-label="Message"></textarea>
+          <button class="round" type="submit" id="send" data-i="arrow" title="Send" aria-label="Send message" disabled></button>
+        </form>
+      </section>
+    </main>
+  </div>
+  <div id="toast" role="status" hidden></div>
+  <dialog id="preferences" aria-labelledby="pref-title">
+    <div class="dialog-head">
+      <h2 id="pref-title">Settings</h2>
+      <button class="icon close" data-i="x" aria-label="Close settings"></button>
+    </div>
+    <div class="dialog-body">
+      <div class="settings-grid">
+        <section aria-labelledby="media-title">
+          <h3 id="media-title"><span data-i="audio"></span>Voice &amp; video</h3>
+          <label for="transcription">Microphone transcript</label>
+          <select id="transcription" aria-describedby="voice-hint">
+            <option value="auto">Detect language automatically</option>
+            <option value="en">English</option>
+            <option value="de">German</option>
+            <option value="off">Off</option>
+          </select>
+          <small id="voice-hint"></small>
+          <div class="switches">
+            <label><span>Interrupt when I speak<small>Works best with headphones.</small></span><input id="barge" type="checkbox" role="switch" checked></label>
+            <label><span>Show captions on video<small>Display MiniCPM’s replies over the camera feed.</small></span><input id="subs" type="checkbox" role="switch" checked></label>
+            <label><span>Mirror my preview<small>MiniCPM sees the original image.</small></span><input id="mirror" type="checkbox" role="switch" checked></label>
+          </div>
+        </section>
+        <section aria-labelledby="agent-title">
+          <h3 id="agent-title"><span data-i="terminal"></span>Linux agent</h3>
+          <div class="switches">
+            <label><span>Run Linux in this browser<small>MiniCPM can run commands and read, change or delete files in its Unkernel workspace. Results go to the model.</small></span><input id="agent-on" type="checkbox" role="switch" aria-describedby="machine-state"></label>
+            <label><span>Web access for this call<small>Requires the optional web relay. Allow searches and requests to public websites. Access ends when you hang up.</small></span><input id="web-on" type="checkbox" role="switch"></label>
+          </div>
+          <small id="machine-state" role="status" hidden></small>
+          <div class="workspace-files">
+            <button type="button" id="files" aria-controls="file-list" aria-expanded="false"><span data-i="folder"></span>Workspace files<span data-i="chevron"></span></button>
+            <small id="storage-hint">Files stay in this browser profile until you delete them or clear site data.</small>
+            <div id="file-list" aria-live="polite" hidden></div>
+          </div>
+        </section>
+      </div>
+    </div>
+    <div class="dialog-actions">
+      <small id="settings-hint">Changes are saved automatically.</small>
+      <button class="primary close">Done</button>
+    </div>
+  </dialog>
+  <dialog id="guide" aria-labelledby="guide-title">
+    <div class="dialog-head">
+      <h2 id="guide-title">How to use MiniCPM Live</h2>
+      <button class="icon close" data-i="x" aria-label="Close help"></button>
+    </div>
+    <div class="dialog-body">
+      <div class="guide-grid">
+        <section>
+          <h3><span data-i="phone"></span>Start a conversation</h3>
+          <p>Choose your microphone and camera, then select <strong>Start call</strong> and allow browser access. You can also type a message to start with text.</p>
+        </section>
+        <section>
+          <h3><span data-i="cam"></span>Show MiniCPM what you see</h3>
+          <p>With the camera on, MiniCPM receives one frame per second. Turn it on before a call with the Linux agent if you want to share video.</p>
+        </section>
+        <section>
+          <h3><span data-i="mic"></span>Talk and interrupt</h3>
+          <p>Ask in English or German. The optional English voice speaks replies aloud. Talk over a reply or select <strong>Interrupt</strong> to stop it. The speaker button mutes playback.</p>
+        </section>
+        <section>
+          <h3><span data-i="bubble"></span>Follow the transcript</h3>
+          <p>When loaded, Cohere Transcribe 2 Nano transcribes your speech in xe-serve and revises the text when you pause. Choose a language or turn it off in <strong>Settings</strong> before a call.</p>
+        </section>
+        <section>
+          <h3><span data-i="terminal"></span>Watch the Linux agent</h3>
+          <p>With the optional Linux agent enabled, try “Save milk and bread to my notes.” Select <strong>Show terminal</strong> next to the speaker to see commands and output. Expand or restore it in the terminal toolbar. Files in <code>/data/work</code> stay in this browser profile. Download them under <strong>Settings → Workspace files</strong>.</p>
+        </section>
+        <section>
+          <h3><span data-i="globe"></span>Give the agent web access</h3>
+          <p>With the optional web relay, enable web access in <strong>Settings</strong> before a call to get forecasts, news or search results. Public sites can see the requests they receive. Access ends when the call ends.</p>
+        </section>
+      </div>
+      <p class="privacy-note"><span data-i="shield"></span><span>Audio, video, text and tool results go to xe-serve. The example stores no chat history on the server. Linux uses a separate workspace in this browser profile.</span></p>
+    </div>
+    <div class="dialog-actions">
+      <small>MiniCPM-o 5.5 · xe-serve</small>
+      <button class="primary close">Got it</button>
+    </div>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="new-title" aria-describedby="confirm-hint">
+    <div class="dialog-head"><h2 id="new-title">Start a new conversation?</h2><button class="icon close" data-i="x" aria-label="Close"></button></div>
+    <div class="dialog-body"><p id="confirm-hint">This clears the chat, terminal history and conversation context. Your workspace files will stay in this browser.</p></div>
+    <div class="dialog-actions">
+      <button class="secondary close" autofocus>Cancel</button>
+      <button class="primary" id="confirm-reset">Start over</button>
+    </div>
+  </dialog>
+</body>
+</html>
