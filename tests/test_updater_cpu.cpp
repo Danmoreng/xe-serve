@@ -112,6 +112,32 @@ int main() {
         assert(ran_cmd.find("--prebuilt") != std::string::npos);
     }
 
+    // 8. Release tags may contain only SemVer characters: anything else must be rejected before the
+    // tag is interpolated into the upgrade shell command (e.g. when no local install.sh is found).
+    {
+        assert(!xe2::parse_semver("v9.9.9;touch /tmp/x").valid);
+        assert(!xe2::parse_semver("v9.9.9 extra").valid);
+        assert(!xe2::parse_semver("v9.9.9-rc.1;id").valid);
+        assert(!xe2::parse_semver("v1.2").valid);
+        assert(!xe2::parse_semver("-1.2.3").valid);
+        assert(!xe2::parse_semver("v99999999999999999999.1.1").valid);
+        assert(xe2::parse_semver("v0.18.0").valid);
+        assert(xe2::parse_semver("v0.18.0-rc.1").valid);
+        assert(xe2::parse_semver("0.18.0").valid);
+
+        const std::string bad_json = R"json({"tag_name":"v9.9.9;touch /tmp/x","name":"x"})json";
+        const auto bad = xe2::updater::parse_release_json(bad_json);
+        assert(!bad.valid);
+        std::string ran_cmd;
+        xe2::updater::Options opt;
+        opt.current_version = "0.17.1";
+        opt.fetch_fn = [&](const std::string&) { return bad_json; };
+        opt.exec_fn = [&](const std::string& c) { ran_cmd = c; return 0; };
+        std::ostringstream out, err;
+        assert(xe2::updater::run_update(opt, out, err) == 1);
+        assert(ran_cmd.empty());
+    }
+
     std::printf("test_updater_cpu: ALL PASS\n");
     return 0;
 }
