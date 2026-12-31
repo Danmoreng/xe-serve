@@ -1911,7 +1911,7 @@ int main(int argc, char** argv) {
     int layer_max = 1000000;
     int beam_w = 0;
     int gpu_idx = -1;
-    std::string gpu_bin = "/tmp/hy41_exl3_viterbi_gpu.bin";
+    std::string gpu_bin = "hy41_exl3_viterbi_gpu.bin";
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];

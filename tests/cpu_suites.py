@@ -329,6 +329,7 @@ SUITES = [
     cpp("test_nemochonk_cpu", flags=["-ffp-contract=off"]),
     cpp("test_nemochonk_exl3_multigpu_cpu", flags=PTHREAD),
     cpp("test_nemochonk_exl3_pack_cache_cpu"),
+    cpp("test_xe_host_cache_cpu"),
     cpp("test_nemochonk_slot_rows_cpu"),
     cpp("test_nemochonk_adaptive_mtp_eos_cpu", flags=["-pthread"]),
     cpp("test_nc_dflash_layout_cpu", flags=CPU_ONLY),

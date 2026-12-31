@@ -5,6 +5,7 @@
 // Cross-platform env, paths, process spawn/exec and browser helpers (included by platform_compat.hpp).
 
 #include "platform_compat.hpp"
+#include "xe_host_cache.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -43,16 +44,7 @@ inline std::string xe_user_home_dir() {
     return {};
 }
 
-inline std::string xe_runtime_base_dir() {
-    if (const char* v = xe_env_first({"XDG_RUNTIME_DIR"})) return v;
-#if defined(_WIN32)
-    if (const char* v = xe_env_first({"TEMP", "TMP"})) return v;
-    return ".";
-#else
-    if (const char* v = xe_env_first({"TMPDIR"})) return v;
-    return "/tmp";
-#endif
-}
+inline std::string xe_runtime_base_dir() { return xe2::xe_runtime_dir(); }
 
 // Strict browser-URL allowlist: only http:// and https:// URLs with no control characters,
 // whitespace, shell/protocol-handler punctuation or quotes reach ShellExecuteA / xdg-open.

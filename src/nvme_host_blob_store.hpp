@@ -11,6 +11,7 @@
 
 #include "crc32c.hpp"
 #include "nvme_parallel_io.hpp"
+#include "xe_host_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -299,6 +300,7 @@ private:
     void probe_and_lock() {
         namespace fs = std::filesystem;
         std::error_code ec;
+        xe_require_disk_dir(cfg_.dir, "NVMe host blob directory");
         fs::create_directories(cfg_.dir, ec);
         cfg_.dir += "/xe-serve-xeb1-v1";
         if (::mkdir(cfg_.dir.c_str(), 0700) != 0 && errno != EEXIST) {

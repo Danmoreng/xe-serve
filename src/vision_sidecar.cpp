@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "vision_sidecar.hpp"
+#include "xe_host_cache.hpp"
 #include "json_mini.hpp"
 #include "muse_glimmer_vision_cpu.hpp"
 #include "nemochonk_vision_cpu.hpp"
@@ -305,7 +306,7 @@ struct ShmMapping {
     size_t len = 0;
     ~ShmMapping() {
         if (ptr && ptr != MAP_FAILED) ::munmap(ptr, len);
-        if (!name.empty()) ::shm_unlink(name.c_str());
+        if (!name.empty()) xe_shm_unlink(name);
     }
     void release_no_unlink() {
         if (ptr && ptr != MAP_FAILED) ::munmap(ptr, len);
@@ -316,47 +317,28 @@ struct ShmMapping {
 };
 
 bool shm_create_and_map(const std::string& name, size_t len, ShmMapping& out, std::string& err) {
-    const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd < 0) {
-        err = std::string("vision sidecar shm_open failed: ") + std::strerror(errno);
-        return false;
-    }
-    const size_t alloc_len = std::max<size_t>(len, 1);
-    if (::ftruncate(fd, (off_t)alloc_len) != 0) {
-        err = std::string("vision sidecar ftruncate failed: ") + std::strerror(errno);
-        ::close(fd);
-        ::shm_unlink(name.c_str());
-        return false;
-    }
-    void* p = ::mmap(nullptr, alloc_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (p == MAP_FAILED) {
-        err = std::string("vision sidecar mmap failed: ") + std::strerror(errno);
-        ::shm_unlink(name.c_str());
-        return false;
-    }
-    out.name = name;
-    out.ptr = static_cast<uint8_t*>(p);
-    out.len = alloc_len;
+    XeShmMapping mapped;
+    if (!xe_shm_create_map(name, len, mapped, err)) return false;
+    out.name = mapped.name;
+    out.ptr = mapped.ptr;
+    out.len = mapped.len;
+    mapped.ptr = nullptr;
+    mapped.len = 0;
+    mapped.name.clear();
     return true;
 }
 
 bool shm_map_existing(const std::string& name, size_t len, ShmMapping& out, std::string& err) {
-    const int fd = ::shm_open(name.c_str(), O_RDWR, 0600);
-    if (fd < 0) {
-        err = std::string("vision sidecar shm_open(existing) failed: ") + std::strerror(errno);
-        return false;
-    }
-    const size_t alloc_len = std::max<size_t>(len, 1);
-    void* p = ::mmap(nullptr, alloc_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (p == MAP_FAILED) {
-        err = std::string("vision sidecar mmap(existing) failed: ") + std::strerror(errno);
-        return false;
-    }
-    out.name = name;
-    out.ptr = static_cast<uint8_t*>(p);
-    out.len = alloc_len;
+    XeShmMapping mapped;
+    if (!xe_shm_open_map(name, len, mapped, err)) return false;
+    out.name = mapped.name;
+    out.ptr = mapped.ptr;
+    out.len = mapped.len;
+    mapped.ptr = nullptr;
+    mapped.len = 0;
+    mapped.name.clear();
+    // The mapping stays valid after the name is removed, so a crash cannot leave the object in /dev/shm.
+    xe_shm_unlink(name);
     return true;
 }
 
@@ -483,6 +465,7 @@ bool VisionSidecar::ensure_worker_locked(std::string& err) {
     (void)err;
     return true;
 #else
+    (void)xe_shm_reap_dead("xe-vs-");
     if (worker_ && worker_->pid > 0) {
         int status = 0;
         const pid_t wp = ::waitpid(worker_->pid, &status, WNOHANG);
@@ -549,7 +532,7 @@ bool VisionSidecar::request_locked(uint32_t action, const uint8_t* bytes, size_t
         const std::string out_name = unique_shm_name("out", seq);
         struct OutNameCleanup {
             const std::string& name;
-            ~OutNameCleanup() { if (!name.empty()) ::shm_unlink(name.c_str()); }
+            ~OutNameCleanup() { if (!name.empty()) xe_shm_unlink(name); }
         } out_cleanup{out_name};
         ShmMapping in_map;
         if (!shm_create_and_map(in_name, len, in_map, err)) return false;

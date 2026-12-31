@@ -36,10 +36,11 @@ import socket
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from xe_host_cache import named_scratch
 from typing import Any, Dict, List, Optional, Tuple
 
 # Default real-world model-card sampling (Qwen4-35B-A3B recommended sampling).
@@ -753,7 +754,7 @@ def run_serve_concurrent_scenario(
         str(port),
         *serve_extra,
     ]
-    log_fd, log_path = tempfile.mkstemp(prefix="xe_bench_srv_", suffix=".log")
+    log_fd, log_path = named_scratch(prefix="xe_bench_srv_", suffix=".log")
     os.close(log_fd)
     with open(log_path, "w") as lf:
         proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
@@ -853,7 +854,7 @@ def run_layer_slice_tbt_scenario(
         str(port),
         *extra,
     ]
-    log_fd, log_path = tempfile.mkstemp(prefix="xe_bench_slice_", suffix=".log")
+    log_fd, log_path = named_scratch(prefix="xe_bench_slice_", suffix=".log")
     os.close(log_fd)
     long_prompt = make_long_prompt(8192)
     with open(log_path, "w") as lf:
@@ -925,7 +926,7 @@ def run_prefix_cache_scenario(
         str(port),
         *serve_extra,
     ]
-    log_fd, log_path = tempfile.mkstemp(prefix="xe_bench_pfx_", suffix=".log")
+    log_fd, log_path = named_scratch(prefix="xe_bench_pfx_", suffix=".log")
     os.close(log_fd)
     base_prefix = make_long_prompt(prompt_tokens_target)
     with open(log_path, "w") as lf:
@@ -982,7 +983,7 @@ def run_live_serve_lineage_scenario(
         "--max-concurrent", "1", "--host", "127.0.0.1", "--port", str(port),
         *serve_extra,
     ]
-    log_fd, log_path = tempfile.mkstemp(prefix="xe_bench_lineage_", suffix=".log")
+    log_fd, log_path = named_scratch(prefix="xe_bench_lineage_", suffix=".log")
     os.close(log_fd)
     sys_prefix = make_long_prompt(prompt_tokens_target)
     t1_msgs = [{"role": "system", "content": sys_prefix}, {"role": "user", "content": "Part A: list 3 risks concisely."}]
@@ -1251,7 +1252,7 @@ def run_ctx_sweep_scenario(
     sampling = {"temperature": temp, "top_p": top_p, "top_k": top_k, "seed": seed}
     points: List[Dict[str, Any]] = []
     setup_error = ""
-    log_fd, log_path = tempfile.mkstemp(prefix="xe_bench_sweep_", suffix=".log")
+    log_fd, log_path = named_scratch(prefix="xe_bench_sweep_", suffix=".log")
     os.close(log_fd)
     try:
         with open(log_path, "w") as lf:

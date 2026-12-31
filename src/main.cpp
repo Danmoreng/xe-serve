@@ -11986,7 +11986,7 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
     xe2::mask_secret_argv(argc, original_argv);
     if (lcfg.models_dir.empty()) {
         const char* home = std::getenv("HOME");
-        lcfg.models_dir = (home && *home) ? (std::string(home) + "/models") : "/tmp/xe-serve-models";
+        lcfg.models_dir = (home && *home) ? (std::string(home) + "/models") : xe2::xe_runtime_dir() + "/xe-serve-models";
     } else if (lcfg.models_dir.rfind("~/", 0) == 0) {
         const char* home = std::getenv("HOME");
         if (home && *home) lcfg.models_dir = std::string(home) + lcfg.models_dir.substr(1);
@@ -15501,6 +15501,10 @@ static int run_main(int argc, char** original_argv) {
             if (ngram_pool.enabled()) {
                 bool loaded_persist = false;
                 if (!ngram_persist_path.empty()) {
+                    if (xe2::xe_path_is_ram_backed(ngram_persist_path)) {
+                        throw std::runtime_error("Fail-closed: XE_RAM_NGRAM_PERSIST '" + ngram_persist_path +
+                                                 "' is on tmpfs/ramfs; persist the n-gram pool on disk");
+                    }
                     loaded_persist = ngram_pool.load_file(ngram_persist_path, ngram_fp);
                 }
                 size_t tot_files = 0, tot_toks = 0;

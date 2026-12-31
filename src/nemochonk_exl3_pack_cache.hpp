@@ -14,6 +14,7 @@
 
 #include "env_num.hpp"
 #include "host_util.hpp"
+#include "xe_host_cache.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -25,10 +26,6 @@
 #include <string>
 #include <system_error>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <sys/vfs.h>
-#endif
 
 namespace xe2 {
 
@@ -56,43 +53,10 @@ inline Exl3PackCacheGeom exl3_pack_cache_geom(size_t w1, size_t w1s, size_t w2, 
 }
 
 inline bool exl3_pack_cache_path_is_ram_backed(const std::string& path) {
-#if defined(_WIN32)
-    (void)path;
-    return false;
-#else
-    if (path.empty()) return false;
-    std::error_code ec;
-    std::filesystem::path probe = path;
-    while (!probe.empty() && !std::filesystem::exists(probe, ec)) {
-        const auto parent = probe.parent_path();
-        if (parent == probe) break;
-        probe = parent;
-    }
-    if (probe.empty()) probe = ".";
-    struct statfs st {};
-    if (::statfs(probe.c_str(), &st) != 0) return false;
-    // linux/magic.h: TMPFS_MAGIC, RAMFS_MAGIC. Also treat a path under /dev/shm or /run as RAM-backed
-    // even when the mount is a bind of tmpfs with a different reported type.
-    constexpr unsigned long kTmpfsMagic = 0x01021994UL;
-    constexpr unsigned long kRamfsMagic = 0x858458f6UL;
-    if (static_cast<unsigned long>(st.f_type) == kTmpfsMagic ||
-        static_cast<unsigned long>(st.f_type) == kRamfsMagic) {
-        return true;
-    }
-    const std::string canon = std::filesystem::weakly_canonical(probe, ec).string();
-    const std::string& p = ec ? probe.string() : canon;
-    return p == "/dev/shm" || p.rfind("/dev/shm/", 0) == 0 || p == "/run" || p.rfind("/run/", 0) == 0;
-#endif
+    return xe_path_is_ram_backed(path);
 }
 
-inline std::string exl3_pack_cache_legacy_dir() {
-    const char* home = env_str("HOME");
-#if defined(_WIN32)
-    if (home == nullptr) home = env_str("USERPROFILE");
-#endif
-    if (home != nullptr) return std::string(home) + "/.cache/xe-serve/exl3-packed";
-    return ".cache/xe-serve/exl3-packed";
-}
+inline std::string exl3_pack_cache_legacy_dir() { return xe_legacy_nc_pack_dir(); }
 
 inline bool exl3_pack_cache_legacy_name(const std::string& name) {
     // {key}_{bits1}_{bits2}.bin
@@ -136,44 +100,10 @@ inline std::string exl3_pack_cache_model_key(const std::string& model_dir) {
     return buf;
 }
 
-inline uint64_t exl3_pack_cache_dir_bytes(const std::string& dir) {
-    std::error_code ec;
-    if (dir.empty() || !std::filesystem::exists(dir, ec)) return 0;
-    uint64_t total = 0;
-    for (const auto& ent : std::filesystem::recursive_directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (ent.is_regular_file(ec)) total += static_cast<uint64_t>(ent.file_size(ec));
-    }
-    return total;
-}
+inline uint64_t exl3_pack_cache_dir_bytes(const std::string& dir) { return xe_dir_bytes(dir); }
 
 inline void exl3_pack_cache_enforce_budget(const std::string& root, uint64_t cap_bytes) {
-    if (root.empty() || cap_bytes == 0) return;
-    std::error_code ec;
-    if (!std::filesystem::is_directory(root, ec)) return;
-    struct File {
-        std::filesystem::path path;
-        uint64_t bytes = 0;
-        std::filesystem::file_time_type mtime{};
-    };
-    std::vector<File> files;
-    uint64_t total = 0;
-    for (const auto& ent : std::filesystem::recursive_directory_iterator(root, ec)) {
-        if (ec) break;
-        if (!ent.is_regular_file(ec)) continue;
-        File f;
-        f.path = ent.path();
-        f.bytes = static_cast<uint64_t>(ent.file_size(ec));
-        f.mtime = ent.last_write_time(ec);
-        total += f.bytes;
-        files.push_back(std::move(f));
-    }
-    if (total <= cap_bytes) return;
-    std::sort(files.begin(), files.end(), [](const File& a, const File& b) { return a.mtime < b.mtime; });
-    for (const File& f : files) {
-        if (total <= cap_bytes) break;
-        if (std::filesystem::remove(f.path, ec)) total -= f.bytes;
-    }
+    xe_enforce_dir_cap(root, cap_bytes);
 }
 
 struct Exl3PackCacheLoc {

@@ -9,6 +9,7 @@
 // header + payload, bounded LRU disk quota, single background writer thread with RAII join and
 // deterministic flush(), and strict fail-closed validation on reload.
 #include "platform_compat.hpp"
+#include "xe_host_cache.hpp"
 #include "crc32c.hpp"
 #include "json_mini.hpp"
 #include "qwen4_gdn_state.hpp"
@@ -818,6 +819,7 @@ inline void verify_nvme_prefix_dir_writable(const std::string& dir) {
     if (dir.empty()) {
         throw std::runtime_error("Fail-closed: NVMe prefix cache directory path is empty");
     }
+    xe_require_disk_dir(dir, "--prefix-cache-nvme-dir");
     namespace fs = std::filesystem;
     std::error_code ec;
     if (fs::exists(dir, ec)) {
@@ -830,14 +832,13 @@ inline void verify_nvme_prefix_dir_writable(const std::string& dir) {
                                      "': " + ec.message());
         }
     }
-    std::string probe = dir + "/.xe-serve-probe.XXXXXX";
-    const int fd = ::mkostemp(probe.data(), O_CLOEXEC);
+    std::string probe_err;
+    const int fd = xe_scratch_fd(dir, probe_err);
     if (fd < 0) {
         throw std::runtime_error("Fail-closed: --prefix-cache-nvme-dir '" + dir +
-                                 "' is not writable: " + std::strerror(errno));
+                                 "' is not writable: " + probe_err);
     }
     ::close(fd);
-    ::unlink(probe.c_str());
 }
 
 class NvmePrefixStore : public Q4PrefixTier3 {
