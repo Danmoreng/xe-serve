@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "gemma4_dflash.hpp"
+#include "env_num.hpp"
 #include "draft_head_blocks.hpp"
 #include "env_num.hpp"
 #include "int8_vnni_upload.hpp"
@@ -67,14 +68,7 @@ float bf16_round(float f) {
     return f;
 }
 
-bool g4df_env_switch(const char* name) {
-    const char* e = std::getenv(name);
-    if (!e || e[0] == '\0') return false;
-    const std::string v(e);
-    if (v == "0") return false;
-    if (v == "1") return true;
-    g4df_fail(std::string(name) + " must be 0 or 1 (got '" + v + "')");
-}
+bool g4df_env_switch(const char* name) { return env_01(name, false); }
 
 } // namespace
 

@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "deepseek_v41_engram.hpp"
+#include "env_num.hpp"
 #include "platform_compat.hpp"
 #include "cpu_cache_info.hpp"
 #include "dsv41_engram_coalesce.hpp"
@@ -96,14 +97,7 @@ static int open_or_throw(const std::string& path, int flags, bool allow_fail) {
     return fd;
 }
 
-static bool engram_env_flag(const char* name, bool def) {
-    const char* e = std::getenv(name);
-    if (!e || !*e) return def;
-    const std::string es(e);
-    if (es == "0") return false;
-    if (es == "1") return true;
-    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + es + "')");
-}
+static bool engram_env_flag(const char* name, bool def) { return env_01(name, def); }
 
 static Dsv41EngramGeometry engram_geometry_for(const DsEngramStore::Table& t) {
     Dsv41EngramGeometry g;

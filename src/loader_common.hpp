@@ -5,6 +5,7 @@
 // Checkpoint plumbing shared by the safetensors model loaders
 // (gemma4_model.cpp, llama_model.cpp, qwen3_hybrid_model.cpp): shape validation
 // and the Hadamard sign-vector upload loop.
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <stdexcept>
@@ -66,6 +67,20 @@ inline void upload_hadamard_signs(L0Runtime& l0, const JsonVal& qc, uint64_t had
         l0.h2d(d_s, signs.data(), signs.size());
         l0.sync();
         signs_by_k[K] = d_s;
+    }
+}
+
+// Chunked host-to-device upload (32 MiB slices with sync between chunks for large tensors).
+inline void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size_t nbytes) {
+    constexpr size_t kChunk = 32ULL << 20;
+    const uint8_t* sp = static_cast<const uint8_t*>(src_host);
+    uint8_t* dp = static_cast<uint8_t*>(dst_dev);
+    size_t off = 0;
+    while (off < nbytes) {
+        const size_t len = std::min(kChunk, nbytes - off);
+        l0.h2d(dp + off, sp + off, len);
+        l0.sync();
+        off += len;
     }
 }
 

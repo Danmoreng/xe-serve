@@ -114,6 +114,22 @@ inline bool env_bool(const char* name) {
     return env_bool_default(name, false);
 }
 
+// Strict 0/1 switch on an already-fetched value pointer (for unit-testable parsers).
+inline bool env_01_value(const char* name, const char* v, bool dflt,
+                         EmptyIs empty = EmptyIs::Default) {
+    if (v == nullptr || (v[0] == '\0' && empty == EmptyIs::Default)) return dflt;
+    if (std::strcmp(v, "0") == 0) return false;
+    if (std::strcmp(v, "1") == 0) return true;
+    throw std::runtime_error("Fail-closed: " + std::string(name) + " must be 0 or 1 (got " +
+                             env_detail::quote(v) + ")");
+}
+
+// Strict 0/1 environment switch (rejects true/false/yes/no/on/off).
+inline bool env_01(const char* name, bool dflt = false,
+                   EmptyIs empty = EmptyIs::Default) {
+    return env_01_value(name, std::getenv(name), dflt, empty);
+}
+
 // Non-empty string env reader for enum/path parsers that perform their own strict validation.
 // Returns nullptr when unset or empty.
 inline const char* env_str(const char* name) {

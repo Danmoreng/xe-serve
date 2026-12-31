@@ -11471,8 +11471,8 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         //   XE_DSV41_SUFFIX_HYBRID (default 1): suffix index over the prompt and the committed stream.
         //   XE_DSV41_SOLOSPEC_EXT (default 1): echo memory learned from every verify row + the Jacobi carry, used for a
         //   long exact match, tail extension after a fully confident DSpark proposal and recycling after an early stop.
-        const bool use_suffix_hybrid = xe2::ds_env_switch("XE_DSV41_SUFFIX_HYBRID", std::getenv("XE_DSV41_SUFFIX_HYBRID"), true);
-        const bool use_solo_ext = xe2::ds_env_switch("XE_DSV41_SOLOSPEC_EXT", std::getenv("XE_DSV41_SOLOSPEC_EXT"), true);
+        const bool use_suffix_hybrid = xe2::env_01("XE_DSV41_SUFFIX_HYBRID", true);
+        const bool use_solo_ext = xe2::env_01("XE_DSV41_SOLOSPEC_EXT", true);
         xe2::SuffixDrafter suffix_drafter(3, 6);
         std::unique_ptr<xe2::DsEchoMemory> echo;
         if (use_suffix_hybrid) {

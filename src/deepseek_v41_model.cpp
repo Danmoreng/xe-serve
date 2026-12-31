@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "deepseek_v41_model.hpp"
+#include "env_num.hpp"
 #include "host_util.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
@@ -98,14 +99,7 @@ static Dsv41Repack3 make_repack3(const std::array<size_t, 9>& raw_off, const std
     return d;
 }
 
-static bool ds_parse_env_flag(const char* name, bool def) {
-    const char* e = std::getenv(name);
-    if (!e || !*e) return def;
-    const std::string es(e);
-    if (es == "0") return false;
-    if (es == "1") return true;
-    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + es + "')");
-}
+static bool ds_parse_env_flag(const char* name, bool def) { return env_01(name, def); }
 
 // ------------------------------------------------------------------------------------------------------------
 // config

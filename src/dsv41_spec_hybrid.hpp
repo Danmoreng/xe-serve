@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include "env_num.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -71,10 +72,7 @@ inline int ds_solo_max_verify(bool offloading, int dspark_k, int max_verify_cap,
 
 // A 0/1 switch: unset or empty keeps `dflt`; anything but "0" and "1" fails closed.
 inline bool ds_env_switch(const char* name, const char* value, bool dflt) {
-    if (value == nullptr || value[0] == '\0') return dflt;
-    if (std::strcmp(value, "1") == 0) return true;
-    if (std::strcmp(value, "0") == 0) return false;
-    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + value + "')");
+    return env_01_value(name, value, dflt);
 }
 
 // A finite number in [lo, hi]; unset or empty keeps `dflt`.

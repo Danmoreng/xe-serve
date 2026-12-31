@@ -41,19 +41,6 @@ struct StagingBuf {
     }
 };
 
-void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size_t nbytes) {
-    constexpr size_t kChunk = 32ULL << 20;
-    const uint8_t* sp = static_cast<const uint8_t*>(src_host);
-    uint8_t* dp = static_cast<uint8_t*>(dst_dev);
-    size_t off = 0;
-    while (off < nbytes) {
-        const size_t len = std::min(kChunk, nbytes - off);
-        l0.h2d(dp + off, sp + off, len);
-        l0.sync();
-        off += len;
-    }
-}
-
 void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const std::string& name,
                  const char* expected_dtype, size_t expected_elems) {
     const auto& tv = st.get(name);

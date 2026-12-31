@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "inkling2_model.hpp"
+#include "loader_common.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
@@ -48,19 +49,6 @@ void check_e8m0_no_ff(const TensorView& tv, const std::string& name) {
             throw std::runtime_error("Fail-closed E8M0 overflow/NaN scale (" + std::to_string((unsigned)tv.data[i]) +
                                      ") in " + name + " at byte " + std::to_string(i));
         }
-    }
-}
-
-void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size_t nbytes) {
-    constexpr size_t kChunk = 32ULL << 20;
-    const uint8_t* sp = static_cast<const uint8_t*>(src_host);
-    uint8_t* dp = static_cast<uint8_t*>(dst_dev);
-    size_t off = 0;
-    while (off < nbytes) {
-        const size_t len = std::min(kChunk, nbytes - off);
-        l0.h2d(dp + off, sp + off, len);
-        l0.sync();
-        off += len;
     }
 }
 
