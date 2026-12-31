@@ -23,17 +23,6 @@ constexpr int QSIDE_R_OFF = 3072;
 constexpr int QSIDE_G_OFF = 3072 + 384;
 constexpr int QSIDE_S_OFF = 3072 + 384 + 3072;
 
-void check_tensor(const TensorView& tv, const std::string& name,
-                  const std::string& dtype, const std::vector<int64_t>& shape) {
-    if (tv.dtype != dtype) {
-        throw std::runtime_error("Inkling2 dtype mismatch for " + name +
-                                 ": got " + tv.dtype + " expected " + dtype);
-    }
-    if (tv.shape != shape) {
-        throw std::runtime_error("Inkling2 shape mismatch for " + name);
-    }
-}
-
 void check_e4m3_no_nan(const TensorView& tv, const std::string& name) {
     for (size_t i = 0; i < tv.nbytes; ++i) {
         if ((tv.data[i] & 0x7Fu) == 0x7Fu) {
