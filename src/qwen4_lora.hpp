@@ -402,10 +402,10 @@ inline int64_t json_required_int(const JsonVal& obj, const std::string& key) {
         throw std::runtime_error("Fail-closed: LoRA adapter_config.json missing numeric key '" + key + "'");
     }
     const JsonVal& v = obj.at(key);
-    if (!v.is_int && std::floor(v.num) != v.num) {
+    if (!v.is_integral_number()) {
         throw std::runtime_error("Fail-closed: LoRA adapter_config.json key '" + key + "' must be an integer");
     }
-    return v.is_int ? v.i64 : (int64_t)v.num;
+    return v.i64;
 }
 
 inline bool is_supported_target_name(const std::string& t) {

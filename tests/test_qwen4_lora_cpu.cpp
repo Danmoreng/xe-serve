@@ -229,6 +229,15 @@ static void test_scale_and_config_errors() {
     }, 8, 16.0, R"(["q_proj"])", "IA3");
     CHECK(throws_with([&] { (void)load_qwen4_lora_adapter(d2, spec40()); }, "peft_type"));
     std::filesystem::remove_all(d2);
+    // Out-of-range integer JSON fails closed instead of casting a huge double to int64 (undefined behavior).
+    {
+        const JsonVal huge = JsonParser::parse(R"({"r":1e300})");
+        CHECK(throws_with([&] { (void)detail::json_required_int(huge, "r"); }, "must be an integer"));
+        const JsonVal huge_int = JsonParser::parse(R"({"r":9223372036854775808})");
+        CHECK(throws_with([&] { (void)detail::json_required_int(huge_int, "r"); }, "must be an integer"));
+        const JsonVal ok = JsonParser::parse(R"({"r":8})");
+        CHECK(detail::json_required_int(ok, "r") == 8);
+    }
 }
 
 static void test_fail_closed() {
