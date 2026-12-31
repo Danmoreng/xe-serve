@@ -7670,104 +7670,6 @@ std::string Glm5NextModel::prefill_features() const {
     return out;
 }
 
-// Persistent two-rank worker pool for --ep 2: one reusable std::thread per rank, so a decode/verify step or prefill
-// chunk never spawns a thread. Each submission runs rank 0 and rank 1 jobs concurrently; both are joined before an
-// exception is rethrown so the peer never runs while the caller unwinds.
-class Glm5EpWorkers {
-public:
-    explicit Glm5EpWorkers(Dsv41EpPeer* peer) : peer_(peer) {
-        for (int i = 0; i < 2; ++i) {
-            w_[i].th = std::thread([this, i] { run_worker(i); });
-        }
-    }
-    ~Glm5EpWorkers() { stop(); }
-    Glm5EpWorkers(const Glm5EpWorkers&) = delete;
-    Glm5EpWorkers& operator=(const Glm5EpWorkers&) = delete;
-
-    void run(std::function<void()> rank0_job, std::function<void()> rank1_job) {
-        submit(0, std::move(rank0_job));
-        submit(1, std::move(rank1_job));
-        std::exception_ptr e0 = wait(0);
-        std::exception_ptr e1 = wait(1);
-        if (e0 || e1) {
-            if (peer_) peer_->notify_failure();
-            if (e0) std::rethrow_exception(e0);
-            std::rethrow_exception(e1);
-        }
-    }
-
-private:
-    struct Worker {
-        std::thread th;
-        std::mutex mu;
-        std::condition_variable cv;
-        std::function<void()> job;
-        uint64_t req = 0, done = 0;
-        std::exception_ptr err;
-        bool stop = false;
-    };
-    Dsv41EpPeer* peer_ = nullptr;
-    Worker w_[2];
-
-    void submit(int i, std::function<void()> fn) {
-        Worker& w = w_[i];
-        {
-            std::lock_guard<std::mutex> lk(w.mu);
-            if (w.stop) throw std::runtime_error("glm5_next: EP worker stopped");
-            w.job = std::move(fn);
-            w.err = nullptr;
-            ++w.req;
-        }
-        w.cv.notify_one();
-    }
-    std::exception_ptr wait(int i) {
-        Worker& w = w_[i];
-        std::unique_lock<std::mutex> lk(w.mu);
-        w.cv.wait(lk, [&] { return w.done >= w.req || w.stop; });
-        return w.err;
-    }
-    void run_worker(int i) {
-        Worker& w = w_[i];
-        for (;;) {
-            std::function<void()> job;
-            {
-                std::unique_lock<std::mutex> lk(w.mu);
-                w.cv.wait(lk, [&] { return w.stop || w.req > w.done; });
-                if (w.stop && w.req <= w.done) return;
-                job = std::move(w.job);
-            }
-            std::exception_ptr err;
-            try {
-                if (job) job();
-            } catch (...) {
-                err = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lk(w.mu);
-                w.job = nullptr;
-                w.err = err;
-                ++w.done;
-            }
-            if (err && peer_) peer_->notify_failure();
-            w.cv.notify_all();
-        }
-    }
-    void stop() noexcept {
-        for (int i = 0; i < 2; ++i) {
-            {
-                std::lock_guard<std::mutex> lk(w_[i].mu);
-                w_[i].stop = true;
-            }
-            w_[i].cv.notify_all();
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (w_[i].th.joinable()) {
-                try { w_[i].th.join(); } catch (...) {}
-            }
-        }
-    }
-};
-
 void Glm5NextPipeline::ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job) {
     if (!ep_workers_) throw std::runtime_error("glm5_next: EP worker pool is not initialized");
     ep_workers_->run(std::move(rank0_job), std::move(rank1_job));
@@ -7842,7 +7744,7 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
             stages_.push_back(std::make_unique<Glm5NextModel>(*runtimes_[(size_t)r], model_dir, mo));
         }
         for (auto& s : stages_) s->link_ep_peers();
-        ep_workers_ = std::make_unique<Glm5EpWorkers>(&ep_peer_);
+        ep_workers_ = std::make_unique<StageWorkerPool>(2, &ep_peer_);
         ep_mode_ = true;
         std::fprintf(stderr,
                      "[glm5_next] ep=2/2 2 ranks, full %d-layer stack on 2 GPUs, routed experts split e%%2, AllReduce: %s\n",

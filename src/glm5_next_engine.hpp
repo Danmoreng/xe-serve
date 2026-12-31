@@ -215,8 +215,6 @@ struct Glm5NextPipelineOptions {
     Glm5NextOptions model;
 };
 
-class Glm5EpWorkers;
-
 class Glm5NextPipeline {
 public:
     explicit Glm5NextPipeline(const std::string& model_dir, const Glm5NextPipelineOptions& opt);
@@ -300,7 +298,7 @@ private:
     bool peer_p2p_ = false;
     bool ep_mode_ = false;
     Dsv41EpPeer ep_peer_;
-    std::unique_ptr<Glm5EpWorkers> ep_workers_;
+    std::unique_ptr<StageWorkerPool> ep_workers_;
 };
 
 } // namespace xe2

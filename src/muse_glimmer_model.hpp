@@ -362,9 +362,6 @@ struct MuseGlimmerPipelineOptions {
     MuseGlimmerOptions model;
 };
 
-class MuseGlimmerTpWorkers;
-class MuseGlimmerPpWorkers;
-
 class MuseGlimmerPipeline {
 public:
     explicit MuseGlimmerPipeline(const std::string& model_dir, const MuseGlimmerPipelineOptions& opt);
@@ -531,8 +528,8 @@ private:
     bool peer_p2p_ = false;
     bool tp_mode_ = false;
     Dsv41EpPeer tp_peer_;
-    std::unique_ptr<MuseGlimmerTpWorkers> tp_workers_;
-    std::unique_ptr<MuseGlimmerPpWorkers> pp_workers_;
+    std::unique_ptr<StageWorkerPool> tp_workers_;
+    std::unique_ptr<StageWorkerPool> pp_workers_;
     std::vector<std::pair<int, std::vector<uint16_t>>> last_pp_taps_;
 };
 

@@ -8586,104 +8586,6 @@ DsYocoStageRows ds_yoco_stage_rows(const DeepseekV41Config& c, const std::vector
     return r;
 }
 
-// Persistent two-rank worker pool for --ep 2: one reusable std::thread per rank, so a decode/verify step or prefill
-// chunk never spawns a thread. Each submission runs rank 0 and rank 1 jobs concurrently; both are joined before an
-// exception is rethrown so the peer never runs while the caller unwinds.
-class Dsv41EpWorkers {
-public:
-    explicit Dsv41EpWorkers(Dsv41EpPeer* peer) : peer_(peer) {
-        for (int i = 0; i < 2; ++i) {
-            w_[i].th = std::thread([this, i] { run_worker(i); });
-        }
-    }
-    ~Dsv41EpWorkers() { stop(); }
-    Dsv41EpWorkers(const Dsv41EpWorkers&) = delete;
-    Dsv41EpWorkers& operator=(const Dsv41EpWorkers&) = delete;
-
-    void run(std::function<void()> rank0_job, std::function<void()> rank1_job) {
-        submit(0, std::move(rank0_job));
-        submit(1, std::move(rank1_job));
-        std::exception_ptr e0 = wait(0);
-        std::exception_ptr e1 = wait(1);
-        if (e0 || e1) {
-            if (peer_) peer_->notify_failure();
-            if (e0) std::rethrow_exception(e0);
-            std::rethrow_exception(e1);
-        }
-    }
-
-private:
-    struct Worker {
-        std::thread th;
-        std::mutex mu;
-        std::condition_variable cv;
-        std::function<void()> job;
-        uint64_t req = 0, done = 0;
-        std::exception_ptr err;
-        bool stop = false;
-    };
-    Dsv41EpPeer* peer_ = nullptr;
-    Worker w_[2];
-
-    void submit(int i, std::function<void()> fn) {
-        Worker& w = w_[i];
-        {
-            std::lock_guard<std::mutex> lk(w.mu);
-            if (w.stop) throw std::runtime_error("deepseek_v41: EP worker stopped");
-            w.job = std::move(fn);
-            w.err = nullptr;
-            ++w.req;
-        }
-        w.cv.notify_one();
-    }
-    std::exception_ptr wait(int i) {
-        Worker& w = w_[i];
-        std::unique_lock<std::mutex> lk(w.mu);
-        w.cv.wait(lk, [&] { return w.done >= w.req || w.stop; });
-        return w.err;
-    }
-    void run_worker(int i) {
-        Worker& w = w_[i];
-        for (;;) {
-            std::function<void()> job;
-            {
-                std::unique_lock<std::mutex> lk(w.mu);
-                w.cv.wait(lk, [&] { return w.stop || w.req > w.done; });
-                if (w.stop && w.req <= w.done) return;
-                job = std::move(w.job);
-            }
-            std::exception_ptr err;
-            try {
-                if (job) job();
-            } catch (...) {
-                err = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lk(w.mu);
-                w.job = nullptr;
-                w.err = err;
-                ++w.done;
-            }
-            if (err && peer_) peer_->notify_failure();
-            w.cv.notify_all();
-        }
-    }
-    void stop() noexcept {
-        for (int i = 0; i < 2; ++i) {
-            {
-                std::lock_guard<std::mutex> lk(w_[i].mu);
-                w_[i].stop = true;
-            }
-            w_[i].cv.notify_all();
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (w_[i].th.joinable()) {
-                try { w_[i].th.join(); } catch (...) {}
-            }
-        }
-    }
-};
-
 void DeepseekV41Pipeline::ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job) {
     if (!ep_workers_) throw std::runtime_error("deepseek_v41: EP worker pool is not initialized");
     ep_workers_->run(std::move(rank0_job), std::move(rank1_job));
@@ -8930,7 +8832,7 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         }
         ep_mode_ = true;
         for (auto& s : stages_) s->link_ep_peers();
-        ep_workers_ = std::make_unique<Dsv41EpWorkers>(&ep_peer_);
+        ep_workers_ = std::make_unique<StageWorkerPool>(2, &ep_peer_);
         std::fprintf(stderr, "[dsv41-ep] 2 ranks, full %d-layer stack on 2 GPUs, routed experts split e%%2, AllReduce: %s\n",
                      L, ep_peer_.p2p ? "P2P peer-store/tiled d2d" : "host-USM staging (no peer access or XE_PP_NO_P2P=1)");
         return;
@@ -9015,7 +8917,7 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         if (!L0Runtime::can_access_peer(*rts_[(size_t)k], *rts_[(size_t)k + 1])) peer_p2p_ = false;
     if (const char* e = std::getenv("XE_PP_NO_P2P"); e && *e && std::string(e) != "0") peer_p2p_ = false;
     for (int k = 0; k + 1 < plan_.stages; ++k) stages_[(size_t)k]->link_next(stages_[(size_t)k + 1].get(), peer_p2p_);
-    if (plan_.stages == 2) ep_workers_ = std::make_unique<Dsv41EpWorkers>(nullptr);
+    if (plan_.stages == 2) ep_workers_ = std::make_unique<StageWorkerPool>(2, nullptr);
     if (plan_.stages > 1)
         std::fprintf(stderr, "[dsv41-pp] %d stages, decode/verify hand-off: %s\n", plan_.stages,
                      peer_p2p_ ? "P2P device-to-device copy" : "pinned host staging (no peer access or XE_PP_NO_P2P=1)");

@@ -1079,8 +1079,6 @@ struct DeepseekV41PipelineOptions {
     DeepseekV41Options model;            // per-stage options (layer range and host bytes are set per stage)
 };
 
-class Dsv41EpWorkers;
-
 class DeepseekV41Pipeline {
 public:
     DeepseekV41Pipeline(const std::string& model_dir, const DeepseekV41PipelineOptions& opt);
@@ -1156,7 +1154,7 @@ private:
     void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
     bool ep_mode_ = false;
     Dsv41EpPeer ep_peer_;
-    std::unique_ptr<Dsv41EpWorkers> ep_workers_;
+    std::unique_ptr<StageWorkerPool> ep_workers_;
     bool peer_p2p_ = false;
     std::vector<std::unique_ptr<L0Runtime>> rts_;
     std::vector<std::unique_ptr<DeepseekV41Model>> stages_;
