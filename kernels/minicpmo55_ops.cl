@@ -1312,5 +1312,6 @@ kernel void mcpo_sdpa_bf16_d64(
 }
 
 #include "minicpmo55_voice.h"
+#include "minicpmo55_asr.h"
 
 #endif // !MINICPMO55_DECODE128_ONLY

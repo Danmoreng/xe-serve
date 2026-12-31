@@ -277,6 +277,9 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     if (!opts.voice_file.empty() && (!opts.load_talker || !manifest_.has_tts))
         throw std::invalid_argument("MiniCPM-o: native voice requires Talker weights");
     if (!opts.voice_file.empty()) MiniCPMO55Voice::check_header(opts.voice_file);
+    if (opts.asr_dir.empty() != opts.vad_file.empty() ||
+        (!opts.asr_dir.empty() && (!opts.load_audio || !manifest_.has_audio)))
+        throw std::invalid_argument("MiniCPM-o: microphone captions require audio, ASR and VAD weights");
 
     l0_.allow_kernel_spills_ = opts.allow_spills;
 
@@ -519,6 +522,12 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
     }
     if (!opts.voice_file.empty())
         voice_ = std::make_unique<MiniCPMO55Voice>(l0_, mod_mcpo_, opts.voice_file);
+    if (!opts.asr_dir.empty()) {
+        auto muse = l0_.load_module(kdir, "muse_glimmer_ops", flags_256);
+        CohereAsrNano::Modules modules{mod_ops_, mod_vis_, mod_q4_128_, mod_mcpo_, muse};
+        vad_ = std::make_unique<SileroVad>(l0_, mod_mcpo_, opts.vad_file);
+        asr_ = std::make_unique<CohereAsrNano>(l0_, modules, opts.asr_dir);
+    }
 
     reset_state();
 
@@ -530,6 +539,8 @@ MiniCPMO55Engine::MiniCPMO55Engine(const MiniCPMO55LoadOptions& opts)
 }
 
 MiniCPMO55Engine::~MiniCPMO55Engine() {
+    asr_.reset();
+    vad_.reset();
     voice_.reset();
     talker_.reset();
     audio_.reset();

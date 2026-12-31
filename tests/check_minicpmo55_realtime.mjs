@@ -46,12 +46,13 @@ class Channel {
     await this.take('session.queue_done');
     assert.equal(this.ws.protocol,'map.realtime');
   }
-  async start(audio) {
+  async start(audio,transcription='off') {
     await this.queued();
-    this.send({type:'session.init',payload:{fc_duplex:false,generate_audio:audio,xe:{version:1,seed:123456}}});
+    this.send({type:'session.init',payload:{fc_duplex:false,generate_audio:audio,xe:{version:1,seed:123456,transcription}}});
     const init=await this.take('session.created');
     assert.equal(init.session_config.generate_audio,audio);
     assert.ok(init.session_config.xe.interrupt);
+    assert.equal(init.session_config.xe.transcription,transcription);
   }
   append(id,data) {this.send({type:'input.append',input:{input_id:id,...data}});}
   async end() {
@@ -62,7 +63,7 @@ class Channel {
 }
 
 await status(false);
-const {model}=await get('/v1/realtime/status');
+const {model,realtime}=await get('/v1/realtime/status');
 function rejectUpgrade(path,headers,expected) {
   return new Promise((ok,fail)=>{
     const req=request(origin+path,{headers:{
@@ -120,7 +121,10 @@ await status(false);
 for(const [event,code] of [
   [{type:'session.init',payload:{fc_duplex:true}},'invalid_request'],
   [{type:'session.init',payload:{ref_audio_path:'never-open'}},'unsupported_option'],
-  [{type:'input.append',input:{input_id:'bad',audio_base64:'AAAA'}},'invalid_media']
+  [{type:'session.init',payload:{xe:{version:1,transcription:'bad'}}},'invalid_request'],
+  [{type:'input.append',input:{input_id:'bad',audio_base64:'AAAA'}},'invalid_media'],
+  [{type:'session.close',tail:{input_id:'no-mic',audio_base64:Buffer.alloc(64000).toString('base64')}},'invalid_request'],
+  ...(!realtime.transcription ? [[{type:'session.init',payload:{xe:{version:1,transcription:'auto'}}},'invalid_request']] : [])
 ]) {
   const c=new Channel();
   if (event.type==='session.init') await c.queued();
@@ -136,8 +140,9 @@ if(question && frame) {
   const mic=readFileSync(question);
   const jpeg=readFileSync(frame).toString('base64');
   const c=new Channel();
-  await c.start(true);
+  await c.start(true,realtime.transcription?'auto':'off');
   let caption='',done=false;
+  const heard=new Map();
   const pcm=[];
   for(let n=0;n<32 && !done;n++) {
     const samples=new Float32Array(16000);
@@ -146,6 +151,14 @@ if(question && frame) {
     c.append(String(n),{audio_base64:Buffer.from(samples.buffer).toString('base64'),video_frames:[jpeg]});
     for(;;) {
       const e=await c.take();
+      if(e.type==='xe.transcript') {
+        assert.ok(realtime.transcription && Number(e.input_id)<=n);
+        const previous=heard.get(e.id);
+        assert.ok(!previous?.final);
+        if(previous) assert.equal(previous.input_id,e.input_id);
+        heard.set(e.id,e);
+        continue;
+      }
       assert.equal(e.input_id,String(n));
       if(e.type==='xe.unit.committed') {
         assert.equal(e.audio_rows,10);
@@ -165,11 +178,81 @@ if(question && frame) {
     }
   }
   assert.ok(done && caption && pcm.length);
+  if(realtime.transcription) {
+    const final=[...heard.values()].filter(e=>e.final && e.text);
+    assert.ok(final.length);
+    console.log('PASS microphone captions',final.map(e=>e.text));
+  }
   const waveform=Buffer.concat(pcm);
   if(output) writeFileSync(output,waveform,{flag:'wx'});
   console.log('PASS',waveform.length/4,'samples',caption);
   await c.end();
   await status(false);
+}
+if(realtime.transcription && question) {
+  // Closing with a padded microphone tail must never invoke the Talker.
+  const mic=readFileSync(question);
+  const c=new Channel();
+  await c.start(Boolean(realtime.audio_output),'auto');
+  let final='';
+  for(let n=0;n<3;n++) {
+    const samples=new Float32Array(16000);
+    for(let j=0;j<16000 && n*32000+2*j+1<mic.length;j++)
+      samples[j]=mic.readInt16LE(n*32000+2*j)/32768;
+    const audio_base64=Buffer.from(samples.buffer).toString('base64');
+    if(n===2) c.send({type:'session.close',tail:{input_id:String(n),audio_base64}});
+    else c.append(String(n),{audio_base64});
+    for(;;) {
+      const e=await c.take();
+      if(e.type==='xe.transcript' && e.final) final=e.text;
+      if(e.type===(n<2?'xe.unit.committed':'session.closed')) break;
+      if(n===2) {
+        assert.equal(e.type,'xe.transcript');
+        assert.ok(e.final || !e.text,'do not decode a redundant draft on close');
+      }
+    }
+  }
+  assert.ok(final);
+  assert.equal((await c.closed).code,1000);
+  await status(false);
+  console.log('PASS final microphone-only tail',final);
+
+  // The speech fixture must begin with two seconds of uninterrupted speech.
+  // Interruption retires assistant output only. A reset abandons the current
+  // microphone draft but may never reuse a transcript identity.
+  if(process.env.TEST_CONTINUOUS_MIC==='1') {
+    assert.ok(mic.length>=64000,'continuous microphone fixture needs two full seconds of s16 audio');
+    const d=new Channel();
+    await d.start(false,'auto');
+    const capture=async (id,n)=>{
+      const samples=new Float32Array(16000);
+      for(let j=0;j<16000;j++) samples[j]=mic.readInt16LE(n*32000+2*j)/32768;
+      d.append(id,{audio_base64:Buffer.from(samples.buffer).toString('base64')});
+      const updates=[];
+      for(;;) {
+        const e=await d.take();
+        if(e.type==='xe.transcript') updates.push(e);
+        if(e.type==='xe.unit.committed') return updates;
+      }
+    };
+    const [opened]=await capture('before',0);
+    assert.ok(opened && !opened.final);
+    d.send({type:'xe.interrupt',epoch:1,turn_id:0,played_samples:0});
+    assert.equal((await d.take('xe.interrupted')).epoch,2);
+    const continued=await capture('continued',1);
+    assert.ok(continued.length && continued.every(e=>e.id===opened.id && !e.final));
+    d.send({type:'xe.reset',epoch:2,turn_id:0,played_samples:0});
+    assert.equal((await d.take('xe.interrupted')).recovery,'fresh_context');
+    const [fresh]=await capture('after',0);
+    assert.ok(fresh && fresh.id>opened.id && fresh.input_id==='after');
+    d.send({type:'session.close'});
+    const terminal=await d.take('xe.transcript');
+    assert.ok(terminal.final && terminal.id===fresh.id);
+    await d.take('session.closed');
+    assert.equal((await d.closed).code,1000);
+    await status(false);
+    console.log('PASS interrupt preserves microphone drafts and reset retires identity');
+  }
 }
 const lost=new Channel();
 await lost.start(false);
