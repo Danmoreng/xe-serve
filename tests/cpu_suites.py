@@ -243,6 +243,7 @@ SUITES = [
     cpp("test_http_timings", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_tool_call_abandoned_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_call_arg_order_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_mtp_depth_gate_cpu"),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),

@@ -742,10 +742,41 @@ JsonVal coerce_tool_param_value(const std::string& raw, const std::string& decla
     return str_val;
 }
 
+// The model can stop inside a parameter value and begin another call there: "<parameter=command>\nls\nWait, first:\n
+// <tool_call>\n<function=Read>...</function>". Read as part of the value, that call becomes a command nobody wrote. A value
+// may also QUOTE a whole call; then the closing tags of the value and of its function follow the quotation. BODY (what
+// follows the outer <tool_call>) holds an abandoned call when a call opened inside a value ends and no closing tag of the
+// outer one comes after it. A quotation that stops halfway looks the same: its missing closing tags are taken from the
+// outer call. So such a body is no call at all, and the inner one is not run either.
+bool holds_abandoned_qwen_call(std::string_view body) {
+    constexpr std::string_view open = "<tool_call>", fn_open = "<function=", fn_close = "</function>";
+    constexpr std::string_view param_open = "<parameter=", param_close = "</parameter>";
+    bool in_value = false;                                // of the outer call
+    bool in_call = false, in_param = false, ended = false; // of the calls inside that value
+    for (size_t at = body.find('<'); at != body.npos; at = body.find('<', at + 1)) {
+        const std::string_view rest = body.substr(at);
+        if (rest.starts_with(open)) {
+            const size_t fn = rest.find_first_not_of(" \t\r\n", open.size());
+            if (in_value && fn != rest.npos && rest.substr(fn).starts_with(fn_open)) { in_call = true; in_param = false; }
+        } else if (rest.starts_with(param_open)) {
+            in_param = in_call;
+            in_value = true;
+        } else if (rest.starts_with(param_close)) {
+            if (!in_param) in_value = in_call = ended = false; // the outer value ends: what stood in it was a quotation
+            in_param = false;
+        } else if (rest.starts_with(fn_close) && !in_param) {
+            ended = in_call; // else the outer function ends, or the tag is text
+            in_call = false;
+        }
+    }
+    return ended;
+}
+
 // Qwen4 XML. Consume the entire body so a truncated parameter cannot turn into a zero-argument call.
 bool parse_xml_tool_call(std::string_view body,
                          const std::unordered_map<std::string, ToolParamSchema>& schemas,
                          ParsedToolCall& out, bool framed = true) {
+    if (holds_abandoned_qwen_call(body)) return false;
     constexpr std::string_view fn_open = "<function=", fn_close = "</function>";
     constexpr std::string_view param_open = "<parameter=", param_close = "</parameter>";
     if (!body.starts_with(fn_open) || !body.ends_with(fn_close)) return false;
@@ -1284,16 +1315,20 @@ public:
                 // truncated prefix parse, so take the LAST candidate whose body parses as a whole call
                 // (bodies spanning a second opener never parse, so sequential calls are unaffected);
                 // cap the probes and fall back to the textual heuristic when none does.
+                // A body that seems to hold an abandoned call may turn out to quote one: wait for more closing tags or the end.
                 size_t pos = std::string::npos;
+                bool undecided = false;
                 if (format_ == ToolFormat::Qwen && (open_id_ < 0 || literal_call_)) {
                     for (size_t cand = hold_.find(close_), probes = 0;
                          cand != std::string::npos && probes < 64;
                          cand = hold_.find(close_, cand + close_.size()), ++probes) {
                         ParsedToolCall probe;
-                        if (parse_tool_call_body(hold_.substr(0, cand), schemas_, probe)) pos = cand;
+                        const std::string body = hold_.substr(0, cand);
+                        if (parse_tool_call_body(body, schemas_, probe)) pos = cand;
+                        else undecided = holds_abandoned_qwen_call(ascii_trim(body));
                     }
                 }
-                if (pos == std::string::npos)
+                if (pos == std::string::npos && !undecided)
                     pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
                           : (format_ == ToolFormat::Glm || format_ == ToolFormat::Hy41) ? hold_.find(close_)
                           : open_id_ >= 0 && !literal_call_ ? find_control(close_) : find_text_close();

@@ -411,6 +411,14 @@ void test_wire() {
     check(cb.size() == 1 && cb[0].stopped && cb[0].input == R"({"file_path":"/w/a.txt","old_string":"one two"})" &&
               cut.stop_reason == "max_tokens" && cut.r.tool_call_cut && cut.r.tool_calls.empty(),
           "cut: the open block closes with the complete parameters, stop_reason max_tokens");
+    // A call given up inside a value for another one: its block closes with its complete parameter, and neither runs.
+    std::vector<int32_t> given_up{kToolCall, kFn, kPath, kOldOpen, kOld};
+    given_up.insert(given_up.end(), kCall.begin(), kCall.end());
+    const Wire next = run(tok, given_up, true);
+    const auto nb = client_blocks(next.sse);
+    check(nb.size() == 1 && nb[0].stopped && nb[0].input == R"({"file_path":"/w/a.txt"})" &&
+              next.stop_reason == "end_turn" && next.r.tool_call_cut && next.r.tool_calls.empty(),
+          "given up: one block, closed with its complete parameter, stop_reason end_turn");
     const Wire cut_whole = run(tok, cut_script, false, 0, "length");
     check(client_blocks(cut_whole.sse).empty() && cut_whole.stop_reason == "max_tokens", "cut: the whole-call path sends no block (#170)");
 }
