@@ -805,7 +805,13 @@ static void test_shared_verify_min_m_gate() {
     const Fmt non_xq[] = {Fmt::Bf16, Fmt::Int4, Fmt::Manifold, Fmt::K8V4};
     const int kMaxBatch = 16;
 
-    // Default gate: all formats (including Int8Xq) keep M=1 on fast per-row kernel and activate at M >= 2.
+    // Out of the box Int8Xq is off at every M, so INT8 verify uses the same per-row kernels as serial and multi-slot.
+    for (int m : {1, 2, 4, 8, 16}) {
+        CHECK(!qsa_shared_verify_allows(Fmt::Int8Xq, m, kMaxBatch, QsaSharedVerifyGate{}),
+              "Int8Xq must be opt-in, but the default gate allows M=%d", m);
+    }
+
+    // Int8Xq opted in: all formats keep M=1 on the fast per-row kernel and activate at M >= 2.
     const QsaSharedVerifyGate def_gate{/*shared_kv_enabled=*/true, /*xq_i8_enabled=*/true, /*min_m_override=*/0};
     CHECK(qsa_shared_verify_min_m(Fmt::Int8Xq, 0) == 2, "Int8Xq default min_m must be 2");
     CHECK(!qsa_shared_verify_allows(Fmt::Int8Xq, 1, kMaxBatch, def_gate), "Int8Xq must keep M=1 on per-row kernel");
@@ -854,7 +860,7 @@ static void test_shared_verify_min_m_gate() {
     CHECK(qsa_shared_verify_allows(Fmt::Int8Xq, 4, kMaxBatch, ov4), "override=4 must allow M=4");
     CHECK(!qsa_shared_verify_allows(Fmt::Bf16, 3, kMaxBatch, ov4), "override=4 must reject BF16 M=3");
     CHECK(qsa_shared_verify_allows(Fmt::Bf16, 4, kMaxBatch, ov4), "override=4 must allow BF16 M=4");
-    std::printf("[min-m-gate] Int8Xq min_m=1; BF16/Int4/Manifold/k8v4 min_m=2; rollback & override gates: OK\n");
+    std::printf("[min-m-gate] Int8Xq opt-in; min_m=2 for every format; rollback & override gates: OK\n");
 }
 
 int main() {
