@@ -272,13 +272,15 @@ def verify_all(
         exp_m16 = bresenham_mask16(n16 & 15)
         require(m16 == exp_m16, f"prefill_dispatch.hpp drift: n16={n16} m16=0x{m16:04X} != 0x{exp_m16:04X}")
 
-    # 8. State-bit masking & FP16 magic-bias overflow guards across OpenCL kernels
+    # 8. State-bit masking & ActQ overflow/finiteness guards across OpenCL kernels
     require(re.search(r"v4_bsum_b16_6400\s*\(\s*const\s+ushort\s+s\s*\)", dec_src) is not None, "b16 must mask to ushort")
     require("s18 & 0x3FFFFu" in dec_src, "decode.cl b18 must mask & 0x3FFFFu")
     require("s18 & 0x3FFFFu" in prefill_src, "prefill.cl b18 must mask & 0x3FFFFu")
     require("s18 & 0x3FFFFu" in moe_src, "moe.cl b18 must mask & 0x3FFFFu")
-    require("rmax <= 65504.0f" in prefill_src, "prefill.cl FP16 magic-bias must guard rmax <= 65504.0f")
-    require("rmax <= 500.0f" in prefill_src, "prefill.cl 0x3600 path must guard rmax <= 500.0f")
+    require("isfinite(rmax) && (rmax > 1e-12f)" in prefill_src, "prefill.cl ActQ must guard isfinite(rmax) && (rmax > 1e-12f)")
+    if "V4_BIAS_6600" in prefill_src:
+        require("rmax <= 65504.0f" in prefill_src, "prefill.cl FP16 magic-bias must guard rmax <= 65504.0f")
+        require("rmax <= 500.0f" in prefill_src, "prefill.cl 0x3600 path must guard rmax <= 500.0f")
     require("0xA92A" not in prefill_src and "0xA92A" not in dec_src and "0xA92A" not in moe_src, "forbidden 0xA92A typo in kernels")
 
     return checks
@@ -293,7 +295,7 @@ def run_negative_self_tests(args: tuple[str, ...]) -> int:
         ("batch_xmx MUL1_MULT typo", 6, batch_src.replace("0x83DCD12Du", "0x83DCD12Eu", 1)),
         ("moe.cl struct field rename", 7, moe_src.replace("uint  down_mask16;", "uint  down_mask_bad;", 1)),
         ("prefill.cl drop 0x3FFFFu mask", 5, prefill_src.replace("s18 & 0x3FFFFu", "s18")),
-        ("prefill.cl drop 65504 guard", 5, prefill_src.replace("rmax <= 65504.0f", "rmax <= 99999.0f", 1)),
+        ("prefill.cl drop isfinite(rmax) guard", 5, prefill_src.replace("isfinite(rmax) && (rmax > 1e-12f)", "rmax > 1e-12f")),
     ]
     for label, idx, mutated in mutations:
         mut_args = list(args)

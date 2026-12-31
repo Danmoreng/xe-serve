@@ -20,6 +20,7 @@ inline ushort f32_to_bf16(float f) {
     return intel_convert_bfloat16_as_ushort(f);
 }
 
+#ifndef QWEN4_OPS_DECODE128_ONLY
 // 1. Broadcast [M, H] BF16 embeddings -> [M, 4*H] BF16 (4 identical HC streams)
 //    Grid: (ceil((H/8)/256), M, 1), Local: (256, 1, 1). One work-item copies one uint4
 //    (8 BF16 lanes) into each stream, so every subgroup moves four aligned 256-byte stores.
@@ -341,7 +342,6 @@ kernel void qwen4_hc_up_gate_mix_bf16(
 
 // 5. BF16 general linear (for BF16 weights: PLE key/val, indexer, R0 BF16 dense, MTP fc)
 //    Grid: (ceil(N/16), M, 1), Local: (128, 1, 1) [8 subgroups split K, each subgroup computes 16 output cols]
-#ifndef QWEN4_OPS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_bf16_linear(
     global const ushort* restrict X, // [M, K] BF16
@@ -404,6 +404,7 @@ inline void q4_st_f4(global ushort* p, float4 v) {
 inline float q4_bf_lo(uint u) { return bf16_to_f32((ushort)u); }
 inline float q4_bf_hi(uint u) { return bf16_to_f32((ushort)(u >> 16)); }
 
+#ifndef QWEN4_OPS_DECODE128_ONLY
 // 6. PLE Gate + Grouped Norms (norm_key, norm_query, norm_conv) in ONE kernel
 //    Fast H=2048 Grid: (1, M, 1), Local: (256, 1, 1) (all 4 streams packed per token);
 //    legacy/generic Grid: (4, M, 1), Local: (256, 1, 1)
@@ -760,6 +761,7 @@ kernel void qwen4_ple_dilated_conv_add_bf16(
         }
     }
 }
+#endif // QWEN4_OPS_DECODE128_ONLY
 
 // 8. Qwen4 GDN Per-Head Gated RMSNorm with SIGMOID gate (Risk #1 & #2)
 //    y[v] = bf16(rmsnorm(o, eps)) * norm_w[v] * sigmoid(z[v])
@@ -815,6 +817,7 @@ kernel void qwen4_gdn_norm_sigmoid_gate_bf16(
     intel_sub_group_block_write_us8(y_out + o_base, yv);
 }
 
+#ifndef QWEN4_OPS_DECODE128_ONLY
 // 9a. QSA Indexer Q norm + partial RoPE (64 dims) + Raw K 64-slot ring write
 //     Grid: (5, M, 1), Local: (64, 1, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -976,6 +979,7 @@ kernel void qwen4_qsa_indexer_score_f32(
         scores_out[(long)m * score_stride + g] = (d0 + d1 + d2 + d3) * 0.08838834764831845f;
     }
 }
+#endif // QWEN4_OPS_DECODE128_ONLY
 
 // Pair-aggregate a histogram increment. Inactive lanes pass 0xFFFFFFFF and add nothing.
 // Every lane in the subgroup must call this; the count is exact.
@@ -2284,6 +2288,7 @@ kernel void qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16(
 #undef Q4RW_OPS_ADD
 #undef Q4RW_OPS_PACK
 
+#ifndef QWEN4_OPS_DECODE128_ONLY
 // 13. MTP Pre-FC Norms (parametrized grouped_2048 = 0 or 1) + Broadcast Add
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_mtp_pre_fc_norms_bf16(
@@ -2459,6 +2464,7 @@ kernel void qwen4_bf16_gemv_m(
         Y[(long)lane * N + col] = f32_to_bf16(sum);
     }
 }
+#endif // QWEN4_OPS_DECODE128_ONLY
 
 // Wave 4 D3-c: Branchless high-occupancy BF16 GEMV for M=1..4 (NSG=8 or 16 SGs/WG)
 // Eliminates runtime M branches and raises gdn_ab (N=64) / router (N=257) occupancy to 50-100%!
@@ -5549,15 +5555,6 @@ kernel void qwen4_gdn_conv_silu_prefill_bf16(
 //        - Lane l owns 8 contiguous channels [cbase + 8*l + 0..7] -> coalesced uint4 I/O and
 //          identical (s0*s0+s1*s1)+(s2*s2+s3*s3)+... reduction order to qwen4_gdn_prep_qkab_f32.
 //      Grid: (ceil((2*Hk + Hv) / 8), ceil(M / 16), 1), Local: (128, 1, 1) [8 SGs = 8 heads/WG, 128-GRF]
-inline float8 q4_u4_bf16_to_f8(const uint4 p) {
-    return (float8)(
-        as_float((p.x & 0xFFFFu) << 16), as_float(p.x & 0xFFFF0000u),
-        as_float((p.y & 0xFFFFu) << 16), as_float(p.y & 0xFFFF0000u),
-        as_float((p.z & 0xFFFFu) << 16), as_float(p.z & 0xFFFF0000u),
-        as_float((p.w & 0xFFFFu) << 16), as_float(p.w & 0xFFFF0000u)
-    );
-}
-
 __attribute__((always_inline))
 inline float8 q4_us8_bf16_to_f8(ushort8 v) {
     return (float8)(
@@ -12460,16 +12457,6 @@ kernel void qwen4_router_topk8_group_m16(
 // =========================================================================
 // Compressed full-attention KV cache (per-token/per-kv-head symmetric INT8 + FP32 scale)
 // =========================================================================
-inline int qwen4_i8_byte(uint u, int idx) {
-    uint b = (u >> (8 * idx)) & 0xFFu;
-    return ((b & 0x80u) != 0u) ? ((int)b - 256) : (int)b;
-}
-inline uint qwen4_pack_i8_pair_bf16(uint u, int idx) {
-    int c0 = qwen4_i8_byte(u, idx);
-    int c1 = qwen4_i8_byte(u, idx + 1);
-    return (uint)f32_to_bf16((float)c0) | ((uint)f32_to_bf16((float)c1) << 16);
-}
-
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_qkv_gate_norm_rope_store_i8(
     global const ushort* restrict qkv_gate_in, // [M, Hq*512 + 2*Hkv*256]

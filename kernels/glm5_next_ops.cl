@@ -484,9 +484,6 @@ inline float g5_e4m3_to_f_raw(uint c) {
     ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
     return convert_float(as_half(h));
 }
-inline float g5_e4m3_to_f(uint c) {
-    return g5_e4m3_to_f_raw(c) * 256.0f;
-}
 __attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_fp8w128_linear_bf16(

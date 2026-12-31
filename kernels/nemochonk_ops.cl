@@ -47,15 +47,13 @@ inline float nc_e2m1_raw(uint c) {
 }
 inline half8 nc_e2m1_u32_to_h8(uint w) { return xe2_e2m1_u32_to_h8(w); }
 inline float8 nc_e2m1_u32_to_f8(uint w) { return convert_float8(nc_e2m1_u32_to_h8(w)); }
-inline float nc_e2m1_to_f(uint c) { return nc_e2m1_raw(c) * 16384.0f; }
-// Exact FP8 E4M3FN (8-bit) -> fp32 unscaled (2^-8 * val) and full value.
+// Exact FP8 E4M3FN (8-bit) -> fp32 unscaled (2^-8 * val).
 inline float nc_e4m3_raw(uint c) {
     ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
     return convert_float(as_half(h));
 }
 inline half8 nc_e4m3_u32x2_to_h8(uint w0, uint w1) { return xe2_e4m3_u32x2_to_h8(w0, w1); }
 inline float8 nc_e4m3_u32x2_to_f8(uint w0, uint w1) { return convert_float8(nc_e4m3_u32x2_to_h8(w0, w1)); }
-inline float nc_e4m3_to_f(uint c) { return nc_e4m3_raw(c) * 256.0f; }
 // Exact UE8M0 -> 2^(c - 127)
 inline float nc_e8m0_to_f(uint c) { return c == 0u ? 0x1p-127f : as_float((c & 0xFFu) << 23); }
 

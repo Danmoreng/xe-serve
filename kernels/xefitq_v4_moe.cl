@@ -117,15 +117,6 @@ inline float xm_fwht16_lane(float x, const int lane) {
     return x;
 }
 
-inline float xm_fwht16_fast(float x, const uint m1, const uint m2, const uint m4, const uint m8) {
-    float o;
-    o = sub_group_shuffle_xor(x, 1); x = as_float(as_uint(x) ^ m1) + o;
-    o = sub_group_shuffle_xor(x, 2); x = as_float(as_uint(x) ^ m2) + o;
-    o = sub_group_shuffle_xor(x, 4); x = as_float(as_uint(x) ^ m4) + o;
-    o = sub_group_shuffle_xor(x, 8); x = as_float(as_uint(x) ^ m8) + o;
-    return x;
-}
-
 inline void xm_fwht128_sg16(float v[8], const int lane) {
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -1477,20 +1468,6 @@ inline float8 xm_fwht16_fast_f8(float8 x, const uint m1, const uint m2, const ui
     return x;
 }
 
-// Exact FP32 128-point Sylvester FWHT (0-ULP bit-identical to xm_fwht128_sg16)
-inline float8 xm_fwht128_fp32_raw(const float8 x, const uint m1, const uint m2, const uint m4, const uint m8) {
-    const float8 t = xm_fwht16_fast_f8(x, m1, m2, m4, m8);
-    const float a0 = t.s0 + t.s1, a1 = t.s0 - t.s1, a2 = t.s2 + t.s3, a3 = t.s2 - t.s3;
-    const float a4 = t.s4 + t.s5, a5 = t.s4 - t.s5, a6 = t.s6 + t.s7, a7 = t.s6 - t.s7;
-    const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
-    const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
-    return (float8)(
-        (b0 + b4), (b1 + b5),
-        (b2 + b6), (b3 + b7),
-        (b0 - b4), (b1 - b5),
-        (b2 - b6), (b3 - b7));
-}
-
 inline float8 xm_fwht128_fp32(const float8 x, const uint m1, const uint m2, const uint m4, const uint m8) {
     const float8 t = xm_fwht16_fast_f8(x, m1, m2, m4, m8);
     const float a0 = t.s0 + t.s1, a1 = t.s0 - t.s1, a2 = t.s2 + t.s3, a3 = t.s2 - t.s3;
@@ -2705,14 +2682,6 @@ __kernel void xefitq_v4_moe_bucket_silu_actq_g128_s8(
 // ---------------------------------------------------------------------------
 // Direct-register VNNI B-operand unpackers for Bucketed XMX (zero-shuffle ch=lane>>3)
 // ---------------------------------------------------------------------------
-inline uchar xm_s8_3600_one(const ushort s) {
-    const uint b = xm_bsum_b16_6400(s);
-    const half t = fma(as_half((ushort)b), as_half((ushort)XM_C_H_BITS), as_half((ushort)XM_D_H_BITS));
-    const half y = fma(t, fma(as_half((ushort)XM_C1_3600_BITS), t * t, as_half((ushort)XM_C0_3600_BITS)),
-                       as_half((ushort)XM_BIAS_3600));
-    return (uchar)(as_ushort(y) & 0xFFu);
-}
-
 inline uint xm_quad_s8_3600(const ushort s0, const ushort s1, const ushort s2, const ushort s3) {
     const ushort2 b01 = (ushort2)((ushort)xm_bsum_b16_6400(s0), (ushort)xm_bsum_b16_6400(s1));
     const ushort2 b23 = (ushort2)((ushort)xm_bsum_b16_6400(s2), (ushort)xm_bsum_b16_6400(s3));

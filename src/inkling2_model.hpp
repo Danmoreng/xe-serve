@@ -201,14 +201,10 @@ public:
     ze_kernel_handle_t k_attn_res_128_ = nullptr;
     ze_kernel_handle_t k_pair_rms_norm_128_ = nullptr;
     ze_kernel_handle_t k_blend_rms_norm_128_ = nullptr;
-    ze_kernel_handle_t k_bf16_gemv_f32_128_ = nullptr;
-    ze_kernel_handle_t k_ctrl_down_bf16_128_ = nullptr;
-    ze_kernel_handle_t k_ctrl_up_f32_128_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w2_expert_128_ = nullptr;
     ze_kernel_handle_t k_moe_reduce_sconv_128_ = nullptr;
     ze_kernel_handle_t k_prologue_all_128_ = nullptr;
     ze_kernel_handle_t k_attn_local_1pass_128_ = nullptr;
-    ze_kernel_handle_t k_sconv_attn_res_m1_128_ = nullptr;
     ze_kernel_handle_t k_moe_red_sconv_ar_m1_128_ = nullptr;
     ze_kernel_handle_t k_msg_pair_rms_128_ = nullptr;
     ze_kernel_handle_t k_router_topk_128_ = nullptr;
@@ -228,9 +224,6 @@ public:
     ze_kernel_handle_t k_pair_rms_norm_ = nullptr;
     ze_kernel_handle_t k_blend_rms_norm_ = nullptr;
     ze_kernel_handle_t k_bf16_gemv_bf16_ = nullptr;
-    ze_kernel_handle_t k_bf16_gemv_f32_ = nullptr;
-    ze_kernel_handle_t k_ctrl_down_bf16_ = nullptr;
-    ze_kernel_handle_t k_ctrl_up_f32_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w2_expert_ = nullptr;
     ze_kernel_handle_t k_moe_reduce_sconv_ = nullptr;
     ze_kernel_handle_t k_prologue_all_ = nullptr;
@@ -245,7 +238,6 @@ public:
     ze_kernel_handle_t k_argmax_final_ = nullptr;
     ze_kernel_handle_t k_ctrl_up_lane_ = nullptr;   // decode / verify ctrl up (M <= 16)
     ze_kernel_handle_t k_wo_xmx_k4_ = nullptr;      // decode / verify wo (M <= 16)
-    ze_kernel_handle_t k_sconv_attn_res_m1_ = nullptr;
     ze_kernel_handle_t k_moe_red_sconv_ar_m1_ = nullptr;
     ze_kernel_handle_t k_msg_pair_rms_ = nullptr;
     ze_kernel_handle_t k_moe_group_routes_ = nullptr;

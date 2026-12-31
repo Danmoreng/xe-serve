@@ -53,17 +53,17 @@ TARGETS = [
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
      19, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_", "xe2_sample_")),
-    # 61 = 60 (39 pruned live kernels + 21 Inkling-2 XMX prefill & decode kernels, #126) + 1 sorted softcap SwiGLU+asum.
+    # 57 = 61 - 4 dead kernels (ink2_bf16_gemv_f32, ink2_ctrl_down_bf16, ink2_ctrl_up_f32, ink2_sconv_attn_res_m1).
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     61, True, None),
+     57, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DINKLING2_DECODE128_ONLY",
-     25, False, (
+     21, False, (
          "ink2_embed_norm", "ink2_rms_norm", "ink2_pair_rms_norm", "ink2_blend_rms_norm", "ink2_msg_pair_rms",
-         "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_s", "ink2_rel_attn_decode", "ink2_rel_attn_prefill_s",
+         "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_s",
          "ink2_rel_attn_local_1pass", "ink2_rel_attn_combine_gate_sink", "ink2_sconv_", "ink2_moe_reduce_sconv",
-         "ink2_bf16_gemv_f32", "ink2_ctrl_down_bf16", "ink2_ctrl_up_f32", "ink2_router_topk",
+         "ink2_router_topk",
          "ink2_nvfp4_moe_w13_swiglu", "ink2_nvfp4_moe_w2_expert",
          "ink2_mxfp8_moe_w13_swiglu", "ink2_mxfp8_moe_w2_combine", "ink2_argmax",
          "ink2_exl3_swiglu_softcap_had128_f16", "ink2_logit_softcap_f32",
@@ -80,10 +80,10 @@ TARGETS = [
      12, True, None),
     ("hy41_ops", "hy41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     50, True, None),
+     48, True, None),
     ("hy41_ops_decode128", "hy41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DHY41_DECODE128_ONLY",
-     46, True, None),
+     43, True, None),
     ("hy41_xmx_ops", "hy41_xmx_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      22, True, None),
@@ -92,7 +92,7 @@ TARGETS = [
      12, True, None),
     ("hy41_dfly_ops", "hy41_dfly_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     21, True, None),
+     20, True, None),
     ("hy41_gpu_route", "hy41_gpu_route.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      6, True, None),
@@ -143,20 +143,18 @@ TARGETS = [
      12, True, None),
     ("xebit3_kernels_decode128", "xebit3_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DXEBIT3_DECODE128_ONLY",
-     9, False, (
-         "xebit3_decode_fused", "xebit3_dpas_m8", "xebit3_dpas_m16", "xebit3_dpas_m32", "xebit3_dpas_m64",
+     8, False, (
+         "xebit3_decode_fused", "xebit3_dpas_m8", "xebit3_dpas_m16", "xebit3_dpas_m32",
      )),
-    # 40 = 75 - 35 dead kernels (TurboQuant, MLX, legacy BF16/GSK2/MoE-tile prototypes).
+    # 39 = 40 - 1 dead kernel (hf_dpas_m64_n16); decode128 prunes 8 prefill-only MoE/m64 kernels.
     ("hf_int4_kernels", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     40, True, None),
+     39, True, None),
     ("hf_int4_kernels_decode128", "hf_int4_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DHF_INT4_DECODE128_ONLY",
-     37, False, (
+     28, False, (
          "hf_decode_fused", "hf_moe_pair", "fused_fwht",
-         "hf_moe_bucket", "hf_moe_actq16_scatter", "hf_moe_dpas_tile",
-         "hf_dpas_m8", "hf_dpas_m16", "hf_dpas_m32", "hf_dpas_m64",
-         "hf_moe_i8_scatter",
+         "hf_dpas_m8", "hf_dpas_m16", "hf_dpas_m32",
      )),
     # 144 = 142 (v0.16.1 pruned) + 1 (qwen4_hc_comb_norm_actq8_pre_bf16, #102) + 1 (qwen4_router_gemv_topk8_group_m4, #156).
     # 145 = 144 + 1 (qwen4_qsa_sparse_attn_stage1_i8_fast cooperative GQA + 16-tok double-buffered decode).
@@ -175,16 +173,15 @@ TARGETS = [
      3, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     139, False, (
-         "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
+     124, False, (
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
-         "qwen4_bf16_gemv", "qwen4_ple_",
+         "qwen4_bf16_gemv",
          "qwen4_gdn_norm_", "qwen4_attn_gate_mul_", "qwen4_gdn_prep_", "qwen4_gdn_step_pipelined", "qwen4_gdn_conv_silu_prefill", "qwen4_gdn_conv_commit_ring_bf16",
-         "qwen4_qsa_indexer_qk", "qwen4_qsa_indexer_pool", "qwen4_qsa_indexer_score_f32",
+         "qwen4_qsa_indexer_qk",
          "qwen4_qsa_topk512", "qwen4_qsa_sparse_attn_stage1", "qwen4_router_",
          "qwen4_qkv_gate_norm_rope_store_i8", "qwen4_qkv_gate_norm_mrope_store_i8",
          "qwen4_attn_gqa_i8_d256", "qwen4_qsa_sparse_attn_stage1_i8",
-         "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_", "qwen4_ep_",
+         "qwen4_moe_reduce", "qwen4_lm_head_i8_", "qwen4_tp_", "qwen4_ep_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
          "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",
@@ -241,14 +238,14 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
      25, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
-    # 65 executable kernels (incl. dsv41_fp8_xmx_gemm + dsv41_fp8_xmx_gemm_512 prefill XMX FP8 and 4 32-WG radix top-k kernels).
+    # 64 = 65 - 1 dead kernel (dsv41_argmax); decode128 prunes 5 prefill-only kernels under DSV41_GRF128.
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     65, True, None),
+     64, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     64, False, ("dsv41_",)),
+     58, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     # 60 = 57 + 3 (W8g32 x A8 HC prefill: down m32_n256, down m32_n320, up m64).
@@ -302,9 +299,10 @@ TARGETS = [
     # 110 = 106 + 4 (NemoChonk EXL3 three-bit expert decode).
     # 113 = 110 + 3 (exl3_mul1_lmhead_dec_b{5,6,7}; dec32 twins live in the main stem only).
     # 116 = 113 + 3 (exl3_mul1_{dense_dec,dense_dec_sk,moe_dec_slab}_b2 for 1.0 bpw EXL3).
+    # 115 = 116 - 1 (exl3_moe_input_had128_gu_tok_i8_k2560 guarded out of decode128).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     116, False, (
+     115, False, (
          "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
@@ -327,11 +325,10 @@ TARGETS = [
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
      91, False, ("nc_",)),  # 82 + paired GDP, grouped scoring, 4 full-tile FP8 GEMVs
-    # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
-    # 8 = 1 + 7 (nc_exl3_plan_small, nc_exl3_plan_m16, nc_exl3_pair_slots, nc_exl3_expert_rot_f16, nc_exl3_expert_rot_f16_wg, nc_exl3_expert_rot_f16_asum, nc_exl3_expert_rot_i8_g128).
+    # NemoChonk EXL3 experts: 7 = 8 - 1 dead kernel (nc_exl3_accum_lat_f32).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
      "-cl-std=CL3.0",
-     8, True, None),
+     7, True, None),
     # Muse Glimmer 1.5 (30B) + DFlash-2 Assistant + Native ViT-G/14 Vision Encoder: fractional_q4 (gs=256), NVFP4 (gs=16),
     # BF16, int4_affine/int8_symmetric (gs=32) vision, centered sandwich RMSNorm, QAT fractional_q4 (gs=32) global KV,
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
@@ -363,9 +360,10 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      4, True, None),
     # Optional XeDraft-v2 L2-resident 16K INT4 g128 shortlist draft head (kernels/xedraft_v2_l2_head.cl): pure 128-GRF, 0-spill gated.
+    # 3 = 5 - 2 dead kernels (xedraft_v2_ring_gather_w4, xedraft_v2_other_logit_f32; plus dead helper xd2_bf16_to_f32).
     ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     5, True, None),
+     3, True, None),
     # Optional XeFITQ v4.1 decode, speculative verify, Zipf-MCKP embed gather & rotated LoRA merge
     # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_decode", "xefitq_v4_decode.cl",
@@ -373,10 +371,10 @@ TARGETS = [
      73, True, None),
     # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 fallback + 1/8 bpw Bresenham strips)
     # (kernels/xefitq_v4_prefill.cl): auto-large-GRF (eu=8 ActQ/Strip, eu=4 XMX GEMM), 0-spill gated on bmg_g21 & bmg_g31.
-    # 57 = 52 + 5 (Wave 11A: multi2/multi3 g128 ActQ + fused GDN norm-sig / Attn gate / SiLU-mul g128 ActQ).
+    # 55 = 57 - 2 dead kernels (xefitq_v4_prefill_had16_actq_s8_sat, xefitq_v4_prefill_had16_actq_s8_f16bias).
     ("xefitq_v4_prefill", "xefitq_v4_prefill.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-enable-auto-large-GRF-mode",
-     57, True, None),
+     55, True, None),
     # Optional KroQ / XeFITQ v4.1 single-pass direct-register INT8 XMX batch/spec-verify (M=2..32, H_128_out)
     # (kernels/xefitq_v4_batch_xmx.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     ("xefitq_v4_batch_xmx", "xefitq_v4_batch_xmx.cl",
@@ -393,12 +391,13 @@ TARGETS = [
      32, True, None),
     # Optional MiniCPM-o 5.5 kernels (device-indexed INT4 g128 & BF16 MoE, 32M x 64N XMX worklist prefill,
     # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
+    # 47 = 49 - 2 dead kernels (mcpo_gelu_tanh_bf16, mcpo_gelu_exact_bf16); decode128 prunes 5 prefill-only kernels (14 -> 7).
     ("minicpmo55_ops", "minicpmo55_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     49, True, None),
+     47, True, None),
     ("minicpmo55_ops_decode128", "minicpmo55_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMINICPMO55_DECODE128_ONLY",
-     14, True, None),
+     7, True, None),
     # Optional in-graph 64B-coalesced posted-P2P / Host-USM mailbox & experimental INT32 ring collectives
     # (kernels/xe_p2p_mailbox.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31, 0 FP64.
     ("xe_p2p_mailbox", "xe_p2p_mailbox.cl",

@@ -331,7 +331,6 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_ihc_head_ = l0_.get_kernel(mod_hy41_128_, "hy41_ihc_head_bf16");
     k_rope_ = l0_.get_kernel(mod_hy41_128_, "hy41_interleaved_rope_bf16");
     k_kv_store_ = l0_.get_kernel(mod_hy41_128_, "hy41_kv_rope_store_bf16");
-    k_mla_absorb_q_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_bf16");
     k_mla_attn_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_bf16");
     k_mla_attn_g8_split_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_split_bf16");
     k_mla_attn_g8_reduce_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_reduce_bf16");
@@ -366,7 +365,6 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_ihc_dot_multiwg_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_ihc_dot_multiwg_f32");
     k_ihc_reduce_collapse_rmsnorm_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_ihc_reduce_collapse_rmsnorm_bf16");
     k_rmsnorm_at_pos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_rmsnorm_at_pos_bf16");
-    k_rope_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_interleaved_rope_dynpos_bf16");
     k_kv_norm_rope_store_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_bf16");
     k_kv_norm_rope_store_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_dynpos_bf16");
     k_mla_absorb_q_rope_t_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_rope_t_bf16");

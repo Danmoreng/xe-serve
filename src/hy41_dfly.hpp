@@ -329,14 +329,12 @@ private:
     ze_kernel_handle_t k_tp2_argmax_p2p_ = nullptr;
     ze_kernel_handle_t k_verify_from_argmax_ = nullptr;
     ze_kernel_handle_t k_build_idx_table_ = nullptr;
-    ze_kernel_handle_t k_rope_meta_ = nullptr;
     ze_kernel_handle_t k_kv_store_meta_ = nullptr;
     ze_kernel_handle_t k_mla_attn_g8_split_meta_ = nullptr;
 
     // Shared Hy4.1 / Xe2 kernels
     ze_kernel_handle_t k_rmsnorm_ = nullptr;
     ze_kernel_handle_t k_kv_norm_rope_store_dynpos_ = nullptr;
-    ze_kernel_handle_t k_mla_absorb_q_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_mr_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_absorb_q_rope_t_xmx_m8_dynpos_ = nullptr;
     ze_kernel_handle_t k_mla_attn_ = nullptr;

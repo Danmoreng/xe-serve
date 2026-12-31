@@ -561,9 +561,9 @@ kernel void NAME(                                                               
     }                                                                                            \
 }
 
+#ifndef XEBIT3_DECODE128_ONLY
 DEFINE_XEBIT3_DPAS_TALL(xebit3_dpas_m64_n16_wg16,  64, 16)
 
-#ifndef XEBIT3_DECODE128_ONLY
 // M=65..128 per tile, 256-GRF only: the same integer DPAS and epilogue expression as above with the memory pattern of
 // the INT4 prefill kernel: 32-row activation reads, one 128-K block of W and A prefetched ahead, 2D block writes, and
 // tiles ordered in panels of PANEL_N columns so neighbouring threads share activation rows.

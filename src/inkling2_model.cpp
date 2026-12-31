@@ -414,9 +414,6 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_pair_rms_norm_      = l0_.get_kernel(mod_, "ink2_pair_rms_norm");
     k_blend_rms_norm_     = l0_.get_kernel(mod_, "ink2_blend_rms_norm");
     k_bf16_gemv_bf16_     = l0_.get_kernel(mod_, "ink2_bf16_gemv_bf16");
-    k_bf16_gemv_f32_      = l0_.get_kernel(mod_, "ink2_bf16_gemv_f32");
-    k_ctrl_down_bf16_     = l0_.get_kernel(mod_, "ink2_ctrl_down_bf16");
-    k_ctrl_up_f32_        = l0_.get_kernel(mod_, "ink2_ctrl_up_f32");
     k_nvfp4_w2_expert_    = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w2_expert");
     k_moe_reduce_sconv_   = l0_.get_kernel(mod_, "ink2_moe_reduce_sconv");
     k_prologue_all_       = l0_.get_kernel(mod_, "ink2_attn_prologue_all");
@@ -431,7 +428,6 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_argmax_final_  = l0_.get_kernel(mod_, "ink2_argmax_final");
     k_ctrl_up_lane_  = l0_.get_kernel(mod_, "ink2_ctrl_up_lane");
     k_wo_xmx_k4_     = l0_.get_kernel(mod_, "ink2_bf16_xmx_bf16_32_k4");
-    k_sconv_attn_res_m1_  = l0_.get_kernel(mod_, "ink2_sconv_attn_res_m1");
     k_moe_red_sconv_ar_m1_= l0_.get_kernel(mod_, "ink2_moe_reduce_sconv_attnres_m1");
     k_msg_pair_rms_       = l0_.get_kernel(mod_, "ink2_msg_pair_rms");
     k_moe_group_routes_   = l0_.get_kernel(mod_, "ink2_moe_group_routes");
@@ -491,14 +487,10 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
             k_attn_res_128_            = l0_.get_kernel(mod_dec128_, "ink2_attn_res");
             k_pair_rms_norm_128_       = l0_.get_kernel(mod_dec128_, "ink2_pair_rms_norm");
             k_blend_rms_norm_128_      = l0_.get_kernel(mod_dec128_, "ink2_blend_rms_norm");
-            k_bf16_gemv_f32_128_       = l0_.get_kernel(mod_dec128_, "ink2_bf16_gemv_f32");
-            k_ctrl_down_bf16_128_      = l0_.get_kernel(mod_dec128_, "ink2_ctrl_down_bf16");
-            k_ctrl_up_f32_128_         = l0_.get_kernel(mod_dec128_, "ink2_ctrl_up_f32");
             k_nvfp4_w2_expert_128_     = l0_.get_kernel(mod_dec128_, "ink2_nvfp4_moe_w2_expert");
             k_moe_reduce_sconv_128_    = l0_.get_kernel(mod_dec128_, "ink2_moe_reduce_sconv");
             k_prologue_all_128_        = l0_.get_kernel(mod_dec128_, "ink2_attn_prologue_all");
             k_attn_local_1pass_128_    = l0_.get_kernel(mod_dec128_, "ink2_rel_attn_local_1pass");
-            k_sconv_attn_res_m1_128_   = l0_.get_kernel(mod_dec128_, "ink2_sconv_attn_res_m1");
             k_moe_red_sconv_ar_m1_128_ = l0_.get_kernel(mod_dec128_, "ink2_moe_reduce_sconv_attnres_m1");
             k_msg_pair_rms_128_        = l0_.get_kernel(mod_dec128_, "ink2_msg_pair_rms");
             k_router_topk_128_         = l0_.get_kernel(mod_dec128_, "ink2_router_topk");

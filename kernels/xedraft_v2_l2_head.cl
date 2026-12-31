@@ -24,10 +24,6 @@
 // Inline Xe2 primitives (self-contained; mirrors xe2_common.h / dflash_xmx.cl)
 // ---------------------------------------------------------------------------
 
-inline float xd2_bf16_to_f32(const ushort b) {
-    return intel_convert_as_bfloat16_float(b);
-}
-
 inline int xd2_better(const float av, const int ai, const float bv, const int bi) {
     return (av > bv) | ((av == bv) & (ai < bi));
 }
@@ -325,90 +321,3 @@ kernel void muse_xedraft_v2_head_top16_merge_remap(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Kernel 5: xedraft_v2_ring_gather_w4
-// Updates dirty rows inside the 4,096-row dynamic prompt/repo INT4 g128 ring
-// by requantizing directly from the owning target shard's INT8 VNNI lm_head.
-// pairs[2*i] = ring_slot in [0, ring_n), pairs[2*i+1] = vocab_id in [0, V).
-// Grid: (n_updates, K / 128, 1), Local: (16, 1, 1).
-// ---------------------------------------------------------------------------
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void xedraft_v2_ring_gather_w4(
-    global const uint*  restrict w0,       // target shard 0 INT8 VNNI
-    global const float* restrict sc0,      // target shard 0 row scales
-    global const uint*  restrict w1,       // target shard 1 INT8 VNNI (or == w0)
-    global const float* restrict sc1,      // target shard 1 row scales (or == sc0)
-    global const int*   restrict pairs,    // [n_updates * 2]: (ring_slot, vocab_id)
-    global uint*        restrict dst_w,    // [ring_n/16, K/128, 16, 16] s4
-    global float*       restrict dst_sc,   // [ring_n/16, K/128, 16] FP32
-    global int*         restrict ids_ring, // [ring_n] ring_slot -> vocab_id
-    const int split,
-    const int K
-) {
-    const int i    = (int)get_group_id(0);
-    const int g    = (int)get_group_id(1);
-    const int lane = (int)get_sub_group_local_id();
-
-    const int ring_slot = pairs[2 * i];
-    const int id        = pairs[2 * i + 1];
-    const int far       = (id >= split);
-    const int row       = far ? (id - split) : id;
-
-    global const uint* p = (far ? w1 : w0) + (long)(row >> 4) * K * 4 + (g * 32 + 2 * lane) * 16 + (row & 15);
-    const char8 q = as_char8((uint2)(p[0], p[16]));
-
-    int peak = 0;
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) peak = max(peak, (int)abs((int)q[t]));
-    peak = sub_group_reduce_max(peak);
-
-    uint packed = 0u;
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        const int mag = peak ? (14 * abs((int)q[t]) + peak) / (2 * peak) : 0;
-        packed |= ((uint)(q[t] < 0 ? -mag : mag) & 15u) << (4 * t);
-    }
-
-    const long group = (long)(ring_slot >> 4) * (K >> 7) + g;
-    dst_w[group * 256 + lane * 16 + (ring_slot & 15)] = packed;
-    if (lane == 0) {
-        dst_sc[group * 16 + (ring_slot & 15)] = (peak / 7.0f) * (far ? sc1[row] : sc0[row]);
-        if (g == 0) ids_ring[ring_slot] = id;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Kernel 6: xedraft_v2_other_logit_f32
-// Computes the calibrated 1-vector "other" escape bucket logit [M] from a
-// single FP32/BF16 prototype vector [K] so SpecAdaptiveBackoff / host verifier
-// can detect likely out-of-shortlist tokens without expanding the head.
-// Grid: (1, M, 1), Local: (128, 1, 1).
-// ---------------------------------------------------------------------------
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void xedraft_v2_other_logit_f32(
-    global const ushort* restrict x,           // [M, K] BF16
-    global const ushort* restrict other_w,     // [K] BF16 learned escape vector
-    global float*        restrict other_logit, // [M] FP32
-    const int K
-) {
-    const int tid = (int)get_local_id(0);
-    const int m   = (int)get_group_id(1);
-    global const ushort* xr = x + (long)m * K;
-
-    float acc = 0.0f;
-    for (int k = tid; k < K; k += 128) {
-        acc = fma(xd2_bf16_to_f32(xr[k]), xd2_bf16_to_f32(other_w[k]), acc);
-    }
-    acc = sub_group_reduce_add(acc);
-
-    local float sg_sum[8];
-    if (get_sub_group_local_id() == 0) sg_sum[get_sub_group_id()] = acc;
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if (tid == 0) {
-        float total = sg_sum[0];
-        #pragma unroll
-        for (int s = 1; s < 8; ++s) total += sg_sum[s];
-        other_logit[m] = total;
-    }
-}

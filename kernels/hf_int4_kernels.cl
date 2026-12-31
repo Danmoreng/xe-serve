@@ -557,9 +557,8 @@ DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m16_sk4,     16, 4, 2)
 DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m16_sk8_wgn1,16, 8, 1)
 DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m32_sk4,     32, 4, 2)
 DEFINE_HF_DPAS_SMALLM_SLM(hf_dpas_m32_sk8_wgn1,32, 8, 1)
-DEFINE_HF_DPAS_TALL(hf_dpas_m64_n16,       64, 1,  8, 2, 8)
-DEFINE_HF_DPAS_TALL(hf_dpas_m64_n16_wg16,  64, 1, 16, 2, 8)
 #ifndef HF_INT4_DECODE128_ONLY
+DEFINE_HF_DPAS_TALL(hf_dpas_m64_n16_wg16,  64, 1, 16, 2, 8)
 DEFINE_HF_DPAS_TALL(hf_dpas_m128_n16,     128, 1, 16, 2, 8)
 DEFINE_HF_DPAS_TALL(hf_dpas_m128_n16_wg8, 128, 1,  8, 2, 8)
 
@@ -917,6 +916,7 @@ kernel void NAME(                                                               
 DEFINE_HF_MOE_PAIR(hf_moe_pair_had128_bf16, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7, ushort, HF_BF16_OUT)
 DEFINE_HF_MOE_PAIR(hf_moe_pair_had64_bf16, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6, ushort, HF_BF16_OUT)
 
+#ifndef HF_INT4_DECODE128_ONLY
 // =========================================================================
 // 6C. GROUPED-BY-EXPERT W4A16 (MoE PREFILL)
 //     The same math as the pair kernel, with the routed pairs bucketed by
@@ -1205,3 +1205,4 @@ kernel void hf_moe_i8_scatter(
         d_lo[i] = s_lo[i];
     }
 }
+#endif // !HF_INT4_DECODE128_ONLY

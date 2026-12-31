@@ -418,6 +418,8 @@ kernel void mcpo_moe_reduce_sorted_add_shared_bf16(
     mlp_out[(ulong)m * (ulong)H + (ulong)col] = mcpo_f2bf(mcpo_bf2f(routed_bf) + sh);
 }
 
+#ifndef MINICPMO55_DECODE128_ONLY
+
 // ============================================================================
 // 8. Standard LayerNorm (BF16 -> BF16) for MiniCPM-V 4.7 ViT & Whisper Audio.
 //    Grid: (M * 256, 1, 1), Local: (256, 1, 1)
@@ -477,39 +479,8 @@ kernel void mcpo_layernorm_bf16(
 }
 
 // ============================================================================
-// 9. GELU (tanh approximation, gelu_pytorch_tanh) in-place BF16 for ViT FFN.
-// ============================================================================
-__attribute__((intel_reqd_sub_group_size(MCPO_SG)))
-kernel void mcpo_gelu_tanh_bf16(
-    global ushort* restrict x,
-    const int total
-) {
-    const int i = (int)get_global_id(0);
-    if (i >= total) return;
-    const float v = mcpo_bf2f(x[i]);
-    const float c = 0.7978845608f * (v + 0.044715f * v * v * v);
-    const float y = 0.5f * v * (1.0f + tanh(c));
-    x[i] = mcpo_f2bf(y);
-}
-
-// ============================================================================
-// 10. Exact GELU (erf) in-place BF16 for Resampler & Whisper FFN.
-// ============================================================================
-__attribute__((intel_reqd_sub_group_size(MCPO_SG)))
-kernel void mcpo_gelu_exact_bf16(
-    global ushort* restrict x,
-    const int total
-) {
-    const int i = (int)get_global_id(0);
-    if (i >= total) return;
-    const float v = mcpo_bf2f(x[i]);
-    const float y = 0.5f * v * (1.0f + erf(v * 0.70710678118f));
-    x[i] = mcpo_f2bf(y);
-}
-
-// ============================================================================
-// 11. Spatial 2x2 patch concatenation [H, W, C] -> [H/2, W/2, 4*C] BF16.
-//     Grid: (4*C, (H/2)*(W/2), 1)
+// 9. Spatial 2x2 patch concatenation [H, W, C] -> [H/2, W/2, 4*C] BF16.
+//    Grid: (4*C, (H/2)*(W/2), 1)
 // ============================================================================
 __attribute__((intel_reqd_sub_group_size(MCPO_SG)))
 kernel void mcpo_vit_concat_2x2_bf16(
@@ -548,7 +519,7 @@ kernel void mcpo_vit_concat_2x2_bf16(
 }
 
 // ============================================================================
-// 12. Plain RMSNorm (w, NOT 1+w) for 20L Llama Talker.
+// 10. Plain RMSNorm (w, NOT 1+w) for 20L Llama Talker.
 //     Grid: (M * 256, 1, 1), Local: (256, 1, 1)
 // ============================================================================
 __attribute__((intel_reqd_sub_group_size(MCPO_SG)))
@@ -589,7 +560,7 @@ kernel void mcpo_rmsnorm_plain_bf16(
 }
 
 // ============================================================================
-// 13. Talker (Llama 20L, Hq=12, Hkv=12, D=64) RoPE + BF16 KV store.
+// 11. Talker (Llama 20L, Hq=12, Hkv=12, D=64) RoPE + BF16 KV store.
 //     qkv_in: BF16 [M, 3 * 768] (concatenated Q, K, V)
 //     Grid: (24, M, 1), Local: (32, 1, 1) (each thread handles pair (lid, lid+32))
 // ============================================================================
@@ -639,7 +610,7 @@ kernel void mcpo_talker_rope_store_bf16(
 }
 
 // ============================================================================
-// 14. Talker conditioning merge: out[i] = emb_text[i] + L2Norm(proj_sem[i])
+// 12. Talker conditioning merge: out[i] = emb_text[i] + L2Norm(proj_sem[i])
 //     Grid: (N * 256, 1, 1), Local: (256, 1, 1)
 // ============================================================================
 __attribute__((intel_reqd_sub_group_size(MCPO_SG)))
@@ -682,8 +653,6 @@ kernel void mcpo_talker_cond_merge_bf16(
         yr[c] = mcpo_f2bf(mcpo_bf2f(er[c]) + mcpo_bf2f(pr[c]) * inv_n);
     }
 }
-
-#ifndef MINICPMO55_DECODE128_ONLY
 
 // Helper: unpack 16 symmetric INT4 weights (2 uint32 words) into int8 BF16 B-operand for XMX DPAS k16.
 inline int8 mcpo_unpack16_i4_to_bf16_b(uint w0, uint w1) {
