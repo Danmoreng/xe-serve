@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <latch>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -1438,10 +1439,17 @@ void test_pre_eviction_validation_and_single_flight_failure() {
     }
 
     // 3. Single-flight failure sharing: 4 concurrent requests to `broken_start` share ONE spawn attempt.
+    // Hold the spawn long enough that all four racers queue behind the same attempt before it fails.
+    {
+        std::lock_guard<std::mutex> lk(spawner->mu);
+        spawner->start_delay_ms = 500;
+    }
+    std::latch fail_racers_go{4};
     std::vector<std::thread> fail_racers;
     std::atomic<int> got_503{0};
     for (int i = 0; i < 4; ++i) {
         fail_racers.emplace_back([&]() {
+            fail_racers_go.arrive_and_wait();
             const auto rep = http_call(port, "POST", "/v1/chat/completions", R"({"model":"broken_start"})");
             if (rep.status == 503) ++got_503;
         });
