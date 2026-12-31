@@ -399,30 +399,6 @@ struct XeFitqV4Kernels {
 };
 
 // All hot dispatch wrappers below emit ZERO host sync() calls (G2 replay-safe).
-inline void xefitq_v4_launch_rmsnorm_had16(
-    L0Runtime& l0, const XeFitqV4Kernels& k,
-    const void* d_x_bf16, const void* d_norm_w_bf16,
-    const void* d_suh_bit1, const void* d_suh_f16,
-    void* d_out_h16, void* d_out_a8, void* d_out_asc,
-    int m_rows, int k_dim, float eps, int suh_mode, int emit_a8) {
-    if (m_rows <= 0) return;
-    if (!k.k_rmsnorm_had16) throw std::runtime_error("missing xefitq_v4_rmsnorm_had16_fuse");
-    l0.launch(k.k_rmsnorm_had16, static_cast<uint32_t>(m_rows), 1u, 1u, 128u, 1u, 1u,
-              d_x_bf16, d_norm_w_bf16, d_suh_bit1, d_suh_f16,
-              d_out_h16, d_out_a8, d_out_asc,
-              m_rows, k_dim, eps, suh_mode, emit_a8);
-}
-
-inline void xefitq_v4_launch_h128_epilogue(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
-    const void* d_dots, void* d_out_bf16) {
-    if (!k.k_h128_epilogue) throw std::runtime_error("missing xefitq_v4_h128_svh_epilogue");
-    const int n = static_cast<int>(w.hdr.n_pad);
-    if ((n & 127) != 0) throw std::runtime_error("KroQ H_128 decode requires n_pad divisible by 128");
-    l0.launch(k.k_h128_epilogue, static_cast<uint32_t>(n / 128), 1u, 1u, 256u, 1u, 1u,
-              d_dots, w.d_svh_f16, d_out_bf16, n);
-}
-
 inline void xefitq_v4_launch_rot_m1(
     L0Runtime& l0, const XeFitqV4Kernels& k,
     const void* d_x_bf16, const void* d_suh_bf16, void* d_out_f16,

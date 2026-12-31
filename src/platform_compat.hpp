@@ -53,7 +53,6 @@ inline int xe_dup_socket(int fd) noexcept { return ::dup(fd); }
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <ctime>
 #include <malloc.h>
 

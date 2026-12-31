@@ -2,8 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_dflash2.hpp"
-#include "draft_head_blocks.hpp"
+#include "loader_common.hpp"
 #include "env_num.hpp"
+#include "draft_head_blocks.hpp"
 #include "json_mini.hpp"
 #include "qwen4_dflash_w4.hpp"
 
@@ -31,22 +32,10 @@ static constexpr int kIngestChunkRows = 256; // bounded prefill-ingest scratch c
 }
 
 // A/B switch: unset or "0" -> false, "1" -> true, anything else stops startup.
-bool env_switch(const char* name) {
-    const char* v = std::getenv(name);
-    if (v == nullptr) return false;
-    const std::string s(v);
-    if (s != "0" && s != "1") df_fail(std::string(name) + " must be 0 or 1 (got '" + s + "')");
-    return s == "1";
-}
+bool env_switch(const char* name) { return env_01(name, false, EmptyIs::Error); }
 
 // A/B switch with explicit default when unset; non-{0,1} stops startup.
-bool env_switch_default(const char* name, bool dflt) {
-    const char* v = std::getenv(name);
-    if (v == nullptr) return dflt;
-    const std::string s(v);
-    if (s != "0" && s != "1") df_fail(std::string(name) + " must be 0 or 1 (got '" + s + "')");
-    return s == "1";
-}
+bool env_switch_default(const char* name, bool dflt) { return env_01(name, dflt, EmptyIs::Error); }
 
 // Integer setting: unset -> dflt; anything but plain digits within [lo, hi] stops startup.
 int env_int(const char* name, int dflt, int lo, int hi) {
@@ -64,16 +53,7 @@ int env_int(const char* name, int dflt, int lo, int hi) {
 }
 
 const TensorView& expect_bf16(const SafetensorsStore& st, const std::string& name, const std::vector<int64_t>& shape) {
-    if (!st.has(name)) df_fail("missing tensor " + name);
-    const auto& ti = st.get(name);
-    if (ti.dtype != "BF16") df_fail(name + " is " + ti.dtype + ", expected BF16");
-    if (ti.shape != shape) {
-        std::string got, want;
-        for (auto d : ti.shape) got += std::to_string(d) + ",";
-        for (auto d : shape) want += std::to_string(d) + ",";
-        df_fail(name + " has shape [" + got + "], expected [" + want + "]");
-    }
-    return ti;
+    return expect_bf16_tensor(st, name, shape, "DFlash2 (Qwen4)");
 }
 
 const TensorView& expect_f32(const SafetensorsStore& st, const std::string& name, const std::vector<int64_t>& shape) {

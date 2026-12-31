@@ -857,8 +857,6 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     return m;
 }
 
-inline int nominal_gpu_gb(uint64_t vram_bytes) { return tp_nominal_gpu_gb(vram_bytes); }
-
 inline void add_mixed_topology_check(Report& r, const std::vector<TopologyGpu>& cards) {
     add_mixed_topology_check_impl(
         r, cards,

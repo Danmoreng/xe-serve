@@ -1275,18 +1275,6 @@ std::pair<float, float> MiniCPMO55Engine::read_last_listen_speak_logits() {
     return {listen_logit, speak_logit};
 }
 
-MiniCPMO55LsDecision MiniCPMO55Engine::eval_last_listen_speak_decision(double threshold,
-                                                                       bool open_turn,
-                                                                       bool turn_interrupted,
-                                                                       int remaining_force_listen,
-                                                                       bool revised_open_turn_priority) {
-    const auto [listen_logit, speak_logit] = read_last_listen_speak_logits();
-    return evaluate_minicpmo55_ls_decision(listen_logit, speak_logit, threshold,
-                                           open_turn, turn_interrupted,
-                                           remaining_force_listen, revised_open_turn_priority,
-                                           manifest_.tokens);
-}
-
 size_t MiniCPMO55Engine::estimated_kv_snapshot_bytes() const noexcept {
     const size_t kv_elems = static_cast<size_t>(canvas_.kv_cursor()) *
                             static_cast<size_t>(cfg_.num_kv_heads) *

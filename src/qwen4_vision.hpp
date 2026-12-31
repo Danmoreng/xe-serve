@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include "host_util.hpp"
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -74,15 +75,6 @@ struct Qwen4VisionTiming {
     }
 };
 
-// One encoded image ready to scatter into a Qwen4 prompt.
-struct Qwen4ImageInput {
-    int grid_h = 0;
-    int grid_w = 0;
-    int num_tokens = 0; // (grid_h / 2) * (grid_w / 2)
-    uint64_t content_hash = 0;
-    std::vector<uint16_t> embeds_bf16; // [num_tokens * 2048] BF16
-};
-
 // Prompt-level multimodal attachment passed into Qwen4Engine / Qwen4TPGroup.
 struct Qwen4VisionContext {
     struct RotaryTail {
@@ -132,14 +124,7 @@ namespace vision {
 uint16_t f32_to_bf16_host(float f);
 float bf16_to_f32_host(uint16_t b);
 
-inline uint64_t hash_bytes_fnv1a64(const uint8_t* data, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (uint64_t)data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t hash_bytes_fnv1a64(const uint8_t* data, size_t len) noexcept { return xe2::fnv1a64(data, len); }
 
 inline bool decode_base64(std::string_view b64, std::vector<uint8_t>& out, std::string& err) {
     static const int8_t kDec[256] = {

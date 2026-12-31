@@ -588,10 +588,6 @@ void glm5_router_topk_reference(const float* logits, const float* bias, int E, i
 void glm5_index_compress4_reference(const float* keys, const float* gates, const float* ape,
                                     int index_dim, float* out_key);
 
-// Expand compressed-group selections into physical token ids and append the unfinished tail.
-// pos is the absolute query position; out has kg*group+group-1 entries.
-void glm5_index_expand_reference(const int* groups, int kg, int group, int pos, int* out);
-
 // Compact 516 B GPU top-64 + exp-mass transfer record written by glm5_topk64_mass_s2:
 // 64 descending (val, idx) pairs (val[0] = max finite logit, ties by smaller token id) + total exp-mass
 // (negative encodes row_has_nan = true so the full row is read cleanly on fallback).

@@ -10,6 +10,7 @@
 //
 // This header is device-free so the ownership/filter/parse contracts run in the GPU-free CPU suites.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -314,6 +317,120 @@ struct Dsv41EpPeer {
         const uint64_t c = barrier_calls.load(std::memory_order_relaxed);
         if (c == 0) return 0.0;
         return (double)barrier_wait_ns.load(std::memory_order_relaxed) / ((double)c * 1000.0);
+    }
+};
+
+// Persistent N-worker thread pool shared by EP/TP pairs and PP stage pipelines.
+// All workers complete before any exception is rethrown so no peer runs while the caller unwinds.
+// When `peer` is non-null, a worker failure calls `peer->notify_failure()` immediately to wake siblings.
+class StageWorkerPool {
+public:
+    explicit StageWorkerPool(int n_workers, Dsv41EpPeer* peer = nullptr)
+        : n_(std::max(1, n_workers)), peer_(peer), w_(std::make_unique<Worker[]>(static_cast<size_t>(n_))) {
+        for (int i = 0; i < n_; ++i) {
+            w_[static_cast<size_t>(i)].th = std::thread([this, i] { run_worker(i); });
+        }
+    }
+    ~StageWorkerPool() { stop(); }
+    StageWorkerPool(const StageWorkerPool&) = delete;
+    StageWorkerPool& operator=(const StageWorkerPool&) = delete;
+
+    void run(std::function<void()> rank0_job, std::function<void()> rank1_job) {
+        if (n_ != 2) throw std::logic_error("Fail-closed: StageWorkerPool 2-rank run requires 2 workers");
+        submit(0, std::move(rank0_job));
+        submit(1, std::move(rank1_job));
+        std::exception_ptr e0 = wait(0);
+        std::exception_ptr e1 = wait(1);
+        if (e0) std::rethrow_exception(e0);
+        if (e1) std::rethrow_exception(e1);
+    }
+
+    void run(std::vector<std::function<void()>>& stage_jobs) {
+        for (int i = 0; i < n_; ++i) {
+            submit(i, (i < static_cast<int>(stage_jobs.size())) ? std::move(stage_jobs[static_cast<size_t>(i)]) : std::function<void()>{});
+        }
+        std::exception_ptr first_err;
+        for (int i = 0; i < n_; ++i) {
+            std::exception_ptr e = wait(i);
+            if (!first_err && e) first_err = e;
+        }
+        if (first_err) std::rethrow_exception(first_err);
+    }
+
+private:
+    struct Worker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::function<void()> job;
+        uint64_t req = 0, done = 0;
+        std::exception_ptr err;
+        bool stop = false;
+    };
+
+    int n_ = 1;
+    Dsv41EpPeer* peer_ = nullptr;
+    std::unique_ptr<Worker[]> w_;
+
+    void submit(int i, std::function<void()> fn) {
+        Worker& w = w_[static_cast<size_t>(i)];
+        {
+            std::lock_guard<std::mutex> lk(w.mu);
+            if (w.stop) throw std::runtime_error("Fail-closed: StageWorkerPool worker stopped");
+            w.job = std::move(fn);
+            w.err = nullptr;
+            ++w.req;
+        }
+        w.cv.notify_one();
+    }
+
+    std::exception_ptr wait(int i) {
+        Worker& w = w_[static_cast<size_t>(i)];
+        std::unique_lock<std::mutex> lk(w.mu);
+        w.cv.wait(lk, [&] { return w.done >= w.req || w.stop; });
+        return w.err;
+    }
+
+    void run_worker(int i) {
+        Worker& w = w_[static_cast<size_t>(i)];
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(w.mu);
+                w.cv.wait(lk, [&] { return w.stop || w.req > w.done; });
+                if (w.stop && w.req <= w.done) return;
+                job = std::move(w.job);
+            }
+            std::exception_ptr err;
+            try {
+                if (job) job();
+            } catch (...) {
+                err = std::current_exception();
+                if (peer_) peer_->notify_failure();
+            }
+            {
+                std::lock_guard<std::mutex> lk(w.mu);
+                w.job = nullptr;
+                w.err = err;
+                ++w.done;
+            }
+            w.cv.notify_all();
+        }
+    }
+
+    void stop() noexcept {
+        for (int i = 0; i < n_; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(w_[static_cast<size_t>(i)].mu);
+                w_[static_cast<size_t>(i)].stop = true;
+            }
+            w_[static_cast<size_t>(i)].cv.notify_all();
+        }
+        for (int i = 0; i < n_; ++i) {
+            if (w_[static_cast<size_t>(i)].th.joinable()) {
+                try { w_[static_cast<size_t>(i)].th.join(); } catch (...) {}
+            }
+        }
     }
 };
 

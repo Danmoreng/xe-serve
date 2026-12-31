@@ -1737,7 +1737,6 @@ public:
     void promote_tree_fork(int pos0, int fork_idx, int n_fork_acc);
     bool init_sam_tree_session(const int* prompt, int n_prompt);
     bool sam_tree_active() const noexcept;
-    void sync_sam_cost_model(const Qwen4VerifyCost& vc);
     void observe_sam_tree_committed(int cur_tok, const int* accepted, int n_acc) noexcept;
     void observe_sam_tree_serial(int cur_tok, double step_ms) noexcept;
     bool sam_tree_verify_step(int cur_tok, int pos, int k_cap, int emitted_so_far, int max_tokens, bool stop_on_eos, const std::set<int>& eos_ids, bool do_sample, bool use_gpu_topk, const std::function<int(int, int)>& sample_row_fn, int* out_accepted_toks, int* out_v_toks, int& out_drafted, int& out_accepted, int& out_bonus, int& out_n_commit);

@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "llama_model.hpp"
+#include "host_util.hpp"
 #include "host_prefix_nvme.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "loader_common.hpp"
@@ -39,19 +40,6 @@ struct StagingBuf {
         cap = need;
     }
 };
-
-void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size_t nbytes) {
-    constexpr size_t kChunk = 32ULL << 20;
-    const uint8_t* sp = static_cast<const uint8_t*>(src_host);
-    uint8_t* dp = static_cast<uint8_t*>(dst_dev);
-    size_t off = 0;
-    while (off < nbytes) {
-        const size_t len = std::min(kChunk, nbytes - off);
-        l0.h2d(dp + off, sp + off, len);
-        l0.sync();
-        off += len;
-    }
-}
 
 void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const std::string& name,
                  const char* expected_dtype, size_t expected_elems) {
@@ -328,15 +316,7 @@ bool llama_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
     return it != rt.kernel_names_.end() && it->second.rfind("attn_gqa_slm_", 0) == 0;
 }
 
-uint64_t llama_fnv1a64(const void* data, size_t nbytes) noexcept {
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < nbytes; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t llama_fnv1a64(const void* data, size_t nbytes) noexcept { return fnv1a64(data, nbytes); }
 
 struct LlamaXeFitqSlot {
     L0Runtime* l0 = nullptr;

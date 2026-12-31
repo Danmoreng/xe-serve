@@ -3,6 +3,7 @@
 
 #include <span>
 #include "muse_glimmer_model.hpp"
+#include "host_util.hpp"
 #include "muse_lora.hpp"
 #include "muse_int4_defaults.hpp"
 #include "muse_q4_strip.hpp"
@@ -66,65 +67,8 @@ inline uint16_t mg_f2bf_cpu(float f) noexcept {
     return (uint16_t)(u >> 16);
 }
 
-inline float mg_f16_to_f32_cpu(uint16_t h) noexcept {
-    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x3FFu;
-    uint32_t u = 0;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            u = sign;
-        } else {
-            const float v = std::ldexp((float)mant, -24);
-            return sign ? -v : v;
-        }
-    } else if (exp == 31u) {
-        u = sign | 0x7F800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline uint16_t mg_f32_to_f16_cpu(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    const uint32_t exp = (u >> 23) & 0xFFu;
-    const uint32_t mant = u & 0x7FFFFFu;
-    if (exp == 255u) {
-        return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
-    }
-    int e = (int)exp - 127 + 15;
-    if (e >= 31) return (uint16_t)(sign | 0x7C00u);
-    if (e <= 0) {
-        if (e < -10) return (uint16_t)sign;
-        const uint32_t m = mant | 0x800000u;
-        const int sh = 14 - e;
-        uint32_t hm = m >> sh;
-        const uint32_t rem = m & ((1u << sh) - 1u);
-        const uint32_t mid = 1u << (sh - 1);
-        if (rem > mid || (rem == mid && (hm & 1u))) ++hm;
-        return (uint16_t)(sign | hm);
-    }
-    uint32_t hm = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
-        ++hm;
-        if (hm == 0x400u) {
-            hm = 0;
-            ++e;
-            if (e >= 31) return (uint16_t)(sign | 0x7C00u);
-        }
-    }
-    return (uint16_t)(sign | ((uint32_t)e << 10) | hm);
-}
-
-inline size_t ceil_div(size_t a, size_t b) noexcept {
-    return (a + b - 1) / b;
-}
+using xe2::f16_to_f32;
+using xe2::f32_to_f16;
 
 inline uint32_t ceil_div_u32(int a, int b) noexcept {
     return (uint32_t)((a + b - 1) / b);
@@ -344,7 +288,7 @@ void tensor_to_bf16_host(const SafetensorsStore& st, SafetensorsStore::H2DStream
         std::memcpy(out.data(), raw.data() + start_e * 2, count_e * 2);
     } else if (tv.dtype == "F16") {
         const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data()) + start_e;
-        for (size_t i = 0; i < count_e; ++i) out[i] = mg_f2bf_cpu(mg_f16_to_f32_cpu(src[i]));
+        for (size_t i = 0; i < count_e; ++i) out[i] = mg_f2bf_cpu(f16_to_f32(src[i]));
     } else {
         const float* src = reinterpret_cast<const float*>(raw.data()) + start_e;
         for (size_t i = 0; i < count_e; ++i) out[i] = mg_f2bf_cpu(src[i]);
@@ -379,11 +323,11 @@ void tensor_to_f16_host(const SafetensorsStore& st, SafetensorsStore::H2DStream&
         if (tv.dtype == "BF16") {
             uint16_t b = 0;
             std::memcpy(&b, raw.data() + idx * 2, 2);
-            return mg_f32_to_f16_cpu(mg_bf2f_cpu(b));
+            return f32_to_f16(mg_bf2f_cpu(b));
         }
         float f = 0.0f;
         std::memcpy(&f, raw.data() + idx * 4, 4);
-        return mg_f32_to_f16_cpu(f);
+        return f32_to_f16(f);
     };
     for (int r = 0; r < n_rows; ++r) {
         const size_t dbase = (size_t)r * (size_t)n_cols;
@@ -435,8 +379,8 @@ void load_codebook_bf16_host(const SafetensorsStore& st, SafetensorsStore::H2DSt
         const uint8_t* wrow = wp.data() + (size_t)v * (size_t)(rank / 2);
         uint16_t* drow = out.data() + (size_t)v * (size_t)rank;
         for (int g = 0; g < G; ++g) {
-            const float s = mg_f16_to_f32_cpu(sc[(size_t)v * (size_t)G + (size_t)g]);
-            const float o = mg_f16_to_f32_cpu(off[(size_t)v * (size_t)G + (size_t)g]);
+            const float s = f16_to_f32(sc[(size_t)v * (size_t)G + (size_t)g]);
+            const float o = f16_to_f32(off[(size_t)v * (size_t)G + (size_t)g]);
             for (int j = 0; j < 128; ++j) {
                 const uint8_t b = wrow[(size_t)g * 128ULL + (size_t)j];
                 drow[(size_t)g * 256ULL + (size_t)(2 * j)]     = mg_f2bf_cpu(((float)(b & 0xFu) + o) * s);
@@ -460,7 +404,7 @@ float read_scalar_f32(const SafetensorsStore& st, SafetensorsStore::H2DStream& s
     if (tv.dtype == "F16" && tv.nbytes == 2) {
         uint16_t h = 0;
         stream.read_host(st, tv, &h);
-        return mg_f16_to_f32_cpu(h);
+        return f16_to_f32(h);
     }
     throw std::runtime_error("MuseGlimmer: unsupported scalar tensor dtype '" + tv.dtype + "'");
 }
@@ -1024,7 +968,7 @@ struct MuseXeFitqSlot {
         } else if (tv.dtype == "F16" && tv.nbytes == (size_t)total_len * 2u) {
             std::vector<uint16_t> h(total_len);
             st.read_tensor(tv, h.data());
-            for (uint32_t i = 0; i < count; ++i) out[i] = mg_f16_to_f32_cpu(h[begin + i]);
+            for (uint32_t i = 0; i < count; ++i) out[i] = f16_to_f32(h[begin + i]);
         } else if (tv.dtype == "BF16" && tv.nbytes == (size_t)total_len * 2u) {
             std::vector<uint16_t> b(total_len);
             st.read_tensor(tv, b.data());
@@ -10073,7 +10017,6 @@ void MuseGlimmerModel::reset_kv() {
 
 bool MuseGlimmerModel::has_dflash() const { return impl_->df.loaded; }
 int MuseGlimmerModel::dflash_max_k() const { return impl_->df.loaded ? (impl_->df.cfg.block_size - 1) : 0; }
-int MuseGlimmerModel::dflash_block_size() const { return impl_->df.loaded ? impl_->df.cfg.block_size : 0; }
 void MuseGlimmerModel::dflash_reset() {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
     impl_->df.ctx_pos = 0;
@@ -10261,7 +10204,6 @@ bool MuseGlimmerModel::link_inbox_ready(size_t bytes, int slot) const {
 void MuseGlimmerModel::link_tp_peers() { impl_->link_tp_peers(); }
 float MuseGlimmerModel::last_argmax_val() const { return impl_->last_argmax_v; }
 int MuseGlimmerModel::vocab_shard_offset() const { return impl_->v_off; }
-int MuseGlimmerModel::vocab_shard_size() const { return impl_->v_local; }
 
 std::string MuseGlimmerModel::describe() const {
     char buf[256];
@@ -10282,156 +10224,8 @@ std::string MuseGlimmerModel::describe() const {
 }
 
 // ============================================================================================================
-// MuseGlimmerTpWorkers, MuseGlimmerPpWorkers & MuseGlimmerPipeline
+// MuseGlimmerPipeline
 // ============================================================================================================
-
-class MuseGlimmerTpWorkers {
-public:
-    explicit MuseGlimmerTpWorkers(Dsv41EpPeer* peer) : peer_(peer) {
-        for (int r = 0; r < 2; ++r) {
-            threads_[r] = std::thread([this, r] { loop(r); });
-        }
-    }
-    ~MuseGlimmerTpWorkers() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++gen_;
-        }
-        cv_.notify_all();
-        for (int r = 0; r < 2; ++r) {
-            if (threads_[r].joinable()) threads_[r].join();
-        }
-    }
-    void run(std::function<void()> j0, std::function<void()> j1) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            jobs_[0] = std::move(j0);
-            jobs_[1] = std::move(j1);
-            errs_[0] = nullptr;
-            errs_[1] = nullptr;
-            done_ = 0;
-            ++gen_;
-        }
-        cv_.notify_all();
-        std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [&] { return done_ == 2; });
-        for (int r = 0; r < 2; ++r) {
-            if (errs_[r]) std::rethrow_exception(errs_[r]);
-        }
-    }
-
-private:
-    void loop(int r) {
-        uint64_t seen = 0;
-        for (;;) {
-            std::function<void()> fn;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-                if (stop_) return;
-                seen = gen_;
-                fn = std::move(jobs_[r]);
-            }
-            try {
-                if (fn) fn();
-            } catch (...) {
-                if (peer_) peer_->notify_failure();
-                std::lock_guard<std::mutex> lk(mu_);
-                errs_[r] = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (++done_ == 2) done_cv_.notify_one();
-            }
-        }
-    }
-
-    Dsv41EpPeer* peer_ = nullptr;
-    std::mutex mu_;
-    std::condition_variable cv_, done_cv_;
-    std::thread threads_[2];
-    std::function<void()> jobs_[2];
-    std::exception_ptr errs_[2];
-    uint64_t gen_ = 0;
-    int done_ = 0;
-    bool stop_ = false;
-};
-
-class MuseGlimmerPpWorkers {
-public:
-    explicit MuseGlimmerPpWorkers(int n_workers) : n_(std::max(1, n_workers)) {
-        jobs_.resize((size_t)n_);
-        errs_.resize((size_t)n_);
-        threads_.reserve((size_t)n_);
-        for (int r = 0; r < n_; ++r) {
-            threads_.emplace_back([this, r] { loop(r); });
-        }
-    }
-    ~MuseGlimmerPpWorkers() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++gen_;
-        }
-        cv_.notify_all();
-        for (auto& t : threads_) {
-            if (t.joinable()) t.join();
-        }
-    }
-    void run(std::vector<std::function<void()>>& stage_jobs) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (int r = 0; r < n_; ++r) {
-                jobs_[(size_t)r] = (r < (int)stage_jobs.size()) ? std::move(stage_jobs[(size_t)r]) : std::function<void()>{};
-                errs_[(size_t)r] = nullptr;
-            }
-            done_ = 0;
-            ++gen_;
-        }
-        cv_.notify_all();
-        std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [&] { return done_ == n_; });
-        for (int r = 0; r < n_; ++r) {
-            if (errs_[(size_t)r]) std::rethrow_exception(errs_[(size_t)r]);
-        }
-    }
-
-private:
-    void loop(int r) {
-        uint64_t seen = 0;
-        for (;;) {
-            std::function<void()> fn;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-                if (stop_) return;
-                seen = gen_;
-                fn = std::move(jobs_[(size_t)r]);
-            }
-            try {
-                if (fn) fn();
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(mu_);
-                errs_[(size_t)r] = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (++done_ == n_) done_cv_.notify_one();
-            }
-        }
-    }
-
-    int n_ = 1;
-    std::mutex mu_;
-    std::condition_variable cv_, done_cv_;
-    std::vector<std::thread> threads_;
-    std::vector<std::function<void()>> jobs_;
-    std::vector<std::exception_ptr> errs_;
-    uint64_t gen_ = 0;
-    int done_ = 0;
-    bool stop_ = false;
-};
 
 MuseGlimmerPipeline::MuseGlimmerPipeline(const std::string& model_dir, const MuseGlimmerPipelineOptions& opt)
     : opt_(opt) {
@@ -10461,7 +10255,7 @@ MuseGlimmerPipeline::MuseGlimmerPipeline(const std::string& model_dir, const Mus
         tp_peer_.size = 2;
         tp_peer_.p2p = !no_p2p && L0Runtime::can_access_peer(*runtimes_[0], *runtimes_[1]) &&
                        L0Runtime::can_access_peer(*runtimes_[1], *runtimes_[0]);
-        tp_workers_ = std::make_unique<MuseGlimmerTpWorkers>(&tp_peer_);
+        tp_workers_ = std::make_unique<StageWorkerPool>(2, &tp_peer_);
 
         for (int r = 0; r < 2; ++r) {
             MuseGlimmerOptions mo = opt_.model;
@@ -10568,7 +10362,7 @@ MuseGlimmerPipeline::MuseGlimmerPipeline(const std::string& model_dir, const Mus
 
     if (n_stages >= 2) {
         peer_p2p_ = setup_link();
-        pp_workers_ = std::make_unique<MuseGlimmerPpWorkers>(n_stages);
+        pp_workers_ = std::make_unique<StageWorkerPool>(n_stages);
     }
 }
 

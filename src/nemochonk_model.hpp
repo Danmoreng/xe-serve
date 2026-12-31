@@ -85,8 +85,6 @@ struct NemoChonkSlotRow {
     int32_t token = 0;
     int pos = 0;
 };
-// Steps above kNemoChonkRowChunk rows run their linear layers and routed experts in chunks of at most that many rows.
-constexpr int kNemoChonkMaxSlotRows = kNemoChonkSlotRowsMax;
 // One MTP draft for a slot: `hist` holds the tokens 0..pos, the pending token last.
 struct NemoChonkSlotDraft {
     int slot = 0;
@@ -295,9 +293,6 @@ struct NemoChonkPipelineOptions {
     NemoChonkOptions model;
 };
 
-class NemoChonkEpWorkers;
-class NemoChonkPpWorkers;
-
 class NemoChonkPipeline {
 public:
     explicit NemoChonkPipeline(const std::string& model_dir, const NemoChonkPipelineOptions& opt);
@@ -405,8 +400,8 @@ private:
     int active_slot_ = 0;
     std::function<bool()> make_room_;          // --tp 2 with several slots (see set_make_room)
     Dsv41EpPeer ep_peer_;
-    std::unique_ptr<NemoChonkEpWorkers> ep_workers_;
-    std::unique_ptr<NemoChonkPpWorkers> pp_workers_;
+    std::unique_ptr<StageWorkerPool> ep_workers_;
+    std::unique_ptr<StageWorkerPool> pp_workers_;
 };
 
 } // namespace xe2

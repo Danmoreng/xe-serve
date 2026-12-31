@@ -2,8 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #include "gemma4_dflash.hpp"
-#include "draft_head_blocks.hpp"
+#include "loader_common.hpp"
 #include "env_num.hpp"
+#include "draft_head_blocks.hpp"
 #include "int8_vnni_upload.hpp"
 #include "json_mini.hpp"
 #include "safetensors.hpp"
@@ -27,23 +28,10 @@ namespace {
 }
 
 const TensorView& expect_bf16(const SafetensorsStore& st, const std::string& name, const std::vector<int64_t>& shape) {
-    if (!st.has(name)) g4df_fail("missing tensor " + name);
-    const auto& ti = st.get(name);
-    if (ti.dtype != "BF16") g4df_fail(name + " is " + ti.dtype + ", expected BF16");
-    if (ti.shape != shape) {
-        std::string got, want;
-        for (auto d : ti.shape) got += std::to_string(d) + ",";
-        for (auto d : shape) want += std::to_string(d) + ",";
-        g4df_fail(name + " has shape [" + got + "], expected [" + want + "]");
-    }
-    return ti;
+    return expect_bf16_tensor(st, name, shape, "DFlash (Gemma-4)");
 }
 
-void* upload_bf16(L0Runtime& l0, const TensorView& tv) {
-    void* d = l0.alloc_device(tv.nbytes, 64);
-    l0.h2d(d, tv.data, tv.nbytes);
-    return d;
-}
+void* upload_bf16(L0Runtime& l0, const TensorView& tv) { return upload_bf16_tensor(l0, tv); }
 
 // Row-wise INT8 VNNI of BF16 tensors [rows_i, K] concatenated along dim 0.
 core::XeLinear int8_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts, int64_t K) {
@@ -67,14 +55,7 @@ float bf16_round(float f) {
     return f;
 }
 
-bool g4df_env_switch(const char* name) {
-    const char* e = std::getenv(name);
-    if (!e || e[0] == '\0') return false;
-    const std::string v(e);
-    if (v == "0") return false;
-    if (v == "1") return true;
-    g4df_fail(std::string(name) + " must be 0 or 1 (got '" + v + "')");
-}
+bool g4df_env_switch(const char* name) { return env_01(name, false); }
 
 } // namespace
 

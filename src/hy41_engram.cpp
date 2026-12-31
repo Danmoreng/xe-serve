@@ -318,15 +318,6 @@ void Hy41EngramStore::LayerCache::init(int capacity, int dim) {
     ht_slots.assign(ht_cap, -1);
 }
 
-void Hy41EngramStore::LayerCache::reset_entries() {
-    used = 0;
-    hand = 0;
-    std::fill(slot_row.begin(), slot_row.end(), kEmptyKey);
-    std::fill(ref.begin(), ref.end(), (uint8_t)0);
-    std::fill(ht_keys.begin(), ht_keys.end(), kEmptyKey);
-    std::fill(ht_slots.begin(), ht_slots.end(), -1);
-}
-
 int Hy41EngramStore::LayerCache::ht_find(int64_t row) const noexcept {
     size_t idx = hash_row(row) & ht_mask;
     for (;;) {
@@ -681,15 +672,6 @@ Hy41EngramStore::~Hy41EngramStore() {
         if (t.fd_buf >= 0) ::close(t.fd_buf);
         if (t.fd_dir >= 0) ::close(t.fd_dir);
     }
-}
-
-void Hy41EngramStore::clear_cache() {
-    std::lock_guard<std::mutex> lk(io_mu_);
-    for (auto& c : caches_) {
-        c.reset_entries();
-    }
-    hits_.store(0, std::memory_order_relaxed);
-    misses_.store(0, std::memory_order_relaxed);
 }
 
 void Hy41EngramStore::rollback_in_flight_locked() noexcept {

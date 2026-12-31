@@ -23,15 +23,6 @@ enum class LinkSource {
     EndpointSentinelUnresolved = 3,
 };
 
-inline const char* link_source_name(LinkSource s) noexcept {
-    switch (s) {
-        case LinkSource::Endpoint: return "endpoint";
-        case LinkSource::ParentBridge: return "parent_bridge";
-        case LinkSource::EndpointSentinelUnresolved: return "endpoint_sentinel_unresolved";
-        default: return "missing";
-    }
-}
-
 struct LinkTelemetry {
     fs::path device_path;
     fs::path selected_path;
@@ -235,15 +226,6 @@ inline LinkTelemetry read_pcie_link_telemetry(const fs::path& endpoint, int max_
                             ep, 0);
     }
     return out;
-}
-
-// Directional payload bandwidth used by device upload policy. PCIe is full duplex:
-// Gen4 x8 is 15.75 GB/s in each direction (31.5 GB/s if both directions are summed).
-inline double negotiated_pcie_gbps(const fs::path& endpoint) {
-    const LinkTelemetry t = read_pcie_link_telemetry(endpoint);
-    return (t.valid() && t.source != LinkSource::EndpointSentinelUnresolved)
-               ? t.payload_gbps_per_direction
-               : 0.0;
 }
 
 } // namespace xe2::pcie

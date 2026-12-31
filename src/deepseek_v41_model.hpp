@@ -1080,8 +1080,6 @@ struct DeepseekV41PipelineOptions {
     DeepseekV41Options model;            // per-stage options (layer range and host bytes are set per stage)
 };
 
-class Dsv41EpWorkers;
-
 class DeepseekV41Pipeline {
 public:
     DeepseekV41Pipeline(const std::string& model_dir, const DeepseekV41PipelineOptions& opt);
@@ -1101,10 +1099,6 @@ public:
     int slot_pos(int slot) const { return stages_.front()->slot_pos(slot); }
     void bind_slot(int slot);
     void reset_slot(int slot);
-    int prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
-                          std::vector<float>* logits, bool seed_dspark = false,
-                          std::function<bool()> should_abort = nullptr, bool skip_output = false,
-                          const std::function<bool(int)>& on_progress = {});
     std::vector<int32_t> forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits = nullptr);
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);
@@ -1161,7 +1155,7 @@ private:
     void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
     bool ep_mode_ = false;
     Dsv41EpPeer ep_peer_;
-    std::unique_ptr<Dsv41EpWorkers> ep_workers_;
+    std::unique_ptr<StageWorkerPool> ep_workers_;
     bool peer_p2p_ = false;
     std::vector<std::unique_ptr<L0Runtime>> rts_;
     std::vector<std::unique_ptr<DeepseekV41Model>> stages_;

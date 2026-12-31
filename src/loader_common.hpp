@@ -5,10 +5,12 @@
 // Checkpoint plumbing shared by the safetensors model loaders
 // (gemma4_model.cpp, llama_model.cpp, qwen3_hybrid_model.cpp): shape validation
 // and the Hadamard sign-vector upload loop.
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <unordered_map>
 
 #include "hadamard_signs.hpp"
@@ -67,6 +69,42 @@ inline void upload_hadamard_signs(L0Runtime& l0, const JsonVal& qc, uint64_t had
         l0.sync();
         signs_by_k[K] = d_s;
     }
+}
+
+// Chunked host-to-device upload (32 MiB slices with sync between chunks for large tensors).
+inline void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size_t nbytes) {
+    constexpr size_t kChunk = 32ULL << 20;
+    const uint8_t* sp = static_cast<const uint8_t*>(src_host);
+    uint8_t* dp = static_cast<uint8_t*>(dst_dev);
+    size_t off = 0;
+    while (off < nbytes) {
+        const size_t len = std::min(kChunk, nbytes - off);
+        l0.h2d(dp + off, sp + off, len);
+        l0.sync();
+        off += len;
+    }
+}
+
+// Look up `name` in `st`, verify exact dtype and shape, or throw with `tag`.
+inline const TensorView& expect_bf16_tensor(const SafetensorsStore& st, const std::string& name,
+                                            const std::vector<int64_t>& shape, const char* tag) {
+    if (!st.has(name)) throw std::runtime_error(std::string(tag) + ": missing tensor " + name + " (fail-closed)");
+    const auto& ti = st.get(name);
+    if (ti.dtype != "BF16") throw std::runtime_error(std::string(tag) + ": " + name + " is " + ti.dtype + ", expected BF16 (fail-closed)");
+    if (ti.shape != shape) {
+        std::string got, want;
+        for (auto d : ti.shape) got += std::to_string(d) + ",";
+        for (auto d : shape) want += std::to_string(d) + ",";
+        throw std::runtime_error(std::string(tag) + ": " + name + " has shape [" + got + "], expected [" + want + "] (fail-closed)");
+    }
+    return ti;
+}
+
+// Allocate 64-byte-aligned device memory and copy a raw TensorView buffer to device.
+inline void* upload_bf16_tensor(L0Runtime& l0, const TensorView& tv) {
+    void* d = l0.alloc_device(tv.nbytes, 64);
+    l0.h2d(d, tv.data, tv.nbytes);
+    return d;
 }
 
 } // namespace xe2

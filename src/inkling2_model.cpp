@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "inkling2_model.hpp"
+#include "loader_common.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
@@ -22,17 +23,6 @@ constexpr int QSIDE_R_OFF = 3072;
 constexpr int QSIDE_G_OFF = 3072 + 384;
 constexpr int QSIDE_S_OFF = 3072 + 384 + 3072;
 
-void check_tensor(const TensorView& tv, const std::string& name,
-                  const std::string& dtype, const std::vector<int64_t>& shape) {
-    if (tv.dtype != dtype) {
-        throw std::runtime_error("Inkling2 dtype mismatch for " + name +
-                                 ": got " + tv.dtype + " expected " + dtype);
-    }
-    if (tv.shape != shape) {
-        throw std::runtime_error("Inkling2 shape mismatch for " + name);
-    }
-}
-
 void check_e4m3_no_nan(const TensorView& tv, const std::string& name) {
     for (size_t i = 0; i < tv.nbytes; ++i) {
         if ((tv.data[i] & 0x7Fu) == 0x7Fu) {
@@ -48,19 +38,6 @@ void check_e8m0_no_ff(const TensorView& tv, const std::string& name) {
             throw std::runtime_error("Fail-closed E8M0 overflow/NaN scale (" + std::to_string((unsigned)tv.data[i]) +
                                      ") in " + name + " at byte " + std::to_string(i));
         }
-    }
-}
-
-void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size_t nbytes) {
-    constexpr size_t kChunk = 32ULL << 20;
-    const uint8_t* sp = static_cast<const uint8_t*>(src_host);
-    uint8_t* dp = static_cast<uint8_t*>(dst_dev);
-    size_t off = 0;
-    while (off < nbytes) {
-        const size_t len = std::min(kChunk, nbytes - off);
-        l0.h2d(dp + off, sp + off, len);
-        l0.sync();
-        off += len;
     }
 }
 

@@ -1336,64 +1336,6 @@ inline float cpu_cold_exl3_prep_input(const uint16_t* x_bf16, const uint16_t* su
     return x_sum;
 }
 
-// Extracts 16-column strip `tn` across all K/16 tiles from GPU super-tile W_pack[(K/128)*(2*bits2), N]
-// into [K/16, 8*kbits] u32 for exl3_vec_gemv_alu (bits2 in {4, 6, 8} => kbits in {2, 3, 4}).
-inline void cpu_cold_exl3_extract_strip(const uint32_t* __restrict__ W_pack,
-                                        int K, int N, int bits2, int tn,
-                                        uint32_t* __restrict__ strip_out) noexcept {
-    const int kbits = bits2 / 2;
-    const int wpt = 8 * kbits;
-    const int n_blk = K / 128;
-    const int rpb = 2 * bits2; // 4 * kbits
-    const size_t col_base = static_cast<size_t>(tn) * 16u;
-    uint32_t s_cat[32]; // max 2 * rpb = 32 for kbits = 4
-    for (int blk = 0; blk < n_blk; ++blk) {
-        const size_t blk_row0 = static_cast<size_t>(blk) * static_cast<size_t>(rpb);
-        for (int c0 = 0; c0 < 8; ++c0) {
-            for (int r = 0; r < rpb; ++r) {
-                const uint32_t* row_p = W_pack + (blk_row0 + static_cast<size_t>(r)) * static_cast<size_t>(N) + col_base;
-                s_cat[2 * r + 0] = row_p[c0];
-                s_cat[2 * r + 1] = row_p[c0 + 8];
-            }
-            for (int kt = 0; kt < 8; ++kt) {
-                uint32_t* dst = strip_out + static_cast<size_t>(blk * 8 + kt) * static_cast<size_t>(wpt) +
-                                static_cast<size_t>(c0 * kbits);
-                for (int m = 0; m < kbits; ++m) dst[m] = s_cat[kt * kbits + m];
-            }
-        }
-    }
-}
-
-// Evaluates y[n0..n1) = (FWHT128(exl3_gemv(xp_all, W_pack)) * svh)[n0..n1) in 128-N blocks
-// directly on GPU super-tiled EXL3 weights using exl3_vec_avx2_alu (bits2 in {4, 6, 8}).
-inline void cpu_cold_exl3_supertile_gemv_nblks(CpuColdIsa isa, int bits2,
-                                               const float* __restrict__ xp_all, float x_sum,
-                                               const uint32_t* __restrict__ W_pack,
-                                               const uint16_t* __restrict__ svh_f16,
-                                               uint32_t* __restrict__ strip_scratch,
-                                               float* __restrict__ y_out,
-                                               int K, int N, int nb_begin, int nb_end) noexcept {
-    // Exact DC bias correction: (1024 * C_MUL1 + D_MUL1) - (-510 * C_MUL1) = -0.0018157958984375f
-    constexpr float kDcCorr = -0.0018157958984375f;
-    const float dc_add = x_sum * kDcCorr;
-    const int kbits = bits2 / 2;
-    const int nt_k = K / 16;
-    for (int nb = nb_begin; nb < nb_end; ++nb) {
-        float* yb = y_out + nb * 128;
-        for (int t = 0; t < 8; ++t) {
-            const int tn = nb * 8 + t;
-            cpu_cold_exl3_extract_strip(W_pack, K, N, bits2, tn, strip_scratch);
-            exl3_vec_gemv_alu(isa, kbits, xp_all, strip_scratch, yb + t * 16, 0, 1, nt_k);
-        }
-        if (dc_add != 0.0f) {
-            for (int i = 0; i < 128; ++i) yb[i] += dc_add;
-        }
-        cpu_cold_fwht128_inplace_f32(yb, 128);
-        const uint16_t* sv = svh_f16 + nb * 128;
-        for (int i = 0; i < 128; ++i) yb[i] *= cpu_cold_f16_to_f32(sv[i]);
-    }
-}
-
 inline Q4Exl3ColdIsa cpu_cold_to_q4_exl3_isa(CpuColdIsa isa) noexcept {
     if (isa == CpuColdIsa::Avx512Vnni) return Q4Exl3ColdIsa::Avx512Vnni;
     if (isa == CpuColdIsa::Avx2) return Q4Exl3ColdIsa::Avx2;

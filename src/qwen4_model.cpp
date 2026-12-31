@@ -598,59 +598,6 @@ static void quantize_bf16_to_int8_rows(const uint16_t* src, int N, int K,
     for (auto& th : threads) th.join();
 }
 
-static void quantize_bf16_to_int8_g32(const uint16_t* src, int N, int K,
-                                      std::vector<int8_t>& out_q, std::vector<uint16_t>& out_s_g32) {
-    if ((N & 15) != 0 || (K & 31) != 0) {
-        throw std::runtime_error("Fail-closed BF16->INT8-g32 requires N % 16 == 0 and K % 32 == 0");
-    }
-    const int k32 = K / 32;
-    out_q.resize((size_t)N * K);
-    out_s_g32.resize((size_t)(N / 16) * k32 * 16);
-    int nthr = std::min(8, std::max(1, N / 64));
-    std::vector<std::thread> threads;
-    threads.reserve(nthr);
-    for (int t = 0; t < nthr; ++t) {
-        int r0 = (int)((int64_t)t * N / nthr);
-        int r1 = (int)((int64_t)(t + 1) * N / nthr);
-        threads.emplace_back([&, r0, r1]() {
-            for (int r = r0; r < r1; ++r) {
-                const uint16_t* row = src + (size_t)r * K;
-                int8_t* dst = out_q.data() + (size_t)r * K;
-                const int nb = r >> 4;
-                const int lane = r & 15;
-                for (int kb = 0; kb < k32; ++kb) {
-                    const uint16_t* grp = row + (size_t)kb * 32;
-                    float amax = 0.0f;
-                    for (int i = 0; i < 32; ++i) {
-                        uint32_t u = (uint32_t)grp[i] << 16;
-                        float v; std::memcpy(&v, &u, 4);
-                        float a = std::fabs(v);
-                        if (a > amax) amax = a;
-                    }
-                    float sc_f = std::max(amax, 1e-12f) / 127.0f;
-                    uint16_t sc_bf16 = f32_to_bf16_rn(sc_f);
-                    float sc_exact = bf16_to_f32_host(sc_bf16);
-                    if (sc_exact < 1e-12f) {
-                        sc_exact = 1e-12f;
-                        sc_bf16 = f32_to_bf16_rn(sc_exact);
-                    }
-                    out_s_g32[((size_t)nb * k32 + kb) * 16 + lane] = sc_bf16;
-                    float inv = 1.0f / sc_exact;
-                    for (int i = 0; i < 32; ++i) {
-                        uint32_t u = (uint32_t)grp[i] << 16;
-                        float v; std::memcpy(&v, &u, 4);
-                        int q = (int)std::lrintf(v * inv);
-                        if (q > 127) q = 127;
-                        else if (q < -127) q = -127;
-                        dst[(size_t)kb * 32 + i] = (int8_t)q;
-                    }
-                }
-            }
-        });
-    }
-    for (auto& th : threads) th.join();
-}
-
 static Q4Linear load_bf16_as_int8_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N) {
     const auto& tv = st.get(key);
     if (tv.dtype == "F16") {
@@ -3118,25 +3065,6 @@ Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int 
     lin.d_row  = l0.alloc_device(sc.size() * sizeof(float), 64);
     l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
     l0.h2d(lin.d_row,  sc.data(), sc.size() * sizeof(float));
-    l0.sync();
-    return lin;
-}
-
-Q4Linear upload_bf16_rows_as_int8_g32_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
-    std::vector<int8_t> q;
-    std::vector<uint16_t> s_g32;
-    quantize_bf16_to_int8_g32(rows, N, K, q, s_g32);
-    Q4Linear lin;
-    lin.bits = 8;
-    lin.group_size = 32;  // runtime group-32 INT8 VNNI HC (q4_is_vnni_g32_i8)
-    lin.had_block = 0;
-    lin.K = K;
-    lin.N = N;
-    auto qv = i8tiers::i8_pack_vnni(q.data(), N, K);
-    lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
-    lin.s_g32  = l0.alloc_device(s_g32.size() * sizeof(uint16_t), 64);
-    l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
-    l0.h2d(lin.s_g32,  s_g32.data(), s_g32.size() * sizeof(uint16_t));
     l0.sync();
     return lin;
 }
@@ -21439,11 +21367,6 @@ bool Qwen4Engine::init_sam_tree_session(const int* prompt, int n_prompt) {
 
 bool Qwen4Engine::sam_tree_active() const noexcept {
     return sam_tree_ != nullptr && Qwen4SamTreeSession::env_enabled();
-}
-
-void Qwen4Engine::sync_sam_cost_model(const Qwen4VerifyCost& vc) {
-    if (!sam_tree_) return;
-    sam_tree_->cost_model() = qwen4_make_spec_cost_model(vc, cfg_.num_experts, cfg_.top_k);
 }
 
 void Qwen4Engine::observe_sam_tree_committed(int cur_tok, const int* accepted, int n_acc) noexcept {

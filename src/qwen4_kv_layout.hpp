@@ -16,6 +16,7 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include "host_util.hpp"
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -405,10 +406,7 @@ inline bool q4_snapshot_restorable(const Q4RankSnapshotV2& snap, Q4KvLayout live
     return snap.layout == live_layout && snap.geometry == live_geometry;
 }
 
-inline uint64_t q4_fnv1a64(uint64_t h, std::span<const uint8_t> bytes) {
-    for (uint8_t b : bytes) h = (h ^ b) * 0x100000001B3ULL;
-    return h;
-}
+inline uint64_t q4_fnv1a64(uint64_t h, std::span<const uint8_t> bytes) noexcept { return fnv1a64(bytes.data(), bytes.size(), h); }
 inline constexpr uint64_t kQ4Fnv1a64Basis = 0xCBF29CE484222325ULL;
 
 inline std::vector<uint8_t> q4_snapshot_v2_encode(const Q4RankSnapshotV2& snap, std::span<const uint8_t> payload) {

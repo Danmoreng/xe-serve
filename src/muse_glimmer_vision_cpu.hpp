@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include "host_util.hpp"
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -28,14 +29,7 @@ inline float bf16_to_f32(uint16_t b) noexcept {
     return f;
 }
 
-inline uint64_t fnv1a64(const uint8_t* data, size_t len) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint64_t>(data[i]);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t fnv1a64(const uint8_t* data, size_t len) noexcept { return xe2::fnv1a64(data, len); }
 
 inline std::pair<int, int> smart_resize(int height, int width, int factor, int max_tokens) {
     if (height <= 0 || width <= 0 || factor <= 0 || max_tokens <= 0) {

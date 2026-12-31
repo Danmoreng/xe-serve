@@ -765,18 +765,6 @@ void glm5_index_compress4_reference(const float* keys, const float* gates, const
     }
 }
 
-void glm5_index_expand_reference(const int* groups, int kg, int group, int pos, int* out) {
-    if (!groups || !out || kg < 0 || group <= 0 || pos < 0) fail("invalid index expansion arguments");
-    for (int g = 0; g < kg; ++g) {
-        for (int r = 0; r < group; ++r) out[g * group + r] = groups[g] < 0 ? -1 : groups[g] * group + r;
-    }
-    const int complete = (pos + 1) / group;
-    for (int r = 0; r + 1 < group; ++r) {
-        const int t = complete * group + r;
-        out[kg * group + r] = t <= pos ? t : -1;
-    }
-}
-
 Glm5MemoryEstimate glm5_estimate_bf16_memory(const Glm5NextConfig& c) {
     Glm5MemoryEstimate m;
     const uint64_t H = (uint64_t)c.hidden;

@@ -626,21 +626,6 @@ inline void xefitq_v4_apply_suh_bit1_f32(std::span<float> x, std::span<const uin
     }
 }
 
-inline void xefitq_v4_quantize_a8_row_f32(std::span<const float> x, std::span<int8_t> out_a8, float& out_scale) noexcept {
-    float amax = 0.0f;
-    for (float v : x) amax = std::max(amax, std::fabs(v));
-    const float sc = std::max(amax / 127.0f, 1e-8f);
-    const float inv_sc = 1.0f / sc;
-    const size_t n = std::min(x.size(), out_a8.size());
-    for (size_t k = 0; k < n; ++k) {
-        const float scaled = std::clamp(x[k] * inv_sc, -127.0f, 127.0f);
-        const uint32_t bits = xefitq_detail::f32_as_u32(scaled + kXeFitqV4Fp32MagicBias);
-        const int32_t s = std::clamp(static_cast<int32_t>(bits) - static_cast<int32_t>(0x4B400000u), -127, 127);
-        out_a8[k] = static_cast<int8_t>(s);
-    }
-    out_scale = sc;
-}
-
 // Canonical EXL3/KroQ 16x16 tensor-core tile permutation:
 // Maps trellis step idx = t*8 + j (t in 0..31, j in 0..7) to flat row-major offset r*16 + c
 // inside the [16, 16] (k_local, n_local) tile, matching kroq_export_safetensors.py:_tensor_core_perm().

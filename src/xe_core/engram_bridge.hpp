@@ -238,16 +238,6 @@ inline EngramBridgeStatus engram_validate_hash_spec(const EngramHashSpec& spec) 
     return EngramBridgeStatus::Ok;
 }
 
-// Signed 64-bit wrapping multiply-XOR hash evaluated in uint64_t (defined modulo 2^64).
-inline uint64_t engram_ngram_hash64(const int64_t* newest_first, const int64_t* multipliers,
-                                    int32_t order) noexcept {
-    uint64_t rolling = static_cast<uint64_t>(newest_first[0]) * static_cast<uint64_t>(multipliers[0]);
-    for (int32_t i = 1; i < order; ++i) {
-        rolling ^= static_cast<uint64_t>(newest_first[i]) * static_cast<uint64_t>(multipliers[i]);
-    }
-    return rolling;
-}
-
 // Floor modulo matching Python/PyTorch semantics for positive `modulus`.
 inline int64_t engram_floor_mod(int64_t value, int64_t modulus) noexcept {
     int64_t r = value % modulus;

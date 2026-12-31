@@ -29,10 +29,6 @@ inline size_t q4_align_up_sz(size_t n, size_t a) noexcept {
     return (n + a - 1u) / a * a;
 }
 
-inline uint64_t q4_align_up_u64(uint64_t n, uint64_t a) noexcept {
-    return (n + a - 1u) / a * a;
-}
-
 // =========================================================================
 // 1. Layer-major prefill eligibility & exact VRAM budget
 // =========================================================================

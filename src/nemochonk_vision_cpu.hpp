@@ -71,12 +71,6 @@ struct NcVisionConfig {
         return p.has(key) && p.at(key).type == JsonVal::Object;
     }
 
-    static bool declared_in(const std::string& model_dir) {
-        JsonVal p;
-        bool exl3;
-        return read_config(model_dir, p, exl3);
-    }
-
     static NcVisionConfig from_dir(const std::string& model_dir) {
         JsonVal p;
         NcVisionConfig c;
