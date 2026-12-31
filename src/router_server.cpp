@@ -1499,6 +1499,14 @@ void RouterServer::accept_loop() {
     }
 }
 
+bool RouterServer::should_reap_locked(const WorkerSlot& slot, int64_t now) const {
+    if (slot.phase != WorkerPhase::Ready || slot.active_requests != 0) return false;
+    if (slot.removed || slot.stale_spec) return true;
+    const int idle = slot.spec.idle_timeout_s >= 0 ? slot.spec.idle_timeout_s : catalog_.idle_timeout_s;
+    return idle > 0 && slot.last_used_ms > 0 &&
+           now - slot.last_used_ms >= static_cast<int64_t>(idle) * 1000;
+}
+
 void RouterServer::reaper_loop() {
     std::unique_lock<std::mutex> lk(mu_);
     while (!stop_flag_.load(std::memory_order_acquire)) {
@@ -1507,7 +1515,7 @@ void RouterServer::reaper_loop() {
         if (stop_flag_.load(std::memory_order_acquire)) break;
 
         const int64_t now = now_ms();
-        std::vector<std::string> to_unload;
+        std::vector<std::pair<std::string, uint64_t>> to_unload;
         std::vector<std::string> to_erase;
         for (auto& [id, slot] : workers_) {
             if (slot.removed && slot.active_requests == 0 &&
@@ -1523,22 +1531,15 @@ void RouterServer::reaper_loop() {
                 if (slot.removed && slot.active_requests == 0) to_erase.push_back(id);
                 continue;
             }
-            if ((slot.removed || slot.stale_spec) && slot.active_requests == 0) {
-                to_unload.push_back(id);
-                continue;
-            }
-            const int eff_idle = slot.spec.idle_timeout_s >= 0 ? slot.spec.idle_timeout_s : catalog_.idle_timeout_s;
-            if (eff_idle > 0 && slot.active_requests == 0 && slot.last_used_ms > 0 &&
-                (now - slot.last_used_ms) >= static_cast<int64_t>(eff_idle) * 1000) {
-                to_unload.push_back(id);
-            }
+            if (should_reap_locked(slot, now))
+                to_unload.emplace_back(id, slot.handle.generation);
         }
         for (const auto& id : to_erase) workers_.erase(id);
         lk.unlock();
-        for (const auto& id : to_unload) {
+        for (const auto& [id, generation] : to_unload) {
             int st = 200;
             std::string err;
-            unload_canonical(id, st, err);
+            unload_canonical(id, st, err, generation, true);
         }
         lk.lock();
     }
@@ -1977,7 +1978,7 @@ bool RouterServer::acquire_worker(const std::string& canonical_id,
                     started.generation = next_generation_++;
                     it->second.handle = std::move(started);
                     it->second.phase = WorkerPhase::Ready;
-                    it->second.last_used_ms = now_ms();
+                    it->second.ready_since_ms = it->second.last_used_ms = now_ms();
                     it->second.last_error.clear();
                     // Acquire immediately under the same lock so a competing profile on the same
                     // GPU cannot evict this worker before the triggering request runs.
@@ -2188,7 +2189,7 @@ bool RouterServer::activate_canonical(const std::string& canonical_id, int& http
             started.generation = next_generation_++;
             it->second.handle = std::move(started);
             it->second.phase = WorkerPhase::Ready;
-            it->second.last_used_ms = now_ms();
+            it->second.ready_since_ms = it->second.last_used_ms = now_ms();
             it->second.last_error.clear();
         }
         dev_guard.release_locked();
@@ -2209,7 +2210,8 @@ bool RouterServer::activate_canonical(const std::string& canonical_id, int& http
     return ok;
 }
 
-bool RouterServer::unload_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out) {
+bool RouterServer::unload_canonical(const std::string& canonical_id, int& http_status_out, std::string& err_out,
+                                    uint64_t if_generation, bool automatic) {
     WorkerHandle handle_to_stop;
     DeviceTransitionGuard dev_guard{mu_, cv_, device_transition_owner_};
     {
@@ -2218,6 +2220,19 @@ bool RouterServer::unload_canonical(const std::string& canonical_id, int& http_s
         if (it == workers_.end()) {
             http_status_out = 404;
             err_out = "unknown profile '" + canonical_id + "'";
+            return false;
+        }
+        // The controller, reaper and catalog reload all release the mutex
+        // between observing a worker and unloading it. Recheck under the same
+        // lock that claims the device, before changing any worker state.
+        if (if_generation && it->second.handle.generation != if_generation) {
+            http_status_out = 409;
+            err_out = "worker generation changed";
+            return false;
+        }
+        if (automatic && !should_reap_locked(it->second, now_ms())) {
+            http_status_out = 409;
+            err_out = "worker is no longer eligible for automatic unload";
             return false;
         }
         if (it->second.phase == WorkerPhase::Stopped) {
@@ -2350,6 +2365,8 @@ std::string RouterServer::build_router_status_json() const {
                ",\"pid\":" + std::to_string(slot.handle.pid) +
                ",\"port\":" + std::to_string(slot.handle.port) +
                ",\"generation\":" + std::to_string(slot.handle.generation) +
+               ",\"uptime_s\":" + std::to_string(slot.phase == WorkerPhase::Ready ?
+                   (now_ms() - slot.ready_since_ms) / 1000 : 0) +
                ",\"active_requests\":" + std::to_string(slot.active_requests) +
                ",\"devices\":[" + devices_csv(slot.spec.devices) + "]" +
                ",\"last_error\":" + json_escape(slot.last_error) + "}";
@@ -2524,7 +2541,7 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
             }
             CatalogDiff diff;
             uint64_t next_rev = 0;
-            std::vector<std::string> to_unload_after_lock;
+            std::vector<std::pair<std::string, uint64_t>> to_unload_after_lock;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 next_rev = catalog_.revision + 1;
@@ -2548,7 +2565,7 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
                                 (slot.phase == WorkerPhase::Stopped || slot.phase == WorkerPhase::Error)) {
                                 to_erase.push_back(id);
                             } else if (slot.active_requests == 0 && slot.phase == WorkerPhase::Ready) {
-                                to_unload_after_lock.push_back(id);
+                                to_unload_after_lock.emplace_back(id, slot.handle.generation);
                             }
                         }
                     }
@@ -2573,7 +2590,7 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
                                  it->second.phase == WorkerPhase::Starting)) {
                                 it->second.stale_spec = true;
                                 if (it->second.phase == WorkerPhase::Ready && it->second.active_requests == 0) {
-                                    to_unload_after_lock.push_back(id);
+                                    to_unload_after_lock.emplace_back(id, it->second.handle.generation);
                                 }
                             }
                         }
@@ -2583,10 +2600,10 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
             if (req.path == "/v1/router/reload") {
                 cv_.notify_all();
             }
-            for (const auto& id : to_unload_after_lock) {
+            for (const auto& [id, generation] : to_unload_after_lock) {
                 int ust = 200;
                 std::string uerr;
-                unload_canonical(id, ust, uerr);
+                unload_canonical(id, ust, uerr, generation, true);
             }
             auto vec_json = [](const std::vector<std::string>& v) {
                 std::string s = "[";
@@ -2609,7 +2626,7 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         if (req.method == "POST" && (req.path == "/v1/router/activate" || req.path == "/v1/router/unload")) {
             JsonVal body_j;
             try {
-                body_j = JsonParser::parse(req.body);
+                body_j = JsonParser::parse_document(req.body, true);
             } catch (const std::exception& e) {
                 send_json_response(client_fd, 400,
                                    make_api_error_body(false, "invalid_json", e.what()), cfg_.cors_origin);
@@ -2621,6 +2638,24 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
                                    make_api_error_body(false, "invalid_request", "missing string 'model'"),
                                    cfg_.cors_origin);
                 return;
+            }
+            // Reject misspelled preconditions before touching worker state.
+            for (const auto& field : body_j.obj) {
+                if (field.first == "model" ||
+                    (req.path == "/v1/router/unload" && field.first == "if_generation")) continue;
+                return send_json_response(client_fd, 400,
+                    make_api_error_body(false, "invalid_request", "unknown worker control field"),
+                    cfg_.cors_origin);
+            }
+            uint64_t if_generation = 0;
+            if (body_j.has("if_generation")) {
+                const auto& g = body_j.at("if_generation");
+                if (!g.is_int || !g.is_integral_number() || g.as_int() <= 0) {
+                    return send_json_response(client_fd, 400,
+                        make_api_error_body(false, "invalid_request",
+                            "if_generation requires a positive integer on unload"), cfg_.cors_origin);
+                }
+                if_generation = static_cast<uint64_t>(g.as_int());
             }
             std::string canonical_id;
             {
@@ -2638,7 +2673,7 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
             std::string err;
             const bool ok = (req.path == "/v1/router/activate")
                                 ? activate_canonical(canonical_id, st, err)
-                                : unload_canonical(canonical_id, st, err);
+                                : unload_canonical(canonical_id, st, err, if_generation);
             if (!ok) {
                 send_json_response(client_fd, st,
                                    make_api_error_body(false, "transition_failed", err), cfg_.cors_origin);

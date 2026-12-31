@@ -129,6 +129,30 @@ The worker still owns the stricter application timeouts and all media
 processing. There is no migration or replay of a live conversation after
 disconnect. Reconnect and initialize a new session.
 
+## Managing worker lifetimes
+
+Use the same loopback controller for every model family. With
+`--allow-control`, `POST /v1/router/activate` with `{"model":"chat"}`
+starts the worker. `POST /v1/router/unload` with the same body stops it.
+Activating an already ready worker or unloading a stopped one is idempotent.
+A later activation starts a new process and reloads the weights.
+
+`GET /v1/router/status` reports each worker's `generation` and `uptime_s`
+(seconds since becoming ready, zero outside the ready phase). A controller
+can bind an unload to the generation it observed.
+
+```json
+{"model":"chat","if_generation":7}
+```
+
+Only unload accepts `if_generation`. Use a positive integer from the current
+router instance. Read status again after a router restart. A mismatch returns
+409 and leaves the replacement worker untouched. A matching generation does
+not override busy or competing-transition checks. Omit the field for the
+existing unconditional, idle-only unload behavior. Both actions reject
+unknown or duplicate fields with HTTP 400 so a misspelled precondition
+cannot stop a worker.
+
 ## Placement, Validation & Eviction Rules
 
 - **Pre-eviction validation:** startup, `/v1/router/validate`, `/v1/router/reload`, and every worker load validate profile worker arguments (allowlisted `xe-serve serve` flags) and checkpoint directory existence (`config.json` / `params.json` or `--base-metadata`) **before** draining or evicting any healthy worker.
