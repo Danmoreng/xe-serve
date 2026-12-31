@@ -68,7 +68,7 @@ jobs:
       - name: Install build toolchain & Level-Zero headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev curl tar gzip
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev libboost-dev curl tar gzip
 
       - name: Resolve kernel pack metadata from install.sh
         id: pack
@@ -112,6 +112,7 @@ jobs:
         run: |
           cmake -G Ninja -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
+            -DXE_SERVE_REALTIME=ON \
             -DCMAKE_CXX_FLAGS="-march=x86-64-v2"
           cmake --build build --parallel "$(nproc)" --target xe-serve
           ./build/xe-serve --version
