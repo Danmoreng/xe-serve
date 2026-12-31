@@ -52,7 +52,16 @@ struct JsonVal {
     // silently truncates a fractional number (128.9 -> 128); a checkpoint header must fail closed instead.
     bool is_integral_number() const {
         if (type != Number) return false;
-        if (is_int) return true;
+        if (is_int) {
+            // Integer tokens keep exact source text; an out-of-int64 value saturates i64 in parse_val(), so
+            // validate the token against the int64 range instead of exposing a saturated value to strict callers.
+            if (num_raw.empty()) return true;
+            int64_t parsed = 0;
+            const char* begin = num_raw.data();
+            const char* end = begin + num_raw.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            return ec == std::errc{} && ptr == end;
+        }
         return std::isfinite(num) && std::floor(num) == num &&
                num >= -9223372036854775808.0 && num < 9223372036854775808.0;
     }
