@@ -260,6 +260,28 @@ void test_config_and_schedules() {
     check(linear == 34 && sparse == 11, "3:1 KDA/DSA hybrid schedule");
     check(dense == 3 && sparse_mlp == 42, "first-3 dense MoE schedule");
     check(c.eos_token_ids.size() == 3 && c.eos_token_ids[0] == 154820, "eos list");
+
+    // Issue #555: turboderp EXL3 checkpoints ship "bits" instead of "avg_bits".
+    std::string exl3_bits_only = canonical_config(true, 0);
+    const size_t pos = exl3_bits_only.find(R"("avg_bits":2.56)");
+    check(pos != std::string::npos, "canonical EXL3 fixture contains avg_bits");
+    exl3_bits_only.replace(pos, std::strlen(R"("avg_bits":2.56)"), R"("bits":3.05)");
+    const Glm5NextConfig cb = Glm5NextConfig::from_json_text(exl3_bits_only);
+    check(cb.quant == Glm5QuantKind::Exl3Mul1 && cb.exl3_avg_bits > 3.04 && cb.exl3_avg_bits < 3.06,
+          "EXL3 config falls back to quantization_config.bits when avg_bits is absent");
+
+    std::string exl3_both = canonical_config(true, 0);
+    const size_t pos2 = exl3_both.find(R"("avg_bits":2.56)");
+    exl3_both.replace(pos2, std::strlen(R"("avg_bits":2.56)"), R"("avg_bits":2.56,"bits":3.05)");
+    const Glm5NextConfig cboth = Glm5NextConfig::from_json_text(exl3_both);
+    check(cboth.exl3_avg_bits > 2.55 && cboth.exl3_avg_bits < 2.57,
+          "EXL3 config prefers avg_bits over bits when both are present");
+
+    std::string exl3_bad_bits = canonical_config(true, 0);
+    const size_t pos3 = exl3_bad_bits.find(R"("avg_bits":2.56)");
+    exl3_bad_bits.replace(pos3, std::strlen(R"("avg_bits":2.56)"), R"("bits":0.0)");
+    expect_throw([&] { (void)Glm5NextConfig::from_json_text(exl3_bad_bits); },
+                 "EXL3 config with non-positive bits still fails closed");
 }
 
 void test_schema_validation() {
