@@ -85,8 +85,6 @@ struct NemoChonkSlotRow {
     int32_t token = 0;
     int pos = 0;
 };
-// Steps above kNemoChonkRowChunk rows run their linear layers and routed experts in chunks of at most that many rows.
-constexpr int kNemoChonkMaxSlotRows = kNemoChonkSlotRowsMax;
 // One MTP draft for a slot: `hist` holds the tokens 0..pos, the pending token last.
 struct NemoChonkSlotDraft {
     int slot = 0;

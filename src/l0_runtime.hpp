@@ -409,10 +409,6 @@ public:
     ze_kernel_handle_t clone_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
-    // Stable M=1 KroQ H_128 FP32 dot scratch (never relocated after first alloc so graphs stay valid).
-    void* xefitq_h128_dots_ = nullptr;
-    size_t xefitq_h128_dots_bytes_ = 0;
-    void* ensure_xefitq_h128_dots(int n_rows);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
     void* alloc_host_cached(size_t bytes, size_t align = 64);
@@ -443,7 +439,6 @@ public:
     ze_command_list_handle_t resolve_bcs_list(BcsLane lane, bool is_h2d) const noexcept;
     void copy_bcs_routed(BcsLane lane, bool is_h2d, void* dst, const void* src, size_t bytes,
                          ze_event_handle_t signal, uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
-    void bcs_wait_lane(BcsLane lane, ze_event_handle_t ev);
     void bcs_barrier_signal(BcsLane lane, ze_event_handle_t ev);
     ze_command_list_handle_t begin_record_bcs();
     void append_bcs_copy(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
@@ -475,9 +470,6 @@ public:
         if (core::needs_replay_host_sync(imm_dirty, recorded_on_imm_)) sync();
         imm_dirty = false;
     }
-    // Appends closed recorded lists onto the immediate list (ordered with every earlier immediate append).
-    // Falls back to submit_recorded_batch() when the extension is unavailable. Returns the submission number.
-    uint64_t append_recorded_to_imm(const ze_command_list_handle_t* cls, uint32_t count);
     // Scoped event pool allocation (DeviceOnly uses flags=0 & DEVICE scope unless XE_L0_HOST_VISIBLE_EVENTS=1).
     EventPoolHandle create_event_pool(uint32_t count, EventScope scope = EventScope::DeviceOnly);
     void destroy_event_pool(EventPoolHandle& handle) noexcept;
