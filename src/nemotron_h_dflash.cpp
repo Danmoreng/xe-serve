@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "nemotron_h_dflash.hpp"
+#include "loader_common.hpp"
 
 #include "int8_vnni_upload.hpp"
 #include "safetensors.hpp"
@@ -22,23 +23,10 @@ namespace {
 using nhdf_detail::nhdf_fail;
 
 const TensorView& expect_bf16(const SafetensorsStore& st, const std::string& name, const std::vector<int64_t>& shape) {
-    if (!st.has(name)) nhdf_fail("missing tensor " + name);
-    const auto& ti = st.get(name);
-    if (ti.dtype != "BF16") nhdf_fail(name + " is " + ti.dtype + ", expected BF16");
-    if (ti.shape != shape) {
-        std::string got, want;
-        for (auto d : ti.shape) got += std::to_string(d) + ",";
-        for (auto d : shape) want += std::to_string(d) + ",";
-        nhdf_fail(name + " has shape [" + got + "], expected [" + want + "]");
-    }
-    return ti;
+    return expect_bf16_tensor(st, name, shape, "DFlash (Nemotron-H)");
 }
 
-void* upload_bf16(L0Runtime& l0, const TensorView& tv) {
-    void* d = l0.alloc_device(tv.nbytes, 64);
-    l0.h2d(d, tv.data, tv.nbytes);
-    return d;
-}
+void* upload_bf16(L0Runtime& l0, const TensorView& tv) { return upload_bf16_tensor(l0, tv); }
 
 core::XeLinear int8_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts, int64_t K) {
     if (parts.size() == 1) {

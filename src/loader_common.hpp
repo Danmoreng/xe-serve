@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <unordered_map>
 
 #include "hadamard_signs.hpp"
@@ -82,6 +83,28 @@ inline void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size
         l0.sync();
         off += len;
     }
+}
+
+// Look up `name` in `st`, verify exact dtype and shape, or throw with `tag`.
+inline const TensorView& expect_bf16_tensor(const SafetensorsStore& st, const std::string& name,
+                                            const std::vector<int64_t>& shape, const char* tag) {
+    if (!st.has(name)) throw std::runtime_error(std::string(tag) + ": missing tensor " + name + " (fail-closed)");
+    const auto& ti = st.get(name);
+    if (ti.dtype != "BF16") throw std::runtime_error(std::string(tag) + ": " + name + " is " + ti.dtype + ", expected BF16 (fail-closed)");
+    if (ti.shape != shape) {
+        std::string got, want;
+        for (auto d : ti.shape) got += std::to_string(d) + ",";
+        for (auto d : shape) want += std::to_string(d) + ",";
+        throw std::runtime_error(std::string(tag) + ": " + name + " has shape [" + got + "], expected [" + want + "] (fail-closed)");
+    }
+    return ti;
+}
+
+// Allocate 64-byte-aligned device memory and copy a raw TensorView buffer to device.
+inline void* upload_bf16_tensor(L0Runtime& l0, const TensorView& tv) {
+    void* d = l0.alloc_device(tv.nbytes, 64);
+    l0.h2d(d, tv.data, tv.nbytes);
+    return d;
 }
 
 } // namespace xe2

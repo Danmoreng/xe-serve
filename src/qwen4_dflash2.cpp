@@ -2,9 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_dflash2.hpp"
+#include "loader_common.hpp"
 #include "env_num.hpp"
 #include "draft_head_blocks.hpp"
-#include "env_num.hpp"
 #include "json_mini.hpp"
 #include "qwen4_dflash_w4.hpp"
 
@@ -53,16 +53,7 @@ int env_int(const char* name, int dflt, int lo, int hi) {
 }
 
 const TensorView& expect_bf16(const SafetensorsStore& st, const std::string& name, const std::vector<int64_t>& shape) {
-    if (!st.has(name)) df_fail("missing tensor " + name);
-    const auto& ti = st.get(name);
-    if (ti.dtype != "BF16") df_fail(name + " is " + ti.dtype + ", expected BF16");
-    if (ti.shape != shape) {
-        std::string got, want;
-        for (auto d : ti.shape) got += std::to_string(d) + ",";
-        for (auto d : shape) want += std::to_string(d) + ",";
-        df_fail(name + " has shape [" + got + "], expected [" + want + "]");
-    }
-    return ti;
+    return expect_bf16_tensor(st, name, shape, "DFlash2 (Qwen4)");
 }
 
 const TensorView& expect_f32(const SafetensorsStore& st, const std::string& name, const std::vector<int64_t>& shape) {
