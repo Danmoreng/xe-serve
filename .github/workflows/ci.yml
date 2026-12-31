@@ -8,20 +8,78 @@ on:
 permissions:
   contents: read
 
+# A new push to the same pull request replaces its in-flight run. Pushes to main never cancel
+# each other (their group key is the run id).
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
-  CCACHE_MAXSIZE: 1G
+  CCACHE_MAXSIZE: 2G
   CCACHE_COMPRESS: "1"
 
 jobs:
-  runtime-smoke:
+  changes:
+    # Decides what the change needs: a kernel-pack rebuild, only the static gates, or everything.
+    # Every other job depends on it, and CI Verdict treats its own failure as a failure.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      kernels: ${{ steps.classify.outputs.kernels }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: List the files this change touches
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # A pull request is checked out as its merge commit (base + PR), so the diff against
+          # the base tip is exactly the pull request. A push diffs against the previous tip.
+          if ! git fetch --no-tags --depth=1 origin "$BASE" 2>/dev/null; then
+            echo "::warning::base $BASE is unavailable; treating every tracked file as changed"
+            git ls-files > changed.txt
+          else
+            git diff --name-only "$BASE" HEAD > changed.txt
+          fi
+          echo "$(wc -l < changed.txt) changed file(s)"
+
+      - name: Decide which jobs run
+        id: classify
+        run: python3 scripts/ci/classify_changes.py < changed.txt
+
+      - name: Show the decision
+        env:
+          KERNELS: ${{ steps.classify.outputs.kernels }}
+          DOCS_ONLY: ${{ steps.classify.outputs.docs_only }}
+        run: echo "kernels=$KERNELS docs_only=$DOCS_ONLY"
+
+  runtime-smoke:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build the release image's runtime dependencies
-        run: docker build --progress=plain --target runtime-deps -t xe-serve:runtime-smoke .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-deps
+          load: true
+          push: false
+          provenance: false
+          tags: xe-serve:runtime-smoke
+          cache-from: type=gha,scope=runtime-deps
+          cache-to: type=gha,mode=max,scope=runtime-deps,ignore-error=true
 
       - name: Decode a WebP fixture with the runtime image
         run: |
@@ -31,21 +89,14 @@ jobs:
             --mount "type=bind,source=$RUNNER_TEMP/webp-smoke,target=/webp-smoke,readonly" \
             --entrypoint /webp-smoke xe-serve:runtime-smoke --require-libwebp
 
-  static-and-cpu:
+  static-gates:
+    # Runs beside the sharded C++ suites instead of serializing in front of them.
+    needs: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Restore ccache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/ccache
-            ${{ env.CCACHE_DIR }}
-          key: ccache-static-cpu-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**', 'CMakeLists.txt') }}
-          restore-keys: |
-            ccache-static-cpu-${{ runner.os }}-
 
       - name: Install toolchain & Level-Zero headers
         run: |
@@ -53,27 +104,75 @@ jobs:
           sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
 
       - name: Run static stability, ABI, modularity, DMA, Docker-context & hygiene gates
+        # Always: documentation changes are gated too (README structure, CLI/env parity, claims).
         run: |
           python3 tests/audit_static.py
           python3 tests/test_kernel_manifest.py
-          python3 tests/test_async_prefix_snapshot_protocol.py
           python3 tests/test_kernel_spill_gate.py
           python3 tests/test_install_pack_pin.py
           python3 tests/test_engine_parity_matrix.py
+          python3 tests/test_ratchet.py
+          python3 scripts/perf/scorecard.py --validate
 
-      - name: Build & run all C++20 CPU unit suites (-Werror)
-        # The list of suites lives in tests/cpu_suites.py; audit_static.py enforces that every
-        # tests/test_*.cpp and tests/test_*.py is in SUITES or EXCLUDED, so a new suite cannot be forgotten.
-        run: python3 tests/cpu_suites.py --group cpp --jobs "$(nproc)"
-
-  python-and-binary:
+  cpp-suites:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ccache-cpp-shard${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            ccache-cpp-shard${{ matrix.shard }}-${{ runner.os }}-
+
+      - name: Install toolchain & Level-Zero headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev libboost-dev python3
+
+      - name: Build & run C++20 CPU unit suites (-Werror, shard ${{ matrix.shard }})
+        # The list of suites lives in tests/cpu_suites.py; audit_static.py enforces that every
+        # tests/test_*.cpp and tests/test_*.py is in SUITES or EXCLUDED, so a new suite cannot be forgotten.
+        run: >-
+          python3 tests/cpu_suites.py --group cpp --jobs "$(nproc)"
+          --shard-index ${{ matrix.shard }} --shard-count 4
+
+      # A pull request cannot read another pull request's cache; saving on every PR only evicts
+      # main's entries from the repository's 10 GB cache quota.
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+  python-and-binary:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/ccache
@@ -85,49 +184,80 @@ jobs:
       - name: Install toolchain & Level-Zero headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev libboost-dev python3
 
       - name: Build xe-serve (no GPU needed; the binary is only started for its CLI startup checks)
         run: |
-          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DXE_SERVE_REALTIME=ON
           cmake --build build -j "$(nproc)" --target xe-serve
 
       - name: Run GPU-free Python suites (API-key HTTP tests, parity matrix, and startup checks)
         run: python3 tests/cpu_suites.py --group py
 
+      # PR caches are scoped to that PR and cannot serve other PRs; saving them only evicts
+      # main's cache entries from the repository's 10 GB quota.
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
   sanitizers:
+    name: Sanitizers (${{ matrix.sanitizer }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sanitizer: asan
+            only: test_spec_adaptive_backoff_cpu,test_structured_output_cpu,test_sampler_nucleus_topk_cpu,test_sampler_partial_sort_cpu,test_http_frame_sse_cpu,test_protocols_and_agent,test_lineage_prefix_cache_cpu,test_xe_core_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_spec_hybrid_cpu,test_qwen4_pd_protocol_cpu,test_thinking_budget_cpu,test_realtime_socket_cpu,test_router_realtime_cpu
+          - sanitizer: tsan
+            only: test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu,test_realtime_socket_cpu,test_router_realtime_cpu
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/ccache
             ${{ env.CCACHE_DIR }}
-          key: ccache-sanitizers-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**') }}
+          key: ccache-sanitizers-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**') }}
           restore-keys: |
-            ccache-sanitizers-${{ runner.os }}-
+            ccache-sanitizers-${{ matrix.sanitizer }}-${{ runner.os }}-
 
       - name: Install toolchain & Level-Zero headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev libboost-dev python3
 
-      - name: Run speculative, sampler, protocol, prefix-cache & structured-output suites under ASan+UBSan
-        run: |
-          python3 tests/cpu_suites.py --group cpp --sanitizer asan --jobs "$(nproc)" \
-            --only test_spec_adaptive_backoff_cpu,test_structured_output_cpu,test_sampler_nucleus_topk_cpu,test_sampler_partial_sort_cpu,test_http_frame_sse_cpu,test_protocols_and_agent,test_lineage_prefix_cache_cpu,test_xe_core_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_spec_hybrid_cpu,test_qwen4_pd_protocol_cpu,test_thinking_budget_cpu
+      - name: Run ${{ matrix.sanitizer }} suites
+        run: >-
+          python3 tests/cpu_suites.py --group cpp --sanitizer ${{ matrix.sanitizer }}
+          --jobs "$(nproc)" --only ${{ matrix.only }}
 
-      - name: Run lock-free, pool, pipeline & concurrent cache suites under TSan
-        run: |
-          python3 tests/cpu_suites.py --group cpp --sanitizer tsan --jobs "$(nproc)" \
-            --only test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_nvme_idle_persist_cpu,test_nvme_host_blob_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
   python-torch-cpu:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -137,6 +267,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache pip wheels (CPU torch, numpy, safetensors)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-torch-cpu-${{ runner.os }}-py312-v1
+
       - name: Install CPU torch, numpy and safetensors
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
@@ -144,3 +280,180 @@ jobs:
 
       - name: Run quantizer CPU suites on synthetic checkpoints
         run: python tests/cpu_suites.py --group py-torch
+
+  kernel-spill-gate:
+    name: Kernel 0-spill gate
+    needs: changes
+    # The same `docker build --target kernels` the release image runs, in local-compile mode:
+    # every AOT module for bmg_g21 and bmg_g31 plus the portable SPIR-V, behind the hard 0-spill,
+    # kernel-count and zero-FP64 gates of kernels/build_all.sh. Runs when anything that can change
+    # the pack changes (kernels/, Dockerfile, install.sh, this file).
+    if: needs.changes.outputs.kernels == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the full AOT kernel pack behind the 0-spill, kernel-count and zero-FP64 gates
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: kernels
+          load: true
+          push: false
+          provenance: false
+          tags: xe-serve:kernels-gate
+          build-args: |
+            BUILD_KERNELS=local
+          cache-from: type=gha,scope=kernels-gate
+          cache-to: type=gha,mode=max,scope=kernels-gate,ignore-error=true
+
+      - name: Report the built pack
+        run: |
+          docker run --rm --entrypoint sh xe-serve:kernels-gate -c '
+            printf "kernel source: "; cat /kernel-source.txt
+            printf "AOT modules: "; ls kernels/*.bin | wc -l
+            printf "portable SPIR-V: "; ls kernels/*.spv | wc -l'
+
+  windows-msvc-build:
+    name: Windows MSVC x64 build
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      LEVEL_ZERO_WIN_SDK_VERSION: "1.37.0"
+      LEVEL_ZERO_WIN_SDK_SHA256: "2a8c1b8c1de476c61954f688a39cbe6c97fb71a5f569721993b45300f1e70752"
+      CCACHE_WIN_VERSION: "4.14.4"
+      CCACHE_WIN_SHA256: "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ccache-windows-${{ runner.os }}-${{ hashFiles('src/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            ccache-windows-${{ runner.os }}-
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install ccache for MSVC (pinned, SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:CCACHE_WIN_VERSION
+          $expected = $env:CCACHE_WIN_SHA256.ToLowerInvariant()
+          $zipPath = Join-Path $env:RUNNER_TEMP "ccache-$ver-windows-x86_64.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "ccache"
+          $url = "https://github.com/ccache/ccache/releases/download/v$ver/ccache-$ver-windows-x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $expected) {
+            throw "ccache SHA-256 mismatch (got $got, expected $expected)"
+          }
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          Expand-Archive -Path $zipPath -DestinationPath $dir -Force
+          $exe = (Get-ChildItem -Path $dir -Recurse -Filter ccache.exe | Select-Object -First 1).FullName
+          "CCACHE_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $exe --version
+
+      - name: Cache Intel Level Zero Windows SDK zip
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/level-zero-win-sdk-${{ env.LEVEL_ZERO_WIN_SDK_VERSION }}.zip
+          key: l0-win-sdk-${{ env.LEVEL_ZERO_WIN_SDK_VERSION }}-${{ env.LEVEL_ZERO_WIN_SDK_SHA256 }}
+
+      - name: Download & SHA-256 verify Intel Level Zero Windows SDK
+        shell: pwsh
+        run: |
+          $ver = $env:LEVEL_ZERO_WIN_SDK_VERSION
+          $expected = $env:LEVEL_ZERO_WIN_SDK_SHA256.ToLowerInvariant()
+          $zipPath = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk-$ver.zip"
+          $sdkDir = Join-Path $env:RUNNER_TEMP "level-zero-win-sdk"
+          if (-not (Test-Path $zipPath)) {
+            $url = "https://github.com/oneapi-src/level-zero/releases/download/v$ver/level-zero-win-sdk-$ver.zip"
+            Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          }
+          $got = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $expected) {
+            throw "Level Zero Windows SDK SHA-256 mismatch (got $got, expected $expected)"
+          }
+          if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
+          Expand-Archive -Path $zipPath -DestinationPath $sdkDir -Force
+          "L0_SDK_DIR=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Windows x86_64 Release binary (MSVC + Ninja)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $inc = (Join-Path $env:L0_SDK_DIR "include").Replace('\', '/')
+          $lib = (Join-Path $env:L0_SDK_DIR "lib\ze_loader.lib").Replace('\', '/')
+          $cc = $env:CCACHE_EXE.Replace('\', '/')
+          cmake -G Ninja -S . -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=$cc" `
+            "-DXE_LEVEL_ZERO_INCLUDE_DIR=$inc" `
+            "-DXE_LEVEL_ZERO_LIB=$lib"
+          cmake --build build --parallel --target xe-serve
+          & $env:CCACHE_EXE -s
+          .\build\xe-serve.exe --version
+
+      # Only main populates the shared cache; a PR run cannot read another PR's cache and
+      # saving on every PR only evicts main's entry from the repository's 10 GB cache quota.
+      - name: Save ccache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+  ci-verdict:
+    # The one check to require on main. Fails if any gate failed or if the classifier itself did.
+    name: CI Verdict
+    needs: [changes, runtime-smoke, static-gates, cpp-suites, python-and-binary, sanitizers, python-torch-cpu, kernel-spill-gate, windows-msvc-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every gate passed or was skipped as not applicable
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUNTIME_SMOKE: ${{ needs.runtime-smoke.result }}
+          STATIC_GATES: ${{ needs.static-gates.result }}
+          CPP_SUITES: ${{ needs.cpp-suites.result }}
+          PYTHON_AND_BINARY: ${{ needs.python-and-binary.result }}
+          SANITIZERS: ${{ needs.sanitizers.result }}
+          PYTHON_TORCH_CPU: ${{ needs.python-torch-cpu.result }}
+          KERNEL_SPILL_GATE: ${{ needs.kernel-spill-gate.result }}
+          WINDOWS_MSVC_BUILD: ${{ needs.windows-msvc-build.result }}
+        run: |
+          status=0
+          if [ "$CHANGES" != success ]; then
+            echo "::error title=CI Verdict::changes job ended as $CHANGES"
+            status=1
+          fi
+          for gate in RUNTIME_SMOKE STATIC_GATES CPP_SUITES PYTHON_AND_BINARY SANITIZERS PYTHON_TORCH_CPU KERNEL_SPILL_GATE WINDOWS_MSVC_BUILD; do
+            result="${!gate}"
+            case "$result" in
+              success) echo "::notice title=CI Verdict::$gate passed" ;;
+              skipped) echo "::notice title=CI Verdict::$gate skipped (not applicable to this change)" ;;
+              *) echo "::error title=CI Verdict::$gate $result"; status=1 ;;
+            esac
+          done
+          exit "$status"

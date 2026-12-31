@@ -14,9 +14,13 @@
 #include "dsv41_ep.hpp"
 #include "nemochonk_config.hpp"
 #include "qwen4_exl3.hpp"
+#include "exl3_repack.hpp"
 #include "safetensors.hpp"
+#include "xefitq_v4_format.hpp"
+#include "xefitq_v4_moe_slab.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -107,7 +111,7 @@ inline void nc_exl3_attach_dense(SafetensorsStore& st, const NemoChonkConfig& c)
     auto lin = [&](const std::string& n, const std::string& h, int N, int K) { nc_exl3_add_linear(st, n, h, N, K); };
     auto plain = [&](const std::string& n, const std::string& h, const std::vector<int64_t>& s) { nc_exl3_add_plain(st, n, h, s); };
 
-    {
+    if (st.has("model.language_model.embed_tokens.trellis")) {
         const TensorView& tr = st.get("model.language_model.embed_tokens.trellis");
         const TensorView& sg = st.get("model.language_model.embed_tokens.signs");
         if (tr.dtype != "I16" || tr.shape.size() != 2 || tr.shape[0] != c.vocab_size || sg.dtype != "F16" || sg.nbytes != (size_t)D * 2)
@@ -120,6 +124,9 @@ inline void nc_exl3_attach_dense(SafetensorsStore& st, const NemoChonkConfig& c)
             for (int i = 0; i < D; ++i) sf[(size_t)i] = exl3_f16_to_f32(s[i]);
             exl3_unpack_embed_tokens_bf16(t, V, words, sf.data(), D, static_cast<uint16_t*>(dst));
         });
+    } else {
+        // Packs that store the embedding as raw BF16/F16 (Honkware Uncensored, GSQ-RCO) instead of trellis.
+        nc_exl3_add_plain(st, "tok_embeddings.weight", "model.language_model.embed_tokens.weight", {c.vocab_size, c.dim});
     }
     lin("output", "lm_head", c.vocab_size, D);
     plain("norm.weight", "model.language_model.norm.weight", {D});
@@ -218,37 +225,79 @@ inline std::string nc_exl3_expert_base(const std::string& hf_moe_prefix, int e) 
     return hf_moe_prefix + "experts." + std::to_string(e) + ".";
 }
 
-inline NcExl3ExpertLayout nc_exl3_expert_layout(const SafetensorsStore& st, const NemoChonkConfig& c,
-                                                const std::vector<std::string>& hf_moe_prefixes) {
-    const int L = c.expert_latent_dim, I = c.expert_hidden_dim;
+// Builds the canonical record layout for one (bits1, bits2) pair.
+inline NcExl3ExpertLayout nc_exl3_layout_for_bits(int bits1, int bits2, int L, int I) {
+    if (!exl3_moe_valid_bits2(bits1) || !exl3_moe_valid_bits2(bits2))
+        nc_exl3_fail("no expert kernel for bitrate pair (" + std::to_string(bits1) + "," + std::to_string(bits2) + ")");
     NcExl3ExpertLayout y;
-    for (const std::string& p : hf_moe_prefixes) {
-        for (int e = 0; e < c.num_experts; ++e) {
-            const std::string b = nc_exl3_expert_base(p, e);
-            const int b1 = nc_exl3_linear(st, b + "w1", L, I).bits2, b2 = nc_exl3_linear(st, b + "w2", I, L).bits2;
-            if (y.bits1 == 0) {
-                y.bits1 = b1;
-                y.bits2 = b2;
-            }
-            if (b1 != y.bits1 || b2 != y.bits2) nc_exl3_fail("experts with mixed bitrates ('" + b + "')");
-        }
-    }
-    if (!exl3_moe_valid_bits2(y.bits1) || !exl3_moe_valid_bits2(y.bits2)) nc_exl3_fail("no expert kernel for this bitrate");
-    y.w1 = exl3_supertile_words(L, I, y.bits1) * 4;
-    y.w2 = exl3_supertile_words(I, L, y.bits2) * 4;
+    y.bits1 = bits1;
+    y.bits2 = bits2;
+    y.w1 = exl3_supertile_words(L, I, bits1) * 4;
+    y.w2 = exl3_supertile_words(I, L, bits2) * 4;
     y.w1s_head = (size_t)L * 2;
     y.w2s_head = (size_t)I * 2;
     y.w1s = y.w2s = (size_t)(L + I) * 2;
     return y;
 }
 
-// Repacks one expert; the four destinations are the record's parts.
+// Layout of one MoE layer / checkpoint prefix. Honkware-style packs are uniform within a layer
+// (trunk layers b6 or b7, MTP b12) and mixed only across layers; each layer keeps its native bitrate,
+// so no lossy trellis re-encode is needed.
+inline NcExl3ExpertLayout nc_exl3_expert_layout_for_layer(const SafetensorsStore& st, const NemoChonkConfig& c,
+                                                           const std::string& p) {
+    const int L = c.expert_latent_dim, I = c.expert_hidden_dim;
+    int b1 = 0, b2 = 0;
+    for (int e = 0; e < c.num_experts; ++e) {
+        const std::string b = nc_exl3_expert_base(p, e);
+        const int e1 = nc_exl3_linear(st, b + "w1", L, I).bits2, e2 = nc_exl3_linear(st, b + "w2", I, L).bits2;
+        if (e == 0) { b1 = e1; b2 = e2; }
+        else if (e1 != b1 || e2 != b2)
+            nc_exl3_fail("experts with mixed bitrates inside one layer ('" + b + "')");
+    }
+    if (b1 == 0 || b2 == 0) nc_exl3_fail("no expert bitrates found");
+    return nc_exl3_layout_for_bits(b1, b2, L, I);
+}
+
+// Compatibility helper: layout of a whole uniform model (the highest bitrate across prefixes).
+// Multi-layout models use nc_exl3_expert_layout_for_layer per layer instead of recoding every expert.
+inline NcExl3ExpertLayout nc_exl3_expert_layout(const SafetensorsStore& st, const NemoChonkConfig& c,
+                                                const std::vector<std::string>& hf_moe_prefixes) {
+    const int L = c.expert_latent_dim, I = c.expert_hidden_dim;
+    NcExl3ExpertLayout y;
+    for (const std::string& p : hf_moe_prefixes) {
+        if (p.rfind("mtp.", 0) == 0) continue;
+        for (int e = 0; e < c.num_experts; ++e) {
+            const std::string b = nc_exl3_expert_base(p, e);
+            const int b1 = nc_exl3_linear(st, b + "w1", L, I).bits2, b2 = nc_exl3_linear(st, b + "w2", I, L).bits2;
+            if (b1 > y.bits1) y.bits1 = b1;
+            if (b2 > y.bits2) y.bits2 = b2;
+        }
+    }
+    if (y.bits1 == 0 || y.bits2 == 0) nc_exl3_fail("no expert bitrates found");
+    return nc_exl3_layout_for_bits(y.bits1, y.bits2, L, I);
+}
+
+// Repacks one expert; the four destinations are the record's parts. target_bits1/target_bits2 (0 = the expert's own
+// rate) select the shared target geometry; sub-target experts are re-encoded into it first.
 inline void nc_exl3_pack_expert(const SafetensorsStore& st, const NemoChonkConfig& c, const std::string& base,
-                                uint8_t* w1, uint8_t* w1s, uint8_t* w2, uint8_t* w2s) {
+                                uint8_t* w1, uint8_t* w1s, uint8_t* w2, uint8_t* w2s,
+                                int target_bits1 = 0, int target_bits2 = 0) {
     const int L = c.expert_latent_dim, I = c.expert_hidden_dim;
     const NcExl3Linear a = nc_exl3_linear(st, base + "w1", L, I), d = nc_exl3_linear(st, base + "w2", I, L);
-    exl3_pack_supertile_into(a.trellis, a.K, a.N, a.bits2, reinterpret_cast<uint32_t*>(w1), 1);
-    exl3_pack_supertile_into(d.trellis, d.K, d.N, d.bits2, reinterpret_cast<uint32_t*>(w2), 1);
+    const int t1 = target_bits1 > 0 ? target_bits1 : a.bits2;
+    const int t2 = target_bits2 > 0 ? target_bits2 : d.bits2;
+    const uint16_t *p1 = a.trellis, *p2 = d.trellis;
+    std::vector<uint16_t> r1, r2;
+    if (a.bits2 != t1) {
+        exl3_repack_trellis_bits2(a.trellis, a.K, a.N, a.bits2, t1, r1);
+        p1 = r1.data();
+    }
+    if (d.bits2 != t2) {
+        exl3_repack_trellis_bits2(d.trellis, d.K, d.N, d.bits2, t2, r2);
+        p2 = r2.data();
+    }
+    exl3_pack_supertile_into(p1, a.K, a.N, t1, reinterpret_cast<uint32_t*>(w1), 1);
+    exl3_pack_supertile_into(p2, d.K, d.N, t2, reinterpret_cast<uint32_t*>(w2), 1);
     std::memcpy(w1s, a.suh, (size_t)L * 2);
     std::memcpy(w1s + (size_t)L * 2, a.svh, (size_t)I * 2);
     std::memcpy(w2s, d.suh, (size_t)I * 2);
@@ -316,13 +365,16 @@ struct NcExl3TierPlan {
     uint64_t host_bytes = 0;
 };
 
-// Sizes the exclusive VRAM + pinned-RAM tiers for one stage/rank of an EXL3 NemoChonk model.
+// Budgets the exclusive VRAM + pinned-RAM tiers for one stage/rank of an EXL3 NemoChonk model.
 // When every local expert fits in VRAM (ram_experts == 0), host_tier_disabled omits the spare swap slots so
-// --moe-host-gb off remains valid.
+// --moe-host-gb off remains valid. A positive host_budget_bytes (--moe-host-gb, excluding the caller-supplied
+// extra reserve) caps the pinned host tier after reserving the double-buffered prefill stage; experts that no
+// longer fit in the host tier stay in the NVMe tier (read from the repacked expert cache on demand).
 inline NcExl3TierPlan nc_exl3_plan_tiers(int stage_moe_layers, int num_experts, int ep_rank, int ep_size,
                                          size_t one_exp_bytes, size_t host_slot_bytes, uint64_t avail_vram_bytes,
                                          int opt_vram_slots, int num_experts_per_tok,
-                                         bool host_tier_disabled = false, int verify_rows = 0) {
+                                         bool host_tier_disabled = false, int verify_rows = 0,
+                                         uint64_t host_budget_bytes = 0) {
     NcExl3TierPlan p;
     p.local_experts_per_layer = dsv41_ep_local_count(num_experts, ep_rank, ep_size);
     p.total_experts = std::max(0, stage_moe_layers) * p.local_experts_per_layer;
@@ -344,8 +396,267 @@ inline NcExl3TierPlan nc_exl3_plan_tiers(int stage_moe_layers, int num_experts, 
     p.ram_experts = p.total_experts - p.vram_experts;
     const int spare = (host_tier_disabled && p.ram_experts == 0) ? 0 : kNcExl3SpareHostSlots;
     p.host_slots = p.ram_experts + spare;
+    if (!host_tier_disabled && host_budget_bytes > 0 && p.ram_experts > 0) {
+        const uint64_t stage_bytes = 2ULL * (uint64_t)p.stripe_cap * (uint64_t)host_slot_bytes;
+        const uint64_t usable = (host_budget_bytes > stage_bytes) ? (host_budget_bytes - stage_bytes) : 0ULL;
+        const uint64_t budget_slots = usable / (uint64_t)host_slot_bytes;
+        if (budget_slots < (uint64_t)p.host_slots) p.host_slots = (int)budget_slots;
+    }
     p.host_bytes = (uint64_t)p.host_slots * (uint64_t)host_slot_bytes;
     return p;
+}
+
+// ============================================================================================================
+// XeFITQ v4.1 NemoChonk validation & MoE slab layout (pure CPU, fail-closed)
+// Invariant: codebook_id == 3 (XePAIR-v4) is permitted strictly when bpw <= 2.25 (n16 <= 36).
+// ============================================================================================================
+
+inline void nc_xefitq_validate_header(const XeFitqV4Header& hdr, const std::string& label) {
+    if (!xefitq_v4_valid_n16_v41(hdr.n16)) {
+        nc_exl3_fail("XeFITQ v4.1 '" + label + "' has unsupported n16=" + std::to_string(hdr.n16));
+    }
+    if (hdr.codebook == XeFitqV4Codebook::XePairV4 && hdr.n16 > kXeFitqV4PairMaxN16) {
+        nc_exl3_fail("XeFITQ v4.1 '" + label +
+                     "' uses codebook_id=3 (XePAIR-v4) with bpw > 2.25 (n16=" + std::to_string(hdr.n16) +
+                     " > " + std::to_string(kXeFitqV4PairMaxN16) + ")");
+    }
+}
+
+inline std::string nc_xefitq_find_header_key(const SafetensorsStore& st, const std::string& base) {
+    static constexpr const char* kSuffixes[] = {
+        ".kroq_v1.header",
+        ".kroq.header",
+        ".xefitq_v4p1.header",
+        ".xefitq_v4.header",
+        ".xefitq.header",
+    };
+    for (const char* suf : kSuffixes) {
+        const std::string key = base + suf;
+        if (st.has(key)) return key;
+    }
+    return {};
+}
+
+inline bool nc_xefitq_has_linear(const SafetensorsStore& st, const std::string& base) {
+    return !nc_xefitq_find_header_key(st, base).empty();
+}
+
+inline XeFitqV4Header nc_xefitq_read_header(const SafetensorsStore& st, const std::string& base) {
+    const std::string hk = nc_xefitq_find_header_key(st, base);
+    if (hk.empty()) nc_exl3_fail("missing XeFITQ v4.1 header for '" + base + "'");
+    const TensorView& tv = st.get(hk);
+    if (tv.nbytes != kXeFitqV4HeaderBytes) {
+        nc_exl3_fail("XeFITQ v4.1 header '" + hk + "' has " + std::to_string(tv.nbytes) +
+                     " bytes (expected " + std::to_string(kXeFitqV4HeaderBytes) + ")");
+    }
+    std::array<uint32_t, kXeFitqV4HeaderWords> raw{};
+    st.read_tensor(tv, raw.data());
+    XeFitqV4Header hdr{};
+    std::string err;
+    if (!parse_xefitq_v4_header(raw, hdr, &err)) {
+        nc_exl3_fail("invalid XeFITQ v4.1 header '" + hk + "': " + err);
+    }
+    nc_xefitq_validate_header(hdr, base);
+    return hdr;
+}
+
+struct NcXeFitqMoeLayerSlab {
+    XeFitqMoeExpertShape shape{};
+    XeFitqMoeSlabLayout layout{};
+};
+
+inline std::vector<NcXeFitqMoeLayerSlab> nc_xefitq_expert_layouts(
+    const SafetensorsStore& st, const NemoChonkConfig& c,
+    const std::vector<std::string>& hf_moe_prefixes) {
+    const uint32_t L = static_cast<uint32_t>(c.expert_latent_dim);
+    const uint32_t I = static_cast<uint32_t>(c.expert_hidden_dim);
+    std::vector<NcXeFitqMoeLayerSlab> layouts;
+    layouts.reserve(hf_moe_prefixes.size());
+    for (const std::string& p : hf_moe_prefixes) {
+        const std::string b0 = nc_exl3_expert_base(p, 0);
+        const XeFitqV4Header h1 = nc_xefitq_read_header(st, b0 + "w1");
+        const XeFitqV4Header h2 = nc_xefitq_read_header(st, b0 + "w2");
+        if (h1.k_in != L || h1.n_out != I || h2.k_in != I || h2.n_out != L) {
+            nc_exl3_fail("XeFITQ v4.1 expert '" + b0 + "' shape mismatch");
+        }
+        // Validate every routed expert header in the layer fail-closed (codebook_id=3 <= 2.25 bpw gate).
+        for (int e = 1; e < c.num_experts; ++e) {
+            const std::string be = nc_exl3_expert_base(p, e);
+            if (!nc_xefitq_has_linear(st, be + "w1")) continue;
+            (void)nc_xefitq_read_header(st, be + "w1");
+            (void)nc_xefitq_read_header(st, be + "w2");
+        }
+        XeFitqMoeExpertShape shape{};
+        shape.hidden_size = L;
+        shape.moe_inter = I;
+        shape.bpw_n16 = std::max(h1.n16, h2.n16);
+        shape.bit1_suh = !h1.suh_is_fp16();
+        shape.share_gu_suh = false;
+        shape.n_proj = 2;
+        const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
+        NcXeFitqMoeLayerSlab entry;
+        entry.shape = shape;
+        entry.layout = validate_odirect_slab(
+            shape, static_cast<uint32_t>(c.num_experts), 0, 0, zero_pad);
+        layouts.push_back(entry);
+    }
+    return layouts;
+}
+
+// One bitrate-group of routed experts in a mixed-bit EXL3 checkpoint (e.g. b6 trunk, b7 trunk layers,
+// b12 MTP). Each group gets its own compact slot size, VRAM slab pair and pinned host tier.
+struct NcExl3BucketSpec {
+    int layers = 0;
+    size_t expert_bytes = 0;
+    size_t host_slot_bytes = 0;
+};
+
+struct NcExl3MixedTierPlan {
+    std::vector<NcExl3TierPlan> buckets;
+    uint64_t stage_bytes = 0;
+    uint64_t host_bytes = 0;
+    uint64_t vram_bytes = 0;
+};
+
+// Sizes one ExpertTierPool per native bitrate group under shared VRAM and pinned-RAM budgets. VRAM slots
+// (above each group's probation ring) are split in proportion to each group's expert bytes, then the
+// pinned host tier fills the remaining experts (plus spare eviction slots) within host_budget_bytes.
+static inline uint64_t nc_mul_div_u64(uint64_t a, uint64_t b, uint64_t d) {
+    if (d == 0 || a == 0 || b == 0) return 0;
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)((unsigned __int128)a * b / d);
+#else
+    const uint64_t q = a / d;
+    const uint64_t r = a % d;
+    if (r == 0 || b <= UINT64_MAX / r) return q * b + (r * b) / d;
+    return q * b + (uint64_t)(((long double)r * (long double)b) / (long double)d);
+#endif
+}
+
+inline NcExl3MixedTierPlan nc_exl3_plan_tiers_mixed(const std::vector<NcExl3BucketSpec>& specs,
+                                                     int num_experts, int ep_rank, int ep_size,
+                                                     uint64_t avail_vram_bytes, uint64_t host_budget_bytes,
+                                                     int num_experts_per_tok, bool host_tier_disabled = false,
+                                                     int verify_rows = 0) {
+    NcExl3MixedTierPlan out;
+    if (specs.size() == 1) {
+        NcExl3TierPlan p = nc_exl3_plan_tiers(specs[0].layers, num_experts, ep_rank, ep_size,
+                                              specs[0].expert_bytes, specs[0].host_slot_bytes,
+                                              avail_vram_bytes, 0, num_experts_per_tok,
+                                              host_tier_disabled, verify_rows, host_budget_bytes);
+        const int local_e = dsv41_ep_local_count(num_experts, ep_rank, ep_size);
+        out.stage_bytes = (uint64_t)p.stripe_cap * 2ULL * (uint64_t)specs[0].host_slot_bytes;
+        out.host_bytes = p.host_bytes;
+        out.vram_bytes = (uint64_t)p.vram_slots * (uint64_t)specs[0].expert_bytes;
+        (void)local_e;
+        out.buckets.push_back(p);
+        return out;
+    }
+    struct Work {
+        NcExl3BucketSpec spec;
+        NcExl3TierPlan plan;
+        uint64_t total_bytes = 0;
+        uint64_t main_slots = 0;
+    };
+    std::vector<Work> w;
+    const int local_e = dsv41_ep_local_count(num_experts, ep_rank, ep_size);
+    uint64_t total_bytes = 0, mandatory_vram = 0;
+    for (const auto& s : specs) {
+        Work x;
+        x.spec = s;
+        if (s.layers <= 0 || local_e <= 0 || s.expert_bytes == 0 || s.host_slot_bytes == 0) {
+            w.push_back(x);
+            continue;
+        }
+        NcExl3TierPlan p;
+        p.local_experts_per_layer = local_e;
+        p.total_experts = s.layers * local_e;
+        p.prob_slots = std::max(kNcExl3ProbSlots, verify_rows * num_experts_per_tok);
+        p.stripe_cap = (p.prob_slots >= 32) ? std::min(48, p.prob_slots / 2) : 0;
+        x.plan = p;
+        x.total_bytes = (uint64_t)p.total_experts * (uint64_t)s.expert_bytes;
+        total_bytes += x.total_bytes;
+        mandatory_vram += (uint64_t)p.prob_slots * (uint64_t)s.expert_bytes;
+        w.push_back(x);
+    }
+    if (total_bytes > 0) {
+        const uint64_t main_budget = (avail_vram_bytes > mandatory_vram) ? (avail_vram_bytes - mandatory_vram) : 0ULL;
+        uint64_t used = mandatory_vram;
+        // Proportional main VRAM slots (floor), then hand out leftovers in bucket order.
+        for (auto& x : w) {
+            if (x.total_bytes == 0) continue;
+            const uint64_t slots = nc_mul_div_u64(main_budget, x.total_bytes, total_bytes) /
+                                   (uint64_t)x.spec.expert_bytes;
+            x.main_slots = std::min<uint64_t>((uint64_t)x.plan.total_experts, slots);
+            used += x.main_slots * x.spec.expert_bytes;
+        }
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (auto& x : w) {
+                if (x.total_bytes == 0 || x.main_slots >= (uint64_t)x.plan.total_experts) continue;
+                if (used + x.spec.expert_bytes <= avail_vram_bytes) {
+                    ++x.main_slots;
+                    used += x.spec.expert_bytes;
+                    progress = true;
+                }
+            }
+        }
+        for (auto& x : w) {
+            x.plan.vram_slots = x.plan.prob_slots + (int)x.main_slots;
+            x.plan.main_slots = (int)x.main_slots;
+            x.plan.vram_experts = (int)x.main_slots;
+            x.plan.ram_experts = x.plan.total_experts - x.plan.vram_experts;
+            out.vram_bytes += (uint64_t)x.plan.vram_slots * x.spec.expert_bytes;
+        }
+        // Pinned host tier: stage buffers are reserved up front; remaining budget is split in proportion to
+        // the bytes each group actually needs in host RAM (+ spare slots).
+        for (auto& x : w) out.stage_bytes += (uint64_t)x.plan.stripe_cap * 2ULL * x.spec.host_slot_bytes;
+        uint64_t desired_bytes = 0;
+        for (auto& x : w) {
+            if (x.total_bytes == 0) continue;
+            const int spare = (host_tier_disabled && x.plan.ram_experts == 0) ? 0 : kNcExl3SpareHostSlots;
+            x.plan.host_slots = x.plan.ram_experts + spare;
+            desired_bytes += (uint64_t)x.plan.host_slots * x.spec.host_slot_bytes;
+            x.plan.host_bytes = (uint64_t)x.plan.host_slots * x.spec.host_slot_bytes;
+        }
+        if (!host_tier_disabled && host_budget_bytes > 0) {
+            const uint64_t usable = (host_budget_bytes > out.stage_bytes) ? (host_budget_bytes - out.stage_bytes) : 0ULL;
+            if (desired_bytes <= usable) {
+                // Every group's desired host slots fit unchanged.
+            } else {
+                uint64_t used_h = 0;
+                for (auto& x : w) {
+                    if (x.total_bytes == 0) continue;
+                    const uint64_t desired = (uint64_t)x.plan.host_slots * x.spec.host_slot_bytes;
+                    const uint64_t slots = desired ? nc_mul_div_u64(usable, desired, desired_bytes) /
+                                                         (uint64_t)x.spec.host_slot_bytes : 0;
+                    x.plan.host_slots = (int)std::min<uint64_t>((uint64_t)x.plan.host_slots, slots);
+                    used_h += (uint64_t)x.plan.host_slots * x.spec.host_slot_bytes;
+                }
+                bool hp = true;
+                while (hp) {
+                    hp = false;
+                    for (auto& x : w) {
+                        if (x.total_bytes == 0 || x.plan.host_slots <= 0) continue;
+                        const int desired = x.plan.ram_experts + ((host_tier_disabled && x.plan.ram_experts == 0) ? 0 : kNcExl3SpareHostSlots);
+                        if (x.plan.host_slots >= desired) continue;
+                        if (used_h + x.spec.host_slot_bytes <= usable) {
+                            ++x.plan.host_slots;
+                            used_h += x.spec.host_slot_bytes;
+                            hp = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (auto& x : w) {
+        x.plan.host_bytes = (uint64_t)x.plan.host_slots * (uint64_t)x.spec.host_slot_bytes;
+        out.host_bytes += x.plan.host_bytes;
+        out.buckets.push_back(x.plan);
+    }
+    return out;
 }
 
 }  // namespace xe2

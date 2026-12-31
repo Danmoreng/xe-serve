@@ -499,6 +499,8 @@ def detect_family(config, label):
         return {"key": "gemma4", "name": "Gemma-4", "generation": "unknown"}
     if "lfm" in model_type or "lfm" in arch or "lfm" in lab:
         return {"key": "lfm", "name": "LiquidAI LFM", "generation": "unknown"}
+    if "minicpmo" in model_type or "minicpmo" in arch or "minicpm-o" in lab:
+        return {"key": "minicpmo", "name": "MiniCPM-o 5.5 (Omni 38B-A3B)", "generation": "5.5"}
     if "gpt" in model_type or "gpt" in arch or "gpt-oss" in lab:
         return {"key": "gpt_oss", "name": "GPT-OSS", "generation": "unknown"}
     return {"key": model_type or arch or "unknown", "name": model_type or arch or "unknown", "generation": "unknown"}
@@ -644,6 +646,27 @@ def compatibility_report(report):
             errors.append(f"found {ws['mcg_entries']} .mcg tensor entries; xe-serve is mul1-first")
         if not ws["mul1_entries"]:
             warnings.append("no .mul1 scalar entries found in the safetensors index")
+    elif method == "compressed-tensors" and family["key"] == "minicpmo":
+        cfg_qc = (report.get("config") or {}).get("quantization_config") or {}
+        fmt = cfg_qc.get("format")
+        groups = cfg_qc.get("config_groups") if isinstance(cfg_qc.get("config_groups"), dict) else {}
+        grp = next(iter(groups.values()), {}) if groups else {}
+        wspec = grp.get("weights") if isinstance(grp.get("weights"), dict) else {}
+        if (
+            fmt == "pack-quantized"
+            and grp.get("input_activations") is None
+            and wspec.get("num_bits") == 4
+            and wspec.get("group_size") == 128
+            and wspec.get("symmetric") is True
+            and wspec.get("strategy") == "group"
+            and wspec.get("type") == "int"
+        ):
+            notes.append("compressed-tensors pack-quantized symmetric INT4 g128: native MiniCPM-o 5.5 W4A16 loader supported")
+        else:
+            errors.append(
+                f"MiniCPM-o 5.5 compressed-tensors recipe unsupported (format={fmt!r}, weights={wspec!r}; "
+                "expected pack-quantized symmetric INT4 group_size=128 weight-only)"
+            )
     elif method:
         warnings.append(f"quant_method {method!r} is not EXL3; this report is informational, not an EXL3 compatibility proof")
     else:

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -93,12 +94,27 @@ NemotronHDFlashDrafter::NemotronHDFlashDrafter(NemotronHEngine& target, const st
     k_actq8_ = l0_.get_kernel(mod_q4_128_, "qwen4_actq8_rows");
     k_silu_mul_ = l0_.get_kernel(target_.mod_xe2_, "silu_mul_bf16");
     k_bf16_gemm_ = l0_.get_kernel(mod_df2_, "dflash2_bf16_xmx_m64_bf16");
+    if (cfg_.dflash2) {
+        k_gconv_ = l0_.get_kernel(mod_df2_, "dflash2_grouped_conv_bf16");
+        k_topk16_s1_ = l0_.get_kernel(mod_q4df_, "q4df_topk16_s1");
+        k_topk16_s2_ = l0_.get_kernel(mod_q4df_, "q4df_topk16_s2");
+        k_score_edges_ = l0_.get_kernel(mod_q4df_, "q4df_score_all_edges_f32");
+        if (const char* v = std::getenv("XE_NH_DFLASH2_CONF"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            conf_min_ = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !(conf_min_ >= 0.0f && conf_min_ < 1.0f)) nhdf_fail("XE_NH_DFLASH2_CONF must be in [0, 1)");
+        }
+    }
 
     const size_t vram_before = l0_.alloc_device_bytes_;
     load_weights(draft_dir);
     alloc_scratch();
     target_.enable_taps(cfg_.target_layer_ids);
 
+    if (cfg_.dflash2) {
+        std::printf("[dflash-nh] DFlash2: window=%d conv k=2 g=%d selector rank=%d top_k=%d conf>=%.2f embed=target\n",
+                    cfg_.sliding_window, cfg_.conv_group_size, cfg_.selector_rank, cfg_.selector_top_k, conf_min_);
+    }
     std::string taps;
     for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -114,14 +130,23 @@ void NemotronHDFlashDrafter::load_weights(const std::string& draft_dir) {
     const int64_t H = cfg_.hidden_size, I = cfg_.intermediate_size, V = cfg_.vocab_size;
     const int64_t Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads, D = cfg_.head_dim;
     const size_t kv_bytes = (size_t)target_.max_seq_ * Hkv * D * 2;
-    size_t want = (size_t)(H * n_taps_ * H) * 2 + (size_t)V * H * 2 +
+    const bool df2 = cfg_.dflash2;
+    const int64_t CN = df2 ? 4 * (H / cfg_.conv_group_size) : 0, SR = cfg_.selector_rank;
+    size_t want = (size_t)(H * n_taps_ * H) * 2 + (df2 ? (size_t)(2 * V * SR + SR * H) * 2 : (size_t)V * H * 2) +
+                  (size_t)cfg_.num_layers * (size_t)(2 * CN * H + (df2 ? 2 * 4 * H * 2 : 0)) +
                   (size_t)cfg_.num_layers * ((size_t)((Hq + 2 * Hkv) * D * H + H * Hq * D + 3 * I * H) + 2 * kv_bytes);
     l0_.check_vram_budget(want, "DFlash (NemotronH) drafter");
 
     SafetensorsStore st;
     st.open_dir(draft_dir);
     // The full tensor inventory: a stray tensor means a different model (fail closed).
-    std::set<std::string> expected = {"fc.weight", "hidden_norm.weight", "norm.weight", "embed_tokens.weight"};
+    std::set<std::string> expected = {"fc.weight", "hidden_norm.weight", "norm.weight"};
+    if (df2) {
+        expected.insert({"candidate_selector.hidden_projection.weight", "candidate_selector.predecessor_codebook",
+                         "candidate_selector.successor_codebook"});
+    } else {
+        expected.insert("embed_tokens.weight");
+    }
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
         for (const char* n : {"input_layernorm.weight", "post_attention_layernorm.weight", "self_attn.q_norm.weight",
@@ -130,12 +155,25 @@ void NemotronHDFlashDrafter::load_weights(const std::string& draft_dir) {
                               "mlp.up_proj.weight", "mlp.down_proj.weight"}) {
             expected.insert(p + n);
         }
+        if (df2) {
+            for (const char* n : {"attention_conv.base_kernel", "attention_conv.kernel_projection.weight",
+                                  "mlp_conv.base_kernel", "mlp_conv.kernel_projection.weight"}) {
+                expected.insert(p + n);
+            }
+        }
     }
     for (const auto& kv : st.tensors()) {
         if (!expected.count(kv.first)) nhdf_fail("unexpected tensor " + kv.first);
     }
     fc_ = upload_bf16(l0_, expect_bf16(st, "fc.weight", {H, n_taps_ * H}));
-    embed_ = upload_bf16(l0_, expect_bf16(st, "embed_tokens.weight", {V, H}));
+    if (df2) {
+        embed_ = target_.embed_;  // BF16 [V, H], owned by the target
+        sel_hidden_ = upload_bf16(l0_, expect_bf16(st, "candidate_selector.hidden_projection.weight", {SR, H}));
+        sel_pred_ = upload_bf16(l0_, expect_bf16(st, "candidate_selector.predecessor_codebook", {V, SR}));
+        sel_succ_ = upload_bf16(l0_, expect_bf16(st, "candidate_selector.successor_codebook", {V, SR}));
+    } else {
+        embed_ = upload_bf16(l0_, expect_bf16(st, "embed_tokens.weight", {V, H}));
+    }
     const TensorView* hn = &expect_bf16(st, "hidden_norm.weight", {H});
     const TensorView* qn0 = &expect_bf16(st, "layers.0.self_attn.q_norm.weight", {D});
     const TensorView* kn0 = &expect_bf16(st, "layers.0.self_attn.k_norm.weight", {D});
@@ -173,6 +211,12 @@ void NemotronHDFlashDrafter::load_weights(const std::string& draft_dir) {
         lw.gate_up = int8_rows(l0_, {&expect_bf16(st, p + "mlp.gate_proj.weight", {I, H}),
                                      &expect_bf16(st, p + "mlp.up_proj.weight", {I, H})}, H);
         lw.down = int8_rows(l0_, {&expect_bf16(st, p + "mlp.down_proj.weight", {H, I})}, I);
+        if (df2) {
+            lw.attn_base = upload_bf16(l0_, expect_bf16(st, p + "attention_conv.base_kernel", {2, 2, H}));
+            lw.mlp_base = upload_bf16(l0_, expect_bf16(st, p + "mlp_conv.base_kernel", {2, 2, H}));
+            lw.attn_conv = int8_rows(l0_, {&expect_bf16(st, p + "attention_conv.kernel_projection.weight", {CN, H})}, H);
+            lw.mlp_conv = int8_rows(l0_, {&expect_bf16(st, p + "mlp_conv.kernel_projection.weight", {CN, H})}, H);
+        }
         lw.k_cache = l0_.alloc_device(kv_bytes, 64);
         lw.v_cache = l0_.alloc_device(kv_bytes, 64);
         l0_.memset_zero(lw.k_cache, kv_bytes);
@@ -215,6 +259,19 @@ void NemotronHDFlashDrafter::alloc_scratch() {
     d_wg_val_ = dev(R * num_lm_wg_ * sizeof(float));
     d_wg_idx_ = dev(R * num_lm_wg_ * sizeof(int));
     d_out_tok_ = dev(R * sizeof(int));
+    if (cfg_.dflash2) {
+        const size_t TK = cfg_.selector_top_k;
+        d_coeff_ = dev(R * 4 * (H / cfg_.conv_group_size) * 2);
+        d_conv_out_ = dev(R * H * 2);
+        d_part_val_ = dev(R * num_lm_wg_ * 16 * 4);  // q4df_topk16_s1 chunks hold 1,024 logits, like num_lm_wg_
+        d_part_idx_ = dev(R * num_lm_wg_ * 16 * 4);
+        d_cand_val_ = dev(R * TK * 4);
+        d_cand_idx_ = dev(R * TK * 4);
+        d_sel_h_ = dev(R * cfg_.selector_rank * 2);
+        d_edges_ = dev(R * TK * TK * 4);
+        h_cand_idx_ = static_cast<int*>(l0_.alloc_host(R * TK * sizeof(int), 64));
+        h_edges_ = static_cast<float*>(l0_.alloc_host(R * TK * TK * sizeof(float), 64));
+    }
     h_anchor_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_out_tok_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
 }
@@ -244,6 +301,29 @@ void NemotronHDFlashDrafter::ingest_context(int pos0, int n, int r0) {
         nhdf_fail("ingest_context at " + std::to_string(pos0) + " does not continue the context (next " + std::to_string(ctx_pos_) + ")");
     }
     if (pos0 + n > target_.max_seq_) nhdf_fail("ingest_context positions out of range");
+    ingest_rows(pos0, n, r0);
+    ctx_pos_ = pos0 + n;
+}
+
+void NemotronHDFlashDrafter::ingest_prompt(int pos0, int n, int r0, int n_prompt, int sys_end) {
+    if (!cfg_.dflash2) return ingest_context(pos0, n, r0);
+    if (n < 1 || r0 < 0 || r0 + n > NemotronHEngine::kMaxChunk) nhdf_fail("ingest_prompt rows out of range");
+    if (pos0 != ctx_pos_ && pos0 != 0) nhdf_fail("ingest_prompt does not continue the context");
+    if (pos0 + n > target_.max_seq_) nhdf_fail("ingest_prompt positions out of range");
+    const int end = pos0 + n, W = cfg_.sliding_window;
+    int done = pos0;  // [pos0, done) is projected or not needed
+    for (int e : {std::min(sys_end, n_prompt), n_prompt}) {
+        if (e <= done) continue;
+        const int a = std::max(done, e - W), b = std::min(end, e);
+        if (a < b) {
+            ingest_rows(a, b - a, r0 + (a - pos0));
+            done = b;
+        }
+    }
+    ctx_pos_ = end;
+}
+
+void NemotronHDFlashDrafter::ingest_rows(int pos0, int n, int r0) {
     const int H = cfg_.hidden_size, Hkv = cfg_.num_kv_heads;
     for (int s = 0; s < n; s += kRows) {
         const int m = std::min(kRows, n - s);
@@ -260,8 +340,13 @@ void NemotronHDFlashDrafter::ingest_context(int pos0, int n, int r0) {
                        lw.v_cache, pos0 + s, Hkv, target_.max_seq_, cfg_.rms_norm_eps);
         }
     }
-    ctx_pos_ = pos0 + n;
     target_.imm_dirty_ = true;
+}
+
+// y[b] = sum over taps t of (base[side][t] + coeff[b][side][t]) * x[b - t]; side 0 before the sublayer, 1 after it.
+void NemotronHDFlashDrafter::gconv(void* x, void* base, void* y, int B, int side) {
+    l0_.launch(k_gconv_, (uint32_t)((cfg_.hidden_size + 255) / 256), (uint32_t)B, 1, 256, 1, 1, x, d_coeff_, base, y, B,
+               cfg_.hidden_size, cfg_.conv_group_size, side);
 }
 
 void NemotronHDFlashDrafter::rewind_to(int pos) {
@@ -271,7 +356,7 @@ void NemotronHDFlashDrafter::rewind_to(int pos) {
     ctx_pos_ = pos;
 }
 
-void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* draft_out) {
+int NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* draft_out) {
     if (K < 1 || K > kMaxDraft) nhdf_fail("propose K must be in 1.." + std::to_string(kMaxDraft));
     if (anchor_tok < 0 || anchor_tok >= cfg_.vocab_size) nhdf_fail("anchor token outside the vocabulary");
     if (anchor_pos != ctx_pos_) {
@@ -282,7 +367,8 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
     const int H = cfg_.hidden_size, I = cfg_.intermediate_size, Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads;
     const int G = Hq / Hkv, V = cfg_.vocab_size;
     const float attn_scale = cfg_.attention_factor * cfg_.attention_factor / std::sqrt((float)cfg_.head_dim);
-    const int window = target_.max_seq_ + 64;  // every context key
+    const bool df2 = cfg_.dflash2;
+    const int window = df2 ? cfg_.sliding_window : target_.max_seq_ + 64;  // full attention: every context key
 
     h_anchor_[0] = anchor_pos;
     h_anchor_[1] = anchor_tok;
@@ -299,7 +385,11 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
     const int n_hg = (G + 7) / 8;
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const Layer& lw = layers_[(size_t)l];
-        launch_proj(d_norm_, lw.qkv, d_qkv_, B);
+        if (df2) {
+            launch_proj(d_norm_, lw.attn_conv, d_coeff_, B);
+            gconv(d_norm_, lw.attn_base, d_conv_out_, B, 0);
+        }
+        launch_proj(df2 ? d_conv_out_ : d_norm_, lw.qkv, d_qkv_, B);
         l0_.launch(k_qkv_rope_, (uint32_t)(Hq + Hkv), (uint32_t)B, 1, 64, 1, 1, d_qkv_, lw.q_norm, lw.k_norm, d_inv_freq_, d_q_,
                    d_kb_, d_vb_, d_anchor_, Hq, Hkv, cfg_.rms_norm_eps);
         if (use_xmx_attn) {
@@ -313,17 +403,50 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
         }
         l0_.launch(k_attn_merge_, (uint32_t)Hq, (uint32_t)B, 1, 16, 1, 1, d_part_o_, d_part_ml_, d_attn_out_, Hq, splits);
         launch_proj(d_attn_out_, lw.o, d_o_out_, B);
-        l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_o_out_, lw.post_attention_layernorm, d_norm_, H,
-                   cfg_.rms_norm_eps);
-        launch_proj(d_norm_, lw.gate_up, d_mlp_gu_, B);
+        if (df2) gconv(d_o_out_, lw.attn_base, d_conv_out_, B, 1);
+        l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, df2 ? d_conv_out_ : d_o_out_, lw.post_attention_layernorm,
+                   d_norm_, H, cfg_.rms_norm_eps);
+        if (df2) {
+            launch_proj(d_norm_, lw.mlp_conv, d_coeff_, B);
+            gconv(d_norm_, lw.mlp_base, d_conv_out_, B, 0);
+        }
+        launch_proj(df2 ? d_conv_out_ : d_norm_, lw.gate_up, d_mlp_gu_, B);
         l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)B, 1, 256, 1, 1, d_mlp_gu_, d_mlp_act_, I);
-        launch_proj(d_mlp_act_, lw.down, d_mlp_out_, B);
+        launch_proj(d_mlp_act_, lw.down, df2 ? d_o_out_ : d_mlp_out_, B);
+        if (df2) gconv(d_o_out_, lw.mlp_base, d_mlp_out_, B, 1);
         void* next_w = (l + 1 < cfg_.num_layers) ? layers_[(size_t)l + 1].input_layernorm : final_norm_w_;
         l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_mlp_out_, next_w, d_norm_, H, cfg_.rms_norm_eps);
     }
     // Draft head over block rows 1..K: the target's own lm_head (BF16, or the EXL3 trellis read in place), greedy argmax.
     void* rows = static_cast<uint16_t*>(d_norm_) + (size_t)H;
     target_.lm_head_rows(rows, d_logits_, K);
+    if (df2) {
+        // Candidate selector: top 16 of each row, then a greedy walk from the anchor over
+        // score(prev, next) = logit(next) + <pred[prev] * hidden_projection(h), succ[next]>.
+        const int TK = cfg_.selector_top_k, R = cfg_.selector_rank;
+        l0_.launch(k_topk16_s1_, (uint32_t)((num_lm_wg_ + 3) / 4), (uint32_t)K, 1, 64, 1, 1, d_logits_, d_part_val_, d_part_idx_, V,
+                   num_lm_wg_);
+        l0_.launch(k_topk16_s2_, 1, (uint32_t)K, 1, 256, 1, 1, d_part_val_, d_part_idx_, d_cand_val_, d_cand_idx_, num_lm_wg_, TK);
+        l0_.launch(k_bf16_gemm_, (uint32_t)((R + 63) / 64), 1, 1, 64, 1, 1, rows, sel_hidden_, d_sel_h_, K, R, H);
+        l0_.launch(k_score_edges_, (uint32_t)K, (uint32_t)TK, 1, 16, 1, 1, sel_pred_, sel_succ_, d_sel_h_, d_cand_idx_, d_cand_val_,
+                   d_edges_, d_anchor_, TK);
+        l0_.d2h(h_cand_idx_, d_cand_idx_, (size_t)K * TK * sizeof(int));
+        l0_.d2h(h_edges_, d_edges_, (size_t)K * TK * TK * sizeof(float));
+        l0_.sync();
+        target_.imm_dirty_ = false;
+        int prev = 0, keep = K;
+        for (int i = 0; i < K; ++i) {
+            const float* s = h_edges_ + ((size_t)i * TK + prev) * TK;
+            prev = (int)(std::max_element(s, s + TK) - s);
+            draft_out[i] = h_cand_idx_[(size_t)i * TK + prev];
+            if (conf_min_ > 0.0f && i > 0 && keep == K) {  // the first draft is always verified
+                float z = 0.0f;
+                for (int j = 0; j < TK; ++j) z += std::exp(s[j] - s[prev]);
+                if (!(1.0f / z >= conf_min_)) keep = i;
+            }
+        }
+        return keep;
+    }
     l0_.launch(target_.k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)K, 1, 256, 1, 1, d_logits_, d_wg_val_, d_wg_idx_, V,
                num_lm_wg_);
     l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
@@ -331,6 +454,7 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
     l0_.sync();
     target_.imm_dirty_ = false;
     for (int i = 0; i < K; ++i) draft_out[i] = h_out_tok_[i];
+    return K;
 }
 
 } // namespace xe2

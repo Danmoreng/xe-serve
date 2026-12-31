@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -569,7 +570,11 @@ struct Exl3Config {
                             } else {
                                 ++sc.p;
                             }
-                            if (qfmt == "exl3") {
+                            static constexpr std::string_view kNgramStub = ".ple_embedding.ngram_embedding";
+                            const size_t ng_pos = base.find(kNgramStub);
+                            const bool is_ngram_sidecar = ng_pos != std::string::npos &&
+                                (ng_pos + kNgramStub.size() == base.size() || base[ng_pos + kNgramStub.size()] == '.');
+                            if (qfmt == "exl3" && !is_ngram_sidecar) {
                                 Exl3TensorMeta meta;
                                 meta.is_exl3 = true;
                                 const double b2_d = bpw * 2.0;

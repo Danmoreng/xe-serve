@@ -124,6 +124,26 @@ int main() {
     check(xe2::uma_safe_total_vram_bytes(32 * gib, 20 * gib, UINT64_MAX - 1024ULL) == 20 * gib,
           "UMA cap saturates without integer overflow on huge reserve");
 
-    if (failures == 0) std::printf("42 passed, 0 failed\n");
+    // Qwen4 UMA auto prefill chunk policy (prevents discrete M=4096/8192 scratch over-allocation on iGPUs)
+    check(xe2::qwen4_auto_prefill_chunk_base(0, true, false, 131072) == 1024,
+          "integrated UMA defaults Qwen4 prefill chunk to 1024");
+    check(xe2::qwen4_auto_prefill_chunk_base(2048, true, false, 131072) == 2048,
+          "explicit --prefill-chunk overrides integrated UMA default");
+    check(xe2::qwen4_auto_prefill_chunk_base(0, false, false, 131072) == 2048,
+          "discrete GPU keeps 2048 base prefill chunk for max_seq >= 2048");
+    check(xe2::qwen4_auto_prefill_chunk_base(0, false, false, 1024) == 1024,
+          "discrete GPU keeps 1024 base prefill chunk for max_seq < 2048");
+    check(xe2::qwen4_auto_prefill_chunk_base(0, false, true, 65536, 9.2) == 512,
+          "MoE offload under <= 10 GiB cap keeps 512 prefill chunk");
+    check(xe2::qwen4_auto_prefill_chunk_base(0, false, true, 65536, 12.0) == 1024,
+          "MoE offload above 10 GiB keeps 1024 prefill chunk");
+    check(!xe2::qwen4_allow_large_prefill_upgrade(0, true, false, 131072, 28 * gib),
+          "integrated UMA never auto-upgrades Qwen4 prefill chunk to 4096/8192");
+    check(xe2::qwen4_allow_large_prefill_upgrade(0, false, false, 131072, 28 * gib),
+          "discrete 28+ GiB GPU still auto-upgrades Qwen4 prefill chunk");
+    check(!xe2::qwen4_allow_large_prefill_upgrade(2048, false, false, 131072, 28 * gib),
+          "explicit --prefill-chunk disables discrete large-chunk auto-upgrade");
+
+    if (failures == 0) std::printf("51 passed, 0 failed\n");
     return failures == 0 ? 0 : 1;
 }

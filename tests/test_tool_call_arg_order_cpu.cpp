@@ -348,6 +348,105 @@ void test_chatml_families_keep_client_order() {
 // ---- the three HTTP handlers: object `arguments` / `input` must reach the render in the client's order -----------
 // A real server runs in-process against a stub backend and a byte-level tokenizer, so the prompt the backend receives can be
 // decoded and inspected. Removing JsonParser::Order::Arguments from any of the three request handlers makes these checks fail.
+// Feed the same body across text and control-token boundaries. No completion
+// may consume a later call to make a truncated argument look well-formed.
+void test_qwen_container_delimiters() {
+    const std::unordered_map<std::string, ToolParamSchema> tools{
+        {"edit", {{{"path", "string"}, {"edits", "array"}, {"opts", "object"}}}},
+        {"log", {{{"content", "string"}}}}
+    };
+    const std::string start = "<function=edit>\n<parameter=edits>\n";
+    const std::string close = "\n</parameter>\n</parameter>\n";
+    const std::string path = "<parameter=path>\na.cpp\n</parameter>\n";
+    const std::string after = "<function=log>\n<parameter=content>\nhello\n</parameter>\n</function>";
+    const std::string literal = R"([{"oldText":"</parameter><parameter=path>"}])";
+    const auto parse = [&](const std::string& body) {
+        ParsedToolCall tc;
+        return parse_xml_tool_call(body, tools, tc) ? tc.arguments_json : std::string{};
+    };
+    check(parse(start + "[]" + close + path + "</function>") == R"({"edits":[],"path":"a.cpp"})",
+          "array with one duplicate line, then a second parameter");
+    check(parse("<function=edit>\r\n<parameter=opts>\r\n{}\r\n</parameter>\r\n</parameter>\r\n</function>") ==
+          R"({"opts":{}})", "CRLF duplicate object close");
+    check(parse("<function=edit>\n<parameter=path>\nhello" + close + "</function>") ==
+          R"({"path":"hello\n</parameter>"})", "literal closing line survives in a string");
+    check(parse(start + literal + "\n</parameter>\n</function>") == "{\"edits\":" + literal + "}",
+          "valid JSON string preserves both kinds of tags");
+    for (const std::string& bad : std::vector<std::string>{
+             "[{" + close, "{}" + close, "[]\n</parameter></parameter>\n", "[]</parameter>\n</parameter>\n",
+             "[]" + close + "</parameter>\n", R"([{"old":"a","old":"b"}])" + close,
+             "[]" + close + "junk", "[]" + close + path + path,
+             "[]" + close + "<parameter=opts>\n{}" + close}) {
+        check(parse(start + bad + "</function>").empty(), "reject ambiguous container recovery");
+    }
+    check(parse(start + literal + "\n" + path + "</function>") ==
+          "{\"edits\":" + literal + ",\"path\":\"a.cpp\"}",
+          "complete container can still precede an omitted close, with quoted tags inside");
+    check(parse(start + "[]\n<parameter=opts>\n{}" + close + "</function>").empty(),
+          "a missing close and duplicated close cannot jointly authorize recovery");
+    check(parse(start + "[{\"x\":\"\n" + path + "</function>").empty(),
+          "unclosed JSON cannot be split at an embedded opener");
+    for (const std::string& bad : std::vector<std::string>{
+             R"(["bad\q"])", R"(["\ud800"])", R"(["\udfff"])", "[\"actual\nnewline\"]",
+             "[\"raw\ttab\"]", "[\"\xc0\xa0\"]", "[1e999]", "[1e-9999]", "[01]", "[1.]",
+             "[123456789012345678901234567890]", R"([{"a":1,"\u0061":2}])"}) {
+        check(parse(start + bad + close + "</function>").empty(), "reject lossy JSON before a repeated closer");
+    }
+    check(!parse(start + R"([{"oldText":"\ud83d\ude00\\\"\/\n","x":-1.25e+1}])" + close + "</function>").empty(),
+          "a complete surrogate pair, valid escapes and a finite number still recover");
+    const std::string text = "<function=edit>\n<parameter=path>\n";
+    const std::string later = "<parameter=edits>\n[]\n</parameter>\n</function>";
+    check(parse(text + "x\n" + later) == R"({"path":"x","edits":[]})", "missing close before a real parameter line");
+    check(parse(text + "x " + later).empty(), "inline tag cannot split a string");
+    check(parse(text + "x<parameter=bad>\n</parameter>\n" + later).empty(), "do not consume an earlier closer");
+    check(parse(text + "x<parameter=bad>\n" + later).empty(), "do not consume an earlier opener");
+    const std::string good = start + literal + close + path + "</function>";
+    const std::string broken = start + "[]" + close + "<parameter=path>\nabc</function>";
+    ParsedToolCall probe;
+    check(!parse_xml_tool_call(good, tools, probe, /*framed=*/false), "no recovery at an unconfirmed close");
+    check(parse(broken + "\n</tool_call>\n<tool_call>\n" + after).empty(), "recovery cannot span calls");
+    for (bool control : {false, true}) for (bool events : {false, true}) for (bool valid : {false, true}) {
+        bool ok = true;
+        for (size_t step = 1; step <= good.size() + 1; ++step) {
+            ToolCallStreamParser parser(tools);
+            parser.stream_calls(events);
+            if (control) parser.use_control_token_ids(100, 101);
+            std::vector<ParsedToolCall> calls;
+            std::unordered_map<int, std::string> pieces;
+            const auto collect = [&](const ToolParseOut& out) {
+                for (const auto& c : out.calls) calls.push_back(c);
+                for (const auto& e : out.events) {
+                    if (e.kind == ToolStreamEvent::Args) pieces[e.call.index] += e.text;
+                    if (e.kind == ToolStreamEvent::End && !e.cut)
+                        ok &= pieces[e.call.index] == e.call.arguments_json;
+                }
+            };
+            const auto feed = [&](int id, const std::string& text) {
+                if (control) parser.note_visible_token(id, text);
+                collect(parser.push(text));
+            };
+            const auto frame = [&](const std::string& body) {
+                if (control) feed(100, "<tool_call>");
+                std::string s = control ? body : "<tool_call>" + body + "</tool_call>";
+                for (size_t off = 0; off < s.size(); off += step) feed(1, s.substr(off, step));
+                if (control) feed(101, "</tool_call>");
+            };
+            frame(valid ? good : broken);
+            feed(1, "\n");
+            frame(after);
+            collect(parser.finish());
+            if (valid) {
+                ok &= calls.size() == 2 && calls[0].name == "edit" &&
+                      calls[0].arguments_json == "{\"edits\":" + literal + ",\"path\":\"a.cpp\"}" &&
+                      calls[1].name == "log" && calls[1].arguments_json == R"({"content":"hello"})";
+            } else {
+                for (const auto& c : calls) ok &= c.name != "edit";
+            }
+        }
+        check(ok, "framed XML, all chunk sizes, no cross-call repair or inconsistent deltas");
+    }
+}
+
 Tokenizer make_byte_tokenizer() {
     std::vector<int> bs, cs;
     for (int b = 33; b <= 126; ++b) bs.push_back(b);
@@ -497,6 +596,31 @@ void test_http_handlers_keep_order() {
         r = generate("/v1/responses", R"({"model":"m","max_output_tokens":200,)" + st + R"(,"tools":[{"type":"function","name":"draw","parameters":)" + schema + R"(}],"input":"hi"})");
         check(has(r, esc) && !has(r, sorted_esc), "generate: Responses returns the arguments in generated order" + tag);
     }
+    // Real byte tokenizer -> stub backend -> HTTP / SSE. Accept exactly the
+    // declared array, including a literal tag in its JSON string.
+    {
+        std::lock_guard<std::mutex> lock(g_prompt_mu);
+        g_script = tok.encode("<tool_call>\n<function=edit>\n<parameter=edits>\n"
+                              "[{\"oldText\":\"<parameter=path>\"}]\n</parameter>\n</parameter>\n"
+                              "<parameter=path>\nx\n</parameter>\n</function>\n</tool_call>");
+    }
+    const std::string params = R"({"type":"object","properties":{"edits":{"type":"array","items":{"type":"object"}},"path":{"type":"string"}}})";
+    const std::string expected = R"({"edits":[{"oldText":"<parameter=path>"}],"path":"x"})";
+    for (bool streamed : {false, true}) {
+        const std::string start = std::string("{\"model\":\"m\",\"stream\":") + (streamed ? "true" : "false");
+        const std::string end = R"(,"messages":[{"role":"user","content":"hi"}],"max_tokens":300})";
+        const std::string before = start + R"(,"tools":[{"type":"function","function":{"name":"edit","parameters":)";
+        const std::string resp = generate("/v1/chat/completions", before + params + "}}]" + end);
+        check(has(resp, json_escape(expected)), "chat: duplicate closer preserves edit array on the wire");
+        const std::string anthropic = generate("/v1/messages", start + R"(,"tools":[{"name":"edit","input_schema":)" +
+                                                params + "}]" + end);
+        check(streamed ? joined_partial_json(anthropic) == expected : has(anthropic, "\"input\":" + expected),
+              "Anthropic: complete typed input matches the joined SSE pieces");
+        std::string ambiguous = params;
+        ambiguous.replace(ambiguous.find("\"array\""), 7, "[\"array\",\"string\"]");
+        check(!has(generate("/v1/chat/completions", before + ambiguous + "}}]" + end), json_escape(expected)),
+              "a union cannot authorize recovery");
+    }
     { std::lock_guard<std::mutex> lock(g_prompt_mu); g_script.clear(); }
     assert(::kill(getpid(), SIGINT) == 0);
     server.join();
@@ -560,6 +684,7 @@ int main() {
     test_duplicate_key_in_string_arguments();
     test_nested_in_arrays();
     test_chatml_families_keep_client_order();
+    test_qwen_container_delimiters();
     test_http_handlers_keep_order();
     test_history_accounts_key_order();
     test_ordered_stringify_duplicate_order();

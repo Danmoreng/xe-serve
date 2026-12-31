@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "prompt_progress.hpp"
 #include "qwen4_image_cache.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "queue_wait_stats.hpp"
@@ -20,7 +21,7 @@
 #include <string>
 #include <vector>
 
-namespace xe2 { class MistralToolConstraint; }
+namespace xe2 { class MistralToolConstraint; struct HttpRequest; }
 
 struct RequestImage {
     std::vector<uint8_t> bytes;
@@ -78,12 +79,19 @@ struct GenerateRequest {
     // publishes the resolved prefix-hit length here as soon as admission/lookup knows it (-1 = unknown).
     bool cache_control_present = false;
     std::shared_ptr<std::atomic<int>> cache_read_tokens;
+    // Optional llama-server-style prefill progress callback (set only when stream && return_progress).
+    xe2::PromptProgressCallback on_prompt_progress;
 };
 
 // Backends call this when prefix-cache lookup resolves. It is deliberately atomic: continuous
 // batching resolves on the GPU scheduler thread while the HTTP worker is already waiting for tokens.
 inline void report_cache_read_tokens(const GenerateRequest& req, int tokens) {
     if (req.cache_read_tokens) req.cache_read_tokens->store(std::max(0, tokens), std::memory_order_release);
+}
+
+inline bool report_prompt_progress(const GenerateRequest& req, int total, int cache, int processed, int64_t time_ms) {
+    if (!req.on_prompt_progress) return true;
+    return req.on_prompt_progress(xe2::clamp_prompt_progress(xe2::PromptProgress{total, cache, processed, time_ms}));
 }
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };
@@ -140,6 +148,10 @@ struct HttpServerConfig {
     // kv_pool_vram_bytes reports the physical pages currently held by unified KV pools. Both optional.
     std::function<uint64_t()> vram_bytes;
     std::function<uint64_t()> kv_pool_vram_bytes;
+    // Optional realtime implementation. It runs under a residency pin and
+    // exclusive GPU lease. A busy upgrade only sends a protocol-level refusal.
+    std::function<void(int, const xe2::HttpRequest&, bool)> realtime;
+    std::string realtime_capabilities;
     int max_seq = 4096;
     int n_ctx_train = 0;
     int default_max_tokens = 0; // --default-max-tokens N (0 = fill remaining context up to max_seq / KV pool)
@@ -240,6 +252,70 @@ struct HttpServerConfig {
     std::function<xe2::Qwen4ImageCache::Stats()> vision_image_cache_stats;
     std::string version = XE_SERVE_VERSION;
 };
+
+// Resolved CLI / process-level defaults shared across every engine serve path (#547).
+struct HttpServerCliDefaults {
+    std::string host = "127.0.0.1";
+    int port = 8000;
+    std::string cors_origin;
+    std::string model_id;
+    std::string model_family;
+    std::string repo_grounding_root;
+    int default_max_tokens = 0;
+    double compact_threshold = 0.85;
+    int max_body_mb = 64;
+    std::chrono::milliseconds sse_keep_alive_interval{std::chrono::seconds(15)};
+    double header_timeout_seconds = 60.0;
+    double keep_alive_idle_seconds = 60.0;
+    double request_timeout_seconds = 300.0;
+    xe2::SamplingParams default_sampling;
+    int model_card_top_k = 0;
+    bool enable_thinking = true;
+    ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    bool cli_effort_explicit = false;
+    bool cli_effort_medium = false;
+    int thinking_token_budget = -1;
+    std::string thinking_budget_message;
+    std::string api_key;
+    double idle_exit_seconds = 0.0;
+};
+
+// Build the common baseline HttpServerConfig once so every engine serve branch inherits
+// identical body limits, timeouts, sampling, thinking/effort metadata, and budget messages.
+inline HttpServerConfig build_http_server_config(const HttpServerCliDefaults& d,
+                                                 const std::string& device_name,
+                                                 uint64_t alloc_bytes,
+                                                 int engine_max_seq) {
+    HttpServerConfig hc;
+    hc.host = d.host;
+    hc.port = d.port;
+    hc.cors_origin = d.cors_origin;
+    hc.model_id = d.model_id;
+    hc.model_family = d.model_family;
+    hc.repo_grounding_root = d.repo_grounding_root;
+    hc.device_name = device_name;
+    hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
+    hc.max_seq = engine_max_seq;
+    hc.default_max_tokens = d.default_max_tokens;
+    hc.compact_threshold = d.compact_threshold;
+    if (d.max_body_mb > 0) hc.max_body_bytes = (size_t)d.max_body_mb * 1024ULL * 1024ULL;
+    hc.sse_keep_alive_interval = d.sse_keep_alive_interval;
+    hc.header_timeout_seconds = d.header_timeout_seconds;
+    hc.keep_alive_idle_seconds = d.keep_alive_idle_seconds;
+    hc.request_timeout_seconds = d.request_timeout_seconds;
+    hc.default_sampling = d.default_sampling;
+    hc.model_card_top_k = d.model_card_top_k;
+    hc.default_thinking = (d.model_family != "gemma4") ? d.enable_thinking : false;
+    hc.default_reasoning_effort = hc.default_thinking ? d.default_reasoning_effort : ThinkEffort::Off;
+    hc.default_effort_explicit = hc.default_thinking && d.cli_effort_explicit;
+    hc.default_effort_medium = hc.default_thinking && d.cli_effort_medium;
+    hc.default_thinking_token_budget = d.thinking_token_budget;
+    hc.default_thinking_budget_message = d.thinking_budget_message;
+    hc.api_key = d.api_key;
+    hc.idle_exit_seconds = d.idle_exit_seconds;
+    hc.version = XE_SERVE_VERSION;
+    return hc;
+}
 
 // A request's reasoning budget in its starting state: `budget` (-1 = none) on the family's reasoning block, starting
 // where the final prompt ids leave the reasoning (Tokenizer::prompt_reasoning). The one constructor for the HTTP

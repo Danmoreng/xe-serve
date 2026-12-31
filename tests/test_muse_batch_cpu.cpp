@@ -100,6 +100,7 @@ struct Fake {
             out.push_back(r);
         }
     }
+    void read_last_logits_row(int, std::vector<float>&) { throw std::logic_error("unexpected full row"); }
     void commit_batch(const std::vector<int>& counts) {
         assert(counts.size() == layout_rows.size());
         for (size_t i = 0; i < counts.size(); ++i) {
@@ -128,6 +129,16 @@ GenerateRequest request(int n) {
     return req;
 }
 bool emit(int token, const xe2::TokenLogprobInfo*) { return token == 7; }
+
+void test_adaptive_draft_ceiling() {
+    using namespace xe2::muse_batch;
+    assert(adaptive_draft_ceiling() == 7);
+    for (auto [value, ceiling] : {std::pair{"11", 11}, {"3", 7}, {"40", 15}}) {
+        setenv("XE_MUSE_C1_K", value, 1);
+        assert(adaptive_draft_ceiling() == ceiling);
+    }
+    unsetenv("XE_MUSE_C1_K");
+}
 
 void test_decode_window() {
     using namespace std::chrono_literals;
@@ -170,6 +181,14 @@ void test_decode_window() {
     window.after_chunk(true, true, true, t + 6s);
     assert(!window.defer(true, false, t + 6s));
     assert(!window.defer(true, true, t + 6s));
+    // The gap follows the chunk time, between 100 ms and 1 s.
+    for (auto [chunk, gap] : {std::pair{0, 100}, {600, 600}, {5000, 1000}}) {
+        xe2::muse_batch::DecodeWindow w;
+        const std::chrono::steady_clock::time_point t{};
+        w.after_chunk(true, false, false, t, std::chrono::milliseconds(chunk));
+        assert(w.defer(true, true, t + std::chrono::milliseconds(gap - 1)));
+        assert(!w.defer(true, true, t + std::chrono::milliseconds(gap)));
+    }
 }
 
 GenerateRequest image_request(int n) {
@@ -460,6 +479,67 @@ void test_priority(PriorityCase scenario) {
     }
 }
 
+// A prompt of a few chunks takes turns with a much longer one instead of waiting for its end.
+void test_medium_prompt_takes_turns() {
+    Fake model;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    std::latch entered(1), queued(1);
+    std::vector<int> order;
+    model.on_prefill = [&](auto part) {
+        order.push_back(part.slot);
+        if (order.size() == 1) { entered.count_down(); queued.wait(); }
+    };
+    xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+        auto first = std::async(std::launch::async, [&] {
+            auto req = request(1);
+            req.prompt_ids.assign(1280, 42);
+            return submit(req, emit);
+        });
+        entered.wait();
+        auto req = request(1);
+        req.prompt_ids.assign(192, 42);
+        bool signalled = false;
+        req.abort_probe = [&] {
+            if (!signalled) { queued.count_down(); signalled = true; }
+            return false;
+        };
+        assert(submit(req, emit).completion_tokens == 1);
+        assert(first.get().completion_tokens == 1);
+        return 0;
+    });
+    std::vector<int> expected{0, 1, 0, 1, 0, 1};
+    expected.resize(23, 0);
+    assert(order == expected);
+}
+
+// A new prompt replaces a tiny cached conversation first, then the one that was idle longest, whatever its length.
+void test_slot_replacement_order() {
+    Fake m;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 131072;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 4096;
+    xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+        auto turn = [&](int rows, int token) {
+            auto r = request(1);
+            r.prompt_ids.assign(rows, token);
+            return submit(r, emit).cached_tokens;
+        };
+        assert(turn(32768, 10) == 0); // idle longest, but the larger one
+        assert(turn(4096, 20) == 0);
+        assert(turn(8192, 30) == 0);    // replaces the 32K conversation
+        assert(turn(4097, 20) == 4096); // still cached
+        assert(turn(2, 40) == 0);       // replaces the 8K conversation
+        assert(turn(16384, 50) == 0);   // replaces the tiny one
+        assert(turn(4098, 20) == 4097);
+        return 0;
+    }, xe2::muse_batch::NoEvents{}, pc);
+}
+
 // The sole consumer cannot drain until the worker has checked the wait
 // predicate under the queue mutex. No new request can wake it incidentally.
 void test_idle_wakeup() {
@@ -681,6 +761,63 @@ void test_failed_worker(bool vision) {
         return 0;
     });
 }
+// The encoder's buffers do not fit: that request fails, a request that is already decoding
+// and later ones (text and image) keep their exact tokens.
+void test_vision_vram_budget() {
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    auto tokens_of = [](auto& submit, const GenerateRequest& req) {
+        std::vector<int> out;
+        submit(req, [&](int token, auto*) { out.push_back(token); return true; });
+        return out;
+    };
+    std::vector<int> want_text, want_image;
+    {
+        Fake model;
+        xe2::muse_batch::run(model, cfg, {}, 3, false, [&](auto submit) {
+            want_text = tokens_of(submit, request(200));
+            want_image = tokens_of(submit, image_request(8));
+            return 0;
+        });
+    }
+    assert(want_text.size() == 200 && want_image.size() == 8);
+    for (int fail_at : {1, 2}) { // before any prompt row, and with the prompt partly in the slot
+        Fake model;
+        std::latch decoding(1), failed(1);
+        xe2::muse_batch::run(model, cfg, {}, 3, false, [&](auto submit) {
+            auto peer = std::async(std::launch::async, [&] {
+                std::vector<int> out;
+                submit(request(200), [&](int token, auto*) {
+                    out.push_back(token);
+                    if (out.size() == 1) {
+                        decoding.count_down();
+                        failed.wait(); // still active when the image request fails
+                    }
+                    return true;
+                });
+                return out;
+            });
+            decoding.wait();
+            auto req = image_request(8);
+            int images = 0;
+            req.muse_vision->encode = [&](const auto&) -> xe2::Qwen4ImageCache::Embeddings {
+                if (++images == fail_at) throw xe2::VramBudgetError("VRAM budget exceeded");
+                return std::make_shared<std::vector<uint16_t>>(1, 42);
+            };
+            std::string error;
+            try { submit(req, emit); }
+            catch (const std::runtime_error& e) { error = e.what(); }
+            failed.count_down();
+            assert(error == "VRAM budget exceeded" && images == fail_at);
+            assert(peer.get() == want_text);
+            assert(tokens_of(submit, request(200)) == want_text);
+            assert(tokens_of(submit, image_request(8)) == want_image);
+            return 0;
+        });
+    }
+}
+
 void test_vision() {
     using namespace xe2::muse_batch;
     GenerateRequest r = request(12);
@@ -1233,6 +1370,111 @@ void test_cache_independent_prefill() {
     }
 }
 
+// Rows depend on the input token only, so a serial reference is easy to state. Once penalties have hit every token of a
+// flat row's list, a token outside the list can win: only the full row decides those.
+struct PenaltyFake : Fake {
+    static constexpr int V = 160, kList = 4; // short list, so that penalties exhaust it
+    std::vector<int> last_tokens;
+    int full_reads = 0;
+    static std::vector<float> logits(int tok) {
+        std::vector<float> v((size_t)V);
+        const float step = tok % 4 == 0 ? 0.001f : 0.4f;
+        for (int i = 0; i < V; ++i) v[(size_t)((tok * 7 + i * 3) % V)] = 10.0f - step * (float)i;
+        return v;
+    }
+    static Row top(int tok) {
+        const auto v = logits(tok);
+        std::vector<int> id((size_t)V);
+        for (int i = 0; i < V; ++i) id[(size_t)i] = i;
+        std::sort(id.begin(), id.end(), [&](int a, int b) { return v[(size_t)a] > v[(size_t)b]; });
+        Row r{};
+        r.count = kList;
+        for (int i = 0; i < kList; ++i) { r.idx[i] = id[(size_t)i]; r.val[i] = v[(size_t)id[(size_t)i]]; }
+        r.tail_bound = r.val[kList - 1];
+        return r;
+    }
+    void prefill_batch(Model::Span part, const std::vector<int>& ids, int total, std::vector<Row>& out,
+                       const xe2::MuseGlimmerVisionContext*, bool = false) {
+        slot_positions.at((size_t)part.slot) = part.position + part.rows;
+        if (part.position + part.rows != total) return;
+        last_tokens = {ids.back()};
+        out.assign(1, top(ids.back()));
+    }
+    // Drafts follow the unpenalized argmax: right as long as no penalty changes the choice.
+    void propose_batch(const std::vector<Model::Proposal>& proposals) {
+        for (auto& p : proposals) {
+            p.drafts->clear();
+            if (p.ids) { p.ids->clear(); p.probs->clear(); }
+            int t = p.anchor;
+            for (int d = 0; d + 1 < p.span.rows; ++d) {
+                t = top(t).idx[0];
+                p.drafts->push_back(t);
+                if (p.ids) { p.ids->push_back({t}); p.probs->push_back({1.0f}); }
+            }
+        }
+    }
+    void forward_topk(const std::vector<int>& tokens, int, void*, bool, std::vector<Row>& out) {
+        last_tokens = tokens;
+        out.clear();
+        for (int t : tokens) out.push_back(top(t));
+    }
+    void read_last_logits_row(int row, std::vector<float>& out) {
+        ++full_reads;
+        out = logits(last_tokens.at((size_t)row));
+    }
+};
+
+void test_penalties_match_serial() {
+    auto make = [](int first, float temperature) {
+        GenerateRequest r;
+        r.prompt_ids = {first, first + 1, first + 2};
+        r.max_tokens = 48;
+        r.sampling.temperature = temperature;
+        r.sampling.top_k = 1; // sampled with one candidate: deterministic, but takes the rejection sampling path
+        r.sampling.presence_penalty = 1.5f;
+        r.sampling.frequency_penalty = 0.25f;
+        return r;
+    };
+    auto serial = [](const GenerateRequest& r) {
+        xe2::Sampler s(r.sampling, r.prompt_ids);
+        std::vector<int> out;
+        int t = r.prompt_ids.back();
+        while ((int)out.size() < r.max_tokens) {
+            const auto v = PenaltyFake::logits(t);
+            out.push_back(t = s.sample_one(v.data(), PenaltyFake::V, r.sampling));
+        }
+        return out;
+    };
+    for (int K : {0, 3}) {
+        for (float temperature : {0.0f, 1.0f}) {
+            PenaltyFake model;
+            HttpServerConfig cfg;
+            cfg.max_concurrent = 3;
+            cfg.max_seq = 4096;
+            xe2::muse_batch::run(model, cfg, {}, K, false, [&](auto submit) {
+                std::vector<std::future<void>> clients;
+                for (int first : {4, 21, 90}) {
+                    clients.push_back(std::async(std::launch::async, [&, first] {
+                        const auto r = make(first, temperature);
+                        std::vector<int> got;
+                        submit(r, [&](int t, auto*) { got.push_back(t); return true; });
+                        assert(got == serial(r));
+                    }));
+                }
+                for (auto& c : clients) c.get();
+                // A bias can raise a token outside the list: refused, as before.
+                auto bad = make(5, 0.0f);
+                bad.sampling.logit_bias = {{3, 5.0f}};
+                bool refused = false;
+                try { submit(bad, [](int, auto*) { return true; }); } catch (const std::exception&) { refused = true; }
+                assert(refused);
+                return 0;
+            });
+            assert(model.full_reads > 0);
+        }
+    }
+}
+
 struct TreeFake : Fake {
     xe2::MuseGlimmerConfig cfg_val{};
     int tree_propose_calls = 0;
@@ -1327,9 +1569,6 @@ void test_single_active_tree_turbo() {
             std::vector<int> out1;
             auto st1 = submit(r1, [&](int t, auto*) { out1.push_back(t); return true; });
             assert(st1.completion_tokens == 10 && out1.size() == 10);
-            assert(m.tree_propose_calls > 0 && m.tree_argmax_calls > 0);
-            assert(m.post_commit_calls > 0 && m.compact_commits > 0);
-            assert(m.commit_history.empty()); // Never fell back to multi-slot commit_batch!
 
             // Turn 2 extends Turn 1 prompt + emitted prefix -> must hit live VRAM prefix cache!
             auto r2 = request(4);
@@ -1340,6 +1579,10 @@ void test_single_active_tree_turbo() {
             assert(st2.cached_tokens >= 12 && st2.completion_tokens == 4);
             return 0;
         }, xe2::muse_batch::NoEvents{}, pc);
+        // Assert mock state after run() returns so gpu.join() synchronizes worker writes.
+        assert(m.tree_propose_calls > 0 && m.tree_argmax_calls > 0);
+        assert(m.post_commit_calls > 0 && m.compact_commits > 0);
+        assert(m.commit_history.empty()); // Never fell back to multi-slot commit_batch!
         unsetenv("XE_MUSE_SPEC_POLICY");
     }
 
@@ -1362,10 +1605,10 @@ void test_single_active_tree_turbo() {
                 r.sampling.seed = 42;
                 auto st = submit(r, [&](int t, auto*) { toks.push_back(t); return true; });
                 assert(st.completion_tokens == 16);
-                if (serial) assert(m.tree_topk_calls == 0 && m.single_topk_calls >= 15);
-                else assert(m.tree_topk_calls > 0 && m.post_commit_calls > 0);
                 return 0;
             });
+            if (serial) assert(m.tree_topk_calls == 0 && m.single_topk_calls >= 15);
+            else assert(m.tree_topk_calls > 0 && m.post_commit_calls > 0);
             return toks;
         };
         auto tree_toks = run_one(false);
@@ -1392,10 +1635,10 @@ void test_single_active_tree_turbo() {
             r.sampling.seed = 7;
             auto st = submit(r, emit);
             assert(st.completion_tokens == 6);
-            assert(m.tree_propose_calls == 0 && m.tree_argmax_calls == 0 && m.tree_topk_calls == 0);
-            assert(!m.commit_history.empty());
             return 0;
         });
+        assert(m.tree_propose_calls == 0 && m.tree_argmax_calls == 0 && m.tree_topk_calls == 0);
+        assert(!m.commit_history.empty());
         unsetenv("XE_MUSE_COUPLED_GUMBEL");
         unsetenv("XE_MUSE_SPEC_POLICY");
     }
@@ -1404,6 +1647,9 @@ void test_single_active_tree_turbo() {
 
 int main() {
     test_single_active_tree_turbo();
+    test_penalties_match_serial();
+    test_medium_prompt_takes_turns();
+    test_slot_replacement_order();
     test_vision_prefix_cache();
     test_replay_assistant_history();
     test_cache_independent_prefill();
@@ -1450,6 +1696,7 @@ int main() {
     test_vision();
     test_deferred_vision_history();
     test_high_concurrency_slots();
+    test_adaptive_draft_ceiling();
     test_decode_window();
     test_priority(PriorityCase::LongTail);
     test_priority(PriorityCase::TwoShort);
@@ -1466,6 +1713,7 @@ int main() {
     test_zc_release_failure_fails_all(true);
     test_failed_worker(false);
     test_failed_worker(true);
+    test_vision_vram_budget();
     test_prefill(false);
     test_prefill(true);
     test_prefill(false, true);
@@ -1587,7 +1835,7 @@ int main() {
             assert(st_b2.cached_tokens == (int)b1.prompt_ids.size() && st_b2.prefill_tokens == 1);
             assert(m.prefill_slots.back() == 1);
 
-            // Vision turn picks slot with smallest held_tokens (slot 0: 18 vs slot 1: 21) and invalidates only that slot.
+            // Both conversations are tiny: the vision turn takes the shorter one (slot 0: 18, slot 1: 21) and invalidates only that slot.
             auto vis = image_request(1);
             auto st_v = submit(vis, emit);
             assert(st_v.cached_tokens == 0);
@@ -1635,7 +1883,7 @@ int main() {
                 for (size_t i = 0; i < reqs.size(); ++i) {
                     const auto& sp = reqs[i].span;
                     // The three test prompts fit individually, even when their sum does not.
-                    if (cfg_val.quant_format == xe2::MuseQuantFormat::EXL3_MUL1) {
+                    if (cfg_val.quant_format != xe2::MuseQuantFormat::BF16) {
                         assert(sp.position == 0 && sp.rows == reqs[i].total);
                     }
                     sum += sp.rows;
@@ -1706,7 +1954,135 @@ int main() {
     check_packing(exl3, {255, 256, 5}, 0);       // three incompatible single-prompt paths
     check_packing(exl3, {1535, 1535, 1535}, 2);  // never take a partial third prompt
     check_packing(xe2::MuseQuantFormat::BF16, {1535, 1535, 1535}, 3);
+    constexpr auto int4 = xe2::MuseQuantFormat::FRACTIONAL_Q4;
+    check_packing(int4, {1535, 1535, 1535}, 2);  // INT4 keeps every prompt's own chunk boundaries too
+    check_packing(int4, {256, 256, 256}, 3);     // whole prompts still share a chunk
     check_packing(exl3, {1792, 1792, 5}, 2);        // TP1 can pack the two large chunks
     check_packing(exl3, {1792, 1792, 5}, 0, true);  // only the joined shape is sliced on TP2
     check_packing(exl3, {1536, 1536, 5}, 2, true);  // sliced before and after packing
+
+    // Regression: MuseSpecPolicy observes first_tok and emitted tokens (including bonus) so
+    // context-copy matches on the current anchor token (not 1 token behind) in both multi-slot
+    // batching and single-active-slot tree turbo.
+    {
+        struct CopyObserveFake : Fake {
+            std::vector<std::vector<int>> seen_verify_tokens;
+            int propose_calls = 0;
+            void prefill_batch(Model::Span part, const std::vector<int>&, int total, std::vector<Row>& out,
+                               const xe2::MuseGlimmerVisionContext*, bool = false) {
+                slot_positions.at((size_t)part.slot) = part.position + part.rows;
+                if (part.position + part.rows == total) {
+                    Row r{};
+                    r.count = 1;
+                    r.idx[0] = 104; // completes 5-gram [100,101,102,103,104] -> expected continuation [105,106,107,108,109]
+                    out.assign(1, r);
+                }
+            }
+            void propose_batch(const std::vector<Model::Proposal>& proposals) {
+                propose_calls += (int)proposals.size();
+                for (auto& p : proposals) p.drafts->assign(p.span.rows - 1, 999);
+            }
+            void forward_topk(const std::vector<int>& tokens, int, void*, bool, std::vector<Row>& out) {
+                seen_verify_tokens.push_back(tokens);
+                out.clear();
+                for (int tok : tokens) {
+                    Row r{};
+                    r.count = 1;
+                    r.idx[0] = tok + 1;
+                    out.push_back(r);
+                }
+            }
+        } cf;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 2;
+        cfg.max_seq = 512;
+        xe2::muse_batch::run(cf, cfg, {}, 4, false, [&](auto submit) {
+            GenerateRequest req;
+            // Prompt contains [100..112], filler, then [100,101,102,103]; prefill emits first_tok=104.
+            // With observe(first_tok), context-copy immediately proposes [105,106,107,108] on round 1!
+            req.prompt_ids = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
+                              500, 501, 502, 100, 101, 102, 103};
+            req.max_tokens = 6;
+            std::vector<int> out_toks;
+            auto st = submit(req, [&](int tok, const xe2::TokenLogprobInfo*) {
+                out_toks.push_back(tok);
+                return true;
+            });
+            assert(st.completion_tokens == 6);
+            assert((out_toks == std::vector<int>{104, 105, 106, 107, 108, 109}));
+            assert(st.spec_accepted == 4); // all 4 copied drafts [105..108] accepted on round 1!
+            return 0;
+        });
+        assert(!cf.seen_verify_tokens.empty());
+        assert((cf.seen_verify_tokens[0] == std::vector<int>{104, 105, 106, 107, 108}));
+        assert(cf.propose_calls == 0);
+    }
+
+    // Same anchor-alignment regression on the single-active-slot Tree-DFlash turbo path.
+    {
+        struct TurboCopyFake : Fake {
+            std::vector<std::vector<int32_t>> seen_slot_tokens;
+            int tree_propose_calls = 0;
+            bool can_spec_tree() const { return true; }
+            int dflash_max_k() const { return 15; }
+            struct Cfg { xe2::MuseQuantFormat quant_format = xe2::MuseQuantFormat::EXL3_MUL1; };
+            Cfg config() const { return {}; }
+            void prefill_batch(Model::Span part, const std::vector<int>&, int total, std::vector<Row>& out,
+                               const xe2::MuseGlimmerVisionContext*, bool = false) {
+                slot_positions.at((size_t)part.slot) = part.position + part.rows;
+                if (part.position + part.rows == total) {
+                    Row r{};
+                    r.count = 1;
+                    r.idx[0] = 204;
+                    out.assign(1, r);
+                }
+            }
+            int dflash_propose_tree_slot(int, int, int, int, int, const xe2::SamplingParams&,
+                                         float, bool, uint64_t, xe2::MuseTreePlan& plan, float) {
+                ++tree_propose_calls;
+                plan.init_root(204);
+                return 1;
+            }
+            void forward_argmax_tree_slot(int, const xe2::MuseTreePlan&, int, std::vector<int>& argmax) {
+                argmax.assign(1, 205);
+            }
+            void forward_topk_tree_slot(int, const xe2::MuseTreePlan&, int, std::vector<Row>& tk) {
+                tk.assign(1, row());
+            }
+            void forward_topk_slot(int, const std::vector<int32_t>& toks, int, bool, std::vector<Row>& tk) {
+                seen_slot_tokens.push_back(toks);
+                tk.clear();
+                for (int32_t t : toks) {
+                    Row r{};
+                    r.count = 1;
+                    r.idx[0] = t + 1;
+                    tk.push_back(r);
+                }
+            }
+            void post_verify_commit_slot(int slot, int pos0, const int32_t*, int n_commit, bool) {
+                slot_positions.at((size_t)slot) = pos0 + n_commit;
+            }
+        } tcf;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 2;
+        cfg.max_seq = 512;
+        xe2::muse_batch::run(tcf, cfg, {}, 15, true, [&](auto submit) {
+            GenerateRequest req;
+            req.prompt_ids = {200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212,
+                              600, 601, 602, 200, 201, 202, 203};
+            req.max_tokens = 8;
+            std::vector<int> out_toks;
+            auto st = submit(req, [&](int tok, const xe2::TokenLogprobInfo*) {
+                out_toks.push_back(tok);
+                return true;
+            });
+            assert(st.completion_tokens == 8);
+            assert((out_toks == std::vector<int>{204, 205, 206, 207, 208, 209, 210, 211}));
+            assert(st.spec_accepted == 6); // [205..210] copied & accepted in 1 round, bonus=211!
+            return 0;
+        });
+        assert(!tcf.seen_slot_tokens.empty());
+        assert((tcf.seen_slot_tokens[0] == std::vector<int32_t>{204, 205, 206, 207, 208, 209, 210}));
+        assert(tcf.tree_propose_calls == 0);
+    }
 }

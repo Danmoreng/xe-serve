@@ -51,6 +51,8 @@
 
 namespace xe2 {
 
+struct XeFitqV4Linear;
+
 enum class DsExecPhase { Prefill, Decode, Verify, Draft };
 enum class DsOutputMode { None, Last, All };
 
@@ -83,6 +85,7 @@ struct DeepseekV41Config {
     // routed experts: "fp4" (native MXFP4), "xebit3_g16_v1", or "exl3_mul1" (native zero-conversion EXL3 mul1)
     std::string expert_dtype = "fp4";
     bool is_exl3 = false;
+    bool is_xefitq = false;
     uint64_t had_seed = 0;
     std::vector<std::pair<int, std::string>> had_sign_sha;   // (K, sha256 hex)
 
@@ -378,15 +381,18 @@ private:
     struct Fp8Lin { void* w = nullptr; void* s = nullptr; int N = 0, K = 0; };
     struct Exl3Lin { void* w_pack = nullptr; void* suh = nullptr; void* svh = nullptr; int N = 0, K = 0, bits2 = 0; };
     struct DsLin {
-        enum class Kind { None, Fp8, Exl3, Bf16 } kind = Kind::None;
+        enum class Kind { None, Fp8, Exl3, Bf16, XeFitqV4 } kind = Kind::None;
         Fp8Lin fp8;
         Exl3Lin exl3;
+        std::shared_ptr<XeFitqV4Linear> xefitq;
+        size_t xf_bytes = 0;
         void* bf16 = nullptr;
         int N = 0, K = 0;
         // EXL3 only: suh is byte-equal to the suh of the projection the forward pass runs just before this one on the
         // same input (sw1 -> sw3, c_wkv -> c_wgate, wq_b -> i_wq_b), so that call's rotated input can be reused.
         bool suh_as_pair = false;
         size_t weight_bytes() const {
+            if (kind == Kind::XeFitqV4) return xf_bytes;
             if (kind == Kind::Exl3) return exl3_weight_bytes(K, N, exl3.bits2);
             if (kind == Kind::Bf16) return size_t(N) * K * 2;
             if (kind == Kind::Fp8) return size_t(N) * K + size_t((N + 31) / 32) * ((K + 31) / 32);
@@ -958,6 +964,10 @@ private:
     void load_wo_a_slices(Layer& y, const std::string& p);
     DsLin load_dense_lin(const std::string& prefix, int N, int K, bool allow_bf16_or_f16 = false);
     void load_exl3_kernels();
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
+    void init_xefitq();
+    void xefitq_linear_raw(const void* x, const XeFitqV4Linear& w, void* y, int M, bool out_f32 = false);
 
     // ops
     void act_quant(void* x, void* q, void* s, int M, int K);
@@ -1082,14 +1092,15 @@ public:
                 bool seed_dspark = false, std::function<bool()> should_abort = nullptr);
     int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk_size, std::vector<float>* logits,
                      bool seed_dspark = false, std::function<bool()> should_abort = nullptr,
-                     bool skip_output = false);
+                     bool skip_output = false, const std::function<bool(int)>& on_progress = {});
     int num_slots() const { return stages_.empty() ? 1 : stages_.front()->num_slots(); }
     int slot_pos(int slot) const { return stages_.front()->slot_pos(slot); }
     void bind_slot(int slot);
     void reset_slot(int slot);
     int prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
                           std::vector<float>* logits, bool seed_dspark = false,
-                          std::function<bool()> should_abort = nullptr, bool skip_output = false);
+                          std::function<bool()> should_abort = nullptr, bool skip_output = false,
+                          const std::function<bool(int)>& on_progress = {});
     std::vector<int32_t> forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits = nullptr);
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);

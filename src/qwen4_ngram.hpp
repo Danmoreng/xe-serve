@@ -32,6 +32,7 @@
 //   - auto: ram when MemAvailable >= table + 4 GiB (+ the routed-expert mirror when --moe-cache-slots is on), otherwise nvme (fallback mmap if O_DIRECT unavailable)
 
 #include "env_num.hpp"
+#include "host_util.hpp"
 
 #include <algorithm>
 #include <array>
@@ -267,22 +268,7 @@ public:
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
     }
 
-    static size_t read_mem_available_bytes() {
-#if defined(_WIN32)
-        MEMORYSTATUSEX m{};
-        m.dwLength = sizeof(m);
-        return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
-#else
-        std::ifstream f("/proc/meminfo");
-        std::string key;
-        size_t val_kb = 0;
-        std::string unit;
-        while (f >> key >> val_kb >> unit) {
-            if (key == "MemAvailable:") return val_kb * 1024ULL;
-        }
-        return 0;
-#endif
-    }
+    static size_t read_mem_available_bytes() { return static_cast<size_t>(xe2::mem_available_bytes()); }
 
     static Qwen4NgramResidency parse_residency(const std::string& s) {
         if (s.empty() || s == "auto") return Qwen4NgramResidency::AUTO;

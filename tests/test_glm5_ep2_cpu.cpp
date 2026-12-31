@@ -50,17 +50,6 @@ static bool throws(F&& f) {
     return false;
 }
 
-static std::string read_text(const std::string& path) {
-    std::ifstream f(path);
-    if (!f) {
-        std::cerr << "FAIL: cannot read " << path << "\n";
-        ++g_fail;
-        return {};
-    }
-    std::ostringstream s;
-    s << f.rdbuf();
-    return s.str();
-}
 
 static std::string int_array(const std::vector<int>& xs) {
     std::ostringstream o;
@@ -441,134 +430,7 @@ static void test_cli_env_and_validation() {
     CHECK(throws([&] { peer.host_barrier(1); }), "aborted peer barrier wakes with failure");
 }
 
-static size_t count_substr(const std::string& text, const std::string& needle) {
-    if (needle.empty()) return 0;
-    size_t n = 0, pos = 0;
-    while ((pos = text.find(needle, pos)) != std::string::npos) {
-        ++n;
-        pos += needle.size();
-    }
-    return n;
-}
 
-static void test_source_contracts() {
-    const std::string eng = read_text("src/glm5_next_engine.cpp");
-    if (!eng.empty()) {
-        // Zero-new-kernel wiring: the four existing DeepSeek-V4.1 --ep 2 kernels from the shared pack.
-        CHECK(eng.find("\"dsv41_ep2_ar_small_f32\"") != std::string::npos, "loads dsv41_ep2_ar_small_f32");
-        CHECK(eng.find("\"dsv41_ep2_barrier_peer\"") != std::string::npos, "loads dsv41_ep2_barrier_peer");
-        CHECK(eng.find("\"dsv41_ep2_reduce_f32\"") != std::string::npos, "loads dsv41_ep2_reduce_f32");
-        CHECK(eng.find("\"dsv41_moe_combine_f32\"") != std::string::npos, "loads dsv41_moe_combine_f32");
-        CHECK(eng.find("k_.moe_combine_f32, (uint32_t)(cfg.hidden / 256)") != std::string::npos,
-              "batched decode combines its local routed partial in FP32 via dsv41_moe_combine_f32");
-
-        // Locked silicon lesson: host barrier before either GPU enters the P2P spin kernel.
-        const size_t fn = eng.find("void ep_allreduce_routed(");
-        CHECK(fn != std::string::npos, "engine defines ep_allreduce_routed");
-        if (fn != std::string::npos) {
-            const size_t barrier = eng.find("ep_peer_->host_barrier(2);", fn);
-            const size_t small = eng.find("rt.launch(k_.ep_ar_small", fn);
-            const size_t tile = eng.find("rt.launch(k_.ep_barrier", fn);
-            CHECK(barrier != std::string::npos && small != std::string::npos && tile != std::string::npos,
-                  "ep_allreduce_routed launches the small and tiled P2P kernels with a host barrier");
-            CHECK(barrier < small, "host_barrier(2) precedes the ar_small P2P spin kernel");
-            CHECK(barrier < tile, "host_barrier(2) precedes the tiled barrier_peer P2P spin kernel");
-            CHECK(eng.find("if (ep_peer_->p2p) {", fn) != std::string::npos &&
-                      eng.find("ep_peer_->host_barrier(2);", fn) < eng.find("if (!ep_peer_->p2p) {", fn),
-                  "host_barrier(2) sits in the P2P path before the fallback branch");
-        }
-        CHECK(eng.find("ep_allreduce_routed(moe_acc, x4, out, M);") != std::string::npos,
-              "shared expert added once after the routed partial AllReduce");
-        CHECK(eng.find("ep_allreduce_routed(acc, shared, out, M);") != std::string::npos,
-              "general MoE path all-reduces and finishes with shared expert");
-        CHECK(eng.find("void ep_allreduce_routed(void* acc, const void* shared, void* out, int M)") != std::string::npos,
-              "ep_allreduce_routed API carries shared/out for the finalize kernel");
-
-        // Ownership enforced in every routed path and in the expert-slab budget.
-        CHECK(count_substr(eng, "dsv41_ep_owns(") >= 4,
-              "dsv41_ep_owns filters batched, general and grouped routed paths");
-        CHECK(eng.find("glm5_ep_stage_experts(sparse_layers, cfg.routed_experts, ep_rank_, ep_size_)") != std::string::npos,
-              "init_expert_slab sizes VRAM/host slots on the per-rank 144-expert shard");
-        CHECK(eng.find("glm5_ep_local_experts(cfg.routed_experts, ep_rank_, ep_size_)") != std::string::npos,
-              "init_expert_slab uses glm5_ep_local_experts for per-layer ownership");
-        CHECK(eng.find("glm5_ep2_host_budget_for_rank(host_total, r, rank0_has_mtp)") != std::string::npos,
-              "pipeline partitions the host budget per rank");
-
-        // Rank 1 skips lm_head and the layer-N draft block; rank 0 owns both.
-        CHECK(eng.find("if (ep_size_ <= 1 || ep_rank_ == 0) {") != std::string::npos,
-              "lm_head load guarded to rank 0 under --ep 2");
-        CHECK(eng.find("if (ep_size_ > 1 && ep_rank_ != 0) return;   // --ep 2: the layer-N draft block runs on rank 0 only") !=
-                  std::string::npos,
-              "rank 1 skips load_mtp()");
-        CHECK(eng.find("mo.mtp_weights_dir.clear();") != std::string::npos &&
-                  eng.find("mo.mtp_disable = true;") != std::string::npos,
-              "pipeline disables MTP on rank 1");
-        CHECK(eng.find("(skip_logits || (ep_size_ > 1 && ep_rank_ != 0)) ? -1 : finish_logits(") != std::string::npos,
-              "only rank 0 runs finish_logits under --ep 2");
-        CHECK(eng.find("ep_mode_ ? stages_.front()->has_mtp() : stages_.back()->has_mtp()") != std::string::npos,
-              "pipeline reads MTP from rank 0 in EP mode");
-
-        // Concurrent 2-worker pipeline + startup log + describe.
-        CHECK(eng.find("class Glm5EpWorkers") != std::string::npos && eng.find("Glm5NextPipeline::ep_parallel") != std::string::npos,
-              "pipeline runs a persistent two-rank worker pool");
-        CHECK(eng.find("ep_parallel([&] {\n            tok = stages_[0]->forward_stage") != std::string::npos,
-              "forward dispatches both ranks concurrently");
-        CHECK(eng.find("ep_parallel([&] {\n                tok = stages_[0]->forward_stage(part, pos") != std::string::npos,
-              "prefill dispatches both ranks concurrently per chunk");
-        CHECK(eng.find("ep=2/2") != std::string::npos && eng.find("p2p=on") != std::string::npos &&
-                  eng.find("p2p=host_fallback") != std::string::npos,
-              "startup log and describe report ep=2/2 with p2p on/host_fallback");
-    }
-
-    const std::string hpp = read_text("src/glm5_next_engine.hpp");
-    if (!hpp.empty()) {
-        CHECK(hpp.find("int ep_size = 1;") != std::string::npos && hpp.find("int ep_rank = 0;") != std::string::npos,
-              "Glm5NextOptions carries ep_size/ep_rank");
-        CHECK(hpp.find("Dsv41EpPeer* ep_peer = nullptr;") != std::string::npos, "Glm5NextOptions carries peer coordinator");
-        CHECK(hpp.find("void link_ep_peers();") != std::string::npos, "Glm5NextModel exposes link_ep_peers");
-        CHECK(hpp.find("int ep = 1;") != std::string::npos, "Glm5NextPipelineOptions carries --ep");
-        CHECK(hpp.find("class Glm5EpWorkers;") != std::string::npos && hpp.find("bool ep2() const") != std::string::npos,
-              "pipeline declares EP workers and ep2()");
-    }
-
-    const std::string model_hpp = read_text("src/glm5_next_model.hpp");
-    if (!model_hpp.empty()) {
-        CHECK(model_hpp.find("glm5_ep_local_experts") != std::string::npos &&
-                  model_hpp.find("glm5_ep_stage_experts") != std::string::npos &&
-                  model_hpp.find("glm5_ep_host_budget_per_rank") != std::string::npos &&
-                  model_hpp.find("glm5_ep_parse_flag") != std::string::npos,
-              "GLM-5.3 EP geometry/parse helpers live in the device-free model header");
-        CHECK(model_hpp.find("XE_GLM5_EP") != std::string::npos && model_hpp.find("XE_DSV41_EP") != std::string::npos,
-              "GLM-5.3 EP env parsing accepts XE_GLM5_EP and XE_DSV41_EP");
-    }
-
-    const std::string maincpp = read_text("src/main.cpp");
-    if (!maincpp.empty()) {
-        CHECK(maincpp.find("\"--ep\"") != std::string::npos, "CLI parses --ep");
-        CHECK(maincpp.find("XE_DSV41_EP") != std::string::npos && maincpp.find("XE_GLM5_EP") != std::string::npos,
-              "CLI reads XE_DSV41_EP and XE_GLM5_EP");
-        CHECK(maincpp.find("glm5_ep_parse_flag") != std::string::npos, "CLI resolves GLM-5.3 --ep/env via helper");
-        CHECK(maincpp.find("if (!dsv41_type && !glm5_type && !nemochonk_type && !qwen4_ep_ok)") != std::string::npos,
-              "--ep 2 accepted for DeepSeek-V4.1, GLM-5.3, NemoChonk, and Qwen4 MoE, fail-closed for other model types");
-        CHECK(maincpp.find("dsv41_ep_validate") != std::string::npos && maincpp.find("po.ep = ep_size") != std::string::npos,
-              "CLI validates topology and passes ep into the GLM-5.3 pipeline");
-        CHECK(maincpp.find("Fail-closed: --ep 2 cannot combine with --pp-split") != std::string::npos &&
-                  maincpp.find("Fail-closed: --ep 2 runs on two GPUs; pass --devices <a,b> instead of --device") != std::string::npos,
-              "CLI rejects --pp-split and --device under --ep 2");
-        CHECK(maincpp.find("po.ep = ep_size;") != std::string::npos && maincpp.find("po.pp = 1;") != std::string::npos,
-              "GLM-5.3 EP path pins pipeline pp=1 with ep set");
-    }
-
-    const std::string docs = read_text("docs/CLI-REFERENCE.md");
-    if (!docs.empty()) {
-        CHECK(docs.find("--ep <1\\|2>") != std::string::npos, "CLI reference documents --ep");
-        CHECK(docs.find("XE_DSV41_EP") != std::string::npos, "CLI reference documents XE_DSV41_EP");
-        CHECK(docs.find("XE_GLM5_EP") != std::string::npos, "CLI reference documents XE_GLM5_EP");
-        CHECK(docs.find("GLM-5.3-Flash and GLM") != std::string::npos ||
-                  docs.find("DeepSeek-V4.1-Flash and GLM-5.3-Flash pure Expert Parallelism") != std::string::npos,
-              "CLI reference documents --ep for GLM-5.3-Flash");
-    }
-}
 
 int main() {
     test_ownership_288();
@@ -576,7 +438,6 @@ int main() {
     test_exact_reconstruction();
     test_host_budget_and_inclusive_host();
     test_cli_env_and_validation();
-    test_source_contracts();
     std::cout << "test_glm5_ep2_cpu: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;
 }

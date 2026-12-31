@@ -298,6 +298,28 @@ int main() {
         assert(!contains_pair(plan.applied_args, "--max-seq", "1048576"));
     }
 
+    // 11c. Bare `serve --model <dir> --devices 0,1` keeps the recommended 2-GPU --tp 2 plan
+    //      instead of silently stripping it and leaving single-GPU max-concurrent 4 / max-seq 1M.
+    {
+        Topology t;
+        t.gpu.count = 2;
+        t.gpu.vram_bytes = 32ULL << 30;
+        t.mem.total = 64ULL << 30;
+        ModelProfile m;
+        m.model_type = "qwen4_moe";
+        const Decision cold = resolve_cpu_cold(CpuColdRequest::Off, t, m);
+        const Recommendation rec = recommend(t, m, cold);
+        assert(rec.profile == "qwen4-2gpu-tp");
+        const AutoPlan plan = plan_from_recommendation(
+            rec, {"xe-serve", "serve", "--model", "/m", "--devices", "0,1"});
+        assert(plan.profile == "qwen4-2gpu-tp");
+        assert(contains_pair(plan.applied_args, "--tp", "2"));
+        assert(contains_pair(plan.applied_args, "--tp-collective-dtype", "int8"));
+        assert(contains_pair(plan.applied_args, "--max-concurrent", "4"));
+        assert(contains_pair(plan.applied_args, "--max-seq", "1048576"));
+        assert(!contains_arg(plan.applied_args, "--devices"));
+    }
+
     // 11b. Long-prompt mid-prefill host snapshots are capped so cold 128K prefill does not serialise
     //      multiple large snapshot copies; small system/ladder checkpoints stay enabled.
     {

@@ -32,7 +32,9 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 16px
 .brand{font-weight:700;letter-spacing:.2px;display:flex;align-items:center;gap:8px}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(52,211,153,.15)}
 header .spacer{flex:1}
-.pill{font:12px/1.4 var(--mono);color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:999px;padding:4px 10px;max-width:52vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill{font:12px/1.4 var(--mono);color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:999px;padding:4px 10px;max-width:52vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.pill select{background:transparent;border:0;color:var(--text);font:inherit;padding:0 2px;cursor:pointer;max-width:42vw}
+.pill select option{background:var(--panel);color:var(--text)}
 button,select,input,textarea{font:inherit;color:inherit}
 button{cursor:pointer;border:1px solid var(--line);background:var(--panel-2);border-radius:8px;padding:7px 12px;transition:background .12s,border-color .12s}
 button:hover{border-color:var(--accent)}
@@ -59,11 +61,14 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
 .controls select{width:auto}
 .inputrow{display:flex;gap:10px;align-items:flex-end}
 #prompt{flex:1;resize:none;min-height:48px;max-height:220px;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--radius);padding:11px 12px;line-height:1.45}
-#status{font-size:12px;color:var(--muted);min-height:18px;margin-top:6px;display:flex;gap:14px;flex-wrap:wrap}
+#status{font-size:12px;color:var(--muted);min-height:18px;margin-top:6px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
 #status .err{color:var(--danger)}
+.prog{display:inline-flex;align-items:center;gap:8px;flex:1;min-width:180px}
+.prog-track{flex:0 1 160px;height:6px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line);overflow:hidden}
+.prog-fill{height:100%;width:0;background:var(--accent);transition:width .12s linear}
 .banner{background:#3b1111;border:1px solid var(--danger);border-radius:8px;padding:8px 12px;margin:10px 16px;display:none}
 .banner.show{display:block}
-@media (max-width:640px){.pill{display:none} header{padding:8px 10px} #log{padding:12px 10px}}
+@media (max-width:640px){.pill{max-width:58vw} header{padding:8px 10px} #log{padding:12px 10px} .prog{flex-direction:column;align-items:stretch;gap:4px} .prog-track{flex:none;width:100%}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -125,7 +130,7 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
   const $ = id => document.getElementById(id);
   const log = $("log"), form = $("composer"), promptEl = $("prompt");
   const sendBtn = $("send"), stopBtn = $("stop"), statusEl = $("status");
-  let messages = [], controller = null, modelId = "", apiKey = "";
+  let messages = [], controller = null, modelId = "", models = [], apiKey = "";
 
   try { apiKey = sessionStorage.getItem("xe_api_key") || ""; } catch (_) {}
   apiKey = apiKey || localStorage.getItem("xe_api_key") || "";
@@ -138,15 +143,71 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
     statusEl.appendChild(span);
   }
 
+  function setPromptProgress(pp) {
+    const total = Math.max(0, Number(pp.total) || 0);
+    const cache = Math.max(0, Number(pp.cache) || 0);
+    const processed = Math.max(0, Number(pp.processed) || 0);
+    const timeMs = Math.max(0, Number(pp.time_ms) || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
+    const uncached = Math.max(0, processed - cache);
+    const rate = timeMs > 0 && uncached > 0 ? " · " + Math.round((uncached * 1000) / timeMs).toLocaleString() + " tok/s" : "";
+    const cachedTxt = cache > 0 ? " (" + cache.toLocaleString() + " cached)" : "";
+    statusEl.innerHTML = "";
+    const wrap = document.createElement("div"); wrap.className = "prog";
+    const track = document.createElement("div"); track.className = "prog-track";
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", "100");
+    track.setAttribute("aria-valuenow", String(pct));
+    const fill = document.createElement("div"); fill.className = "prog-fill";
+    fill.style.width = pct + "%";
+    track.appendChild(fill);
+    const label = document.createElement("span");
+    label.textContent = "Processing prompt " + pct + "% · " + processed.toLocaleString() + " / " + total.toLocaleString() + " tok" + cachedTxt + rate;
+    wrap.appendChild(track); wrap.appendChild(label);
+    statusEl.appendChild(wrap);
+  }
+
+  function renderModelPill() {
+    const pill = $("modelPill");
+    pill.innerHTML = "";
+    if (models.length > 1) {
+      const lbl = document.createElement("span");
+      lbl.textContent = "model:";
+      const sel = document.createElement("select");
+      sel.id = "modelSelect";
+      sel.setAttribute("aria-label", "Select model");
+      models.forEach(item => {
+        const opt = document.createElement("option");
+        opt.value = item.id;
+        opt.textContent = item.id;
+        if (item.id === modelId) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      sel.addEventListener("change", () => {
+        modelId = sel.value;
+        setStatus("Selected model: " + modelId);
+      });
+      pill.appendChild(lbl);
+      pill.appendChild(sel);
+      pill.title = models.length + " models available";
+      return;
+    }
+    const item = models[0];
+    pill.textContent = "model: " + (modelId || "unknown");
+    if (item && item.meta && item.meta.n_ctx) pill.title = "Context: " + Number(item.meta.n_ctx).toLocaleString() + " tokens";
+  }
+
   async function loadModel() {
     try {
-      const res = await fetch("/v1/models");
+      const headers = {};
+      if (apiKey) headers["Authorization"] = "Bearer " + apiKey;
+      const res = await fetch("/v1/models", { headers });
       if (res.status === 401) { showKeyBanner(); return; }
       const obj = await res.json();
-      const item = obj && Array.isArray(obj.data) && obj.data[0];
-      modelId = item && item.id ? item.id : "";
-      $("modelPill").textContent = "model: " + (modelId || "unknown");
-      if (item && item.meta && item.meta.n_ctx) $("modelPill").title = "Context: " + Number(item.meta.n_ctx).toLocaleString() + " tokens";
+      models = obj && Array.isArray(obj.data) ? obj.data.filter(m => m && m.id) : [];
+      if (!models.some(m => m.id === modelId)) modelId = models[0] ? models[0].id : "";
+      renderModelPill();
     } catch (e) {
       $("modelPill").textContent = "model: offline";
     }
@@ -154,11 +215,11 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
   function showKeyBanner() { $("keyBanner").classList.add("show"); }
 
   function scrollBottom() { log.scrollTop = log.scrollHeight; }
-  function addMessage(role, text) {
+  function addMessage(role, text, label) {
     const wrap = document.createElement("div"); wrap.className = "wrap";
     const msg = document.createElement("div"); msg.className = "msg " + role;
     const roleEl = document.createElement("div"); roleEl.className = "role";
-    roleEl.textContent = role === "user" ? "You" : "Model";
+    roleEl.textContent = label || (role === "user" ? "You" : "Model");
     const bubble = document.createElement("div"); bubble.className = "bubble";
     const thinking = document.createElement("div"); thinking.className = "thinking"; thinking.style.display = "none";
     const body = document.createElement("div"); body.textContent = text || "";
@@ -175,13 +236,15 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
   async function send(text) {
     if (!text.trim() || controller) return;
     clearEmpty();
+    const activeModel = modelId;
     messages.push({ role: "user", content: text });
     addMessage("user", text);
-    const view = addMessage("assistant", "");
+    const view = addMessage("assistant", "", models.length > 1 && activeModel ? "Model · " + activeModel : "Model");
     promptEl.value = ""; autoGrow();
     sendBtn.disabled = true; stopBtn.disabled = false;
     controller = new AbortController();
     const started = performance.now();
+    setStatus("Waiting for " + (activeModel || "model") + "…");
     let firstTokenMs = null, reasoningText = "", contentText = "", tokens = 0, streamChars = 0;
     function liveStatus() {
       const elapsed = (performance.now() - started) / 1000;
@@ -192,10 +255,11 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
     }
 
     const payload = {
-      model: modelId || undefined,
+      model: activeModel || undefined,
       messages: messages.slice(),
       max_tokens: Math.max(1, Number($("maxTokens").value) || 1024),
       stream: true,
+      return_progress: true,
       stream_options: { include_usage: true }
     };
     const temp = Number($("temperature").value);
@@ -235,6 +299,7 @@ form.composer{border-top:1px solid var(--line);background:var(--panel);padding:1
           if (data === "[DONE]") continue;
           let obj; try { obj = JSON.parse(data); } catch (_) { continue; }
           if (obj.error) throw new Error(obj.error.message || JSON.stringify(obj.error));
+          if (obj.prompt_progress && firstTokenMs === null) setPromptProgress(obj.prompt_progress);
           if (obj.usage && obj.usage.completion_tokens) tokens = obj.usage.completion_tokens;
           const choice = obj.choices && obj.choices[0];
           if (!choice) continue;

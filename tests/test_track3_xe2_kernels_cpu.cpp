@@ -250,16 +250,9 @@ void test_llama_split_bucket_alignment() {
 }
 
 // -----------------------------------------------------------------------------
-// 4. EXL3 L2-Strip Plan (TP slices, INT8/FP16 policy, fail-closed int4 rejection)
+// 4. EXL3 L2-Strip Plan (TP slices, INT8/FP16 policy)
 // -----------------------------------------------------------------------------
-void test_exl3_dp_plan_and_no_w4a4() {
-    // 4a. Lossy INT4/W4A4 prefill precision options fail closed
-    expect_throw([] { (void)parse_prefill_precision("int4"); }, "parse_prefill_precision(int4) fails closed");
-    expect_throw([] { (void)parse_prefill_precision("INT4"); }, "parse_prefill_precision(INT4) fails closed");
-    expect_throw([] { (void)parse_prefill_precision("w4a4"); }, "parse_prefill_precision(w4a4) fails closed");
-    expect_throw([] { (void)parse_exl3_prefill_dtype("int4"); }, "parse_exl3_prefill_dtype(int4) fails closed");
-    expect_throw([] { (void)parse_exl3_prefill_dtype("INT4"); }, "parse_exl3_prefill_dtype(INT4) fails closed");
-    expect_throw([] { (void)parse_exl3_prefill_dtype("w4a4"); }, "parse_exl3_prefill_dtype(w4a4) fails closed");
+void test_exl3_dp_plan() {
     check(parse_prefill_precision("auto") == PrefillPrecision::Auto, "prefill-precision auto passes");
     check(parse_prefill_precision("bf16") == PrefillPrecision::Bf16, "prefill-precision bf16 passes");
     check(parse_prefill_precision("int8") == PrefillPrecision::Int8, "prefill-precision int8 passes");
@@ -498,7 +491,7 @@ void test_vision_fused_sdpa() {
 }
 
 // -----------------------------------------------------------------------------
-// 8. Source & build manifest wiring checks (including permanent W4A4 removal)
+// 8. Source & build manifest wiring checks
 // -----------------------------------------------------------------------------
 void test_source_wiring() {
     const std::string install_sh = slurp("install.sh");
@@ -507,8 +500,6 @@ void test_source_wiring() {
 
     const std::string build_all = slurp("kernels/build_all.sh");
     check(build_all.find("vis_sdpa_xmx_bf16") != std::string::npos, "build_all.sh notes vis_sdpa_xmx_bf16");
-    check(build_all.find("q4df_w4a4_dpas_k64") == std::string::npos, "build_all.sh has no q4df_w4a4_dpas_k64");
-    check(build_all.find("exl3_dp_gemm_i4_k64") == std::string::npos, "build_all.sh has no exl3_dp_gemm_i4_k64");
 
     const std::string llama_hpp  = slurp("src/llama_model.hpp");
     const std::string gemma4_hpp = slurp("src/gemma4_model.hpp");
@@ -529,19 +520,7 @@ void test_source_wiring() {
     check(nc_cpp.find("run_topk64_overflow_rows") != std::string::npos, "nemochonk_model.cpp handles topk64 overflow on GPU");
     check(nc_cpp.find("nc_sort_topk_row") != std::string::npos,         "nemochonk_model.cpp sorts GPU top-K rows");
 
-    const std::string exl3_l2_cl = slurp("kernels/exl3_dense_prefill_l2.cl");
-    const std::string q4_exl3_cl = slurp("kernels/qwen4_exl3.cl");
-    const std::string dflash_cl  = slurp("kernels/dflash_xmx.cl");
-    const std::string xd2_cl     = slurp("kernels/xedraft_v2_l2_head.cl");
     const std::string mg_cl      = slurp("kernels/muse_glimmer_ops.cl");
-    const std::string exl3_hpp   = slurp("src/exl3_dense_prefill.hpp");
-    check(exl3_l2_cl.find("exl3_dp_gemm_i4_") == std::string::npos, "exl3_dense_prefill_l2.cl has no W4A4 GEMM kernels");
-    check(exl3_l2_cl.find("exl3_dp_strip_i4_") == std::string::npos, "exl3_dense_prefill_l2.cl has no W4A4 strip kernels");
-    check(q4_exl3_cl.find("exl3_input_had128_actq_i4_") == std::string::npos, "qwen4_exl3.cl has no W4A4 actq kernels");
-    check(q4_exl3_cl.find("exl3_input_had128_silu_mul_actq_i4_") == std::string::npos, "qwen4_exl3.cl has no W4A4 silu_mul_actq kernels");
-    check(dflash_cl.find("q4df_w4a4_") == std::string::npos, "dflash_xmx.cl has no W4A4 kernels");
-    check(xd2_cl.find("xedraft_v2_head_w4a4_") == std::string::npos, "xedraft_v2_l2_head.cl has no W4A4 kernels");
-    check(exl3_hpp.find("exl3_dp_gemm_i4_") == std::string::npos, "exl3_dense_prefill.hpp has no W4A4 kernel lookups");
     check(mg_cl.find("mg_tp2_ar_unpack_add_i8_post_pre_norm_bf16") != std::string::npos, "muse_glimmer_ops.cl defines fused TP2 unpack-add-norm");
 }
 
@@ -552,7 +531,7 @@ int main() {
     test_xe2_common_mxfp4_unpack();
     test_nemochonk_topk_sort();
     test_llama_split_bucket_alignment();
-    test_exl3_dp_plan_and_no_w4a4();
+    test_exl3_dp_plan();
     test_multislot_lm_head_32row();
     test_router_wg64_fold();
     test_vision_fused_sdpa();

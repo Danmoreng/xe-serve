@@ -18,6 +18,7 @@
 // exllamav3; the routed down_proj then reads exactly-zero padded inputs. in_proj's padded rows are never read.
 #include "nemotron_h_config.hpp"
 #include "qwen4_exl3.hpp"
+#include "xefitq_v4_moe_slab.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -136,10 +137,40 @@ inline size_t nh_exl3_f16_to_bf16(const uint16_t* src, size_t n, uint16_t* dst) 
     return changed;
 }
 
+// The routing bias as the engine keeps it, FP32: widened from F16 (exact), or copied from the F32 that exllamav3 1.7.4
+// and later write. It must not go through F16: the bias decides which experts a token gets, and rounding it can change that.
+inline void nh_exl3_router_bias(const std::string& dtype, const void* src, size_t n, float* dst) {
+    if (dtype == "F32") {
+        std::memcpy(dst, src, n * sizeof(float));
+        return;
+    }
+    if (dtype != "F16") throw std::runtime_error("NemotronH exl3: routing bias dtype " + dtype + " (expected F16 or F32, fail-closed)");
+    const uint8_t* p = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t h;
+        std::memcpy(&h, p + 2 * i, 2);
+        dst[i] = exl3_f16_to_f32(h);
+    }
+}
+
 // svh of a padded output: columns [n_real, n_pad) become exactly 0 in every EXL3 kernel epilogue (y = res * svh).
 inline void nh_exl3_zero_pad_svh(uint16_t* svh, int n_real, int n_pad) {
     if (n_real < 0 || n_real > n_pad) throw std::runtime_error("NemotronH exl3: svh pad range out of order (fail-closed)");
     for (int n = n_real; n < n_pad; ++n) svh[n] = 0;
+}
+
+// Validate a 4 KiB-aligned XeFITQ v4.1 routed MoE slab for NemotronH (ReLU2 up+down experts).
+inline XeFitqMoeSlabLayout nemotron_h_validate_xefitq_moe_slab(const NemotronHConfig& c, uint32_t bpw_n16,
+                                                               uint64_t file_base_offset,
+                                                               bool require_zero_pad = false) {
+    XeFitqMoeExpertShape shape{};
+    shape.hidden_size = static_cast<uint32_t>(c.hidden_size);
+    shape.moe_inter = static_cast<uint32_t>(c.routed_down_k_pad);
+    shape.bpw_n16 = bpw_n16;
+    shape.bit1_suh = true;
+    shape.share_gu_suh = true;
+    return validate_odirect_slab(shape, static_cast<uint32_t>(c.n_routed_experts), file_base_offset, 0,
+                                 require_zero_pad);
 }
 
 } // namespace xe2

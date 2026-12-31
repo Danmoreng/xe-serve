@@ -91,4 +91,14 @@ inline Exl3PrefillDtype prefill_precision_to_exl3_dtype(PrefillPrecision p) noex
     return Exl3PrefillDtype::Auto;
 }
 
+inline constexpr bool xefitq_prefill_uses_int8(Exl3PrefillDtype policy, bool is_gemma4_12b) noexcept {
+    if (policy == Exl3PrefillDtype::Fp16) return false;
+    if (policy == Exl3PrefillDtype::Int8) return true;
+    return !is_gemma4_12b;
+}
+
+inline bool xefitq_prefill_uses_int8(PrefillPrecision policy, bool is_gemma4_12b) noexcept {
+    return xefitq_prefill_uses_int8(prefill_precision_to_exl3_dtype(policy), is_gemma4_12b);
+}
+
 }  // namespace xe2

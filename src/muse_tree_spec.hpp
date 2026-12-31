@@ -17,6 +17,8 @@
 //   (ndiff = 0) with serial coupled Gumbel-Max decoding at the same seed.
 
 #include "sampling_params.hpp"
+#include "xe_core/sam_tree_drafter.hpp"
+#include "xe_core/tree_verify_driver.hpp"
 
 #include <algorithm>
 #include <array>
@@ -323,6 +325,7 @@ struct MuseTreePlan {
     std::array<int32_t, kMaxNodes> parents{};
     std::array<int32_t, kMaxNodes> depths{};
     std::array<uint32_t, kMaxNodes> anc_mask{};
+    std::array<float, kMaxNodes> node_logp{};
 
     void clear() { num_nodes = 0; }
 
@@ -332,15 +335,17 @@ struct MuseTreePlan {
         parents[0] = -1;
         depths[0] = 0;
         anc_mask[0] = 1u;
+        node_logp[0] = 0.0f;
     }
 
-    int add_child(int parent_idx, int tok_id) {
+    int add_child(int parent_idx, int tok_id, float logp = -1e9f) {
         const int idx = num_nodes++;
         tokens[static_cast<size_t>(idx)] = static_cast<int32_t>(tok_id);
         parents[static_cast<size_t>(idx)] = static_cast<int32_t>(parent_idx);
         depths[static_cast<size_t>(idx)] = depths[static_cast<size_t>(parent_idx)] + 1;
         anc_mask[static_cast<size_t>(idx)] =
             anc_mask[static_cast<size_t>(parent_idx)] | (1u << static_cast<unsigned>(idx));
+        node_logp[static_cast<size_t>(idx)] = logp;
         return idx;
     }
 
@@ -532,9 +537,108 @@ inline void muse_build_dflash_tree(int anchor_tok, int anchor_pos,
             }
         }
         if (dup_sib) continue;
-        const int nid = out_plan.add_child(it.parent, it.tok);
+        const int nid = out_plan.add_child(it.parent, it.tok, it.prio);
         expand(nid, it.tok, it.depth_slot + 1, it.prio);
     }
+}
+
+// Graft a high-confidence suffix/n-gram continuation branch into an existing MuseTreePlan
+// without exceeding max_nodes (zero extra verify rows/GPU time, 100% lossless ndiff=0 under
+// both greedy and coupled Gumbel-Max verification). Only fills free capacity or replaces
+// strictly lower-probability leaf nodes (never disturbs high-confidence DFlash spine nodes).
+inline int muse_graft_suffix_into_tree(MuseTreePlan& plan, int max_nodes,
+                                       const int32_t* suffix_toks, int suffix_len,
+                                       float step_accept_prob, int max_graft = 6,
+                                       float margin_logp = 0.15f) {
+    if (plan.num_nodes <= 0 || !suffix_toks || suffix_len <= 0 || max_graft <= 0) return 0;
+    const int cap = std::min(max_nodes, MuseTreePlan::kMaxNodes);
+    if (cap <= 1) return 0;
+
+    // 1. Follow any prefix of suffix_toks already present in plan (zero slots spent).
+    int cur = 0;
+    int j = 0;
+    while (j < suffix_len) {
+        int found = -1;
+        for (int c = cur + 1; c < plan.num_nodes; ++c) {
+            if (plan.parents[static_cast<size_t>(c)] == cur &&
+                plan.tokens[static_cast<size_t>(c)] == suffix_toks[j]) {
+                found = c;
+                break;
+            }
+        }
+        if (found < 0) break;
+        cur = found;
+        ++j;
+    }
+    if (j >= suffix_len) return 0;
+
+    const float step_lp = std::log(std::clamp(step_accept_prob, 0.05f, 0.99f));
+    float branch_lp = plan.node_logp[static_cast<size_t>(cur)];
+    int grafted = 0;
+
+    while (j < suffix_len && grafted < max_graft) {
+        const int32_t tok = suffix_toks[j];
+        if (tok < 0 || plan.depths[static_cast<size_t>(cur)] + 1 >= cap) break;
+        branch_lp += step_lp;
+
+        // Guard against duplicate sibling under cur.
+        bool dup = false;
+        for (int c = cur + 1; c < plan.num_nodes; ++c) {
+            if (plan.parents[static_cast<size_t>(c)] == cur &&
+                plan.tokens[static_cast<size_t>(c)] == tok) {
+                cur = c;
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            ++j;
+            continue;
+        }
+
+        if (plan.num_nodes >= cap) {
+            // Find the lowest-logp leaf (no children) that is not `cur`.
+            std::array<bool, MuseTreePlan::kMaxNodes> has_child{};
+            for (int i = 1; i < plan.num_nodes; ++i) {
+                const int p = plan.parents[static_cast<size_t>(i)];
+                if (p >= 0 && p < plan.num_nodes) has_child[static_cast<size_t>(p)] = true;
+            }
+            int victim = -1;
+            float worst_lp = std::numeric_limits<float>::infinity();
+            for (int i = 1; i < plan.num_nodes; ++i) {
+                if (has_child[static_cast<size_t>(i)] || i == cur) continue;
+                const float lp = plan.node_logp[static_cast<size_t>(i)];
+                if (lp < worst_lp) {
+                    worst_lp = lp;
+                    victim = i;
+                }
+            }
+            if (victim < 0 || worst_lp > -3.0f || branch_lp <= worst_lp + margin_logp) break;
+
+            // Remove leaf `victim` while preserving strict topological order (parents[i] < i).
+            for (int i = victim; i + 1 < plan.num_nodes; ++i) {
+                plan.tokens[static_cast<size_t>(i)] = plan.tokens[static_cast<size_t>(i + 1)];
+                int p = plan.parents[static_cast<size_t>(i + 1)];
+                if (p > victim) --p;
+                plan.parents[static_cast<size_t>(i)] = p;
+                plan.depths[static_cast<size_t>(i)] = plan.depths[static_cast<size_t>(i + 1)];
+                plan.node_logp[static_cast<size_t>(i)] = plan.node_logp[static_cast<size_t>(i + 1)];
+            }
+            --plan.num_nodes;
+            if (cur > victim) --cur;
+            plan.anc_mask[0] = 1u;
+            for (int i = 1; i < plan.num_nodes; ++i) {
+                const int p = plan.parents[static_cast<size_t>(i)];
+                plan.anc_mask[static_cast<size_t>(i)] =
+                    plan.anc_mask[static_cast<size_t>(p)] | (1u << static_cast<unsigned>(i));
+            }
+        }
+
+        cur = plan.add_child(cur, tok, branch_lp);
+        ++grafted;
+        ++j;
+    }
+    return grafted;
 }
 
 struct MuseTreeVerifyResult {
@@ -583,6 +687,65 @@ inline MuseTreeVerifyResult muse_verify_tree_walk(const MuseTreePlan& plan, int 
         }
     }
     return res;
+}
+
+// Convert MuseTreePlan <-> xe2::core::XeTreePlan for universal SAM branch donation & TreeVerifyDriver.
+inline void muse_plan_to_xe_tree(const MuseTreePlan& src, xe2::core::XeTreePlan& dst) noexcept {
+    dst.clear();
+    if (src.num_nodes <= 0) return;
+    dst.num_nodes = std::min(src.num_nodes, xe2::core::kMaxTreeNodes);
+    for (int i = 0; i < dst.num_nodes; ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        dst.tokens[ui] = src.tokens[ui];
+        dst.parent_idx[ui] = src.parents[ui];
+        dst.depth[ui] = src.depths[ui];
+        dst.tree_mask[ui] = src.anc_mask[ui];
+        dst.score[ui] = (i == 0) ? 1.0f : 0.5f;
+        dst.source[ui] = (i == 0) ? xe2::core::XeTreeNodeSource::Root : xe2::core::XeTreeNodeSource::Primary;
+    }
+}
+
+inline void xe_tree_to_muse_plan(const xe2::core::XeTreePlan& src, MuseTreePlan& dst) noexcept {
+    dst.clear();
+    if (src.num_nodes <= 0) return;
+    dst.num_nodes = std::min(src.num_nodes, MuseTreePlan::kMaxNodes);
+    for (int i = 0; i < dst.num_nodes; ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        dst.tokens[ui] = src.tokens[ui];
+        dst.parents[ui] = src.parent_idx[ui];
+        dst.depths[ui] = src.depth[ui];
+        dst.anc_mask[ui] = src.tree_mask[ui];
+    }
+}
+
+// Merge high-confidence SAM suffix-automaton donor branches into unused slots of `plan` (0 B VRAM, < 20 us).
+inline int muse_donate_sam_branches(xe2::core::SAMTreeDrafter& sam, MuseTreePlan& plan,
+                                    int max_nodes, int min_match_len = 3, int max_donate_nodes = 6) noexcept {
+    if (plan.num_nodes <= 0 || plan.num_nodes >= max_nodes) return 0;
+    xe2::core::XeTreePlan xp;
+    muse_plan_to_xe_tree(plan, xp);
+    const int added = sam.donate_branches_into(xp, std::min(max_nodes, MuseTreePlan::kMaxNodes),
+                                               xp.tokens[0], min_match_len, max_donate_nodes);
+    if (added > 0) {
+        xe_tree_to_muse_plan(xp, plan);
+    }
+    return added;
+}
+
+// Universal TreeVerifyDriver bridge for MuseTreePlan: supports greedy (T=0) and Coupled Gumbel-Max (T>0)
+// with immediate EOS break, max_tokens clamp, and alias-safe KvRemapPlan.
+template <class SampleNodeFn, class IsEosFn, class OnAcceptFn>
+inline xe2::core::TreeVerifyResult muse_verify_tree_with_driver(
+    const MuseTreePlan& plan, int anchor_pos, SampleNodeFn&& sample_node,
+    int emitted_so_far, int max_tokens, bool stop_on_eos,
+    IsEosFn&& is_eos, OnAcceptFn&& on_accept) {
+    xe2::core::XeTreePlan xp;
+    muse_plan_to_xe_tree(plan, xp);
+    return xe2::core::TreeVerifyDriver::verify_walk(
+        xp, static_cast<int32_t>(anchor_pos),
+        std::forward<SampleNodeFn>(sample_node),
+        static_cast<int32_t>(emitted_so_far), static_cast<int32_t>(max_tokens),
+        stop_on_eos, std::forward<IsEosFn>(is_eos), std::forward<OnAcceptFn>(on_accept));
 }
 
 } // namespace xe2

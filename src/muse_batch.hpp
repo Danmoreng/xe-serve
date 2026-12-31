@@ -5,6 +5,7 @@
 // One GPU worker owns the model. HTTP threads own their callbacks and drain bounded queues.
 #include "muse_batch_single_turbo.hpp"
 #include "muse_batch_state.hpp"
+#include "muse_verify_cost.hpp" // MuseVerifyCost: runtime-sized cost model (XE_MUSE_JOINT_ADMIT)
 
 namespace xe2::muse_batch {
 // The caller owns the server lifetime. All HTTP workers finish before serve returns.
@@ -33,11 +34,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
     condition_variable wake;
     deque<shared_ptr<Job>> pending;
     bool done = false;
+    AdaptiveKState adaptive_k_state(n_slots, K);
     thread gpu([&] {
         vector<shared_ptr<Job>> slots(n_slots);
         vector<SlotMeta> meta((size_t)n_slots);
         deque<shared_ptr<Job>> parked;
         uint64_t slot_tick = 0;
+        vector<uint64_t> lineage_used((size_t)n_slots); // when each slot's cached conversation last finished a turn
         bool prefer_parked = true;
         RamSlotManager<Device, Events> ram_mgr{
             model, ram_cfg, events, slots, meta, parked, pending,
@@ -53,11 +56,17 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     j->committed_tokens.size() == (size_t)model.slot_pos(i)) {
                     slot_pc[(size_t)i].set_live(move(j->committed_tokens), K > 0);
                 } else {
-                    slot_pc[(size_t)i].invalidate_all();
+                    slot_pc[(size_t)i].invalidate_live();
                 }
+                lineage_used[(size_t)i] = ++slot_tick;
             }
             if (j->stats.completion_tokens > 0)
                 j->stats.decode_ms = since(j->decode);
+            if (err == nullptr && !j->cancelled && j->prefill_done &&
+                ram_cfg.ngram_pool && ram_cfg.ngram_pool->enabled() && j->spec_policy_on) {
+                const auto& hist = j->spec_policy.history_tokens();
+                if (hist.size() >= 5) ram_cfg.ngram_pool->ingest_document(hist.data(), hist.size());
+            }
             slots[i].reset();
             j->finish(err);
         };
@@ -173,7 +182,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         const auto& next_req = pending.front()->req;
                         int best = -1;
                         int best_hit = -1;
-                        int best_held = INT_MAX;
+                        uint64_t best_age = 0;
                         const bool has_vis = !next_req.images.empty();
                         const vector<int>* next_key = !has_vis ? &next_req.prompt_ids
                             : (next_req.muse_vision &&
@@ -187,11 +196,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 break;
                             }
                             const int hit = next_key ? slot_pc[(size_t)l].reusable_len(*next_key, K > 0) : 0;
+                            // Without a hit, give up a conversation that is cheap to read again, then the oldest one.
                             const int held = slot_pc[(size_t)l].held_tokens();
-                            if (best < 0 || hit > best_hit || (hit == best_hit && held < best_held)) {
+                            const uint64_t age = held < kCheapLineage ? uint64_t(held) : kCheapLineage + lineage_used[(size_t)l];
+                            if (best < 0 || hit > best_hit || (hit == best_hit && age < best_age)) {
                                 best = l;
                                 best_hit = hit;
-                                best_held = held;
+                                best_age = age;
                             }
                         }
                         if (best < 0) break;
@@ -256,7 +267,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 vector<int> input;
                 vector<MuseGlimmerTopKRow> rows;
                 vector<int> decoding;
-                int pre = -1, short_job = -1;
+                int pre = -1, short_job = -1, small_job = -1;
+                int pre_left = 0, small_left = INT_MAX;
                 bool long_decoder = false;
                 int short_remaining = cfg.max_seq;
                 int64_t backlog = 0;
@@ -275,8 +287,15 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         const int size = int(j.req.prompt_ids.size());
                         const int reused = j.pc_checked ? 0 : max(j.admission_reuse, j.stats.cached_tokens);
                         backlog += size - max(j.pos, reused);
-                        if (pre < 0)
+                        const int left = size - max(j.pos, reused);
+                        if (pre < 0) {
                             pre = i;
+                            pre_left = left;
+                        }
+                        if (left < small_left && !j.encoding()) {
+                            small_job = i;
+                            small_left = left;
+                        }
                         const bool needs_vis_encode =
                             j.encoding() && (!j.req.muse_vision || j.req.muse_vision->needs_encode_after(reused));
                         if (short_job < 0 && size - reused <= model.chunk_limit() &&
@@ -300,7 +319,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 const bool deferred = window.defer(pre >= 0 && pre != short_job,
                                                    long_decoder || protect, events.window_now());
                 const bool bypass = short_job >= 0 && short_job != pre && (deferred || !gave_priority);
+                // Alternate chunks with a prompt that has at most a quarter of the work left, so that a request of a few
+                // chunks does not wait for a very long prompt.
+                const bool overtake = !bypass && !deferred && !gave_priority && small_job >= 0 && small_job != pre &&
+                                      int64_t(small_left) * 4 <= pre_left;
                 if (bypass) pre = short_job;
+                else if (overtake) pre = small_job;
                 else if (deferred) pre = -1;
                 if (pre >= 0) {
                     auto &j = *slots[pre];
@@ -322,10 +346,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                     j.stats.prefix_result = PrefixCacheResult::Miss;
                                 }
                                 report_cache_read_tokens(r, j.pos);
+                                j.publish_progress(j.pos, 0);
                             }
                         }
                     }
                     int n = 0;
+                    const auto chunk_start = events.window_now();
                     const int prev_pos = j.pos;
                     const bool has_vis = !r.images.empty();
                     const vector<int>* cache_key = !has_vis ? &r.prompt_ids
@@ -386,6 +412,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             j.stats.cached_tokens = j.pos;
                             report_cache_read_tokens(r, j.pos);
                         }
+                        j.publish_progress(j.pos, 0);
                         j.save_checkpoints = j.pc_active && slot_pc[(size_t)pre].max_bytes() > 0;
                         j.segment_start = j.pos;
                     }
@@ -424,7 +451,14 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 continue;
                             }
                         }
-                        r.muse_vision->advance();
+                        try {
+                            r.muse_vision->advance();
+                        } catch (const VramBudgetError& e) {
+                            // The encoder allocates all its buffers before its first GPU command, so a
+                            // refused one leaves every slot intact: only this request fails.
+                            complete(pre, e.what());
+                            continue;
+                        }
                         if (r.muse_vision->deferred.empty()) r.muse_vision->attach_cached();
                     } else {
                         bool did_multi_prefill = false;
@@ -474,13 +508,17 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         cn = min(cn, c_seg_end - cj.pos);
                                     }
                                     if (cn <= 0) continue;
-                                    if (model.config().quant_format == MuseQuantFormat::EXL3_MUL1) {
+                                    const auto quant = model.config().quant_format;
+                                    if (quant == MuseQuantFormat::EXL3_MUL1 || quant == MuseQuantFormat::FRACTIONAL_Q4) {
                                         // Keep this slot's own chunk boundary. Taking only the free rows
-                                        // can change the projection path of both this chunk and its tail.
+                                        // can change the projection path of both this chunk and its tail,
+                                        // and moves every later chunk of a long prompt.
                                         int solo = prefill_rows(limit, ram_cache_on ? cj.pos : cj.pos - cj.segment_start,
                                                                 c_seg_end - cj.pos, !decoding.empty());
                                         if (ram_cache_on && c_next_bp > 0) solo = min(solo, c_next_bp - cj.pos);
-                                        if (cn != solo || !muse_exl3_prefill_compatible(n, cn, packed_rows + cn, model.tp2()))
+                                        if (cn != solo) continue;
+                                        if (quant == MuseQuantFormat::EXL3_MUL1 &&
+                                            !muse_exl3_prefill_compatible(n, cn, packed_rows + cn, model.tp2()))
                                             continue;
                                     }
                                     if (!cj.started) {
@@ -488,6 +526,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         if (cr.on_start) cr.on_start();
                                         cj.start = Clock::now();
                                         cj.stats.prompt_tokens = cr.prompt_ids.size();
+                                        cj.publish_progress(cj.pos, 0);
                                     }
                                     const int c_up_bp = (cj.bp.system_pos > cj.pos) ? cj.bp.system_pos
                                                       : (cj.bp.history_think_pos > cj.pos) ? cj.bp.history_think_pos
@@ -516,6 +555,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         }
                                         pj.pos += pk.n;
                                         pj.stats.prefill_tokens += pk.n;
+                                        pj.publish_progress(pj.pos, (int64_t)std::llround(since(pj.start)));
                                         total_packed_n += pk.n;
                                         if (!ram_cache_on && pj.pos == pk.segment_end) pj.segment_start = pj.pos;
                                         if (pk.next_bp > 0 && ram_cache_on && pj.pos == pk.next_bp) capture_to_cache(pk.slot, pj, pj.pos);
@@ -531,9 +571,10 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         const int pk_idx = fin_indices[fi];
                                         const int s_idx = packed[(size_t)pk_idx].slot;
                                         auto& pj = *slots[s_idx];
-                                        const auto& row = fin_rows.at(fi);
                                         shared_ptr<Job> done_job;
-                                        send(s_idx, pj.sampler.sample_from_topk(row.val, row.idx, row.count, pj.req.sampling), &done_job);
+                                        const int first_tok = TargetRows<Device>{model, fin_rows}.sample(pj, (int)fi);
+                                        if (pj.spec_policy_on) pj.spec_policy.observe(first_tok);
+                                        send(s_idx, first_tok, &done_job);
                                         if (ram_cache_on && done_job) {
                                             meta[(size_t)s_idx].tokens = done_job->committed_tokens;
                                             meta[(size_t)s_idx].image_tags = muse_slice_image_tags(done_job->image_tags, done_job->pos);
@@ -543,7 +584,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                         }
                                     }
                                     const bool pressure = DecodeWindow::under_pressure(backlog - total_packed_n, remaining);
-                                    window.after_chunk(pre != short_job, any_last, pressure, now);
+                                    window.after_chunk(pre != short_job, any_last, pressure, now, now - chunk_start);
                                     gave_priority = false;
                                     cursor = (packed.back().slot + 1) % n_slots;
                                     did_multi_prefill = true;
@@ -566,6 +607,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.pos += n;
                         if (r.muse_vision) r.muse_vision->retire_through(j.pos);
                         j.stats.prefill_tokens += n;
+                        j.publish_progress(j.pos, (int64_t)std::llround(since(j.start)));
                         if (track_ram_tokens) {
                             j.committed_tokens.insert(j.committed_tokens.end(), ids.begin(), ids.end());
                         }
@@ -595,12 +637,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             }
                         }
                     }
-                    gave_priority = bypass;
+                    gave_priority = bypass || overtake;
                     if (last && r.max_tokens > 1)
                         remaining = min(remaining, r.max_tokens - 1);
                     const bool pressure = DecodeWindow::under_pressure(backlog - n, remaining);
                     const auto now = events.window_now();
-                    window.after_chunk(pre != short_job, last, pressure, now);
+                    window.after_chunk(pre != short_job, last, pressure, now, now - chunk_start);
                     if (!gave_priority)
                         cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % n_slots : pre;
                     if (last) {
@@ -618,9 +660,10 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             capture_to_cache(pre, j, j.pos);
                         }
                         if (r.muse_vision) r.muse_vision->release();
-                        const auto &row = rows.at(0);
                         shared_ptr<Job> done_job;
-                        send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling), &done_job);
+                        const int first_tok = TargetRows<Device>{model, rows}.sample(j, 0);
+                        if (j.spec_policy_on) j.spec_policy.observe(first_tok);
+                        send(pre, first_tok, &done_job);
                         if (ram_cache_on && done_job) {
                             meta[(size_t)pre].tokens = done_job->committed_tokens;
                             meta[(size_t)pre].image_tags = muse_slice_image_tags(done_job->image_tags, done_job->pos);
@@ -654,40 +697,34 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     continue;
                 }
                 if (try_single_active_slot_turbo(model, cfg, eos, K, adaptive, decoding, slots, meta, slot_tick,
-                                                 ram_cache_on, track_ram_tokens, rows, send, capture_to_cache)) {
+                                                 ram_cache_on, track_ram_tokens, rows, send, capture_to_cache,
+                                                 ram_cfg.ngram_pool)) {
                     continue;
                 }
 
                 vector<Model::Proposal> proposals;
-                for (int i : decoding) {
+                vector<int> joint_k = joint_admission_k(adaptive_k_state, slots, decoding, K);
+                int extra_copy_budget = max(0, 16 - (int)decoding.size());
+                for (size_t di = 0; di < decoding.size(); ++di) {
+                    const int i = decoding[di];
                     auto &j = *slots[i];
                     auto &r = j.req;
                     int k = j.depth(decoding.size(), K, adaptive);
-                    j.drafts.clear();
-                    j.ids.clear();
-                    j.probs.clear();
-                    j.spec_copy_active = false;
-                    if (k > 0 && j.spec_policy_on) {
-                        j.spec_policy.propose_copy(k, j.drafts);
-                        if (!j.drafts.empty()) {
-                            j.spec_copy_active = true;
-                            k = (int)j.drafts.size();
-                            if (r.sampling.temperature > 0) {
-                                j.ids.reserve((size_t)k);
-                                j.probs.reserve((size_t)k);
-                                for (int d = 0; d < k; ++d) {
-                                    j.ids.push_back({j.drafts[(size_t)d]});
-                                    j.probs.push_back({1.0f});
-                                }
-                            }
-                        }
-                    }
+                    const int rem_cap = max(0, r.max_tokens - j.stats.completion_tokens - 1);
+                    const int rem_toks = min(rem_cap, cfg.max_seq - j.pos - 2);
+                    int copy_k = !joint_k.empty() ? min(k, joint_k[di]) : k;
+                    int zero_budget = 0;
+                    try_propose_spec_copy(j, copy_k, rem_toks, joint_k.empty() ? extra_copy_budget : zero_budget);
+                    k = j.spec_copy_active
+                        ? copy_k
+                        : adaptive_k_state.choose_depth(k, rem_cap, j.backoff.blocked(), j.conf, K, joint_k, di);
                     spans.push_back({i, j.pos, k + 1});
                     if (k && !j.spec_copy_active) {
                         bool sample = r.sampling.temperature > 0;
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
-                                             sample ? &j.ids : nullptr, sample ? &j.probs : nullptr});
+                                             sample ? &j.ids : nullptr, sample ? &j.probs : nullptr,
+                                             adaptive_k_state.adaptive_k ? &j.conf : nullptr});
                     } else if (!j.spec_copy_active && j.backoff.blocked())
                         j.backoff.tick();
                 }
@@ -706,40 +743,29 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                     }
                     model.layout(spans);
-                    model.forward_topk(input, 0, nullptr, true, rows);
+                    adaptive_k_state.time_verify([&] { model.forward_topk(input, 0, nullptr, true, rows); }, input.size());
                     vector<int> counts;
                     vector<pair<int, shared_ptr<Job>>> clean_finished;
                     int off = 0;
+                    TargetRows<Device> target{model, rows};
                     for (auto span : spans) {
                         const int i = span.slot;
                         auto &j = *slots[i];
                         const auto &r = j.req;
-                        const auto &sp = r.sampling;
                         const int anchor_tok = j.next;
                         int k = span.rows - 1, accepted = 0, bonus = -1;
                         for (; accepted < k; accepted++) {
-                            const auto &row = rows.at(off + accepted);
-                            if (sp.temperature <= 0) {
-                                if (row.idx[0] != j.drafts[accepted]) {
-                                    bonus = row.idx[0];
-                                    break;
-                                }
-                            } else if (!j.sampler.verify_draft_token_dist_topk(
-                                           row.val, row.idx, row.count, j.drafts.at(accepted),
-                                           j.ids.at(accepted).data(), j.probs.at(accepted).data(),
-                                           (int)j.ids.at(accepted).size(), sp, bonus))
-                                break;
+                            if (!target.verify(j, off + accepted, accepted, bonus)) break;
                         }
-                        if (accepted == k) {
-                            const auto &row = rows.at(off + k);
-                            bonus = j.sampler.sample_from_topk(row.val, row.idx, row.count, sp);
-                        }
+                        if (accepted == k) bonus = target.sample(j, off + k);
                         if (j.spec_copy_active) {
                             j.spec_policy.on_copy_round(k, accepted);
                             j.spec_copy_active = false;
                         } else {
                             j.observe(k, accepted);
+                            if (j.spec_policy_on && k > 0) j.spec_policy.on_tree_draft_round(k, accepted);
                         }
+                        adaptive_k_state.on_verified(i, k, accepted, input.size(), j.conf);
                         int count = clamp_spec_accepted_tokens(j.drafts.data(), accepted, bonus,
                                                                j.stats.completion_tokens, r.max_tokens,
                                                                r.stop_on_eos, eos);
@@ -747,8 +773,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             throw runtime_error("invalid commit");
                         counts.push_back(count);
                         if (j.spec_policy_on) {
-                            j.spec_policy.observe(anchor_tok);
-                            for (int t = 1; t < count; ++t) j.spec_policy.observe(j.drafts[(size_t)(t - 1)]);
+                            for (int t = 0; t < count; ++t) {
+                                j.spec_policy.observe(t < accepted ? j.drafts[(size_t)t] : bonus);
+                            }
                         }
                         if constexpr (requires { model.dflash_observe_tokens((const int32_t*)nullptr, 0); }) {
                             const int32_t a32 = (int32_t)anchor_tok;
@@ -799,6 +826,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         start += spans[n].rows;
                     }
                 }
+                    ++adaptive_k_state.telemetry_step;
             } catch (...) {
                 // A failed shared GPU operation invalidates the device state. Fail closed.
                 lock_guard lock(mu);
@@ -825,12 +853,15 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         const auto &s = r.sampling;
         if (s.repetition_guard || s.max_generation_seconds > 0)
             throw invalid_argument("Muse batching does not support repetition_guard or max_generation_seconds");
-        if (r.structured || s.has_penalties() || s.reports_logprobs() || s.suppressed_token_id >= 0 ||
+        if (r.structured || !penalties_supported(s) || s.reports_logprobs() || s.suppressed_token_id >= 0 ||
             (s.temperature > 0 && (s.top_k <= 0 || s.top_k > 64)) || r.prompt_ids.empty() ||
             r.thinking_budget.enabled() || (r.images.empty() != (r.muse_vision == nullptr)) || r.max_tokens < 1 ||
             r.prompt_ids.size() + r.max_tokens > size_t(cfg.max_seq))
             throw runtime_error("Muse batching: greedy or top_k 1..64 required");
         auto j = make_shared<Job>(r, K);
+        if (ram_cfg.ngram_pool && ram_cfg.ngram_pool->enabled()) {
+            j->spec_policy.set_ram_pool(ram_cfg.ngram_pool);
+        }
         auto queue_event = [&](bool cancel) {
             lock_guard lock(mu);
             if (cancel) {

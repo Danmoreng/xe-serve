@@ -23,6 +23,7 @@ struct HttpRequest {
     std::unordered_map<std::string, std::string> headers;
     std::string body;
     bool has_query = false;
+    std::string realtime_query{};
 };
 
 inline std::string to_lower_ascii(std::string s) {
@@ -46,7 +47,7 @@ inline bool add_request_header(std::unordered_map<std::string, std::string>& hea
         headers.emplace(std::move(key), std::move(value));
     } else if (key == "transfer-encoding" || key == "x-xe-residency-key" || (key == "content-length" && pos->second != value)) {
         return false;
-    } else if (key == "connection") {
+    } else if (key == "connection" || key == "sec-websocket-protocol") {
         pos->second += "," + value;
     } else {
         pos->second = std::move(value);

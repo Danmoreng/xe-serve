@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
+// @parity-family: qwen3_hybrid_decode_verify
 
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
@@ -1636,17 +1637,19 @@ inline void q3fa_dense_d256_m64_g2(
             #define Q3FA_QK_REG(ACC, N) (ACC) = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), (ACC));
             Q3FA_QK_REG(sc, 0) Q3FA_QK_REG(sc, 1) Q3FA_QK_REG(sc, 2) Q3FA_QK_REG(sc, 3)
             Q3FA_QK_REG(sc, 4) Q3FA_QK_REG(sc, 5) Q3FA_QK_REG(sc, 6) Q3FA_QK_REG(sc, 7)
-            float8 sc_hi = (float8)(0.0f);
             if (is_i8) {
-                Q3FA_QK_REG(sc_hi, 8)
-                __attribute__((opencl_unroll_hint(1)))
-                for (int _qs = 0; _qs < 7; ++_qs) {
-                    sc_hi = intel_sub_group_bf16_bf16_matrix_mad_k16(
-                        as_short8(intel_sub_group_block_read4(qs_sg + _qs * 64)),
-                        as_int8(intel_sub_group_block_read8(kb + 128 * (9 + _qs))),
-                        sc_hi);
-                }
+                // Single accumulator, fully unrolled (pre-1b23d84f form): a second
+                // live sc_hi here spills 256 B on both SKUs at 256 GRF.
+                Q3FA_QK_REG(sc, 8)
+                sc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(intel_sub_group_block_read4(qs_sg + 0 * 64)), as_int8(intel_sub_group_block_read8(kb + 128 * 9)), sc);
+                sc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(intel_sub_group_block_read4(qs_sg + 1 * 64)), as_int8(intel_sub_group_block_read8(kb + 128 * 10)), sc);
+                sc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(intel_sub_group_block_read4(qs_sg + 2 * 64)), as_int8(intel_sub_group_block_read8(kb + 128 * 11)), sc);
+                sc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(intel_sub_group_block_read4(qs_sg + 3 * 64)), as_int8(intel_sub_group_block_read8(kb + 128 * 12)), sc);
+                sc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(intel_sub_group_block_read4(qs_sg + 4 * 64)), as_int8(intel_sub_group_block_read8(kb + 128 * 13)), sc);
+                sc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(intel_sub_group_block_read4(qs_sg + 5 * 64)), as_int8(intel_sub_group_block_read8(kb + 128 * 14)), sc);
+                sc = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(intel_sub_group_block_read4(qs_sg + 6 * 64)), as_int8(intel_sub_group_block_read8(kb + 128 * 15)), sc);
             } else {
+                float8 sc_hi = (float8)(0.0f);
                 __attribute__((opencl_unroll_hint(1)))
                 for (int _qs = 0; _qs < 8; ++_qs) {
                     sc_hi = intel_sub_group_bf16_bf16_matrix_mad_k16(
@@ -1654,8 +1657,8 @@ inline void q3fa_dense_d256_m64_g2(
                         as_int8(intel_sub_group_block_read8(kb + 128 * (8 + _qs))),
                         sc_hi);
                 }
+                sc += sc_hi;
             }
-            sc += sc_hi;
             #undef Q3FA_QK_REG
         }
         barrier(CLK_LOCAL_MEM_FENCE);

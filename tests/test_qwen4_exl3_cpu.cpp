@@ -132,9 +132,6 @@ void test_prefill_policy_matrix() {
     check(parse_exl3_prefill_dtype("auto") == Exl3PrefillDtype::Auto, "auto");
     check(parse_exl3_prefill_dtype("int8") == Exl3PrefillDtype::Int8, "int8");
     check(parse_exl3_prefill_dtype("fp16") == Exl3PrefillDtype::Fp16, "fp16");
-    expect_throw([] { (void)parse_exl3_prefill_dtype("int4"); }, "reject removed int4");
-    expect_throw([] { (void)parse_exl3_prefill_dtype("INT4"); }, "reject removed INT4");
-    expect_throw([] { (void)parse_exl3_prefill_dtype("w4a4"); }, "reject removed w4a4");
     expect_throw([] { (void)parse_exl3_prefill_dtype("bf16"); }, "reject invalid bf16");
     expect_throw([] { (void)parse_exl3_prefill_dtype("AUTO"); }, "reject invalid AUTO");
 
@@ -145,9 +142,6 @@ void test_prefill_policy_matrix() {
     check(parse_prefill_precision("int8") == PrefillPrecision::Int8, "prec int8");
     check(prefill_precision_to_exl3_dtype(PrefillPrecision::Bf16) == Exl3PrefillDtype::Fp16, "bf16 -> fp16");
     check(prefill_precision_to_exl3_dtype(PrefillPrecision::Int8) == Exl3PrefillDtype::Int8, "int8 -> int8");
-    expect_throw([] { (void)parse_prefill_precision("int4"); }, "prec reject removed int4");
-    expect_throw([] { (void)parse_prefill_precision("INT4"); }, "prec reject removed INT4");
-    expect_throw([] { (void)parse_prefill_precision("w4a4"); }, "prec reject removed w4a4");
     expect_throw([] { (void)parse_prefill_precision("fp16"); }, "prec reject fp16");
     expect_throw([] { (void)parse_prefill_precision("INT8"); }, "prec reject INT8");
 

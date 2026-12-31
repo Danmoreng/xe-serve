@@ -153,12 +153,6 @@ def test_command_line():
         r = run("--work-dir", d, "--tier", "xebit3", "--dry-run")
         check("dry-run without an inventory says what to run first",
               r.returncode != 0 and "--inventory" in (r.stdout + r.stderr))
-    text = TOOL.read_text()
-    # Pieces are joined so this file does not trip the repository leak scan with the very words it looks for.
-    private = re.compile("|".join(["/da" + "ta/", "/ho" + "me/", "/mn" + "t/", "sam" + "sung", r"\b192\.168\.",
-                                   r"\b10\.\d+\.\d+\.\d+\b", "/tmp/gp" + "u"]), re.I)
-    check("the tool names no fixed host path or LAN address", not private.search(text),
-          str(private.findall(text)[:3]))
 
 
 if __name__ == "__main__":

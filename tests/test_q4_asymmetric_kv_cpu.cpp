@@ -135,7 +135,7 @@ static void test_geometry_and_budget() {
     CHECK(throws([&] { q4_kv_geometry(qwen4_35b_is_linear(), 2, 128, 256, 4, false); }));  // head_dim / idx swapped
     CHECK(throws([&] { q4_kv_geometry(qwen4_35b_is_linear(), 2, 256, 128, 0, false); }));
 
-    // Only the K=int8 / V=manifold_4b mixed pair has kernels.
+    // Supported mixed pairs: K=int8 / V=manifold_4b (k8v4) and K=manifold_4b / V=manifold_s4d2b (manifold_4b_s4d2b).
     const Q4KvQuant all_q[] = {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b,
                                Q4KvQuant::ManifoldS4d2b, Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b};
     int supported_mixed = 0;
@@ -143,12 +143,13 @@ static void test_geometry_and_budget() {
         for (Q4KvQuant vq : all_q) {
             const Q4KvLayout l{kq, vq};
             if (l.asymmetric() && q4_kv_layout_supported(l)) ++supported_mixed;
-            CHECK(q4_kv_layout_supported(l) == (kq == vq || l == kQ4KvLayoutKInt8VM4b));
+            CHECK(q4_kv_layout_supported(l) == (kq == vq || l == kQ4KvLayoutKInt8VM4b || l == kQ4KvLayoutKM4bVS4d2b));
             CHECK(throws([&] { q4_kv_slot_bytes(g, l, 4096); }) == !q4_kv_layout_supported(l));
         }
     }
-    CHECK(supported_mixed == 1);
+    CHECK(supported_mixed == 2);
     CHECK(q4_kv_layout_name(kQ4KvLayoutKInt8VM4b) == "k_int8_v_manifold_4b");
+    CHECK(q4_kv_layout_name(kQ4KvLayoutKM4bVS4d2b) == "k_manifold_4b_v_manifold_s4d2b");
     CHECK(q4_kv_layout_name(Q4KvLayout::symmetric(Q4KvQuant::Int8)) == "int8");
 
     // Gate KV-1 regression: symmetric layouts give the pre-split formula's bytes, to the byte.
@@ -753,12 +754,17 @@ static void test_quest_admissible() {
 }
 
 static void test_engine_wiring_contract() {
-    // --kv-quant parsing: k8v4 (alias asym) is the one mixed layout, every symmetric name round-trips.
+    // --kv-quant parsing: k8v4 (alias asym) and manifold_4b_s4d2b are supported mixed layouts; every symmetric name round-trips.
     CHECK(q4_kv_layout_from_cli("k8v4") == kQ4KvLayoutKInt8VM4b);
     CHECK(q4_kv_layout_from_cli("asym") == kQ4KvLayoutKInt8VM4b);
     CHECK(q4_kv_layout_name(q4_kv_layout_from_cli("k8v4")) == "k_int8_v_manifold_4b");
-    for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b, Q4KvQuant::Manifold3b,
-                        Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b}) {
+    CHECK(q4_kv_layout_from_cli("manifold_4b_s4d2b") == kQ4KvLayoutKM4bVS4d2b);
+    CHECK(q4_kv_layout_from_cli("k_manifold_4b_v_manifold_s4d2b") == kQ4KvLayoutKM4bVS4d2b);
+    CHECK(q4_kv_layout_is_manifold(kQ4KvLayoutKM4bVS4d2b));
+    CHECK(!q4_kv_layout_is_manifold(kQ4KvLayoutKInt8VM4b));
+    CHECK(std::string(q4_kv_manifold_layout_suffix(kQ4KvLayoutKM4bVS4d2b)) == "4_s4d2");
+    for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b,
+                        Q4KvQuant::ManifoldS4d2b, Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b}) {
         const Q4KvLayout l = q4_kv_layout_from_cli(q4_kv_quant_name(q));
         CHECK(l == Q4KvLayout::symmetric(q));
         CHECK(!l.asymmetric());
@@ -767,9 +773,12 @@ static void test_engine_wiring_contract() {
         CHECK(throws([&] { q4_kv_layout_from_cli(bad); }));
     }
 
-    // Serving options: a symmetric layout is never restricted here; k8v4 supports TP/PP sharding but refuses each unwired option on its own.
+    // Serving options: symmetric layouts are never restricted here; manifold_4b_s4d2b has full ManifoldKV kernel
+    // coverage (mRoPE + multi-slot) and only requires Qwen4 MoE; k8v4 refuses multi-slot and vision.
     const Q4KvServeOptions ok{};
     CHECK(!throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKInt8VM4b, ok); }));
+    CHECK(!throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKM4bVS4d2b, {true, 2, 2, 8, true}); }));
+    CHECK(throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKM4bVS4d2b, {false, 1, 1, 1, false}); }));
     for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold4b}) {
         CHECK(!throws([&] { q4_kv_layout_check_serve(Q4KvLayout::symmetric(q), {false, 2, 2, 8, true}); }));
     }
@@ -1253,21 +1262,41 @@ static void test_xmx_prefill_ki8_vmf4_oracle() {
     }
 }
 
+static void test_auto_int8_kv_policy() {
+    const Q4KvLayout bf16 = Q4KvLayout::symmetric(Q4KvQuant::Bf16);
+    const Q4KvLayout int4 = Q4KvLayout::symmetric(Q4KvQuant::Int4);
+    // Resident UMA iGPU defaults to INT8 KV across contexts unless --kv-quant is explicit.
+    CHECK(q4_should_auto_int8_kv(false, bf16, false, true, 16384, true));
+    CHECK(q4_should_auto_int8_kv(false, bf16, false, true, 131072, true));
+    CHECK(q4_should_auto_int8_kv(false, bf16, true, true, 16384, true));
+    CHECK(!q4_should_auto_int8_kv(true, bf16, false, true, 131072, true));
+    CHECK(!q4_should_auto_int8_kv(false, int4, false, true, 131072, true));
+    CHECK(!q4_should_auto_int8_kv(false, kQ4KvLayoutKInt8VM4b, false, true, 131072, true));
+    CHECK(!q4_should_auto_int8_kv(false, bf16, false, true, 131072, false));
+    // Discrete GPU defaults are unchanged: BF16 when resident, INT8 only for MoE offload >= 32K.
+    CHECK(!q4_should_auto_int8_kv(false, bf16, false, false, 131072, true));
+    CHECK(!q4_should_auto_int8_kv(false, bf16, true, false, 16384, true));
+    CHECK(q4_should_auto_int8_kv(false, bf16, true, false, 32768, true));
+    CHECK(!q4_should_auto_int8_kv(true, bf16, true, false, 32768, true));
+}
+
 int main() {
-    std::printf("[1/7] geometry, slot bytes, 1M budget\n");
+    std::printf("[1/8] geometry, slot bytes, 1M budget\n");
     test_geometry_and_budget();
-    std::printf("[2/7] snapshot v2\n");
+    std::printf("[2/8] snapshot v2\n");
     test_snapshot_v2();
-    std::printf("[3/7] K=int8 / V=manifold_4b oracle\n");
+    std::printf("[3/8] K=int8 / V=manifold_4b oracle\n");
     test_asymmetric_oracle();
-    std::printf("[4/7] BF16 directed rounding\n");
+    std::printf("[4/8] BF16 directed rounding\n");
     test_bf16_directed_rounding();
-    std::printf("[5/7] Quest envelope admissibility\n");
+    std::printf("[5/8] Quest envelope admissibility\n");
     test_quest_admissible();
-    std::printf("[6/7] engine wiring contract: CLI, serve guards, per-side sizing, B70 max context, env switch\n");
+    std::printf("[6/8] engine wiring contract: CLI, serve guards, per-side sizing, B70 max context, env switch\n");
     test_engine_wiring_contract();
-    std::printf("[7/7] XMX prefill ki8_vmf4 oracle (dense, sinks, non-16-aligned, sparse QSA)\n");
+    std::printf("[7/8] XMX prefill ki8_vmf4 oracle (dense, sinks, non-16-aligned, sparse QSA)\n");
     test_xmx_prefill_ki8_vmf4_oracle();
+    std::printf("[8/8] Qwen4 auto INT8 KV policy (UMA iGPU and MoE offload)\n");
+    test_auto_int8_kv_policy();
     if (g_fail == 0) std::printf("ALL PASSED: %d checks passed, 0 failed\n", g_pass);
     else std::printf("FAILED: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

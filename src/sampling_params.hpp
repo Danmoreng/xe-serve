@@ -127,6 +127,19 @@ public:
     }
 };
 
+// Explicit CLI filter tracking (#575). A model card (e.g. NemoChonk generation_config absent ->
+// min_p=0.005) supplies defaults; only filters actually passed on the command line may overwrite them.
+inline constexpr uint32_t kSamplingFilterMinP = 1u << 0;
+inline constexpr uint32_t kSamplingFilterPresencePenalty = 1u << 1;
+inline constexpr uint32_t kSamplingFilterFrequencyPenalty = 1u << 2;
+inline constexpr uint32_t kSamplingFilterRepetitionPenalty = 1u << 3;
+inline constexpr uint32_t kSamplingFilterPenaltyLastN = 1u << 4;
+inline constexpr uint32_t kSamplingFilterRepetitionGuard = 1u << 5;
+inline constexpr uint32_t kSamplingFilterRepetitionGuardWindow = 1u << 6;
+inline constexpr uint32_t kSamplingFilterMaxGenerationSeconds = 1u << 7;
+inline constexpr uint32_t kSamplingFilterLogitBias = 1u << 8;
+inline constexpr uint32_t kSamplingFilterAll = (1u << 9) - 1u;
+
 struct SamplingFilterOption {
     const char* json_name;
     std::string_view flag;
@@ -135,6 +148,7 @@ struct SamplingFilterOption {
     double maximum;
     bool exclusive_min;
     const char* interval;
+    uint32_t explicit_bit;
 
     bool accepts(double value) const {
         return std::isfinite(value) && value >= minimum && value <= maximum &&
@@ -143,10 +157,13 @@ struct SamplingFilterOption {
 };
 
 inline constexpr std::array sampling_filter_options{
-    SamplingFilterOption{"min_p", "--min-p", &SamplingParams::min_p, 0, 1, false, "[0, 1]"},
-    SamplingFilterOption{"presence_penalty", "--presence-penalty", &SamplingParams::presence_penalty, -2, 2, false, "[-2, 2]"},
-    SamplingFilterOption{"frequency_penalty", "--frequency-penalty", &SamplingParams::frequency_penalty, -2, 2, false, "[-2, 2]"},
-    SamplingFilterOption{"repetition_penalty", "--repetition-penalty", &SamplingParams::repetition_penalty, 0, 10, true, "(0, 10]"},
+    SamplingFilterOption{"min_p", "--min-p", &SamplingParams::min_p, 0, 1, false, "[0, 1]", kSamplingFilterMinP},
+    SamplingFilterOption{"presence_penalty", "--presence-penalty", &SamplingParams::presence_penalty, -2, 2, false, "[-2, 2]",
+                         kSamplingFilterPresencePenalty},
+    SamplingFilterOption{"frequency_penalty", "--frequency-penalty", &SamplingParams::frequency_penalty, -2, 2, false, "[-2, 2]",
+                         kSamplingFilterFrequencyPenalty},
+    SamplingFilterOption{"repetition_penalty", "--repetition-penalty", &SamplingParams::repetition_penalty, 0, 10, true, "(0, 10]",
+                         kSamplingFilterRepetitionPenalty},
 };
 
 inline const SamplingFilterOption* sampling_filter_for_flag(std::string_view flag) {
@@ -154,13 +171,18 @@ inline const SamplingFilterOption* sampling_filter_for_flag(std::string_view fla
     return it == sampling_filter_options.end() ? nullptr : &*it;
 }
 
-inline void copy_sampling_filters(const SamplingParams& from, SamplingParams& to) {
-    for (const auto& option : sampling_filter_options) to.*option.field = from.*option.field;
-    to.penalty_last_n = from.penalty_last_n;
-    to.repetition_guard = from.repetition_guard;
-    to.repetition_guard_window = from.repetition_guard_window;
-    to.max_generation_seconds = from.max_generation_seconds;
-    to.logit_bias = from.logit_bias;
+// Copy only filters selected in `explicit_mask` (default: all). Fields absent from the mask keep `to`'s
+// existing model-card value.
+inline void copy_sampling_filters(const SamplingParams& from, SamplingParams& to,
+                                  uint32_t explicit_mask = kSamplingFilterAll) {
+    for (const auto& option : sampling_filter_options) {
+        if (explicit_mask & option.explicit_bit) to.*option.field = from.*option.field;
+    }
+    if (explicit_mask & kSamplingFilterPenaltyLastN) to.penalty_last_n = from.penalty_last_n;
+    if (explicit_mask & kSamplingFilterRepetitionGuard) to.repetition_guard = from.repetition_guard;
+    if (explicit_mask & kSamplingFilterRepetitionGuardWindow) to.repetition_guard_window = from.repetition_guard_window;
+    if (explicit_mask & kSamplingFilterMaxGenerationSeconds) to.max_generation_seconds = from.max_generation_seconds;
+    if (explicit_mask & kSamplingFilterLogitBias) to.logit_bias = from.logit_bias;
 }
 
 } // namespace xe2

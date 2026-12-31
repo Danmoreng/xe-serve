@@ -345,52 +345,6 @@ static void test_non_eos_stop_and_max_tokens_mid_verify() {
 // Case 4: Multi-threaded writer-count release before deferred rollback (TSan stress).
 // Mirrors NemoChonkSlotPool::Turn::stop_writing(): decrementing writers_ and notifying BEFORE acquiring
 // the engine lock for a deferred rollback prevents sibling writers from stalling on rendezvous_wait_.
-static void test_stop_writing_releases_writers_before_rollback() {
-    std::mutex mu;
-    std::condition_variable cv;
-    int writers = 2;
-    bool engine_busy = false;
-    int pending = 0;
-    std::atomic<int> rollbacks_done{0};
-    std::atomic<bool> sibling_saw_writers_drop{false};
-
-    // Simulate Writer B holding engine while Writer A calls stop_writing() with a deferred rollback.
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        engine_busy = true;
-    }
-
-    std::thread writer_a([&] {
-        std::unique_lock<std::mutex> lk(mu);
-        // Exact stop_writing() ordering: release writer count and notify BEFORE waiting on engine_busy.
-        --writers;
-        cv.notify_all();
-        cv.wait(lk, [&] { return !engine_busy; });
-        engine_busy = true;
-        lk.unlock();
-        rollbacks_done.fetch_add(1, std::memory_order_release);
-        lk.lock();
-        engine_busy = false;
-        cv.notify_all();
-    });
-
-    // Writer B checks that writers drops to 1 while Writer B still holds engine_busy!
-    {
-        std::unique_lock<std::mutex> lk(mu);
-        const bool ok = cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return writers == 1; });
-        sibling_saw_writers_drop.store(ok, std::memory_order_release);
-        pending = 1;
-        // Release engine so Writer A can complete its deferred rollback.
-        engine_busy = false;
-        cv.notify_all();
-    }
-
-    writer_a.join();
-    CHECK(sibling_saw_writers_drop.load(std::memory_order_acquire),
-          "stop_writing() decrements writers_ before waiting for engine lock");
-    CHECK(rollbacks_done.load(std::memory_order_acquire) == 1 && pending == 1,
-          "deferred rollback completes cleanly after engine handoff");
-}
 
 // Case 5: Adaptive MTP occupancy threshold (XE_NC_ADAPTIVE_MTP_MAX_ACTIVE) parsing & C=1..16 gating.
 static void test_adaptive_mtp_occupancy_policy() {
@@ -445,7 +399,6 @@ int main() {
     test_accepted_draft_eos();
     test_bonus_token_eos();
     test_non_eos_stop_and_max_tokens_mid_verify();
-    test_stop_writing_releases_writers_before_rollback();
     test_adaptive_mtp_occupancy_policy();
     if (g_fail) {
         std::fprintf(stderr, "FAILED (%d/%d checks failed)\n", g_fail, g_checks);

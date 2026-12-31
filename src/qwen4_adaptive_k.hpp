@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "xe_core/spec_cost_model.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -246,6 +248,24 @@ private:
     MedianEma fixed_;
 };
 
+// Non-owning view of the top-16 sampler rows for this call to choose().
+// Never read the rank of a draft to decide whether to include that draft.
+// Only a token already included in the verification prefix can supply a rank.
+struct Qwen4DraftRanks {
+    const int* ids;
+    const float* probabilities;
+    const int* tokens;
+
+    int rank(int d) const {
+        const int* row = ids + 16 * d;
+        const float* q = probabilities + 16 * d;
+        const int* picked = std::find(row, row + 16, tokens[d]);
+        if (picked == row + 16) throw std::logic_error("DFlash-2 proposal outside selector row");
+        const float chosen = q[picked - row];
+        return (int)std::count_if(q, q + 16, [chosen](float p) { return p > chosen; });
+    }
+};
+
 // XE_DFLASH_ADAPTIVE_K=1: how many of the k_cap drafts of a step the target verifies.
 //
 //   E_tok(k) = 1 + sum_{j<k} prod_{d<=j} p_hat[d]       expected tokens a step emits when it verifies k drafts
@@ -311,13 +331,22 @@ public:
     double rho() const { return rho_; }
     int rho_samples() const { return rho_n_; }
 
+    // XE_DFLASH_RATE_K prices extra rows at the recent rate of accepted + bonus
+    // tokens per ms. Keep both averages in the policy for the current request.
+    void observe_rate(int k, int accepted, const Qwen4VerifyCost& cost) {
+        constexpr double alpha = 0.08;
+        units_ = (1 - alpha) * units_ + alpha * (1 + accepted);
+        ms_ = (1 - alpha) * ms_ + alpha * (cost.fixed_ms() + ver(cost, k + 1));
+    }
+
     // conf[0..k_cap-1]: top_prob_t1 of each step's selector row (propose's conf_out). Returns k in [1, k_cap].
-    int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost) {
+    int choose(const float* conf, int k_cap, const Qwen4VerifyCost& cost,
+               const Qwen4DraftRanks* prefix = nullptr) {
         k_cap = std::clamp(k_cap, 1, kMaxK);
         const int step = steps_++;
         if (step < kWarmupSteps || cost.drafting_slots() > 1) return k_cap;
 
-        const unsigned cand = (kCandidates & upto(k_cap)) | (1u << k_cap);
+        const unsigned cand = prefix ? upto(k_cap) : ((kCandidates & upto(k_cap)) | (1u << k_cap));
         const unsigned ready = cand & cost.recorded();
         unsigned avail = ready ? ready : cand;
         for (unsigned m = cand & ~avail; m; m &= m - 1) {
@@ -333,13 +362,31 @@ public:
         } else {
             double p[kMaxK];
             for (int d = 0; d < k_cap; ++d) p[d] = blend(ema_acc_[d], ema_acc_[d]); // not reached yet: history only
-            p[0] = blend(ema_acc_[0], conf[0]);
-            int seen = 0; // p[0..seen] include this step's confidence
+            // The common fixed cost cancels from the incremental decision. A
+            // 20% margin hedges against optimistic forecasts for unseen rows.
+            const double price = ms_ > 0.0 ? 1.2 * units_ / ms_ : 0.0;
+            const auto value = [&](int n) {
+                if (!prefix) return score(p, n, cost);
+                return expected_tokens(p, n) - price * ver(cost, n + 1);
+            };
+            const auto prior = [&](int d) {
+                if (!prefix) return blend(ema_acc_[d], conf[d]);
+                const double c = confidence(conf[d]);
+                return 0.12 * ema_acc_[d] + 0.88 * (0.28 + 0.69 * c * c);
+            };
+            p[0] = prior(0);
+            int seen = 0;
             for (unsigned m = avail & (avail - 1); m; m &= m - 1) {
-                while (seen < k) { ++seen; p[seen] = blend(ema_acc_[seen], conf[seen]); }
-                const double stop = score(p, k, cost);
-                double cont = 0.0;
-                for (unsigned a = m; a; a &= a - 1) cont = std::max(cont, score(p, std::countr_zero(a), cost));
+                // At a stop after k drafts, ranks [0,k) and confidence [0,k]
+                // are known before drawing draft k. Everything else is history.
+                while (seen < k) {
+                    if (prefix) p[seen] = posterior(p[seen], conf[seen], seen, prefix->rank(seen));
+                    ++seen;
+                    p[seen] = prior(seen);
+                }
+                const double stop = value(k);
+                double cont = -std::numeric_limits<double>::infinity();
+                for (unsigned a = m; a; a &= a - 1) cont = std::max(cont, value(std::countr_zero(a)));
                 if (!(cont > stop)) break; // ties stop: the shorter verify
                 k = std::countr_zero(m);
             }
@@ -355,6 +402,109 @@ public:
             for (unsigned m = cand & ~avail; m; m &= m - 1) {
                 const int a = std::countr_zero(m);
                 const double ms = cost.fixed_ms() + ver(cost, a + 1);
+                saved_ms_[a] += std::max(0.0, expected_tokens(p, a) / rate - ms);
+            }
+        }
+        return k;
+    }
+
+    // Incremental stopping-rule stepper for AR32 early-stop: produces the exact same decision as choose(),
+    // allowing sequential micro-decoders to skip steps after the stopping rule has already halted.
+    struct Stepper {
+        int k_cap = 1;
+        int fixed_k = 0;           // >0 when k is known before seeing conf (warmup, multi-slot, probe)
+        bool is_fast_return = false; // true on warmup or multi-slot (skips saved_ms_ bookkeeping)
+        bool track_saved = false;  // true when (cand & ~avail) != 0 (requires all conf[0..k_cap-1])
+        unsigned cand = 0;
+        unsigned avail = 0;
+        unsigned rem = 0;
+        int cur_k = 1;
+        int seen = -1;
+        int chosen_k = 0;
+        double p[kMaxK] = {};
+        float conf_buf[kMaxK] = {};
+        const Qwen4AdaptiveK* owner = nullptr;
+        const Qwen4VerifyCost* cost = nullptr;
+
+        // True before running AR32 step `step` when every needed draft and confidence is already ready.
+        bool done_before_step(int step) const {
+            if (track_saved) return false;
+            if (fixed_k > 0) return step >= fixed_k;
+            return chosen_k > 0 && step >= chosen_k;
+        }
+
+        // Feed conf[step] right before sampling draft `step`. Returns true if the stopping rule halted at
+        // chosen_k <= step and we no longer need draft `step` or any subsequent step.
+        bool stop_after_conf(int step, float c_step) {
+            if (step >= 0 && step < k_cap) {
+                conf_buf[step] = c_step;
+                p[step] = blend(owner->ema_acc_[step], c_step);
+                if (step > seen) seen = step;
+            }
+            if (fixed_k > 0) return false;
+            while (chosen_k == 0 && rem != 0u && seen >= cur_k) {
+                const double stop = owner->score(p, cur_k, *cost);
+                double cont = 0.0;
+                for (unsigned a = rem; a; a &= a - 1u) {
+                    cont = std::max(cont, owner->score(p, std::countr_zero(a), *cost));
+                }
+                if (!(cont > stop)) {
+                    chosen_k = cur_k;
+                    break;
+                }
+                cur_k = std::countr_zero(rem);
+                rem &= rem - 1u;
+            }
+            if (chosen_k == 0 && rem == 0u) chosen_k = cur_k;
+            return !track_saved && chosen_k > 0 && step >= chosen_k;
+        }
+    };
+
+    Stepper begin_choose(int k_cap, const Qwen4VerifyCost& cost) {
+        Stepper st;
+        st.k_cap = std::clamp(k_cap, 1, kMaxK);
+        st.owner = this;
+        st.cost = &cost;
+        const int step = steps_++;
+        if (step < kWarmupSteps || cost.drafting_slots() > 1) {
+            st.fixed_k = st.k_cap;
+            st.is_fast_return = true;
+            return st;
+        }
+        st.cand = (kCandidates & upto(st.k_cap)) | (1u << st.k_cap);
+        const unsigned ready = st.cand & cost.recorded();
+        st.avail = ready ? ready : st.cand;
+        for (unsigned m = st.cand & ~st.avail; m; m &= m - 1u) {
+            const int k = std::countr_zero(m);
+            if (saved_ms_[k] >= Qwen4VerifyCost::kRecordMs) st.avail |= 1u << k;
+        }
+        st.track_saved = (st.cand & ~st.avail) != 0u;
+        st.cur_k = std::countr_zero(st.avail);
+        st.rem = st.avail & (st.avail - 1u);
+        if (step % kProbePeriod == 0) {
+            int pk = st.cur_k;
+            const unsigned half = st.avail & upto(std::max(1, st.k_cap / 2));
+            if ((step / kProbePeriod) % 2) pk = highest(st.avail);
+            else if (half) pk = highest(half);
+            st.fixed_k = pk;
+            return st;
+        }
+        for (int d = 0; d < st.k_cap; ++d) st.p[d] = blend(ema_acc_[d], ema_acc_[d]);
+        if (st.rem == 0u) st.chosen_k = st.cur_k;
+        return st;
+    }
+
+    int finish_choose(const Stepper& st) {
+        const int k = st.fixed_k > 0 ? st.fixed_k : (st.chosen_k > 0 ? st.chosen_k : st.cur_k);
+        if (st.is_fast_return) return k;
+        if (!((st.cost->recorded() >> k) & 1u)) saved_ms_[k] = 0.0;
+        if (st.track_saved) {
+            double p[kMaxK];
+            for (int d = 0; d < st.k_cap; ++d) p[d] = blend(ema_acc_[d], st.conf_buf[d]);
+            const double rate = score(p, k, *st.cost);
+            for (unsigned m = st.cand & ~st.avail; m; m &= m - 1u) {
+                const int a = std::countr_zero(m);
+                const double ms = st.cost->fixed_ms() + ver(*st.cost, a + 1);
                 saved_ms_[a] += std::max(0.0, expected_tokens(p, a) / rate - ms);
             }
         }
@@ -469,7 +619,7 @@ public:
 
     double ema_acc(int d) const { return ema_acc_[d]; }
 
-private:
+protected:
     static constexpr double kAccPrior = 0.78, kAccPriorN = 4.0, kAccAlpha = 0.12, kRhoAlpha = 0.25;
 
     static unsigned upto(int k) { return ((2u << k) - 1u) & ~1u; } // bits 1..k
@@ -486,6 +636,25 @@ private:
     double score(const double* p, int k, const Qwen4VerifyCost& cost) const {
         return expected_tokens(p, k) / (cost.fixed_ms() + ver(cost, k + 1));
     }
+
+    static double confidence(double c) {
+        return std::clamp(std::isfinite(c) ? c : 0.0, 0.0, 1.0);
+    }
+
+    // Approximate conditional acceptance fitted to Qwen4 top-16 traces.
+    // These estimates only predict work. The verifier still uses the original
+    // probabilities, including on a low-ranked draw or a tie.
+    static double posterior(double prior, double conf, int d, int rank) {
+        const double c = confidence(conf);
+        double estimate;
+        if (rank == 0) estimate = 0.31 + 0.66 * c * c;
+        else if (rank == 1) estimate = std::min(0.48, 0.25 + 0.33 * c);
+        else estimate = rank == 2 ? 0.34 : 0.24;
+        if (d == 0) estimate += rank == 0 ? 0.02 : 0.06;
+        return 0.10 * prior + 0.90 * estimate;
+    }
+
+    double units_ = 0.0, ms_ = 0.0;
 
     static double blend(double acc, double conf) {
         if (!(conf >= 0.0)) conf = 0.0; // NaN
@@ -596,5 +765,32 @@ private:
     double tail_ = 0.0;
     int tail_n_ = 0;
 };
+
+// Bridge measured Qwen4VerifyCost timings into the shared xe2::core::SpecCostModel for
+// concurrency-aware K*(C) and ITL-budgeted prefill chunk sizing across C = 1..32.
+inline xe2::core::SpecCostModel qwen4_make_spec_cost_model(const Qwen4VerifyCost& vc,
+                                                           int num_experts = 256,
+                                                           int moe_top_k = 8) noexcept {
+    xe2::core::SpecCostConfig cfg{};
+    cfg.is_moe = (num_experts > 1 && moe_top_k > 0);
+    cfg.num_experts = num_experts;
+    cfg.moe_top_k = moe_top_k;
+    cfg.base_decode_ms = std::max(0.5, vc.ver_ms(2) - 0.5 * std::max(0.0, vc.ver_ms(4) - vc.ver_ms(2)));
+    cfg.draft_fixed_ms = vc.fixed_ms();
+    cfg.moe_ref_ms = vc.moe_ms(Qwen4VerifyCost::kMaxM);
+    const double non_moe_delta = (vc.ver_ms(8) - vc.ver_ms(2)) - (vc.moe_ms(8) - vc.moe_ms(2));
+    cfg.per_row_compute_ms = std::max(0.05, non_moe_delta / 6.0);
+    xe2::core::SpecCostModel model(cfg);
+    // Transfer any bins that already have >= 3 real measurements on C = 1.
+    for (int m = Qwen4VerifyCost::kMinM; m <= Qwen4VerifyCost::kMaxM; ++m) {
+        if (vc.samples(m) >= 3) {
+            const int k = m - 1;
+            if (k <= xe2::core::SpecCostModel::kMaxDraftK) {
+                model.observe_verify(/*C=*/1, k, vc.ver_ms(m), vc.fixed_ms());
+            }
+        }
+    }
+    return model;
+}
 
 } // namespace xe2

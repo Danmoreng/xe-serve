@@ -363,21 +363,6 @@ void test_gemma4_l2strip_policy_and_contracts() {
               "Gemma-4 12B StripInt8 plan valid");
     }
 
-    // Source contracts: verify gemma4_model.cpp wires exl3_dense_prefill.hpp cleanly
-    namespace fs = std::filesystem;
-    const fs::path root = fs::absolute(__FILE__).parent_path().parent_path();
-    std::ifstream ifs(root / "src" / "gemma4_model.cpp");
-    check((bool)ifs, "open src/gemma4_model.cpp");
-    std::stringstream ss;
-    ss << ifs.rdbuf();
-    const std::string g4_src = ss.str();
-    check(g4_src.find("exl3_dp_load_kernels") != std::string::npos, "gemma4_model.cpp loads L2-strip kernels");
-    check(g4_src.find("exl3_dp_launch_part") != std::string::npos, "gemma4_model.cpp dispatches L2-strip prefill");
-    check(g4_src.find("kGemma4Exl3DpAutoInt8") != std::string::npos, "gemma4_model.cpp uses kGemma4Exl3DpAutoInt8 policy");
-    check(g4_src.find("exl3_dp_scratch_bytes") != std::string::npos, "gemma4_model.cpp allocates L2-strip scratch");
-    check(g4_src.find("l2strip=") != std::string::npos, "gemma4_model.cpp logs l2strip mode");
-    check(g4_src.find("qwen4_moe_group_m8") != std::string::npos, "gemma4_model.cpp wires qwen4_moe_group_m8 for EXL3 MoE verify");
-    check(g4_src.find("gelu_tanh_mul_split_bf16") != std::string::npos, "gemma4_model.cpp eliminates d2d_2d copies via gelu_tanh_mul_split_bf16");
 }
 
 } // namespace

@@ -134,6 +134,11 @@ public:
         std::vector<int32_t>* drafts;
         std::vector<std::vector<int>>* ids;
         std::vector<std::vector<float>>* probs;
+        // XE_MUSE_ADAPTIVE_K: optional out-param. When non-null, the selector walk
+        // writes top_prob_t1 of each step's scored row here (one entry per draft,
+        // length = span.rows - 1). This is the drafter's own confidence in each
+        // step and is the input to the adaptive-K stopping rule. Null = disabled.
+        std::vector<float>* conf;
     };
     void propose_batch(const std::vector<Proposal>& jobs);
     // Each count commits a prefix of the corresponding most recent target span.
@@ -171,11 +176,13 @@ public:
                            uint64_t* out_h2d_bytes = nullptr,
                            std::string* out_why = nullptr);
     int chunk_limit() const;
+    int settle_prefill_chunk(); // chunk_limit(), lowered once if its scratch does not fit (single GPU, one slot)
     int slot_pos(int slot) const;
     void reset_slot_kv(int slot);
 
     // Single-active-slot turbo API for batched models (slots >= 1, non-ZC):
     // unlocks per-slot L0 recorded graphs, DFlash-2 tree verify, and async post-verify commit.
+    bool can_sam_tree() const;
     bool can_spec_tree() const;
     void dflash_propose_shard_slot(int slot, int anchor_tok, int anchor_pos, int k_depth,
                                    std::vector<MuseGlimmerTopKRow>& out_unary_shards,
@@ -241,10 +248,16 @@ public:
         std::vector<SwaRingSnap> swa_rings;
         std::vector<SwaRingSnap> df_rings;
         int df_ctx_pos = 0;
+        // TP2 only: rank 1's own snapshot (its KV shards differ from rank 0's).
+        // Present iff this snap was captured by MuseGlimmerPipeline in TP2 mode;
+        // restore must use it for stages_[1], never rank 0's rings. A vector (not
+        // unique_ptr) keeps StagePrefixSnap copyable for the prefix cache.
+        std::vector<StagePrefixSnap> peer;
         uint64_t bytes() const {
             uint64_t b = 0;
             for (const auto& s : swa_rings) b += s.k_ring.size() + s.v_ring.size();
             for (const auto& s : df_rings) b += s.k_ring.size() + s.v_ring.size();
+            for (const auto& p : peer) b += p.bytes();
             return b;
         }
     };
@@ -377,7 +390,8 @@ public:
     int prefill_from(std::span<const int32_t> prompt, int start_pos, int chunk = 0,
                      std::vector<float>* logits = nullptr, bool capture_dflash = false,
                      const std::function<bool()>& abort_fn = {}, bool skip_output = false,
-                     const MuseGlimmerVisionContext* vision = nullptr);
+                     const MuseGlimmerVisionContext* vision = nullptr,
+                     const std::function<bool(int)>& on_progress = {});
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);
 
@@ -417,6 +431,7 @@ public:
                              std::vector<MuseGlimmerTopKRow>& fin_rows, std::vector<int>& fin_indices);
     void propose_batch(const std::vector<Proposal>& jobs);
     void commit_batch(const std::vector<int>& counts);
+    bool can_sam_tree() const;
     bool can_spec_tree() const;
     int dflash_propose_tree_slot(int slot, int anchor_tok, int anchor_pos, int k_depth, int tree_width,
                                  const SamplingParams& sp, float tree_temp, bool use_tree_noise,
@@ -490,8 +505,8 @@ public:
     }
     int max_seq_len() const;
     MuseGlimmerModel& batch_model() {
-        if (stages_.size() != 1 || tp_mode_ || opt_.model.batch_slots < 2)
-            throw std::logic_error("Muse batching requires a single GPU with multiple slots");
+        if (stages_.size() != 1 || (!tp_mode_ && opt_.model.batch_slots < 2))
+            throw std::logic_error("Muse batching requires a single GPU or TP2 with multiple slots");
         return *stages_.front();
     }
     MuseGlimmerModel* single_model() { return (stages_.size() == 1 && !tp_mode_) ? stages_.front().get() : nullptr; }

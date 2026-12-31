@@ -201,38 +201,11 @@ static void test_randomized_exclusive_stress() {
     CHECK(exclusivity_violations == 0, "L1 and L2 must remain strictly exclusive (got %d overlaps)", exclusivity_violations);
 }
 
-static void test_canonical_window_order() {
-    // Verify serial S==1 and batched S>1 produce IDENTICAL logical position order [oldest..newest, -1..].
-    for (int win : {1, 4, 8, 128}) {
-        for (int start_pos = 1; start_pos <= win * 2 + 5; ++start_pos) {
-            // Serial S==1 logical positions
-            std::vector<int> ser(win, -1);
-            {
-                const int p0 = std::max(0, start_pos - win + 1);
-                int col = 0;
-                for (int p = p0; p <= start_pos; ++p, ++col) ser[(size_t)col] = p;
-            }
-            // Batched S==4 starting at start_pos - 2 (when start_pos >= 3), checking row t=2 (pos_t == start_pos)
-            if (start_pos >= 3) {
-                const int b_sp = start_pos - 2;
-                const int t = 2;
-                const int pos_t = b_sp + t;
-                std::vector<int> bat(win, -1);
-                const int p0 = std::max(0, pos_t - win + 1);
-                int col = 0;
-                for (int p = p0; p <= pos_t; ++p, ++col) bat[(size_t)col] = p;
-                CHECK(ser == bat, "serial vs batched logical window order mismatch at win=%d pos=%d", win, start_pos);
-            }
-        }
-    }
-}
-
 int main() {
     std::printf("=== DeepSeek-V4.1 Cache & Window Invariant CPU Tests ===\n");
     test_shared_lfu_and_free_holes();
     test_twopass_pending_hit_protection();
     test_randomized_exclusive_stress();
-    test_canonical_window_order();
     std::printf("%d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

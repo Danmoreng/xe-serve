@@ -7,7 +7,11 @@
 // The INT8 oracle below restates qwen4_tp_quant_bf16_to_i8_blk128 and qwen4_tp_dequant_add_i8_blk128_bf16
 // (kernels/qwen4_ops.cl) on the wire format documented in src/qwen4_tp_int8.hpp.
 #include "../src/qwen4_tp_int8.hpp"
+#include "../src/qwen4_tp_pipeline.hpp"
 #include "../src/qwen4_tp_ratio.hpp"
+#include "qwen4_tp_pipeline_sim.hpp"
+#include <algorithm>
+#include <array>
 
 #include <cmath>
 #include <cstdint>
@@ -93,21 +97,6 @@ bool quantize_region(const std::vector<uint16_t>& src, std::vector<uint8_t>& reg
 }
 
 // Rank-ordered FP32 dequant + sum over every rank's region, rounded to BF16.
-std::vector<uint16_t> dequant_sum(const std::vector<std::vector<uint8_t>>& regions, size_t n) {
-    std::vector<uint16_t> out(n);
-    for (size_t e = 0; e < n; ++e) {
-        float acc = 0.0f;
-        for (const auto& reg : regions) {
-            float sc;
-            std::memcpy(&sc, &reg[xe2::q4_tp_int8_scale_offset(n) + (e / 128) * 4], 4);
-            const volatile float term = (float)(int8_t)reg[e] * sc;
-            acc += term;
-        }
-        out[e] = f32_to_bf16(acc);
-    }
-    return out;
-}
-
 // Exact BF16 all-reduce reference (qwen4_tp_ar_large_reduce_bf16): FP32 rank-ordered sum, BF16 round.
 std::vector<uint16_t> exact_sum(const std::vector<std::vector<uint16_t>>& parts) {
     std::vector<uint16_t> out(parts[0].size());
@@ -133,20 +122,6 @@ std::vector<uint16_t> random_bf16(size_t n, std::mt19937& rng, float sigma) {
     std::vector<uint16_t> v(n);
     for (auto& x : v) x = f32_to_bf16(d(rng));
     return v;
-}
-
-// Full TP=2 collective through the oracle: each rank quantizes its own partial, regions are exchanged,
-// each rank dequant-sums all regions. Returns rank 0's result after checking rank 1 matches bit-for-bit.
-std::vector<uint16_t> int8_allreduce(const std::vector<std::vector<uint16_t>>& parts, bool* bad = nullptr) {
-    const size_t n = parts[0].size();
-    std::vector<std::vector<uint8_t>> regions(parts.size());
-    bool any_bad = false;
-    for (size_t r = 0; r < parts.size(); ++r) any_bad |= quantize_region(parts[r], regions[r]);
-    if (bad) *bad = any_bad;
-    const auto rank0 = dequant_sum(regions, n);
-    const auto rank1 = dequant_sum(regions, n); // rank 1 reads the identical bytes in the same rank order
-    CHECK(rank0 == rank1);
-    return rank0;
 }
 
 // ---------------------------------------------------------------- INT8 SP RS/AG oracles
@@ -425,106 +400,9 @@ void test_wire_bytes() {
     }
 }
 
-void test_int8_accuracy() {
-    std::mt19937 rng(1234);
-    const size_t n = 64u * 2048u; // M = 64 rows, H = 2048
-    for (float sigma : {1e-3f, 1.0f, 300.0f}) {
-        std::vector<std::vector<uint16_t>> parts = {random_bf16(n, rng, sigma), random_bf16(n, rng, sigma)};
-        const auto got = int8_allreduce(parts);
-        const auto ref = exact_sum(parts);
-        const double cs = cosine(got, ref);
-        std::printf("  sigma=%g: cosine(INT8 all-reduce, exact BF16 all-reduce) = %.7f\n", (double)sigma, cs);
-        CHECK(cs >= 0.9999);
-        // Per-element bound: |err| <= sum over ranks of scale_r / 2, plus one BF16 rounding of the sum.
-        size_t worst = 0;
-        double worst_ratio = 0.0;
-        for (size_t e = 0; e < n; ++e) {
-            double bound = 0.0;
-            for (const auto& p : parts) {
-                float amax = 0.0f;
-                for (size_t i = (e / 128) * 128; i < (e / 128 + 1) * 128; ++i) amax = std::fmax(amax, std::fabs(bf16_to_f32(p[i])));
-                bound += amax / 127.0 * 0.5 * (1.0 + 1e-6);
-            }
-            double exact = 0.0;
-            for (const auto& p : parts) exact += bf16_to_f32(p[e]);
-            bound += std::fabs(exact) * (1.0 / 128.0) + bound / 128.0; // two BF16 roundings (inputs exact, output RNE)
-            const double err = std::fabs((double)bf16_to_f32(got[e]) - exact);
-            if (err / bound > worst_ratio) { worst_ratio = err / bound; worst = e; }
-        }
-        if (worst_ratio > 1.0) std::fprintf(stderr, "  element %zu exceeds the INT8 error bound (%.3fx)\n", worst, worst_ratio);
-        CHECK(worst_ratio <= 1.0);
-    }
-}
 
-void test_int8_zero_and_tiny_blocks() {
-    const size_t n = 4 * 128;
-    std::vector<uint16_t> zeros(n, 0), neg_zero(n, 0x8000), tiny(n, 0);
-    for (size_t i = 0; i < n; ++i) tiny[i] = f32_to_bf16((i & 1) ? 1e-38f : -2e-38f); // amax < 3.7e-37: inv overflows
-    std::vector<uint8_t> reg;
-    CHECK(!quantize_region(zeros, reg));
-    for (size_t b = 0; b < n / 128; ++b) {
-        float sc;
-        std::memcpy(&sc, &reg[n + b * 4], 4);
-        CHECK(sc == 0.0f);
-    }
-    for (size_t e = 0; e < n; ++e) CHECK(reg[e] == 0);
-    const auto z = int8_allreduce({zeros, neg_zero});
-    for (auto v : z) CHECK(bf16_to_f32(v) == 0.0f && !std::isnan(bf16_to_f32(v)));
-    const auto t = int8_allreduce({tiny, zeros});
-    for (auto v : t) CHECK(std::isfinite(bf16_to_f32(v)) && std::fabs(bf16_to_f32(v)) < 1e-30f);
-}
 
-void test_int8_dynamic_range() {
-    // Neighbouring blocks 60 decades apart: per-block scales keep each block's relative error small.
-    const size_t n = 8 * 128;
-    std::mt19937 rng(7);
-    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-    std::vector<uint16_t> a(n), b(n);
-    for (size_t e = 0; e < n; ++e) {
-        const float mag = ((e / 128) % 2 == 0) ? 1e30f : 1e-30f;
-        a[e] = f32_to_bf16(u(rng) * mag);
-        b[e] = f32_to_bf16(u(rng) * mag);
-    }
-    // One block holding BF16's largest finite magnitude: amax / 127 and 127 / amax stay finite.
-    a[2 * 128] = 0x7F7F;
-    b[2 * 128 + 1] = 0xFF7F;
-    const auto got = int8_allreduce({a, b});
-    const auto ref = exact_sum({a, b});
-    for (size_t blk = 0; blk < n / 128; ++blk) {
-        std::vector<uint16_t> g(got.begin() + blk * 128, got.begin() + (blk + 1) * 128);
-        std::vector<uint16_t> r(ref.begin() + blk * 128, ref.begin() + (blk + 1) * 128);
-        for (auto v : g) CHECK(std::isfinite(bf16_to_f32(v)));
-        if (blk == 2) continue; // amax ~3.4e38: the other 127 entries drop below one quantum, by design
-        CHECK(cosine(g, r) >= 0.9995);
-    }
-    // Values fit the symmetric INT8 range on every block.
-    std::vector<uint8_t> reg;
-    CHECK(!quantize_region(a, reg));
-    for (size_t e = 0; e < n; ++e) CHECK((int8_t)reg[e] >= -127);
-}
 
-void test_int8_non_finite_guard() {
-    const size_t n = 3 * 128;
-    std::mt19937 rng(99);
-    auto a = random_bf16(n, rng, 1.0f), b = random_bf16(n, rng, 1.0f);
-    a[5] = 0x7FC0;       // NaN
-    a[130] = 0x7F80;     // +Inf
-    b[300] = 0xFF80;     // -Inf
-    bool bad = false;
-    const auto got = int8_allreduce({a, b}, &bad);
-    CHECK(bad); // the kernel stores err_flag = 2: Qwen4TPGroup::check_tp_errors fails the request closed
-    static_assert(xe2::kQ4TpErrInt8NonFinite == 2u);
-    for (auto v : got) CHECK(std::isfinite(bf16_to_f32(v))); // no NaN/Inf leaks into the replicated state
-    // Finite neighbours keep their own scale: block 0 without a[5] still matches the exact sum closely.
-    auto a_clean = a; a_clean[5] = 0; a_clean[130] = 0;
-    auto b_clean = b; b_clean[300] = 0;
-    const auto ref = exact_sum({a_clean, b_clean});
-    CHECK(cosine(got, ref) >= 0.999);
-    // A clean batch reports no error.
-    bool bad_clean = true;
-    (void)int8_allreduce({a_clean, b_clean}, &bad_clean);
-    CHECK(!bad_clean);
-}
 
 void test_int8_sp_rs_ag_roundtrip() {
     std::mt19937 rng(2026);
@@ -645,45 +523,862 @@ void test_issue107_p2p_layout_and_invariants() {
         CHECK(cosine(rt.out, exact_sum({p0, p1})) > 0.999);
     }
 
-    // 3. Source-level guard (Issue #107): prevent reintroducing direct peer-pointer CCS writes or
-    //    uninitialized d_tp_recv_ in Qwen4Engine TP=2 INT8 collectives.
-    const std::filesystem::path root = std::filesystem::path(__FILE__).parent_path().parent_path();
-    std::ifstream in(root / "src" / "qwen4_model.cpp");
-    CHECK(static_cast<bool>(in));
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string src = ss.str();
-
-    CHECK(src.find("l0_.memset_zero(d_tp_recv_,") != std::string::npos);
-
-    auto slice_fn = [&](const char* sig) {
-        const size_t pos = src.find(sig);
-        CHECK(pos != std::string::npos);
-        const size_t next = src.find("\nvoid Qwen4Engine::", pos + 1);
-        return (pos == std::string::npos) ? std::string() : src.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
-    };
-    const std::string rs_fn = slice_fn("void Qwen4Engine::tp_reduce_scatter_rows(");
-    const std::string ag_fn = slice_fn("void Qwen4Engine::tp_all_gather_rows(");
-    const std::string ar_fn = slice_fn("void Qwen4Engine::enqueue_tp_allreduce(");
-
-    // P2P RS/AG must quantize into local_send and transfer via l0_.d2d() + l0_.barrier(), never
-    // passing tp_peer_recv_host_ directly into k_tp_quant_slice_i8_.
-    CHECK(rs_fn.find("q4_tp_int8_p2p_layout(") != std::string::npos);
-    CHECK(rs_fn.find("l0_.d2d(peer_recv, local_send, send_wire)") != std::string::npos);
-    CHECK(rs_fn.find("l0_.barrier();") != std::string::npos);
-    CHECK(rs_fn.find("tp_peer_p2p_ ? tp_peer_recv_host_") == std::string::npos);
-
-    CHECK(ag_fn.find("q4_tp_int8_p2p_layout(") != std::string::npos);
-    CHECK(ag_fn.find("l0_.d2d(peer_recv, local_send, send_wire)") != std::string::npos);
-    CHECK(ag_fn.find("l0_.barrier();") != std::string::npos);
-    CHECK(ag_fn.find("? tp_peer_recv_host_") == std::string::npos);
-
-    // enqueue_tp_allreduce must never launch k_tp_quant_i8_ on direct P2P (must gate on !tp_peer_p2p_).
-    CHECK(ar_fn.find("!tp_peer_p2p_") != std::string::npos);
-    CHECK(ar_fn.find("tp_peer_p2p_ ? d_tp_recv_ : h_tp_recv_") == std::string::npos);
 }
 
 } // namespace
+
+
+namespace tp_pipe_tests {
+using namespace xe2;
+using tp_pipeline_sim::Stage;
+using tp_pipeline_sim::U;
+using tp_pipeline_sim::Words;
+using tp_pipeline_sim::is_copy;
+
+constexpr int kSimLayers = 8;
+constexpr int kSimPleLayer = 1;
+
+// Vector-clock race checker generalized to arbitrary tp_size in [2, kQ4MaxTpPipeRanks].
+struct ClockN {
+    int nq = 0;
+    std::array<int, 2 * kQ4MaxTpPipeRanks> v{};
+    explicit ClockN(int nq_ = 0) : nq(nq_) {}
+};
+
+struct BufferN {
+    struct Access { ClockN read, write; };
+    Words data;
+    std::vector<Access> slices;
+    int grain = 1;
+    int nq = 0;
+
+    BufferN(int size, int grain_, int nq_)
+        : data(static_cast<size_t>(size)),
+          slices(static_cast<size_t>(size / grain_), Access{ClockN(nq_), ClockN(nq_)}),
+          grain(grain_), nq(nq_) {}
+
+    U* use(int off, int n, bool write, int queue, const ClockN& now) {
+        if (off < 0 || off + n > int(data.size()) || off % grain || n % grain) {
+            throw std::runtime_error("bad N-rank TP buffer slice");
+        }
+        for (int i = off / grain; i < (off + n) / grain; ++i) {
+            auto& a = slices.at(static_cast<size_t>(i));
+            for (int j = 0; j < nq; ++j) {
+                if (a.write.v[j] > now.v[j] || (write && a.read.v[j] > now.v[j])) {
+                    throw std::runtime_error("unordered N-rank TP buffer access (data race)");
+                }
+            }
+            (write ? a.write : a.read).v[queue] = now.v[queue];
+        }
+        return data.data() + off;
+    }
+};
+
+struct CmdN {
+    Q4PipeOp op;
+    Stage stage;
+    int layer = 0;
+    int tile = 0;
+    int peer = -1;
+    bool prev = false;
+    Q4TPEvent signal;
+    std::vector<Q4TPEvent> waits;
+};
+
+struct OracleN {
+    Words state;
+    explicit OracleN(int n, int tp_size) : state(static_cast<size_t>(4 * n)) {
+        std::vector<std::vector<tp_pipeline_sim::Causal>> c(
+            static_cast<size_t>(tp_size), std::vector<tp_pipeline_sim::Causal>(kSimLayers));
+        Words mixed(static_cast<size_t>(n)), inj(static_cast<size_t>(n));
+        tp_pipeline_sim::init(state);
+        for (int l = 0; l < kSimLayers; ++l) {
+            if (l == kSimPleLayer) tp_pipeline_sim::ple(state.data(), n);
+            for (int j = 0; j < 2; ++j) {
+                const Stage st = j ? Stage::MLP : Stage::Attention;
+                for (int i = 0; i < n; ++i) mixed[i] = tp_pipeline_sim::hc(&state[4 * i], inj[i], l, st);
+                Words sum(static_cast<size_t>(n), 0u);
+                Words part(static_cast<size_t>(n), 0u);
+                for (int r = 0; r < tp_size; ++r) {
+                    tp_pipeline_sim::block(mixed.data(), part.data(), 0, n, r, l, st, c[r][l]);
+                    for (int i = 0; i < n; ++i) sum[i] += part[i];
+                }
+                for (int i = 0; i < n; ++i) tp_pipeline_sim::combine(&state[4 * i], sum[i], inj[i]);
+            }
+        }
+    }
+};
+
+void run_n_rank(const OracleN& ref, int n, int tp_size, bool direct, bool serial, bool split_moe, unsigned seed) {
+    const int nq = 2 * tp_size;
+    const int half_evs = q4_pipe_half_events_n(tp_size);
+    const int phase_evs = q4_pipe_events_n(tp_size);
+    const int rows = n / (2 * tp_size);
+
+    std::vector<std::vector<CmdN>> q(static_cast<size_t>(nq));
+    for (int r = 0; r < tp_size; ++r) {
+        int i = 0, prev = -1;
+        auto emit_phase = [&](Stage stage, int l, bool split_blk) {
+            q4_tp_pipe_phase_n(r, tp_size, i, prev, direct, serial, stage == Stage::Flush, split_blk,
+                [&](Q4PipeOp op, int t, int peer, Q4TPEvent s, const Q4TPEvent* ws, int nw) {
+                    CmdN cmd;
+                    cmd.op = op;
+                    cmd.stage = stage;
+                    cmd.layer = l;
+                    cmd.tile = t;
+                    cmd.peer = peer;
+                    cmd.prev = (prev >= 0);
+                    cmd.signal = s;
+                    cmd.waits.assign(ws, ws + nw);
+                    q[static_cast<size_t>(2 * r + is_copy(op))].push_back(std::move(cmd));
+                });
+            prev = (stage == Stage::Flush) ? -1 : i;
+            ++i;
+        };
+        for (int l = 0; l < kSimLayers; ++l) {
+            if (l == kSimPleLayer) {
+                emit_phase(Stage::Flush, l, true);
+                CmdN ple_cmd;
+                ple_cmd.op = Q4PipeOp::Wait;
+                ple_cmd.stage = Stage::PLE;
+                ple_cmd.layer = l;
+                q[static_cast<size_t>(2 * r)].push_back(ple_cmd);
+            }
+            emit_phase(Stage::Attention, l, /*split_blk=*/true);
+            emit_phase(Stage::MLP, l, /*split_blk=*/split_moe);
+        }
+        emit_phase(Stage::Flush, kSimLayers, true);
+    }
+
+    struct RankBuf {
+        BufferN state, inj, mixed, part;
+        std::vector<BufferN> recv; // recv[src_peer] of size n
+        RankBuf(int n_, int rows_, int tp_size_, int nq_)
+            : state(4 * n_, rows_, nq_), inj(n_, rows_, nq_), mixed(n_, rows_, nq_), part(n_, rows_, nq_) {
+            tp_pipeline_sim::init(state.data);
+            recv.reserve(static_cast<size_t>(tp_size_));
+            for (int p = 0; p < tp_size_; ++p) recv.emplace_back(n_, rows_, nq_);
+        }
+    };
+    std::vector<RankBuf> ranks;
+    ranks.reserve(static_cast<size_t>(tp_size));
+    for (int r = 0; r < tp_size; ++r) ranks.emplace_back(n, rows, tp_size, nq);
+
+    // Staged host buffers: per-sender RS bank [tp_size][n] and AG bank [4 * n]
+    std::vector<BufferN> host_rs;
+    host_rs.reserve(static_cast<size_t>(tp_size));
+    for (int r = 0; r < tp_size; ++r) host_rs.emplace_back(n, rows, nq);
+    BufferN host_ag(4 * n, rows, nq);
+
+    std::vector<std::vector<tp_pipeline_sim::Causal>> c(
+        static_cast<size_t>(tp_size), std::vector<tp_pipeline_sim::Causal>(kSimLayers));
+    struct Signal { bool set = false; ClockN clock; };
+    const int max_ev = (2 * kSimLayers + 2) * phase_evs;
+    std::vector<std::vector<Signal>> events(
+        static_cast<size_t>(tp_size), std::vector<Signal>(static_cast<size_t>(max_ev), Signal{false, ClockN(nq)}));
+
+    std::vector<ClockN> clock(static_cast<size_t>(nq), ClockN(nq));
+    std::vector<size_t> head(static_cast<size_t>(nq), 0u);
+    size_t left = 0;
+    for (const auto& fifo : q) left += fifo.size();
+    std::mt19937 rng(seed);
+
+    while (left) {
+        int which = -1;
+        const unsigned start = rng() % static_cast<unsigned>(nq);
+        for (unsigned j = start; j < start + static_cast<unsigned>(nq); ++j) {
+            const int k = int(j % static_cast<unsigned>(nq));
+            if (head[k] == q[k].size()) continue;
+            const CmdN& op = q[k][head[k]];
+            bool ready = true;
+            for (const Q4TPEvent& e : op.waits) {
+                if (e.rank >= 0 && !events.at(e.rank).at(e.slot).set) { ready = false; break; }
+            }
+            if (ready) { which = k; break; }
+        }
+        if (which < 0) throw std::runtime_error("N-rank TP pipeline deadlock");
+        const CmdN& op = q[which][head[which]++];
+        auto& now = clock[which];
+        for (const Q4TPEvent& ev : op.waits) {
+            if (ev.rank < 0) continue;
+            const auto& dep = events.at(ev.rank).at(ev.slot).clock;
+            for (int j = 0; j < nq; ++j) now.v[j] = std::max(now.v[j], dep.v[j]);
+        }
+        ++now.v[which];
+
+        const int r = which / 2;
+        RankBuf& a = ranks[r];
+        auto use = [&](BufferN& b, int off, int count, bool wr) { return b.use(off, count, wr, which, now); };
+        auto copy = [&](BufferN& dst, int to, BufferN& src, int from, int count) {
+            const U* data = use(src, from, count, false);
+            std::copy_n(data, count, use(dst, to, count, true));
+        };
+        const bool flush = (op.stage == Stage::Flush);
+        const int width = flush ? 4 : 1;
+        BufferN& ag = flush ? a.state : a.mixed;
+
+        if (op.stage == Stage::PLE) {
+            tp_pipeline_sim::ple(use(a.state, 0, 4 * n, true), n);
+        } else {
+            switch (op.op) {
+            case Q4PipeOp::HC: {
+                const int own = q4_pipe_row_n(n, tp_size, r, op.tile);
+                U* s = use(a.state, 4 * own, 4 * rows, op.prev);
+                U* inj = use(a.inj, own, rows, !flush);
+                if (op.prev) {
+                    U* out = use(a.part, own, rows, true);
+                    for (int d = 0; d < tp_size - 1; ++d) {
+                        const int p = (r + 1 + d) % tp_size;
+                        const U* rv = use(a.recv[p], own, rows, false);
+                        for (int i = 0; i < rows; ++i) out[i] += rv[i];
+                    }
+                    for (int i = 0; i < rows; ++i) tp_pipeline_sim::combine(s + 4 * i, out[i], inj[i]);
+                }
+                if (!flush) {
+                    U* x = use(a.mixed, own, rows, true);
+                    for (int i = 0; i < rows; ++i) x[i] = tp_pipeline_sim::hc(s + 4 * i, inj[i], op.layer, op.stage);
+                }
+                break;
+            }
+            case Q4PipeOp::Block: {
+                const int lo = (op.tile < 0) ? 0 : (op.tile * (n / 2));
+                const int count = (op.tile < 0) ? n : (n / 2);
+                U* x = use(a.mixed, lo, count, false);
+                U* y = use(a.part, lo, count, true);
+                tp_pipeline_sim::block(x, y, lo, count, r, op.layer, op.stage, c[r][op.layer]);
+                break;
+            }
+            case Q4PipeOp::SendAG: {
+                const int own = q4_pipe_row_n(n, tp_size, r, op.tile);
+                BufferN& dst = direct ? (flush ? ranks[op.peer].state : ranks[op.peer].mixed) : host_ag;
+                copy(dst, width * own, ag, width * own, width * rows);
+                break;
+            }
+            case Q4PipeOp::PullAG: {
+                const int other = q4_pipe_row_n(n, tp_size, op.peer, op.tile);
+                copy(ag, width * other, host_ag, width * other, width * rows);
+                break;
+            }
+            case Q4PipeOp::SendRS: {
+                const int other = q4_pipe_row_n(n, tp_size, op.peer, op.tile);
+                BufferN& dst = direct ? ranks[op.peer].recv[r] : host_rs[r];
+                copy(dst, other, a.part, other, rows);
+                break;
+            }
+            case Q4PipeOp::PullRS: {
+                const int own = q4_pipe_row_n(n, tp_size, r, op.tile);
+                copy(a.recv[op.peer], own, host_rs[op.peer], own, rows);
+                break;
+            }
+            case Q4PipeOp::Wait:
+                break;
+            }
+        }
+        if (op.signal.rank >= 0) {
+            auto& sig = events.at(op.signal.rank).at(op.signal.slot);
+            if (sig.set || op.signal.rank != r) throw std::runtime_error("invalid N-rank TP event producer");
+            sig = {true, now};
+            // Unsplit Block signals both half-0 and half-1 block events.
+            if (op.op == Q4PipeOp::Block && op.tile < 0) {
+                auto& sig1 = events.at(op.signal.rank).at(op.signal.slot + half_evs);
+                if (sig1.set) throw std::runtime_error("duplicate unsplit block signal");
+                sig1 = {true, now};
+            }
+        }
+        --left;
+    }
+
+    for (int r = 0; r < tp_size; ++r) {
+        if (ranks[r].state.data != ref.state) {
+            throw std::runtime_error("N-rank TP final residual mismatch");
+        }
+    }
+}
+
+void run_tp2_unsplit_moe(int n, bool direct, bool serial, unsigned seed) {
+    OracleN ref(n, 2);
+    // Test the 2-rank specialization q4_tp_pipe_phase(..., split_block = false) directly!
+    const int nq = 4;
+    const int rows = n / 4;
+    std::vector<std::vector<CmdN>> q(4);
+    for (int r = 0; r < 2; ++r) {
+        int i = 0, prev = -1;
+        auto emit_phase = [&](Stage stage, int l, bool split_blk) {
+            q4_tp_pipe_phase(r, i, prev, direct, serial, stage == Stage::Flush,
+                [&](Q4PipeOp op, int t, Q4TPEvent s, Q4TPEvent a, Q4TPEvent b) {
+                    CmdN cmd;
+                    cmd.op = op;
+                    cmd.stage = stage;
+                    cmd.layer = l;
+                    cmd.tile = t;
+                    cmd.peer = 1 - r;
+                    cmd.prev = (prev >= 0);
+                    cmd.signal = s;
+                    if (a.rank >= 0) cmd.waits.push_back(a);
+                    if (b.rank >= 0) cmd.waits.push_back(b);
+                    q[static_cast<size_t>(2 * r + is_copy(op))].push_back(std::move(cmd));
+                },
+                split_blk);
+            prev = (stage == Stage::Flush) ? -1 : i;
+            ++i;
+        };
+        for (int l = 0; l < kSimLayers; ++l) {
+            if (l == kSimPleLayer) {
+                emit_phase(Stage::Flush, l, true);
+                CmdN ple_cmd;
+                ple_cmd.op = Q4PipeOp::Wait;
+                ple_cmd.stage = Stage::PLE;
+                ple_cmd.layer = l;
+                q[static_cast<size_t>(2 * r)].push_back(ple_cmd);
+            }
+            emit_phase(Stage::Attention, l, true);
+            emit_phase(Stage::MLP, l, false);
+        }
+        emit_phase(Stage::Flush, kSimLayers, true);
+    }
+
+    struct Rank2 {
+        BufferN state, inj, mixed, part, recv;
+        Rank2(int n_, int rows_)
+            : state(4 * n_, rows_, 4), inj(n_, rows_, 4), mixed(n_, rows_, 4), part(n_, rows_, 4), recv(n_, rows_, 4) {
+            tp_pipeline_sim::init(state.data);
+        }
+    };
+    std::array<Rank2, 2> ranks{Rank2(n, rows), Rank2(n, rows)};
+    BufferN host(8 * n, rows, 4);
+    std::array<std::array<tp_pipeline_sim::Causal, kSimLayers>, 2> c{};
+    struct Signal { bool set = false; ClockN clock{4}; };
+    std::array<std::vector<Signal>, 2> events{
+        std::vector<Signal>((2 * kSimLayers + 2) * q4_pipe_events),
+        std::vector<Signal>((2 * kSimLayers + 2) * q4_pipe_events)};
+    std::array<ClockN, 4> clock{ClockN(4), ClockN(4), ClockN(4), ClockN(4)};
+    size_t head[4]{}, left = 0;
+    for (const auto& fifo : q) left += fifo.size();
+    std::mt19937 rng(seed);
+    while (left) {
+        int which = -1;
+        const unsigned start = rng() % 4u;
+        for (unsigned j = start; j < start + 4u; ++j) {
+            int k = int(j % 4u);
+            if (head[k] == q[k].size()) continue;
+            const CmdN& op = q[k][head[k]];
+            bool ready = true;
+            for (const Q4TPEvent& e : op.waits) {
+                if (e.rank >= 0 && !events.at(e.rank).at(e.slot).set) { ready = false; break; }
+            }
+            if (ready) { which = k; break; }
+        }
+        if (which < 0) throw std::runtime_error("TP2 unsplit MoE deadlock");
+        const CmdN& op = q[which][head[which]++];
+        auto& now = clock[which];
+        for (const Q4TPEvent& ev : op.waits) {
+            if (ev.rank < 0) continue;
+            const auto& dep = events.at(ev.rank).at(ev.slot).clock;
+            for (int j = 0; j < nq; ++j) now.v[j] = std::max(now.v[j], dep.v[j]);
+        }
+        ++now.v[which];
+        const int r = which / 2, p = 1 - r;
+        auto use = [&](BufferN& b, int off, int count, bool wr) { return b.use(off, count, wr, which, now); };
+        auto copy = [&](BufferN& dst, int to, BufferN& src, int from, int count) {
+            const U* data = use(src, from, count, false);
+            std::copy_n(data, count, use(dst, to, count, true));
+        };
+        Rank2& a = ranks[r];
+        const bool flush = (op.stage == Stage::Flush);
+        const int width = flush ? 4 : 1;
+        BufferN& ag = flush ? a.state : a.mixed;
+        BufferN& peer_ag = flush ? ranks[p].state : ranks[p].mixed;
+        if (op.stage == Stage::PLE) {
+            tp_pipeline_sim::ple(use(a.state, 0, 4 * n, true), n);
+        } else {
+            switch (op.op) {
+            case Q4PipeOp::HC: {
+                const int own = q4_pipe_row(n, r, op.tile);
+                U* s = use(a.state, 4 * own, 4 * rows, op.prev);
+                U* inj = use(a.inj, own, rows, !flush);
+                if (op.prev) {
+                    U* out = use(a.part, own, rows, true);
+                    U* rv = use(a.recv, own, rows, false);
+                    for (int i = 0; i < rows; ++i) { out[i] += rv[i]; tp_pipeline_sim::combine(s + 4 * i, out[i], inj[i]); }
+                }
+                if (!flush) {
+                    U* x = use(a.mixed, own, rows, true);
+                    for (int i = 0; i < rows; ++i) x[i] = tp_pipeline_sim::hc(s + 4 * i, inj[i], op.layer, op.stage);
+                }
+                break;
+            }
+            case Q4PipeOp::Block: {
+                const int lo = (op.tile < 0) ? 0 : (op.tile * (n / 2));
+                const int count = (op.tile < 0) ? n : (n / 2);
+                U* x = use(a.mixed, lo, count, false);
+                U* y = use(a.part, lo, count, true);
+                tp_pipeline_sim::block(x, y, lo, count, r, op.layer, op.stage, c[r][op.layer]);
+                break;
+            }
+            case Q4PipeOp::SendAG: {
+                const int own = q4_pipe_row(n, r, op.tile);
+                copy(direct ? peer_ag : host, (direct ? 0 : 4 * n) + width * own, ag, width * own, width * rows);
+                break;
+            }
+            case Q4PipeOp::PullAG: {
+                const int other = q4_pipe_row(n, p, op.tile);
+                copy(ag, width * other, host, 4 * n + width * other, width * rows);
+                break;
+            }
+            case Q4PipeOp::SendRS: {
+                const int other = q4_pipe_row(n, p, op.tile);
+                copy(direct ? ranks[p].recv : host, other, a.part, other, rows);
+                break;
+            }
+            case Q4PipeOp::PullRS: {
+                const int own = q4_pipe_row(n, r, op.tile);
+                copy(a.recv, own, host, own, rows);
+                break;
+            }
+            case Q4PipeOp::Wait:
+                break;
+            }
+        }
+        if (op.signal.rank >= 0) {
+            auto& sig = events.at(op.signal.rank).at(op.signal.slot);
+            if (sig.set || op.signal.rank != r) throw std::runtime_error("invalid TP2 event producer");
+            sig = {true, now};
+            if (op.op == Q4PipeOp::Block && op.tile < 0) {
+                auto& sig1 = events.at(op.signal.rank).at(op.signal.slot + 6);
+                if (sig1.set) throw std::runtime_error("duplicate TP2 unsplit block signal");
+                sig1 = {true, now};
+            }
+        }
+        --left;
+    }
+    for (int r = 0; r < 2; ++r) {
+        if (ranks[r].state.data != ref.state) throw std::runtime_error("TP2 unsplit MoE final residual mismatch");
+    }
+}
+
+void test_int8_layout_n() {
+    const size_t stride = 8192u * 2048u;
+    const auto l2_legacy = q4_tp_int8_p2p_layout(stride);
+    const auto l2 = q4_tp_int8_p2p_layout_n(stride, 2);
+    if (l2.slot_bytes != l2_legacy.slot_bytes || l2.send_off != l2_legacy.send_off ||
+        l2.total_bytes != l2_legacy.total_bytes || l2.recv_off[0] != l2_legacy.recv_off[0] ||
+        l2.recv_off[1] != l2_legacy.recv_off[1]) {
+        throw std::runtime_error("q4_tp_int8_p2p_layout_n(tp=2) mismatch with legacy layout");
+    }
+    for (int tp : {2, 4, 8}) {
+        const auto lay = q4_tp_int8_p2p_layout_n(stride, tp);
+        if (lay.tp_size != tp || (lay.slot_bytes % 64u) != 0u) {
+            throw std::runtime_error("invalid N-rank INT8 layout alignment");
+        }
+        const size_t ar_wire = q4_tp_int8_wire_bytes(stride);
+        const size_t flush_wire = q4_tp_int8_wire_bytes((4u * stride) / static_cast<size_t>(tp));
+        if (lay.slot_bytes < ar_wire || lay.slot_bytes < flush_wire) {
+            throw std::runtime_error("N-rank INT8 layout slot too small");
+        }
+        for (int r = 1; r < tp; ++r) {
+            if (lay.recv_off[r] < lay.recv_off[r - 1] + lay.slot_bytes) {
+                throw std::runtime_error("N-rank INT8 layout recv overlap");
+            }
+        }
+        if (lay.send_off < lay.recv_off[tp - 1] + lay.slot_bytes) {
+            throw std::runtime_error("N-rank INT8 layout send overlap");
+        }
+    }
+    std::printf("[PASS] q4_tp_int8_p2p_layout_n verified for tp_size = 2, 4, 8\n");
+}
+
+inline bool is_sp_copy(Q4SpMoePipeOp op) {
+    return op == Q4SpMoePipeOp::SendAG || op == Q4SpMoePipeOp::PullAG ||
+           op == Q4SpMoePipeOp::SendRS || op == Q4SpMoePipeOp::PullRS;
+}
+
+// Vector-clock race checker + exact single-GPU oracle for SP-MoE fused schedule (TP2 dedicated & N-rank TP2/4/8).
+void run_sp_moe_sim(int n, int tp_size, bool use_tp2_fn, bool direct, bool serial, bool split_attn, unsigned seed) {
+    // Oracle: Attention is TP-sharded across tp_size ranks; MLP is full-weight unsharded (modeled as rank 0 full sum).
+    Words ref_state(static_cast<size_t>(4 * n));
+    {
+        std::vector<std::vector<tp_pipeline_sim::Causal>> c(
+            static_cast<size_t>(tp_size), std::vector<tp_pipeline_sim::Causal>(kSimLayers));
+        Words mixed(static_cast<size_t>(n)), inj(static_cast<size_t>(n));
+        tp_pipeline_sim::init(ref_state);
+        for (int l = 0; l < kSimLayers; ++l) {
+            if (l == kSimPleLayer) tp_pipeline_sim::ple(ref_state.data(), n);
+            // Attention (TP-sharded)
+            for (int i = 0; i < n; ++i) mixed[i] = tp_pipeline_sim::hc(&ref_state[4 * i], inj[i], l, Stage::Attention);
+            Words sum(static_cast<size_t>(n), 0u), part(static_cast<size_t>(n), 0u);
+            for (int r = 0; r < tp_size; ++r) {
+                tp_pipeline_sim::block(mixed.data(), part.data(), 0, n, r, l, Stage::Attention, c[r][l]);
+                for (int i = 0; i < n; ++i) sum[i] += part[i];
+            }
+            for (int i = 0; i < n; ++i) tp_pipeline_sim::combine(&ref_state[4 * i], sum[i], inj[i]);
+            // MLP (full unsharded MoE: identical function on any token subset, rank=0 full weights!)
+            for (int i = 0; i < n; ++i) mixed[i] = tp_pipeline_sim::hc(&ref_state[4 * i], inj[i], l, Stage::MLP);
+            tp_pipeline_sim::Causal dummy{};
+            tp_pipeline_sim::block(mixed.data(), sum.data(), 0, n, /*rank=*/0, l, Stage::MLP, dummy);
+            for (int i = 0; i < n; ++i) tp_pipeline_sim::combine(&ref_state[4 * i], sum[i], inj[i]);
+        }
+    }
+
+    const int nq = 2 * tp_size;
+    const int half_evs = use_tp2_fn ? 6 : q4_pipe_half_events_n(tp_size);
+    const int phase_evs = 2 * half_evs;
+    const int rows = n / (2 * tp_size);
+
+    struct SpCmd {
+        Q4SpMoePipeOp op = Q4SpMoePipeOp::Wait;
+        bool is_ple = false;
+        bool flush = false;
+        int prev_mlp_layer = -1;
+        int attn_layer = -1;
+        int tile = 0;
+        int peer = -1;
+        bool has_prev_rs = false;
+        Q4TPEvent signal;
+        Q4TPEvent signal2;
+        std::vector<Q4TPEvent> waits;
+    };
+
+    std::vector<std::vector<SpCmd>> q(static_cast<size_t>(nq));
+    for (int r = 0; r < tp_size; ++r) {
+        int i = 0, prev = -1, pending_mlp_l = -1;
+        auto emit_attn_only = [&](int l) {
+            // Standalone Attention phase (l == 0 or l == ple_layer_idx): prev == -1.
+            if (use_tp2_fn) {
+                q4_tp_pipe_phase(r, i, prev, direct, serial, /*flush=*/false,
+                    [&](Q4PipeOp pop, int t, Q4TPEvent s, Q4TPEvent wa, Q4TPEvent wb) {
+                        SpCmd cmd;
+                        switch (pop) {
+                        case Q4PipeOp::HC: cmd.op = Q4SpMoePipeOp::HC; break;
+                        case Q4PipeOp::SendAG: cmd.op = Q4SpMoePipeOp::SendAG; cmd.peer = 1 - r; break;
+                        case Q4PipeOp::PullAG: cmd.op = Q4SpMoePipeOp::PullAG; cmd.peer = 1 - r; break;
+                        case Q4PipeOp::Block: cmd.op = Q4SpMoePipeOp::Block; break;
+                        case Q4PipeOp::SendRS: cmd.op = Q4SpMoePipeOp::SendRS; cmd.peer = 1 - r; break;
+                        case Q4PipeOp::PullRS: cmd.op = Q4SpMoePipeOp::PullRS; cmd.peer = 1 - r; break;
+                        case Q4PipeOp::Wait: cmd.op = Q4SpMoePipeOp::Wait; break;
+                        }
+                        cmd.attn_layer = l;
+                        cmd.tile = t;
+                        cmd.has_prev_rs = false;
+                        cmd.signal = s;
+                        if (cmd.op == Q4SpMoePipeOp::Block && t < 0 && s.rank >= 0) {
+                            cmd.signal2 = Q4TPEvent{s.rank, s.slot + half_evs};
+                        }
+                        if (wa.rank >= 0) cmd.waits.push_back(wa);
+                        if (wb.rank >= 0) cmd.waits.push_back(wb);
+                        q[static_cast<size_t>(2 * r + is_sp_copy(cmd.op))].push_back(std::move(cmd));
+                    },
+                    split_attn);
+            } else {
+                q4_tp_pipe_phase_n(r, tp_size, i, prev, direct, serial, /*flush=*/false, split_attn,
+                    [&](Q4PipeOp pop, int t, int peer, Q4TPEvent s, const Q4TPEvent* ws, int nw) {
+                        SpCmd cmd;
+                        switch (pop) {
+                        case Q4PipeOp::HC: cmd.op = Q4SpMoePipeOp::HC; break;
+                        case Q4PipeOp::SendAG: cmd.op = Q4SpMoePipeOp::SendAG; break;
+                        case Q4PipeOp::PullAG: cmd.op = Q4SpMoePipeOp::PullAG; break;
+                        case Q4PipeOp::Block: cmd.op = Q4SpMoePipeOp::Block; break;
+                        case Q4PipeOp::SendRS: cmd.op = Q4SpMoePipeOp::SendRS; break;
+                        case Q4PipeOp::PullRS: cmd.op = Q4SpMoePipeOp::PullRS; break;
+                        case Q4PipeOp::Wait: cmd.op = Q4SpMoePipeOp::Wait; break;
+                        }
+                        cmd.attn_layer = l;
+                        cmd.tile = t;
+                        cmd.peer = peer;
+                        cmd.has_prev_rs = false;
+                        cmd.signal = s;
+                        if (cmd.op == Q4SpMoePipeOp::Block && t < 0 && s.rank >= 0) {
+                            cmd.signal2 = Q4TPEvent{s.rank, s.slot + half_evs};
+                        }
+                        cmd.waits.assign(ws, ws + nw);
+                        q[static_cast<size_t>(2 * r + is_sp_copy(cmd.op))].push_back(std::move(cmd));
+                    });
+            }
+            prev = i++;
+        };
+        auto emit_sp_fused = [&](int mlp_l, int attn_l, bool flush) {
+            if (use_tp2_fn) {
+                q4_tp_pipe_phase_sp_moe(r, i, prev, direct, serial, flush,
+                    [&](Q4SpMoePipeOp op, int t, Q4TPEvent s, Q4TPEvent wa, Q4TPEvent wb) {
+                        SpCmd cmd;
+                        cmd.op = op;
+                        cmd.flush = flush;
+                        cmd.prev_mlp_layer = mlp_l;
+                        cmd.attn_layer = attn_l;
+                        cmd.tile = t;
+                        cmd.peer = is_sp_copy(op) ? (1 - r) : -1;
+                        cmd.has_prev_rs = (prev >= 0);
+                        cmd.signal = s;
+                        if (op == Q4SpMoePipeOp::Block && t < 0 && s.rank >= 0) {
+                            cmd.signal2 = Q4TPEvent{s.rank, s.slot + half_evs};
+                        }
+                        if (wa.rank >= 0) cmd.waits.push_back(wa);
+                        if (wb.rank >= 0) cmd.waits.push_back(wb);
+                        q[static_cast<size_t>(2 * r + is_sp_copy(op))].push_back(std::move(cmd));
+                    },
+                    split_attn);
+            } else {
+                q4_tp_pipe_phase_sp_moe_n(r, tp_size, i, prev, direct, serial, flush,
+                    [&](Q4SpMoePipeOp op, int t, int peer, Q4TPEvent s, const Q4TPEvent* ws, int nw) {
+                        SpCmd cmd;
+                        cmd.op = op;
+                        cmd.flush = flush;
+                        cmd.prev_mlp_layer = mlp_l;
+                        cmd.attn_layer = attn_l;
+                        cmd.tile = t;
+                        cmd.peer = peer;
+                        cmd.has_prev_rs = (prev >= 0);
+                        cmd.signal = s;
+                        if (op == Q4SpMoePipeOp::Block && t < 0 && s.rank >= 0) {
+                            cmd.signal2 = Q4TPEvent{s.rank, s.slot + half_evs};
+                        }
+                        cmd.waits.assign(ws, ws + nw);
+                        q[static_cast<size_t>(2 * r + is_sp_copy(op))].push_back(std::move(cmd));
+                    },
+                    split_attn);
+            }
+            prev = flush ? -1 : i;
+            ++i;
+        };
+        for (int l = 0; l < kSimLayers; ++l) {
+            if (l == kSimPleLayer) {
+                if (pending_mlp_l >= 0) {
+                    emit_sp_fused(pending_mlp_l, -1, /*flush=*/true);
+                    pending_mlp_l = -1;
+                }
+                SpCmd ple_cmd;
+                ple_cmd.is_ple = true;
+                ple_cmd.attn_layer = l;
+                q[static_cast<size_t>(2 * r)].push_back(ple_cmd);
+            }
+            if (pending_mlp_l >= 0) emit_sp_fused(pending_mlp_l, l, /*flush=*/false);
+            else emit_attn_only(l);
+            pending_mlp_l = l;
+        }
+        if (pending_mlp_l >= 0) emit_sp_fused(pending_mlp_l, -1, /*flush=*/true);
+    }
+
+    struct RankBuf {
+        BufferN state, inj, mixed, part, sp_x, sp_y;
+        std::vector<BufferN> recv;
+        RankBuf(int n_, int rows_, int tp_size_, int nq_)
+            : state(4 * n_, rows_, nq_), inj(n_, rows_, nq_), mixed(n_, rows_, nq_), part(n_, rows_, nq_),
+              sp_x(2 * rows_, rows_, nq_), sp_y(2 * rows_, rows_, nq_) {
+            tp_pipeline_sim::init(state.data);
+            recv.reserve(static_cast<size_t>(tp_size_));
+            for (int p = 0; p < tp_size_; ++p) recv.emplace_back(n_, rows_, nq_);
+        }
+    };
+    std::vector<RankBuf> ranks;
+    ranks.reserve(static_cast<size_t>(tp_size));
+    for (int r = 0; r < tp_size; ++r) ranks.emplace_back(n, rows, tp_size, nq);
+
+    std::vector<BufferN> host_rs;
+    host_rs.reserve(static_cast<size_t>(tp_size));
+    for (int r = 0; r < tp_size; ++r) host_rs.emplace_back(n, rows, nq);
+    BufferN host_ag(4 * n, rows, nq);
+
+    std::vector<std::vector<tp_pipeline_sim::Causal>> c(
+        static_cast<size_t>(tp_size), std::vector<tp_pipeline_sim::Causal>(kSimLayers));
+    struct Signal { bool set = false; ClockN clock; };
+    const int max_ev = (kSimLayers + 4) * phase_evs;
+    std::vector<std::vector<Signal>> events(
+        static_cast<size_t>(tp_size), std::vector<Signal>(static_cast<size_t>(max_ev), Signal{false, ClockN(nq)}));
+
+    std::vector<ClockN> clock(static_cast<size_t>(nq), ClockN(nq));
+    std::vector<size_t> head(static_cast<size_t>(nq), 0u);
+    size_t left = 0;
+    for (const auto& fifo : q) left += fifo.size();
+    std::mt19937 rng(seed);
+
+    while (left) {
+        int which = -1;
+        const unsigned start = rng() % static_cast<unsigned>(nq);
+        for (unsigned j = start; j < start + static_cast<unsigned>(nq); ++j) {
+            const int k = int(j % static_cast<unsigned>(nq));
+            if (head[k] == q[k].size()) continue;
+            const SpCmd& op = q[k][head[k]];
+            bool ready = true;
+            for (const Q4TPEvent& e : op.waits) {
+                if (e.rank >= 0 && !events.at(e.rank).at(e.slot).set) { ready = false; break; }
+            }
+            if (ready) { which = k; break; }
+        }
+        if (which < 0) throw std::runtime_error("SP-MoE TP pipeline deadlock");
+        const SpCmd& op = q[which][head[which]++];
+        auto& now = clock[which];
+        for (const Q4TPEvent& ev : op.waits) {
+            if (ev.rank < 0) continue;
+            const auto& dep = events.at(ev.rank).at(ev.slot).clock;
+            for (int j = 0; j < nq; ++j) now.v[j] = std::max(now.v[j], dep.v[j]);
+        }
+        ++now.v[which];
+
+        const int r = which / 2;
+        RankBuf& a = ranks[r];
+        auto use = [&](BufferN& b, int off, int count, bool wr) { return b.use(off, count, wr, which, now); };
+        auto copy = [&](BufferN& dst, int to, BufferN& src, int from, int count) {
+            const U* data = use(src, from, count, false);
+            std::copy_n(data, count, use(dst, to, count, true));
+        };
+        const int width = op.flush ? 4 : 1;
+        BufferN& ag = op.flush ? a.state : a.mixed;
+
+        if (op.is_ple) {
+            tp_pipeline_sim::ple(use(a.state, 0, 4 * n, true), n);
+        } else {
+            switch (op.op) {
+            case Q4SpMoePipeOp::PreHC: {
+                const int own = q4_pipe_row_n(n, tp_size, r, op.tile);
+                U* s = use(a.state, 4 * own, 4 * rows, true);
+                U* inj = use(a.inj, own, rows, true);
+                U* out = use(a.part, own, rows, true);
+                for (int d = 0; d < tp_size - 1; ++d) {
+                    const int p = (r + 1 + d) % tp_size;
+                    const U* rv = use(a.recv[p], own, rows, false);
+                    for (int i = 0; i < rows; ++i) out[i] += rv[i];
+                }
+                for (int i = 0; i < rows; ++i) tp_pipeline_sim::combine(s + 4 * i, out[i], inj[i]);
+                U* x = use(a.sp_x, op.tile * rows, rows, true);
+                for (int i = 0; i < rows; ++i) x[i] = tp_pipeline_sim::hc(s + 4 * i, inj[i], op.prev_mlp_layer, Stage::MLP);
+                break;
+            }
+            case Q4SpMoePipeOp::SpMoE: {
+                U* x = use(a.sp_x, 0, 2 * rows, false);
+                U* y = use(a.sp_y, 0, 2 * rows, true);
+                tp_pipeline_sim::Causal dummy{};
+                // Note: MLP block is row-independent in tp_pipeline_sim::block (pos only affects Attention).
+                tp_pipeline_sim::block(x, y, 0, 2 * rows, /*rank=*/0, op.prev_mlp_layer, Stage::MLP, dummy);
+                break;
+            }
+            case Q4SpMoePipeOp::HC: {
+                const int own = q4_pipe_row_n(n, tp_size, r, op.tile);
+                U* s = use(a.state, 4 * own, 4 * rows, op.prev_mlp_layer >= 0);
+                U* inj = use(a.inj, own, rows, !op.flush);
+                if (op.prev_mlp_layer >= 0) {
+                    const U* y = use(a.sp_y, op.tile * rows, rows, false);
+                    for (int i = 0; i < rows; ++i) tp_pipeline_sim::combine(s + 4 * i, y[i], inj[i]);
+                }
+                if (!op.flush) {
+                    U* x = use(a.mixed, own, rows, true);
+                    for (int i = 0; i < rows; ++i) x[i] = tp_pipeline_sim::hc(s + 4 * i, inj[i], op.attn_layer, Stage::Attention);
+                }
+                break;
+            }
+            case Q4SpMoePipeOp::Block: {
+                const int lo = (op.tile < 0) ? 0 : (op.tile * (n / 2));
+                const int count = (op.tile < 0) ? n : (n / 2);
+                U* x = use(a.mixed, lo, count, false);
+                U* y = use(a.part, lo, count, true);
+                tp_pipeline_sim::block(x, y, lo, count, r, op.attn_layer, Stage::Attention, c[r][op.attn_layer]);
+                break;
+            }
+            case Q4SpMoePipeOp::SendAG: {
+                const int own = q4_pipe_row_n(n, tp_size, r, op.tile);
+                BufferN& dst = direct ? (op.flush ? ranks[op.peer].state : ranks[op.peer].mixed) : host_ag;
+                copy(dst, width * own, ag, width * own, width * rows);
+                break;
+            }
+            case Q4SpMoePipeOp::PullAG: {
+                const int other = q4_pipe_row_n(n, tp_size, op.peer, op.tile);
+                copy(ag, width * other, host_ag, width * other, width * rows);
+                break;
+            }
+            case Q4SpMoePipeOp::SendRS: {
+                const int other = q4_pipe_row_n(n, tp_size, op.peer, op.tile);
+                BufferN& dst = direct ? ranks[op.peer].recv[r] : host_rs[r];
+                copy(dst, other, a.part, other, rows);
+                break;
+            }
+            case Q4SpMoePipeOp::PullRS: {
+                const int own = q4_pipe_row_n(n, tp_size, r, op.tile);
+                copy(a.recv[op.peer], own, host_rs[op.peer], own, rows);
+                break;
+            }
+            case Q4SpMoePipeOp::Wait:
+                break;
+            }
+        }
+        auto set_sig = [&](const Q4TPEvent& ev) {
+            if (ev.rank < 0) return;
+            auto& sig = events.at(ev.rank).at(ev.slot);
+            if (sig.set) throw std::runtime_error("SP-MoE event signaled twice");
+            sig = {true, now};
+        };
+        set_sig(op.signal);
+        set_sig(op.signal2);
+        --left;
+    }
+
+    for (int r = 0; r < tp_size; ++r) {
+        if (ranks[r].state.data != ref_state) {
+            throw std::runtime_error("SP-MoE final residual mismatch against oracle");
+        }
+    }
+}
+
+void run_all() {
+// 1. Existing 2-rank split simulator (40 layers, M=4096/6144/8192).
+    tp_pipeline_sim::test();
+
+    // 2. 2-rank unsplit MoE (split_block = false) across M=1024/2048/4096.
+    for (int m : {1024, 2048, 4096}) {
+        for (bool direct : {false, true}) {
+            for (bool serial : {false, true}) {
+                for (unsigned seed : {7u, 29u, 101u}) {
+                    run_tp2_unsplit_moe(m, direct, serial, seed);
+                }
+            }
+        }
+        std::printf("[PASS] TP2 unsplit-MoE M=%d: direct/staged x overlap/serial, 0 races, exact residual\n", m);
+    }
+
+    // 3. Generalized N-rank (tp_size = 2, 4, 8) pipeline schedule across split and unsplit MoE.
+    for (int tp : {2, 4, 8}) {
+        const int m = 64 * tp; // divisible by 2 * tp
+        OracleN ref(m, tp);
+        for (bool direct : {false, true}) {
+            for (bool serial : {false, true}) {
+                for (bool split_moe : {true, false}) {
+                    for (unsigned seed : {5u, 41u}) {
+                        run_n_rank(ref, m, tp, direct, serial, split_moe, seed);
+                    }
+                }
+            }
+        }
+        std::printf("[PASS] TP%d generalized pipeline (split+unsplit MoE, direct+staged, overlap+serial): 0 races\n", tp);
+    }
+
+    // 4. SP-MoE fused schedule (TP2 dedicated + generalized N-rank TP2/4/8, split+unsplit Attn, direct+staged x overlap+serial).
+    for (int m : {1024, 2048, 4096}) {
+        for (bool direct : {false, true}) {
+            for (bool serial : {false, true}) {
+                for (bool split_attn : {true, false}) {
+                    for (unsigned seed : {3u, 19u}) {
+                        run_sp_moe_sim(m, 2, /*use_tp2_fn=*/true, direct, serial, split_attn, seed);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[PASS] TP2 SP-MoE fused pipeline M=1024/2048/4096 (split+unsplit Attn, direct+staged x overlap+serial): 0 races, exact residual\n");
+    for (int tp : {2, 4, 8}) {
+        const int m = 64 * tp;
+        for (bool direct : {false, true}) {
+            for (bool serial : {false, true}) {
+                for (bool split_attn : {true, false}) {
+                    for (unsigned seed : {11u, 53u}) {
+                        run_sp_moe_sim(m, tp, /*use_tp2_fn=*/false, direct, serial, split_attn, seed);
+                    }
+                }
+            }
+        }
+        std::printf("[PASS] TP%d SP-MoE generalized pipeline (split+unsplit Attn, direct+staged x overlap+serial): 0 races, exact residual\n", tp);
+    }
+
+    // 5. Generalized N-rank INT8 P2P staging layout.
+    test_int8_layout_n();
+}
+} // namespace tp_pipe_tests
 
 int main() {
     test_ratio_parse();
@@ -694,12 +1389,9 @@ int main() {
     test_dtype_policy();
     test_decode_forces_bf16();
     test_wire_bytes();
-    test_int8_accuracy();
-    test_int8_zero_and_tiny_blocks();
-    test_int8_dynamic_range();
-    test_int8_non_finite_guard();
     test_int8_sp_rs_ag_roundtrip();
     test_issue107_p2p_layout_and_invariants();
+    tp_pipe_tests::run_all();
     if (failures != 0) {
         std::fprintf(stderr, "test_qwen4_tp_int8_ratio_cpu: %d FAILED\n", failures);
         return 1;

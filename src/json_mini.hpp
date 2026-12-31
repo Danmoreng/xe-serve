@@ -125,6 +125,7 @@ private:
     const char* s_;
     size_t n_, p_ = 0;
     bool unique_fields_ = false;
+    bool wire_values_ = false;
     Order order_ = Order::None;
 
     void skip_ws() {
@@ -174,17 +175,24 @@ private:
                                 p_ += 6;
                                 cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
                             } else {
+                                if (wire_values_) throw std::runtime_error("JSON unpaired surrogate");
                                 cp = 0xFFFD;
                             }
                         } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                            if (wire_values_) throw std::runtime_error("JSON unpaired surrogate");
                             cp = 0xFFFD;
                         }
                         json_append_utf8(out, cp);
                         break;
                     }
-                    default: out.push_back(c); break;
+                    default:
+                        if (wire_values_) throw std::runtime_error("JSON invalid escape");
+                        out.push_back(c);
+                        break;
                 }
             } else {
+                if (wire_values_ && static_cast<unsigned char>(s_[p_]) < 0x20)
+                    throw std::runtime_error("JSON unescaped control character");
                 out.push_back(s_[p_++]);
             }
         }
@@ -258,6 +266,8 @@ private:
         std::string tok(s_ + start, p_ - start);
         JsonVal v; v.type = JsonVal::Number;
         v.num = std::strtod(tok.c_str(), nullptr);
+        if (wire_values_ && !std::isfinite(v.num))
+            throw std::runtime_error("JSON non-finite number");
         if (tok.find('.') != std::string::npos || tok.find('e') != std::string::npos || tok.find('E') != std::string::npos) {
             v.is_int = false;
             if (!std::isfinite(v.num) || v.num >= 9223372036854775808.0) v.i64 = std::numeric_limits<int64_t>::max();
@@ -289,6 +299,25 @@ public:
         if (jp.p_ != jp.n_) throw std::runtime_error("JSON unexpected data after the first value");
         return v;
     }
+    // Opt in for already UTF-8 checked wire data that will be serialized
+    // again. Refuse silent repairs and non-finite values in nested fields.
+    // The existing generic and embedded-fragment parsers retain their API.
+    static bool try_parse_wire(const std::string& s, JsonVal& out) {
+        try {
+            JsonParser jp(s.data(), s.size());
+            jp.unique_fields_ = true;
+            jp.wire_values_ = true;
+            jp.order_ = Order::All;
+            JsonVal parsed = jp.parse_val(0, true);
+            jp.skip_ws();
+            if (jp.p_ != jp.n_) return false;
+            out = std::move(parsed);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     static bool try_parse_strict(const std::string& s, JsonVal& out, bool unique_fields = false, Order order = Order::None) {
         try {
             out = parse_document(s, unique_fields, order);

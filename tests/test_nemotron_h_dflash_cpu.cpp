@@ -7,7 +7,8 @@
 //     formula in double precision: theta 1e4, dim 128, factor 128, original 8192, beta 32 / 1, ramp dims 25..50).
 //   - The plain-RoPE override applies only to a checkpoint in kNhDflashPlainRope (norm-weights fingerprint and listed
 //     YaRN parameters); any other drafter that lists YaRN keeps it.
-//   - Every unsupported field fails closed.
+//   - The published Cascade-3 DFlash2 config parses: sliding window, convolution groups, selector, plain RoPE.
+//   - Every unsupported field fails closed, for both architectures.
 #include "nemotron_h_dflash_config.hpp"
 
 #include <cmath>
@@ -38,8 +39,25 @@ static const std::string kConfig = R"({
   "train_embed_tokens": false, "use_cache": false, "vocab_size": 131072, "sample_from_anchor": false
 })";
 
-static std::string edit(const std::string& from, const std::string& to) {
-    std::string s = kConfig;
+// leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2 config.json, without the generation defaults.
+static const std::string kDflash2 = R"({
+  "architectures": ["DFlash2DraftModel"], "attention_bias": false, "attention_dropout": 0.0, "attention_sink_bias": false,
+  "block_size": 8, "draft_vocab_size": 131072, "has_embed_tokens": false, "head_dim": 128, "hidden_act": "silu",
+  "hidden_size": 2688, "intermediate_size": 7168, "is_causal": true, "max_position_embeddings": 1048576,
+  "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+  "max_window_layers": 5, "model_type": "qwen3", "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 2,
+  "num_target_layers": null, "partial_rotary_factor": 1.0, "rms_norm_eps": 1e-05,
+  "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 1.0, "rope_type": "default", "use_fope": false},
+  "rope_theta": 10000000, "sliding_window": 2048, "tie_word_embeddings": false, "use_gemma_norm": false,
+  "use_sliding_window": true, "vocab_size": 131072,
+  "dflash_config": {"block_size": 8, "target_layer_ids": [20, 27, 34, 43, 49], "num_target_layers": null, "mask_token_id": 18,
+                    "mask_token": "<|MASK|>", "attention_mode": "gqa", "conv_kernel_size": 2, "conv_group_size": 16,
+                    "selector_rank": 256, "selector_top_k": 16, "output_multiplier": 1.0, "final_logit_softcapping": null,
+                    "projector_type": null, "attention_sink_bias": false, "attention_value_scale": null}
+})";
+
+static std::string edit(const std::string& from, const std::string& to, const std::string& base = kConfig) {
+    std::string s = base;
     const size_t at = s.find(from);
     if (at == std::string::npos) {
         std::printf("  fixture edit not found: %s\n", from.c_str());
@@ -142,6 +160,35 @@ int main() {
     CHECK(rejects(edit(R"("causal": false)", R"("causal": 0)")), "causal must be a boolean");
     CHECK(rejects(edit(R"("vocab_size": 131072)", R"("vocab_size": 900)")), "mask id outside the vocabulary");
     CHECK(rejects("[1, 2]"), "not an object");
+
+    // DFlash2.
+    const NHDFlashConfig e = parse_nemotron_h_dflash_config(kDflash2);
+    CHECK(e.dflash2 && !c.dflash2, "architecture selects DFlash2");
+    CHECK(e.hidden_size == 2688 && e.intermediate_size == 7168 && e.num_layers == 5 && e.num_heads == 32 && e.num_kv_heads == 2, "DFlash2 geometry");
+    CHECK(e.causal && e.sliding_window == 2048 && e.mask_token_id == 18, "DFlash2 causal window / mask id");
+    CHECK(e.conv_group_size == 16 && e.selector_rank == 256 && e.selector_top_k == 16, "DFlash2 convolution / selector");
+    CHECK((e.target_layer_ids == std::vector<int>{20, 27, 34, 43, 49}), "DFlash2 target layer ids");
+    CHECK(e.attention_factor == 1.0f && std::fabs(e.inv_freq[1] - std::pow(1e7, -2.0 / 128.0)) < 1e-6, "DFlash2 plain rope, theta 1e7");
+    const struct { const char *from, *to, *what; } bad[] = {
+        {R"("sliding_window": 2048)", R"("sliding_window": null)", "no window"},
+        {R"(["sliding_attention", "sliding_attention",)", R"(["full_attention", "sliding_attention",)", "full-attention layer"},
+        {R"(["sliding_attention", "sliding_attention",)", R"(["sliding_attention",)", "layer_types size"},
+        {R"("mask_token_id": 18)", R"("mask_token_id": 131072)", "mask id outside the vocabulary"},
+        {R"("dflash_config": {"block_size": 8)", R"("dflash_config": {"block_size": 16)", "block size"},
+        {R"("conv_kernel_size": 2)", R"("conv_kernel_size": 3)", "convolution taps"},
+        {R"("conv_group_size": 16)", R"("conv_group_size": 5)", "convolution groups"},
+        {R"("selector_rank": 256)", R"("selector_rank": 128)", "selector rank"},
+        {R"("selector_top_k": 16)", R"("selector_top_k": 8)", "selector top-k"},
+        {R"("output_multiplier": 1.0)", R"("output_multiplier": 0.5)", "output multiplier"},
+        {R"("projector_type": null)", R"("projector_type": "mlp")", "projector"},
+        {R"("attention_mode": "gqa")", R"("attention_mode": "mla")", "attention mode"},
+        {R"("has_embed_tokens": false)", R"("has_embed_tokens": true)", "own embeddings"},
+        {R"("draft_vocab_size": 131072)", R"("draft_vocab_size": 32768)", "draft vocabulary"},
+        {R"("rope_type": "default")", R"("rope_type": "yarn")", "scaled rope"},
+        {R"("use_fope": false)", R"("use_fope": true)", "fope"},
+        {R"("selector_rank": 256)", R"("selector_rank": 256, "new_field": 1)", "unknown dflash_config field"},
+    };
+    for (const auto& b : bad) CHECK(rejects(edit(b.from, b.to, kDflash2)), (std::string("DFlash2 refuses: ") + b.what).c_str());
 
     std::printf("test_nemotron_h_dflash_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
