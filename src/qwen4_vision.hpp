@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include "host_util.hpp"
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -123,14 +124,7 @@ namespace vision {
 uint16_t f32_to_bf16_host(float f);
 float bf16_to_f32_host(uint16_t b);
 
-inline uint64_t hash_bytes_fnv1a64(const uint8_t* data, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (uint64_t)data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t hash_bytes_fnv1a64(const uint8_t* data, size_t len) noexcept { return xe2::fnv1a64(data, len); }
 
 inline bool decode_base64(std::string_view b64, std::vector<uint8_t>& out, std::string& err) {
     static const int8_t kDec[256] = {

@@ -10,6 +10,8 @@
 //   - scale_t:  [K/256, N] float16 (transposed for coalesced GPU loads across 16-lane subgroups)
 //   - offset_t: [K/256, N] float16 (fractional zero-point: dequant = (q + offset) * scale)
 
+#include "host_util.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -37,61 +39,8 @@ inline uint16_t f32_to_bf16(float f) noexcept {
     return static_cast<uint16_t>(u >> 16);
 }
 
-inline float f16_to_f32(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x3FFu;
-    uint32_t u = 0;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            u = sign;
-        } else {
-            const float v = std::ldexp(static_cast<float>(mant), -24);
-            return sign ? -v : v;
-        }
-    } else if (exp == 31u) {
-        u = sign | 0x7F800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline uint16_t f32_to_f16(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    const uint32_t exp = (u >> 23) & 0xFFu;
-    const uint32_t mant = u & 0x7FFFFFu;
-    if (exp == 255u) {
-        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
-    }
-    int e = static_cast<int>(exp) - 127 + 15;
-    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    if (e <= 0) {
-        if (e < -10) return static_cast<uint16_t>(sign);
-        const uint32_t m = mant | 0x800000u;
-        const int shift = 14 - e;
-        uint32_t r = m >> shift;
-        const uint32_t rem = m & ((1u << shift) - 1u);
-        const uint32_t half = 1u << (shift - 1);
-        if (rem > half || (rem == half && (r & 1u))) ++r;
-        return static_cast<uint16_t>(sign | r);
-    }
-    uint32_t r = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) {
-        ++r;
-        if (r == 0x400u) {
-            r = 0;
-            ++e;
-            if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-        }
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | r);
-}
+using xe2::f16_to_f32;
+using xe2::f32_to_f16;
 
 inline void quantize_row_range(const uint16_t* src_bf16, int N, int K, int G,
                                int r0, int r1,

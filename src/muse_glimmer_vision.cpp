@@ -4,6 +4,7 @@
 #include "muse_glimmer_vision.hpp"
 #include "vision_sidecar.hpp"
 #include "env_flag.hpp"
+#include "host_util.hpp"
 #include "json_mini.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
@@ -45,61 +46,8 @@ inline uint32_t ceil_div_u32(int a, int b) noexcept {
     return static_cast<uint32_t>((a + b - 1) / b);
 }
 
-inline float f16_to_f32_host(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x3FFu;
-    uint32_t u = 0;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            u = sign;
-        } else {
-            const float v = std::ldexp(static_cast<float>(mant), -24);
-            return sign ? -v : v;
-        }
-    } else if (exp == 31u) {
-        u = sign | 0x7F800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline uint16_t f32_to_f16_host(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    const uint32_t exp = (u >> 23) & 0xFFu;
-    const uint32_t mant = u & 0x7FFFFFu;
-    if (exp == 255u) {
-        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
-    }
-    int e = static_cast<int>(exp) - 127 + 15;
-    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    if (e <= 0) {
-        if (e < -10) return static_cast<uint16_t>(sign);
-        const uint32_t m = mant | 0x800000u;
-        const int sh = 14 - e;
-        uint32_t hm = m >> sh;
-        const uint32_t rem = m & ((1u << sh) - 1u);
-        const uint32_t mid = 1u << (sh - 1);
-        if (rem > mid || (rem == mid && (hm & 1u))) ++hm;
-        return static_cast<uint16_t>(sign | hm);
-    }
-    uint32_t hm = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
-        ++hm;
-        if (hm == 0x400u) {
-            hm = 0;
-            ++e;
-            if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-        }
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | hm);
-}
+using xe2::f16_to_f32;
+using xe2::f32_to_f16;
 
 inline size_t tensor_num_elems(const TensorView& tv) noexcept {
     size_t n = 1;
@@ -397,7 +345,7 @@ void read_tensor_bf16_host(const SafetensorsStore& st, SafetensorsStore::H2DStre
     } else if (tv.dtype == "F16") {
         std::vector<uint16_t> tmp(n);
         stream.read_host(st, tv, tmp.data());
-        for (size_t i = 0; i < n; ++i) out[i] = muse_vision::f32_to_bf16(f16_to_f32_host(tmp[i]));
+        for (size_t i = 0; i < n; ++i) out[i] = muse_vision::f32_to_bf16(f16_to_f32(tmp[i]));
     } else if (tv.dtype == "F32") {
         std::vector<float> tmp(n);
         stream.read_host(st, tv, tmp.data());
@@ -416,11 +364,11 @@ void read_tensor_f16_host(const SafetensorsStore& st, SafetensorsStore::H2DStrea
     } else if (tv.dtype == "BF16") {
         std::vector<uint16_t> tmp(n);
         stream.read_host(st, tv, tmp.data());
-        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_host(muse_vision::bf16_to_f32(tmp[i]));
+        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16(muse_vision::bf16_to_f32(tmp[i]));
     } else if (tv.dtype == "F32") {
         std::vector<float> tmp(n);
         stream.read_host(st, tv, tmp.data());
-        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_host(tmp[i]);
+        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16(tmp[i]);
     } else {
         throw std::runtime_error("MuseGlimmerVision: unsupported scale/min dtype '" + tv.dtype + "'");
     }
@@ -447,7 +395,7 @@ void unpack_exl3_linear_bf16(const SafetensorsStore& st, SafetensorsStore::H2DSt
         std::vector<uint16_t> f16;
         read_tensor_f16_host(st, stream, tv, f16);
         std::vector<float> out(f16.size());
-        for (size_t i = 0; i < f16.size(); ++i) out[i] = f16_to_f32_host(f16[i]);
+        for (size_t i = 0; i < f16.size(); ++i) out[i] = f16_to_f32(f16[i]);
         return out;
     };
     const std::vector<float> suh = read_scale(".suh", full_K), svh = read_scale(".svh", full_N);

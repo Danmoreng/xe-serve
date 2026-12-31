@@ -26,6 +26,7 @@
 //   void flush();  // every queued read/write is complete; host buffers may be released after it
 // with slot ranges that never wrap (the cache splits ring ranges at the wrap point).
 #include "host_page_alloc.hpp"
+#include "host_util.hpp"
 #include "prefix_dma.hpp"
 #include <algorithm>
 #include <array>
@@ -147,31 +148,7 @@ inline void gemma4_t2_validate_identity(const Gemma4T2Identity& id) {
 }
 
 // Fast 4-lane 64-bit checksum (integrity, not security).
-inline uint64_t gemma4_t2_checksum(const uint8_t* p, size_t n) {
-    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
-    uint64_t h[4] = {0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ull};
-    auto mix = [](uint64_t a, uint64_t w) {
-        a ^= w;
-        a = (a << 31) | (a >> 33);
-        return a * kMul;
-    };
-    size_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        for (int j = 0; j < 4; ++j) {
-            uint64_t w;
-            std::memcpy(&w, p + i + 8 * j, 8);
-            h[j] = mix(h[j], w);
-        }
-    }
-    uint64_t tail = 0;
-    for (size_t k = 0; i < n; ++i, ++k) {
-        if (k == 8) { h[0] = mix(h[0], tail); tail = 0; k = 0; }
-        tail |= (uint64_t)p[i] << (8 * k);
-    }
-    uint64_t r = mix(h[0], tail) ^ mix(h[1], (uint64_t)n);
-    r = mix(r, h[2]) ^ mix(h[3], r);
-    return r ^ (r >> 29);
-}
+inline uint64_t gemma4_t2_checksum(const uint8_t* p, size_t n) noexcept { return fast_checksum64(p, n); }
 
 // Rows [row0, row0 + rows) of one owner: all K rows, then all V rows, then all scale rows (absent planes skipped).
 struct Gemma4T2Block {

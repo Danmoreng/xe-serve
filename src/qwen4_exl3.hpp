@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include "host_util.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1440,14 +1441,7 @@ inline uint32_t exl3_crc32c(const void* data, size_t len, uint32_t seed = 0u) no
     return ~crc;
 }
 
-inline uint64_t exl3_fnv1a64(uint64_t h, const void* data, size_t len) noexcept {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t exl3_fnv1a64(uint64_t h, const void* data, size_t len) noexcept { return fnv1a64(data, len, h); }
 
 struct Exl3PackLayerDesc {
     uint64_t file_off = 0;

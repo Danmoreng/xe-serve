@@ -3,6 +3,7 @@
 
 #include <span>
 #include "muse_glimmer_model.hpp"
+#include "host_util.hpp"
 #include "muse_lora.hpp"
 #include "muse_int4_defaults.hpp"
 #include "muse_q4_strip.hpp"
@@ -66,61 +67,8 @@ inline uint16_t mg_f2bf_cpu(float f) noexcept {
     return (uint16_t)(u >> 16);
 }
 
-inline float mg_f16_to_f32_cpu(uint16_t h) noexcept {
-    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x3FFu;
-    uint32_t u = 0;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            u = sign;
-        } else {
-            const float v = std::ldexp((float)mant, -24);
-            return sign ? -v : v;
-        }
-    } else if (exp == 31u) {
-        u = sign | 0x7F800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline uint16_t mg_f32_to_f16_cpu(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    const uint32_t exp = (u >> 23) & 0xFFu;
-    const uint32_t mant = u & 0x7FFFFFu;
-    if (exp == 255u) {
-        return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
-    }
-    int e = (int)exp - 127 + 15;
-    if (e >= 31) return (uint16_t)(sign | 0x7C00u);
-    if (e <= 0) {
-        if (e < -10) return (uint16_t)sign;
-        const uint32_t m = mant | 0x800000u;
-        const int sh = 14 - e;
-        uint32_t hm = m >> sh;
-        const uint32_t rem = m & ((1u << sh) - 1u);
-        const uint32_t mid = 1u << (sh - 1);
-        if (rem > mid || (rem == mid && (hm & 1u))) ++hm;
-        return (uint16_t)(sign | hm);
-    }
-    uint32_t hm = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
-        ++hm;
-        if (hm == 0x400u) {
-            hm = 0;
-            ++e;
-            if (e >= 31) return (uint16_t)(sign | 0x7C00u);
-        }
-    }
-    return (uint16_t)(sign | ((uint32_t)e << 10) | hm);
-}
+using xe2::f16_to_f32;
+using xe2::f32_to_f16;
 
 inline uint32_t ceil_div_u32(int a, int b) noexcept {
     return (uint32_t)((a + b - 1) / b);
@@ -340,7 +288,7 @@ void tensor_to_bf16_host(const SafetensorsStore& st, SafetensorsStore::H2DStream
         std::memcpy(out.data(), raw.data() + start_e * 2, count_e * 2);
     } else if (tv.dtype == "F16") {
         const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data()) + start_e;
-        for (size_t i = 0; i < count_e; ++i) out[i] = mg_f2bf_cpu(mg_f16_to_f32_cpu(src[i]));
+        for (size_t i = 0; i < count_e; ++i) out[i] = mg_f2bf_cpu(f16_to_f32(src[i]));
     } else {
         const float* src = reinterpret_cast<const float*>(raw.data()) + start_e;
         for (size_t i = 0; i < count_e; ++i) out[i] = mg_f2bf_cpu(src[i]);
@@ -375,11 +323,11 @@ void tensor_to_f16_host(const SafetensorsStore& st, SafetensorsStore::H2DStream&
         if (tv.dtype == "BF16") {
             uint16_t b = 0;
             std::memcpy(&b, raw.data() + idx * 2, 2);
-            return mg_f32_to_f16_cpu(mg_bf2f_cpu(b));
+            return f32_to_f16(mg_bf2f_cpu(b));
         }
         float f = 0.0f;
         std::memcpy(&f, raw.data() + idx * 4, 4);
-        return mg_f32_to_f16_cpu(f);
+        return f32_to_f16(f);
     };
     for (int r = 0; r < n_rows; ++r) {
         const size_t dbase = (size_t)r * (size_t)n_cols;
@@ -431,8 +379,8 @@ void load_codebook_bf16_host(const SafetensorsStore& st, SafetensorsStore::H2DSt
         const uint8_t* wrow = wp.data() + (size_t)v * (size_t)(rank / 2);
         uint16_t* drow = out.data() + (size_t)v * (size_t)rank;
         for (int g = 0; g < G; ++g) {
-            const float s = mg_f16_to_f32_cpu(sc[(size_t)v * (size_t)G + (size_t)g]);
-            const float o = mg_f16_to_f32_cpu(off[(size_t)v * (size_t)G + (size_t)g]);
+            const float s = f16_to_f32(sc[(size_t)v * (size_t)G + (size_t)g]);
+            const float o = f16_to_f32(off[(size_t)v * (size_t)G + (size_t)g]);
             for (int j = 0; j < 128; ++j) {
                 const uint8_t b = wrow[(size_t)g * 128ULL + (size_t)j];
                 drow[(size_t)g * 256ULL + (size_t)(2 * j)]     = mg_f2bf_cpu(((float)(b & 0xFu) + o) * s);
@@ -456,7 +404,7 @@ float read_scalar_f32(const SafetensorsStore& st, SafetensorsStore::H2DStream& s
     if (tv.dtype == "F16" && tv.nbytes == 2) {
         uint16_t h = 0;
         stream.read_host(st, tv, &h);
-        return mg_f16_to_f32_cpu(h);
+        return f16_to_f32(h);
     }
     throw std::runtime_error("MuseGlimmer: unsupported scalar tensor dtype '" + tv.dtype + "'");
 }
@@ -1020,7 +968,7 @@ struct MuseXeFitqSlot {
         } else if (tv.dtype == "F16" && tv.nbytes == (size_t)total_len * 2u) {
             std::vector<uint16_t> h(total_len);
             st.read_tensor(tv, h.data());
-            for (uint32_t i = 0; i < count; ++i) out[i] = mg_f16_to_f32_cpu(h[begin + i]);
+            for (uint32_t i = 0; i < count; ++i) out[i] = f16_to_f32(h[begin + i]);
         } else if (tv.dtype == "BF16" && tv.nbytes == (size_t)total_len * 2u) {
             std::vector<uint16_t> b(total_len);
             st.read_tensor(tv, b.data());

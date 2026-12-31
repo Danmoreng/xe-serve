@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include "host_util.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -99,14 +100,7 @@ inline std::string jget_str(const JsonVal& o, const char* key, const std::string
 // ---- misc ------------------------------------------------------------------------------------
 
 // FNV-1a 64-bit: a stable, dependency-free digest for deterministic placeholder signatures.
-inline uint64_t fnv1a64(const std::string& s) {
-    uint64_t h = 1469598103934665603ULL;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t fnv1a64(const std::string& s) noexcept { return xe2::fnv1a64(s.data(), s.size()); }
 
 inline std::string hex64(uint64_t v) {
     char buf[24];

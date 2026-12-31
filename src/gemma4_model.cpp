@@ -552,15 +552,7 @@ bool g4_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
     return it != rt.kernel_names_.end() && it->second.rfind("attn_gqa_slm_", 0) == 0;
 }
 
-uint64_t g4_fnv1a64(const void* data, size_t nbytes) noexcept {
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < nbytes; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t g4_fnv1a64(const void* data, size_t nbytes) noexcept { return fnv1a64(data, nbytes); }
 
 struct Gemma4XeFitqSlot {
     L0Runtime* l0 = nullptr;
