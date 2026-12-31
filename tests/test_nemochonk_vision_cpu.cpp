@@ -257,8 +257,9 @@ void check_vision_policy() {
     check(enable_vision_for_slots(4, true, true, 1, 1, 1, 1), "explicit single GPU");
     check(enable_vision_for_slots(2, true, true, 2, 1, 1, 2), "explicit TP2 vision");
     check(enable_vision_for_slots(4, true, true, 2, 1, 1, 2), "explicit TP2 vision with four slots");
+    check(enable_vision_for_slots(16, true, true, 2, 1, 1, 2), "explicit TP2 vision with sixteen slots");
     check(throws([] { enable_vision_for_slots(5, true, true, 1, 1, 1, 1); }), "reject more than four vision slots");
-    check(throws([] { enable_vision_for_slots(5, true, true, 2, 1, 1, 2); }), "reject more than four TP2 vision slots");
+    check(throws([] { enable_vision_for_slots(17, true, true, 2, 1, 1, 2); }), "reject more than sixteen TP2 vision slots");
     check(!enable_vision_for_slots(5, false, true, 1, 1, 1, 1), "text-only servers can use more than four slots");
     check(!enable_vision_for_slots(2, false, true, 2, 1, 1, 2), "TP2 multi-slot vision is opt-in");
     check(throws([] { enable_vision_for_slots(2, true, true, 2, 1, 1, 1); }), "reject TP2 with one selected GPU");
