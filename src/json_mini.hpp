@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -82,31 +83,53 @@ inline void json_append_utf8(std::string& out, uint32_t cp) {
     }
 }
 
-inline std::string json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
+namespace json_mini_detail {
+inline constexpr std::array<uint8_t, 256> make_escape_lut() noexcept {
+    std::array<uint8_t, 256> lut{};
+    for (int i = 0; i < 0x20; ++i) lut[static_cast<size_t>(i)] = 1;
+    lut[static_cast<size_t>('"')] = 1;
+    lut[static_cast<size_t>('\\')] = 1;
+    return lut;
+}
+inline constexpr std::array<uint8_t, 256> kNeedsEscape = make_escape_lut();
+inline constexpr char kHexLower[17] = "0123456789abcdef";
+} // namespace json_mini_detail
+
+inline void json_escape_append(std::string& out, std::string_view s) {
+    out.reserve(out.size() + s.size() + 8);
     out.push_back('"');
-    for (unsigned char c : s) {
+    const char* p = s.data();
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const size_t run_start = i;
+        while (i < n && !json_mini_detail::kNeedsEscape[static_cast<unsigned char>(p[i])]) ++i;
+        if (i > run_start) out.append(p + run_start, i - run_start);
+        if (i >= n) break;
+        const unsigned char c = static_cast<unsigned char>(p[i++]);
         switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
-                    out += buf;
-                } else {
-                    out.push_back((char)c);
-                }
+            case '"':  out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
+            default: {
+                char buf[6] = {'\\', 'u', '0', '0',
+                               json_mini_detail::kHexLower[c >> 4],
+                               json_mini_detail::kHexLower[c & 0x0Fu]};
+                out.append(buf, 6);
                 break;
+            }
         }
     }
     out.push_back('"');
+}
+
+inline std::string json_escape(std::string_view s) {
+    std::string out;
+    json_escape_append(out, s);
     return out;
 }
 
@@ -290,7 +313,7 @@ public:
     // Whole-document parse: throws on a syntax error and on anything after the first value.
     // parse() stops at the end of the first value and ignores the rest, which is right for embedded
     // fragments but accepts `{"a":1} garbage` as a request body.
-    static JsonVal parse_document(const std::string& s, bool unique_fields = false, Order order = Order::None) {
+    static JsonVal parse_document(std::string_view s, bool unique_fields = false, Order order = Order::None) {
         JsonParser jp(s.data(), s.size());
         jp.unique_fields_ = unique_fields;
         jp.order_ = order;
@@ -302,7 +325,7 @@ public:
     // Opt in for already UTF-8 checked wire data that will be serialized
     // again. Refuse silent repairs and non-finite values in nested fields.
     // The existing generic and embedded-fragment parsers retain their API.
-    static bool try_parse_wire(const std::string& s, JsonVal& out) {
+    static bool try_parse_wire(std::string_view s, JsonVal& out) {
         try {
             JsonParser jp(s.data(), s.size());
             jp.unique_fields_ = true;
@@ -318,7 +341,7 @@ public:
         }
     }
 
-    static bool try_parse_strict(const std::string& s, JsonVal& out, bool unique_fields = false, Order order = Order::None) {
+    static bool try_parse_strict(std::string_view s, JsonVal& out, bool unique_fields = false, Order order = Order::None) {
         try {
             out = parse_document(s, unique_fields, order);
             return true;

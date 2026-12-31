@@ -236,6 +236,9 @@ SUITES = [
     cpp("test_mistral_tool_constraint_cpu", srcs=TOK + STRUCT),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     cpp("test_hot_path_zero_alloc_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_serving_moonshot_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_serving_moonshot_asan_cpu", srcs=TOK + STRUCT, flags=PTHREAD,
+        opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_live_repo_bitmask", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_live_repo_structured", srcs=TOK + STRUCT, flags=PTHREAD),
     # Include src/http_server.cpp or link the HTTP stack.

@@ -11,9 +11,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <bitset>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <list>
 #include <filesystem>
@@ -21,6 +23,7 @@
 #include <optional>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -248,12 +251,15 @@ void check_schema(const JsonVal& schema, const JsonVal& root, std::set<const Jso
 }
 
 // Starting in a free JSON string, classify a token as invalid, still in that string,
-// or closing it at the returned byte offset. The suffix after a close is schema-specific.
-int string_token_end(std::string_view bytes) {
+// or closing it at the returned byte offset. Also count exact JSON string characters
+// (plain ASCII, escape, \uXXXX, or UTF-8 codepoint) started before end or closing '"'.
+int string_token_end_and_chars(std::string_view bytes, int& chars) {
+    chars = 0;
     for (size_t i = 0; i < bytes.size();) {
         const auto c = (unsigned char)bytes[i++];
         if (c == '"') return (int)i;
         if (c < 0x20) return -1;
+        ++chars;
         if (c == '\\') {
             if (i == bytes.size()) return 0;
             const auto escape = bytes[i++];
@@ -280,6 +286,43 @@ int string_token_end(std::string_view bytes) {
     return 0;
 }
 
+struct ByteMask {
+    std::array<uint64_t, 4> w{};
+    void set(unsigned char b) noexcept { w[b >> 6] |= 1ull << (b & 63); }
+    bool test(unsigned char b) const noexcept { return ((w[b >> 6] >> (b & 63)) & 1ull) != 0; }
+    void or_with(const ByteMask& o) noexcept {
+        w[0] |= o.w[0];
+        w[1] |= o.w[1];
+        w[2] |= o.w[2];
+        w[3] |= o.w[3];
+    }
+    uint16_t count() const noexcept {
+        return static_cast<uint16_t>(std::popcount(w[0]) + std::popcount(w[1]) +
+                                     std::popcount(w[2]) + std::popcount(w[3]));
+    }
+};
+
+struct RuleHash {
+    size_t operator()(const Rule& r) const noexcept {
+        uint64_t h = 14695981039346656037ull ^ (static_cast<uint64_t>(r.size()) * 0x9e3779b97f4a7c15ull);
+        for (int v : r) {
+            h ^= static_cast<uint32_t>(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+struct StacksHash {
+    size_t operator()(const Stacks& s) const noexcept {
+        RuleHash rh;
+        uint64_t h = 14695981039346656037ull ^ (static_cast<uint64_t>(s.size()) * 0x517cc1b727220a95ull);
+        for (const auto& r : s) {
+            h ^= static_cast<uint64_t>(rh(r)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
 } // namespace
 
 class JsonGrammar {
@@ -287,7 +330,22 @@ public:
     struct DfaState {
         Stacks stacks;
         std::array<int, 256> transitions;
-        explicit DfaState(Stacks s) : stacks(std::move(s)) { transitions.fill(-1); }
+        ByteMask accept_mask{};
+        uint16_t accept_count = 0;
+        bool accepting = false;
+        bool single_stack = false;
+        bool is_key_close = false;
+        DfaState(Stacks s, const std::vector<ByteMask>& terms, bool has_open_object)
+            : stacks(std::move(s)) {
+            transitions.fill(-1);
+            accepting = !stacks.empty() && stacks.front().empty();
+            single_stack = stacks.size() == 1;
+            for (const Rule& path : stacks) {
+                if (!path.empty()) accept_mask.or_with(terms[-path.back() - 1]);
+            }
+            accept_count = accept_mask.count();
+            is_key_close = has_open_object && accept_mask.test(':') && !accept_mask.test('a');
+        }
     };
     struct StateFlags {
         bool accepting = false;
@@ -302,9 +360,15 @@ public:
         std::vector<uint8_t> dense;
         std::vector<uint32_t> packed;
         std::vector<int> conditional;
+        int packed_vocab_n = 0;
+        int packed_count = 0;
+        int packed_first = -1;
+        bool has_packed = false;
+        bool has_conditional = false;
     };
     static constexpr size_t kSparseLimit = 4096;
     static constexpr size_t kMaxCompactMasks = 4096;
+    static constexpr size_t kMaxPackedCompactMasks = 512;
     static constexpr size_t kMaxDenseMasks = 64;
     static constexpr size_t kForcedTopK = 64;
     struct ForcedSummary {
@@ -321,7 +385,7 @@ public:
     int string_body;
     int string_plain;
     std::vector<Rules> rules;
-    std::vector<std::bitset<256>> terms;
+    std::vector<ByteMask> terms;
 
     struct RilSpec {
         bool ascii_delimiters = false; // false: «...» (FlashCUA default), true: <...>
@@ -333,7 +397,7 @@ public:
     bool documents_match(std::string_view text) const {
         if (object_only || ril_mode) return true;
         JsonVal value;
-        return JsonParser::try_parse_strict(std::string(text), value, /*unique_fields=*/true) && matches(value, schema, schema);
+        return JsonParser::try_parse_strict(text, value, /*unique_fields=*/true) && matches(value, schema, schema);
     }
 
     int initial_state() const { return initial_state_; }
@@ -341,14 +405,36 @@ public:
     StateFlags state_flags(int state) const;
     int consume(int state, std::string_view bytes) const;
     std::shared_ptr<const CachedMask> candidates(const std::shared_ptr<const StructuredVocabulary>& vocab, int state) const;
+    std::pair<StateFlags, const CachedMask*> fast_flags_and_raw_mask(
+        const StructuredVocabulary& vocab, int state) const noexcept;
     std::shared_ptr<const ForcedSummary> forced_summary(const std::shared_ptr<const StructuredVocabulary>& vocab, int state) const;
     StructuredGrammarStats cache_stats() const;
 
 private:
+    static constexpr size_t kFastChunkShift = 6;
+    static constexpr size_t kFastChunkSize = 1u << kFastChunkShift;
+    static constexpr size_t kFastMaxChunks = 320; // 20,480 states (matches intern_locked cap)
+    static constexpr uint8_t kFastAccepting = 1u << 0;
+    static constexpr uint8_t kFastSingleStack = 1u << 1;
+    static constexpr uint8_t kFastEmpty = 1u << 2;
+
+    struct FastState {
+        uint8_t flags = 0;
+        std::atomic<const CachedMask*> primary_mask{nullptr};
+        std::array<std::atomic<int32_t>, 256> next{};
+    };
+    struct FastChunk {
+        std::array<FastState, kFastChunkSize> slots{};
+    };
+    struct alignas(64) PaddedCounter {
+        std::atomic<uint64_t> value{0};
+    };
+
     struct VocabMaskCache {
         std::weak_ptr<const StructuredVocabulary> vocab;
         std::unordered_map<int, std::shared_ptr<const CachedMask>> mask_cache;
         size_t dense_mask_count = 0;
+        size_t packed_compact_count = 0;
         std::unordered_map<int, std::shared_ptr<const ForcedSummary>> forced_summaries;
     };
 
@@ -357,17 +443,75 @@ private:
     bool has_open_object_ = false;
     std::array<int, 256> chars_{};
     std::map<const JsonVal*, int> compiled_;
+    // Maps chain[k-1] -> {k, chain[k]} for compile_bounded_string(maxLength) fast path.
+    std::unordered_map<int, std::pair<int, int>> bounded_string_info_;
 
-    mutable std::mutex cache_mu_;
-    mutable std::map<Stacks, int> state_ids_;
+    mutable std::shared_mutex cache_mu_;
+    mutable std::unordered_map<Stacks, int, StacksHash> state_ids_;
     mutable std::vector<DfaState> dfa_;
     mutable std::vector<VocabMaskCache> vocab_caches_;
-    mutable uint64_t mask_hits_ = 0;
-    mutable uint64_t mask_misses_ = 0;
+    mutable std::array<std::atomic<FastChunk*>, kFastMaxChunks> fast_chunks_{};
+    mutable std::vector<std::unique_ptr<FastChunk>> owned_fast_chunks_;
+    mutable std::atomic<int> fast_state_count_{0};
+    mutable std::atomic<uint64_t> primary_vocab_id_{0};
+    mutable std::vector<std::shared_ptr<const CachedMask>> fast_pinned_masks_;
+    mutable size_t fast_pinned_dense_count_ = 0;
+    mutable std::array<PaddedCounter, 16> mask_hit_stripes_{};
+    mutable std::atomic<uint64_t> mask_misses_{0};
+
+    void record_mask_hit() const noexcept {
+        static std::atomic<uint32_t> next_stripe{0};
+        static thread_local const size_t stripe = next_stripe.fetch_add(1, std::memory_order_relaxed) & 15u;
+        mask_hit_stripes_[stripe].value.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void publish_fast_state_locked(int id, const DfaState& st) const {
+        if (id < 0 || static_cast<size_t>(id) >= kFastMaxChunks * kFastChunkSize) return;
+        const size_t chunk_idx = static_cast<size_t>(id) >> kFastChunkShift;
+        FastChunk* chunk = fast_chunks_[chunk_idx].load(std::memory_order_relaxed);
+        if (!chunk) {
+            auto owned = std::make_unique<FastChunk>();
+            chunk = owned.get();
+            owned_fast_chunks_.push_back(std::move(owned));
+            fast_chunks_[chunk_idx].store(chunk, std::memory_order_release);
+        }
+        auto& slot = chunk->slots[static_cast<size_t>(id) & (kFastChunkSize - 1)];
+        slot.flags = static_cast<uint8_t>((st.accepting ? kFastAccepting : 0u) |
+                                          (st.single_stack ? kFastSingleStack : 0u) |
+                                          (st.stacks.empty() ? kFastEmpty : 0u));
+        slot.primary_mask.store(nullptr, std::memory_order_relaxed);
+        for (int b = 0; b < 256; ++b) {
+            slot.next[b].store(st.accept_mask.test(static_cast<unsigned char>(b)) ? -2 : 0,
+                               std::memory_order_relaxed);
+        }
+        fast_state_count_.store(id + 1, std::memory_order_release);
+    }
+
+    void publish_fast_mask_locked(uint64_t vocab_id, int state, const std::shared_ptr<const CachedMask>& cm) const {
+        if (!cm || state < 0 || state >= fast_state_count_.load(std::memory_order_relaxed)) return;
+        uint64_t primary = primary_vocab_id_.load(std::memory_order_relaxed);
+        if (primary == 0) {
+            primary_vocab_id_.store(vocab_id, std::memory_order_release);
+            primary = vocab_id;
+        }
+        if (vocab_id != primary) return;
+        FastChunk* chunk = fast_chunks_[static_cast<size_t>(state) >> kFastChunkShift].load(std::memory_order_relaxed);
+        if (!chunk) return;
+        auto& slot = chunk->slots[static_cast<size_t>(state) & (kFastChunkSize - 1)];
+        if (slot.primary_mask.load(std::memory_order_relaxed) != nullptr) return;
+        if (cm->kind == CachedMask::Kind::Dense) {
+            if (fast_pinned_dense_count_ >= kMaxDenseMasks) return;
+            ++fast_pinned_dense_count_;
+        } else if (fast_pinned_masks_.size() >= kMaxPackedCompactMasks) {
+            return;
+        }
+        fast_pinned_masks_.push_back(cm);
+        slot.primary_mask.store(cm.get(), std::memory_order_release);
+    }
 
     int term(std::initializer_list<std::pair<int, int>> ranges) {
         auto& bytes = terms.emplace_back();
-        for (const auto& [low, high] : ranges) for (int i = low; i <= high; ++i) bytes.set(i);
+        for (const auto& [low, high] : ranges) for (int i = low; i <= high; ++i) bytes.set(static_cast<unsigned char>(i));
         return -(int)terms.size();
     }
     int ch(unsigned char c) {
@@ -398,19 +542,15 @@ private:
     int intern_locked(Stacks pending_stacks) const;
     int transit_locked(int state, unsigned char byte) const;
     bool accepting_locked(int state) const {
-        return !dfa_[state].stacks.empty() && dfa_[state].stacks.front().empty();
-    }
-    bool can_accept_byte_locked(int state, unsigned char byte) const {
-        for (const Rule& path : dfa_[state].stacks) {
-            if (!path.empty() && terms[-path.back() - 1].test(byte)) return true;
-        }
-        return false;
+        return dfa_[state].accepting;
     }
     bool is_key_close_state_locked(int state) const {
-        return has_open_object_ && can_accept_byte_locked(state, ':') && !can_accept_byte_locked(state, 'a');
+        return dfa_[state].is_key_close;
     }
     int consume_locked(int state, std::string_view bytes) const;
     bool free_string_locked(int state) const;
+    int bounded_string_locked(int state) const;
+    const VocabMaskCache* find_vocab_cache_shared(const std::shared_ptr<const StructuredVocabulary>& vocab) const;
     VocabMaskCache& vocab_cache_locked(const std::shared_ptr<const StructuredVocabulary>& vocab) const;
     std::shared_ptr<const CachedMask> candidates_locked(VocabMaskCache& vc, const StructuredVocabulary& vocab, int state) const;
 };
@@ -596,6 +736,7 @@ int JsonGrammar::compile_bounded_string(int max_len) {
         alts.push_back({ch('"')});
         if (k > 0) {
             const int next = chain[(size_t)(k - 1)];
+            bounded_string_info_.emplace(next, std::make_pair(k, chain[(size_t)k]));
             alts.push_back({string_plain, next});
             alts.push_back({ch('\\'), esc, next});
             alts.push_back({ch('\\'), ch('u'), hex, hex, hex, hex, next});
@@ -740,58 +881,186 @@ std::string_view trim_json_ws_right(std::string_view sv) {
 
 class StructuredVocabulary {
 public:
-    struct Node { int edge = -1; std::vector<int> tokens; };
-    struct Edge { unsigned char byte; int next; int sibling; };
-    std::vector<Node> nodes{1};
-    std::vector<Edge> edges;
+    struct Node {
+        uint32_t edge_start = 0;
+        uint32_t edge_end = 0;
+        uint32_t tok_start = 0;
+        uint32_t tok_end = 0;
+        int32_t dense_table_idx = -1;
+    };
+    struct ClosingString {
+        int token = 0;
+        uint16_t prefix_chars = 0;
+        std::string tail;
+    };
+    uint64_t vocab_id = 0;
+    std::vector<Node> nodes;
+    std::vector<uint8_t> edge_bytes;
+    std::vector<int32_t> edge_next;
+    std::vector<int> trie_tokens;
+    std::vector<std::array<int32_t, 256>> dense_tables;
     std::vector<std::string> raw_tokens;
     std::vector<uint8_t> string_body_mask;
+    std::vector<uint16_t> string_body_chars;
+    std::vector<std::vector<int>> string_body_by_chars;
     std::vector<uint32_t> string_body_words;
+    int string_body_count = 0;
+    int string_body_first = -1;
+    uint16_t max_string_body_chars = 0;
     std::vector<int> non_string_body_ids;
-    std::vector<std::pair<int, std::string>> closing_strings;
+    std::vector<ClosingString> closing_strings;
     std::vector<std::pair<int, std::string>> reasoning_tails;
     std::unordered_map<int, std::string_view> reasoning_tail_by_id;
 
     explicit StructuredVocabulary(const Tokenizer& tok)
-        : raw_tokens(tok.vocab_size()), string_body_mask(tok.vocab_size()),
+        : vocab_id([]() {
+              static std::atomic<uint64_t> next_id{1};
+              return next_id.fetch_add(1, std::memory_order_relaxed);
+          }()),
+          raw_tokens(tok.vocab_size()), string_body_mask(tok.vocab_size()),
+          string_body_chars(tok.vocab_size(), 0),
           string_body_words((tok.vocab_size() + 31) / 32, 0) {
+        const int vocab_n = static_cast<int>(tok.vocab_size());
         non_string_body_ids.reserve(tok.vocab_size() / 4);
-        for (int i = 0; i < (int)tok.vocab_size(); ++i) {
+        struct SortItem {
+            std::string_view sv;
+            int id;
+        };
+        std::array<std::vector<SortItem>, 256> buckets;
+        size_t total_trie_tokens = 0;
+        for (int i = 0; i < vocab_n; ++i) {
             if (tok.is_special_token(i)) {
                 non_string_body_ids.push_back(i);
                 continue;
             }
-            const auto bytes = tok.decode_token_raw(i, true);
-            if (bytes.empty()) {
+            const std::string_view bv = tok.decode_token_bytes_view(i, true);
+            if (bv.empty()) {
                 non_string_body_ids.push_back(i);
                 continue;
             }
-            raw_tokens[i] = bytes;
+            raw_tokens[i].assign(bv.data(), bv.size());
+            const std::string_view stored(raw_tokens[i]);
             // All supported reasoning end tags close with '>'. Only tokens with
             // bytes after that character can include an invalid JSON suffix.
-            if (bytes.find('>') < bytes.size() - 1) reasoning_tails.emplace_back(i, bytes);
-            const int end_of_string = string_token_end(bytes);
+            if (stored.find('>') < stored.size() - 1) reasoning_tails.emplace_back(i, raw_tokens[i]);
+            int chars = 0;
+            const int end_of_string = string_token_end_and_chars(stored, chars);
+            const uint16_t clamped_chars = static_cast<uint16_t>(std::min<int>(chars, 65535));
             if (end_of_string == 0) {
                 string_body_mask[i] = 1;
+                string_body_chars[i] = clamped_chars;
                 string_body_words[i >> 5] |= 1u << (i & 31);
+                ++string_body_count;
+                if (string_body_first < 0) string_body_first = i;
+                if (clamped_chars > max_string_body_chars) max_string_body_chars = clamped_chars;
             } else {
                 non_string_body_ids.push_back(i);
-                if (end_of_string > 0) closing_strings.emplace_back(i, bytes.substr(end_of_string));
-            }
-            int n = 0;
-            for (const unsigned char byte : bytes) {
-                int e = nodes[n].edge;
-                while (e >= 0 && edges[e].byte != byte) e = edges[e].sibling;
-                if (e < 0) {
-                    e = (int)edges.size();
-                    edges.push_back({byte, (int)nodes.size(), nodes[n].edge});
-                    nodes[n].edge = e;
-                    nodes.emplace_back();
+                if (end_of_string > 0) {
+                    closing_strings.push_back({i, clamped_chars, raw_tokens[i].substr(static_cast<size_t>(end_of_string))});
                 }
-                n = edges[e].next;
             }
-            nodes[n].tokens.push_back(i);
+            buckets[static_cast<unsigned char>(stored[0])].push_back({stored, i});
+            ++total_trie_tokens;
         }
+        // Build char-length buckets for O(|matching|) bounded-string masks.
+        string_body_by_chars.resize(static_cast<size_t>(max_string_body_chars) + 1u);
+        std::vector<size_t> char_counts(static_cast<size_t>(max_string_body_chars) + 1u, 0);
+        for (int i = 0; i < vocab_n; ++i) {
+            if (string_body_mask[i]) ++char_counts[string_body_chars[i]];
+        }
+        for (size_t c = 0; c < char_counts.size(); ++c) {
+            string_body_by_chars[c].reserve(char_counts[c]);
+        }
+        for (int i = 0; i < vocab_n; ++i) {
+            if (string_body_mask[i]) string_body_by_chars[string_body_chars[i]].push_back(i);
+        }
+        std::sort(closing_strings.begin(), closing_strings.end(), [](const ClosingString& a, const ClosingString& b) {
+            if (a.prefix_chars != b.prefix_chars) return a.prefix_chars < b.prefix_chars;
+            return a.token < b.token;
+        });
+
+        // Sort 256 first-byte buckets and build flat CSR trie in one iterative pass.
+        std::vector<SortItem> items;
+        items.reserve(total_trie_tokens);
+        for (auto& bucket : buckets) {
+            if (bucket.empty()) continue;
+            std::sort(bucket.begin(), bucket.end(), [](const SortItem& a, const SortItem& b) {
+                if (a.sv != b.sv) return a.sv < b.sv;
+                return a.id < b.id;
+            });
+            items.insert(items.end(), bucket.begin(), bucket.end());
+            bucket.clear();
+            bucket.shrink_to_fit();
+        }
+
+        nodes.reserve(total_trie_tokens * 2 + 1);
+        edge_bytes.reserve(total_trie_tokens * 2);
+        edge_next.reserve(total_trie_tokens * 2);
+        trie_tokens.reserve(total_trie_tokens);
+        nodes.emplace_back(); // root node 0
+
+        struct BuildFrame {
+            int node;
+            size_t lo;
+            size_t hi;
+            size_t depth;
+        };
+        struct Run {
+            uint8_t byte;
+            size_t lo;
+            size_t hi;
+            int child;
+        };
+        std::vector<BuildFrame> stack;
+        stack.reserve(256);
+        stack.push_back({0, 0, items.size(), 0});
+        std::vector<Run> runs;
+        runs.reserve(256);
+
+        while (!stack.empty()) {
+            const BuildFrame f = stack.back();
+            stack.pop_back();
+            size_t cur = f.lo;
+            const uint32_t tok_start = static_cast<uint32_t>(trie_tokens.size());
+            while (cur < f.hi && items[cur].sv.size() == f.depth) {
+                trie_tokens.push_back(items[cur].id);
+                ++cur;
+            }
+            const uint32_t tok_end = static_cast<uint32_t>(trie_tokens.size());
+            nodes[f.node].tok_start = tok_start;
+            nodes[f.node].tok_end = tok_end;
+            if (cur == f.hi) continue;
+
+            runs.clear();
+            while (cur < f.hi) {
+                const uint8_t b = static_cast<uint8_t>(items[cur].sv[f.depth]);
+                const size_t run_lo = cur++;
+                while (cur < f.hi && static_cast<uint8_t>(items[cur].sv[f.depth]) == b) ++cur;
+                runs.push_back({b, run_lo, cur, -1});
+            }
+
+            const uint32_t edge_start = static_cast<uint32_t>(edge_bytes.size());
+            for (auto& run : runs) {
+                run.child = static_cast<int>(nodes.size());
+                nodes.emplace_back();
+                edge_bytes.push_back(run.byte);
+                edge_next.push_back(run.child);
+            }
+            const uint32_t edge_end = static_cast<uint32_t>(edge_bytes.size());
+            nodes[f.node].edge_start = edge_start;
+            nodes[f.node].edge_end = edge_end;
+            if (runs.size() >= 16) {
+                const int32_t dt_idx = static_cast<int32_t>(dense_tables.size());
+                auto& tbl = dense_tables.emplace_back();
+                tbl.fill(-1);
+                for (const auto& run : runs) tbl[run.byte] = run.child;
+                nodes[f.node].dense_table_idx = dt_idx;
+            }
+            for (size_t r = runs.size(); r-- > 0;) {
+                stack.push_back({runs[r].child, runs[r].lo, runs[r].hi, f.depth + 1});
+            }
+        }
+
         reasoning_tail_by_id.reserve(reasoning_tails.size() * 2 + 1);
         for (const auto& [id, bytes] : reasoning_tails) {
             reasoning_tail_by_id.emplace(id, std::string_view(bytes));
@@ -800,13 +1069,16 @@ public:
 };
 
 int JsonGrammar::intern_locked(Stacks pending_stacks) const {
-    std::set<Rule> ready, visited;
+    std::vector<Rule> ready;
+    ready.reserve(pending_stacks.size() + 8);
+    std::unordered_set<Rule, RuleHash> visited;
+    visited.reserve(pending_stacks.size() * 2 + 16);
     while (!pending_stacks.empty()) {
         Rule path = std::move(pending_stacks.back());
         pending_stacks.pop_back();
         if (path.size() > 4096 || visited.size() > 4096) bad_schema("grammar state is too complex");
         if (path.empty() || path.back() < 0) {
-            ready.insert(std::move(path));
+            ready.push_back(std::move(path));
             continue;
         }
         if (!visited.insert(path).second) continue;
@@ -818,19 +1090,22 @@ int JsonGrammar::intern_locked(Stacks pending_stacks) const {
             pending_stacks.push_back(std::move(next));
         }
     }
-    Stacks normalized(ready.begin(), ready.end());
-    const auto existing = state_ids_.find(normalized);
+    std::sort(ready.begin(), ready.end());
+    ready.erase(std::unique(ready.begin(), ready.end()), ready.end());
+    const auto existing = state_ids_.find(ready);
     if (existing != state_ids_.end()) return existing->second;
     // 20480 (8192 before whitespace was bounded): pretty-printed output takes about 2x the states it
     // did with unbounded ws*, and this keeps a ~400-property schema within the cap.
     if (dfa_.size() >= 20480) bad_schema("too many grammar states");
     const int id = (int)dfa_.size();
-    state_ids_.emplace(normalized, id);
-    dfa_.emplace_back(std::move(normalized));
+    state_ids_.emplace(ready, id);
+    dfa_.emplace_back(std::move(ready), terms, has_open_object_);
+    publish_fast_state_locked(id, dfa_.back());
     return id;
 }
 
 int JsonGrammar::transit_locked(int state, unsigned char byte) const {
+    if (!dfa_[state].accept_mask.test(byte)) return 0;
     int result = dfa_[state].transitions[byte];
     if (result >= 0) return result;
     Stacks next;
@@ -843,6 +1118,12 @@ int JsonGrammar::transit_locked(int state, unsigned char byte) const {
     }
     result = intern_locked(std::move(next));
     dfa_[state].transitions[byte] = result;
+    if (state >= 0 && static_cast<size_t>(state) < kFastMaxChunks * kFastChunkSize) {
+        if (FastChunk* chunk = fast_chunks_[static_cast<size_t>(state) >> kFastChunkShift].load(std::memory_order_relaxed)) {
+            chunk->slots[static_cast<size_t>(state) & (kFastChunkSize - 1)].next[byte].store(
+                result, std::memory_order_release);
+        }
+    }
     return result;
 }
 
@@ -867,15 +1148,65 @@ bool JsonGrammar::free_string_locked(int state) const {
     return false;
 }
 
+int JsonGrammar::bounded_string_locked(int state) const {
+    if (bounded_string_info_.empty()) return 0;
+    for (const Rule& path : dfa_[state].stacks) {
+        if (path.size() < 2 || path.back() != string_plain) continue;
+        const auto it = bounded_string_info_.find(path[path.size() - 2]);
+        if (it == bounded_string_info_.end()) continue;
+        Rule body = path;
+        body.pop_back();
+        body.back() = it->second.second; // chain[k]
+        // Exact closure equality proves no other active alternatives (e.g., enum/oneOf sibling).
+        return intern_locked({std::move(body)}) == state ? it->second.first : 0;
+    }
+    return 0;
+}
+
 JsonGrammar::StateFlags JsonGrammar::state_flags(int state) const {
-    std::lock_guard<std::mutex> lock(cache_mu_);
-    const auto& stacks = dfa_[state].stacks;
-    return {!stacks.empty() && stacks.front().empty(), stacks.size() == 1};
+    if (state >= 0 && state < fast_state_count_.load(std::memory_order_acquire)) {
+        const FastChunk* chunk =
+            fast_chunks_[static_cast<size_t>(state) >> kFastChunkShift].load(std::memory_order_acquire);
+        const uint8_t f = chunk->slots[static_cast<size_t>(state) & (kFastChunkSize - 1)].flags;
+        return {(f & kFastAccepting) != 0, (f & kFastSingleStack) != 0};
+    }
+    std::shared_lock<std::shared_mutex> lock(cache_mu_);
+    const auto& st = dfa_[state];
+    return {st.accepting, st.single_stack};
 }
 
 int JsonGrammar::consume(int state, std::string_view bytes) const {
-    std::lock_guard<std::mutex> lock(cache_mu_);
+    if (state >= 0 && state < fast_state_count_.load(std::memory_order_acquire)) {
+        int s = state;
+        const FastChunk* chunk =
+            fast_chunks_[static_cast<size_t>(s) >> kFastChunkShift].load(std::memory_order_acquire);
+        const FastState* slot = &chunk->slots[static_cast<size_t>(s) & (kFastChunkSize - 1)];
+        if (slot->flags & kFastEmpty) return -1;
+        bool miss = false;
+        for (const unsigned char byte : bytes) {
+            const int32_t next = slot->next[byte].load(std::memory_order_acquire);
+            if (next == 0) return -1;
+            if (next < 0) {
+                miss = true;
+                break;
+            }
+            s = next;
+            chunk = fast_chunks_[static_cast<size_t>(s) >> kFastChunkShift].load(std::memory_order_acquire);
+            slot = &chunk->slots[static_cast<size_t>(s) & (kFastChunkSize - 1)];
+            if (slot->flags & kFastEmpty) return -1;
+        }
+        if (!miss) return s;
+    }
+    std::unique_lock<std::shared_mutex> lock(cache_mu_);
     return consume_locked(state, bytes);
+}
+
+const JsonGrammar::VocabMaskCache* JsonGrammar::find_vocab_cache_shared(
+    const std::shared_ptr<const StructuredVocabulary>& vocab) const {
+    for (const auto& entry : vocab_caches_) {
+        if (!entry.vocab.owner_before(vocab) && !vocab.owner_before(entry.vocab)) return &entry;
+    }
+    return nullptr;
 }
 
 JsonGrammar::VocabMaskCache& JsonGrammar::vocab_cache_locked(
@@ -893,87 +1224,62 @@ JsonGrammar::VocabMaskCache& JsonGrammar::vocab_cache_locked(
 std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates_locked(
     VocabMaskCache& vc, const StructuredVocabulary& vocabulary, int state) const {
     if (const auto found = vc.mask_cache.find(state); found != vc.mask_cache.end()) {
-        ++mask_hits_;
+        record_mask_hit();
+        publish_fast_mask_locked(vocabulary.vocab_id, state, found->second);
         return found->second;
     }
-    ++mask_misses_;
+    mask_misses_.fetch_add(1, std::memory_order_relaxed);
     if (vc.mask_cache.size() >= kMaxCompactMasks) {
         vc.mask_cache.clear();
         vc.dense_mask_count = 0;
+        vc.packed_compact_count = 0;
     }
     auto entry = std::make_shared<CachedMask>();
+    const int vocab_n = static_cast<int>(vocabulary.string_body_mask.size());
+    const size_t words = (static_cast<size_t>(vocab_n) + 31) / 32;
+    const auto store_and_publish = [&](std::shared_ptr<CachedMask> created) -> std::shared_ptr<const CachedMask> {
+        auto stored = vc.mask_cache.emplace(state, std::move(created)).first->second;
+        publish_fast_mask_locked(vocabulary.vocab_id, state, stored);
+        return stored;
+    };
     const auto mark = [&](int s, bool saw_key_close) -> uint8_t {
-        if (!object_only && accepting_locked(s) && dfa_[s].stacks.size() == 1) return 2;
+        if (!object_only && accepting_locked(s) && dfa_[s].single_stack) return 2;
         if (has_open_object_ && saw_key_close) return 3;
         return 1;
     };
-    if (free_string_locked(state)) {
-        entry->kind = CachedMask::Kind::FreeString;
-        const int closing = transit_locked(state, '"');
-        const bool closing_is_key = is_key_close_state_locked(closing);
-        entry->entries.reserve(vocabulary.closing_strings.size());
-        for (const auto& [token, tail] : vocabulary.closing_strings) {
-            bool saw_key_close = closing_is_key;
-            int next = closing;
-            if (dfa_[next].stacks.empty()) {
-                next = -1;
-            } else {
-                for (const unsigned char byte : tail) {
-                    next = transit_locked(next, byte);
-                    if (dfa_[next].stacks.empty()) {
-                        next = -1;
-                        break;
-                    }
-                    if (!saw_key_close && byte == '"' && is_key_close_state_locked(next)) {
-                        saw_key_close = true;
-                    }
-                }
-            }
-            if (next >= 0) entry->entries.emplace_back(token, mark(next, saw_key_close));
+    const auto pack_compact = [&](CachedMask& e, bool base_string_body) {
+        if (vc.packed_compact_count >= kMaxPackedCompactMasks) return;
+        int pcount = 0;
+        int pfirst = -1;
+        if (base_string_body) {
+            e.packed = vocabulary.string_body_words;
+            pcount = vocabulary.string_body_count;
+            pfirst = vocabulary.string_body_first;
+        } else {
+            e.packed.assign(words, 0);
         }
-        return vc.mask_cache.emplace(state, std::move(entry)).first->second;
-    }
-    std::vector<std::pair<int, uint8_t>> sparse;
-    sparse.reserve(256);
-    std::vector<uint8_t> dense;
-    bool is_dense = false;
-    struct WalkStep {
-        int node;
-        int state;
-        bool saw_key_close;
+        bool cond = false;
+        for (const auto& [tok_id, st] : e.entries) {
+            if (st == 1) {
+                const uint32_t bit = 1u << (tok_id & 31);
+                if (!(e.packed[tok_id >> 5] & bit)) {
+                    e.packed[tok_id >> 5] |= bit;
+                    ++pcount;
+                    if (pfirst < 0 || tok_id < pfirst) pfirst = tok_id;
+                }
+            } else {
+                cond = true;
+            }
+        }
+        if ((vocab_n & 31) && !e.packed.empty()) e.packed.back() &= (1u << (vocab_n & 31)) - 1u;
+        e.packed_vocab_n = vocab_n;
+        e.packed_count = pcount;
+        e.packed_first = pfirst;
+        e.has_packed = true;
+        e.has_conditional = cond;
+        ++vc.packed_compact_count;
     };
-    std::vector<WalkStep> pending_walk{{0, state, false}};
-    while (!pending_walk.empty()) {
-        const auto [n, s, saw_key_close] = pending_walk.back();
-        pending_walk.pop_back();
-        const auto& node = vocabulary.nodes[n];
-        const uint8_t status = mark(s, saw_key_close);
-        for (int token : node.tokens) {
-            if (!is_dense) {
-                if (sparse.size() < kSparseLimit) {
-                    sparse.emplace_back(token, status);
-                } else {
-                    dense.assign(vocabulary.string_body_mask.size(), 0);
-                    for (const auto& [t, st] : sparse) dense[t] = st;
-                    sparse.clear();
-                    sparse.shrink_to_fit();
-                    dense[token] = status;
-                    is_dense = true;
-                }
-            } else {
-                dense[token] = status;
-            }
-        }
-        for (int e = node.edge; e >= 0; e = vocabulary.edges[e].sibling) {
-            const auto& edge = vocabulary.edges[e];
-            const int next = transit_locked(s, edge.byte);
-            if (!dfa_[next].stacks.empty()) {
-                const bool next_kc = saw_key_close || (edge.byte == '"' && is_key_close_state_locked(next));
-                pending_walk.push_back({edge.next, next, next_kc});
-            }
-        }
-    }
-    if (is_dense) {
+    const auto evict_dense_if_needed = [&]() {
         size_t dense_total = 0;
         for (const auto& cache : vocab_caches_) dense_total += cache.dense_mask_count;
         if (dense_total >= kMaxDenseMasks) {
@@ -985,26 +1291,240 @@ std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates_locked(
                 cache.dense_mask_count = 0;
             }
         }
+    };
+    const auto collect_closing = [&](int closing, bool closing_is_key, int max_prefix_chars,
+                                     std::vector<std::pair<int, uint8_t>>& out) {
+        if (dfa_[closing].stacks.empty()) return;
+        out.reserve(vocabulary.closing_strings.size());
+        for (const auto& cs : vocabulary.closing_strings) {
+            if (max_prefix_chars >= 0 && static_cast<int>(cs.prefix_chars) > max_prefix_chars) break;
+            bool saw_key_close = closing_is_key;
+            int next = closing;
+            for (const unsigned char byte : cs.tail) {
+                next = transit_locked(next, byte);
+                if (dfa_[next].stacks.empty()) {
+                    next = -1;
+                    break;
+                }
+                if (!saw_key_close && byte == '"' && is_key_close_state_locked(next)) {
+                    saw_key_close = true;
+                }
+            }
+            if (next >= 0) out.emplace_back(cs.token, mark(next, saw_key_close));
+        }
+    };
+
+    if (free_string_locked(state)) {
+        entry->kind = CachedMask::Kind::FreeString;
+        const int closing = transit_locked(state, '"');
+        const bool closing_is_key = is_key_close_state_locked(closing);
+        collect_closing(closing, closing_is_key, -1, entry->entries);
+        pack_compact(*entry, /*base_string_body=*/true);
+        return store_and_publish(std::move(entry));
+    }
+
+    if (const int max_rem = bounded_string_locked(state); max_rem > 0) {
+        const int closing = transit_locked(state, '"');
+        const bool closing_is_key = is_key_close_state_locked(closing);
+        if (max_rem >= static_cast<int>(vocabulary.max_string_body_chars)) {
+            entry->kind = CachedMask::Kind::FreeString;
+            collect_closing(closing, closing_is_key, max_rem, entry->entries);
+            pack_compact(*entry, /*base_string_body=*/true);
+            return store_and_publish(std::move(entry));
+        }
+        std::vector<std::pair<int, uint8_t>> closing_allowed;
+        collect_closing(closing, closing_is_key, max_rem, closing_allowed);
+        size_t body_total = 0;
+        const int lim = std::min<int>(max_rem, static_cast<int>(vocabulary.string_body_by_chars.size()) - 1);
+        for (int c = 1; c <= lim; ++c) body_total += vocabulary.string_body_by_chars[c].size();
+        if (body_total + closing_allowed.size() <= kSparseLimit) {
+            entry->kind = CachedMask::Kind::Sparse;
+            entry->entries.reserve(body_total + closing_allowed.size());
+            for (int c = 1; c <= lim; ++c) {
+                for (int tok : vocabulary.string_body_by_chars[c]) entry->entries.emplace_back(tok, uint8_t{1});
+            }
+            entry->entries.insert(entry->entries.end(), closing_allowed.begin(), closing_allowed.end());
+            pack_compact(*entry, /*base_string_body=*/false);
+            return store_and_publish(std::move(entry));
+        }
+        evict_dense_if_needed();
+        entry->kind = CachedMask::Kind::Dense;
+        entry->dense.assign(static_cast<size_t>(vocab_n), 0);
+        entry->packed.assign(words, 0);
+        int pcount = 0;
+        int pfirst = -1;
+        for (int c = 1; c <= lim; ++c) {
+            for (int tok : vocabulary.string_body_by_chars[c]) {
+                entry->dense[tok] = 1;
+                entry->packed[tok >> 5] |= 1u << (tok & 31);
+                ++pcount;
+                if (pfirst < 0 || tok < pfirst) pfirst = tok;
+            }
+        }
+        for (const auto& [tok, st] : closing_allowed) {
+            entry->dense[tok] = st;
+            if (st == 1) {
+                const uint32_t bit = 1u << (tok & 31);
+                if (!(entry->packed[tok >> 5] & bit)) {
+                    entry->packed[tok >> 5] |= bit;
+                    ++pcount;
+                    if (pfirst < 0 || tok < pfirst) pfirst = tok;
+                }
+            } else {
+                entry->conditional.push_back(tok);
+            }
+        }
+        if ((vocab_n & 31) && !entry->packed.empty()) entry->packed.back() &= (1u << (vocab_n & 31)) - 1u;
+        entry->packed_vocab_n = vocab_n;
+        entry->packed_count = pcount;
+        entry->packed_first = pfirst;
+        entry->has_packed = true;
+        entry->has_conditional = !entry->conditional.empty();
+        ++vc.dense_mask_count;
+        return store_and_publish(std::move(entry));
+    }
+
+    std::vector<std::pair<int, uint8_t>> sparse;
+    sparse.reserve(256);
+    std::vector<uint8_t> dense;
+    bool is_dense = false;
+    struct WalkStep {
+        int node;
+        int state;
+        bool saw_key_close;
+    };
+    std::vector<WalkStep> pending_walk;
+    pending_walk.reserve(256);
+    pending_walk.push_back({0, state, false});
+    const auto* v_nodes = vocabulary.nodes.data();
+    const auto* v_ebytes = vocabulary.edge_bytes.data();
+    const auto* v_enext = vocabulary.edge_next.data();
+    const auto* v_tokens = vocabulary.trie_tokens.data();
+    const auto* v_dense = vocabulary.dense_tables.data();
+
+    while (!pending_walk.empty()) {
+        const auto [n, s, saw_key_close] = pending_walk.back();
+        pending_walk.pop_back();
+        const auto& node = v_nodes[n];
+        if (node.tok_start < node.tok_end) {
+            const uint8_t status = mark(s, saw_key_close);
+            for (uint32_t ti = node.tok_start; ti < node.tok_end; ++ti) {
+                const int token = v_tokens[ti];
+                if (!is_dense) {
+                    if (sparse.size() < kSparseLimit) {
+                        sparse.emplace_back(token, status);
+                    } else {
+                        dense.assign(static_cast<size_t>(vocab_n), 0);
+                        for (const auto& [t, st] : sparse) dense[t] = st;
+                        sparse.clear();
+                        sparse.shrink_to_fit();
+                        dense[token] = status;
+                        is_dense = true;
+                    }
+                } else {
+                    dense[token] = status;
+                }
+            }
+        }
+        const uint32_t deg = node.edge_end - node.edge_start;
+        if (deg == 0) continue;
+        const ByteMask accept = dfa_[s].accept_mask;
+        const uint16_t accept_cnt = dfa_[s].accept_count;
+        if (accept_cnt == 0) continue;
+        if (node.dense_table_idx >= 0 && accept_cnt < deg) {
+            const auto& tbl = v_dense[node.dense_table_idx];
+            for (int w = 0; w < 4; ++w) {
+                uint64_t bits = accept.w[w];
+                while (bits) {
+                    const unsigned b_off = static_cast<unsigned>(std::countr_zero(bits));
+                    bits &= bits - 1ull;
+                    const unsigned char byte = static_cast<unsigned char>((w << 6) | b_off);
+                    const int child = tbl[byte];
+                    if (child < 0) continue;
+                    const int next = transit_locked(s, byte);
+                    if (!dfa_[next].stacks.empty()) {
+                        const bool next_kc = saw_key_close || (byte == '"' && is_key_close_state_locked(next));
+                        pending_walk.push_back({child, next, next_kc});
+                    }
+                }
+            }
+        } else {
+            for (uint32_t e = node.edge_start; e < node.edge_end; ++e) {
+                const unsigned char byte = v_ebytes[e];
+                if (!accept.test(byte)) continue;
+                const int next = transit_locked(s, byte);
+                if (!dfa_[next].stacks.empty()) {
+                    const bool next_kc = saw_key_close || (byte == '"' && is_key_close_state_locked(next));
+                    pending_walk.push_back({v_enext[e], next, next_kc});
+                }
+            }
+        }
+    }
+    if (is_dense) {
+        evict_dense_if_needed();
         entry->kind = CachedMask::Kind::Dense;
         entry->dense = std::move(dense);
-        entry->packed.resize((entry->dense.size() + 31) / 32);
-        for (int id = 0; id < (int)entry->dense.size(); ++id) {
-            if (entry->dense[id] == 1) entry->packed[id >> 5] |= 1u << (id & 31);
-            if (entry->dense[id] >= 2) entry->conditional.push_back(id);
+        entry->packed.assign(words, 0);
+        int pcount = 0;
+        int pfirst = -1;
+        for (int id = 0; id < vocab_n; ++id) {
+            const uint8_t st = entry->dense[id];
+            if (st == 1) {
+                entry->packed[id >> 5] |= 1u << (id & 31);
+                if (pfirst < 0) pfirst = id;
+                ++pcount;
+            } else if (st >= 2) {
+                entry->conditional.push_back(id);
+            }
         }
+        if ((vocab_n & 31) && !entry->packed.empty()) entry->packed.back() &= (1u << (vocab_n & 31)) - 1u;
+        entry->packed_vocab_n = vocab_n;
+        entry->packed_count = pcount;
+        entry->packed_first = pfirst;
+        entry->has_packed = true;
+        entry->has_conditional = !entry->conditional.empty();
         ++vc.dense_mask_count;
     } else {
         entry->kind = CachedMask::Kind::Sparse;
         entry->entries = std::move(sparse);
+        pack_compact(*entry, /*base_string_body=*/false);
     }
-    return vc.mask_cache.emplace(state, std::move(entry)).first->second;
+    return store_and_publish(std::move(entry));
 }
 
 std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates(
     const std::shared_ptr<const StructuredVocabulary>& vocab, int state) const {
-    std::lock_guard<std::mutex> lock(cache_mu_);
+    {
+        std::shared_lock<std::shared_mutex> lock(cache_mu_);
+        if (const auto* vc = find_vocab_cache_shared(vocab)) {
+            if (const auto found = vc->mask_cache.find(state); found != vc->mask_cache.end()) {
+                record_mask_hit();
+                return found->second;
+            }
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(cache_mu_);
     auto& vc = vocab_cache_locked(vocab);
     return candidates_locked(vc, *vocab, state);
+}
+
+std::pair<JsonGrammar::StateFlags, const JsonGrammar::CachedMask*>
+JsonGrammar::fast_flags_and_raw_mask(const StructuredVocabulary& vocab, int state) const noexcept {
+    if (state >= 0 && state < fast_state_count_.load(std::memory_order_acquire)) {
+        const FastChunk* chunk =
+            fast_chunks_[static_cast<size_t>(state) >> kFastChunkShift].load(std::memory_order_acquire);
+        const FastState& slot = chunk->slots[static_cast<size_t>(state) & (kFastChunkSize - 1)];
+        const StateFlags flags{(slot.flags & kFastAccepting) != 0, (slot.flags & kFastSingleStack) != 0};
+        if (flags.accepting) return {flags, nullptr};
+        if (primary_vocab_id_.load(std::memory_order_acquire) == vocab.vocab_id) {
+            if (const CachedMask* cm = slot.primary_mask.load(std::memory_order_acquire)) {
+                record_mask_hit();
+                return {flags, cm};
+            }
+        }
+        return {flags, nullptr};
+    }
+    return {StateFlags{}, nullptr};
 }
 
 // Jump-forward reads the candidate set of a DFA state through this summary, so a state seen before answers
@@ -1014,7 +1534,15 @@ std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates(
 // current per-request text and runs on every query.
 std::shared_ptr<const JsonGrammar::ForcedSummary> JsonGrammar::forced_summary(
     const std::shared_ptr<const StructuredVocabulary>& vocab, int state) const {
-    std::lock_guard<std::mutex> lock(cache_mu_);
+    {
+        std::shared_lock<std::shared_mutex> lock(cache_mu_);
+        if (const auto* vc = find_vocab_cache_shared(vocab)) {
+            if (const auto found = vc->forced_summaries.find(state); found != vc->forced_summaries.end()) {
+                return found->second;
+            }
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(cache_mu_);
     auto& vc = vocab_cache_locked(vocab);
     if (const auto found = vc.forced_summaries.find(state); found != vc.forced_summaries.end()) {
         return found->second;
@@ -1057,12 +1585,16 @@ std::shared_ptr<const JsonGrammar::ForcedSummary> JsonGrammar::forced_summary(
 }
 
 StructuredGrammarStats JsonGrammar::cache_stats() const {
-    std::lock_guard<std::mutex> lock(cache_mu_);
+    std::shared_lock<std::shared_mutex> lock(cache_mu_);
     size_t masks = 0;
     for (const auto& entry : vocab_caches_) {
         if (!entry.vocab.expired()) masks += entry.mask_cache.size();
     }
-    return {dfa_.size(), masks, mask_hits_, mask_misses_};
+    uint64_t hits = 0;
+    for (const auto& stripe : mask_hit_stripes_) {
+        hits += stripe.value.load(std::memory_order_relaxed);
+    }
+    return {dfa_.size(), masks, hits, mask_misses_.load(std::memory_order_relaxed)};
 }
 
 
@@ -1614,7 +2146,7 @@ struct OpenObjectKeyTracker {
             return true;
         }
         JsonVal parsed;
-        if (!JsonParser::try_parse_strict(std::string(raw_quoted), parsed) || parsed.type != JsonVal::String) {
+        if (!JsonParser::try_parse_strict(raw_quoted, parsed) || parsed.type != JsonVal::String) {
             return false;
         }
         out = std::move(parsed.str);
@@ -1796,6 +2328,9 @@ struct StructuredOutput::State {
     int gpu_base_vocab = -1;
     bool gpu_done = false;
     std::string gpu_joined;
+    const JsonGrammar::CachedMask* pinned_fast_mask = nullptr;
+    std::shared_ptr<const JsonGrammar::CachedMask> pinned_mask;
+    int pinned_vocab = -1;
 
     State(std::shared_ptr<const JsonGrammar> g, const Tokenizer& t, std::shared_ptr<const StructuredVocabulary> v,
           bool think, std::string_view end, int start, std::shared_ptr<LiveRepoConstraintRuntime> live_repo)
@@ -2207,6 +2742,9 @@ StructuredOutput::Checkpoint StructuredOutput::save_state() const {
 void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
     auto& s = *state_;
     s.gpu_base_vocab = -1;
+    s.pinned_fast_mask = nullptr;
+    if (s.pinned_mask) s.pinned_mask.reset();
+    s.pinned_vocab = -1;
     s.thinking = checkpoint.thinking;
     s.thinking_start = checkpoint.thinking_start;
     s.current = checkpoint.current;
@@ -2414,7 +2952,66 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         if (allow) dst[id >> 5] |= bit;
         else dst[id >> 5] &= ~bit;
     };
+    const auto try_return_pinned = [&](const JsonGrammar::CachedMask* cm,
+                                       GrammarGpuMaskView& out) -> bool {
+        if (!cm || !cm->has_packed || cm->packed_vocab_n != V || cm->has_conditional) return false;
+        if (suppressed >= 0 && suppressed < V &&
+            (cm->packed[suppressed >> 5] & (1u << (suppressed & 31)))) {
+            return false;
+        }
+        for (int id : eos) {
+            if (id >= 0 && id < V && (cm->packed[id >> 5] & (1u << (id & 31)))) return false;
+        }
+        if (cm->packed_count == 0)
+            throw std::runtime_error("no valid token can continue the structured response");
+        out = {cm->packed_count == 1 ? Kind::ForcedSingle : Kind::Bitmask,
+               cm->packed_count == 1 ? cm->packed_first : -1, suppressed,
+               cm->packed.data(), (int)words, V};
+        return true;
+    };
+
+    if (s.pinned_fast_mask && s.pinned_vocab == V) {
+        GrammarGpuMaskView view{};
+        if (try_return_pinned(s.pinned_fast_mask, view)) return view;
+    }
+
     if (s.gpu_base_vocab != V) {
+        const JsonGrammar::CachedMask* prefetched_raw = nullptr;
+        std::shared_ptr<const JsonGrammar::CachedMask> prefetched_cm;
+        bool have_flags = false;
+        JsonGrammar::StateFlags prefetched_flags{};
+        if (!s.thinking && s.thinking_start < 0 && (!s.live || !s.live->at_constrained_value_start())) {
+            if (s.pinned_fast_mask && s.pinned_vocab == V) {
+                prefetched_raw = s.pinned_fast_mask;
+                prefetched_flags = {false, false};
+                have_flags = true;
+            } else {
+                auto [flags, raw_cm] = s.grammar.fast_flags_and_raw_mask(*s.vocabulary, s.current);
+                prefetched_flags = flags;
+                have_flags = true;
+                if (!flags.accepting) {
+                    if (raw_cm) {
+                        prefetched_raw = raw_cm;
+                        if (raw_cm->has_packed && raw_cm->packed_vocab_n == V && !raw_cm->has_conditional) {
+                            s.pinned_fast_mask = raw_cm;
+                            s.pinned_vocab = V;
+                            GrammarGpuMaskView view{};
+                            if (try_return_pinned(raw_cm, view)) return view;
+                        }
+                    } else {
+                        prefetched_cm = s.grammar.candidates(s.vocabulary, s.current);
+                        prefetched_raw = prefetched_cm.get();
+                        if (prefetched_cm->has_packed && prefetched_cm->packed_vocab_n == V && !prefetched_cm->has_conditional) {
+                            s.pinned_mask = prefetched_cm;
+                            s.pinned_fast_mask = prefetched_cm.get();
+                            s.pinned_vocab = V;
+                            GrammarGpuMaskView view{};
+                            if (try_return_pinned(s.pinned_fast_mask, view)) return view;
+                        }
+                    }
+                }
+            }
+        }
         s.gpu_base_vocab = -1;
         s.gpu_base.assign(words, s.thinking ? ~0u : 0u);
         s.gpu_done = false;
@@ -2431,10 +3028,15 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
                     put(s.gpu_base, id, false);
             }
         } else {
-            const auto flags = s.grammar.state_flags(s.current);
+            const auto flags = have_flags ? prefetched_flags : s.grammar.state_flags(s.current);
             s.gpu_done = flags.accepting && s.grammar.documents_match(s.text);
             if (!s.gpu_done || !flags.single_stack) {
-                const auto cm = s.grammar.candidates(s.vocabulary, s.current);
+                const JsonGrammar::CachedMask* cm = prefetched_raw;
+                std::shared_ptr<const JsonGrammar::CachedMask> cm_hold;
+                if (!cm) {
+                    cm_hold = s.grammar.candidates(s.vocabulary, s.current);
+                    cm = cm_hold.get();
+                }
                 const auto copy_base = [&](const auto& packed) {
                     std::copy_n(packed.begin(), std::min(words, packed.size()), s.gpu_base.begin());
                 };
@@ -2449,6 +3051,13 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
                 if (cm->kind == JsonGrammar::CachedMask::Kind::Dense) {
                     copy_base(cm->packed);
                     for (int id : cm->conditional) allow(id, cm->dense[id]);
+                } else if (cm->has_packed) {
+                    copy_base(cm->packed);
+                    if (cm->has_conditional) {
+                        for (const auto& [id, status] : cm->entries) {
+                            if (status >= 2) allow(id, status);
+                        }
+                    }
                 } else {
                     if (cm->kind == JsonGrammar::CachedMask::Kind::FreeString)
                         copy_base(s.vocabulary->string_body_words);
@@ -2537,23 +3146,34 @@ void StructuredOutput::commit_forced_run(std::span<const int> tokens, const std:
 void StructuredOutput::accept(int token) {
     auto& s = *state_;
     s.gpu_base_vocab = -1;
+    s.pinned_fast_mask = nullptr;
+    if (s.pinned_mask) s.pinned_mask.reset();
+    s.pinned_vocab = -1;
     const int thinking_start = std::exchange(s.thinking_start, -1);
     if (thinking_start >= 0 && token == thinking_start) {
         s.thinking = true;
         return;
     }
-    std::string bytes = s.tok.decode_token_raw(token, !s.thinking);
+    std::string_view bytes;
+    std::string owned_bytes;
     if (s.thinking) {
-        s.pending += bytes;
+        owned_bytes = s.tok.decode_token_raw(token, false);
+        s.pending += owned_bytes;
         const auto end = s.pending.find(s.delimiter);
         if (end == std::string::npos) {
             if (s.pending.size() >= s.delimiter.size())
                 s.pending.erase(0, s.pending.size() - s.delimiter.size() + 1);
             return;
         }
-        bytes = s.pending.substr(end + s.delimiter.size());
+        owned_bytes = s.pending.substr(end + s.delimiter.size());
         s.pending.clear();
         s.thinking = false;
+        bytes = owned_bytes;
+    } else if (token >= 0 && token < static_cast<int>(s.vocabulary->raw_tokens.size())) {
+        bytes = s.vocabulary->raw_tokens[token];
+    } else {
+        owned_bytes = s.tok.decode_token_raw(token, true);
+        bytes = owned_bytes;
     }
     if (bytes.empty()) return;
     if (s.live) {

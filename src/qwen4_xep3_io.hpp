@@ -223,17 +223,19 @@ class AlignedPayloadReader {
     }
 
 public:
-    AlignedPayloadReader(int fd, uint64_t payload_bytes, uint64_t disk_payload_bytes)
+    AlignedPayloadReader(int fd, uint64_t payload_bytes, uint64_t disk_payload_bytes,
+                         bool will_preload = false)
         : fd_(fd), payload_total_(payload_bytes), disk_remaining_(disk_payload_bytes),
           disk_total_(disk_payload_bytes) {
+        if (will_preload) return;
         const off_t cur = ::lseek(fd, 0, SEEK_CUR);
         file_off_ = cur >= 0 ? static_cast<uint64_t>(cur) : kXep3Align;
         const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
             std::max<uint64_t>(disk_payload_bytes, kXep3Align), kXep3IoChunk));
         buf_[0].alloc(chunk);
-        buf_[1].alloc(chunk);
         prefetch_on_ = xep3_prefetch_enabled() && disk_payload_bytes > kXep3IoChunk;
         if (prefetch_on_) {
+            buf_[1].alloc(chunk);
             try {
                 worker_ = std::thread([this] { worker_loop(); });
             } catch (...) {

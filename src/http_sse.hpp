@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "json_mini.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -91,11 +93,35 @@ struct HttpSsePrefix {
         out += "}]}\n\n";
     }
 
+    // Zero-temporary-allocation variant: escapes raw_value directly into `out`.
+    void format_chat_field_delta_raw(std::string& out, std::string_view field_prefix,
+                                     std::string_view raw_value, std::string_view logprobs_field) const {
+        out.clear();
+        out.reserve(chat_delta_pre.size() + field_prefix.size() + raw_value.size() + logprobs_field.size() + 44);
+        out += chat_delta_pre;
+        out += '{';
+        out += field_prefix;
+        json_escape_append(out, raw_value);
+        out += "},\"finish_reason\":null";
+        out += logprobs_field;
+        out += "}]}\n\n";
+    }
+
     void format_text_delta(std::string& out, std::string_view escaped_text, std::string_view logprobs_field) const {
         out.clear();
         out.reserve(text_delta_pre.size() + escaped_text.size() + logprobs_field.size() + 32);
         out += text_delta_pre;
         out += escaped_text;
+        out += ",\"finish_reason\":null";
+        out += logprobs_field;
+        out += "}]}\n\n";
+    }
+
+    void format_text_delta_raw(std::string& out, std::string_view raw_text, std::string_view logprobs_field) const {
+        out.clear();
+        out.reserve(text_delta_pre.size() + raw_text.size() + logprobs_field.size() + 40);
+        out += text_delta_pre;
+        json_escape_append(out, raw_text);
         out += ",\"finish_reason\":null";
         out += logprobs_field;
         out += "}]}\n\n";

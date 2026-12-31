@@ -4024,7 +4024,7 @@ int run_openai_http_server(
                 auto chat_field_chunk = [&](std::string_view field_prefix, const std::string& raw_val) -> bool {
                     if (!emit_chat_init(send_sse_frame)) return false;
                     const auto logprobs_field = token_reports.deliver(tok, true, true);
-                    sse_prefix.format_chat_field_delta(sse_buf, field_prefix, json_escape(raw_val), logprobs_field);
+                    sse_prefix.format_chat_field_delta_raw(sse_buf, field_prefix, raw_val, logprobs_field);
                     return send_sse_frame(sse_buf);
                 };
                 auto chat_chunk = [&](std::string_view delta_obj) -> bool {
@@ -4035,7 +4035,7 @@ int run_openai_http_server(
                 };
                 auto text_chunk = [&](const std::string& txt) -> bool {
                     const auto logprobs_field = token_reports.deliver(tok, false, true);
-                    sse_prefix.format_text_delta(sse_buf, json_escape(txt), logprobs_field);
+                    sse_prefix.format_text_delta_raw(sse_buf, txt, logprobs_field);
                     return send_sse_frame(sse_buf);
                 };
                 GenSink sink;

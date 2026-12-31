@@ -2,9 +2,11 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "crc32c.hpp"
 #include "host_page_alloc.hpp"
 #include "host_util.hpp"
 #include "qwen4_gdn_state.hpp"
+#include "qwen4_prefix_types.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -26,229 +29,6 @@
 #include <vector>
 
 namespace xe2 {
-
-struct Qwen4ImageKey {
-    Sha256Digest digest{};
-    int prompt_pos = 0;
-    int num_tokens = 0;
-    int grid_h = 0;
-    int grid_w = 0;
-
-    bool operator==(const Qwen4ImageKey&) const = default;
-};
-
-inline std::span<const Qwen4ImageKey> q4_prefix_images(std::span<const Qwen4ImageKey> images, int len) {
-    const auto end = std::ranges::lower_bound(images, len, {}, &Qwen4ImageKey::prompt_pos);
-    return images.first(static_cast<size_t>(end - images.begin()));
-}
-
-inline bool q4_image_prefix_boundary(std::span<const Qwen4ImageKey> images, int len, bool with_mtp) {
-    const auto prefix = q4_prefix_images(images, len);
-    if (!prefix.empty() && prefix.back().num_tokens > len - prefix.back().prompt_pos) return false;
-    // MTP can consume the next token's embedding while prefilling the last token of a snapshot.
-    return !with_mtp || prefix.size() == images.size() || images[prefix.size()].prompt_pos != len;
-}
-
-inline bool q4_match_prefix_images(std::span<const Qwen4ImageKey> stored,
-                                    std::span<const Qwen4ImageKey> requested, int len, bool with_mtp) {
-    return q4_image_prefix_boundary(requested, len, with_mtp) &&
-           std::ranges::equal(stored, q4_prefix_images(requested, len));
-}
-
-// Copy-on-write 1024-token chunked buffer for Tier-2 QSA KV / indexer snapshots.
-// Snapshots sharing an identical prefix (tokens, images, split_len) share the exact immutable
-// shared_ptr blocks in host RAM, eliminating ladder & multi-turn KV duplication (#50).
-struct Q4CowBuf {
-    static constexpr int kBlockTokens = 1024;
-    std::vector<std::shared_ptr<const Q4PageBytes>> blocks; // mmap-backed: unmapped when the last owner drops it
-    size_t block_bytes = 0; // bytes per full kBlockTokens block (0 => unsplit single block)
-    size_t total_bytes = 0;
-
-    Q4CowBuf() = default;
-    Q4CowBuf(const std::vector<uint8_t>& flat) { assign_flat(flat.data(), flat.size(), 0); }
-    Q4CowBuf& operator=(const std::vector<uint8_t>& flat) {
-        assign_flat(flat.data(), flat.size(), 0);
-        return *this;
-    }
-
-    bool empty() const { return total_bytes == 0; }
-    size_t size() const { return total_bytes; }
-
-    void clear() {
-        blocks.clear();
-        block_bytes = 0;
-        total_bytes = 0;
-    }
-
-    void assign_flat(const uint8_t* data, size_t nbytes, size_t blk_bytes = 0) {
-        blocks.clear();
-        total_bytes = nbytes;
-        block_bytes = blk_bytes;
-        if (nbytes == 0) return;
-        const size_t step = (blk_bytes > 0) ? blk_bytes : nbytes;
-        blocks.reserve((nbytes + step - 1) / step);
-        for (size_t off = 0; off < nbytes; off += step) {
-            const size_t len = std::min(step, nbytes - off);
-            auto blk = std::make_shared<Q4PageBytes>(len);
-            if (data) std::memcpy(blk->data(), data + off, len);
-            blocks.push_back(std::move(blk));
-        }
-    }
-
-    bool operator==(const std::vector<uint8_t>& other) const {
-        if (other.size() != total_bytes) return false;
-        size_t off = 0;
-        for (const auto& b : blocks) {
-            if (!b || std::memcmp(other.data() + off, b->data(), b->size()) != 0) return false;
-            off += b->size();
-        }
-        return true;
-    }
-};
-
-// Complete per-rank hybrid state snapshot for Qwen4-35B-A3B at exact prefix length `len` (tokens [0..len-1]).
-// Covers every mutable GPU buffer read by subsequent forward_batch / mtp_forward calls:
-//   - Layer 1 PLE conv1d ring
-//   - 30 GDN linear layers: recurrent S_state + conv_ring
-//   - 10 QSA sparse-attention layers: k_cache[0..len-1], v_cache[0..len-1], idx_raw_k_ring, idx_k_pool[0..ceil(len/4)-1]
-//   - Optional rank-0 MTP layer: k_cache, v_cache, idx_raw_k_ring, idx_k_pool
-struct Q4RankSnapshot {
-    int len = 0;
-    bool has_mtp = false;
-    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
-    std::vector<uint8_t> ple_conv_ring;
-    std::vector<std::vector<uint8_t>> S_state;        // [num_layers] (non-empty for linear layers)
-    std::vector<std::vector<uint8_t>> conv_ring;      // [num_layers]
-    std::vector<Q4CowBuf> k_cache;                    // [num_layers] (non-empty for QSA layers)
-    std::vector<Q4CowBuf> v_cache;                    // [num_layers]
-    std::vector<Q4CowBuf> k_scale;                    // [num_layers] (non-empty for INT8/INT4/ManifoldKV QSA layers)
-    std::vector<Q4CowBuf> v_scale;                    // [num_layers]
-    std::vector<std::vector<uint8_t>> k_sink;         // [num_layers] (non-empty for ManifoldKV: 4 exact BF16 sink tokens)
-    std::vector<std::vector<uint8_t>> v_sink;         // [num_layers]
-    std::vector<std::vector<uint8_t>> idx_raw_k_ring; // [num_layers]
-    std::vector<Q4CowBuf> idx_k_pool;                 // [num_layers]
-    Q4CowBuf mtp_k_cache;
-    Q4CowBuf mtp_v_cache;
-    Q4CowBuf mtp_k_scale;
-    Q4CowBuf mtp_v_scale;
-    std::vector<uint8_t> mtp_k_sink;
-    std::vector<uint8_t> mtp_v_sink;
-    std::vector<uint8_t> mtp_idx_raw_k_ring;
-    Q4CowBuf mtp_idx_k_pool;
-
-    size_t non_cow_bytes() const {
-        size_t tot = ple_conv_ring.size() + mtp_idx_raw_k_ring.size() + mtp_k_sink.size() + mtp_v_sink.size();
-        for (const auto& v : S_state) tot += v.size();
-        for (const auto& v : conv_ring) tot += v.size();
-        for (const auto& v : k_sink) tot += v.size();
-        for (const auto& v : v_sink) tot += v.size();
-        for (const auto& v : idx_raw_k_ring) tot += v.size();
-        return tot;
-    }
-
-    size_t bytes() const {
-        size_t tot = non_cow_bytes() + mtp_k_cache.size() + mtp_v_cache.size() +
-                     mtp_k_scale.size() + mtp_v_scale.size() + mtp_idx_k_pool.size();
-        for (const auto& v : k_cache) tot += v.size();
-        for (const auto& v : v_cache) tot += v.size();
-        for (const auto& v : k_scale) tot += v.size();
-        for (const auto& v : v_scale) tot += v.size();
-        for (const auto& v : idx_k_pool) tot += v.size();
-        return tot;
-    }
-};
-
-struct Q4PrefixEntry {
-    std::vector<int32_t> tokens;
-    std::vector<Qwen4ImageKey> images;
-    bool has_mtp = false;
-    // At position n-1 the MTP layer consumes the embedding of token n. The target
-    // prefix still has length n. A missing lookahead (-1) permits target-only reuse.
-    int32_t mtp_next_token = -1;
-    bool has_dflash = false;
-    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
-    // System-boundary split (Tier2CheckpointPlan) that was in force when this state was computed, 0 when
-    // the captured rows were all processed as plain 64-row blocks. Restoring is only bit-exact for a
-    // request that groups the GDN rows the same way below the restore point (q4_split_compatible).
-    int split_len = 0;
-    std::vector<Q4RankSnapshot> ranks;
-    std::vector<std::vector<uint8_t>> df_k_cache; // [num_df_layers] when has_dflash
-    std::vector<std::vector<uint8_t>> df_v_cache;
-    uint64_t lru_tick = 0;
-    // System-map state (qwen4_prefix_cache.hpp): a pinned system base is protected from LRU eviction
-    // and immediately spilled to Tier-3 when attached. Not serialized.
-    bool pinned = false;
-    uint64_t pinned_tick = 0;
-    size_t total_bytes = 0;
-
-    int32_t mtp_lookahead(size_t n) const {
-        return n < tokens.size() ? tokens[n] : mtp_next_token;
-    }
-
-    bool matches_mtp(const std::vector<int>& prompt) const {
-        return has_mtp && mtp_next_token >= 0 && tokens.size() < prompt.size() &&
-               prompt[tokens.size()] == mtp_next_token;
-    }
-
-    size_t non_cow_bytes() const {
-        size_t tot = tokens.size() * sizeof(int32_t) + images.size() * sizeof(Qwen4ImageKey);
-        for (const auto& r : ranks) tot += r.non_cow_bytes();
-        for (const auto& v : df_k_cache) tot += v.size();
-        for (const auto& v : df_v_cache) tot += v.size();
-        return tot;
-    }
-
-    void recompute_bytes() {
-        size_t tot = tokens.size() * sizeof(int32_t) + images.size() * sizeof(Qwen4ImageKey);
-        for (const auto& r : ranks) tot += r.bytes();
-        for (const auto& v : df_k_cache) tot += v.size();
-        for (const auto& v : df_v_cache) tot += v.size();
-        total_bytes = tot;
-    }
-};
-
-// Fail-closed validation before restoring a rank snapshot into device buffers: FP32 and BF16 S_state
-// snapshots must never mix (prevents half-garbage restore or 2x DMA overflow).
-inline void validate_q4_rank_snapshot_gdn_dtype(const Q4RankSnapshot& snap,
-                                                GdnStateDtype expected_dtype,
-                                                size_t expected_layer_bytes) {
-    if (snap.gdn_state_dtype != expected_dtype) {
-        throw std::runtime_error(
-            std::string("Fail-closed: Q4RankSnapshot GDN S_state dtype mismatch (snapshot=") +
-            gdn_sstate_dtype_name(snap.gdn_state_dtype) + ", engine=" +
-            gdn_sstate_dtype_name(expected_dtype) + ")");
-    }
-    for (size_t l = 0; l < snap.S_state.size(); ++l) {
-        if (!snap.S_state[l].empty() && snap.S_state[l].size() != expected_layer_bytes) {
-            throw std::runtime_error(
-                "Fail-closed: Q4RankSnapshot GDN S_state byte size mismatch at layer " + std::to_string(l) +
-                " (got " + std::to_string(snap.S_state[l].size()) + ", expected " +
-                std::to_string(expected_layer_bytes) + ")");
-        }
-    }
-}
-
-// Paged zero-copy KV shares only target-model QSA blocks. A non-live snapshot carrying MTP state
-// is therefore not a complete restorable state for a paged engine; live slots are unaffected.
-inline bool q4_paged_skip_snapshot_lookup(bool paged_kv, bool want_mtp) noexcept {
-    return paged_kv && want_mtp;
-}
-inline bool q4_ranks_any_mtp(const std::vector<Q4RankSnapshot>& ranks) noexcept {
-    for (const auto& rank : ranks)
-        if (rank.has_mtp) return true;
-    return false;
-}
-inline bool q4_entry_any_rank_mtp(const Q4PrefixEntry& entry) noexcept {
-    return entry.has_mtp || q4_ranks_any_mtp(entry.ranks);
-}
-inline bool q4_paged_snapshot_hit_allowed(bool paged_kv, const Q4PrefixEntry& entry) noexcept {
-    return !paged_kv || !q4_entry_any_rank_mtp(entry);
-}
-template <class Engine>
-inline bool q4_engine_paged_kv(const Engine& engine) {
-    if constexpr (requires { engine.kv_zc_enabled(); }) return engine.kv_zc_enabled();
-    return false;
-}
 
 // Tracks the exact committed token sequence currently resident in a live GPU slot (Tier-1 zero-copy reuse).
 struct Q4LiveSlotState {
@@ -624,9 +404,32 @@ class Q4PrefixCache {
     size_t cur_bytes_ = 0;
     uint64_t tick_ = 0;
     std::vector<std::shared_ptr<Q4PrefixEntry>> entries_;
+    std::map<size_t, size_t> len_counts_;
+    std::unordered_map<uint64_t, std::vector<std::shared_ptr<Q4PrefixEntry>>> by_len_crc_;
     std::unordered_map<const void*, size_t> block_refs_;
     std::shared_ptr<Q4PrefixTier3> tier3_owned_;
     Q4PrefixTier3* tier3_ = nullptr;
+
+    static uint64_t len_crc_key(size_t len, uint32_t crc) noexcept {
+        return (static_cast<uint64_t>(len) << 32) | static_cast<uint64_t>(crc);
+    }
+    void index_add_locked(const std::shared_ptr<Q4PrefixEntry>& e) {
+        if (!e || e->tokens.empty()) return;
+        ++len_counts_[e->tokens.size()];
+        by_len_crc_[len_crc_key(e->tokens.size(), e->token_crc32c)].push_back(e);
+    }
+    void index_remove_locked(const Q4PrefixEntry* e) {
+        if (!e || e->tokens.empty()) return;
+        if (auto lit = len_counts_.find(e->tokens.size()); lit != len_counts_.end()) {
+            if (lit->second <= 1) len_counts_.erase(lit);
+            else --lit->second;
+        }
+        if (auto bit = by_len_crc_.find(len_crc_key(e->tokens.size(), e->token_crc32c)); bit != by_len_crc_.end()) {
+            auto& vec = bit->second;
+            std::erase_if(vec, [&](const std::shared_ptr<Q4PrefixEntry>& p) { return p.get() == e; });
+            if (vec.empty()) by_len_crc_.erase(bit);
+        }
+    }
 
     // System-prompt base map: entries with split_len > 0 && tokens.size() == split_len.
     struct SystemMapKey {
@@ -847,23 +650,51 @@ class Q4PrefixCache {
         const int max_full_blks = n_tok / Q4CowBuf::kBlockTokens;
         if (max_full_blks <= 0) return;
 
-        auto share_buf = [](Q4CowBuf& dst, const Q4CowBuf& src, int n_blks) {
-            if (dst.block_bytes == 0 || dst.block_bytes != src.block_bytes) return;
+        auto share_buf = [](Q4CowBuf& dst, const Q4CowBuf& src, int from_blk, int n_blks, bool& complete) {
+            if (dst.empty()) return;
+            if (dst.block_bytes == 0 || dst.block_bytes != src.block_bytes) {
+                complete = false;
+                return;
+            }
             const int lim = std::min({n_blks, (int)dst.blocks.size(), (int)src.blocks.size()});
-            for (int b = 0; b < lim; ++b) {
+            if (lim < n_blks && lim < (int)dst.blocks.size()) complete = false;
+            for (int b = from_blk; b < lim; ++b) {
                 if (src.blocks[b] && dst.blocks[b] && src.blocks[b]->size() == dst.blocks[b]->size()) {
                     dst.blocks[b] = src.blocks[b];
+                } else {
+                    complete = false;
                 }
             }
         };
 
+        const bool want_mtp = entry.has_mtp && entry.mtp_next_token >= 0;
+        int best_shared = 0;
+        int best_mtp_shared = 0;
+
         for (const auto& ex : entries_) {
             if (ex->split_len != entry.split_len || ex->gdn_state_dtype != entry.gdn_state_dtype ||
                 ex->ranks.size() != entry.ranks.size()) continue;
-            const int lim_tok = std::min(n_tok, (int)ex->tokens.size());
-            int common = 0;
-            while (common < lim_tok && ex->tokens[common] == entry.tokens[common]) ++common;
-            int shared_blks = common / Q4CowBuf::kBlockTokens;
+            const int ex_blks = static_cast<int>(ex->block_crcs.size());
+            const bool bound_mtp = want_mtp && ex->has_mtp && ex->mtp_next_token >= 0;
+            const bool can_help_main = ex_blks > best_shared;
+            const bool can_help_mtp = bound_mtp && ex_blks > best_mtp_shared;
+            if (!can_help_main && !can_help_mtp) continue;
+
+            const int lim_blks = std::min(max_full_blks, ex_blks);
+            const int need_blk = std::min(can_help_main ? best_shared : lim_blks,
+                                          can_help_mtp ? best_mtp_shared : lim_blks);
+            if (need_blk >= lim_blks || ex->block_crcs[need_blk] != entry.block_crcs[need_blk]) continue;
+
+            int shared_blks = need_blk + 1;
+            while (shared_blks < lim_blks && ex->block_crcs[shared_blks] == entry.block_crcs[shared_blks]) {
+                ++shared_blks;
+            }
+            const size_t check_bytes = static_cast<size_t>(shared_blks) * Q4CowBuf::kBlockTokens * sizeof(int32_t);
+            if (std::memcmp(ex->tokens.data(), entry.tokens.data(), check_bytes) != 0) {
+                const int lim_tok = std::min(n_tok, (int)ex->tokens.size());
+                const auto mis = std::mismatch(ex->tokens.begin(), ex->tokens.begin() + lim_tok, entry.tokens.begin());
+                shared_blks = static_cast<int>(mis.first - ex->tokens.begin()) / Q4CowBuf::kBlockTokens;
+            }
             while (shared_blks > 0) {
                 const int boundary = shared_blks * Q4CowBuf::kBlockTokens;
                 if (q4_match_prefix_images(q4_prefix_images(ex->images, boundary), entry.images, boundary, false) &&
@@ -877,8 +708,6 @@ class Q4PrefixCache {
             // prefix. The target blocks never need the extra token.
             // Legacy snapshots can already contain blocks shared without checking
             // the next token. Never import their draft state into a new snapshot.
-            const bool bound_mtp = ex->has_mtp && entry.has_mtp &&
-                                   ex->mtp_next_token >= 0 && entry.mtp_next_token >= 0;
             int mtp_blks = bound_mtp ? shared_blks : 0;
             if (mtp_blks) {
                 const int end = mtp_blks * Q4CowBuf::kBlockTokens;
@@ -887,29 +716,44 @@ class Q4PrefixCache {
                     !q4_image_prefix_boundary(ex->images, end, true) ||
                     !q4_image_prefix_boundary(entry.images, end, true)) --mtp_blks;
             }
+            const bool do_main = shared_blks > best_shared;
+            const bool do_mtp = mtp_blks > best_mtp_shared;
+            if (!do_main && !do_mtp) continue;
+
+            bool main_complete = do_main;
+            bool mtp_complete = do_mtp;
             for (size_t r = 0; r < entry.ranks.size(); ++r) {
                 auto& dr = entry.ranks[r];
                 const auto& sr = ex->ranks[r];
-                if (dr.k_cache.size() != sr.k_cache.size()) continue;
-                for (size_t l = 0; l < dr.k_cache.size(); ++l) {
-                    share_buf(dr.k_cache[l], sr.k_cache[l], shared_blks);
-                    share_buf(dr.v_cache[l], sr.v_cache[l], shared_blks);
-                    if (l < dr.k_scale.size() && l < sr.k_scale.size()) {
-                        share_buf(dr.k_scale[l], sr.k_scale[l], shared_blks);
-                        share_buf(dr.v_scale[l], sr.v_scale[l], shared_blks);
-                    }
-                    if (l < dr.idx_k_pool.size() && l < sr.idx_k_pool.size()) {
-                        share_buf(dr.idx_k_pool[l], sr.idx_k_pool[l], shared_blks);
+                if (dr.k_cache.size() != sr.k_cache.size()) {
+                    main_complete = false;
+                    mtp_complete = false;
+                    continue;
+                }
+                if (do_main) {
+                    for (size_t l = 0; l < dr.k_cache.size(); ++l) {
+                        share_buf(dr.k_cache[l], sr.k_cache[l], best_shared, shared_blks, main_complete);
+                        share_buf(dr.v_cache[l], sr.v_cache[l], best_shared, shared_blks, main_complete);
+                        if (l < dr.k_scale.size() && l < sr.k_scale.size()) {
+                            share_buf(dr.k_scale[l], sr.k_scale[l], best_shared, shared_blks, main_complete);
+                            share_buf(dr.v_scale[l], sr.v_scale[l], best_shared, shared_blks, main_complete);
+                        }
+                        if (l < dr.idx_k_pool.size() && l < sr.idx_k_pool.size()) {
+                            share_buf(dr.idx_k_pool[l], sr.idx_k_pool[l], best_shared, shared_blks, main_complete);
+                        }
                     }
                 }
-                if (mtp_blks) {
-                    share_buf(dr.mtp_k_cache, sr.mtp_k_cache, mtp_blks);
-                    share_buf(dr.mtp_v_cache, sr.mtp_v_cache, mtp_blks);
-                    share_buf(dr.mtp_k_scale, sr.mtp_k_scale, mtp_blks);
-                    share_buf(dr.mtp_v_scale, sr.mtp_v_scale, mtp_blks);
-                    share_buf(dr.mtp_idx_k_pool, sr.mtp_idx_k_pool, mtp_blks);
+                if (do_mtp) {
+                    share_buf(dr.mtp_k_cache, sr.mtp_k_cache, best_mtp_shared, mtp_blks, mtp_complete);
+                    share_buf(dr.mtp_v_cache, sr.mtp_v_cache, best_mtp_shared, mtp_blks, mtp_complete);
+                    share_buf(dr.mtp_k_scale, sr.mtp_k_scale, best_mtp_shared, mtp_blks, mtp_complete);
+                    share_buf(dr.mtp_v_scale, sr.mtp_v_scale, best_mtp_shared, mtp_blks, mtp_complete);
+                    share_buf(dr.mtp_idx_k_pool, sr.mtp_idx_k_pool, best_mtp_shared, mtp_blks, mtp_complete);
                 }
             }
+            if (main_complete) best_shared = shared_blks;
+            if (mtp_complete) best_mtp_shared = mtp_blks;
+            if (best_shared >= max_full_blks && (!want_mtp || best_mtp_shared >= max_full_blks)) break;
         }
     }
 
@@ -1007,9 +851,13 @@ public:
     bool contains(const std::vector<int32_t>& tokens, int len, bool with_mtp, bool with_dflash,
                   std::span<const Qwen4ImageKey> requested = {},
                   GdnStateDtype gdn_dtype = GdnStateDtype::F32) const {
-        std::lock_guard<std::mutex> lk(mu_);
         if (len <= 0 || (size_t)len > tokens.size()) return false;
-        for (const auto& e : entries_) {
+        const uint32_t crc = xe_crc32c(reinterpret_cast<const uint8_t*>(tokens.data()),
+                                       static_cast<size_t>(len) * sizeof(int32_t));
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto bit = by_len_crc_.find(len_crc_key(static_cast<size_t>(len), crc));
+        if (bit == by_len_crc_.end()) return false;
+        for (const auto& e : bit->second) {
             if (e->gdn_state_dtype == gdn_dtype && e->has_mtp == with_mtp && e->has_dflash == with_dflash &&
                 (int)e->tokens.size() == len &&
                 (!with_mtp || (size_t)len == tokens.size() || e->matches_mtp(tokens)) &&
@@ -1141,17 +989,45 @@ public:
                     }
                 }
             }
-            for (auto& e : entries_) {
-                if (e->gdn_state_dtype != need_gdn_dtype) continue;
-                if (need_mtp && !e->matches_mtp(prompt)) continue;
-                if (need_dflash && !e->has_dflash) continue;
-                const size_t n = e->tokens.size();
-                if (n == 0 || n >= prompt.size() || n <= best_len) continue;
-                if (!q4_split_compatible((int)n, e->split_len, req_split)) continue;
-                if (std::memcmp(e->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0 &&
-                    q4_match_prefix_images(e->images, requested, static_cast<int>(n), need_mtp)) {
-                    best_len = n;
-                    best = e;
+            if (!len_counts_.empty()) {
+                std::vector<size_t> cand_lens;
+                cand_lens.reserve(len_counts_.size());
+                for (auto it = len_counts_.upper_bound(best_len);
+                     it != len_counts_.end() && it->first < prompt.size(); ++it) {
+                    cand_lens.push_back(it->first);
+                }
+                if (!cand_lens.empty()) {
+                    static_assert(sizeof(int) == sizeof(int32_t));
+                    const auto* raw = reinterpret_cast<const uint8_t*>(prompt.data());
+                    std::vector<std::pair<size_t, uint32_t>> probes;
+                    probes.reserve(cand_lens.size());
+                    size_t pos = 0;
+                    uint32_t crc = 0;
+                    for (size_t L : cand_lens) {
+                        crc = xe_crc32c(raw + pos * sizeof(int32_t), (L - pos) * sizeof(int32_t), crc);
+                        pos = L;
+                        probes.emplace_back(L, crc);
+                    }
+                    for (size_t idx = probes.size(); idx-- > 0;) {
+                        const auto [n, h] = probes[idx];
+                        const auto bit = by_len_crc_.find(len_crc_key(n, h));
+                        if (bit == by_len_crc_.end()) continue;
+                        bool matched = false;
+                        for (auto& e : bit->second) {
+                            if (e->gdn_state_dtype != need_gdn_dtype) continue;
+                            if (need_mtp && !e->matches_mtp(prompt)) continue;
+                            if (need_dflash && !e->has_dflash) continue;
+                            if (!q4_split_compatible((int)n, e->split_len, req_split)) continue;
+                            if (std::memcmp(e->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0 &&
+                                q4_match_prefix_images(e->images, requested, static_cast<int>(n), need_mtp)) {
+                                best_len = n;
+                                best = e;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if (matched) break;
+                    }
                 }
             }
             t3_owned = tier3_owned_;
@@ -1256,6 +1132,7 @@ private:
     bool put_impl(std::shared_ptr<Q4PrefixEntry> entry, bool count_refusal) {
         if (!enabled_ || max_bytes_ == 0 || !entry || entry->tokens.empty()) return false;
         entry->recompute_bytes();
+        entry->recompute_token_hashes();
         // Declared first so it runs last: after the lock is released and after every snapshot this call
         // drops (below) has been freed, hand the remaining malloc'd state buffers back to the kernel.
         // The mmap-backed KV blocks are unmapped as soon as their last owner goes.
@@ -1294,19 +1171,31 @@ private:
                 return false;
             }
             // Distinct image bytes can share all token IDs, including the image placeholders.
-            for (size_t i = 0; i < entries_.size(); ++i) {
-                const auto& e = entries_[i];
-                if (e->gdn_state_dtype == entry->gdn_state_dtype &&
-                    e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
-                    (!entry->has_mtp || e->mtp_next_token == entry->mtp_next_token) &&
-                    e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
-                    std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
-                    unlink_entry_state_locked(*e);
-                    account_remove_locked(*e);
-                    dropped_entries.push_back(std::move(entries_[i]));
-                    entries_.erase(entries_.begin() + (ptrdiff_t)i);
-                    release_after.on = true;
-                    break;
+            if (const auto bit = by_len_crc_.find(len_crc_key(entry->tokens.size(), entry->token_crc32c));
+                bit != by_len_crc_.end()) {
+                Q4PrefixEntry* dup = nullptr;
+                for (const auto& e : bit->second) {
+                    if (e->gdn_state_dtype == entry->gdn_state_dtype &&
+                        e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
+                        (!entry->has_mtp || e->mtp_next_token == entry->mtp_next_token) &&
+                        e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
+                        std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
+                        dup = e.get();
+                        break;
+                    }
+                }
+                if (dup) {
+                    for (size_t i = 0; i < entries_.size(); ++i) {
+                        if (entries_[i].get() == dup) {
+                            index_remove_locked(dup);
+                            unlink_entry_state_locked(*dup);
+                            account_remove_locked(*dup);
+                            dropped_entries.push_back(std::move(entries_[i]));
+                            entries_.erase(entries_.begin() + (ptrdiff_t)i);
+                            release_after.on = true;
+                            break;
+                        }
+                    }
                 }
             }
             const bool new_is_system_base = system_map_limit_ > 0 && is_system_base_entry(*entry);
@@ -1339,6 +1228,7 @@ private:
                 }
                 if (victim == entries_.size()) break;
                 std::shared_ptr<Q4PrefixEntry> victim_entry = std::move(entries_[victim]);
+                index_remove_locked(victim_entry.get());
                 unlink_entry_state_locked(*victim_entry);
                 account_remove_locked(*victim_entry);
                 entries_.erase(entries_.begin() + (ptrdiff_t)victim);
@@ -1356,6 +1246,7 @@ private:
                 forget_dropped_locked(drop_key(*entry, ""));
                 std::shared_ptr<Q4PrefixEntry> stored_ptr = entry;
                 entries_.push_back(std::move(entry));
+                index_add_locked(stored_ptr);
                 if (new_is_system_base) {
                     while (pinned_count_ >= system_map_limit_) {
                         Q4PrefixEntry* oldest = find_oldest_pinned_locked();
@@ -1445,6 +1336,8 @@ public:
             if (e) unlink_entry_state_locked(*e);
         }
         entries_.clear();
+        len_counts_.clear();
+        by_len_crc_.clear();
         system_map_.clear();
         pinned_count_ = 0;
         block_refs_.clear();
@@ -1461,6 +1354,8 @@ public:
                 if (e) unlink_entry_state_locked(*e);
             }
             entries_.clear();
+            len_counts_.clear();
+            by_len_crc_.clear();
             system_map_.clear();
             pinned_count_ = 0;
             block_refs_.clear();
