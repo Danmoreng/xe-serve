@@ -1087,8 +1087,14 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     if (residency_ == VisionWeightResidency::Cpu) {
         const double weights_mib = (double)host_layout_.total_bytes / 1048576.0;
         const unsigned nthr = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-        std::fprintf(stderr, "[vision] residency=cpu: %.1f MiB of weights in host RAM, 0.0 MiB VRAM (CPU encoder, %u threads)\n",
-                     weights_mib, nthr);
+        const char* cpu_kern = "scalar";
+#if defined(__x86_64__) && defined(__GNUC__)
+        if (__builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512f")) cpu_kern = "avx512bf16";
+        else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) cpu_kern = "avx2";
+#endif
+        if (env_flag_on("XE_VISION_CPU_SCALAR")) cpu_kern = "scalar";
+        std::fprintf(stderr, "[vision] residency=cpu: %.1f MiB of weights in host RAM, 0.0 MiB VRAM (CPU encoder, %u threads, %s)\n",
+                     weights_mib, nthr, cpu_kern);
     } else if (residency_ == VisionWeightResidency::HostRam) {
         const double weights_mib = (double)host_layout_.total_bytes / 1048576.0;
         const double arena_mib = (double)host_layout_.arena_bytes / 1048576.0;
@@ -1777,6 +1783,117 @@ void cpu_gemm_bf16_rows_avx512bf16(const uint16_t* A, const uint16_t* W, const u
 }
 #endif
 
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2,fma")))
+inline __m256 cpu_load_bf16x8(const uint16_t* p) noexcept {
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m256i w = _mm256_cvtepu16_epi32(b);
+    return _mm256_castsi256_ps(_mm256_slli_epi32(w, 16));
+}
+
+__attribute__((target("avx2,fma")))
+inline float cpu_hsum256(__m256 v) noexcept {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma")))
+void cpu_gemm_bf16_rows_avx2(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                             uint16_t* Y, int m0, int m1, int N, int K, int epilogue) {
+    const int k8 = K & ~7;
+    int m = m0;
+    for (; m + 3 < m1; m += 4) {
+        const uint16_t* ap[4] = {
+            A + (size_t)(m + 0) * K, A + (size_t)(m + 1) * K,
+            A + (size_t)(m + 2) * K, A + (size_t)(m + 3) * K};
+        uint16_t* yp[4] = {
+            Y + (size_t)(m + 0) * N, Y + (size_t)(m + 1) * N,
+            Y + (size_t)(m + 2) * N, Y + (size_t)(m + 3) * N};
+        int n = 0;
+        for (; n + 3 < N; n += 4) {
+            const uint16_t* wp[4] = {
+                W + (size_t)(n + 0) * K, W + (size_t)(n + 1) * K,
+                W + (size_t)(n + 2) * K, W + (size_t)(n + 3) * K};
+            __m256 c[4][4];
+            for (int r = 0; r < 4; ++r)
+                for (int col = 0; col < 4; ++col) c[r][col] = _mm256_setzero_ps();
+            for (int k = 0; k < k8; k += 8) {
+                const __m256 va0 = cpu_load_bf16x8(ap[0] + k);
+                const __m256 va1 = cpu_load_bf16x8(ap[1] + k);
+                const __m256 va2 = cpu_load_bf16x8(ap[2] + k);
+                const __m256 va3 = cpu_load_bf16x8(ap[3] + k);
+                const __m256 vw0 = cpu_load_bf16x8(wp[0] + k);
+                const __m256 vw1 = cpu_load_bf16x8(wp[1] + k);
+                const __m256 vw2 = cpu_load_bf16x8(wp[2] + k);
+                const __m256 vw3 = cpu_load_bf16x8(wp[3] + k);
+                c[0][0] = _mm256_fmadd_ps(va0, vw0, c[0][0]);
+                c[0][1] = _mm256_fmadd_ps(va0, vw1, c[0][1]);
+                c[0][2] = _mm256_fmadd_ps(va0, vw2, c[0][2]);
+                c[0][3] = _mm256_fmadd_ps(va0, vw3, c[0][3]);
+                c[1][0] = _mm256_fmadd_ps(va1, vw0, c[1][0]);
+                c[1][1] = _mm256_fmadd_ps(va1, vw1, c[1][1]);
+                c[1][2] = _mm256_fmadd_ps(va1, vw2, c[1][2]);
+                c[1][3] = _mm256_fmadd_ps(va1, vw3, c[1][3]);
+                c[2][0] = _mm256_fmadd_ps(va2, vw0, c[2][0]);
+                c[2][1] = _mm256_fmadd_ps(va2, vw1, c[2][1]);
+                c[2][2] = _mm256_fmadd_ps(va2, vw2, c[2][2]);
+                c[2][3] = _mm256_fmadd_ps(va2, vw3, c[2][3]);
+                c[3][0] = _mm256_fmadd_ps(va3, vw0, c[3][0]);
+                c[3][1] = _mm256_fmadd_ps(va3, vw1, c[3][1]);
+                c[3][2] = _mm256_fmadd_ps(va3, vw2, c[3][2]);
+                c[3][3] = _mm256_fmadd_ps(va3, vw3, c[3][3]);
+            }
+            float s[4][4];
+            for (int r = 0; r < 4; ++r)
+                for (int col = 0; col < 4; ++col) s[r][col] = cpu_hsum256(c[r][col]);
+            for (int k = k8; k < K; ++k) {
+                const float fa[4] = {cpu_bf16_to_f32(ap[0][k]), cpu_bf16_to_f32(ap[1][k]),
+                                     cpu_bf16_to_f32(ap[2][k]), cpu_bf16_to_f32(ap[3][k])};
+                const float fw[4] = {cpu_bf16_to_f32(wp[0][k]), cpu_bf16_to_f32(wp[1][k]),
+                                     cpu_bf16_to_f32(wp[2][k]), cpu_bf16_to_f32(wp[3][k])};
+                for (int r = 0; r < 4; ++r)
+                    for (int col = 0; col < 4; ++col) s[r][col] += fa[r] * fw[col];
+            }
+            const float b[4] = {cpu_bf16_to_f32(bias[n + 0]), cpu_bf16_to_f32(bias[n + 1]),
+                                cpu_bf16_to_f32(bias[n + 2]), cpu_bf16_to_f32(bias[n + 3])};
+            for (int r = 0; r < 4; ++r)
+                for (int col = 0; col < 4; ++col)
+                    cpu_store_epilogue(&yp[r][n + col], s[r][col] + b[col], epilogue);
+        }
+        for (; n < N; ++n) {
+            const uint16_t* wn = W + (size_t)n * K;
+            const float bv = cpu_bf16_to_f32(bias[n]);
+            for (int r = 0; r < 4; ++r) {
+                __m256 acc = _mm256_setzero_ps();
+                for (int k = 0; k < k8; k += 8)
+                    acc = _mm256_fmadd_ps(cpu_load_bf16x8(ap[r] + k), cpu_load_bf16x8(wn + k), acc);
+                float sum = cpu_hsum256(acc);
+                for (int k = k8; k < K; ++k)
+                    sum += cpu_bf16_to_f32(ap[r][k]) * cpu_bf16_to_f32(wn[k]);
+                cpu_store_epilogue(&yp[r][n], sum + bv, epilogue);
+            }
+        }
+    }
+    for (; m < m1; ++m) {
+        const uint16_t* am = A + (size_t)m * K;
+        uint16_t* ym = Y + (size_t)m * N;
+        for (int n = 0; n < N; ++n) {
+            const uint16_t* wn = W + (size_t)n * K;
+            __m256 acc = _mm256_setzero_ps();
+            for (int k = 0; k < k8; k += 8)
+                acc = _mm256_fmadd_ps(cpu_load_bf16x8(am + k), cpu_load_bf16x8(wn + k), acc);
+            float sum = cpu_hsum256(acc);
+            for (int k = k8; k < K; ++k)
+                sum += cpu_bf16_to_f32(am[k]) * cpu_bf16_to_f32(wn[k]);
+            cpu_store_epilogue(&ym[n], sum + cpu_bf16_to_f32(bias[n]), epilogue);
+        }
+    }
+}
+#endif
+
 void cpu_gemm_bf16_rows_scalar(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
                                uint16_t* Y, int m0, int m1, int N, int K, int epilogue) {
     for (int m = m0; m < m1; ++m) {
@@ -1795,13 +1912,20 @@ void cpu_gemm_bf16(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
                    uint16_t* Y, int M, int N, int K, int epilogue, int n_threads) {
 #if defined(__x86_64__) && defined(__GNUC__)
     static const bool has_avx512bf16 = __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512f");
+    static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
     static const bool has_avx512bf16 = false;
+    static const bool has_avx2 = false;
 #endif
+    static const bool force_scalar = env_flag_on("XE_VISION_CPU_SCALAR");
     cpu_parallel_for(M, n_threads, [&](int m0, int m1) {
 #if defined(__x86_64__) && defined(__GNUC__)
-        if (has_avx512bf16) {
+        if (!force_scalar && has_avx512bf16) {
             cpu_gemm_bf16_rows_avx512bf16(A, W, bias, Y, m0, m1, N, K, epilogue);
+            return;
+        }
+        if (!force_scalar && has_avx2) {
+            cpu_gemm_bf16_rows_avx2(A, W, bias, Y, m0, m1, N, K, epilogue);
             return;
         }
 #endif
@@ -2085,6 +2209,94 @@ void cpu_attn_qblock_avx512bf16(const uint16_t* qh, const uint16_t* kh, const fl
 }
 #endif
 
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2,fma")))
+inline float cpu_dot_bf16_avx2(const uint16_t* a, const uint16_t* b, int n) noexcept {
+    __m256 acc = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 7 < n; k += 8)
+        acc = _mm256_fmadd_ps(cpu_load_bf16x8(a + k), cpu_load_bf16x8(b + k), acc);
+    float sum = cpu_hsum256(acc);
+    for (; k < n; ++k) sum += cpu_bf16_to_f32(a[k]) * cpu_bf16_to_f32(b[k]);
+    return sum;
+}
+
+__attribute__((target("avx2,fma")))
+inline __m256 cpu_fast_exp8_avx2(__m256 x) noexcept {
+    const __m256 v_min   = _mm256_set1_ps(-87.33654475f);
+    const __m256 v_max   = _mm256_set1_ps(88.72283905f);
+    const __m256 v_log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 v_ln2hi = _mm256_set1_ps(0.693359375f);
+    const __m256 v_ln2lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 v_c1    = _mm256_set1_ps(1.0f);
+    const __m256 v_c2    = _mm256_set1_ps(0.5f);
+    const __m256 v_c3    = _mm256_set1_ps(0.1666666716337204f);
+    const __m256 v_c4    = _mm256_set1_ps(0.0416666679084301f);
+    const __m256 v_c5    = _mm256_set1_ps(0.008333333767950535f);
+    x = _mm256_max_ps(v_min, _mm256_min_ps(v_max, x));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, v_ln2hi, x);
+    r = _mm256_fnmadd_ps(n, v_ln2lo, r);
+    __m256 poly = _mm256_fmadd_ps(v_c5, r, v_c4);
+    poly = _mm256_fmadd_ps(poly, r, v_c3);
+    poly = _mm256_fmadd_ps(poly, r, v_c2);
+    poly = _mm256_fmadd_ps(poly, r, v_c1);
+    poly = _mm256_fmadd_ps(poly, r, v_c1);
+    const __m256i ni = _mm256_cvtps_epi32(n);
+    const __m256i bits = _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(poly, _mm256_castsi256_ps(bits));
+}
+
+__attribute__((target("avx2,fma")))
+void cpu_attn_qblock_avx2(const uint16_t* qh, const uint16_t* kh, const float* vh,
+                          uint16_t* norm_out, int h, int N, int D, int hd, int hd_bf16, int hd_f32,
+                          int q0, int q1, float attn_scale, float* scores4) {
+    const int n8 = N & ~7;
+    const int d8 = hd_f32 & ~7;
+    for (int i = q0; i < q1; ++i) {
+        const uint16_t* qi = qh + (size_t)i * hd_bf16;
+        float* sr = scores4;
+        float max_s = -1e30f;
+        for (int j = 0; j < N; ++j) {
+            const uint16_t* kj = kh + (size_t)j * hd_bf16;
+            const float s = cpu_dot_bf16_avx2(qi, kj, hd_bf16) * attn_scale;
+            sr[j] = s;
+            if (s > max_s) max_s = s;
+        }
+        const __m256 vmax = _mm256_set1_ps(max_s);
+        __m256 vsum = _mm256_setzero_ps();
+        int jj = 0;
+        for (; jj < n8; jj += 8) {
+            const __m256 e = cpu_fast_exp8_avx2(_mm256_sub_ps(_mm256_loadu_ps(sr + jj), vmax));
+            _mm256_storeu_ps(sr + jj, e);
+            vsum = _mm256_add_ps(vsum, e);
+        }
+        float sum_e = cpu_hsum256(vsum);
+        for (; jj < N; ++jj) {
+            const float e = std::exp(sr[jj] - max_s);
+            sr[jj] = e;
+            sum_e += e;
+        }
+        const float inv_s = 1.0f / sum_e;
+        alignas(32) float acc[256];
+        const int acc_n = hd_f32 < 256 ? hd_f32 : 256;
+        for (int d = 0; d < acc_n; d += 8) _mm256_store_ps(acc + d, _mm256_setzero_ps());
+        for (jj = 0; jj < N; ++jj) {
+            const __m256 w = _mm256_set1_ps(sr[jj] * inv_s);
+            const float* vj = vh + (size_t)jj * hd_f32;
+            for (int d = 0; d < d8; d += 8) {
+                const __m256 vv = _mm256_loadu_ps(vj + d);
+                _mm256_store_ps(acc + d, _mm256_fmadd_ps(w, vv, _mm256_load_ps(acc + d)));
+            }
+            for (int d = d8; d < hd_f32; ++d) acc[d] += (sr[jj] * inv_s) * vj[d];
+        }
+        uint16_t* dst = norm_out + (size_t)i * D + (size_t)h * hd;
+        for (int d = 0; d < hd; ++d) dst[d] = cpu_f32_to_bf16(acc[d]);
+    }
+}
+#endif
+
 void cpu_attn_qblock_scalar(const uint16_t* qh, const uint16_t* kh, const float* vh,
                             uint16_t* norm_out, int h, int N, int D, int hd, int hd_bf16, int hd_f32,
                             int q0, int q1, float attn_scale, float* scores) {
@@ -2306,9 +2518,12 @@ void Qwen4VisionEncoder::encode_patches_cpu(const uint16_t* patches_bf16, int gr
 
 #if defined(__x86_64__) && defined(__GNUC__)
         static const bool attn_avx512bf16 = __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512f");
+        static const bool attn_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
         static const bool attn_avx512bf16 = false;
+        static const bool attn_avx2 = false;
 #endif
+        static const bool attn_force_scalar = env_flag_on("XE_VISION_CPU_SCALAR");
         constexpr int kQBlock = 64;
         const int n_qblocks = (N + kQBlock - 1) / kQBlock;
         const int total_tiles = heads * n_qblocks;
@@ -2323,9 +2538,14 @@ void Qwen4VisionEncoder::encode_patches_cpu(const uint16_t* patches_bf16, int gr
                 const uint16_t* kh = k_hm.data() + (size_t)h * N * hd_bf16;
                 const float*    vh = v_hm.data() + (size_t)h * N * hd_f32;
 #if defined(__x86_64__) && defined(__GNUC__)
-                if (attn_avx512bf16) {
+                if (!attn_force_scalar && attn_avx512bf16) {
                     cpu_attn_qblock_avx512bf16(qh, kh, vh, norm.data(), h, N, D, hd, hd_bf16, hd_f32,
                                                q0, q1, attn_scale, scores4.data());
+                    continue;
+                }
+                if (!attn_force_scalar && attn_avx2 && hd_f32 <= 256) {
+                    cpu_attn_qblock_avx2(qh, kh, vh, norm.data(), h, N, D, hd, hd_bf16, hd_f32,
+                                         q0, q1, attn_scale, scores4.data());
                     continue;
                 }
 #endif
@@ -2795,6 +3015,45 @@ Qwen4ImageCache::Embeddings Qwen4VisionEncoder::prompt_embeddings(
     }
     image_cache_.remember(digest, embeds);
     return embeds;
+}
+
+
+void qwen4_cpu_vision_gemm_scalar(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                                  uint16_t* Y, int M, int N, int K, int epilogue) {
+    cpu_gemm_bf16_rows_scalar(A, W, bias, Y, 0, M, N, K, epilogue);
+}
+
+bool qwen4_cpu_vision_avx2_available() {
+#if defined(__x86_64__) && defined(__GNUC__)
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+    return false;
+#endif
+}
+
+void qwen4_cpu_vision_gemm_avx2(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                                uint16_t* Y, int M, int N, int K, int epilogue) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    cpu_gemm_bf16_rows_avx2(A, W, bias, Y, 0, M, N, K, epilogue);
+#else
+    cpu_gemm_bf16_rows_scalar(A, W, bias, Y, 0, M, N, K, epilogue);
+#endif
+}
+
+void qwen4_cpu_vision_attn_scalar(const uint16_t* qh, const uint16_t* kh, const float* vh,
+                                  uint16_t* norm_out, int h, int N, int D, int hd, int hd_bf16,
+                                  int hd_f32, int q0, int q1, float attn_scale, float* scores) {
+    cpu_attn_qblock_scalar(qh, kh, vh, norm_out, h, N, D, hd, hd_bf16, hd_f32, q0, q1, attn_scale, scores);
+}
+
+void qwen4_cpu_vision_attn_avx2(const uint16_t* qh, const uint16_t* kh, const float* vh,
+                                uint16_t* norm_out, int h, int N, int D, int hd, int hd_bf16,
+                                int hd_f32, int q0, int q1, float attn_scale, float* scores) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    cpu_attn_qblock_avx2(qh, kh, vh, norm_out, h, N, D, hd, hd_bf16, hd_f32, q0, q1, attn_scale, scores);
+#else
+    cpu_attn_qblock_scalar(qh, kh, vh, norm_out, h, N, D, hd, hd_bf16, hd_f32, q0, q1, attn_scale, scores);
+#endif
 }
 
 } // namespace xe2
