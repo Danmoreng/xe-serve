@@ -10562,6 +10562,18 @@ void NemoChonkModel::mtp_begin(int /*n_prompt*/) {
     impl_->mtp.recent_h_count = 0;
 }
 
+// A one-row forward replaces the recent hidden tail. Fill every outstanding
+// KV entry while its target row is still available. Never bridge a gap.
+bool NemoChonkModel::sync_mtp_history(const std::vector<int32_t>& history) {
+    const auto& d = *impl_;
+    const auto& m = d.mtp;
+    if (!m.loaded) return false;
+    const int end = nc_mtp_sync_end(d.cur_pos, (int)history.size(), m.synced_pos, m.recent_h_start, m.recent_h_count);
+    if (end < 0) return false;
+    mtp_catchup(history, end);
+    return m.synced_pos == end;
+}
+
 void NemoChonkModel::mtp_catchup(const std::vector<int32_t>& hist, int up_to_pos) {
     auto& d = *impl_;
     if (!d.mtp.loaded || up_to_pos <= d.mtp.synced_pos) return;
@@ -11680,6 +11692,8 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
                 [&] { (void)stages_[1]->forward_stage(slice, p, nullptr, nullptr, false, true, both.rank(1)); });
             tok = tok0;
         } else if (stages_.size() == 1) {
+            // The multi-row prefill path shifts the boundary token itself.
+            if (capture_mtp && n == 1 && p > 0) sync_mtp_history(prompt);
             tok = stages_[0]->forward_stage(slice, p, nullptr, do_skip ? nullptr : logits, false, do_skip, &abort_fn);
             if (has_dflash()) {
                 if (abort_fn && abort_fn()) return -1;
@@ -11827,6 +11841,10 @@ void NemoChonkPipeline::tree_commit(int pos, const NcDFlashTree& plan, int last)
 }
 
 bool NemoChonkPipeline::has_mtp() const { return (ep_mode_ || tp_mode_) ? stages_[0]->has_mtp() : stages_.back()->has_mtp(); }
+
+bool NemoChonkPipeline::sync_mtp_history(const std::vector<int32_t>& history) {
+    return stages_.size() == 1 && stages_.front()->sync_mtp_history(history);
+}
 
 int NemoChonkPipeline::mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts) {
     if (!has_mtp() || k <= 0 || pos <= 0) return 0;

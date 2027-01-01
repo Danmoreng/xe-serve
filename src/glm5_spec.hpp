@@ -231,6 +231,7 @@ struct Glm5SpecConfig {
     // A block drafter consumes only committed rows, including single-token backoff steps.
     std::function<void(int, int)> commit_rows;
     std::function<int(const std::vector<int32_t>&, int)> serial_sample_fast;
+    std::function<void(const std::vector<int32_t>&)> before_single;
     std::function<void(const std::vector<int32_t>&, int, const int*, int,
                        const std::vector<std::vector<int>>&, const std::vector<std::vector<float>>&,
                        int& out_acc, int& out_bonus)> verify_dist_fast;
@@ -367,7 +368,9 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
         }
 
         if (k == 0) {
-            // Serial step.
+            // A skipped proposal or the last token can still owe the draft
+            // model a committed hidden tail. The next forward overwrites it.
+            if (cfg.before_single) cfg.before_single(hist);
             const bool want = !cfg.greedy;
             vtoks.assign(1, (int32_t)tok);
             const double t0 = now_ms();

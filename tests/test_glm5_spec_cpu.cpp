@@ -650,6 +650,12 @@ static Run spec_run(const Setup& s, const Glm5SpecPlan& plan, MockBlock* blk, co
     cfg.abort = abort;
     cfg.clock_ms = [&] { return tg.clock; };
     int committed = (int)s.prompt.size();
+    long long single_steps = 0;
+    cfg.before_single = [&](const std::vector<int32_t>& history) {
+        ++single_steps;
+        check((int)tg.toks.size() == committed, "single-step hook precedes the target forward");
+        check((int)history.size() == committed + 1 && history.back() == r.gen.back(), "pending root is available");
+    };
     cfg.commit_rows = [&](int pos, int rows) {
         check(pos == committed && tg.last_pos == pos && rows > 0, "drafter sees a contiguous prefix of the last forward");
         committed += rows;
@@ -658,6 +664,7 @@ static Run spec_run(const Setup& s, const Glm5SpecPlan& plan, MockBlock* blk, co
     Glm5NoMtp none;
     if (blk) r.st = glm5_spec_decode(tg, *blk, pick, emit, cfg, s.prompt, r.gen, hit_eos, argmax0);
     else r.st = glm5_spec_decode(tg, none, pick, emit, cfg, s.prompt, r.gen, hit_eos, argmax0);
+    check(single_steps == r.st.serial_steps, "exactly one hook per single-token forward");
     check(committed == (int)tg.toks.size(), "drafter caught up on all serial and speculative steps");
     r.draws = pick.draws;
     r.toks = tg.toks;

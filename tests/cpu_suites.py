@@ -503,6 +503,7 @@ EXCLUDED = {
     "test_loop_g2": "needs a model, the loop bundle and a GPU",
     "test_parity": "needs a model directory and a GPU",
     "test_prefix_cache_parity": "needs a Qwen4 model directory and a GPU",
+    "test_nemochonk_mtp_live": "needs a running NemoChonk server with MTP, prefix cache and step statistics",
     "test_mtp_live_prefix": "needs a Qwen4 server with MTP and the prefix cache enabled",
     "test_tier2_split_parity": "needs a Qwen4 model directory and a GPU",
     "test_qwen4_dflash_batch": "needs a model, a drafter and a GPU",

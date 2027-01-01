@@ -10363,6 +10363,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             start_round();
             return io.should_abort();
         };
+        if (want_mtp && pipe.num_stages() == 1) {
+            cfg.before_single = [&](const std::vector<int32_t>& hist) {
+                if (!shared_round) pipe.sync_mtp_history(hist);
+            };
+        }
         std::vector<float> masked;
         auto masked_row = [&](const float* row) -> const float* {
             if (!tools || !tools->active()) return row;
@@ -10658,7 +10663,16 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         // until all policies (tree, tool, early stop) can provide aligned rows.
         // Keep the MTP-ready prompt checkpoints. A tool turn may have hit
         // draft backoff or ended in a partially emitted verify block.
-        with_cache([&](NcLineageCache& c) { c.set_live(std::move(kv_tokens), want_mtp && !tool_tail); });
+        bool live_mtp = want_mtp && !tool_tail;
+        if (live_mtp && pipe.num_stages() == 1) {
+            // A shared final step can have released the engine. Regain the
+            // slot and finish any rollback before inspecting the live tail.
+            if (turn && shared_round) turn->yield();
+            live_mtp = pipe.sync_mtp_history(kv_tokens);
+            if (xe2::env_flag_on("XE_NC_STEP_STATS"))
+                std::fprintf(stderr, "[nc-mtp-live] tokens=%zu aligned=%d\n", kv_tokens.size(), (int)live_mtp);
+        }
+        with_cache([&](NcLineageCache& c) { c.set_live(std::move(kv_tokens), live_mtp); });
         cache_committed = true;
     }
     const double dec_ms = xe2::core::xe_ms_since(t1);

@@ -248,6 +248,7 @@ public:
                                  std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                                  std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
+    bool sync_mtp_history(const std::vector<int32_t>& history);
 
     void link_producer(NemoChonkModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev);
     void link_consumer(const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev);
@@ -369,6 +370,7 @@ public:
                                  std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                                  std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
+    bool sync_mtp_history(const std::vector<int32_t>& history);
     std::string describe() const;
     std::string tier_stats() const;
     bool ep2() const { return ep_mode_; }

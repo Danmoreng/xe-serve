@@ -48,6 +48,14 @@ inline NcMtpAppend nc_mtp_append(int start, int count, int pos, int synced, int 
     return {pos - keep, keep, keep};
 }
 
+// MTP pairs target row p with token p+1. A live prefix has no next token
+// for its final row. A pending decode or prefill token supplies that pair.
+inline int nc_mtp_sync_end(int pos, int history, int synced, int start, int count) {
+    if (pos < 1 || history < pos || start < 0 || count < 1 || start + count != pos) return -1;
+    const int end = history == pos ? pos - 1 : pos;
+    return synced >= start && synced <= end ? end : -1;
+}
+
 // A slice must use the same dot-product reduction as the parent projection.
 // The physical width still controls output addressing and the launch grid.
 inline bool nc_fp8_narrow(int n, int k, int parent_n = 0) {

@@ -69,6 +69,26 @@ static void test_mtp_append() {
     CHECK(reset.start == 251 && reset.row == 0 && reset.copy == 0);
 }
 
+static void test_mtp_sync_boundaries() {
+    // Committed width includes the root. The pending token has no target row yet.
+    for (int rows = 1; rows <= 16; ++rows) {
+        const int pos = 1104 + rows;
+        for (int done = 0; done < rows; ++done) {
+            CHECK(nc_mtp_sync_end(pos, pos, 1104 + done, 1104, rows) == pos - 1);
+            CHECK(nc_mtp_sync_end(pos, pos + 1, 1104 + done, 1104, rows) == pos);
+            CHECK(nc_mtp_sync_end(pos, pos + 32, 1104 + done, 1104, rows) == pos);
+        }
+        CHECK(nc_mtp_sync_end(pos, pos, 1103, 1104, rows) < 0);       // missing hidden row
+        CHECK(nc_mtp_sync_end(pos, pos, pos, 1104, rows) < 0);       // past the live tail
+        CHECK(nc_mtp_sync_end(pos, pos, 1104, 1104, rows + 1) < 0); // rollback not applied
+        CHECK(nc_mtp_sync_end(pos, pos - 1, 1104, 1104, rows) < 0);
+        CHECK(nc_mtp_sync_end(pos, pos, pos - 1, pos, 0) < 0);
+    }
+    CHECK(nc_mtp_sync_end(1, 1, 0, 0, 1) == 0);
+    CHECK(nc_mtp_sync_end(1, 2, 0, 0, 1) == 1);
+    CHECK(nc_mtp_sync_end(0, 1, 0, 0, 0) < 0);
+}
+
 static void test_mtp_fp8_projection() {
     // The short and M16 paths and their recursive fallback share this decision.
     for (int k : {512, 768, 1024, 4096, 5120}) {
@@ -1086,6 +1106,7 @@ static void test_tp_collective_dtype() {
 
 int main() {
     test_mtp_append();
+    test_mtp_sync_boundaries();
     test_mtp_fp8_projection();
     test_forward_replay_key();
     test_verify_chains();
