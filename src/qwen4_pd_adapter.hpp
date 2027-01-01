@@ -172,24 +172,6 @@ PdSnapshotView q4_rank_snapshot_to_pd_view(const Engine& engine, uint32_t model_
     return out;
 }
 
-template <class Engine>
-PdSnapshot q4_rank_snapshot_to_pd(const Engine& engine, uint32_t model_hash32,
-                                  const Q4RankSnapshot& rs, uint32_t first_token_id) {
-    const auto view = q4_rank_snapshot_to_pd_view(engine, model_hash32, rs, first_token_id);
-    PdSnapshot out{};
-    out.meta = view.meta;
-    out.first_token_id = view.first_token_id;
-    out.kv_tensors.reserve(view.kv_tensors.size());
-    for (const auto& t : view.kv_tensors) {
-        out.kv_tensors.push_back(PdKvTensor{t.layer_id, t.kind, t.token_count, t.bytes_per_token, t.fmt,
-                                            pd_segments_flatten(t.data)});
-    }
-    out.state_tensors.reserve(view.state_tensors.size());
-    for (const auto& t : view.state_tensors) {
-        out.state_tensors.push_back(PdStateTensor{t.kind, t.layer_id, t.state_dtype, pd_segments_flatten(t.data)});
-    }
-    return out;
-}
 
 template <class Engine>
 Q4RankSnapshot q4_pd_to_rank_snapshot(const Engine& engine, const PdSnapshot& pd) {

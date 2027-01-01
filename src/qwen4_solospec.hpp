@@ -68,9 +68,6 @@ struct Q4SoloSpecStats {
     double acceptance_rate() const noexcept {
         return drafted > 0 ? static_cast<double>(accepted) / static_cast<double>(drafted) : 0.0;
     }
-    double mean_accepted_per_round() const noexcept {
-        return rounds > 0 ? static_cast<double>(accepted) / static_cast<double>(rounds) : 0.0;
-    }
 };
 
 struct Q4SoloVerifyResult {
@@ -349,8 +346,6 @@ public:
     const Q4SoloSpecStats& stats() const noexcept { return stats_; }
     const SpecAdaptiveBackoff& backoff() const noexcept { return backoff_; }
     size_t history_len() const noexcept { return hist_len_; }
-    int carry_len() const noexcept { return carry_len_; }
-    int32_t carry_anchor() const noexcept { return carry_anchor_; }
 
     std::string summary() const {
         char buf[256];

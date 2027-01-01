@@ -294,7 +294,6 @@ public:
     Qwen4VisionEncoder& operator=(const Qwen4VisionEncoder&) = delete;
 
     Qwen4ImageCache::Stats image_cache_stats() const { return image_cache_.stats(); }
-    const Qwen4VisionTiming& last_timing() const noexcept { return last_timing_; }
     VisionWeightResidency residency() const { return residency_; }
     // Bytes of ViT weights held in host RAM (0 under `vram`).
     uint64_t host_weight_bytes() const { return host_weights_ ? (uint64_t)host_layout_.total_bytes : 0; }

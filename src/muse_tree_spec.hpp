@@ -349,12 +349,6 @@ struct MuseTreePlan {
         return idx;
     }
 
-    void init_linear(int anchor_tok, const int32_t* drafts, int k) {
-        init_root(anchor_tok);
-        const int take = std::min(k, kMaxNodes - 1);
-        for (int i = 0; i < take; ++i) add_child(i, drafts[i]);
-    }
-
     bool is_linear_chain() const {
         for (int i = 1; i < num_nodes; ++i) {
             if (parents[static_cast<size_t>(i)] != i - 1) return false;

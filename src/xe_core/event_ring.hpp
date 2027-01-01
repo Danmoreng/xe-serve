@@ -78,7 +78,6 @@ public:
     size_t current_slot() const noexcept { return cursor_; }
     size_t prev_slot() const noexcept { return (cursor_ + Depth - 1) % Depth; }
     uint64_t retired_gen() const noexcept { return retired_gen_; }
-    uint64_t slot_gen(size_t slot) const noexcept { return inflight_gen_[slot % Depth]; }
 
     // Advances the ring slot without touching the host (for GPU-only self-resetting chains).
     size_t advance_device_only() noexcept {

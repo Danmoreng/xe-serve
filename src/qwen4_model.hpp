@@ -855,7 +855,6 @@ public:
     void* d_idx_q_bias_     = nullptr; // [M, 4] FP32
     size_t idx_pool_code_bytes_per_group() const noexcept { return use_crht2b_idx_ ? 32u : ((size_t)cfg_.indexer_head_dim * 2u); }
     size_t idx_pool_rms_bytes_per_group()  const noexcept { return use_crht2b_idx_ ? 2u : 0u; }
-    size_t idx_pool_bytes_per_group()      const noexcept { return idx_pool_code_bytes_per_group() + idx_pool_rms_bytes_per_group(); }
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
     ze_kernel_handle_t k_idx_topk_hist_ = nullptr;
     ze_kernel_handle_t k_idx_topk_collect_ = nullptr;
@@ -1756,12 +1755,6 @@ public:
         slice_next_layer_ = 0;
         slice_bucket_ = 0;
         slice_mrope_active_ = false;
-    }
-    bool prefill_layer_slice_in_flight() const noexcept { return slice_in_flight_; }
-    size_t prefill_slice_stash_bytes() const noexcept {
-        return d_slice_hc_stash_bytes_ + d_slice_ple_stash_bytes_ +
-               d_slice_positions_bytes_ + d_slice_mrope_pos_bytes_ +
-               d_slice_dflash_taps_stash_bytes_;
     }
     bool can_layer_major_prefill() const;
     // Hint the next prefill chunk so forward_batch can overlap CPU embed + PLE gather into the alternate staging bank

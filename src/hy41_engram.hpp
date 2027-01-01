@@ -103,9 +103,6 @@ public:
     int head_dim() const { return tables_.empty() ? 0 : tables_[0].head_dim; }
     int num_layers() const { return (int)tables_.size(); }
     size_t cache_rows_per_layer() const { return caches_.empty() ? 0 : (size_t)caches_[0].cap; }
-    bool direct_io() const noexcept { return use_direct_; }
-    bool ram_prefault_active() const noexcept { return !mapped_shards_.empty(); }
-    bool ram_prefault_done() const noexcept { return prefault_done_.load(std::memory_order_acquire); }
     bool is_exl3_trellis() const noexcept { return !tables_.empty() && tables_[0].is_exl3_trellis; }
     uint64_t cache_hits() const { return hits_.load(std::memory_order_relaxed); }
     uint64_t cache_misses() const { return misses_.load(std::memory_order_relaxed); }

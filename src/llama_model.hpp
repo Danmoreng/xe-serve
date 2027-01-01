@@ -345,8 +345,6 @@ public:
     bool t2_prefix_cache_enabled() const noexcept { return t2_cache_ != nullptr; }
     LlamaPrefixCache* t2_cache() { return t2_cache_.get(); }
     void attach_t2_nvme(std::shared_ptr<NvmeHostBlobStore> store) { t2_nvme_ = std::move(store); }
-    size_t t2_prefix_cache_bytes() const noexcept { return t2_cache_ ? t2_cache_->resident_bytes() : 0; }
-    const LlamaT2Stats* t2_prefix_cache_stats() const noexcept { return t2_cache_ ? &t2_cache_->stats() : nullptr; }
 
 private:
     int eval_prefill_rows_ = 0;

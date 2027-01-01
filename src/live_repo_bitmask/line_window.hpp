@@ -75,12 +75,6 @@ inline XeLineWindowSlice slice_line_window(std::string_view bytes, XeLineWindow 
     return out;
 }
 
-inline uint32_t line_number_at_byte(std::string_view bytes, size_t byte_pos) noexcept {
-    uint32_t line = 1;
-    const size_t n = std::min(byte_pos, bytes.size());
-    for (size_t i = 0; i < n; ++i) if (bytes[i] == '\n') ++line;
-    return line;
-}
 
 inline std::shared_ptr<class LiveFileSamIndex> build_scoped_live_file_sam(
     std::string path, std::string raw_bytes, XeLineWindow window,

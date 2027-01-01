@@ -128,27 +128,6 @@ struct G5Linear {
     bool valid() const { return kind != Kind::None; }
 };
 
-[[maybe_unused]] void free_linear(L0Runtime& rt, G5Linear& l) {
-    auto df = [&](void*& p, uint64_t bytes) {
-        if (p) rt.free_device(p, (size_t)bytes);
-        p = nullptr;
-    };
-    if (l.kind == G5Linear::Kind::BF16) {
-        df(l.w, (uint64_t)l.N * l.K * 2);
-    } else if (l.kind == G5Linear::Kind::FP8) {
-        const uint64_t nb = (uint64_t)((l.N + 127) / 128) * (uint64_t)((l.K + 127) / 128) * 4;
-        df(l.w, (uint64_t)l.N * l.K);
-        df(l.scales, nb);
-    } else if (l.kind == G5Linear::Kind::EXL3) {
-        df(l.pack, exl3_supertile_words(l.K, l.N, l.bits2) * 4);
-        df(l.suh, (uint64_t)l.K * 2);
-        df(l.svh, (uint64_t)l.N * 2);
-    } else if (l.kind == G5Linear::Kind::XeFitqV4) {
-        if (l.xf) l.xf->release();
-        l.xf.reset();
-    }
-    l = G5Linear{};
-}
 
 struct Exl3Kernels {
     ze_module_handle_t mod = nullptr;
@@ -3494,9 +3473,6 @@ struct Glm5NextModel::Impl {
         stat_cold_reads += cold_e.size();
     }
 
-    void* load_norm(const std::string& name) {
-        return upload_bf16_tensor(rt, st.get(name));
-    }
 
     HcW load_hc(const std::string& lp, const char* tag) {
         HcW h;
@@ -3624,9 +3600,6 @@ struct Glm5NextModel::Impl {
         return (int)std::max<size_t>(1, kExl3DpStripBytes / std::max<size_t>(item, 1));
     }
     // (chunk, head) tiles of one 512-row strip for the chunkwise KDA kernels.
-    size_t kda_chunk_tiles() const {
-        return ((size_t)cfg.linear_num_heads * kKdaStripRows + 63) / 64;
-    }
 
     void alloc_host_scratch() {
         auto A = [&](size_t bytes, void*& p) {
@@ -4091,11 +4064,6 @@ struct Glm5NextModel::Impl {
     // reads x_hc. The producer waits for free only before reusing the target, so the steady-state pipeline does
     // not serialize on the copy. Missing peer access, XE_PP_NO_P2P=1, shape changes during arena rebuilds, or
     // XE_GLM5_PP_HOST_BOUNCE=1 fall back to the synchronized pinned-host relay.
-    void disable_link_consumer(const char* why) {
-        if (link_consumer_.exchange(false)) {
-            std::fprintf(stderr, "[glm5_next] stage hand-off over P2P off (%s): pinned host relay\n", why);
-        }
-    }
     // Producer side: `next` consumes this stage's residual stream.
     void link_producer(Glm5NextModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev) {
         link_next_ = next;

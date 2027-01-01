@@ -677,12 +677,8 @@ struct PdTransferBudget {
     uint64_t dflash_taps_bytes = 0;          // n_dflash_taps * H * 2 (28 KiB @ 7 taps)
     uint64_t control_overhead_bytes = 0;     // P4DX headers for start + chunks + done
 
-    uint64_t total_kv_payload_bytes() const { return kv_bytes_all_layers + indexer_bytes + sink_bytes; }
     uint64_t total_state_payload_bytes() const {
         return gdn_sstate_bytes + gdn_conv_ring_bytes + ple_conv_ring_bytes + last_hc_row_bytes + dflash_taps_bytes;
-    }
-    uint64_t total_wire_bytes() const {
-        return total_kv_payload_bytes() + total_state_payload_bytes() + control_overhead_bytes;
     }
 
     // Wire transfer time in milliseconds at a given SI GB/s (1e9 B/s) bandwidth.

@@ -87,7 +87,6 @@ public:
 
     explicit operator bool() const noexcept { return static_cast<bool>(cb_); }
     bool aborted() const noexcept { return aborted_; }
-    int last_processed() const noexcept { return last_processed_; }
 
     bool emit(int total, int cache, int processed, int64_t time_ms) {
         if (!cb_) return true;

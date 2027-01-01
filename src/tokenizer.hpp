@@ -201,10 +201,6 @@ public:
         "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
     bool is_qwen38_flash_template() const { return is_qwen38_flash_; }
     const std::string& qwen38_template_unknown_sha256() const { return qwen38_template_unknown_sha256_; }
-    void set_qwen38_flash_template(bool v) {
-        is_qwen38_flash_ = v;
-        if (v) qwen38_template_unknown_sha256_.clear();
-    }
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
     // reach a template: the role name is spliced into control-token scaffolding.

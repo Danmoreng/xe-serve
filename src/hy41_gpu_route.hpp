@@ -188,36 +188,6 @@ private:
 // Pure-CPU helper: builds aligned [K_active] vslot + weight arrays from top-K expert IDs, weights,
 // and owned VRAM slot assignments (in top-K owned order). Non-owned experts get vslot = -1.
 // Returns the count of owned experts with vslot >= 0.
-template <class OwnsFn>
-inline int pack_hy41_m1_route_slots(std::span<const int32_t> topk_ids,
-                                    std::span<const float> topk_w,
-                                    std::span<const int> owned_vslots,
-                                    OwnsFn&& owns_expert,
-                                    std::span<int32_t> out_vslots,
-                                    std::span<float> out_weights) {
-    const size_t k_cnt = topk_ids.size();
-    if (topk_w.size() != k_cnt || out_vslots.size() < k_cnt || out_weights.size() < k_cnt) {
-        throw std::invalid_argument("pack_hy41_m1_route_slots: span size mismatch");
-    }
-    size_t owned_idx = 0;
-    int active_vram = 0;
-    for (size_t k = 0; k < k_cnt; ++k) {
-        const int32_t eid = topk_ids[k];
-        if (!owns_expert(eid)) {
-            out_vslots[k] = -1;
-            out_weights[k] = 0.0f;
-            continue;
-        }
-        if (owned_idx >= owned_vslots.size()) {
-            throw std::out_of_range("pack_hy41_m1_route_slots: owned_vslots shorter than owned experts");
-        }
-        const int vs = owned_vslots[owned_idx++];
-        out_vslots[k] = vs;
-        out_weights[k] = (vs >= 0) ? topk_w[k] : 0.0f;
-        if (vs >= 0) ++active_vram;
-    }
-    return active_vram;
-}
 
 inline void validate_hy41_moe_m1_dims(int K_active, int inter, int latent) {
     if (K_active < 0 || K_active > kHy41GpuRouteMaxActive) {

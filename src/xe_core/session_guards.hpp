@@ -148,8 +148,6 @@ public:
         return cfg_.repetition_guard || cfg_.max_generation_seconds > 0.0f;
     }
 
-    bool repetition_enabled() const noexcept { return cfg_.repetition_guard; }
-    bool timeout_enabled() const noexcept { return cfg_.max_generation_seconds > 0.0f; }
     const XeSessionGuardConfig& config() const noexcept { return cfg_; }
     XeGuardStop stop() const noexcept { return stop_; }
     bool tripped() const noexcept { return stop_ != XeGuardStop::None; }
@@ -180,17 +178,6 @@ public:
         return observe_token(tid, cfg_.max_generation_seconds > 0.0f ? Clock::now() : Clock::time_point{});
     }
 
-    XeGuardStop check_timeout(Clock::time_point now) noexcept {
-        if (stop_ != XeGuardStop::None) return stop_;
-        if (cfg_.max_generation_seconds > 0.0f && started_) {
-            const double elapsed_s = std::chrono::duration<double>(now - start_).count();
-            if (elapsed_s > static_cast<double>(cfg_.max_generation_seconds)) {
-                stop_ = XeGuardStop::Timeout;
-                return stop_;
-            }
-        }
-        return XeGuardStop::None;
-    }
 
 private:
     XeSessionGuardConfig cfg_{};

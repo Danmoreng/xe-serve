@@ -214,7 +214,6 @@ public:
     PidExitWaiter(const PidExitWaiter&) = delete;
     PidExitWaiter& operator=(const PidExitWaiter&) = delete;
 
-    bool using_pidfd() const noexcept { return fd_ >= 0; }
 
     // Waits up to `timeout_ms` for process exit. Returns true once exited, false on timeout.
     bool wait_slice(int timeout_ms) const noexcept {

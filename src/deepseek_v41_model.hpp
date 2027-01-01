@@ -278,7 +278,6 @@ public:
     StagePrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     int num_slots() const { return num_slots_; }
-    int active_slot() const { return active_slot_; }
     int slot_pos(int slot) const;
     void bind_slot(int slot);
     void reset_slot(int slot);
@@ -347,9 +346,7 @@ public:
     // hottest RAM-tier experts are copied back into the free persistent slots (src/dsv41_residency_ext.hpp).
     void end_prefill_loan(bool rehydrate = false);
     int lent_slots() const { return loan_.n_slots; }
-    uint64_t rehydrated_experts() const { return tc_.rehydrated; }
     // XE_DSPARK_PIN_VRAM=1 and the DSpark expert pool fit fully resident.
-    bool dspark_pinned() const { return dspark_pinned_; }
     // True when any routed-expert pool has a VRAM index (not every expert is resident).
     bool expert_offloading() const {
         for (const auto& ep : expert_pools_) if (ep.vram_idx) return true;

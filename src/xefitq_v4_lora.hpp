@@ -253,7 +253,6 @@ public:
         a_bytes_ = b_bytes_ = 0; N_ = K_ = R_ = 0; h_mode_ = 0;
     }
 
-    void* d_a_rot() const noexcept { return d_a_rot_; }
     void* d_b_mat() const noexcept { return d_b_mat_; }
     uint32_t N() const noexcept { return N_; }
     uint32_t K() const noexcept { return K_; }

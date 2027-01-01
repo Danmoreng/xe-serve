@@ -428,15 +428,6 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
 }
 
 
-template <int Bits2>
-static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2(
-    const float* __restrict__ x_rot,
-    const uint32_t* __restrict__ w_pack,
-    const uint16_t* __restrict__ svh,
-    int K, int N, int nb,
-    float* __restrict__ y_out) {
-    exl3_cpu_cold_projection_nblock_avx2_multi<Bits2>(x_rot, 1, w_pack, svh, K, N, nb, y_out);
-}
 #undef XE_EXL3_CPU_COLD_AVX2_TARGET
 #endif
 

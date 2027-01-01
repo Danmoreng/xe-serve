@@ -384,7 +384,6 @@ public:
     // Tokens committed since the prompt: the session checks it against its own count.
     long long generated() const { return generated_; }
     float hit_rate(int cls) const { return stat_[std::clamp(cls, 0, kClasses - 1)].p; }
-    float sample_rate() const { return sample_.p; }
     const SoloSpecCost& cost() const { return cost_; }
     static constexpr size_t table_bytes() { return ((size_t)kOrders << kTableBits) * sizeof(Entry); }
 

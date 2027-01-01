@@ -217,7 +217,6 @@ public:
     bool adaptive_k() const { return adaptive_k_; }
     bool async_commit() const { return async_commit_; }
     bool defer_ctx() const { return defer_ctx_; }
-    bool last_propose_was_graph() const { return last_propose_was_graph_; }
     std::shared_ptr<Qwen4VerifyCost> verify_cost() const { return verify_cost_; }
 
     void reset_state();

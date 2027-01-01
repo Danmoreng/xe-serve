@@ -65,7 +65,6 @@ public:
     int worker_pid() const;
     uint64_t respawns() const { return respawns_.load(std::memory_order_relaxed); }
     uint64_t timeouts() const { return timeouts_.load(std::memory_order_relaxed); }
-    uint64_t requests() const { return requests_.load(std::memory_order_relaxed); }
 
 private:
     struct Worker;

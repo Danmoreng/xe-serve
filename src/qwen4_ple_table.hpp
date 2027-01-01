@@ -52,7 +52,6 @@ public:
         if (exl3_active) exl3.prefault_ram();
     }
 
-    Qwen4NgramFormat flat_format() const { return flat.format; }
     bool uses_int4_had128() const { return !exl3_active && flat.format == Qwen4NgramFormat::INT4_HAD128_ROW128; }
 
     uint64_t table_bytes() const { return exl3_active ? exl3.table_bytes() : flat.table_bytes(); }

@@ -370,7 +370,6 @@ public:
         decode_raw_to_bf16(raw, head, dst);
     }
 
-    inline void decode_for_heads(uint64_t row, int head, uint16_t* dst) const { decode_row_to_bf16(row, head, dst); }
 
     void gather_batch(const int32_t* tok_hist, int pos0, int M, uint16_t* dst_bf16, NgramWorkerPool& pool) const {
         if (M <= 0) return;
@@ -437,12 +436,9 @@ public:
     Qwen4NgramResidency active_residency() const noexcept { return active_residency_; }
     size_t cache_bytes() const noexcept { return lru_.memory_bytes(); }
     uint64_t lru_hits() const noexcept { return lru_.hits(); }
-    uint64_t lru_misses() const noexcept { return lru_.misses(); }
     uint64_t nvme_reads() const noexcept { return nvme_reads_.load(std::memory_order_relaxed); }
-    uint64_t nvme_bytes_read() const noexcept { return nvme_bytes_read_.load(std::memory_order_relaxed); }
     uint64_t io_uring_batches() const noexcept { return io_uring_batches_.load(std::memory_order_relaxed); }
     uint64_t pread_batches() const noexcept { return pread_batches_.load(std::memory_order_relaxed); }
-    bool o_direct_active() const noexcept { return use_o_direct_; }
     bool io_uring_active() const noexcept {
 #ifdef DSV41_HAVE_LINUX_IO_URING
         return io_.uring != nullptr && io_.uring->valid();
@@ -450,7 +446,6 @@ public:
         return false;
 #endif
     }
-    uint64_t total_ple_calls() const noexcept { return total_ple_calls_.load(std::memory_order_relaxed); }
     double total_ple_ms() const noexcept { return (double)total_ple_ns_.load(std::memory_order_relaxed) * 1e-6; }
 
     uint64_t row_file_off(uint64_t row_id) const {

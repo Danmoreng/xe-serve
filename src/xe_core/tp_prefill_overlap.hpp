@@ -510,8 +510,6 @@ public:
     constexpr bool serial() const noexcept { return serial_; }
     constexpr int current_phase() const noexcept { return phase_; }
     constexpr int prev_phase() const noexcept { return prev_; }
-    constexpr int events_per_phase() const noexcept { return tp_pipe_events_n(tp_size_); }
-    constexpr int half_events() const noexcept { return tp_pipe_half_events_n(tp_size_); }
     constexpr int tile_rows(int m) const noexcept { return m / (2 * tp_size_); }
     constexpr int row_offset(int m, int half) const noexcept { return tp_pipe_row_n(m, tp_size_, rank_, half); }
 

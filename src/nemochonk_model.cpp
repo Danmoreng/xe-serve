@@ -1310,10 +1310,6 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_fp8_narrow_gemv_m16 = nullptr;
     ze_kernel_handle_t k_fp8_smallk_gemv_m16 = nullptr;
     ze_kernel_handle_t k_moe_group_m16 = nullptr;
-    bool have_m16_kernels() const {
-        return k_bf16_gemv_m16 && k_bf16_narrow_gemv_f32_m16 && k_i8_row_gemv_m16 &&
-               k_fp8_gemv_m16 && k_fp8_narrow_gemv_m16 && k_fp8_smallk_gemv_m16 && k_moe_group_m16;
-    }
     ze_kernel_handle_t k_clamped_relu2 = nullptr;
     ze_kernel_handle_t k_gdp_conv_silu = nullptr;
     ze_kernel_handle_t k_gdp_conv_silu_prefill = nullptr;

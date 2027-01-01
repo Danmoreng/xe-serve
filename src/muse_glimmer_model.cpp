@@ -1115,7 +1115,7 @@ struct MuseXeFitqState {
     std::vector<MuseXeFitqSlot> slots;
     std::unordered_map<int, XeFitqV4LoraGpu> lora_gpu;
 
-    // Muse-specific fused KroQ prefill & M=1 pair/triple decode kernels (loaded from kernels.mod_{prefill,decode})
+    // Muse-specific fused KroQ prefill & M=1 pair decode kernels (loaded from kernels.mod_{prefill,decode})
     ze_kernel_handle_t k_attn_sigmoid_gate_actq = nullptr;
     ze_kernel_handle_t k_post_pre_norm_actq2 = nullptr;
     ze_kernel_handle_t k_post_pre_norm_actq4 = nullptr;
@@ -1123,14 +1123,10 @@ struct MuseXeFitqState {
     ze_kernel_handle_t k_tp2_unpack_post_pre_norm_actq4 = nullptr;
     ze_kernel_handle_t k_pair_m1_k4 = nullptr;
     ze_kernel_handle_t k_pair_m1_k3 = nullptr;
-    ze_kernel_handle_t k_triple_m1_k4 = nullptr;
-    ze_kernel_handle_t k_triple_m1_k3 = nullptr;
     ze_kernel_handle_t k_quad_m1_k4 = nullptr;
     ze_kernel_handle_t k_quad_m1_k3 = nullptr;
     ze_kernel_handle_t k_pair_m1_s32_k4 = nullptr;
     ze_kernel_handle_t k_pair_m1_s32_k3 = nullptr;
-    ze_kernel_handle_t k_triple_m1_s32_k4 = nullptr;
-    ze_kernel_handle_t k_triple_m1_s32_k3 = nullptr;
     ze_kernel_handle_t k_quad_m1_s32_k4 = nullptr;
     ze_kernel_handle_t k_quad_m1_s32_k3 = nullptr;
     ze_kernel_handle_t k_quad_splitk_epi = nullptr;
@@ -1153,14 +1149,10 @@ struct MuseXeFitqState {
         if (kernels.mod_decode != nullptr) {
             k_pair_m1_k4       = rt.get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
             k_pair_m1_k3       = rt.get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
-            k_triple_m1_k4     = rt.get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
-            k_triple_m1_k3     = rt.get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
             k_quad_m1_k4       = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_k4");
             k_quad_m1_k3       = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_k3");
             k_pair_m1_s32_k4   = rt.get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_s32_k4");
             k_pair_m1_s32_k3   = rt.get_kernel(kernels.mod_decode, "xefitq_v4_pair_dec_m1_s32_k3");
-            k_triple_m1_s32_k4 = rt.get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_s32_k4");
-            k_triple_m1_s32_k3 = rt.get_kernel(kernels.mod_decode, "xefitq_v4_triple_dec_m1_s32_k3");
             k_quad_m1_s32_k4   = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_s32_k4");
             k_quad_m1_s32_k3   = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_dec_m1_s32_k3");
             k_quad_splitk_epi  = rt.get_kernel(kernels.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
@@ -1288,93 +1280,6 @@ struct MuseXeFitqState {
         if (ks_b > 1) {
             rt.launch(kernels.k_splitk_epilogue, (b.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
                       partial_b, b.d_svh_f16, out_b, (int)b.hdr.n_pad, (int)b.hdr.n_out, ks_b, h_out_mode_int(b));
-        }
-        return true;
-    }
-
-    bool can_triple_m1(int a_id, int b_id, int c_id) const noexcept {
-        if (env.no_fuse || no_pair_triple || !kernels.loaded || a_id < 0 || b_id < 0 || c_id < 0) return false;
-        const auto& a = slots[(size_t)a_id].w;
-        const auto& b = slots[(size_t)b_id].w;
-        const auto& c = slots[(size_t)c_id].w;
-        if (!m1_part_fuse_ok(a) || !m1_part_fuse_ok(b) || !m1_part_fuse_ok(c)) return false;
-        if (a.hdr.n16 != b.hdr.n16 || a.hdr.n16 != c.hdr.n16 ||
-            a.hdr.k_pad != b.hdr.k_pad || a.hdr.k_pad != c.hdr.k_pad ||
-            a.h_in != b.h_in || a.h_in != c.h_in ||
-            a.h_out != b.h_out || a.h_out != c.h_out) return false;
-        ze_kernel_handle_t tk = (a.hdr.n16 == 64u) ? k_triple_m1_k4 : k_triple_m1_k3;
-        ze_kernel_handle_t tk_s32 = (a.hdr.n16 == 64u) ? k_triple_m1_s32_k4 : k_triple_m1_s32_k3;
-        return tk != nullptr || (tk_s32 != nullptr && kernels.k_rot_x_m1 != nullptr);
-    }
-
-    bool try_launch_triple_m1(L0Runtime& rt, int a_id, int b_id, int c_id,
-                              const void* x_bf16, void* out_a, void* out_b, void* out_c) const {
-        if (!can_triple_m1(a_id, b_id, c_id)) return false;
-        const auto& a = slots[(size_t)a_id].w;
-        const auto& b = slots[(size_t)b_id].w;
-        const auto& c = slots[(size_t)c_id].w;
-        ze_kernel_handle_t tk = (a.hdr.n16 == 64u) ? k_triple_m1_k4 : k_triple_m1_k3;
-        ze_kernel_handle_t tk_s32 = (a.hdr.n16 == 64u) ? k_triple_m1_s32_k4 : k_triple_m1_s32_k3;
-        int use_suh_a = 0, use_suh_b = 0, use_suh_c = 0;
-        const void* suh_a = xefitq_v4_suh_ptr(a, use_suh_a);
-        const void* suh_b = xefitq_v4_suh_ptr(b, use_suh_b);
-        const void* suh_c = xefitq_v4_suh_ptr(c, use_suh_c);
-        const int ks_a = xefitq_v4_choose_m1_ksplits(kernels, a, (int)a.hdr.n_pad, (int)a.hdr.k_pad,
-                                                     scratch.d_strip, scratch.strip_bytes);
-        const int ks_b = xefitq_v4_choose_m1_ksplits(kernels, b, (int)b.hdr.n_pad, (int)b.hdr.k_pad,
-                                                     scratch.d_strip, scratch.strip_bytes);
-        const int ks_c = xefitq_v4_choose_m1_ksplits(kernels, c, (int)c.hdr.n_pad, (int)c.hdr.k_pad,
-                                                     scratch.d_strip, scratch.strip_bytes);
-        size_t poff = 0;
-        float* partial_a = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)a.hdr.n_pad, ks_a);
-        float* partial_b = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)b.hdr.n_pad, ks_b);
-        float* partial_c = m1_partial_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)c.hdr.n_pad, ks_c);
-        if (!m1_partial_ok(partial_a) || !m1_partial_ok(partial_b) || !m1_partial_ok(partial_c)) return false;
-        if ((ks_a > 1 || ks_b > 1 || ks_c > 1) && kernels.k_splitk_epilogue == nullptr) return false;
-        const uint32_t gx = (a.hdr.n_pad + b.hdr.n_pad + c.hdr.n_pad) >> 7;
-        const uint32_t gy = (uint32_t)std::max(ks_a, std::max(ks_b, ks_c));
-        bool launched_s32 = false;
-        if (xefitq_v4_s32_m1_enabled() && tk_s32 != nullptr && kernels.k_rot_x_m1 != nullptr) {
-            const bool same_suh = (use_suh_a == use_suh_b && use_suh_a == use_suh_c) &&
-                                  (use_suh_a == 0 || (suh_a == suh_b && suh_a == suh_c));
-            const int n_mats = same_suh ? 1 : 3;
-            const int xr_stride = same_suh ? 0 : (int)a.hdr.k_pad;
-            if (float* xrot = m1_xrot_slice(scratch.d_strip, scratch.strip_bytes, poff, (int)a.hdr.k_pad, n_mats)) {
-                xefitq_v4_launch_rot_x_m1(rt, kernels, x_bf16, suh_a, suh_b, suh_c, suh_a,
-                                          xrot, (int)a.hdr.k_pad, n_mats,
-                                          use_suh_a, use_suh_b, use_suh_c, use_suh_a, h_in_mode_int(a));
-                rt.launch(tk_s32, gx, gy, 1u, 1024u, 1u, 1u,
-                          a.d_payload, b.d_payload, c.d_payload, xrot,
-                          a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, out_a, out_b, out_c,
-                          partial_a, partial_b, partial_c,
-                          (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
-                          (int)c.hdr.n_pad, (int)c.hdr.n_out, (int)a.hdr.k_pad,
-                          h_out_mode_int(a), ks_a, ks_b, ks_c, xr_stride);
-                launched_s32 = true;
-            }
-        }
-        if (!launched_s32) {
-            if (tk == nullptr) return false;
-            rt.launch(tk, gx, gy, 1u, 512u, 1u, 1u,
-                      a.d_payload, b.d_payload, c.d_payload, x_bf16, suh_a, suh_b, suh_c,
-                      a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, out_a, out_b, out_c,
-                      partial_a, partial_b, partial_c,
-                      (int)a.hdr.n_pad, (int)a.hdr.n_out, (int)b.hdr.n_pad, (int)b.hdr.n_out,
-                      (int)c.hdr.n_pad, (int)c.hdr.n_out, (int)a.hdr.k_pad,
-                      use_suh_a, use_suh_b, use_suh_c,
-                      h_in_mode_int(a), h_out_mode_int(a), ks_a, ks_b, ks_c);
-        }
-        if (ks_a > 1) {
-            rt.launch(kernels.k_splitk_epilogue, (a.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
-                      partial_a, a.d_svh_f16, out_a, (int)a.hdr.n_pad, (int)a.hdr.n_out, ks_a, h_out_mode_int(a));
-        }
-        if (ks_b > 1) {
-            rt.launch(kernels.k_splitk_epilogue, (b.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
-                      partial_b, b.d_svh_f16, out_b, (int)b.hdr.n_pad, (int)b.hdr.n_out, ks_b, h_out_mode_int(b));
-        }
-        if (ks_c > 1) {
-            rt.launch(kernels.k_splitk_epilogue, (c.hdr.n_pad + 127u) / 128u, 1u, 1u, 128u, 1u, 1u,
-                      partial_c, c.d_svh_f16, out_c, (int)c.hdr.n_pad, (int)c.hdr.n_out, ks_c, h_out_mode_int(c));
         }
         return true;
     }

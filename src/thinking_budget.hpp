@@ -115,11 +115,6 @@ public:
 
     int forced_close_token() const { return close_id_; }
 
-    int next_forced_token() const {
-        if (force_seq_.empty()) return close_id_;
-        if (injected_once_ && force_idx_ == 0) return close_id_;
-        return force_idx_ < force_seq_.size() ? force_seq_[force_idx_] : close_id_;
-    }
 
     void on_token(int tok) {
         if (phase_ == Phase::Disabled) return;

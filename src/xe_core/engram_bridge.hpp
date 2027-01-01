@@ -389,7 +389,6 @@ public:
 
     size_t node_count() const noexcept { return nodes_.size(); }
     size_t edge_count() const noexcept { return edges_.size(); }
-    uint32_t max_piece_bytes() const noexcept { return max_piece_bytes_; }
 };
 
 // ---------------------------------------------------------------- Causal UTF-8 suffix bridge
@@ -512,7 +511,6 @@ public:
     }
 
     bool ready() const noexcept { return ready_; }
-    const EngramHashSpec& hash_spec() const noexcept { return spec_; }
     const DonorByteTrie& donor_trie() const noexcept { return donor_trie_; }
     size_t row_count_per_token() const noexcept {
         return ready_ ? static_cast<size_t>(spec_.n_layers) * static_cast<size_t>(spec_.cols()) : 0;

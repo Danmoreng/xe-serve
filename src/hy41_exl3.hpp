@@ -264,12 +264,6 @@ struct Hy41Exl3RigFit {
     bool zero_pcie_streaming = false;
     double vram_resident_pct = 0.0;
 
-    double vram_used_per_gpu_gib() const noexcept {
-        const uint64_t res_bytes =
-            static_cast<uint64_t>(vram_resident_experts_per_gpu) * static_cast<uint64_t>(expert_slot_bytes);
-        return static_cast<double>(fixed_overhead_per_gpu + res_bytes) / static_cast<double>(1ULL << 30);
-    }
-    double total_vram_used_gib() const noexcept { return vram_used_per_gpu_gib() * static_cast<double>(tp_size); }
     double total_expert_gib() const noexcept {
         return static_cast<double>(total_expert_bytes) / static_cast<double>(1ULL << 30);
     }

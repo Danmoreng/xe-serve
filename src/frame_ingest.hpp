@@ -225,10 +225,6 @@ public:
         return true;
     }
 
-    size_t cached_frames() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return lru_.size();
-    }
 
     static std::string format_ingest_json(const std::string& frame_id, bool async, const IngestedFrame* done) {
         char buf[512];

@@ -597,8 +597,6 @@ public:
         if (!raw_experts_.empty()) return 1; // caller receives the 4 KiB-aligned raw slot base pointer
         return !packed_sub_off_.empty() ? (int)packed_sub_off_.at(layer).size() : (int)cold_.at(layer).size();
     }
-    bool is_raw_mode() const noexcept { return !raw_experts_.empty(); }
-    const MoeRawExpert& raw_expert(int layer, int e) const { return raw_experts_.at(layer).at((size_t)e); }
     const MoeHostTier& host() const { return host_; }
     const MoeTierStats& stats_decode() const { return dec_; }
     const MoeTierStats& stats_prefill() const { return pre_; }

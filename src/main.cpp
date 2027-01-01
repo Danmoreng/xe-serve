@@ -4651,9 +4651,6 @@ public:
     }
 
     uint64_t kv_pool_exhausted() const { return kv_pool_exhausted_.load(std::memory_order_relaxed); }
-    uint64_t swarm_dp_rounds_active() const { return swarm_dp_rounds_active_.load(std::memory_order_relaxed); }
-    uint64_t swarm_dp_zero_capacity() const { return swarm_dp_zero_capacity_.load(std::memory_order_relaxed); }
-    uint64_t swarm_dp_invalid_telemetry() const { return swarm_dp_invalid_telemetry_.load(std::memory_order_relaxed); }
     std::shared_ptr<const xe2::QueueWaitStats> queue_wait_stats() const { return queue_stats_; }
     // --log-requests: one stderr line per request leaving the scheduler (see xe2::format_request_log).
     void set_request_log(bool on) { log_requests_.store(on, std::memory_order_relaxed); }

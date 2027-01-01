@@ -275,10 +275,8 @@ public:
     bool enabled() const noexcept {
         return l0_ != nullptr && meta_ != nullptr && enabled_ && !l0_->ts_enabled_;
     }
-    void set_enabled(bool e) noexcept { enabled_ = e; }
 
     uint32_t layout_gen() const noexcept { return layout_gen_; }
-    uint32_t bump_layout_gen() noexcept { return ++layout_gen_; }
     size_t size() const noexcept { return graphs_.size(); }
     uint64_t hits() const noexcept { return hits_; }
     uint64_t misses() const noexcept { return misses_; }
@@ -315,7 +313,6 @@ public:
     Hy41TpGraphCoordinator(const Hy41TpGraphCoordinator&) = delete;
     Hy41TpGraphCoordinator& operator=(const Hy41TpGraphCoordinator&) = delete;
 
-    void set_comm(Hy41TpComm* comm) noexcept { comm_ = comm; }
 
     void reset_abort() noexcept {
         arrived_.store(0, std::memory_order_seq_cst);

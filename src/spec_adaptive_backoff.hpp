@@ -122,8 +122,6 @@ public:
     bool blocked() const { return cfg_.enabled && cool_ > 0; }
     bool probing() const { return cfg_.enabled && cool_ == 0 && probing_; }
     int cool() const { return cool_; }
-    int zero_streak() const { return zero_fails_; }
-    double ema_rate() const { return ema_rate_; }
     long long rounds() const { return rounds_; }
     long long skipped_steps() const { return skipped_steps_; }
     long long cooldowns() const { return cooldowns_; }

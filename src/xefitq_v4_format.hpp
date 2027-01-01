@@ -152,7 +152,6 @@ struct XeFitqV4Header {
     bool used_fp16_sq() const noexcept    { return (flags & kXeFitqV4FlagUsedFp16Sq) != 0u; }
     bool suh_is_fp16() const noexcept     { return (flags & (kXeFitqV4FlagUsedFp16Sq | kXeFitqV4FlagSuhIsFp16)) != 0u; }
     bool has_s_row() const noexcept       { return (flags & kXeFitqV4FlagHasSRow) != 0u; }
-    bool has_dead_row() const noexcept    { return (flags & kXeFitqV4FlagHasDeadRow) != 0u; }
     bool use_h128_out() const noexcept    { return (flags & kXeFitqV4FlagUseH128Out) != 0u; }
     bool has_g_scale() const noexcept     { return (flags & kXeFitqV4FlagHasGScale) != 0u; }
     bool moe_4k_slab() const noexcept     { return is_canonical_kroq() && (flags & kXeFitqV4FlagMoe4kSlab) != 0u; }

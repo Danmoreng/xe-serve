@@ -188,7 +188,6 @@ struct PrefillSliceState {
 
     bool in_flight() const { return active; }
     bool chunk_done() const { return !active; }
-    int remaining_layers() const { return active ? (num_layers - next_layer) : 0; }
 
     void begin_chunk(int slot, int tok_begin, int tok_end, int n_layers, int slice_l,
                      bool last_chunk, int ple_idx = 1, uint64_t epoch = 0) {

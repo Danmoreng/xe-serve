@@ -50,19 +50,6 @@ inline bool pd_segments_valid(const PdByteSegments& src) noexcept {
     return sum == src.total_bytes;
 }
 
-inline std::vector<uint8_t> pd_segments_flatten(const PdByteSegments& src) {
-    if (!pd_segments_valid(src) || src.total_bytes > SIZE_MAX) {
-        throw std::invalid_argument("Fail-closed: invalid P4DX scatter segment total");
-    }
-    std::vector<uint8_t> out(static_cast<size_t>(src.total_bytes));
-    size_t off = 0;
-    for (const auto& seg : src.segments) {
-        std::memcpy(out.data() + off, seg.data(), seg.size());
-        off += seg.size();
-    }
-    return out;
-}
-
 inline void pd_segments_append_range(const PdByteSegments& src, uint64_t offset, uint64_t len,
                                      std::vector<std::span<const uint8_t>>& out) {
     if (offset > src.total_bytes || len > src.total_bytes - offset) {

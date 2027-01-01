@@ -273,10 +273,6 @@ public:
         std::lock_guard<std::mutex> lk(vmem_mu_);
         return vmem_available_chunks_unlocked() + (vmem_reclaim_ ? vmem_leased_ : 0);
     }
-    size_t vmem_used_chunks() const {
-        std::lock_guard<std::mutex> lk(vmem_mu_);
-        return vmem_used_chunks_unlocked();
-    }
     size_t vmem_mapped_chunks() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
         return vmem_used_chunks_unlocked();

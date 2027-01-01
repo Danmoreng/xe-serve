@@ -62,10 +62,8 @@ public:
     }
 
     uint32_t size() const noexcept { return (total_ < cap_) ? total_ : cap_; }
-    uint32_t total_count() const noexcept { return total_; }
     uint32_t capacity() const noexcept { return cap_; }
 
-    int32_t at_abs(uint32_t abs_pos) const noexcept { return ring_[abs_pos & mask_]; }
 
     int32_t recent(uint32_t back) const noexcept {
         if (back >= size()) return -1;

@@ -154,7 +154,6 @@ public:
         return false;
 #endif
     }
-    unsigned queue_depth() const noexcept { return qd_; }
     uint64_t batches() const noexcept { return batches_; }
     uint64_t fallbacks() const noexcept { return fallbacks_; }
     size_t peak_inflight() const noexcept { return peak_inflight_; }
@@ -397,7 +396,6 @@ public:
     uint64_t paused_events() const noexcept { return lookahead_.pause_events(); }
     bool paused() const noexcept { return lookahead_.paused(); }
     double useful_pct() const noexcept { return lookahead_.useful_pct(); }
-    uint64_t issued_layers() const noexcept { return issued_layers_; }
 
 private:
     std::vector<std::vector<int>> prev_routed_;

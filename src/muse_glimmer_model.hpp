@@ -499,11 +499,6 @@ public:
         return sum;
     }
     int max_seq_len() const;
-    MuseGlimmerModel& batch_model() {
-        if (stages_.size() != 1 || (!tp_mode_ && opt_.model.batch_slots < 2))
-            throw std::logic_error("Muse batching requires a single GPU or TP2 with multiple slots");
-        return *stages_.front();
-    }
     MuseGlimmerModel* single_model() { return (stages_.size() == 1 && !tp_mode_) ? stages_.front().get() : nullptr; }
     int num_stages() const { return (int)stages_.size(); }
     bool tp2() const { return tp_mode_; }

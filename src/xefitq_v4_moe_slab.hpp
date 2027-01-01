@@ -49,26 +49,6 @@ struct XeFitqMoeExpertShape {
     uint64_t down_payload_bytes() const noexcept { return down_tiles() * tile_bytes(); }
     uint64_t raw_payload_bytes() const noexcept { return total_tiles() * tile_bytes(); }
 
-    uint64_t meta_bytes_inline_unshared() const noexcept {
-        const uint64_t suh_gu = bit1_suh ? (hidden_size / 8ULL) : (2ULL * hidden_size);
-        const uint64_t suh_dn = bit1_suh ? (moe_inter / 8ULL) : (2ULL * moe_inter);
-        if (n_proj == 2u) {
-            const uint64_t svh = 2ULL * (moe_inter + hidden_size);
-            return 2ULL * kXeFitqV4HeaderBytes + svh + suh_gu + suh_dn;
-        }
-        const uint64_t svh = 2ULL * (2ULL * moe_inter + hidden_size);
-        return 3ULL * kXeFitqV4HeaderBytes + svh + 2ULL * suh_gu + suh_dn;
-    }
-    uint64_t meta_bytes_ram_arena() const noexcept {
-        const uint64_t suh_gu = bit1_suh ? (hidden_size / 8ULL) : (2ULL * hidden_size);
-        const uint64_t suh_dn = bit1_suh ? (moe_inter / 8ULL) : (2ULL * moe_inter);
-        if (n_proj == 2u) {
-            const uint64_t svh = 2ULL * (moe_inter + hidden_size);
-            return 2ULL * kXeFitqV4HeaderBytes + svh + suh_gu + suh_dn;
-        }
-        const uint64_t svh = 2ULL * (2ULL * moe_inter + hidden_size);
-        return 3ULL * kXeFitqV4HeaderBytes + svh + (share_gu_suh ? suh_gu : 2ULL * suh_gu) + suh_dn;
-    }
 };
 
 inline constexpr XeFitqMoeExpertShape xefitq_qwen4_35b_expert_shape(uint32_t bpw_n16, bool bit1_suh) noexcept {
@@ -453,13 +433,7 @@ public:
     const XeFitqMoeExpertMeta& expert(uint32_t e) const { return experts_.at(e); }
     std::span<const uint8_t> suh_gu_bytes(uint32_t e) const { return {suh_blob_.data() + experts_.at(e).suh_gu_off, suh_gu_bytes_}; }
     std::span<const uint8_t> suh_down_bytes(uint32_t e) const { return {suh_blob_.data() + experts_.at(e).suh_down_off, suh_down_bytes_}; }
-    std::span<const uint8_t> svh_gate_bytes(uint32_t e) const { return {svh_blob_.data() + experts_.at(e).svh_gate_off, svh_gu_bytes_}; }
     uint32_t num_experts() const noexcept { return num_experts_; }
-    uint64_t total_ram_bytes() const noexcept {
-        const uint64_t n_hdr = (shape_.n_proj == 2u) ? 2ULL : 3ULL;
-        return uint64_t(suh_blob_.size()) + uint64_t(svh_blob_.size()) +
-               uint64_t(experts_.size()) * n_hdr * kXeFitqV4HeaderBytes;
-    }
 
 private:
     XeFitqMoeExpertShape shape_{};
@@ -591,7 +565,6 @@ public:
     }
     MoeHostTier& tier() { return *tier_; }
     uint64_t pinned_bytes() const noexcept { return pinned_bytes_; }
-    size_t num_chunks() const noexcept { return chunks_.size(); }
 
 private:
     struct Chunk { void* ptr = nullptr; uint32_t first_slot = 0, num_slots = 0; uint64_t bytes = 0; };

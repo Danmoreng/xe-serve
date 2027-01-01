@@ -106,7 +106,6 @@ public:
     int num_threads() const noexcept { return num_threads_; }
     int num_moe_layers() const noexcept { return (int)cold_layers_.size(); }
     uint64_t total_experts_read() const noexcept { return total_experts_read_.load(std::memory_order_relaxed); }
-    uint64_t total_bytes_read() const noexcept { return total_bytes_read_.load(std::memory_order_relaxed); }
 
     // Reads all requested experts in parallel (128-QD io_uring, or persistent worker pool fallback).
     void read_batch(const Hy41ColdReadReq* reqs, size_t n_reqs) {
@@ -452,8 +451,6 @@ public:
     bool using_bcs1() const noexcept { return engine_ == MoeCopyEngine::Bcs1; }
     bool using_gpu_events() const noexcept { return use_gpu_events_; }
     bool pending() const noexcept { return pending_; }
-    uint64_t batches_submitted() const noexcept { return batches_; }
-    uint64_t bytes_transferred() const noexcept { return bytes_; }
 
     void submit_batch(Rt& rt, const Hy41BcsTransfer* xfers, size_t n_xfers, bool wait_ccs_first = true) {
         if (n_xfers == 0) { pending_ = false; return; }
@@ -560,22 +557,6 @@ public:
         worker_ = std::thread([this] { worker_loop(); });
     }
 
-    template <class Store>
-    static std::unique_ptr<Hy41EngramPrefetch> from_store(Store& store, int n_heads) {
-        if constexpr (requires(Store& s, int M, int nh, const int64_t* r, uint16_t* const* d, int lo, int hi) {
-                          s.fetch_all_layers(M, nh, r, d, lo, hi);
-                      }) {
-            return std::make_unique<Hy41EngramPrefetch>(
-                BatchFetchFn([&store](int M, int nh, const int64_t* r, uint16_t* const* d, int lo, int hi) {
-                    store.fetch_all_layers(M, nh, r, d, lo, hi);
-                }),
-                store.num_layers(), n_heads, store.head_dim());
-        } else {
-            return std::make_unique<Hy41EngramPrefetch>(
-                FetchFn([&store](int el, const int64_t* r, int c, uint16_t* d) { store.fetch_rows(el, r, c, d); }),
-                store.num_layers(), n_heads, store.head_dim());
-        }
-    }
 
     // Shared factory for multi-rank TP consumption: retains shared_ptr<Store> for worker lifetime and uses
     // single-batch fetch_all_layers() when Store provides it.

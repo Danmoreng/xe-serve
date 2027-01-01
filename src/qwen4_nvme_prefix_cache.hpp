@@ -151,26 +151,6 @@ enum class NvmeLoadStatus : uint8_t {
     CorruptPayload,
 };
 
-constexpr const char* nvme_load_status_name(NvmeLoadStatus s) {
-    switch (s) {
-        case NvmeLoadStatus::Ok:                    return "ok";
-        case NvmeLoadStatus::NotFound:              return "not_found";
-        case NvmeLoadStatus::IoError:               return "io_error";
-        case NvmeLoadStatus::BadMagic:              return "bad_magic";
-        case NvmeLoadStatus::BadVersion:            return "bad_version";
-        case NvmeLoadStatus::SizeMismatch:          return "size_mismatch";
-        case NvmeLoadStatus::HeaderCrcMismatch:     return "header_crc_mismatch";
-        case NvmeLoadStatus::PayloadCrcMismatch:    return "payload_crc_mismatch";
-        case NvmeLoadStatus::ModelIdentityMismatch: return "model_identity_mismatch";
-        case NvmeLoadStatus::KvLayoutMismatch:      return "kv_layout_mismatch";
-        case NvmeLoadStatus::GdnDtypeMismatch:      return "gdn_dtype_mismatch";
-        case NvmeLoadStatus::ModeMismatch:          return "mode_mismatch";
-        case NvmeLoadStatus::TokenMismatch:         return "token_mismatch";
-        case NvmeLoadStatus::ImageMismatch:         return "image_mismatch";
-        case NvmeLoadStatus::CorruptPayload:        return "corrupt_payload";
-    }
-    return "unknown";
-}
 
 // ---------------------------------------------------------------------------
 // 3. Strict CLI / Env Parsing & Model Identity Hash

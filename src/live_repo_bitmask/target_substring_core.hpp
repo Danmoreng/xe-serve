@@ -60,9 +60,6 @@ public:
     void restore_state(const TargetCursor& c) noexcept { cursor_ = c; }
     bool closed() const noexcept { return cursor_.closed(); }
     uint32_t matched_bytes() const noexcept { return cursor_.matched_bytes; }
-    int32_t current_occurrence_count() const noexcept { return occurrence_count(cursor_); }
-    bool unique_close_required() const noexcept { return options_.require_unique_close; }
-    MaskRegime last_regime() const noexcept { return last_regime_; }
     const std::string& outer_suffix_emitted() const noexcept { return outer_suffix_emitted_; }
 
     void reset() noexcept {

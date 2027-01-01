@@ -202,9 +202,6 @@ public:
     int tp_size() const noexcept { return tp_size_; }
     size_t vram_bytes() const noexcept { return vram_bytes_; }
     size_t host_bytes() const noexcept { return host_bytes_; }
-    bool graph_enabled() const noexcept { return graph_cache_.enabled(); }
-    Hy41StepGraphCache& graph_cache() noexcept { return graph_cache_; }
-    void invalidate_graphs() { graph_cache_.invalidate(); }
     const std::vector<int>& target_kv_layers() const noexcept { return cfg_.dfly.target_kv_layers; }
     SpecAdaptiveBackoff& backoff() noexcept { return backoff_; }
     const SpecAdaptiveBackoff& backoff() const noexcept { return backoff_; }

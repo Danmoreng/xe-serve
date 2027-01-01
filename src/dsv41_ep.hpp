@@ -309,15 +309,6 @@ struct Dsv41EpPeer {
         abort = true;
         cv.notify_all();
     }
-    void reset_barrier_stats() {
-        barrier_calls.store(0, std::memory_order_relaxed);
-        barrier_wait_ns.store(0, std::memory_order_relaxed);
-    }
-    double barrier_mean_skew_us() const {
-        const uint64_t c = barrier_calls.load(std::memory_order_relaxed);
-        if (c == 0) return 0.0;
-        return (double)barrier_wait_ns.load(std::memory_order_relaxed) / ((double)c * 1000.0);
-    }
 };
 
 // Persistent N-worker thread pool shared by EP/TP pairs and PP stage pipelines.

@@ -82,7 +82,6 @@ public:
     bool b16() const { return b16_; }
     bool kv_int8() const { return kv_i8_; }
     bool m16_proj() const { return m16_proj_; }
-    bool xmx_attn() const { return use_xmx_attn_; }
 
     // Project target tap rows r0 .. r0+n-1 of the last forward into the context K/V of every draft layer,
     // for target positions [pos0, pos0 + n). Call only for rows whose tokens are committed.

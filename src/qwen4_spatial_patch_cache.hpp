@@ -259,10 +259,6 @@ public:
         index_.erase(it);
     }
 
-    size_t session_count() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return lru_.size();
-    }
 
     bool ingest_raw_frame(Qwen4VisionEncoder& enc,
                           const std::string& session_id,

@@ -121,7 +121,6 @@ public:
     int probation_slots() const { return prob_slots_; }
     bool prefill_stream() const { return prefill_stream_; }
     bool prefill_freq_residency() const { return prefill_freq_residency_; }
-    void set_prefill_freq_residency(bool on) { prefill_freq_residency_ = on; }
     int promote_min() const { return promote_min_; }
 
     // Durable LFU frequency table (accepted hits only; verify/draft rows commit through the journal below).
@@ -150,7 +149,6 @@ public:
         journal_.clear();
     }
     void journal_clear() { journal_begin(); }
-    bool journal_empty() const { return journal_.empty(); }
     const std::vector<MoeJournalEntry>& journal_entries() const { return journal_; }
     void journal_record(int32_t key, uint32_t rows) {
         if (rows == 0u) return;

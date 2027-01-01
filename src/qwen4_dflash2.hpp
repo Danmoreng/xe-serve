@@ -410,8 +410,6 @@ public:
     const Q4DFlash2Config& cfg() const { return cfg_; }
     bool is_xedraft() const { return is_xedraft_; }
     bool is_xedraft_v2() const { return is_xedraft_ && xedraft_cfg_.format_version == 2; }
-    const XeDraftConfig& xedraft_cfg() const { return xedraft_cfg_; }
-    bool xedraft_hints() const { return xe_hints_; }
     int xedraft_passes() const { return xe_passes_; }
     int max_draft() const { return q4_dflash2_effective_max_draft(cfg_.block_size, target_.max_decode_batch_); }
     bool rate_k() const { return rate_k_; }
@@ -422,7 +420,6 @@ public:
     bool b16() const { return b16_; }
     bool kv_int8() const { return kv_i8_; }
     bool m16_proj() const { return m16_proj_; }
-    bool batch_propose_enabled() const { return batch_propose_; }
     int ring_cap() const { return ring_cap_; }
     // Step timing model for adaptive K. Slot drafters share the first drafter's, and it outlives every request.
     Qwen4VerifyCost& verify_cost() { return *verify_cost_; }
