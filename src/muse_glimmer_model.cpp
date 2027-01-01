@@ -4675,7 +4675,7 @@ struct MuseGlimmerModel::Impl {
             last_logits_raw_bf16 = false;
         } else if (can_use_bf16_xmx_strided_top64(M, out_mult, softcap)) {
             launch_lm_head_f32(x, d_logits, M, out_mult, softcap, allow_xmx, /*skip_exl3_scale_softcap=*/true);
-            rt->launch(k_top64_s1_strided, (uint32_t)kTop64Parts, (uint32_t)M, 1, 256, 1, 1,
+            rt->launch(k_top64_s1_strided, (uint32_t)kTop64Parts, (uint32_t)M, 1, 64, 1, 1,
                        d_logits, d_top64_part_ids, d_top64_part_vals, M, v_local, lm_head.N, kTop64Parts);
             rt->launch(k_top64_s2_scaled, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_top64_part_ids, d_top64_part_vals, d_top64_ids, d_top64_vals,
