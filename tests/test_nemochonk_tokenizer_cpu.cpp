@@ -14,6 +14,8 @@
 
 namespace {
 
+constexpr char kTekkenPatternJson[] = R"rx("[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")rx";
+
 std::string b64_encode(const std::string& raw) {
     static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -36,7 +38,7 @@ std::filesystem::path write_fixture() {
     std::ofstream ofs(dir / "tekken.json", std::ios::binary);
     ofs << R"({
   "config": {
-    "pattern": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "pattern": )" << kTekkenPatternJson << R"(,
     "num_vocab_tokens": 1300,
     "default_vocab_size": 1300,
     "default_num_special_tokens": 1000,
@@ -90,6 +92,61 @@ std::filesystem::path write_fixture() {
     }
     ofs << "  ]\n}\n";
     return dir;
+}
+
+void check_hf_split(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    // Only tokenizer.json is present. Both groupings have legal HF merges.
+    struct Options {
+        const char* behavior = "Isolated";
+        bool invert = false, add_prefix_space = false, use_regex = false;
+    };
+    auto load = [&](const char* pattern, Options opt = {}) {
+        std::ofstream f(dir / "tokenizer.json");
+        f << R"json({
+          "pre_tokenizer":{"type":"Sequence","pretokenizers":[
+            {"type":"Split","pattern":{"Regex":)json" << pattern << R"json(},"behavior":")json" << opt.behavior
+          << R"json(","invert":)json" << std::boolalpha << opt.invert << R"json(},
+            {"type":"ByteLevel","add_prefix_space":)json" << opt.add_prefix_space
+          << R"json(,"use_regex":)json" << opt.use_regex << R"json(,"trim_offsets":false}]},
+          "model":{"type":"BPE",
+            "vocab":{"0":0,"1":1,"2":2,"20":3,"201":4,"01":5,"011":6,"11":7,"111":8,"012":9,
+                     "Ġ":10,"i":11,"t":12,"'":13,"s":14,"it":15,"'s":16,"it's":17,
+                     "Ù":18,"ł":19,"ĠÙ":20,"Ùł":21,"ÙłÙł":22},
+            "merges":[["2","0"],["20","1"],["0","1"],["01","1"],["1","1"],["11","1"],["01","2"],
+                      ["i","t"],["'","s"],["it","'s"],["Ġ","Ù"],["Ù","ł"],["Ùł","Ùł"]]}})json";
+        f.close();
+        assert(f);
+        Tokenizer t;
+        assert(t.load(dir.string()));
+        return t;
+    };
+    auto hf = load(kTekkenPatternJson);
+    assert(hf.mode() == Tokenizer::Mode::ByteLevelTekkenV15);
+    // The regex alone is insufficient if either step changes its behavior.
+    for (auto opt : {Options{.behavior = "Removed"}, Options{.invert = true},
+                     Options{.add_prefix_space = true}, Options{.use_regex = true}}) {
+        auto other = load(kTekkenPatternJson, opt);
+        assert(other.mode() == Tokenizer::Mode::ByteLevelO200k);
+    }
+    auto check = [&](const std::string& text, const std::vector<int32_t>& expected) {
+        const auto ids = hf.encode(text, false, false);
+        assert(ids == expected);
+        assert(hf.decode(ids, true) == text);
+    };
+    check("2011", {2, 6});                    // 2 | 011
+    check("11201", {7, 4});                  // 11 | 201
+    check("201201", {4, 4});                 // 201 | 201
+    check("2012011", {2, 9, 6});             // 2 | 012 | 011
+    check("it's 2011", {15, 16, 10, 2, 6});  // HF merges and byte-level space decoding
+    check(" ٠", {10, 21});                  // U+0660, UTF-8 D9 A0, must not take the preceding space
+    check("٠٠٠٠", {21, 22, 21});             // split by code point before byte-level BPE
+    check(std::string(12000, '1'), std::vector<int32_t>(4000, 8));
+
+    // The o200k signature without the right-aligned lookahead keeps left grouping.
+    auto left = load(R"rx("\\p{Lu}+|\\p{N}{1,3}")rx");
+    assert(left.mode() == Tokenizer::Mode::ByteLevelO200k);
+    assert(left.encode("2011", false, false) == std::vector<int32_t>({4, 1}));
 }
 
 } // namespace
@@ -149,6 +206,7 @@ int main(int argc, char** argv) {
     }
 
     auto dir = write_fixture();
+    check_hf_split(dir / "hf");
     Tokenizer tok;
     assert(tok.load(dir.string()));
     assert(tok.mode() == Tokenizer::Mode::TekkenV15);

@@ -179,6 +179,7 @@ public:
         MetaspaceFirst,
         ReplaceSpace,
         TekkenV15,
+        ByteLevelTekkenV15,  // HF byte-level BPE with the Tekken v15 split pattern
     };
 
     bool load(const std::string& model_dir);

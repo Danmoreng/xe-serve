@@ -963,18 +963,47 @@ bool tekken_base64_decode(std::string_view in, std::string& out) {
     return true;
 }
 
-// Tekken v15 (Mistral 5 / NemoChonk) pre-tokenizer:
-// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
-// | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
-// | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
-// | \p{N}{1,2}
-// |  ?[^\s\p{L}\p{N}]+[\r\n/]*
-// | \s*[\r\n]+ | \s+(?!\S) | \s+
+// A Tekken v15 export in tokenizer.json uses the HF vocab and merges. Only
+// the pre-tokenizer is shared with tekken.json. In particular, both v15 and
+// o200k mention \p{Lu}, but o200k groups digits from the left and joins contractions.
+bool is_hf_tekken_v15(const std::string& raw) {
+    static constexpr std::string_view pattern =
+        R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+)re"
+        R"re(|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*)re"
+        R"re(|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2})re"
+        R"re(| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+    JsonVal seq;
+    if (!JsonParser::try_parse_strict(raw, seq) || !seq.has("type") || seq.at("type").str != "Sequence" ||
+        !seq.has("pretokenizers")) return false;
+    const auto& steps = seq.at("pretokenizers").arr;
+    if (steps.size() != 2) return false;
+    const auto& split = steps[0];
+    const auto& bytes = steps[1];
+    return split.has("type") && split.at("type").str == "Split" &&
+           split.has("behavior") && split.at("behavior").str == "Isolated" &&
+           (!split.has("invert") || !split.at("invert").as_bool(true)) &&
+           split.has("pattern") && split.at("pattern").has("Regex") &&
+           split.at("pattern").at("Regex").str == pattern &&
+           bytes.has("type") && bytes.at("type").str == "ByteLevel" &&
+           bytes.has("add_prefix_space") && !bytes.at("add_prefix_space").as_bool(true) &&
+           bytes.has("use_regex") && !bytes.at("use_regex").as_bool(true);
+}
+
+bool uses_byte_level_bpe(Tokenizer::Mode mode) {
+    using Mode = Tokenizer::Mode;
+    return mode == Mode::ByteLevelQwen2 || mode == Mode::ByteLevelGpt2 || mode == Mode::ByteLevelO200k ||
+           mode == Mode::ByteLevelDeepseek || mode == Mode::ByteLevelTekkenV15;
+}
+
 std::vector<std::string_view> pretokenize_tekken_v15(std::string_view s) {
     std::vector<std::string_view> out;
     out.reserve(s.size() / 4 + 8);
     size_t i = 0, n = s.size();
-    auto is_word_char = [](uint32_t c) { return is_unicode_letter(c) || is_unicode_mark(c); };
+    // The broad Arabic and Indic letter ranges overlap Unicode numeric ranges.
+    // Keep digits out of word runs even after a space or a letter.
+    auto is_word_char = [](uint32_t c) {
+        return (is_unicode_letter(c) && (c < 128 || !is_unicode_number(c))) || is_unicode_mark(c);
+    };
 
     auto try_match_word = [&](size_t start) -> size_t {
         size_t p = start;
@@ -1030,12 +1059,14 @@ std::vector<std::string_view> pretokenize_tekken_v15(std::string_view s) {
                 run_end = np;
                 ++total_digits;
             }
-            size_t take = total_digits % 3;
-            if (take == 0) take = 3;
-            size_t end = p;
-            for (size_t k = 1; k < take; ++k) utf8_next(s, end);
-            out.push_back(s.substr(i, end - i));
-            i = end;
+            // Emit the whole run now. Rescanning the suffix once per triple is quadratic.
+            size_t take = (total_digits - 1) % 3 + 1;
+            while (i < run_end) {
+                const size_t start = i;
+                for (size_t k = 0; k < take; ++k) utf8_next(s, i);
+                out.push_back(s.substr(start, i - start));
+                take = 3;
+            }
             continue;
         }
 
@@ -1404,7 +1435,7 @@ bool Tokenizer::load(const std::string& model_dir) {
     } else if (pretok_raw.find("][A-Za-z]+") != std::string::npos && pretok_raw.find("\\p{N}{1,3}") != std::string::npos) {
         mode_ = Mode::ByteLevelDeepseek;
     } else if (pretok_raw.find("p{Lu}") != std::string::npos) {
-        mode_ = Mode::ByteLevelO200k;
+        mode_ = is_hf_tekken_v15(pretok_raw) ? Mode::ByteLevelTekkenV15 : Mode::ByteLevelO200k;
     } else if (pretok_raw.find("\\p{N}{1,3}") != std::string::npos) {
         mode_ = Mode::ByteLevelGpt2;
     } else {
@@ -1856,7 +1887,8 @@ void Tokenizer::encode_segment_tekken(std::string_view seg, BpeWorkspace& ws, st
 }
 
 void Tokenizer::encode_segment_bytelevel(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const {
-    auto pieces = (mode_ == Mode::ByteLevelO200k) ? pretokenize_o200k(seg)
+    auto pieces = (mode_ == Mode::ByteLevelTekkenV15) ? pretokenize_tekken_v15(seg)
+                : (mode_ == Mode::ByteLevelO200k) ? pretokenize_o200k(seg)
                 : (mode_ == Mode::ByteLevelDeepseek) ? pretokenize_deepseek(seg)
                 : (mode_ == Mode::ByteLevelGpt2) ? pretokenize_gpt2(seg) : pretokenize_qwen2(seg);
     for (std::string_view pc : pieces) {
@@ -1957,7 +1989,7 @@ void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_spec
         std::string_view seg = text.substr(from, to - from);
         if (mode_ == Mode::TekkenV15) {
             encode_segment_tekken(seg, ws, out);
-        } else if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelGpt2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
+        } else if (uses_byte_level_bpe(mode_)) {
             encode_segment_bytelevel(seg, ws, out);
         } else if (mode_ == Mode::MetaspaceFirst) {
             encode_segment_metaspace(seg, /*prepend_space=*/(from == 0), ws, out);
@@ -2069,8 +2101,7 @@ void Tokenizer::build_decode_cache() {
     decoded_arena_.reserve(V * 8);
     is_valid_utf8_vec_.assign(V, 0);
 
-    const bool is_bytelevel = (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelGpt2 ||
-                               mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek);
+    const bool is_bytelevel = uses_byte_level_bpe(mode_);
     auto hex1 = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
