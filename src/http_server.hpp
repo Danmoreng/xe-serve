@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "hesitation_dampener.hpp"
 #include "prompt_progress.hpp"
 #include "qwen4_image_cache.hpp"
 #include "qwen4_prefix_cache.hpp"
@@ -72,6 +73,7 @@ struct GenerateRequest {
     // Opt-in hard token budget for reasoning blocks (RFC #24), in its starting state; Disabled = uncapped.
     // Built by request_thinking_budget. Each session works on its own copy.
     xe2::ThinkingBudget thinking_budget;
+    xe2::HesitationConfig hesitation;
     int thinking_close_id = -1;
     // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
     int thinking_tool_call_id = -1;
@@ -125,6 +127,12 @@ struct GenerateStats {
     // guarantee (ndiff = 0 vs serial greedy), e.g. "g4df_batch_verify". Empty = covered.
     // The server reports it as X-Xe-Exact: false + X-Xe-Exact-Reason.
     std::string inexact_reason;
+    // Opt-in hesitation dampener / SpiralMonitor telemetry (emitted in timings only when enabled).
+    bool hesitation_enabled = false;
+    int hesitation_count = 0;
+    uint64_t hesitation_bias_steps = 0;
+    bool hesitation_close_tripped = false;
+    bool hesitation_spiral_tripped = false;
 
     // Tokens produced inside decode_ms. The first completion token comes from prefill.
     int decode_tokens() const { return completion_tokens > 1 ? completion_tokens - 1 : 0; }
@@ -177,9 +185,12 @@ struct HttpServerConfig {
     bool default_effort_medium = false;
     int default_thinking_token_budget = -1;
     std::string default_thinking_budget_message;
+    bool default_thinking_budget_message_explicit = false;
+    xe2::HesitationConfig default_hesitation;
     // Set by a serve path whose sessions apply GenerateRequest::thinking_budget. Off, a positive budget is
     // refused with HTTP 400 (xe2::thinking_budget_supported) instead of being ignored.
     bool thinking_budget_enforced = false;
+    bool hesitation_enforced = false;
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;
@@ -276,6 +287,8 @@ struct HttpServerCliDefaults {
     bool cli_effort_medium = false;
     int thinking_token_budget = -1;
     std::string thinking_budget_message;
+    bool thinking_budget_message_explicit = false;
+    xe2::HesitationConfig default_hesitation;
     std::string api_key;
     double idle_exit_seconds = 0.0;
 };
@@ -311,6 +324,8 @@ inline HttpServerConfig build_http_server_config(const HttpServerCliDefaults& d,
     hc.default_effort_medium = hc.default_thinking && d.cli_effort_medium;
     hc.default_thinking_token_budget = d.thinking_token_budget;
     hc.default_thinking_budget_message = d.thinking_budget_message;
+    hc.default_thinking_budget_message_explicit = d.thinking_budget_message_explicit;
+    hc.default_hesitation = d.default_hesitation;
     hc.api_key = d.api_key;
     hc.idle_exit_seconds = d.idle_exit_seconds;
     hc.version = XE_SERVE_VERSION;
@@ -359,6 +374,29 @@ inline void check_default_thinking_budget(const HttpServerConfig& cfg, const Tok
     if (!request_thinking_budget(tok, cfg.model_family, default_prompt_reasoning(tok, cfg.model_family, opt),
                                  cfg.default_thinking_token_budget, cfg.thinking_budget_enforced, probe, err))
         throw std::invalid_argument("--thinking-token-budget: " + err);
+}
+
+inline void check_default_hesitation(const HttpServerConfig& cfg, const Tokenizer& tok) {
+    if (!cfg.default_hesitation.enabled()) return;
+    std::string err;
+    if (!cfg.default_hesitation.validate(err))
+        throw std::invalid_argument("--hesitation-*: " + err);
+    if (!cfg.hesitation_enforced)
+        throw std::invalid_argument(
+            "--hesitation-* / --spiral-monitor is only supported on the Qwen4 non-DFlash batched serve path (--max-concurrent > 1)");
+    if (cfg.default_hesitation.dampen_at > 0 ||
+        (cfg.default_hesitation.close_at > 0 && !cfg.default_hesitation.word_match)) {
+        const auto words = cfg.default_hesitation.words.empty()
+                               ? xe2::hesitation_preset_words(cfg.default_hesitation.phrases)
+                               : cfg.default_hesitation.words;
+        const auto ids = cfg.default_hesitation.bias_ids.empty()
+                             ? xe2::resolve_hesitation_bias_ids(tok, words)
+                             : cfg.default_hesitation.bias_ids;
+        if (ids.empty()) {
+            throw std::invalid_argument(
+                "--hesitation-* resolved zero single-token IDs for this tokenizer; adjust --hesitation-phrases or drop --no-hesitation-word-match");
+        }
+    }
 }
 
 class ModelResidency;

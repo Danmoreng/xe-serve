@@ -146,7 +146,10 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty",
                           "frequency_penalty", "repetition_penalty", "penalty_last_n", "typical_p", "seed",
                           "repetition_guard", "repetition_guard_window", "max_generation_seconds",
-                          "thinking_token_budget", "reasoning_budget", "chat_template_kwargs", "x_priority"}) {
+                          "thinking_token_budget", "reasoning_budget", "thinking_budget_message",
+                          "hesitation_dampen_at", "hesitation_close_at", "hesitation_dampen_bias",
+                          "hesitation_phrases", "hesitation_word_match", "spiral_monitor",
+                          "chat_template_kwargs", "x_priority"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
     if (const JsonVal* v = jget(in, "stream"); v && v->type != JsonVal::Null) out.obj["stream"] = *v;
@@ -155,6 +158,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         if (const JsonVal* ef = jget(*r, "effort")) ro.obj["effort"] = *ef;
         if (const JsonVal* bt = jget(*r, "budget_tokens")) ro.obj["budget_tokens"] = *bt;
         if (const JsonVal* mt = jget(*r, "max_tokens")) ro.obj["max_tokens"] = *mt;
+        if (const JsonVal* bm = jget(*r, "budget_message")) ro.obj["budget_message"] = *bm;
         if (!ro.obj.empty()) out.obj["reasoning"] = std::move(ro);
     }
     if (const JsonVal* t = jget(in, "text"); t && t->type != JsonVal::Null) {

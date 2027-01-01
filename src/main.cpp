@@ -25,6 +25,7 @@
 #include "model_residency.hpp"
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
+#include "hesitation_dampener.hpp"
 #include "proto_common.hpp"
 #include "api_key.hpp"
 #include "secret_args.hpp"
@@ -4436,6 +4437,7 @@ public:
         // Sampling needs the whole vocabulary: the GPU top-64 path is exact only for 0 < top_k <= 64.
         bool full_vocab = false;
         xe2::ThinkingBudget thinking_budget;
+        xe2::HesitationDampener hesitation;
         xe2::SpecAdaptiveBackoff mtp_backoff;
         // Chunk split + mid-prompt checkpoints of this job's prefill (Tier-2 prefix cache).
         xe2::Tier2CheckpointPlan tier2;
@@ -4496,6 +4498,7 @@ public:
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
             full_vocab = (r.structured != nullptr) || (r.sampling.needs_cpu_selection() && !r.sampling.uses_gpu_topk());
             thinking_budget = r.thinking_budget;
+            if (r.hesitation.enabled()) hesitation.configure(r.hesitation);
         }
     };
 
@@ -4559,6 +4562,44 @@ public:
 
     std::atomic<bool> stop_{false};
     std::thread worker_;
+    const Tokenizer* tok_ = nullptr;
+    xe2::ReasoningBlock reasoning_block_{};
+
+    static bool job_dampen_active(const Job& j) noexcept {
+        return !j.thinking_budget.must_force_close() &&
+               j.hesitation.dampening_active(j.thinking_budget.phase() == xe2::ThinkingBudget::Phase::InThink);
+    }
+
+    void observe_job_hesitation(Job& j, int tok) const {
+        if (!j.hesitation.enabled() || j.thinking_budget.phase() != xe2::ThinkingBudget::Phase::InThink) return;
+        if (j.hesitation.needs_token_text() && tok_) {
+            const std::string piece = tok_->decode_token_raw(tok, /*skip_special=*/false);
+            j.hesitation.observe_and_apply(tok, piece, j.thinking_budget);
+        } else if (!j.hesitation.word_match()) {
+            j.hesitation.observe_and_apply(tok, std::string_view{}, j.thinking_budget);
+        }
+    }
+
+    xe2::HesitationDampener::SpecStepOutcome step_spec_hesitation(
+        Job& j, int tok, xe2::ThinkingBudget::Phase& phase, bool dampen_was_active) const {
+        if (!j.hesitation.enabled()) return {};
+        const int close_id = j.req.thinking_close_id >= 0 ? j.req.thinking_close_id : reasoning_block_.close_id;
+        if (phase == xe2::ThinkingBudget::Phase::InThink &&
+            ((close_id >= 0 && tok == close_id) ||
+             (j.req.thinking_tool_call_id >= 0 && tok == j.req.thinking_tool_call_id))) {
+            phase = xe2::ThinkingBudget::Phase::Closed;
+            return {};
+        }
+        if (phase == xe2::ThinkingBudget::Phase::InThink && j.hesitation.needs_token_text() && tok_) {
+            const std::string piece = tok_->decode_token_raw(tok, /*skip_special=*/false);
+            return j.hesitation.observe_spec_token(tok, piece, phase, reasoning_block_.open_id, close_id,
+                                                   j.req.thinking_tool_call_id, reasoning_block_.reopens,
+                                                   dampen_was_active);
+        }
+        return j.hesitation.observe_spec_token(tok, std::string_view{}, phase, reasoning_block_.open_id, close_id,
+                                               j.req.thinking_tool_call_id, reasoning_block_.reopens,
+                                               dampen_was_active);
+    }
 
     Qwen4BatchScheduler(EngineT& engine, int max_slots, int prefill_chunk, int mtp_k,
                         const std::set<int>& eos_ids, xe2::Q4PrefixCache* prefix_cache = nullptr,
@@ -4567,14 +4608,17 @@ public:
                         int prefill_layer_slice = 0,
                         std::shared_ptr<xe2::QueueWaitStats> stats = {},
                         std::function<xe2::Qwen4VisionEncoder*()> lazy_vision = {},
-                        bool swarm_row_alloc_dp = false)
+                        bool swarm_row_alloc_dp = false,
+                        const Tokenizer* tok = nullptr,
+                        const std::string& model_family = {})
         : engine_(engine), max_slots_(std::min(max_slots, 32)),
           prefill_chunk_(prefill_chunk), prefill_layer_slice_(prefill_layer_slice), mtp_k_(mtp_k),
           mtp_batch_k_(xe2::q4_mtp_batch_k(std::getenv("XE_MTP_BATCH_K"), mtp_k)),
           interleave_{std::max(1, decode_steps_per_prefill)}, eos_ids_(eos_ids),
           prefix_cache_(prefix_cache), vision_encoder_(vision_encoder), lazy_vision_(std::move(lazy_vision)),
           drafters_(drafters), dflash_k_(dflash_k), swarm_row_alloc_dp_(swarm_row_alloc_dp),
-          slot_live_((size_t)std::min(max_slots, 32)) {
+          slot_live_((size_t)std::min(max_slots, 32)), tok_(tok),
+          reasoning_block_(tok ? tok->reasoning_block(model_family) : xe2::ReasoningBlock{}) {
         if (prefill_layer_slice_ < 0 || prefill_layer_slice_ > xe2::kQ4MaxLayerSlice) {
             throw std::runtime_error("Fail-closed: --prefill-layer-slice must be in 0.." +
                                      std::to_string(xe2::kQ4MaxLayerSlice));
@@ -4860,6 +4904,13 @@ private:
         st.spec_batched_steps = j->spec_batched_steps;
         st.spec_rounds = j->spec_rounds;
         st.finish_reason = j->finish_reason;
+        st.hesitation_enabled = j->hesitation.enabled();
+        if (st.hesitation_enabled) {
+            st.hesitation_count = j->hesitation.count();
+            st.hesitation_bias_steps = j->hesitation.bias_steps();
+            st.hesitation_close_tripped = j->hesitation.close_tripped();
+            st.hesitation_spiral_tripped = j->hesitation.spiral_tripped();
+        }
         j->vision.apply_timing(&st);
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             if (engine_.kv_zc_enabled()) engine_.zc_log_stats("job-end");
@@ -5491,7 +5542,8 @@ private:
         const int cap = std::min(slots > 1 ? mtp_batch_k_ : mtp_k_,
                                  xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots));
         const auto draft_limit = [&](const Job& j) {
-            if (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs()) return 0;
+            if (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs() ||
+                job_dampen_active(j) || (j.hesitation.enabled() && j.req.structured != nullptr)) return 0;
             const int remaining = j.req.max_tokens - j.completion_tokens;
             return std::min({cap, engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, mtp_k_),
                              max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
@@ -5545,8 +5597,8 @@ private:
                 positions[rows + d] = j.cur_pos + d;
             }
             rows += 1 + draft.k;
-            need_topk |= (do_sample || j.req.structured != nullptr) && !j.full_vocab;
-            need_full_vocab |= j.full_vocab;
+            need_topk |= !job_dampen_active(j) && (do_sample || j.req.structured != nullptr) && !j.full_vocab;
+            need_full_vocab |= j.full_vocab || job_dampen_active(j);
         }
 
         const bool full_vocab_stride_mismatch = any_full_vocab_sample && (engine_.mtp_batch_host_stride() != vocab);
@@ -5694,13 +5746,26 @@ private:
             const bool do_sample = sp.needs_cpu_selection();
             int accepted = 0;
             int bonus = 0;
+            bool h_stopped = false;
+            bool h_trip = false;
+            auto h_phase = j.thinking_budget.phase();
+            const bool h_damp_was = j.hesitation.dampening_active(h_phase == xe2::ThinkingBudget::Phase::InThink);
+            const bool h_observe = j.hesitation.enabled() && !j.thinking_budget.must_force_close();
             try {
                 const xe2::HostScope accept_phase(xe2::HostPhase::Accept);
                 if (j.req.structured) {
-                    const auto verdict = xe2::verify_structured_draft_tokens(j.sampler, logits + (size_t)draft.row * vocab, vocab,
+                    float* rptr = logits + (size_t)draft.row * vocab;
+                    if (job_dampen_active(j)) {
+                        j.hesitation.apply_bias_to_logits(rptr, vocab);
+                    }
+                    const auto verdict = xe2::verify_structured_draft_tokens(j.sampler, rptr, vocab,
                         tokens.data() + draft.row + 1, draft.k, sp, *j.req.structured, eos_ids_, &j.thinking_budget);
                     accepted = verdict.accepted;
                     bonus = verdict.bonus;
+                    if (h_observe && draft.k == 0) {
+                        const auto st = step_spec_hesitation(j, bonus, h_phase, h_damp_was);
+                        h_trip = st.trip_spiral;
+                    }
                 } else {
                     const int sample_rows = j.thinking_budget.sampleable_rows(tokens.data() + draft.row + 1, draft.k);
                     for (; accepted < draft.k && accepted < sample_rows; ++accepted) {
@@ -5728,10 +5793,24 @@ private:
                                 (int)draft.q_ids[accepted].size(), sp, bonus);
                         }
                         if (!match) break;
+                        if (h_observe) {
+                            const auto st = step_spec_hesitation(j, candidate, h_phase, h_damp_was);
+                            const bool is_eos = j.req.stop_on_eos && eos_ids_.count(candidate) > 0;
+                            if (st.stop_here || is_eos) {
+                                bonus = candidate;
+                                h_stopped = true;
+                                h_trip = st.trip_spiral;
+                                break;
+                            }
+                        }
                     }
-                    if (accepted == draft.k && accepted < sample_rows) {
+                    if (!h_stopped && accepted == draft.k && accepted < sample_rows) {
                         const int row = draft.row + accepted;
-                        if (!do_sample) {
+                        if (job_dampen_active(j)) {
+                            float* rptr = logits + (size_t)row * vocab;
+                            j.hesitation.apply_bias_to_logits(rptr, vocab);
+                            bonus = j.sampler.sample_one(rptr, vocab, sp);
+                        } else if (!do_sample) {
                             bonus = next[row];
                         } else if (j.full_vocab) {
                             bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
@@ -5739,6 +5818,10 @@ private:
                             bonus = j.sampler.sample_from_topk(topk_vals.data() + (size_t)row * 64,
                                                               topk_ids.data() + (size_t)row * 64, 64, sp);
                         }
+                    }
+                    if (h_observe && !h_stopped && accepted < sample_rows) {
+                        const auto st = step_spec_hesitation(j, bonus, h_phase, h_damp_was);
+                        h_trip = st.trip_spiral;
                     }
                 }
             } catch (...) {
@@ -5751,6 +5834,7 @@ private:
             xe2::clamp_spec_accepted_tokens(tokens.data() + draft.row + 1, accepted, bonus,
                                             j.completion_tokens, j.req.max_tokens, j.req.stop_on_eos, eos_ids_);
             if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
+            if (h_trip) j.thinking_budget.trigger_spiral();
             if (draft.k > 0) j.mtp_backoff.on_round(draft.k, raw_acc);
             auto& live = slot_live_[j.slot_id];
             const int n_commit = xe2::q4_spec_commit_count(
@@ -6550,7 +6634,11 @@ private:
                             first_tok = j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
                         }
                     }
-                    if (!j->thinking_budget.forced()) j->thinking_budget.on_token(first_tok);
+                    if (!j->thinking_budget.forced()) {
+                        const bool was_in_think = (j->thinking_budget.phase() == xe2::ThinkingBudget::Phase::InThink);
+                        j->thinking_budget.on_token(first_tok);
+                        if (was_in_think) observe_job_hesitation(*j, first_tok);
+                    }
                     if (j->mtp_ready) {
                         for (int k = 0; k < ch - 1; ++k) mtp_tok_buf[k] = j->req.prompt_ids[j->prefill_pos + k + 1];
                         mtp_tok_buf[ch - 1] = first_tok;
@@ -6790,8 +6878,11 @@ private:
                 engine_.select_slot(j->slot_id);
                 const bool do_sample = j->req.sampling.needs_cpu_selection();
                 int remaining = j->req.max_tokens - j->completion_tokens;
-                const int k_cap = std::min({engine_.cfg_.qsa_index().cap_verify_draft(j->cur_pos, mtp_k_),
-                                            remaining - 1, engine_.max_seq_ - j->cur_pos - 2});
+                const bool h_damp = job_dampen_active(*j);
+                const int k_cap = (h_damp || (j->hesitation.enabled() && j->req.structured != nullptr))
+                                      ? 0
+                                      : std::min({engine_.cfg_.qsa_index().cap_verify_draft(j->cur_pos, mtp_k_),
+                                                  remaining - 1, engine_.max_seq_ - j->cur_pos - 2});
                 int k_want = k_cap;
                 if (j->mtp_primed && k_cap > 0) {
                     if (j->mtp_backoff.blocked()) {
@@ -6815,16 +6906,20 @@ private:
                     int next_tok = 0;
                     set_qwen4_cert_sampling(engine_, j->req.sampling, j->req.structured.get());
                     engine_.forward_batch(&j->cur_tok, &j->cur_pos, 1, &next_tok, true, nullptr, false,
-                                          /*compute_topk=*/do_sample && !j->full_vocab);
+                                          /*compute_topk=*/!h_damp && do_sample && !j->full_vocab);
+                    const bool tb_forced_single = j->thinking_budget.must_force_close();
+                    const bool was_in_think_single = (j->thinking_budget.phase() == xe2::ThinkingBudget::Phase::InThink);
                     if (j->req.structured) {
                         ensure_full_rows(1);
                         engine_.read_all_logits(full_logits.data(), 1);
+                        if (h_damp) j->hesitation.apply_bias_to_logits(full_logits.data(), vocab_size);
                         next_tok = xe2::verify_structured_draft_tokens(j->sampler, full_logits.data(), vocab_size, nullptr, 0,
                             j->req.sampling, *j->req.structured, eos_ids_, &j->thinking_budget).bonus;
-                    } else if (do_sample && !j->thinking_budget.must_force_close()) {
-                        if (j->full_vocab) {
+                    } else if ((do_sample || h_damp) && !tb_forced_single) {
+                        if (j->full_vocab || h_damp) {
                             ensure_full_rows(1);
                             engine_.read_all_logits(full_logits.data(), 1);
+                            if (h_damp) j->hesitation.apply_bias_to_logits(full_logits.data(), vocab_size);
                             next_tok = j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
                         } else {
                             engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
@@ -6832,6 +6927,7 @@ private:
                         }
                     }
                     if (!j->req.structured) next_tok = j->thinking_budget.apply_step(next_tok);
+                    if (!tb_forced_single && was_in_think_single) observe_job_hesitation(*j, next_tok);
                     if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(j->cur_tok);
                     j->mtp_primed = true;
                     j->mtp_last_toks = {next_tok};
@@ -6893,6 +6989,10 @@ private:
                                       /*compute_topk=*/do_sample && !j->full_vocab);
                 std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
                 int n_acc = 0, bonus = 0;
+                bool h_stopped = false, h_trip = false;
+                auto h_phase = j->thinking_budget.phase();
+                const bool h_damp_was = j->hesitation.dampening_active(h_phase == xe2::ThinkingBudget::Phase::InThink);
+                const bool h_observe = j->hesitation.enabled() && !j->thinking_budget.must_force_close();
                 if (j->req.structured) {
                     ensure_full_rows(M_ver);
                     engine_.read_all_logits(full_logits.data(), M_ver);
@@ -6902,8 +7002,20 @@ private:
                     bonus = verdict.bonus;
                 } else if (!do_sample) {
                     const int sample_rows = j->thinking_budget.sampleable_rows(draft_toks.data(), k_want);
-                    for (int d = 0; d < k_want && d < sample_rows; ++d) { if (v_next[d] == draft_toks[d]) ++n_acc; else break; }
-                    if (n_acc < sample_rows) bonus = v_next[n_acc];
+                    for (int d = 0; d < k_want && d < sample_rows; ++d) {
+                        if (v_next[d] != draft_toks[d]) break;
+                        if (h_observe) {
+                            const auto st = step_spec_hesitation(*j, draft_toks[d], h_phase, h_damp_was);
+                            const bool is_eos = j->req.stop_on_eos && eos_ids_.count(draft_toks[d]) > 0;
+                            if (st.stop_here || is_eos) { bonus = draft_toks[d]; h_stopped = true; h_trip = st.trip_spiral; break; }
+                        }
+                        ++n_acc;
+                    }
+                    if (!h_stopped && n_acc < sample_rows) bonus = v_next[n_acc];
+                    if (h_observe && !h_stopped && n_acc < sample_rows) {
+                        const auto st = step_spec_hesitation(*j, bonus, h_phase, h_damp_was);
+                        h_trip = st.trip_spiral;
+                    }
                 } else if (j->full_vocab) {
                     // Lossless Leviathan/Chen rejection sampling against full-vocab target rows (including penalties & top_k=0).
                     ensure_full_rows(M_ver);
@@ -6919,6 +7031,11 @@ private:
                             : j->sampler.verify_draft_token(full_logits.data() + (size_t)d * vocab_size, vocab_size,
                                                             draft_toks[d], j->req.sampling, repl);
                         if (ok) {
+                            if (h_observe) {
+                                const auto st = step_spec_hesitation(*j, draft_toks[d], h_phase, h_damp_was);
+                                const bool is_eos = j->req.stop_on_eos && eos_ids_.count(draft_toks[d]) > 0;
+                                if (st.stop_here || is_eos) { bonus = draft_toks[d]; h_stopped = true; h_trip = st.trip_spiral; rejected = true; break; }
+                            }
                             ++n_acc;
                         } else {
                             bonus = repl; rejected = true; break;
@@ -6926,6 +7043,10 @@ private:
                     }
                     if (!rejected && n_acc < sample_rows) {
                         bonus = j->sampler.sample_one(full_logits.data() + (size_t)k_want * vocab_size, vocab_size, j->req.sampling);
+                    }
+                    if (h_observe && !h_stopped && n_acc < sample_rows) {
+                        const auto st = step_spec_hesitation(*j, bonus, h_phase, h_damp_was);
+                        h_trip = st.trip_spiral;
                     }
                 } else {
                     engine_.read_topk_logits(M_ver, 64, topk_vals.data(), topk_idxs.data());
@@ -6937,6 +7058,11 @@ private:
                                                                     topk_idxs.data() + (size_t)d * 64, 64,
                                                                     draft_toks[d], q_ids[d].data(), q_probs[d].data(),
                                                                     (int)q_ids[d].size(), j->req.sampling, repl)) {
+                            if (h_observe) {
+                                const auto st = step_spec_hesitation(*j, draft_toks[d], h_phase, h_damp_was);
+                                const bool is_eos = j->req.stop_on_eos && eos_ids_.count(draft_toks[d]) > 0;
+                                if (st.stop_here || is_eos) { bonus = draft_toks[d]; h_stopped = true; h_trip = st.trip_spiral; rejected = true; break; }
+                            }
                             ++n_acc;
                         } else {
                             bonus = repl; rejected = true; break;
@@ -6946,11 +7072,16 @@ private:
                         bonus = j->sampler.sample_from_topk(topk_vals.data() + (size_t)k_want * 64,
                                                             topk_idxs.data() + (size_t)k_want * 64, 64, j->req.sampling);
                     }
+                    if (h_observe && !h_stopped && n_acc < sample_rows) {
+                        const auto st = step_spec_hesitation(*j, bonus, h_phase, h_damp_was);
+                        h_trip = st.trip_spiral;
+                    }
                 }
                 const int raw_acc = n_acc;
                 xe2::clamp_spec_accepted_tokens(draft_toks.data(), n_acc, bonus,
                                                 j->completion_tokens, j->req.max_tokens, j->req.stop_on_eos, eos_ids_);
                 if (!j->req.structured) j->thinking_budget.apply_verify(draft_toks.data(), n_acc, bonus);
+                if (h_trip) j->thinking_budget.trigger_spiral();
                 j->mtp_backoff.on_round(k_want, raw_acc);
                 accept_phase.reset();
                 const int n_commit = xe2::q4_spec_commit_count(
@@ -7026,14 +7157,15 @@ private:
             int full_rows_needed = 0;
             for (int m = 0; m < M; ++m) {
                 const auto& jm = active[dec_indices[m]];
-                const bool can_think_topk = jm->req.structured && jm->req.structured->is_thinking() &&
+                const bool h_damp = job_dampen_active(*jm);
+                const bool can_think_topk = !h_damp && jm->req.structured && jm->req.structured->is_thinking() &&
                                             jm->req.sampling.uses_gpu_topk();
-                const bool can_m1_nucleus = kHasGpuNucleus && (M == 1) && jm->full_vocab && !jm->req.structured &&
+                const bool can_m1_nucleus = !h_damp && kHasGpuNucleus && (M == 1) && jm->full_vocab && !jm->req.structured &&
                                             xe2::Sampler::nucleus_from_topk_ok(jm->req.sampling);
-                if ((jm->req.sampling.needs_cpu_selection() && !jm->full_vocab) || can_think_topk || can_m1_nucleus) {
+                if (!h_damp && ((jm->req.sampling.needs_cpu_selection() && !jm->full_vocab) || can_think_topk || can_m1_nucleus)) {
                     need_topk = true;
                 }
-                if (jm->full_vocab && !can_think_topk && !can_m1_nucleus) ++full_rows_needed;
+                if ((jm->full_vocab || h_damp) && !can_think_topk && !can_m1_nucleus) ++full_rows_needed;
             }
             if (M == 1) {
                 // Single active user fallback (serial recorded-graph M=1 step)
@@ -7060,13 +7192,14 @@ private:
                 if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(tok_ids[m]);
                 int tok = next_toks[m];
                 const bool tb_forced_now = j->thinking_budget.must_force_close();
+                const bool h_damp = !tb_forced_now && job_dampen_active(*j);
                 if (tb_forced_now) {
                     tok = j->thinking_budget.apply_step(tok);
                     if (j->req.structured) j->req.structured->accept(tok);
-                } else if (j->req.sampling.needs_cpu_selection() || j->req.structured) {
-                    const bool can_think_topk = j->req.structured && j->req.structured->is_thinking() &&
+                } else if (j->req.sampling.needs_cpu_selection() || j->req.structured || h_damp) {
+                    const bool can_think_topk = !h_damp && j->req.structured && j->req.structured->is_thinking() &&
                                                 j->req.sampling.uses_gpu_topk();
-                    const bool can_m1_nucleus = kHasGpuNucleus && (M == 1) && j->full_vocab && !j->req.structured &&
+                    const bool can_m1_nucleus = !h_damp && kHasGpuNucleus && (M == 1) && j->full_vocab && !j->req.structured &&
                                                 xe2::Sampler::nucleus_from_topk_ok(j->req.sampling);
                     if (can_think_topk &&
                         j->req.structured->thinking_topk_unblocked(topk_vals.data() + (size_t)m * 64,
@@ -7085,7 +7218,7 @@ private:
                                 tok = j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
                             }
                         }
-                    } else if (j->full_vocab) {
+                    } else if (j->full_vocab || h_damp) {
                         float* row_ptr = nullptr;
                         if (need_batched_full) {
                             row_ptr = full_logits.data() + (size_t)m * vocab_size;
@@ -7094,6 +7227,7 @@ private:
                             engine_.read_logits_row(m, full_logits.data());
                             row_ptr = full_logits.data();
                         }
+                        if (h_damp) j->hesitation.apply_bias_to_logits(row_ptr, vocab_size);
                         try {
                             tok = xe2::sample_structured_target(j->sampler, row_ptr, vocab_size,
                                                 j->req.sampling, j->req.structured.get(), eos_ids_);
@@ -7106,7 +7240,11 @@ private:
                                                           topk_idxs.data() + (size_t)m * 64, 64, j->req.sampling);
                     }
                 }
-                if (!tb_forced_now) j->thinking_budget.on_token(tok);
+                if (!tb_forced_now) {
+                    const bool was_in_think_dec = (j->thinking_budget.phase() == xe2::ThinkingBudget::Phase::InThink);
+                    j->thinking_budget.on_token(tok);
+                    if (was_in_think_dec) observe_job_hesitation(*j, tok);
+                }
                 j->cur_tok = tok;
                 j->cur_pos += 1;
                 j->record_generated_token();
@@ -12627,6 +12765,8 @@ static int run_main(int argc, char** original_argv) {
     bool cli_effort_medium = false;
     int thinking_token_budget = -1;
     std::string thinking_budget_message;
+    bool cli_think_msg_explicit = false;
+    xe2::HesitationConfig hesitation_cfg;
     bool prefix_cache_enabled = true;
     bool prefix_cache_asked = false;  // --prefix-cache given (and not undone by a later --no-prefix-cache)
     bool check_updates = true;
@@ -12971,6 +13111,50 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--thinking-budget-message") {
             thinking_budget_message = xe2::normalize_thinking_budget_message(next_val(a, i));
+            cli_think_msg_explicit = true;
+        }
+        else if (a == "--hesitation-dampen-at") {
+            hesitation_cfg.dampen_at = parse_int(a, next_val(a, i));
+            std::string herr;
+            if (!hesitation_cfg.validate(herr)) {
+                std::fprintf(stderr, "Error: %s\n", herr.c_str());
+                return 1;
+            }
+        }
+        else if (a == "--hesitation-close-at") {
+            hesitation_cfg.close_at = parse_int(a, next_val(a, i));
+            std::string herr;
+            if (!hesitation_cfg.validate(herr)) {
+                std::fprintf(stderr, "Error: %s\n", herr.c_str());
+                return 1;
+            }
+        }
+        else if (a == "--hesitation-dampen-bias") {
+            hesitation_cfg.dampen_bias = parse_f32(a, next_val(a, i));
+            std::string herr;
+            if (!hesitation_cfg.validate(herr)) {
+                std::fprintf(stderr, "Error: %s\n", herr.c_str());
+                return 1;
+            }
+        }
+        else if (a == "--hesitation-phrases") {
+            hesitation_cfg.phrases = next_val(a, i);
+            hesitation_cfg.words.clear();
+            hesitation_cfg.bias_ids.clear();
+            std::string herr;
+            if (!hesitation_cfg.validate(herr)) {
+                std::fprintf(stderr, "Error: %s\n", herr.c_str());
+                return 1;
+            }
+        }
+        else if (a == "--spiral-monitor") {
+            hesitation_cfg.spiral_monitor = true;
+        }
+        else if (a == "--hesitation-word-match") {
+            hesitation_cfg.word_match = true;
+        }
+        else if (a == "--no-hesitation-word-match") {
+            hesitation_cfg.word_match = false;
         }
         else if (a == "--reasoning-effort" || a == "--thinking") {
             std::string val = next_val(a, i);
@@ -13525,6 +13709,16 @@ static int run_main(int argc, char** original_argv) {
     }
     if (!xe2::ToolLoopGuard::valid_threshold(tool_loop_guard)) {
         throw std::runtime_error("--tool-loop-guard must be 0 or in 3..16 (got " + std::to_string(tool_loop_guard) + ")");
+    }
+    if (hesitation_cfg.enabled()) {
+        std::string herr;
+        if (!hesitation_cfg.validate(herr)) {
+            throw std::runtime_error("Invalid --hesitation-* configuration: " + herr);
+        }
+        if (!qwen4_full_type || !serve_mode || repl_mode || max_concurrent <= 1 || want_dflash) {
+            throw std::runtime_error(
+                "--hesitation-* / --spiral-monitor requires Qwen4 HTTP serve mode (no --repl, no --dflash) with --max-concurrent > 1");
+        }
     }
     if (!glm5_type && !qwen4_full_type && (solospec_flag || solospec_k_set)) {
         throw std::runtime_error("--solospec / --solospec-k are supported on qwen4, qwen4_moe, qwen4_exp, and glm5_next only (got model_type=" + model_type + ")");
@@ -14715,6 +14909,8 @@ static int run_main(int argc, char** original_argv) {
         d.cli_effort_medium = cli_effort_medium;
         d.thinking_token_budget = thinking_token_budget;
         d.thinking_budget_message = thinking_budget_message;
+        d.thinking_budget_message_explicit = cli_think_msg_explicit;
+        d.default_hesitation = hesitation_cfg;
         d.api_key = api_key;
         d.idle_exit_seconds = idle_exit_seconds;
         return build_http_server_config(d, device_name, alloc_bytes, engine_max_seq);
@@ -14871,6 +15067,7 @@ static int run_main(int argc, char** original_argv) {
             };
             hcfg.max_concurrent = max_concurrent;
             hcfg.thinking_budget_enforced = true;
+            hcfg.hesitation_enforced = (!repl_mode && max_concurrent > 1 && !dflash);
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             if (prefix_cache_system_map > 0) prefix_cache.set_system_map_limit(prefix_cache_system_map);
             std::shared_ptr<xe2::NvmePrefixStore> nvme_store;
@@ -14946,7 +15143,7 @@ static int run_main(int argc, char** original_argv) {
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                   &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
                                                   drafter_ptrs, std::min(dflash_k, 7), 0, nullptr, lazy_vision,
-                                                  swarm_row_alloc_dp);
+                                                  swarm_row_alloc_dp, &tok, model_type);
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 hcfg.queue_wait = sched.queue_wait_stats();
                 sched.set_request_log(log_requests);
@@ -16425,6 +16622,7 @@ static int run_main(int argc, char** original_argv) {
             auto hcfg = device_http_cfg(l0, engine.max_seq_);
             hcfg.max_concurrent = max_concurrent;
             hcfg.thinking_budget_enforced = true;
+            hcfg.hesitation_enforced = (!repl_mode && max_concurrent > 1 && !dflash);
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             if (prefix_cache_system_map > 0) prefix_cache.set_system_map_limit(prefix_cache_system_map);
@@ -16533,7 +16731,7 @@ static int run_main(int argc, char** original_argv) {
                                                           &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
                                                           drafter_ptrs, std::min(dflash_k, 7), prefill_layer_slice,
                                                           residency ? residency->queue : nullptr, lazy_vision,
-                                                          swarm_row_alloc_dp);
+                                                          swarm_row_alloc_dp, &tok, model_type);
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 hcfg.queue_wait = sched.queue_wait_stats();

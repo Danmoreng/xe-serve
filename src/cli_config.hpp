@@ -21,7 +21,7 @@ inline CliValue cli_value(std::string_view flag) {
         "ngram-table", "ngram-residency", "kv-dtype", "kv-quant", "prompt-ids", "prompt-file",
         "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "moe-cache-slots", "moe-cache-policy", "moe-host-gb", "moe-cpu-cold", "moe-kv-lend", "moe-hot-profile", "pp-split",
         "vision-residency", "prefix-cache-nvme-dir", "exl3-prefill-dtype", "prefill-precision", "thinking-budget-message",
-        "engram-graft-dir", "engram-adapter"
+        "engram-graft-dir", "engram-adapter", "hesitation-phrases"
     };
     // Switches that take an optional value: a bare `--dflash` / `--vision` / `--loop`, or one followed by a path.
     constexpr std::string_view optional_strings[]{"dflash", "dflash-model", "vision", "loop", "loop-adapter"};
@@ -29,16 +29,18 @@ inline CliValue cli_value(std::string_view flag) {
         "port", "device", "tp", "pp", "max-concurrent", "max-seq", "max-tokens", "default-max-tokens", "suffix-draft",
         "dspark", "dflash-k", "draft-k", "ngram-cache-mb", "mtp-k", "bench-depth",
         "prefill-chunk", "prefix-cache-mb", "prefix-cache-nvme-gb", "prefix-cache-system-map", "kv-cache-idle-persist-ms", "top-k", "seed", "max-body-mb", "sse-keep-alive-interval", "loop-depth",
-        "decode-steps-per-prefill", "thinking-token-budget", "penalty-last-n", "solospec-k", "repetition-guard-window"
+        "decode-steps-per-prefill", "thinking-token-budget", "penalty-last-n", "solospec-k", "repetition-guard-window",
+        "hesitation-dampen-at", "hesitation-close-at"
     };
-    constexpr std::string_view numbers[]{"temp", "top-p", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "max-generation-seconds", "vram-cap"};
+    constexpr std::string_view numbers[]{"temp", "top-p", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "max-generation-seconds", "vram-cap", "hesitation-dampen-bias"};
     constexpr std::string_view flags[]{
         "serve", "repl", "verify-w4a8", "dpas-m1", "bf16-head", "bf16-hc", "bf16-lmh",
         "no-bf16-hc", "no-bf16-lmh", "prefix-cache", "no-prefix-cache", "no-kv-cache-idle-persist", "update-check",
         "no-update-check", "think", "no-think", "greedy", "no-greedy", "no-graph",
         "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens", "log-requests", "solospec",
         "dflash-int4",
-        "repetition-guard", "no-repetition-guard"
+        "repetition-guard", "no-repetition-guard",
+        "spiral-monitor", "hesitation-word-match", "no-hesitation-word-match"
     };
     if (flag == "chat") return CliValue::Chat;
     if (std::ranges::find(optional_strings, flag) != std::end(optional_strings)) return CliValue::OptionalString;

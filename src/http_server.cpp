@@ -2552,6 +2552,16 @@ std::string build_timings_json(const GenerateStats& st) {
             st.vision_tokens, st.vision_dirty_tokens);
         json += vbuf;
     }
+    if (st.hesitation_enabled) {
+        char hbuf[192];
+        std::snprintf(hbuf, sizeof(hbuf),
+            ",\"hesitation_count\":%d,\"hesitation_bias_steps\":%llu,"
+            "\"hesitation_close_tripped\":%s,\"hesitation_spiral_tripped\":%s",
+            st.hesitation_count, (unsigned long long)st.hesitation_bias_steps,
+            st.hesitation_close_tripped ? "true" : "false",
+            st.hesitation_spiral_tripped ? "true" : "false");
+        json += hbuf;
+    }
     return json + '}';
 }
 
@@ -2794,6 +2804,17 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     if (!xe2::parse_thinking_budget_message(jbody, cfg.default_thinking_budget_message, req_think_budget_msg, e.message)) {
         return false;
     }
+    const bool req_think_msg_explicit =
+        (jbody.has("thinking_budget_message") && jbody.at("thinking_budget_message").type != JsonVal::Null) ||
+        (jbody.has("reasoning") && jbody.at("reasoning").type == JsonVal::Object &&
+         jbody.at("reasoning").has("budget_message") && jbody.at("reasoning").at("budget_message").type != JsonVal::Null) ||
+        (jbody.has("chat_template_kwargs") && jbody.at("chat_template_kwargs").type == JsonVal::Object &&
+         jbody.at("chat_template_kwargs").has("thinking_budget_message") &&
+         jbody.at("chat_template_kwargs").at("thinking_budget_message").type != JsonVal::Null);
+    xe2::HesitationConfig req_hesitation;
+    if (!xe2::parse_hesitation_config(jbody, cfg.default_hesitation, req_hesitation, e.message)) {
+        return false;
+    }
     if (req_think_budget == 0) {
         p.chat_opt.enable_thinking = false;
         p.chat_opt.effort = ThinkEffort::Off;
@@ -3004,6 +3025,39 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
     if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
                                  greq.thinking_budget, e.message, greq.thinking_tool_call_id, req_think_budget_msg)) return false;
+    if (req_hesitation.enabled()) {
+        if (!cfg.hesitation_enforced) {
+            e.message = "hesitation_dampen / spiral_monitor is only supported on the Qwen4 non-DFlash batched serve path (--max-concurrent > 1)";
+            return false;
+        }
+        if (prompt_reasoning == PromptReasoning::Unknown) {
+            e.message = "hesitation_dampen / spiral_monitor cannot be enforced: prompt ends inside reasoning open tag";
+            return false;
+        }
+        if (req_hesitation.words.empty()) {
+            req_hesitation.words = xe2::hesitation_preset_words(req_hesitation.phrases);
+        }
+        if (req_hesitation.bias_ids.empty() && !req_hesitation.words.empty()) {
+            req_hesitation.bias_ids = xe2::resolve_hesitation_bias_ids(tok, req_hesitation.words);
+        }
+        if ((req_hesitation.dampen_at > 0 || (req_hesitation.close_at > 0 && !req_hesitation.word_match)) &&
+            req_hesitation.bias_ids.empty()) {
+            e.message = "hesitation rule resolved zero single-token IDs for this tokenizer; adjust hesitation_phrases or enable hesitation_word_match";
+            return false;
+        }
+        // Ensure ThinkingBudget tracks BeforeThink -> InThink -> Closed and can honor trigger_spiral()
+        // even when no explicit --thinking-token-budget was supplied.
+        if (req_think_budget < 0 && prompt_reasoning != PromptReasoning::Closed) {
+            const std::string eff_msg = (req_think_msg_explicit || cfg.default_thinking_budget_message_explicit)
+                                            ? req_think_budget_msg
+                                            : (req_think_budget_msg.empty() ? std::string(xe2::kDefaultThinkingBudgetMessage)
+                                                                            : req_think_budget_msg);
+            if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, xe2::kHesitationSentinelBudget,
+                                         cfg.thinking_budget_enforced, greq.thinking_budget, e.message,
+                                         greq.thinking_tool_call_id, eff_msg)) return false;
+        }
+        greq.hesitation = std::move(req_hesitation);
+    }
     if (vocab_cache) {
         const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
         try {
@@ -3575,6 +3629,7 @@ int run_openai_http_server(
     const Tokenizer& tok,
     GenerateFn initial_generate, ModelResidency* residency) {
     check_default_thinking_budget(cfg, tok);
+    check_default_hesitation(cfg, tok);
     struct StopReset { ~StopReset() { xe2::serve_stop.store(0, std::memory_order_relaxed); } } reset_stop;
     ::signal(SIGPIPE, SIG_IGN);
     xe2::install_serve_signals();
