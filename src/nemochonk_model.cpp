@@ -4408,18 +4408,20 @@ struct NemoChonkModel::Impl {
                         const XeFitqV4HMode hout2 = fin.proj[2].h_out;
                         const float g1 = fin.proj[0].scales_folded_into_svh ? 1.0f : fin.proj[0].g_scale;
                         const float g2 = fin.proj[2].scales_folded_into_svh ? 1.0f : fin.proj[2].g_scale;
+                        const uint32_t use_suh1 = fin.proj[0].hdr.suh_is_fp16() ? 2u : 1u;
+                        const uint32_t use_suh2 = fin.proj[2].hdr.suh_is_fp16() ? 2u : 1u;
                         h_meta_w1[(size_t)le] = make_xefitq_v4_moe_dev_meta(
                             lay.gate_off, 0ULL, lay.gate_off,
                             fin.proj[0].hdr, XeFitqV4Header{}, fin.proj[0].hdr,
-                            hin1, hout1, 1u, g1,
+                            hin1, hout1, use_suh1, g1,
                             XeFitqV4HMode::Identity, XeFitqV4HMode::Identity, 0u, 1.0f,
-                            hin1, hout1, 1u, g1, false);
+                            hin1, hout1, use_suh1, g1, false);
                         h_meta_w2[(size_t)le] = make_xefitq_v4_moe_dev_meta(
                             lay.down_off, 0ULL, lay.down_off,
                             fin.proj[2].hdr, XeFitqV4Header{}, fin.proj[2].hdr,
-                            hin2, hout2, 1u, g2,
+                            hin2, hout2, use_suh2, g2,
                             XeFitqV4HMode::Identity, XeFitqV4HMode::Identity, 0u, 1.0f,
-                            hin2, hout2, 1u, g2, false);
+                            hin2, hout2, use_suh2, g2, false);
                         const auto& h1 = fin.proj[0].hdr;
                         const auto& h2 = fin.proj[2].hdr;
                         const bool plain_b16 = (h1.state_bits != 18u && h2.state_bits != 18u &&
