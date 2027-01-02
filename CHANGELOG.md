@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Dual-SKU `ocloc` verified with `0 B` spill on both `bmg_g21` and `bmg_g31` (`xefitq_v4_batch_xmx`: `36/36` kernels; `xefitq_v4_prefill`: `63/63` kernels) and `0` `OpCapability Float64` in `.spv`.
 
 ### Fixed
+- NemoChonk tiered experts adapt to workload changes by halving admission scores every 65,536 weighted uses per pool. Set `XE_NC_FREQ_DECAY=0` to disable aging. MXFP4 and EXL3 hot profiles retain full counts across reloads (#689).
 - Fix NemoChonk KroQ MoE slab `use_suh` flag selection (`src/nemochonk_model.cpp`): pass `hdr.suh_is_fp16() ? 2u : 1u` instead of hardcoded `1u` (BF16) in `make_xefitq_v4_moe_dev_meta`, matching `finalize_xefitq_v4_slab_proj_host` and `qwen4_model.cpp` so FP16 `suh` checkpoints decode with exact expert scales instead of 1/128th BF16 misinterpretation.
 - Fix NemoChonk KroQ routed expert discovery using Megatron FFN sublayers and mark resident experts on the correct pipeline stage and MTP block.
 - Parallelize the KroQ single-row MoE activation rotation, vectorize packed expert and Zipf reads, and combine Qwen4 split QKV epilogues.

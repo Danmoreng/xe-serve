@@ -531,7 +531,8 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_NC_NO_FP8_FULL` | Set to `1` to disable the specialized full-tile FP8 projections for one to four decode rows. |
 | `XE_NC_NO_X3_SMALL` | Set to `1` to use the general EXL3 expert kernels for small decode batches on `bmg_g31`. The specialized kernels handle three-bit expert projections with dimensions 768 and 4,096. |
 | `XE_NC_TP_NO_SLOT_MTP` | NemoChonk `--tp 2` with `--max-concurrent >= 2`: `1` turns off the batched MTP draft of shared steps |
-| `XE_NC_PROFILE_STEPS` | NemoChonk `--moe-hot-profile`: decode steps between two saves of the expert counts (default `2000`) |
+| `XE_NC_FREQ_DECAY` | NemoChonk tiered experts halve their VRAM admission scores every `65536` weighted decode/verify uses per pool by default. Each unique expert in a layer counts once per wave (three for non-EXL3 MTP). Decimal `0` disables aging. Range `0..4294967295`. Saved hot-profile counts do not decay. Very small intervals repeatedly scan the entire pool. At `1`, new scores stay at zero and cannot trigger promotion. |
+| `XE_NC_PROFILE_STEPS` | Initial weight of a loaded NemoChonk EXL3 hot profile in equivalent decode steps (default `2000`). With `0`, cap each initial score at 12. |
 | `XE_NC_EXL3_PACK_CACHE_DIR` | NemoChonk EXL3 pack-cache root. Must be a disk directory; tmpfs/ramfs/`/dev/shm` fail closed. Default: `~/.cache/xe-serve/exl3-packed`, or a directory beside the checkpoint when that path is RAM-backed |
 | `XE_NC_EXL3_PACK_CACHE_GB` | NemoChonk EXL3 pack-cache cap in GiB (`0..4096`, default `64`). `0` disables persistence. Oldest records are removed at load when the root exceeds the cap |
 | `XE_NC_STEP_PROF=1` | NemoChonk: one stderr line per decode step with wall time, experts read from RAM and transfer wait |

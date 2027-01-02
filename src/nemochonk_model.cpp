@@ -13,6 +13,7 @@
 #include "nemochonk_exl3_pack_cache.hpp"
 #include "exl3_repack.hpp"
 #include "nemochonk_tier_io.hpp"
+#include "nemochonk_expert_frequency.hpp"
 #include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
@@ -555,9 +556,7 @@ struct ExpertTierPool {
     std::vector<uint64_t> slot_owner; // [num_slots] key or UINT64_MAX
     // Probation ring live index (key -> slot in [main_slots..num_slots-1]): turns repeat probation hits into 0-byte VRAM hits!
     std::unordered_map<uint64_t, int> prob_map;
-    std::unordered_map<uint64_t, uint32_t> freq_map;
-    // Profile counts as loaded and the start value they gave freq_map, so that saving adds new uses to the full counts.
-    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> profile_counts;
+    NcExpertFrequency frequency;
     int dec_promote_override = -1; // XE_NC_DEC_PROMOTE override (-1 = auto: 2 serial, 3 verify)
 
     std::list<uint64_t> host_lru;
@@ -717,13 +716,12 @@ struct ExpertTierPool {
         for (auto rit = vram_lru.rbegin(); rit != vram_lru.rend() && scanned < window; ++rit) {
             int cand = vram_map.at(*rit).first;
             if (protected_vslots.count(cand) != 0) continue;
-            auto fit = freq_map.find(*rit);
-            const uint32_t cf = (fit != freq_map.end()) ? fit->second : 0u;
+            const uint32_t cf = frequency.score(*rit);
             if (best_slot < 0 || cf < best_freq) {
                 best_slot = cand;
                 best_key = *rit;
                 best_freq = cf;
-                if (best_freq <= 1u) break;
+                if (best_freq == 0u) break; // Aging can leave a zero behind a score of one.
             }
             ++scanned;
         }
@@ -785,7 +783,7 @@ struct ExpertTierPool {
         for (int e : unique_exps) {
             const uint64_t key = make_key(layer_tag, e);
             // MTP layer (9999) executes 3x per verify round -> weight its frequency 3x so hot MTP experts pin in VRAM!
-            freq_map[key] += (layer_tag == 9999 && !exclusive) ? 3u : 1u;
+            frequency.note_use(key, (layer_tag == 9999 && !exclusive) ? 3u : 1u);
             auto vit = vram_map.find(key);
             if (vit != vram_map.end()) {
                 vram_lru.erase(vit->second.second);
@@ -890,13 +888,13 @@ struct ExpertTierPool {
         st.promoted_hslots.reserve(st.ram_hits.size());
         if (cpu_cold) st.cpu_ram_hits.reserve(st.ram_hits.size());
         for (const auto& rh : st.ram_hits) {
-            const uint32_t f = freq_map[rh.key];
+            const uint32_t f = frequency.score(rh.key);
             const bool have_free_main = ((int)vram_map.size() < main_slots);
             bool want_promote = have_free_main;
             if (!want_promote && promote_thresh > 0 && f >= promote_thresh) {
                 uint32_t vfreq = UINT32_MAX;
                 int vslot = find_lfu_vram_victim(st.prot_vslots, nullptr, &vfreq, 32);
-                const uint32_t min_hot = vfreq + std::max<uint32_t>(4u, vfreq / 2u);
+                const uint64_t min_hot = uint64_t(vfreq) + std::max<uint32_t>(4u, vfreq / 2u);
                 want_promote = (vslot >= 0 && vfreq != UINT32_MAX && f >= min_hot);
             }
             if (exclusive && free_host_slots.empty()) want_promote = false;  // the evicted expert needs a RAM slot
@@ -1055,7 +1053,7 @@ struct ExpertTierPool {
         if (entries.empty()) return;
 
         const auto t0 = std::chrono::steady_clock::now();
-        struct Target { uint64_t key; int ltag; int e; uint32_t freq; const ExpertDiskLoc* loc; };
+        struct Target { uint64_t key; int ltag; int e; uint64_t freq; const ExpertDiskLoc* loc; };
         std::vector<Target> valid;
         valid.reserve(entries.size());
         for (const auto& en : entries) {
@@ -1063,10 +1061,8 @@ struct ExpertTierPool {
             const int e = (int)(uint32_t)(en.key & 0xFFFFFFFFu);
             auto it = layer_disks.find(ltag);
             if (it == layer_disks.end() || e < 0 || (size_t)e >= it->second->size()) continue;
-            const uint32_t eff_f = (ltag == 9999) ? (en.freq * 8u) : en.freq;
-            valid.push_back({en.key, ltag, e, eff_f, &(*it->second)[(size_t)e]});
-            // Cap seeded LFU frequencies so prefill/historical .nchp counts never freeze VRAM adaptation on new prompts!
-            freq_map[en.key] = std::max(1u, std::min(eff_f, (ltag == 9999) ? 48u : 12u));
+            const uint64_t priority = frequency.seed_mxfp4(en.key, en.freq, ltag == 9999);
+            valid.push_back({en.key, ltag, e, priority, &(*it->second)[(size_t)e]});
         }
         if (valid.empty()) return;
         std::sort(valid.begin(), valid.end(), [](const Target& a, const Target& b) {
@@ -1199,34 +1195,6 @@ struct ExpertTierPool {
                     bb, be, (ep_sz > 1 ? (std::string(" r") + std::to_string(ep_rk)).c_str() : ""),
                     loaded_vram, loaded_host, spath.c_str(), sec);
         std::fflush(stdout);
-    }
-
-    void save_hot_profile(const std::string& base_path, uint32_t dim, uint32_t num_experts,
-                          int bb, int be, int ep_rk, int ep_sz) const {
-        if (base_path.empty() || freq_map.empty()) return;
-        const std::string spath = nemochonk_hot_profile_stage_path(base_path, bb, be, ep_rk, ep_sz);
-        if (profile_counts.empty()) {
-            (void)nemochonk_save_hot_profile(spath, dim, num_experts, bb, be, freq_map);
-            return;
-        }
-        auto counts = freq_map;
-        for (const auto& [key, v] : profile_counts) {
-            uint32_t& c = counts[key];
-            c = (uint32_t)std::min<uint64_t>(UINT32_MAX, (uint64_t)v.first + (c > v.second ? c - v.second : 0u));
-        }
-        (void)nemochonk_save_hot_profile(spath, dim, num_experts, bb, be, counts);
-    }
-
-    // Merges this pool's usage counts with the counts loaded from a .nchp profile / saved at exit.
-    void append_hot_counts(std::unordered_map<uint64_t, uint32_t>& out) const {
-        for (const auto& kv : freq_map) {
-            uint64_t c = kv.second;
-            auto pit = profile_counts.find(kv.first);
-            if (pit != profile_counts.end() && kv.second > pit->second.second)
-                c = (uint64_t)pit->second.first + (uint64_t)(kv.second - pit->second.second);
-            uint32_t& dst = out[kv.first];
-            dst = (uint32_t)std::max<uint64_t>(dst, std::min<uint64_t>(UINT32_MAX, c));
-        }
     }
 };
 
@@ -8023,14 +7991,11 @@ struct NemoChonkModel::Impl {
             vram_pairs.reserve(touched.size());
             ram_list.reserve(touched.size());
             disk_list.reserve(touched.size());
-            const bool seed_wide_freq = tier.freq_map.empty();
+            const bool seed_wide_freq = tier.frequency.empty();
             for (int e : touched) {
                 const uint64_t key = ExpertTierPool::make_key(layer_tag, e);
                 // NEVER pollute decode Zipfian hot-expert rankings with flat 512-expert wide-prefill sweeps!
-                if (seed_wide_freq) {
-                    auto& f = tier.freq_map[key];
-                    if (f < 2u) ++f;
-                }
+                if (seed_wide_freq) tier.frequency.seed(key, 1, 0);
                 auto vit = tier.vram_map.find(key);
                 if (vit != tier.vram_map.end()) {
                     tier.vram_lru.erase(vit->second.second);
@@ -8896,8 +8861,7 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
             auto pit = x3_tiers.find(kit->second);
             if (pit == x3_tiers.end() || !pit->second) continue;
             ExpertTierPool& pt = *pit->second;
-            pt.freq_map[s.key] = s.start;
-            pt.profile_counts[s.key] = {s.freq, s.start};
+            pt.frequency.seed(s.key, s.start, s.freq);
         }
     }
     // Group by native bit-pair. Each group has its own compact slot stride, LRU pool and kernel set.
@@ -9058,6 +9022,7 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
 }
 
 void NemoChonkModel::Impl::init(const std::string& model_dir) {
+    const uint32_t decay_interval = NcExpertFrequency::interval_from_env();
     auto& d = *this;
     d.model_dir = model_dir;
     L0Runtime& rt = *d.rt;
@@ -9846,6 +9811,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
                 t.shard_direct_fds[fi] = dfd; // -1 on tmpfs/FUSE -> falls back cleanly to buffered + DONTNEED
             }
             t.dec_promote_override = dec_promote;
+            t.frequency = NcExpertFrequency(decay_interval, !opt.moe_hot_profile.empty());
             t.io_pool = std::make_unique<ExpertTierPool::NvmeReadPool>(io_threads, pw1, pw1s, pw2, pw2s);
             if (!env_flag_on("XE_NC_NO_URING")) {
                 t.uring_reader = std::make_unique<NemoChonkIoUringReader>(pw1, pw1s, pw2, pw2s, 256);
@@ -10160,21 +10126,16 @@ bool NemoChonkModel::wide_sweep_enabled() const {
 }
 
 void NemoChonkModel::save_hot_profile() const {
-    if (impl_->any_tier_active() && !opt_.moe_hot_profile.empty()) {
-        if (!impl_->x3_tiers.empty()) {
-            std::unordered_map<uint64_t, uint32_t> counts;
-            for (const auto& kv : impl_->x3_tiers) if (kv.second) kv.second->append_hot_counts(counts);
-            if (!counts.empty()) {
-                const std::string spath = nemochonk_hot_profile_stage_path(
-                    opt_.moe_hot_profile, bb_, be_, impl_->eff_ep_rank(), impl_->eff_ep_size());
-                (void)nemochonk_save_hot_profile(spath, (uint32_t)cfg_.dim, (uint32_t)cfg_.num_experts,
-                                                 bb_, be_, counts);
-            }
-        } else {
-            impl_->tier.save_hot_profile(opt_.moe_hot_profile, (uint32_t)cfg_.dim, (uint32_t)cfg_.num_experts,
-                                         bb_, be_, impl_->eff_ep_rank(), impl_->eff_ep_size());
-        }
+    if (!impl_->any_tier_active() || opt_.moe_hot_profile.empty()) return;
+    std::unordered_map<uint64_t, uint32_t> counts;
+    impl_->tier.frequency.append_hot_counts(counts);
+    for (const auto& kv : impl_->x3_tiers) {
+        if (kv.second) kv.second->frequency.append_hot_counts(counts);
     }
+    if (counts.empty()) return;
+    const std::string spath = nemochonk_hot_profile_stage_path(
+        opt_.moe_hot_profile, bb_, be_, impl_->eff_ep_rank(), impl_->eff_ep_size());
+    (void)nemochonk_save_hot_profile(spath, (uint32_t)cfg_.dim, (uint32_t)cfg_.num_experts, bb_, be_, counts);
 }
 
 void NemoChonkModel::forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
