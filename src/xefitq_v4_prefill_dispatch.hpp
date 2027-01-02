@@ -152,7 +152,7 @@ inline void xefitq_v4_launch_strip_s8(
     const int ka = static_cast<int>(w.hdr.n16 >> 4);
     const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
     ze_kernel_handle_t gk = nullptr;
-    if (w.hdr.state_bits == 16u && (w.hdr.n16 & 1u) == 0u && w.hdr.n16 >= 24u && w.hdr.n16 <= 96u) {
+    if (w.hdr.state_bits == 16u && (w.hdr.n16 & 1u) == 0u && w.hdr.n16 >= 12u && w.hdr.n16 <= 96u) {
         gk = (w.hdr.n16 <= 48u) ? k.k_strip_even_le48 : k.k_strip_even_gt48;
     }
     if (!gk) gk = (w.hdr.state_bits == 18u) ? k.k_strip_b18_generic : k.k_strip_generic;
@@ -161,40 +161,10 @@ inline void xefitq_v4_launch_strip_s8(
               w.d_payload, d_w_i8, d_w_sc, n_begin, n_cnt, k_dim, n_tiles_n_tot, ka, frac_mask16, w_scale, write_sc);
 }
 
-inline void xefitq_v4_launch_prefill_fp16_exact(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
-    const void* d_x_bf16, const void* d_suh_bf16, void* d_a_f16, void* d_strip_f16,
-    size_t strip_cap_bytes, const void* d_res_bf16, void* d_y_bf16,
-    int m_rows, int ldc, int col_off, int use_suh) {
-    if (m_rows <= 0) return;
-    if (!k.k_rot_f16 || !k.k_strip_f16 || !k.k_gemm_f16_32x32) {
-        throw std::runtime_error("missing xefitq_v4 exact FP16 prefill fallback kernels");
-    }
-    const int n_tot = static_cast<int>(w.hdr.n_pad), n_out = static_cast<int>(w.hdr.n_out), k_dim = static_cast<int>(w.hdr.k_pad);
-    const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-    l0.launch(k.k_rot_f16, static_cast<uint32_t>(m_rows), 1u, 1u, 128u, 1u, 1u,
-              d_x_bf16, d_suh_bf16, d_a_f16, m_rows, k_dim, use_suh, h_in_mode);
-    const int n_tiles_n_tot = n_tot >> 4, ka = static_cast<int>(w.hdr.n16 >> 4);
-    const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
-    const int is_b18 = (w.hdr.state_bits == 18u) ? 1 : 0, apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
-    const int has_res = (d_res_bf16 != nullptr) ? 1 : 0;
-    const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
-    const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, k.xe_cores, strip_cap_bytes / 2u);
-    for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
-        const int n_cnt = std::min(strip_n, n_tot - n_begin);
-        const uint32_t sgx = static_cast<uint32_t>((n_cnt + 127) / 128), sgy = static_cast<uint32_t>(k_dim >> 4);
-        l0.launch(k.k_strip_f16, sgx, sgy, 1u, 128u, 1u, 1u,
-                  w.d_payload, d_strip_f16, n_begin, n_cnt, k_dim, n_tiles_n_tot, ka, frac_mask16, is_b18);
-        const uint32_t ggy = static_cast<uint32_t>((m_rows + 255) / 256);
-        l0.launch(k.k_gemm_f16_32x32, sgx, ggy, 1u, 512u, 1u, 1u,
-                  d_a_f16, d_strip_f16, w.d_svh_f16, d_res_bf16, d_y_bf16,
-                  m_rows, n_cnt, k_dim, n_begin, ldc, col_off, n_out, eff_g, apply_h128, has_res);
-    }
-}
-
 inline ze_kernel_handle_t xefitq_v4_select_batch_xmx_kernel(
     const XeFitqV4Kernels& k, int m_rows, const XeFitqV4Header& hdr) noexcept {
-    if (hdr.state_bits != 16u || hdr.n16 < 24u || hdr.n16 > 80u) return nullptr;
+    const uint32_t max_n16 = ((hdr.n16 & 1u) == 0u) ? 96u : 80u;
+    if (hdr.state_bits != 16u || hdr.n16 < kXeFitqV4MinN16 || hdr.n16 > max_n16) return nullptr;
     const auto* arr = (m_rows > 16) ? k.k_batch_m32 : k.k_batch_m16;
     const uint32_t m16 = static_cast<uint32_t>(hdr.mask16);
     switch (hdr.n16) {
@@ -240,6 +210,376 @@ inline bool xefitq_v4_launch_batch_xmx(
     return true;
 }
 
+inline ze_kernel_handle_t xefitq_v4_select_batch_xmx_f16_kernel(
+    const XeFitqV4Kernels& k, int m_rows, const XeFitqV4Header& hdr) noexcept {
+    if (hdr.state_bits != 16u || hdr.n16 < kXeFitqV4MinN16 || hdr.n16 > kXeFitqV4MaxN16) return nullptr;
+    const auto* arr = (m_rows > 16) ? k.k_batch_f16_m32 : k.k_batch_f16_m16;
+    const uint32_t m16 = static_cast<uint32_t>(hdr.mask16);
+    switch (hdr.n16) {
+        case 64u: return arr[0];
+        case 80u: return arr[1];
+        case 88u: return (m16 == 0xAAAAu) ? arr[2] : arr[4];
+        case 96u: return arr[3];
+        default:  return ((hdr.n16 & 1u) == 0u && hdr.n16 >= 50u) ? arr[4] : arr[5];
+    }
+}
+
+inline int xefitq_v4_batch_xmx_f16_choose_ksplits(
+    const XeFitqV4Kernels& k, int m_rows, int n_tot, int k_dim,
+    void* d_partial, size_t partial_cap_bytes) noexcept {
+    int k_splits = 1;
+    if (k.k_batch_f16_splitk_epi && d_partial && k_dim >= 512) {
+        const uint32_t gx = static_cast<uint32_t>((n_tot + 127) / 128);
+        const uint32_t gy = static_cast<uint32_t>((m_rows + ((m_rows > 16) ? 31 : 15)) / ((m_rows > 16) ? 32 : 16));
+        const int slots = std::max(1, k.xe_cores * 2), bwgs = static_cast<int>(gx * gy), kt_tot = k_dim >> 4;
+        const size_t rbytes = static_cast<size_t>((m_rows + 15) & ~15) * static_cast<size_t>(n_tot) * 4u;
+        const int max_s = std::min({12, kt_tot / ((bwgs * 2 <= slots) ? 16 : (bwgs < slots ? 64 : 32)),
+                                    rbytes ? static_cast<int>(std::min<size_t>(partial_cap_bytes, 6u << 20) / rbytes) : 0});
+        auto eff = [&](int g) { return static_cast<float>(g) / static_cast<float>(((g + slots - 1) / slots) * slots); };
+        float best = eff(bwgs), thresh = best + 0.05f;
+        for (int s = 2; (thresh < 0.99f) && s <= max_s; ++s) {
+            const float e = eff(bwgs * s) - 0.008f * static_cast<float>(s);
+            if (e > best && e > thresh) { best = e; k_splits = s; }
+        }
+    }
+    return k_splits;
+}
+
+inline bool xefitq_v4_launch_batch_xmx_f16(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    const void* d_a_f16, const void* d_res_bf16, void* d_y_bf16,
+    int m_rows, int ldc, int col_off, float w_scale,
+    void* d_partial = nullptr, size_t partial_cap_bytes = 0) {
+    if (m_rows <= 0 || m_rows > 32 || (w.hdr.use_h128_out() && (w.hdr.n_pad & 127u) != 0u)) return false;
+    ze_kernel_handle_t bk = xefitq_v4_select_batch_xmx_f16_kernel(k, m_rows, w.hdr);
+    if (bk == nullptr) return false;
+    const int n_tot = static_cast<int>(w.hdr.n_pad), n_out = static_cast<int>(w.hdr.n_out), k_dim = static_cast<int>(w.hdr.k_pad);
+    const int n16 = static_cast<int>(w.hdr.n16), ka = static_cast<int>(w.hdr.n16 >> 4);
+    const uint32_t mask16 = static_cast<uint32_t>(w.hdr.mask16), gx = static_cast<uint32_t>((n_tot + 127) / 128);
+    const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0, has_res = (d_res_bf16 != nullptr) ? 1 : 0;
+    const uint32_t gy = static_cast<uint32_t>((m_rows + ((m_rows > 16) ? 31 : 15)) / ((m_rows > 16) ? 32 : 16));
+    const int k_splits = xefitq_v4_batch_xmx_f16_choose_ksplits(k, m_rows, n_tot, k_dim, d_partial, partial_cap_bytes);
+    if (m_rows <= 16 && k_splits == 1 && k.k_dense_batch_f16_m16_even_h2 != nullptr &&
+        w.hdr.state_bits == 16u && (w.hdr.n16 & 1u) == 0u && w.hdr.n16 >= 48u && w.hdr.n16 <= 96u &&
+        (n_tot & 127) == 0 && (k_dim & 127) == 0) {
+        l0.launch(k.k_dense_batch_f16_m16_even_h2, gx, gy, 1u, 512u, 1u, 1u,
+                  d_a_f16, w.d_payload, w.d_svh_f16, d_res_bf16 ? d_res_bf16 : d_y_bf16, d_y_bf16,
+                  m_rows, n_tot, k_dim, ldc, col_off, n_out, n16, mask16, w_scale, apply_h128, has_res);
+        return true;
+    }
+    l0.launch(bk, gx, gy, static_cast<uint32_t>(k_splits), 512u, 1u, 1u,
+              d_a_f16, w.d_payload, w.d_svh_f16, d_res_bf16, d_y_bf16, d_partial,
+              m_rows, n_tot, k_dim, ldc, col_off, n_out, n16, ka, mask16, w_scale, apply_h128, has_res, k_splits);
+    if (k_splits > 1) {
+        l0.launch(k.k_batch_f16_splitk_epi, gx, static_cast<uint32_t>((m_rows + 15) / 16), 1u, 128u, 1u, 1u,
+                  d_partial, w.d_svh_f16, d_res_bf16, d_y_bf16,
+                  m_rows, n_tot, ldc, col_off, n_out, w_scale, apply_h128, has_res, k_splits);
+    }
+    return true;
+}
+
+inline bool xefitq_v4_h2_even_batch_ok(const XeFitqV4Linear& w) noexcept {
+    return w.valid() && w.hdr.state_bits == 16u &&
+           (w.hdr.n16 & 1u) == 0u && w.hdr.n16 >= 48u && w.hdr.n16 <= 96u &&
+           (w.hdr.n_pad & 127u) == 0u && (w.hdr.k_pad & 127u) == 0u;
+}
+
+inline void xefitq_v4_launch_dense_batch_xmx_f16_even_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    const void* d_a_f16, const void* d_res_bf16, void* d_y_bf16,
+    int m_rows, int ldc, int col_off) {
+    if (!k.k_dense_batch_f16_m16_even_h2) throw std::runtime_error("missing xefitq_v4_dense_batch_xmx_f16_m16_even_h2");
+    const int n_tot = static_cast<int>(w.hdr.n_pad), n_out = static_cast<int>(w.hdr.n_out), k_dim = static_cast<int>(w.hdr.k_pad);
+    const float ws = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+    const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0, has_res = (d_res_bf16 != nullptr) ? 1 : 0;
+    l0.launch(k.k_dense_batch_f16_m16_even_h2,
+              static_cast<uint32_t>(n_tot >> 7), static_cast<uint32_t>((m_rows + 15) >> 4), 1u, 512u, 1u, 1u,
+              d_a_f16, w.d_payload, w.d_svh_f16, d_res_bf16 ? d_res_bf16 : d_y_bf16, d_y_bf16,
+              m_rows, n_tot, k_dim, ldc, col_off, n_out, static_cast<int>(w.hdr.n16), static_cast<uint32_t>(w.hdr.mask16),
+              ws, apply_h128, has_res);
+}
+
+inline void xefitq_v4_launch_pair_batch_xmx_f16_even_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const XeFitqV4Linear& w0, const XeFitqV4Linear& w1,
+    const void* d_a0_f16, const void* d_a1_f16,
+    void* d_y0_bf16, void* d_y1_bf16,
+    int m_rows, int ldc0, int col_off0, int ldc1, int col_off1) {
+    if (!k.k_pair_batch_f16_m16_even_h2) throw std::runtime_error("missing xefitq_v4_pair_batch_xmx_f16_m16_even_h2");
+    const uint32_t gx = (w0.hdr.n_pad + w1.hdr.n_pad) >> 7;
+    const uint32_t gy = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const float ws0 = w0.scales_folded_into_svh ? 1.0f : w0.g_scale;
+    const float ws1 = w1.scales_folded_into_svh ? 1.0f : w1.g_scale;
+    l0.launch(k.k_pair_batch_f16_m16_even_h2, gx, gy, 1u, 512u, 1u, 1u,
+              d_a0_f16, d_a1_f16, w0.d_payload, w1.d_payload, w0.d_svh_f16, w1.d_svh_f16, d_y0_bf16, d_y1_bf16,
+              m_rows, static_cast<int>(w0.hdr.k_pad),
+              static_cast<int>(w0.hdr.n_pad), static_cast<int>(w0.hdr.n_out), ldc0, col_off0, static_cast<int>(w0.hdr.n16), static_cast<uint32_t>(w0.hdr.mask16), ws0,
+              static_cast<int>(w1.hdr.n_pad), static_cast<int>(w1.hdr.n_out), ldc1, col_off1, static_cast<int>(w1.hdr.n16), static_cast<uint32_t>(w1.hdr.mask16), ws1,
+              w0.hdr.use_h128_out() ? 1 : 0);
+}
+
+inline void xefitq_v4_launch_triple_batch_xmx_f16_even_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const XeFitqV4Linear& w0, const XeFitqV4Linear& w1, const XeFitqV4Linear& w2,
+    const void* d_a0_f16, const void* d_a1_f16, const void* d_a2_f16,
+    void* d_y0_bf16, void* d_y1_bf16, void* d_y2_bf16,
+    int m_rows, int ldc0, int col_off0, int ldc1, int col_off1, int ldc2, int col_off2) {
+    if (!k.k_triple_batch_f16_m16_even_h2) throw std::runtime_error("missing xefitq_v4_triple_batch_xmx_f16_m16_even_h2");
+    const uint32_t gx = (w0.hdr.n_pad + w1.hdr.n_pad + w2.hdr.n_pad) >> 7;
+    const uint32_t gy = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const float ws0 = w0.scales_folded_into_svh ? 1.0f : w0.g_scale;
+    const float ws1 = w1.scales_folded_into_svh ? 1.0f : w1.g_scale;
+    const float ws2 = w2.scales_folded_into_svh ? 1.0f : w2.g_scale;
+    l0.launch(k.k_triple_batch_f16_m16_even_h2, gx, gy, 1u, 512u, 1u, 1u,
+              d_a0_f16, d_a1_f16, d_a2_f16, w0.d_payload, w1.d_payload, w2.d_payload,
+              w0.d_svh_f16, w1.d_svh_f16, w2.d_svh_f16, d_y0_bf16, d_y1_bf16, d_y2_bf16,
+              m_rows, static_cast<int>(w0.hdr.k_pad),
+              static_cast<int>(w0.hdr.n_pad), static_cast<int>(w0.hdr.n_out), ldc0, col_off0, static_cast<int>(w0.hdr.n16), static_cast<uint32_t>(w0.hdr.mask16), ws0,
+              static_cast<int>(w1.hdr.n_pad), static_cast<int>(w1.hdr.n_out), ldc1, col_off1, static_cast<int>(w1.hdr.n16), static_cast<uint32_t>(w1.hdr.mask16), ws1,
+              static_cast<int>(w2.hdr.n_pad), static_cast<int>(w2.hdr.n_out), ldc2, col_off2, static_cast<int>(w2.hdr.n16), static_cast<uint32_t>(w2.hdr.mask16), ws2,
+              w0.hdr.use_h128_out() ? 1 : 0);
+}
+
+inline void xefitq_v4_launch_quad_batch_xmx_f16_even_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const XeFitqV4Linear& w0, const XeFitqV4Linear& w1, const XeFitqV4Linear& w2, const XeFitqV4Linear& w3,
+    const void* d_a0_f16, const void* d_a1_f16, const void* d_a2_f16, const void* d_a3_f16,
+    void* d_y0_bf16, void* d_y1_bf16, void* d_y2_bf16, void* d_y3_bf16, int m_rows) {
+    if (!k.k_quad_batch_f16_m16_even_h2) throw std::runtime_error("missing xefitq_v4_quad_batch_xmx_f16_m16_even_h2");
+    const uint32_t gx = (w0.hdr.n_pad + w1.hdr.n_pad + w2.hdr.n_pad + w3.hdr.n_pad) >> 7;
+    const uint32_t gy = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const float ws0 = w0.scales_folded_into_svh ? 1.0f : w0.g_scale;
+    const float ws1 = w1.scales_folded_into_svh ? 1.0f : w1.g_scale;
+    const float ws2 = w2.scales_folded_into_svh ? 1.0f : w2.g_scale;
+    const float ws3 = w3.scales_folded_into_svh ? 1.0f : w3.g_scale;
+    l0.launch(k.k_quad_batch_f16_m16_even_h2, gx, gy, 1u, 512u, 1u, 1u,
+              d_a0_f16, d_a1_f16, d_a2_f16, d_a3_f16,
+              w0.d_payload, w1.d_payload, w2.d_payload, w3.d_payload,
+              w0.d_svh_f16, w1.d_svh_f16, w2.d_svh_f16, w3.d_svh_f16,
+              d_y0_bf16, d_y1_bf16, d_y2_bf16, d_y3_bf16,
+              m_rows, static_cast<int>(w0.hdr.k_pad),
+              static_cast<int>(w0.hdr.n_pad), static_cast<int>(w0.hdr.n_out), static_cast<int>(w0.hdr.n16), static_cast<uint32_t>(w0.hdr.mask16), ws0,
+              static_cast<int>(w1.hdr.n_pad), static_cast<int>(w1.hdr.n_out), static_cast<int>(w1.hdr.n16), static_cast<uint32_t>(w1.hdr.mask16), ws1,
+              static_cast<int>(w2.hdr.n_pad), static_cast<int>(w2.hdr.n_out), static_cast<int>(w2.hdr.n16), static_cast<uint32_t>(w2.hdr.mask16), ws2,
+              static_cast<int>(w3.hdr.n_pad), static_cast<int>(w3.hdr.n_out), static_cast<int>(w3.hdr.n16), static_cast<uint32_t>(w3.hdr.mask16), ws3,
+              w0.hdr.use_h128_out() ? 1 : 0);
+}
+
+inline void xefitq_v4_launch_rot_f16_multi2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_bf16, const void* d_suh0, const void* d_suh1,
+    void* d_out0_f16, void* d_out1_f16,
+    int m_rows, int k_dim, int use_suh0, int use_suh1, int h_mode) {
+    if (m_rows <= 0) return;
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    if (m_rows <= 64 && k.k_rot_f16_multi2_mwg_h2 != nullptr) {
+        const uint32_t gx = (static_cast<uint32_t>(m_rows) * n128 + 7u) >> 3;
+        l0.launch(k.k_rot_f16_multi2_mwg_h2, gx, 1u, 1u, 128u, 1u, 1u,
+                  d_x_bf16, d_suh0, d_suh1, d_out0_f16, d_out1_f16,
+                  m_rows, k_dim, use_suh0, use_suh1, h_mode);
+        return;
+    }
+    if (!k.k_rot_f16_multi2) throw std::runtime_error("missing xefitq_v4_prefill_rot_f16_multi2");
+    const uint32_t m_tiles = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const uint32_t gx = (m_tiles * n128 + 7u) >> 3;
+    l0.launch(k.k_rot_f16_multi2, gx, 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh0, d_suh1, d_out0_f16, d_out1_f16,
+              m_rows, k_dim, use_suh0, use_suh1, h_mode);
+}
+
+inline void xefitq_v4_launch_rot_f16_multi3(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_bf16, const void* d_suh0, const void* d_suh1, const void* d_suh2,
+    void* d_out0_f16, void* d_out1_f16, void* d_out2_f16,
+    int m_rows, int k_dim, int use_suh0, int use_suh1, int use_suh2, int h_mode) {
+    if (m_rows <= 0) return;
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    if (m_rows <= 64 && k.k_rot_f16_multi3_mwg_h2 != nullptr) {
+        const uint32_t gx = (static_cast<uint32_t>(m_rows) * n128 + 7u) >> 3;
+        l0.launch(k.k_rot_f16_multi3_mwg_h2, gx, 1u, 1u, 128u, 1u, 1u,
+                  d_x_bf16, d_suh0, d_suh1, d_suh2, d_out0_f16, d_out1_f16, d_out2_f16,
+                  m_rows, k_dim, use_suh0, use_suh1, use_suh2, h_mode);
+        return;
+    }
+    if (!k.k_rot_f16_multi3) throw std::runtime_error("missing xefitq_v4_prefill_rot_f16_multi3");
+    const uint32_t m_tiles = static_cast<uint32_t>((m_rows + 15) >> 4);
+    const uint32_t gx = (m_tiles * n128 + 7u) >> 3;
+    l0.launch(k.k_rot_f16_multi3, gx, 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh0, d_suh1, d_suh2, d_out0_f16, d_out1_f16, d_out2_f16,
+              m_rows, k_dim, use_suh0, use_suh1, use_suh2, h_mode);
+}
+
+inline void xefitq_v4_launch_muse_rot_f16_multi4_mwg_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_bf16, const void* d_suh0, const void* d_suh1, const void* d_suh2, const void* d_suh3,
+    void* d_out0_f16, void* d_out1_f16, void* d_out2_f16, void* d_out3_f16,
+    int m_rows, int k_dim, int use_suh0, int use_suh1, int use_suh2, int use_suh3, int h_mode) {
+    if (m_rows <= 0) return;
+    if (!k.k_muse_rot_f16_multi4_mwg_h2) throw std::runtime_error("missing xefitq_v4_muse_rot_f16_multi4_mwg_h2");
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    const uint32_t gx = (static_cast<uint32_t>(m_rows) * n128 + 7u) >> 3;
+    l0.launch(k.k_muse_rot_f16_multi4_mwg_h2, gx, 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh0, d_suh1, d_suh2, d_suh3, d_out0_f16, d_out1_f16, d_out2_f16, d_out3_f16,
+              m_rows, k_dim, use_suh0, use_suh1, use_suh2, use_suh3, h_mode);
+}
+
+inline void xefitq_v4_launch_muse_attn_gate_rot_f16_mwg_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_attn_bf16, const void* d_gate_bf16, const void* d_suh,
+    void* d_out_f16, int m_rows, int k_dim, int use_suh, int h_mode) {
+    if (m_rows <= 0) return;
+    if (!k.k_muse_attn_gate_rot_f16_mwg_h2) throw std::runtime_error("missing xefitq_v4_muse_attn_sigmoid_gate_rot_f16_mwg_h2");
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    const uint32_t gx = (static_cast<uint32_t>(m_rows) * n128 + 7u) >> 3;
+    l0.launch(k.k_muse_attn_gate_rot_f16_mwg_h2, gx, 1u, 1u, 128u, 1u, 1u,
+              d_attn_bf16, d_gate_bf16, d_suh, d_out_f16, m_rows, k_dim, use_suh, h_mode);
+}
+
+inline void xefitq_v4_launch_muse_silu_mul_rot_f16_mwg_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_gate_bf16, const void* d_up_bf16, const void* d_suh,
+    void* d_out_f16, int m_rows, int k_dim, int row_stride, int use_suh, int h_mode) {
+    if (m_rows <= 0) return;
+    if (!k.k_muse_silu_mul_rot_f16_mwg_h2) throw std::runtime_error("missing xefitq_v4_muse_silu_mul_rot_f16_mwg_h2");
+    const uint32_t n128 = static_cast<uint32_t>(k_dim >> 7);
+    const uint32_t gx = (static_cast<uint32_t>(m_rows) * n128 + 7u) >> 3;
+    l0.launch(k.k_muse_silu_mul_rot_f16_mwg_h2, gx, 1u, 1u, 128u, 1u, 1u,
+              d_gate_bf16, d_up_bf16, d_suh, d_out_f16, m_rows, k_dim, row_stride, use_suh, h_mode);
+}
+
+inline void xefitq_v4_launch_prefill_actq_multi2(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_bf16, const void* d_suh0, const void* d_suh1,
+    void* d_out0_s8, void* d_out1_s8, void* d_sx0, void* d_sx1,
+    int m_rows, int k_dim, int use_suh0, int use_suh1) {
+    if (m_rows <= 0) return;
+    if (!k.k_actq_had128_multi2) throw std::runtime_error("missing xefitq_v4_prefill_had128_actq_s8_multi2");
+    l0.launch(k.k_actq_had128_multi2, static_cast<uint32_t>(m_rows), 2u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh0, d_suh1, d_out0_s8, d_out1_s8, d_sx0, d_sx1,
+              m_rows, k_dim, use_suh0, use_suh1);
+}
+
+inline void xefitq_v4_launch_prefill_actq_multi4(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_x_bf16,
+    const void* d_suh0, const void* d_suh1, const void* d_suh2, const void* d_suh3,
+    void* d_out0_s8, void* d_out1_s8, void* d_out2_s8, void* d_out3_s8,
+    void* d_sx0, void* d_sx1, void* d_sx2, void* d_sx3,
+    int m_rows, int k_dim, int use_suh0, int use_suh1, int use_suh2, int use_suh3) {
+    if (m_rows <= 0) return;
+    if (!k.k_actq_had128_multi4) throw std::runtime_error("missing xefitq_v4_prefill_had128_actq_s8_multi4");
+    l0.launch(k.k_actq_had128_multi4, static_cast<uint32_t>(m_rows), 4u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh0, d_suh1, d_suh2, d_suh3,
+              d_out0_s8, d_out1_s8, d_out2_s8, d_out3_s8,
+              d_sx0, d_sx1, d_sx2, d_sx3,
+              m_rows, k_dim, use_suh0, use_suh1, use_suh2, use_suh3);
+}
+
+inline void xefitq_v4_launch_strip_f16_vnni(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    void* d_w_vnni, int n_begin, int n_cnt) {
+    const int k_dim = static_cast<int>(w.hdr.k_pad);
+    const int n_tiles_n_tot = static_cast<int>(w.hdr.n_pad >> 4);
+    const uint32_t sgx = static_cast<uint32_t>((n_cnt + 127) / 128);
+    const uint32_t sgy = static_cast<uint32_t>(k_dim >> 5);
+    if (w.hdr.state_bits == 16u) {
+        ze_kernel_handle_t sk = nullptr;
+        if (w.hdr.n16 == 80u) sk = k.k_strip_f16_vnni_k5;
+        else if (w.hdr.n16 == 88u && w.hdr.mask16 == 0xAAAAu) sk = k.k_strip_f16_vnni_k5p5;
+        else if (w.hdr.n16 == 96u) sk = k.k_strip_f16_vnni_k6;
+        if (sk != nullptr) {
+            l0.launch(sk, sgx, sgy, 1u, 128u, 1u, 1u,
+                      w.d_payload, d_w_vnni, n_begin, n_cnt, k_dim, n_tiles_n_tot);
+            return;
+        }
+    }
+    if (!k.k_strip_f16_vnni_generic) throw std::runtime_error("missing xefitq_v4_strip_f16_vnni_generic");
+    const int ka = static_cast<int>(w.hdr.n16 >> 4);
+    const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
+    const int is_b18 = (w.hdr.state_bits == 18u) ? 1 : 0;
+    l0.launch(k.k_strip_f16_vnni_generic, sgx, sgy, 1u, 128u, 1u, 1u,
+              w.d_payload, d_w_vnni, n_begin, n_cnt, k_dim, n_tiles_n_tot, ka, frac_mask16, is_b18);
+}
+
+inline void xefitq_v4_launch_gemm_f16_vnni(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
+    const void* d_a_f16, const void* d_w_vnni, const void* d_svh_f16,
+    const void* d_res_bf16, void* d_y_bf16,
+    int m_rows, int n_cnt, int k_dim, int n_begin,
+    int ldc, int col_off, int n_out, float w_scale, int apply_h128, int has_res) {
+    if (!k.k_gemm_f16_vnni_32x32) throw std::runtime_error("missing xefitq_v4_gemm_f16_vnni_32x32_h128_epilogue");
+    const uint32_t gx = static_cast<uint32_t>((n_cnt + 127) / 128);
+    const uint32_t gy256 = static_cast<uint32_t>((m_rows + 255) / 256);
+    const bool use128 = (k.k_gemm_f16_vnni_128x128 != nullptr) &&
+                        (gx * gy256 < static_cast<uint32_t>(k.xe_cores + (k.xe_cores >> 1)));
+    l0.launch(use128 ? k.k_gemm_f16_vnni_128x128 : k.k_gemm_f16_vnni_32x32,
+              gx, use128 ? static_cast<uint32_t>((m_rows + 127) / 128) : gy256, 1u, use128 ? 256u : 512u, 1u, 1u,
+              d_a_f16, d_w_vnni, d_svh_f16, d_res_bf16, d_y_bf16,
+              m_rows, n_cnt, k_dim, n_begin, ldc, col_off, n_out, w_scale, apply_h128, has_res);
+}
+
+inline void xefitq_v4_launch_fp16_linear_prerot(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    const void* d_a_f16, void* d_strip_f16, size_t strip_cap_bytes,
+    const void* d_res_bf16, void* d_y_bf16,
+    int m_rows, int ldc, int col_off, bool allow_batch_xmx = true) {
+    if (m_rows <= 0) return;
+    const int n_tot = static_cast<int>(w.hdr.n_pad), n_out = static_cast<int>(w.hdr.n_out), k_dim = static_cast<int>(w.hdr.k_pad);
+    const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
+    if (allow_batch_xmx && m_rows <= 32 &&
+        xefitq_v4_launch_batch_xmx_f16(l0, k, w, d_a_f16, d_res_bf16, d_y_bf16,
+                                       m_rows, ldc, col_off, eff_g, d_strip_f16, strip_cap_bytes)) {
+        return;
+    }
+    const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
+    const int has_res = (d_res_bf16 != nullptr) ? 1 : 0;
+    if (k.has_prefill_f16_vnni() && (k_dim & 31) == 0) {
+        const int strip_n = xefitq_v4_l2_strip_n_f16(n_tot, k_dim, k.xe_cores, strip_cap_bytes);
+        for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
+            const int n_cnt = std::min(strip_n, n_tot - n_begin);
+            xefitq_v4_launch_strip_f16_vnni(l0, k, w, d_strip_f16, n_begin, n_cnt);
+            xefitq_v4_launch_gemm_f16_vnni(l0, k, d_a_f16, d_strip_f16, w.d_svh_f16, d_res_bf16, d_y_bf16,
+                                           m_rows, n_cnt, k_dim, n_begin, ldc, col_off, n_out, eff_g, apply_h128, has_res);
+        }
+        return;
+    }
+    if (!k.k_strip_f16 || !k.k_gemm_f16_32x32) {
+        throw std::runtime_error("missing xefitq_v4 exact FP16 prefill fallback kernels");
+    }
+    const int n_tiles_n_tot = n_tot >> 4, ka = static_cast<int>(w.hdr.n16 >> 4);
+    const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
+    const int is_b18 = (w.hdr.state_bits == 18u) ? 1 : 0;
+    const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, k.xe_cores, strip_cap_bytes / 2u);
+    for (int n_begin = 0; n_begin < n_tot; n_begin += strip_n) {
+        const int n_cnt = std::min(strip_n, n_tot - n_begin);
+        const uint32_t sgx = static_cast<uint32_t>((n_cnt + 127) / 128), sgy = static_cast<uint32_t>(k_dim >> 4);
+        l0.launch(k.k_strip_f16, sgx, sgy, 1u, 128u, 1u, 1u,
+                  w.d_payload, d_strip_f16, n_begin, n_cnt, k_dim, n_tiles_n_tot, ka, frac_mask16, is_b18);
+        const uint32_t ggy = static_cast<uint32_t>((m_rows + 255) / 256);
+        l0.launch(k.k_gemm_f16_32x32, sgx, ggy, 1u, 512u, 1u, 1u,
+                  d_a_f16, d_strip_f16, w.d_svh_f16, d_res_bf16, d_y_bf16,
+                  m_rows, n_cnt, k_dim, n_begin, ldc, col_off, n_out, eff_g, apply_h128, has_res);
+    }
+}
+
+inline void xefitq_v4_launch_prefill_fp16_exact(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
+    const void* d_x_bf16, const void* d_suh_bf16, void* d_a_f16, void* d_strip_f16,
+    size_t strip_cap_bytes, const void* d_res_bf16, void* d_y_bf16,
+    int m_rows, int ldc, int col_off, int use_suh, bool allow_batch_xmx = true) {
+    if (m_rows <= 0) return;
+    if (!k.k_rot_f16) {
+        throw std::runtime_error("missing xefitq_v4_prefill_rot_f16 kernel");
+    }
+    const int k_dim = static_cast<int>(w.hdr.k_pad);
+    const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
+    l0.launch(k.k_rot_f16, static_cast<uint32_t>(m_rows), 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_suh_bf16, d_a_f16, m_rows, k_dim, use_suh, h_in_mode);
+    xefitq_v4_launch_fp16_linear_prerot(
+        l0, k, w, d_a_f16, d_strip_f16, strip_cap_bytes, d_res_bf16, d_y_bf16,
+        m_rows, ldc, col_off, allow_batch_xmx);
+}
+
 inline void xefitq_v4_launch_gemm_s8s8(
     L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_a_i8, const void* d_sx_f32, const void* d_strip_i8,
     const void* d_svh_f16, const void* d_res_bf16, void* d_y_bf16, int m_rows, int n_cnt, int k_dim,
@@ -262,7 +602,7 @@ inline void xefitq_v4_launch_prefill_linear(
     void* d_kslice_i32 = nullptr, size_t kslice_i32_bytes = 0) {
     if (m_rows <= 0) return;
     const XeFitqV4Route route = select_xefitq_v4_route(m_rows, w.hdr, policy, is_gemma4_12b, env);
-    if (route == XeFitqV4Route::ExactFp16) {
+    if (xefitq_v4_route_is_fp16(route)) {
         if (!exact_fp16_fallback) {
             throw std::runtime_error("XeFITQ exact FP16 fallback requested (e.g. Gemma-4 12B / XE_XEFITQ_PREFILL_FP16) without fallback handler");
         }
@@ -398,164 +738,8 @@ inline void xefitq_v4_launch_prefill_linear_g128(
     }
 }
 
-struct XeFitqV4RowScratch {
-    void* d_h16 = nullptr;
-    void* d_a8 = nullptr;
-    void* d_sx = nullptr;
-    void* d_strip = nullptr;
-    size_t strip_bytes = 0;
-    int max_rows = 256;
-    int a8_max_rows = 0; // Optional independent INT8 activation row cap (0 => use max_rows)
-};
-
-// Dense-equivalent KRQ1 linear: M=1 specialized/Horner decode, M>1 verify/strip/FP16 fallback.
-// When m_rows <= a8_max_rows on L2StripS8S8, hoists actq once across all N-strips.
-// When m_rows > a8_max_rows, chooses strip-outer vs row-chunk-outer by memory-traffic cost.
-inline void xefitq_v4_launch_linear_rows_ext(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
-    const void* d_x_bf16, const void* d_suh, int use_suh,
-    void* d_out_bf16, int m_rows, int ldc, int col_off,
-    const XeFitqV4RowScratch& sc, Exl3PrefillDtype policy,
-    bool is_gemma4_12b, const XeFitqV4EnvFlags& env) {
-    if (m_rows <= 0) return;
-    if (!w.valid() || !sc.d_h16 || !sc.d_a8 || !sc.d_sx || !sc.d_strip) {
-        throw std::runtime_error("KroQ linear rows: missing weights or scratch");
-    }
-    k.require_loaded("xefitq_v4_launch_linear_rows_ext");
-    const int k_dim = static_cast<int>(w.hdr.k_pad);
-    const int n_tot = static_cast<int>(w.hdr.n_pad);
-    const int n_out = static_cast<int>(w.hdr.n_out);
-    const int eff_ldc = (ldc > 0) ? ldc : n_out;
-    const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
-    const int chunk_rows = xefitq_v4_row_chunk_cap(sc.max_rows);
-    const int a8_chunk_rows = xefitq_v4_row_chunk_cap(sc.a8_max_rows > 0 ? sc.a8_max_rows : sc.max_rows);
-    const XeFitqV4Route route = select_xefitq_v4_route(m_rows, w.hdr, policy, is_gemma4_12b, env);
-
-    if (route == XeFitqV4Route::DecodeM1) {
-        void* dst = (col_off > 0)
-            ? static_cast<void*>(static_cast<uint16_t*>(d_out_bf16) + col_off)
-            : d_out_bf16;
-        xefitq_v4_launch_decode_m1_fused(l0, k, w, d_x_bf16, d_suh, use_suh, dst, sc.d_strip, sc.strip_bytes);
-        return;
-    }
-    if (route == XeFitqV4Route::VerifyXmxM2_16 &&
-        k.has_verify_m2_16(w, eff_ldc, col_off)) {
-        xefitq_v4_launch_prefill_actq(l0, k, d_x_bf16, d_suh, sc.d_a8, sc.d_sx, m_rows, k_dim, use_h128, use_suh);
-        xefitq_v4_launch_verify_m2_16(l0, k, w, sc.d_a8, sc.d_sx, d_out_bf16, m_rows, eff_ldc, col_off);
-        return;
-    }
-    if (route == XeFitqV4Route::ExactFp16) {
-        if (m_rows <= chunk_rows) {
-            xefitq_v4_launch_prefill_fp16_exact(
-                l0, k, w, d_x_bf16, d_suh, sc.d_h16, sc.d_strip, sc.strip_bytes,
-                /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, eff_ldc, col_off, use_suh);
-            return;
-        }
-        if (!k.k_rot_f16 || !k.k_strip_f16 || !k.k_gemm_f16_32x32) {
-            throw std::runtime_error("missing xefitq_v4 exact FP16 prefill fallback kernels");
-        }
-        const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
-        const int n_tiles_n_tot = n_tot >> 4;
-        const int ka = static_cast<int>(w.hdr.n16 >> 4);
-        const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
-        const int is_b18 = (w.hdr.state_bits == 18u) ? 1 : 0;
-        const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
-        const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
-        const int strip_n = xefitq_v4_strip_n_for_sku(n_tot, k_dim, k.xe_cores, sc.strip_bytes / 2u);
-        xefitq_v4_for_each_strip_rows(
-            m_rows, chunk_rows, n_tot, strip_n,
-            [&](int n_begin, int n_cnt) {
-                const uint32_t sgx = static_cast<uint32_t>((n_cnt + 127) / 128);
-                const uint32_t sgy = static_cast<uint32_t>(k_dim >> 4);
-                l0.launch(k.k_strip_f16, sgx, sgy, 1u, 128u, 1u, 1u,
-                          w.d_payload, sc.d_strip, n_begin, n_cnt, k_dim, n_tiles_n_tot, ka, frac_mask16, is_b18);
-            },
-            [&](int n_begin, int n_cnt, int r0, int rows) {
-                const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
-                void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(eff_ldc) * 2u;
-                l0.launch(k.k_rot_f16, static_cast<uint32_t>(rows), 1u, 1u, 128u, 1u, 1u,
-                          xr, d_suh, sc.d_h16, rows, k_dim, use_suh, h_in_mode);
-                const uint32_t ggx = static_cast<uint32_t>((n_cnt + 127) / 128);
-                const uint32_t ggy = static_cast<uint32_t>((rows + 255) / 256);
-                l0.launch(k.k_gemm_f16_32x32, ggx, ggy, 1u, 512u, 1u, 1u,
-                          sc.d_h16, sc.d_strip, w.d_svh_f16, nullptr, yr,
-                          rows, n_cnt, k_dim, n_begin, eff_ldc, col_off, n_out, eff_g, apply_h128, 0);
-            });
-        return;
-    }
-
-    static const bool no_bigm_hoist_env = env_bool("XE_XF_NO_BIGM_HOIST");
-    const bool no_bigm_hoist = (m_rows > chunk_rows) && no_bigm_hoist_env;
-    const int eff_i8_cap = no_bigm_hoist ? chunk_rows : a8_chunk_rows;
-
-    if (m_rows <= eff_i8_cap) {
-        xefitq_v4_launch_prefill_actq(l0, k, d_x_bf16, d_suh, sc.d_a8, sc.d_sx, m_rows, k_dim, use_h128, use_suh);
-        xefitq_v4_launch_prefill_linear(
-            l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
-            /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, eff_ldc, col_off, policy,
-            is_gemma4_12b, env,
-            [&]() {
-                for (int r0 = 0; r0 < m_rows; r0 += chunk_rows) {
-                    const int rows = std::min(chunk_rows, m_rows - r0);
-                    const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
-                    void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(eff_ldc) * 2u;
-                    xefitq_v4_launch_prefill_fp16_exact(
-                        l0, k, w, xr, d_suh, sc.d_h16, sc.d_strip, sc.strip_bytes,
-                        /*d_res_bf16=*/nullptr, yr, rows, eff_ldc, col_off, use_suh);
-                }
-            });
-        return;
-    }
-
-    // m_rows > eff_i8_cap on L2StripS8S8: pick row-chunk-outer when repeated actq outweighs repeated strip unpack.
-    if (!k.k_gemm_s8s8_32x32) throw std::runtime_error("missing xefitq_v4_gemm_s8s8_32x32_h128_epilogue");
-    const float eff_g = w.scales_folded_into_svh ? 1.0f : w.g_scale;
-    const float w_scale = kXeFitqV4Scale3600 * eff_g;
-    const int apply_h128 = w.hdr.use_h128_out() ? 1 : 0;
-    const int strip_n = xefitq_v4_l2_strip_n_s8(n_tot, k_dim, k.xe_cores, sc.strip_bytes);
-    const int n_strips = (strip_n > 0) ? ((n_tot + strip_n - 1) / strip_n) : 1;
-    const int n_rchunks = (m_rows + eff_i8_cap - 1) / eff_i8_cap;
-    const bool row_outer = !no_bigm_hoist && n_strips > 1 &&
-        (static_cast<size_t>(n_strips - 1) * static_cast<size_t>(m_rows) * 2ULL >
-         static_cast<size_t>(n_rchunks - 1) * static_cast<size_t>(n_tot));
-    if (row_outer) {
-        for (int r0 = 0; r0 < m_rows; r0 += eff_i8_cap) {
-            const int rows = std::min(eff_i8_cap, m_rows - r0);
-            const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
-            void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(eff_ldc) * 2u;
-            xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
-            xefitq_v4_launch_prefill_linear(
-                l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
-                /*d_res_bf16=*/nullptr, yr, rows, eff_ldc, col_off, policy,
-                is_gemma4_12b, env);
-        }
-        return;
-    }
-    xefitq_v4_for_each_strip_rows(
-        m_rows, eff_i8_cap, n_tot, strip_n,
-        [&](int n_begin, int n_cnt) {
-            xefitq_v4_launch_strip_s8(l0, k, w, sc.d_strip, nullptr, n_begin, n_cnt, 0);
-        },
-        [&](int n_begin, int n_cnt, int r0, int rows) {
-            const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
-            void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(eff_ldc) * 2u;
-            xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
-            xefitq_v4_launch_gemm_s8s8(l0, k, sc.d_a8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
-                                       rows, n_cnt, k_dim, n_begin, eff_ldc, col_off, n_out, w_scale, apply_h128, 0);
-        });
-}
-
-inline void xefitq_v4_launch_linear_rows(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const XeFitqV4Linear& w,
-    const void* d_x_bf16, void* d_out_bf16, int m_rows, const XeFitqV4RowScratch& sc,
-    Exl3PrefillDtype policy, const XeFitqV4EnvFlags& env) {
-    int use_suh = 0;
-    const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
-    xefitq_v4_launch_linear_rows_ext(l0, k, w, d_x_bf16, d_suh, use_suh, d_out_bf16,
-                                     m_rows, /*ldc=*/0, /*col_off=*/0, sc, policy,
-                                     /*is_gemma4_12b=*/false, env);
-}
-
 #endif // XE_SAFETENSORS_CPU_ONLY
 
 } // namespace xe2
+
+#include "xefitq_v4_row_dispatch.hpp"

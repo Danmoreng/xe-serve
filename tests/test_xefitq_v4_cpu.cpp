@@ -10,6 +10,7 @@
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_lora.hpp"
 #include "xefitq_v4_moe_slab.hpp"
+#include "xefitq_v4_zipf_dispatch.hpp"
 #include "xefitq_v4_zipf_lmhead.hpp"
 
 #include <cmath>
@@ -292,7 +293,7 @@ void test_all_37_eighth_rungs_and_headers() {
         check_ring(16);
         if (n16 >= kXeFitqV4B18MinN16) check_ring(18);
 
-        // XEV4 v4.1 header roundtrip including 0xFF sentinel for n16 in [88, 96].
+        // XEV4 v4.1 header roundtrip including 0xFF sentinel for n16 in [12, 23] and [88, 96].
         XeFitqV4Header h{};
         h.wire_ver_raw = kXeFitqV4WireVer41;
         h.wire_ver_u32 = kXeFitqV4WireVer41;
@@ -302,21 +303,24 @@ void test_all_37_eighth_rungs_and_headers() {
         h.flags = kXeFitqV4FlagZeroSlm3600;
         const auto words = make_xefitq_v4_header_words(h);
         const uint32_t enc = (words[9] >> 16) & 0xFFu;
-        if (n16 <= kXeFitqV4InlineMaxN16) check(enc == n16 - kXeFitqV4MinN16, "hdr[9] inline n16-24 encoding");
-        else check(enc == kXeFitqV4SentinelN16, "hdr[9] 0xFF sentinel for n16 in [88,96]");
+        if (n16 >= kXeFitqV4InlineMinN16 && n16 <= kXeFitqV4InlineMaxN16) {
+            check(enc == n16 - kXeFitqV4InlineMinN16, "hdr[9] inline n16-24 encoding");
+        } else {
+            check(enc == kXeFitqV4SentinelN16, "hdr[9] 0xFF sentinel for n16 in [12,23] or [88,96]");
+        }
         XeFitqV4Header parsed{};
         std::string err;
         check(parse_xefitq_v4_header(words, parsed, &err), "v4.1 header roundtrip parse");
         check(parsed.n16 == n16 && parsed.p_extra == (n16 & 15u), "v4.1 parsed n16/p_extra exact");
     }
-    check(eighth_count == 37u, "exactly 37 1/8-bpw rungs in [1.500, 6.000]");
+    check(eighth_count == 43u, "exactly 43 1/8-bpw rungs in [0.750, 6.000]");
 
     // XFTQ 1-byte bijection across all 256 byte values.
     for (uint32_t b = 0; b < 256u; ++b) {
         XeFitqV4Codebook cb{};
         uint32_t n16 = 0;
         const bool ok = xefitq_v4_decode_xftq_byte(static_cast<uint8_t>(b), cb, n16);
-        const bool expect_ok = !((b & 3u) == 3u && (kXeFitqV4MinN16 + (b >> 2)) > kXeFitqV4PairMaxN16);
+        const bool expect_ok = !((b & 3u) == 3u && (kXeFitqV4InlineMinN16 + (b >> 2)) > kXeFitqV4PairMaxN16);
         check(ok == expect_ok, "XFTQ byte decode codebook_id=3 <= 2.25 bpw gate");
         if (ok) {
             uint8_t re = 0;
@@ -687,10 +691,11 @@ void test_fail_closed_safetensors_detector() {
 
 void test_tp_slicing_and_routing() {
     XeFitqV4Header h{};
+    h.magic = kKroqMagicKrq1;
     h.wire_ver_raw = 41u; h.wire_ver_u32 = 41u;
     h.n_out = 256u; h.k_in = 512u; h.n_pad = 256u; h.k_pad = 512u;
     h.state_bits = 16u; h.n16 = 64u; h.words_per_tile = 64u; h.n_tiles = 512u;
-    h.flags = kXeFitqV4FlagUseH128Out;
+    h.flags = kXeFitqV4FlagUseH128Out | kXeFitqV4FlagZeroSlm3600V1;
 
     XeFitqV4SlicePlan row_r0{}, row_r1{}, col_r0{}, col_r1{};
     check(plan_xefitq_v4_shard_slice(h, {XeFitqV4ShardAxis::RowN, 0, 2}, row_r0), "plan RowN rank 0");
@@ -730,7 +735,7 @@ void test_tp_slicing_and_routing() {
             hf.p_extra = n16_t & 15u;
             hf.mask16 = xefitq_v4_bresenham_mask16(hf.p_extra);
             hf.words_per_tile = n16_t;
-            hf.flags = kXeFitqV4FlagUseH128Out;
+            hf.flags = kXeFitqV4FlagUseH128Out | kXeFitqV4FlagZeroSlm3600V1;
             check(select_xefitq_v4_route(m_test, hf, Exl3PrefillDtype::Auto, false, env) ==
                   XeFitqV4Route::DirectRegBatchXmx,
                   "M=2..32 with H128Out routes default to fast DirectRegBatchXmx");
@@ -739,18 +744,79 @@ void test_tp_slicing_and_routing() {
                   "XE_KROQ_NO_FUSE=1 routes all H128Out M=2..32 to DirectRegBatchXmx");
         }
     }
+    // KroQ v3 analytical FP16 cubic02 tensors (FLAG_ZEROSLM_3600=0) MUST route M in [2..32] to
+    // DirectRegBatchXmxF16 and M > 32 to ExactFp16 (never s8 0x3600 LUT!).
+    XeFitqV4Header h_f16_cubic = h;
+    h_f16_cubic.flags = kXeFitqV4FlagUseH128Out;
+    check(select_xefitq_v4_route(1, h_f16_cubic, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DecodeM1,
+          "KRQ1 zeroslm_3600=0 M=1 -> DecodeM1");
+    for (int m_f16 : {2, 4, 8, 16, 24, 32}) {
+        for (uint32_t n16_f : {64u, 80u, 88u, 96u, 51u, 12u}) {
+            XeFitqV4Header hfc = h_f16_cubic;
+            hfc.n16 = n16_f;
+            hfc.ka = n16_f >> 4;
+            hfc.p_extra = n16_f & 15u;
+            hfc.mask16 = xefitq_v4_bresenham_mask16(hfc.p_extra);
+            hfc.words_per_tile = n16_f;
+            const auto r = select_xefitq_v4_route(m_f16, hfc, Exl3PrefillDtype::Auto, false, env);
+            check(r == XeFitqV4Route::DirectRegBatchXmxF16 && xefitq_v4_route_is_fp16(r),
+                  "KRQ1 zeroslm_3600=0 M=2..32 B=16 -> DirectRegBatchXmxF16");
+        }
+    }
+    for (int m_f16 : {33, 128, 512, 2048}) {
+        const auto r = select_xefitq_v4_route(m_f16, h_f16_cubic, Exl3PrefillDtype::Auto, false, env);
+        check(r == XeFitqV4Route::ExactFp16 && xefitq_v4_route_is_fp16(r),
+              "KRQ1 zeroslm_3600=0 M>32 -> ExactFp16 (never s8 0x3600 LUT)");
+    }
+    XeFitqV4Header h_f16_b18 = h_f16_cubic;
+    h_f16_b18.state_bits = 18u;
+    check(select_xefitq_v4_route(8, h_f16_b18, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::ExactFp16,
+          "KRQ1 zeroslm_3600=0 B=18 M=8 -> ExactFp16 (fail-closed)");
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, true, env) == XeFitqV4Route::DirectRegBatchXmxF16,
+          "Gemma-4 12B Auto M=8 -> DirectRegBatchXmxF16");
+    {
+        XeFitqV4EnvFlags env_nob_f16{}; env_nob_f16.no_batch_xmx = true;
+        check(select_xefitq_v4_route(8, h_f16_cubic, Exl3PrefillDtype::Auto, false, env_nob_f16) == XeFitqV4Route::ExactFp16,
+              "XE_XEFITQ_NO_BATCH_XMX=1 bypasses DirectRegBatchXmxF16 -> ExactFp16");
+    }
+    check(!xefitq_v4_route_is_fp16(XeFitqV4Route::DirectRegBatchXmx) &&
+          !xefitq_v4_route_is_fp16(XeFitqV4Route::L2StripS8S8) &&
+          xefitq_v4_route_is_fp16(XeFitqV4Route::ExactFp16) &&
+          xefitq_v4_route_is_fp16(XeFitqV4Route::DirectRegBatchXmxF16),
+          "xefitq_v4_route_is_fp16 predicate");
+    check(xefitq_v4_l2_strip_n_f16(8192, 2048, 32, 16u << 20) == 4096,
+          "B70 FP16 L2 strip width for N=8192 K=2048 at 16 MiB == 4096 (2 balanced strips)");
+    check(xefitq_v4_l2_strip_n_f16(4096, 2048, 32, 16u << 20) == 4096,
+          "B70 FP16 L2 strip width for N=4096 K=2048 at 16 MiB == 4096 (1 strip)");
+    check(xefitq_v4_l2_strip_n_f16(8192, 2048, 20, 8u << 20) == 2048,
+          "B580 FP16 L2 strip width for N=8192 K=2048 at 8 MiB == 2048 (4 balanced strips)");
+    for (uint32_t n16_hi : {82u, 88u, 96u}) {
+        XeFitqV4Header h_hi = h;
+        h_hi.n16 = n16_hi;
+        h_hi.ka = n16_hi >> 4;
+        h_hi.p_extra = n16_hi & 15u;
+        h_hi.mask16 = xefitq_v4_bresenham_mask16(h_hi.p_extra);
+        h_hi.words_per_tile = n16_hi;
+        check(select_xefitq_v4_route(8, h_hi, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
+              "even n16 in [82..96] -> DirectRegBatchXmx");
+    }
+    XeFitqV4Header h_odd_hi = h;
+    h_odd_hi.n16 = 81u;
+    h_odd_hi.words_per_tile = 81u;
+    check(select_xefitq_v4_route(8, h_odd_hi, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
+          "odd n16=81 (>80) falls back to L2StripS8S8");
     XeFitqV4Header h_high = h;
-    h_high.n16 = 82u;
-    h_high.words_per_tile = 82u;
+    h_high.n16 = 98u;
+    h_high.words_per_tile = 98u;
     check(select_xefitq_v4_route(8, h_high, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
-          "n16=82 (>80) falls back to L2StripS8S8");
+          "even n16=98 (>96) falls back to L2StripS8S8");
     XeFitqV4Header h_b18 = h;
     h_b18.state_bits = 18u;
     check(select_xefitq_v4_route(8, h_b18, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
           "state_bits=18 falls back to L2StripS8S8");
 
     XeFitqV4Header h_no_h128 = h;
-    h_no_h128.flags = 0u;
+    h_no_h128.flags = kXeFitqV4FlagZeroSlm3600V1;
     check(select_xefitq_v4_route(8, h_no_h128, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::VerifyXmxM2_16,
           "M=8 without H128Out -> VerifyXmxM2_16");
     check(select_xefitq_v4_route(24, h_no_h128, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
@@ -1414,13 +1480,27 @@ void test_glm5_slab_kroq_promotion_and_view_binding() {
               view.d_suh_bit1 == nullptr && view.suh_bit1_bytes == 0u &&
               view.h_out == XeFitqV4HMode::Identity,
               "GLM-5 slab FP16 suh view binds d_suh_f16, nulls d_suh_bit1, sets h_out=Identity");
+        // Phase B3 P0-2: default preserve_fp16_suh=true preserves exact FP16 suh bits (no BF16 truncation).
+        const auto* got_f16 = reinterpret_cast<const uint16_t*>(view.d_suh_bf16);
+        bool fp16_exact_ok = true;
+        for (uint32_t k = 0; k < K; ++k) {
+            if (got_f16[k] != suh_f16[k]) { fp16_exact_ok = false; break; }
+        }
+        check(fp16_exact_ok, "GLM-5 slab default preserve_fp16_suh=true preserves exact FP16 suh bits");
+        // Explicit preserve_fp16_suh=false still performs exact FP16->BF16 RNE conversion.
+        std::vector<uint16_t> legacy_bf16(K, 0u), legacy_svh(N, 0u);
+        std::memcpy(legacy_svh.data(), slot_buf.data() + off_svh, N * sizeof(uint16_t));
+        auto prep_legacy = prepare_xefitq_v4_slab_proj_meta(
+            st, "layers.3.mlp.experts.8.down_proj", N, K, 65536u, 4096u, XeFitqV4HMode::H16);
+        finalize_xefitq_v4_slab_proj_host(
+            prep_legacy.meta, prep_legacy.s_row, slot_buf.data() + off_aux,
+            legacy_bf16.data(), legacy_svh.data(), /*preserve_fp16_suh=*/false);
         const auto expect_bf16 = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
-        const auto* got_bf16 = reinterpret_cast<const uint16_t*>(view.d_suh_bf16);
         bool fp16_suh_ok = true;
         for (uint32_t k = 0; k < K; ++k) {
-            if (got_bf16[k] != expect_bf16[k]) { fp16_suh_ok = false; break; }
+            if (legacy_bf16[k] != expect_bf16[k]) { fp16_suh_ok = false; break; }
         }
-        check(fp16_suh_ok, "GLM-5 slab d_suh_bf16 matches exact FP16->BF16 RNE conversion");
+        check(fp16_suh_ok, "GLM-5 slab explicit preserve_fp16_suh=false matches exact FP16->BF16 RNE conversion");
 
         // Fail-closed: payload & suh slot-capacity overflow must throw.
         bool threw_w = false, threw_aux = false;
@@ -2485,6 +2565,870 @@ void test_wave3b_5to6bpw_and_zipf_adjoint() {
     }
 }
 
+void test_phase_b1_sub1bpw_and_variable_4bucket_slab() {
+    // 1. Sub-1.0 bpw (n16 in [12..23]) header round-trip via 0xFF sentinel + fail-closed out-of-range bounds.
+    for (uint32_t ver : {kKroqWireVer1, kXeFitqV4WireVer41}) {
+        for (uint32_t n16 = 12u; n16 <= 23u; ++n16) {
+            XeFitqV4Header h{};
+            h.magic = kKroqMagicKrq1;
+            h.wire_ver_raw = ver;
+            h.wire_ver_u32 = ver;
+            h.n_out = 128; h.k_in = 256; h.n_pad = 128; h.k_pad = 256;
+            h.state_bits = 16; h.n16 = n16;
+            h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+            h.flags = kXeFitqV4FlagZeroSlm3600V1 | kXeFitqV4FlagSuhIsFp16;
+            const auto words = make_kroq_v1_header_words(h);
+            check(((words[9] >> 16) & 0xFFu) == kXeFitqV4SentinelN16,
+                  "Phase B1 sub-1.5bpw uses 0xFF sentinel in hdr[9]");
+            XeFitqV4Header parsed{};
+            std::string err;
+            check(parse_xefitq_v4_header(words, parsed, &err), "Phase B1 sub-1.5bpw KRQ1 parse");
+            check(parsed.n16 == n16 && parsed.ka == (n16 >> 4) && parsed.p_extra == (n16 & 15u),
+                  "Phase B1 sub-1.5bpw parsed ka/p_extra/n16 exact");
+            if (n16 < 16u) {
+                check(parsed.ka == 0u, "Phase B1 sub-1.0bpw has ka == 0");
+            }
+        }
+    }
+    // Fail-closed: n16=10 (<12) and n16=98 (>96) must be rejected.
+    for (uint32_t bad_n16 : {10u, 11u, 97u, 98u}) {
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1;
+        h.wire_ver_raw = kKroqWireVer1;
+        h.wire_ver_u32 = kKroqWireVer1;
+        h.n_out = 128; h.k_in = 256; h.n_pad = 128; h.k_pad = 256;
+        h.state_bits = 16; h.n16 = bad_n16;
+        h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        auto words = make_kroq_v1_header_words(h);
+        XeFitqV4Header parsed{};
+        std::string err;
+        check(!parse_xefitq_v4_header(words, parsed, &err), "Fail-closed rejects n16 outside [12, 96]");
+    }
+
+    // 2. Variable 4-bucket Router-Zipf MoE slab (zero-ABI-change kernel_expert_stride_bytes == 0ULL + absolute dev_meta offsets).
+    // Simulate 8 experts across 4 buckets: n16 = 12 (0.75bpw), 32 (2.0bpw), 48 (3.0bpw), 64 (4.0bpw).
+    // Dimensions: H=2048, I=512 -> 4096 tiles per proj (gate/up/down), each tile = 2 * n16 bytes.
+    constexpr uint32_t kTiles = (512u / 16u) * (2048u / 16u); // 4096
+    const std::array<uint32_t, 8> exp_n16 = {64u, 48u, 32u, 12u, 64u, 12u, 32u, 48u};
+    std::vector<uint64_t> raw_sizes(8, 0ULL);
+    for (size_t e = 0; e < 8; ++e) {
+        const uint64_t proj_bytes = static_cast<uint64_t>(kTiles) * static_cast<uint64_t>(exp_n16[e]) * 2ULL;
+        raw_sizes[e] = 3ULL * proj_bytes;
+    }
+    const XeFitqMoeSlabLayout var_lay = build_variable_odirect_slab(raw_sizes);
+    check(var_lay.variable_bucket_slab, "variable 4-bucket slab sets variable_bucket_slab=true");
+    check(var_lay.kernel_expert_stride_bytes() == 0ULL, "variable 4-bucket slab passes stride=0 to kernels");
+    check(var_lay.num_experts == 8u, "variable 4-bucket slab num_experts=8");
+    const uint64_t max_proj = static_cast<uint64_t>(kTiles) * 64ULL * 2ULL;
+    const XeFitqMoeExpertShape uni_shape{2048u, 512u, 64u, true, true, 3u};
+    const XeFitqMoeSlabLayout uni_lay = validate_odirect_slab(uni_shape, 8u, 0ULL, moe_align_up(3ULL * max_proj));
+    check(!uni_lay.variable_bucket_slab, "uniform slab keeps variable_bucket_slab=false");
+    check(uni_lay.kernel_expert_stride_bytes() == uni_lay.expert_stride_bytes,
+          "uniform slab passes uniform expert_stride_bytes to kernels");
+    check(var_lay.total_slab_bytes() < uni_lay.total_slab_bytes(),
+          "4-bucket variable slab strictly saves VRAM vs uniform max-bucket slab");
+
+    std::vector<uint8_t> fake_slab(static_cast<size_t>(var_lay.total_slab_bytes()), 0u);
+    uint64_t expect_off = 0ULL;
+    for (uint32_t e = 0; e < 8u; ++e) {
+        const uint64_t off = var_lay.expert_slab_offset(e);
+        const uint64_t stride = var_lay.expert_slot_stride(e);
+        check(off == expect_off && (off % 4096ULL) == 0ULL, "4-bucket expert_slab_offset is 4KiB aligned & monotonic");
+        check((stride % 4096ULL) == 0ULL && stride >= raw_sizes[e], "4-bucket expert_slot_stride covers raw payload");
+        const uint8_t* ptr = xefitq_moe_expert_slot_ptr(std::span<const uint8_t>(fake_slab), var_lay, e);
+        check(ptr == fake_slab.data() + off, "xefitq_moe_expert_slot_ptr resolves variable offset");
+        const uint64_t proj_b = static_cast<uint64_t>(kTiles) * static_cast<uint64_t>(exp_n16[e]) * 2ULL;
+        XeFitqV4Header eh{};
+        eh.n16 = exp_n16[e];
+        eh.ka = exp_n16[e] >> 4;
+        eh.p_extra = exp_n16[e] & 15u;
+        eh.mask16 = xefitq_v4_bresenham_mask16(eh.p_extra);
+        eh.state_bits = 16u;
+        const auto dm = make_xefitq_v4_moe_dev_meta(
+            off, off + proj_b, off + 2ULL * proj_b, eh, eh, eh,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            true);
+        check(dm.gate_off == static_cast<uint32_t>(off) &&
+              dm.up_off == static_cast<uint32_t>(off + proj_b) &&
+              dm.down_off == static_cast<uint32_t>(off + 2ULL * proj_b),
+              "4-bucket dev_meta stores exact absolute offsets for zero-ABI stride=0 kernels");
+        check(dm.gate_n16 == exp_n16[e], "4-bucket dev_meta preserves per-expert n16");
+        expect_off += stride;
+    }
+    check(expect_off == var_lay.total_slab_bytes(), "4-bucket strides sum exactly to total_slab_bytes");
+}
+
+void test_wave4c2_zipf_lmhead_turbo_m1_and_m16() {
+    // 1. Dispatch selector contract: all even n16 in [16..96], fallbacks on odd/out-of-range/unaligned/mid-rise/row_offset.
+    constexpr uint32_t kFlagBit1Suh     = 1u << 1;
+    constexpr uint32_t kFlagHasRowOff   = 1u << 3;
+    constexpr uint32_t kFlagRealTrellis = 1u << 5;
+    const uint32_t fast_flags = kFlagRealTrellis | kFlagBit1Suh;
+
+    for (uint32_t n16 = 16u; n16 <= 96u; n16 += 2u) {
+        const auto m1 = select_xefitq_v4_zipf_lmhead_kernel(n16, 0ULL, fast_flags, false);
+        const auto m16 = select_xefitq_v4_zipf_lmhead_kernel(n16, 2ULL, fast_flags, true);
+        XeFitqZipfLmhKernelKind exp_m1 = XeFitqZipfLmhKernelKind::GenEvenM1;
+        XeFitqZipfLmhKernelKind exp_m16 = XeFitqZipfLmhKernelKind::GenEvenM16;
+        if (n16 == 56u) { exp_m1 = XeFitqZipfLmhKernelKind::K3p5M1; exp_m16 = XeFitqZipfLmhKernelKind::K3p5M16; }
+        else if (n16 == 64u) { exp_m1 = XeFitqZipfLmhKernelKind::K4M1; exp_m16 = XeFitqZipfLmhKernelKind::K4M16; }
+        else if (n16 == 72u) { exp_m1 = XeFitqZipfLmhKernelKind::K4p5M1; exp_m16 = XeFitqZipfLmhKernelKind::K4p5M16; }
+        else if (n16 == 80u) { exp_m1 = XeFitqZipfLmhKernelKind::K5M1; exp_m16 = XeFitqZipfLmhKernelKind::K5M16; }
+        else if (n16 == 96u) { exp_m1 = XeFitqZipfLmhKernelKind::K6M1; exp_m16 = XeFitqZipfLmhKernelKind::K6M16; }
+        check(m1 == exp_m1, "Zipf lm_head M=1 dispatch route exact for even n16 in [16..96]");
+        check(m16 == exp_m16, "Zipf lm_head M=16 dispatch route exact for even n16 in [16..96]");
+    }
+    for (bool batched : {false, true}) {
+        check(select_xefitq_v4_zipf_lmhead_kernel(33u, 0ULL, fast_flags, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on odd n16");
+        check(select_xefitq_v4_zipf_lmhead_kernel(14u, 0ULL, fast_flags, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on n16 < 16");
+        check(select_xefitq_v4_zipf_lmhead_kernel(98u, 0ULL, fast_flags, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on n16 > 96");
+        check(select_xefitq_v4_zipf_lmhead_kernel(64u, 1ULL, fast_flags, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on odd uint16 tier_payload_off");
+        check(select_xefitq_v4_zipf_lmhead_kernel(64u, 0ULL, 0u, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on mid-rise (non-trellis)");
+        check(select_xefitq_v4_zipf_lmhead_kernel(64u, 0ULL, fast_flags | kFlagHasRowOff, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 when has_row_offset is set");
+    }
+
+    // Helpers mirroring OpenCL xefitq_v4_decode.cl bit ops, BF16 RNE, and cubic02 dequant.
+    auto rotl32 = [](uint32_t v, uint32_t s) noexcept -> uint32_t {
+        return (v << s) | (v >> (32u - s));
+    };
+    auto ext_64_to_16 = [](uint32_t hi, uint32_t lo, uint32_t shift) noexcept -> uint16_t {
+        const uint64_t u = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+        return static_cast<uint16_t>((u >> shift) & 0xFFFFu);
+    };
+    auto f32_to_bf16_rne = [](float x) noexcept -> uint16_t {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &x, sizeof(bits));
+        const uint32_t lsb = (bits >> 16) & 1u;
+        bits += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(bits >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) noexcept -> float {
+        const uint32_t bits = static_cast<uint32_t>(b) << 16;
+        float x = 0.0f;
+        std::memcpy(&x, &bits, sizeof(x));
+        return x;
+    };
+    auto cubic02_f32 = [](uint16_t st) noexcept -> float {
+        return xefitq_v4_fp16_to_f32(xefitq_v4_eval_cubic02_f16bits(st, 16));
+    };
+
+    // Exact model of OpenCL kernel state extraction for a 256-element tile (16 lanes x 16 states).
+    auto extract_tile_gen_even = [&](const uint32_t* tw, uint32_t n16, uint16_t out_s[256]) {
+        const uint32_t n32 = n16 >> 1;
+        const uint32_t ka = n16 >> 4;
+        const uint32_t mask16 = cpu_bresenham_mask16(n16 & 15u);
+        const bool need4 = (n16 > 48u);
+        const bool need5 = (n16 > 80u);
+        for (uint32_t lane = 0u; lane < 16u; ++lane) {
+            const uint32_t sb = (lane == 0u) ? ((n16 << 4) - 16u) : (lane * n16 - 16u);
+            const uint32_t u0_i = sb >> 5;
+            const uint32_t u1_i = (u0_i + 1u == n32) ? 0u : (u0_i + 1u);
+            const uint32_t u2_i = (u1_i + 1u == n32) ? 0u : (u1_i + 1u);
+            const uint32_t u3_i = (u2_i + 1u == n32) ? 0u : (u2_i + 1u);
+            const uint32_t u4_i = (u3_i + 1u == n32) ? 0u : (u3_i + 1u);
+            const uint32_t boff = sb & 31u;
+            const uint32_t rsh = (32u - boff) & 31u;
+            const uint32_t nz = boff != 0u ? 0xFFFFFFFFu : 0u;
+            const uint32_t a0 = rotl32(tw[u0_i], 16u);
+            const uint32_t a1 = rotl32(tw[u1_i], 16u);
+            const uint32_t a2 = rotl32(tw[u2_i], 16u);
+            const uint32_t a3 = need4 ? rotl32(tw[u3_i], 16u) : 0u;
+            const uint32_t a4 = need5 ? rotl32(tw[u4_i], 16u) : 0u;
+            uint32_t w0 = (a0 << boff) | ((a1 >> rsh) & nz);
+            uint32_t w1 = (a1 << boff) | ((a2 >> rsh) & nz);
+            uint32_t w2 = need4 ? ((a2 << boff) | ((a3 >> rsh) & nz)) : (a2 << boff);
+            uint32_t w3 = need5 ? ((a3 << boff) | ((a4 >> rsh) & nz)) : 0u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const uint32_t st = ka + ((mask16 >> j) & 1u);
+                const uint32_t rs = 32u - st;
+                w0 = (w0 << st) | (w1 >> rs);
+                w1 = (w1 << st) | (w2 >> rs);
+                w2 = (w2 << st) | (w3 >> rs);
+                w3 = (w3 << st);
+                out_s[lane * 16u + j] = static_cast<uint16_t>(w0 >> 16);
+            }
+        }
+    };
+
+    auto extract_tile_specialized = [&](const uint32_t* tw, uint32_t n16, uint16_t out_s[256]) {
+        if (n16 == 64u) {
+            uint32_t w0_arr[16], w1_arr[16];
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                w0_arr[lane] = rotl32(tw[lane * 2u + 0u], 16u);
+                w1_arr[lane] = rotl32(tw[lane * 2u + 1u], 16u);
+            }
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                const uint32_t w0 = w0_arr[lane], w1 = w1_arr[lane];
+                const uint32_t p0 = w1_arr[(lane + 15u) & 15u];
+                const uint32_t sh[8] = {28u, 24u, 20u, 16u, 12u, 8u, 4u, 0u};
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    out_s[lane * 16u + j] = ext_64_to_16(p0, w0, sh[j]);
+                    out_s[lane * 16u + 8u + j] = ext_64_to_16(w0, w1, sh[j]);
+                }
+            }
+            return;
+        }
+        if (n16 == 96u) {
+            uint32_t w0_arr[16], w1_arr[16], w2_arr[16];
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                w0_arr[lane] = rotl32(tw[lane * 3u + 0u], 16u);
+                w1_arr[lane] = rotl32(tw[lane * 3u + 1u], 16u);
+                w2_arr[lane] = rotl32(tw[lane * 3u + 2u], 16u);
+            }
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                const uint32_t w0 = w0_arr[lane], w1 = w1_arr[lane], w2 = w2_arr[lane];
+                const uint32_t p0 = w2_arr[(lane + 15u) & 15u];
+                uint16_t* o = out_s + lane * 16u;
+                o[0]  = static_cast<uint16_t>((p0 <<  6) | (w0 >> 26));
+                o[1]  = static_cast<uint16_t>((p0 << 12) | (w0 >> 20));
+                o[2]  = static_cast<uint16_t>(w0 >> 14);
+                o[3]  = static_cast<uint16_t>(w0 >>  8);
+                o[4]  = static_cast<uint16_t>(w0 >>  2);
+                o[5]  = static_cast<uint16_t>((w0 <<  4) | (w1 >> 28));
+                o[6]  = static_cast<uint16_t>((w0 << 10) | (w1 >> 22));
+                o[7]  = static_cast<uint16_t>(w1 >> 16);
+                o[8]  = static_cast<uint16_t>(w1 >> 10);
+                o[9]  = static_cast<uint16_t>(w1 >>  4);
+                o[10] = static_cast<uint16_t>((w1 <<  2) | (w2 >> 30));
+                o[11] = static_cast<uint16_t>((w1 <<  8) | (w2 >> 24));
+                o[12] = static_cast<uint16_t>((w1 << 14) | (w2 >> 18));
+                o[13] = static_cast<uint16_t>(w2 >> 12);
+                o[14] = static_cast<uint16_t>(w2 >>  6);
+                o[15] = static_cast<uint16_t>(w2 >>  0);
+            }
+            return;
+        }
+        if (n16 == 56u || n16 == 72u || n16 == 80u) {
+            const uint32_t n32 = n16 >> 1;
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                const uint32_t sb = (lane == 0u) ? (n16 * 16u - 16u) : (lane * n16 - 16u);
+                const uint32_t u0_i = sb >> 5;
+                const uint32_t u1_i = (u0_i + 1u) % n32;
+                const uint32_t u2_i = (u0_i + 2u) % n32;
+                const uint32_t u3_i = (u0_i + 3u) % n32;
+                const uint32_t boff = sb & 31u;
+                const uint32_t rsh = (32u - boff) & 31u;
+                const uint32_t nz = boff != 0u ? 0xFFFFFFFFu : 0u;
+                const uint32_t a0 = rotl32(tw[u0_i], 16u), a1 = rotl32(tw[u1_i], 16u);
+                const uint32_t a2 = rotl32(tw[u2_i], 16u), a3 = rotl32(tw[u3_i], 16u);
+                const uint32_t hi  = (a0 << boff) | ((a1 >> rsh) & nz);
+                const uint32_t mid = (a1 << boff) | ((a2 >> rsh) & nz);
+                const uint32_t lo  = (a2 << boff) | ((a3 >> rsh) & nz);
+                uint16_t* o = out_s + lane * 16u;
+                if (n16 == 56u) {
+                    const uint32_t s_hm[13] = {45u, 41u, 38u, 34u, 31u, 27u, 24u, 20u, 17u, 13u, 10u, 6u, 3u};
+                    for (uint32_t j = 0u; j < 13u; ++j) o[j] = ext_64_to_16(hi, mid, s_hm[j]);
+                    o[13] = ext_64_to_16(mid, lo, 31u);
+                    o[14] = ext_64_to_16(mid, lo, 28u);
+                    o[15] = ext_64_to_16(mid, lo, 24u);
+                } else if (n16 == 72u) {
+                    const uint32_t s_hm[10] = {44u, 39u, 35u, 30u, 26u, 21u, 17u, 12u, 8u, 3u};
+                    const uint32_t s_ml[6]  = {31u, 26u, 22u, 17u, 13u, 8u};
+                    for (uint32_t j = 0u; j < 10u; ++j) o[j] = ext_64_to_16(hi, mid, s_hm[j]);
+                    for (uint32_t j = 0u; j < 6u; ++j)  o[10u + j] = ext_64_to_16(mid, lo, s_ml[j]);
+                } else {
+                    const uint32_t s_hm[9] = {43u, 38u, 33u, 28u, 23u, 18u, 13u, 8u, 3u};
+                    const uint32_t s_ml[7] = {30u, 25u, 20u, 15u, 10u, 5u, 0u};
+                    for (uint32_t j = 0u; j < 9u; ++j) o[j] = ext_64_to_16(hi, mid, s_hm[j]);
+                    for (uint32_t j = 0u; j < 7u; ++j) o[9u + j] = ext_64_to_16(mid, lo, s_ml[j]);
+                }
+            }
+            return;
+        }
+        extract_tile_gen_even(tw, n16, out_s);
+    };
+
+    // 2. End-to-end K_in = 2048, M = 1 and M = 16 bit-extraction + dot-product parity vs generic_m1
+    //    with BOTH H128 and use_suh active across n16 in {16, 24, 32, 40, 48, 50, 56, 64, 72, 78, 80, 82, 96}.
+    constexpr uint32_t K = 2048u;
+    constexpr uint32_t n_tiles = K / 256u; // 8 tiles
+    constexpr uint32_t M_batch = 16u;
+    constexpr uint32_t R_rows = 8u;        // 1 SG worth of vocab rows per tier check
+    const uint32_t test_n16s[] = {16u, 24u, 32u, 40u, 48u, 50u, 56u, 64u, 72u, 78u, 80u, 82u, 96u};
+
+    uint64_t rng = 0x4C2F00D5EED12345ULL;
+    std::vector<uint8_t> suh_bit1(K / 8u);
+    for (auto& b : suh_bit1) b = static_cast<uint8_t>(xorshift64(rng) & 0xFFu);
+
+    std::vector<uint16_t> x_bf16(M_batch * K);
+    std::vector<std::vector<float>> x_rot_f32(M_batch, std::vector<float>(K, 0.0f));
+    std::vector<std::vector<uint16_t>> x_rot_bf16(M_batch, std::vector<uint16_t>(K, 0u));
+    for (uint32_t m = 0u; m < M_batch; ++m) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float v = static_cast<float>(static_cast<int32_t>(xorshift64(rng) % 2001u) - 1000) * 0.0015f;
+            x_bf16[m * K + k] = f32_to_bf16_rne(v);
+            x_rot_f32[m][k] = bf16_to_f32(x_bf16[m * K + k]);
+        }
+        xefitq_v4_apply_suh_bit1_f32(x_rot_f32[m], suh_bit1);
+        xefitq_v4_fwht_inplace_f32(x_rot_f32[m], 128); // H128 active
+        for (uint32_t k = 0u; k < K; ++k) x_rot_bf16[m][k] = f32_to_bf16_rne(x_rot_f32[m][k]);
+    }
+
+    std::vector<uint16_t> row_scale(R_rows);
+    std::vector<uint32_t> inv_perm(R_rows);
+    for (uint32_t r = 0u; r < R_rows; ++r) {
+        row_scale[r] = xefitq_v4_f32_to_fp16_rne(0.25f + 0.07f * static_cast<float>(r));
+        inv_perm[r] = R_rows - 1u - r; // non-identity permutation
+    }
+
+    for (uint32_t n16 : test_n16s) {
+        const uint32_t n32 = n16 >> 1;
+        std::vector<uint16_t> payload_u16(static_cast<size_t>(R_rows) * n_tiles * n16);
+        for (auto& w : payload_u16) w = static_cast<uint16_t>(xorshift64(rng) & 0xFFFFu);
+        // Pack identical raw bytes into uint32_t array (little-endian ushort pair: tw[i] = u16[2i] | (u16[2i+1]<<16)).
+        std::vector<uint32_t> payload_u32(static_cast<size_t>(R_rows) * n_tiles * n32);
+        std::memcpy(payload_u32.data(), payload_u16.data(), payload_u16.size() * sizeof(uint16_t));
+
+        const uint32_t ka = n16 >> 4;
+        const uint32_t mask16 = cpu_bresenham_mask16(n16 & 15u);
+        const uint32_t total_bits = n16 << 4;
+
+        std::vector<float> logits_ref(M_batch * R_rows, 0.0f);
+        std::vector<float> logits_m1_spec(R_rows, 0.0f);
+        std::vector<float> logits_m1_gen(R_rows, 0.0f);
+        std::vector<float> logits_m16_spec(M_batch * R_rows, 0.0f);
+        std::vector<float> logits_m16_gen(M_batch * R_rows, 0.0f);
+        std::vector<float> logits_m16_bf16ref(M_batch * R_rows, 0.0f);
+
+        bool all_states_exact = true;
+        for (uint32_t r = 0u; r < R_rows; ++r) {
+            float acc_ref[M_batch]{};
+            float acc_m1_spec = 0.0f, acc_m1_gen = 0.0f;
+            float acc_m16_spec[M_batch]{}, acc_m16_gen[M_batch]{}, acc_m16_bf16ref[M_batch]{};
+
+            for (uint32_t ti = 0u; ti < n_tiles; ++ti) {
+                const uint16_t* tpk = payload_u16.data() + (static_cast<size_t>(r) * n_tiles + ti) * n16;
+                const uint32_t* tw  = payload_u32.data() + (static_cast<size_t>(r) * n_tiles + ti) * n32;
+
+                // Reference generic_m1 state extraction (scalar v4_extract_u16_endbit).
+                uint16_t ref_s[256]{};
+                for (uint32_t g16 = 0u; g16 < 16u; ++g16) {
+                    uint32_t pref = 0u;
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const uint32_t kt = ka + ((mask16 >> j) & 1u);
+                        ref_s[g16 * 16u + j] = cpu_extract_u16_endbit(tpk, g16 * n16 + pref + kt, total_bits, n16);
+                        pref += kt;
+                    }
+                }
+
+                // Vectorized specialized & gen_even extractions.
+                uint16_t spec_s[256]{}, gen_s[256]{};
+                extract_tile_specialized(tw, n16, spec_s);
+                extract_tile_gen_even(tw, n16, gen_s);
+                for (uint32_t i = 0u; i < 256u; ++i) {
+                    if (spec_s[i] != ref_s[i] || gen_s[i] != ref_s[i]) {
+                        all_states_exact = false;
+                        break;
+                    }
+                }
+
+                // M=1 FP32 dot parity (lane-wise reduction order matches OpenCL sub_group_reduce_add).
+                for (uint32_t k_loc = 0u; k_loc < 256u; ++k_loc) {
+                    const uint32_t k_glob = ti * 256u + k_loc;
+                    acc_m1_spec += cubic02_f32(spec_s[k_loc]) * x_rot_f32[0][k_glob];
+                    acc_m1_gen  += cubic02_f32(gen_s[k_loc])  * x_rot_f32[0][k_glob];
+                    for (uint32_t m = 0u; m < M_batch; ++m) {
+                        acc_ref[m] += cubic02_f32(ref_s[k_loc]) * x_rot_f32[m][k_glob];
+                    }
+                }
+
+                // M=16 XMX BF16 DPAS dot (16 k-chunks of 16 BF16xBF16->FP32 MADs).
+                for (uint32_t m = 0u; m < M_batch; ++m) {
+                    for (uint32_t kc = 0u; kc < 16u; ++kc) {
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            const uint32_t k_loc = kc * 16u + j;
+                            const float xb = bf16_to_f32(x_rot_bf16[m][ti * 256u + k_loc]);
+                            const float wb_ref  = bf16_to_f32(f32_to_bf16_rne(cubic02_f32(ref_s[k_loc])));
+                            const float wb_spec = bf16_to_f32(f32_to_bf16_rne(cubic02_f32(spec_s[k_loc])));
+                            const float wb_gen  = bf16_to_f32(f32_to_bf16_rne(cubic02_f32(gen_s[k_loc])));
+                            acc_m16_bf16ref[m] += wb_ref * xb;
+                            acc_m16_spec[m]    += wb_spec * xb;
+                            acc_m16_gen[m]     += wb_gen * xb;
+                        }
+                    }
+                }
+            }
+
+            const uint32_t orig = inv_perm[r];
+            const float sc = xefitq_v4_fp16_to_f32(row_scale[orig]);
+            logits_m1_spec[orig] = acc_m1_spec * sc;
+            logits_m1_gen[orig]  = acc_m1_gen * sc;
+            for (uint32_t m = 0u; m < M_batch; ++m) {
+                logits_ref[m * R_rows + orig]         = acc_ref[m] * sc;
+                logits_m16_bf16ref[m * R_rows + orig] = acc_m16_bf16ref[m] * sc;
+                logits_m16_spec[m * R_rows + orig]    = acc_m16_spec[m] * sc;
+                logits_m16_gen[m * R_rows + orig]     = acc_m16_gen[m] * sc;
+            }
+        }
+        check(all_states_exact, "Zipf lm_head vectorized uint state extraction is 100% bit-exact vs generic_m1");
+
+        float max_m1_diff = 0.0f, max_m16_exact_diff = 0.0f, max_m16_fp32_diff = 0.0f, max_ref_abs = 0.0f;
+        for (uint32_t r = 0u; r < R_rows; ++r) {
+            max_m1_diff = std::max(max_m1_diff, std::fabs(logits_m1_spec[r] - logits_ref[r]));
+            max_m1_diff = std::max(max_m1_diff, std::fabs(logits_m1_gen[r] - logits_ref[r]));
+            for (uint32_t m = 0u; m < M_batch; ++m) {
+                const size_t idx = static_cast<size_t>(m) * R_rows + r;
+                max_ref_abs = std::max(max_ref_abs, std::fabs(logits_ref[idx]));
+                max_m16_exact_diff = std::max(max_m16_exact_diff, std::fabs(logits_m16_spec[idx] - logits_m16_bf16ref[idx]));
+                max_m16_exact_diff = std::max(max_m16_exact_diff, std::fabs(logits_m16_gen[idx] - logits_m16_bf16ref[idx]));
+                max_m16_fp32_diff = std::max(max_m16_fp32_diff, std::fabs(logits_m16_spec[idx] - logits_ref[idx]));
+            }
+        }
+        check(max_ref_abs > 1e-3f, "Zipf lm_head K=2048 H128+suh test produces non-trivial logits");
+        check(max_m1_diff < 1e-5f, "Zipf lm_head M=1 specialized & gen_even match generic_m1 FP32 (< 1e-5)");
+        check(max_m16_exact_diff == 0.0f, "Zipf lm_head M=16 specialized & gen_even match BF16 DPAS reference bit-exact");
+        check(max_m16_fp32_diff <= std::max(2e-2f, 2e-2f * max_ref_abs),
+              "Zipf lm_head M=16 BF16 DPAS matches FP32 generic_m1 within BF16 rounding tolerance");
+    }
+}
+
+// Crown v2.2: bit-exact parity verification of K=1.0/1.5/2.0/2.5 (n16=16,24,32,40)
+// direct-register VNNI unpack shift formulas against the canonical 16x16 bitstream.
+void test_crown22_moe_vnni_unpack_shift_parity() {
+    auto rotl16 = [](uint32_t v) -> uint32_t { return (v << 16) | (v >> 16); };
+    auto ref_extract_16 = [&](const std::vector<uint32_t>& tw32, uint32_t n16, uint32_t m16, uint32_t lane) {
+        const uint32_t n32 = n16 >> 1;
+        const uint32_t ka  = n16 >> 4;
+        const uint32_t end_b = lane * n16;
+        const uint32_t sb = (end_b < 16u) ? (n16 * 16u + end_b - 16u) : (end_b - 16u);
+        const uint32_t u0_i = sb >> 5;
+        const uint32_t boff = sb & 31u;
+        const uint32_t rsh  = (32u - boff) & 31u;
+        const uint32_t nz_m = (boff != 0u) ? 0xFFFFFFFFu : 0u;
+        auto wrap = [&](uint32_t i) { return (i >= n32) ? (i - n32) : i; };
+        const uint32_t a0 = rotl16(tw32[u0_i]);
+        const uint32_t a1 = rotl16(tw32[wrap(u0_i + 1u)]);
+        const uint32_t a2 = rotl16(tw32[wrap(u0_i + 2u)]);
+        const uint32_t a3 = rotl16(tw32[wrap(u0_i + 3u)]);
+        uint32_t hi = (a0 << boff) | ((a1 >> rsh) & nz_m);
+        uint32_t mi = (a1 << boff) | ((a2 >> rsh) & nz_m);
+        uint32_t lo = (a2 << boff) | ((a3 >> rsh) & nz_m);
+        std::array<uint16_t, 16> s{};
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint32_t k = ka + ((m16 >> j) & 1u);
+            const uint32_t r = 32u - k;
+            hi = (hi << k) | (mi >> r);
+            mi = (mi << k) | (lo >> r);
+            lo = lo << k;
+            s[j] = static_cast<uint16_t>(hi >> 16);
+        }
+        return s;
+    };
+
+    uint64_t rng = 0xC0FFEE22DEADBEEFULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(rng >> 32);
+    };
+
+    bool ok_k1 = true, ok_k1p5 = true, ok_k2 = true, ok_k2p5 = true;
+    for (int trial = 0; trial < 16; ++trial) {
+        // K=1.0 (n16=16, m16=0, 8 u32)
+        {
+            std::vector<uint32_t> tw(8);
+            for (auto& v : tw) v = next_u32();
+            std::array<uint32_t, 16> cur_arr{};
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t w32 = tw[l >> 1];
+                cur_arr[l] = ((l & 1u) != 0u) ? (w32 >> 16) : (w32 & 0xFFFFu);
+            }
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t prev = cur_arr[(l + 15u) & 15u];
+                const uint32_t m0 = (prev << 16) | cur_arr[l];
+                std::array<uint16_t, 16> got{};
+                for (uint32_t j = 0; j < 16; ++j) got[j] = static_cast<uint16_t>(m0 >> (15u - j));
+                if (got != ref_extract_16(tw, 16u, 0u, l)) ok_k1 = false;
+            }
+        }
+        // K=1.5 (n16=24, m16=0xAAAA, 12 u32)
+        {
+            std::vector<uint32_t> tw(12);
+            for (auto& v : tw) v = next_u32();
+            std::array<uint32_t, 16> v0_arr{}, lo16_arr{};
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t sb = l * 24u, u0 = sb >> 5, u1 = (u0 + 1u >= 12u) ? (u0 + 1u - 12u) : (u0 + 1u);
+                const uint32_t boff = sb & 31u, rsh = (32u - boff) & 31u, nz = (boff != 0u) ? 0xFFFFFFFFu : 0u;
+                v0_arr[l] = (rotl16(tw[u0]) << boff) | ((rotl16(tw[u1]) >> rsh) & nz);
+                lo16_arr[l] = (v0_arr[l] >> 8) & 0xFFFFu;
+            }
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t prev16 = lo16_arr[(l + 15u) & 15u];
+                const uint32_t m0 = (prev16 << 16) | (v0_arr[l] >> 16);
+                const uint32_t m1 = ((prev16 & 0xFFu) << 24) | (v0_arr[l] >> 8);
+                const std::array<uint16_t, 16> got = {
+                    (uint16_t)(m0 >> 15), (uint16_t)(m0 >> 13), (uint16_t)(m0 >> 12), (uint16_t)(m0 >> 10),
+                    (uint16_t)(m0 >>  9), (uint16_t)(m0 >>  7), (uint16_t)(m0 >>  6), (uint16_t)(m0 >>  4),
+                    (uint16_t)(m0 >>  3), (uint16_t)(m0 >>  1), (uint16_t)(m0),       (uint16_t)(m1 >>  6),
+                    (uint16_t)(m1 >>  5), (uint16_t)(m1 >>  3), (uint16_t)(m1 >>  2), (uint16_t)(m1)
+                };
+                if (got != ref_extract_16(tw, 24u, 0xAAAAu, l)) ok_k1p5 = false;
+            }
+        }
+        // K=2.0 (n16=32, m16=0, 16 u32)
+        {
+            std::vector<uint32_t> tw(16);
+            for (auto& v : tw) v = next_u32();
+            std::array<uint32_t, 16> w_arr{};
+            for (uint32_t l = 0; l < 16; ++l) w_arr[l] = rotl16(tw[l]);
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t w = w_arr[l], prev = w_arr[(l + 15u) & 15u];
+                const uint32_t m0 = (prev << 16) | (w >> 16);
+                const std::array<uint16_t, 16> got = {
+                    (uint16_t)(m0 >> 14), (uint16_t)(m0 >> 12), (uint16_t)(m0 >> 10), (uint16_t)(m0 >> 8),
+                    (uint16_t)(m0 >>  6), (uint16_t)(m0 >>  4), (uint16_t)(m0 >>  2), (uint16_t)(m0),
+                    (uint16_t)(w  >> 14), (uint16_t)(w  >> 12), (uint16_t)(w  >> 10), (uint16_t)(w  >> 8),
+                    (uint16_t)(w  >>  6), (uint16_t)(w  >>  4), (uint16_t)(w  >>  2), (uint16_t)(w)
+                };
+                if (got != ref_extract_16(tw, 32u, 0u, l)) ok_k2 = false;
+            }
+        }
+        // K=2.5 (n16=40, m16=0xAAAA, 20 u32)
+        {
+            std::vector<uint32_t> tw(20);
+            for (auto& v : tw) v = next_u32();
+            std::array<uint32_t, 16> v0_arr{}, m1_arr{};
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t sb = l * 40u, u0 = sb >> 5, u1 = (u0 + 1u >= 20u) ? (u0 + 1u - 20u) : (u0 + 1u);
+                const uint32_t boff = sb & 31u, rsh = (32u - boff) & 31u, nz = (boff != 0u) ? 0xFFFFFFFFu : 0u;
+                const uint32_t a0 = rotl16(tw[u0]), a1 = rotl16(tw[u1]);
+                const uint32_t v0 = (a0 << boff) | ((a1 >> rsh) & nz);
+                const uint32_t v1 = a1 << boff;
+                v0_arr[l] = v0;
+                m1_arr[l] = (v0 << 16) | (v1 >> 16);
+            }
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t v0 = v0_arr[l], m1 = m1_arr[l];
+                const uint32_t prev16 = m1_arr[(l + 15u) & 15u] >> 8;
+                const uint32_t m0 = (prev16 << 16) | (v0 >> 16);
+                const std::array<uint16_t, 16> got = {
+                    (uint16_t)(m0 >> 14), (uint16_t)(m0 >> 11), (uint16_t)(m0 >>  9), (uint16_t)(m0 >>  6),
+                    (uint16_t)(m0 >>  4), (uint16_t)(m0 >>  1), (uint16_t)(v0 >> 15), (uint16_t)(v0 >> 12),
+                    (uint16_t)(v0 >> 10), (uint16_t)(v0 >>  7), (uint16_t)(v0 >>  5), (uint16_t)(v0 >>  2),
+                    (uint16_t)(v0),       (uint16_t)(m1 >> 13), (uint16_t)(m1 >> 11), (uint16_t)(m1 >>  8)
+                };
+                if (got != ref_extract_16(tw, 40u, 0xAAAAu, l)) ok_k2p5 = false;
+            }
+        }
+    }
+    check(ok_k1,   "Crown v2.2 xm_unpack_k1_vnni shift parity (n16=16, 16 random tiles)");
+    check(ok_k1p5, "Crown v2.2 xm_unpack_k1p5_vnni shift parity (n16=24, 16 random tiles)");
+    check(ok_k2,   "Crown v2.2 xm_unpack_k2_vnni shift parity (n16=32, 16 random tiles)");
+    check(ok_k2p5, "Crown v2.2 xm_unpack_k2p5_vnni shift parity (n16=40, 16 random tiles)");
+}
+
+// Wave 10A: KroQ v4 independent per-projection (gate, up, down) bpw_n16 & zeroslm_3600 MoE slabs + dev meta.
+void test_wave10a_per_proj_moe_slab_and_exact_fp16_meta() {
+    constexpr uint32_t H = 256u, I = 256u;
+    constexpr uint32_t tiles = (H * I) / 256u; // 256 tiles per proj
+    struct Spec { uint32_t ng, nu, nd; bool zg, zu, zd; };
+    const Spec specs[4] = {
+        {48u, 48u, 64u, true,  true,  true },
+        {56u, 56u, 72u, true,  true,  false},
+        {40u, 48u, 80u, true,  true,  false},
+        {64u, 64u, 72u, true,  true,  false},
+    };
+    std::vector<XeFitqMoeExpertProjSizes> psizes(4);
+    for (size_t e = 0; e < 4; ++e) {
+        psizes[e] = {
+            uint64_t(tiles) * 2ULL * specs[e].ng,
+            uint64_t(tiles) * 2ULL * specs[e].nu,
+            uint64_t(tiles) * 2ULL * specs[e].nd,
+        };
+    }
+    const auto lay = build_variable_odirect_slab_per_proj(psizes, 0u);
+    check(lay.variable_bucket_slab && lay.num_experts == 4u && lay.kernel_expert_stride_bytes() == 0ULL,
+          "KroQ v4 variable per-proj slab sets variable_bucket_slab & kernel_expert_stride==0");
+    std::vector<uint8_t> slab(static_cast<size_t>(lay.total_slab_bytes()), 0xCCu);
+    XeFitqMoeExpertShape base_shape{H, I, 64u, false, true, 3u};
+    XeFitqMoeMetaArena arena;
+    arena.init(base_shape, 4u);
+
+    std::vector<uint16_t> suh_gu(H, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<uint16_t> suh_dn(I, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<uint16_t> svh_gu(I, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<uint16_t> svh_dn(H, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<float> x_gu(H, 0.25f), work_gu(H, 0.0f), y_gu(I, 0.0f);
+    std::vector<float> x_dn(I, 0.25f), work_dn(I, 0.0f), y_dn(H, 0.0f);
+
+    for (uint32_t e = 0; e < 4u; ++e) {
+        check((lay.expert_slab_offset(e) % 4096ULL) == 0ULL, "KroQ v4 per-proj slot offset 4 KiB aligned");
+        check((lay.expert_slot_stride(e) % 4096ULL) == 0ULL, "KroQ v4 per-proj slot stride 4 KiB aligned");
+        check(lay.expert_proj_rel_offset(e, XeFitqMoeProj::GateOrW1) == 0ULL, "gate rel offset == 0");
+        check(lay.expert_proj_rel_offset(e, XeFitqMoeProj::Up) == psizes[e].gate_bytes, "up rel offset == gate_bytes");
+        check(lay.expert_proj_rel_offset(e, XeFitqMoeProj::DownOrW2) == psizes[e].gate_bytes + psizes[e].up_bytes,
+              "down rel offset == gate_bytes + up_bytes");
+        check(lay.expert_proj_abs_offset(e, XeFitqMoeProj::DownOrW2) ==
+              lay.expert_slab_offset(e) + psizes[e].gate_bytes + psizes[e].up_bytes, "down abs offset exact");
+
+        std::vector<uint8_t> pg, pu, pd;
+        fill_kroq_payload(pg, I, H, specs[e].ng, 0x1000ULL + e * 3u + 0u);
+        fill_kroq_payload(pu, I, H, specs[e].nu, 0x1000ULL + e * 3u + 1u);
+        fill_kroq_payload(pd, H, I, specs[e].nd, 0x1000ULL + e * 3u + 2u);
+        uint8_t* slot = xefitq_moe_expert_slot_ptr(std::span<uint8_t>(slab), lay, e);
+        pack_xefitq_moe_expert_payload_at(lay, e, pg, pu, pd,
+            std::span<uint8_t>(slot, static_cast<size_t>(lay.expert_slot_stride(e))));
+
+        auto make_hdr = [](uint32_t n, uint32_t k, uint32_t n16, bool z3600) {
+            XeFitqV4Header h = make_parsed_kroq_header(n, k, n16, /*fp16_suh=*/true);
+            if (!z3600) h.flags &= ~kXeFitqV4FlagZeroSlm3600V1;
+            return h;
+        };
+        const auto hg = make_hdr(I, H, specs[e].ng, specs[e].zg);
+        const auto hu = make_hdr(I, H, specs[e].nu, specs[e].zu);
+        const auto hd = make_hdr(H, I, specs[e].nd, specs[e].zd);
+        arena.set_expert_meta(e, hg, hu, hd,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(suh_gu.data()), suh_gu.size() * 2u),
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(suh_dn.data()), suh_dn.size() * 2u),
+            svh_gu, svh_gu, svh_dn);
+        const auto& em = arena.expert(e);
+        check(em.proj_hdr(XeFitqMoeProj::GateOrW1).n16 == specs[e].ng &&
+              em.proj_hdr(XeFitqMoeProj::Up).n16 == specs[e].nu &&
+              em.proj_hdr(XeFitqMoeProj::DownOrW2).n16 == specs[e].nd,
+              "XeFitqMoeExpertMeta::proj_hdr returns per-projection n16");
+        check(em.has_mixed_proj_n16(), "KroQ v4 heterogeneous expert reports has_mixed_proj_n16()");
+        check(em.any_proj_exact_fp16() == (!specs[e].zg || !specs[e].zu || !specs[e].zd),
+              "XeFitqMoeExpertMeta::any_proj_exact_fp16 matches per-projection zeroslm_3600");
+
+        const auto dm = make_xefitq_v4_moe_dev_meta(
+            lay.expert_proj_abs_offset(e, XeFitqMoeProj::GateOrW1),
+            lay.expert_proj_abs_offset(e, XeFitqMoeProj::Up),
+            lay.expert_proj_abs_offset(e, XeFitqMoeProj::DownOrW2),
+            hg, hu, hd,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 2u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 2u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 2u, 1.0f, true);
+        check(dm.gate_n16 == specs[e].ng && dm.up_n16 == specs[e].nu && dm.down_n16 == specs[e].nd,
+              "dev_meta carries independent gate/up/down n16");
+        check(((dm.gate_flags & kXeFitqMoeFlagExactFp16) != 0u) == !specs[e].zg &&
+              ((dm.up_flags   & kXeFitqMoeFlagExactFp16) != 0u) == !specs[e].zu &&
+              ((dm.down_flags & kXeFitqMoeFlagExactFp16) != 0u) == !specs[e].zd,
+              "dev_meta packs kXeFitqMoeFlagExactFp16 per projection from zeroslm_3600");
+
+        const auto sp_g = xefitq_moe_proj_payload(slab, lay, e, XeFitqMoeProj::GateOrW1);
+        const auto sp_d = xefitq_moe_proj_payload(slab, lay, e, XeFitqMoeProj::DownOrW2);
+        check(sp_g.size() == pg.size() && std::memcmp(sp_g.data(), pg.data(), pg.size()) == 0,
+              "xefitq_moe_proj_payload retrieves exact gate payload on variable per-proj slab");
+        check(sp_d.size() == pd.size() && std::memcmp(sp_d.data(), pd.data(), pd.size()) == 0,
+              "xefitq_moe_proj_payload retrieves exact down payload on variable per-proj slab");
+        check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                  sp_g, hg, x_gu, work_gu, {}, suh_gu, XeFitqV4HMode::H128, XeFitqV4HMode::H128,
+                  svh_gu, {}, I, 1.0f, hg.zeroslm_3600(), y_gu),
+              "variable per-proj gate CPU matvec succeeds");
+        check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                  sp_d, hd, x_dn, work_dn, {}, suh_dn, XeFitqV4HMode::H128, XeFitqV4HMode::H128,
+                  svh_dn, {}, H, 1.0f, hd.zeroslm_3600(), y_dn),
+              "variable per-proj down CPU matvec succeeds (including exact FP16 zeroslm_3600=0)");
+    }
+
+    // Fail-closed checks
+    check(throws_any([&] {
+              XeFitqMoeExpertProjSizes bad{0u, 4096u, 4096u};
+              (void)build_variable_odirect_slab_per_proj(std::span<const XeFitqMoeExpertProjSizes>(&bad, 1), 0u);
+          }),
+          "build_variable_odirect_slab_per_proj rejects gate_bytes==0");
+    check(throws_any([&] { (void)build_variable_odirect_slab_per_proj(psizes, 128u); }),
+          "build_variable_odirect_slab_per_proj rejects unaligned file_base_offset");
+    check(throws_any([&] {
+              std::vector<uint8_t> wrong(16u, 0u);
+              uint8_t* slot = xefitq_moe_expert_slot_ptr(std::span<uint8_t>(slab), lay, 0u);
+              pack_xefitq_moe_expert_payload_at(lay, 0u, wrong, wrong, wrong,
+                  std::span<uint8_t>(slot, static_cast<size_t>(lay.expert_slot_stride(0u))));
+          }),
+          "pack_xefitq_moe_expert_payload_at fails closed on mismatched payload sizes");
+}
+
+// Wave 10A + Wave 9A Pre-PR #9: bit-exact parity of K=4.5 (n16=72) & even_fast MoE unpackers
+// AND INT8 (zeroslm_3600=1) xb_unpack_even_gt48_vnni src10..src15 hi64/lo64 selection across all even n16 in [50..96].
+void test_wave10a_k4p5_even_fast_and_int8_even_gt48_parity() {
+    auto rotl16 = [](uint32_t v) -> uint32_t { return (v << 16) | (v >> 16); };
+    auto ref_extract_16 = [&](const std::vector<uint32_t>& tw32, uint32_t n16, uint32_t m16, uint32_t lane) {
+        const uint32_t total_bits = n16 * 16u;
+        const uint32_t ka = n16 >> 4;
+        const auto* tw16 = reinterpret_cast<const uint16_t*>(tw32.data());
+        std::array<uint16_t, 16> out{};
+        uint32_t eb = lane * n16;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            eb += ka + ((m16 >> j) & 1u);
+            out[j] = cpu_extract_u16_endbit(tw16, eb, total_bits, n16);
+        }
+        return out;
+    };
+    uint64_t rng = 0x10A9A000CAFEBABEULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(rng >> 32);
+    };
+
+    // 1. K=4.5 (n16=72, mask16=0xAAAA) zero-wrap 3-load unpacker
+    bool ok_k4p5 = true;
+    for (int trial = 0; trial < 16; ++trial) {
+        std::vector<uint32_t> tw(36);
+        for (auto& v : tw) v = next_u32();
+        std::array<uint32_t, 16> v0a{}, v1a{}, m2a{};
+        for (uint32_t l = 0; l < 16; ++l) {
+            const uint32_t sb = l * 72u, u0 = sb >> 5, boff = sb & 31u, rsh = (32u - boff) & 31u;
+            const uint32_t nz = boff ? 0xFFFFFFFFu : 0u;
+            const uint32_t a0 = rotl16(tw[u0]), a1 = rotl16(tw[u0 + 1u]), a2 = rotl16(tw[u0 + 2u]);
+            v0a[l] = (a0 << boff) | ((a1 >> rsh) & nz);
+            v1a[l] = (a1 << boff) | ((a2 >> rsh) & nz);
+            const uint32_t v2 = a2 << boff;
+            m2a[l] = (v1a[l] << 16) | (v2 >> 16);
+        }
+        for (uint32_t l = 0; l < 16; ++l) {
+            const uint32_t prev16 = m2a[(l + 15u) & 15u] >> 8;
+            const uint32_t m0 = (prev16 << 16) | (v0a[l] >> 16);
+            const uint32_t m1 = (v0a[l] << 16) | (v1a[l] >> 16);
+            const std::array<uint16_t, 16> got = {
+                (uint16_t)(m0 >> 12), (uint16_t)(m0 >>  7), (uint16_t)(m0 >>  3), (uint16_t)(v0a[l] >> 14),
+                (uint16_t)(v0a[l] >> 10), (uint16_t)(v0a[l] >> 5), (uint16_t)(v0a[l] >> 1), (uint16_t)(m1 >> 12),
+                (uint16_t)(m1 >>  8), (uint16_t)(m1 >>  3), (uint16_t)(v1a[l] >> 15), (uint16_t)(v1a[l] >> 10),
+                (uint16_t)(v1a[l] >>  6), (uint16_t)(v1a[l] >> 1), (uint16_t)(m2a[l] >> 13), (uint16_t)(m2a[l] >> 8)
+            };
+            if (got != ref_extract_16(tw, 72u, 0xAAAAu, l)) ok_k4p5 = false;
+        }
+    }
+    check(ok_k4p5, "Wave 10A xm_unpack_k4p5_vnni/f16 shift parity (n16=72, 16 random tiles)");
+
+    // 2. xm_unpack_even_fast_vnni across ALL even n16 in [12..96] (canonical + skewed masks)
+    bool ok_even_fast = true;
+    for (uint32_t n16 = 12u; n16 <= 96u; n16 += 2u) {
+        const uint32_t n32 = n16 >> 1, ka = n16 >> 4, p = n16 & 15u;
+        const uint32_t masks[2] = { cpu_bresenham_mask16(p), (p == 0u) ? 0u : ((1u << p) - 1u) };
+        std::vector<uint32_t> tw(n32);
+        for (auto& v : tw) v = next_u32();
+        auto wrap = [&](uint32_t i) { return (i >= n32) ? (i - n32) : i; };
+        for (uint32_t m16 : masks) {
+            uint32_t sh[4] = {0, 0, 0, 0}, lo_m = 0u, pos = 0u;
+            const uint32_t hi_base = (n16 > 80u) ? 96u : 80u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                pos += ka + ((m16 >> j) & 1u);
+                uint32_t s = 0u;
+                if (pos <= 48u) { s = 48u - pos; lo_m |= (1u << j); }
+                else { s = hi_base - pos; }
+                sh[j >> 2] |= (s << ((j & 3u) << 3));
+            }
+            for (uint32_t l = 0; l < 16u; ++l) {
+                const uint32_t end_b = l * n16;
+                const uint32_t sb = (end_b < 16u) ? (n16 * 16u + end_b - 16u) : (end_b - 16u);
+                const uint32_t u0 = sb >> 5, u1 = wrap(u0 + 1u), u2 = wrap(u1 + 1u), u3 = wrap(u2 + 1u), u4 = wrap(u3 + 1u);
+                const uint32_t boff = sb & 31u, rsh = (32u - boff) & 31u, nz = boff ? 0xFFFFFFFFu : 0u;
+                const uint32_t a0 = rotl16(tw[u0]), a1 = rotl16(tw[u1]), a2 = rotl16(tw[u2]);
+                const uint32_t a3 = (n16 > 48u) ? rotl16(tw[u3]) : 0u;
+                const uint32_t a4 = (n16 > 80u) ? rotl16(tw[u4]) : 0u;
+                const uint32_t d0 = (a0 << boff) | ((a1 >> rsh) & nz);
+                const uint32_t d1 = (a1 << boff) | ((a2 >> rsh) & nz);
+                const uint32_t d2 = (n16 > 48u) ? ((a2 << boff) | ((a3 >> rsh) & nz)) : 0u;
+                const uint32_t d3 = (n16 > 80u) ? ((a3 << boff) | ((a4 >> rsh) & nz)) : 0u;
+                const uint64_t w_lo = (uint64_t(d0) << 32) | uint64_t(d1);
+                const uint64_t w_hi = (n16 > 80u)
+                    ? ((uint64_t(d1 & 0xFFFFu) << 48) | (uint64_t(d2) << 16) | uint64_t(d3 >> 16))
+                    : ((uint64_t(d1) << 32) | uint64_t(d2));
+                std::array<uint16_t, 16> got{};
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const uint64_t src = ((lo_m >> j) & 1u) ? w_lo : w_hi;
+                    got[j] = static_cast<uint16_t>(src >> ((sh[j >> 2] >> ((j & 3u) << 3)) & 0x3Fu));
+                }
+                if (got != ref_extract_16(tw, n16, m16, l)) ok_even_fast = false;
+            }
+        }
+    }
+    check(ok_even_fast, "Wave 10A xm_unpack_even_fast_vnni/f16 parity across ALL even n16 in [12..96]");
+
+    // 3. Wave 9A Pre-PR #9: INT8 (zeroslm_3600=1) xb_unpack_even_gt48_vnni parity across ALL even n16 in [50..94]
+    //    (verifies src10..src15 hi64/lo64 selection bug fix on both raw 16-bit states AND 0x3600 INT8 codes).
+    bool ok_int8_even_gt48 = true;
+    for (uint32_t n16 = 50u; n16 <= 94u; n16 += 2u) {
+        const uint32_t n32 = n16 >> 1, ka = n16 >> 4, p = n16 & 15u;
+        const uint32_t masks[2] = { cpu_bresenham_mask16(p), (p == 0u) ? 0u : ((1u << p) - 1u) };
+        std::vector<uint32_t> tw(n32);
+        for (auto& v : tw) v = next_u32();
+        const uint32_t gt64 = (n16 > 64u) ? 1u : 0u;
+        const uint32_t gt80 = (n16 > 80u) ? 1u : 0u;
+        const uint32_t need4 = (n16 > 68u && n16 != 72u && n16 != 80u && n16 != 96u) ? 1u : 0u;
+        const uint32_t tsh = gt64 ? (96u - n16) : (64u - n16);
+        for (uint32_t m16 : masks) {
+            uint32_t sh[4] = {0, 0, 0, 0}, hi_m = 0u, pos = 0u;
+            const uint32_t lb = gt80 ? 96u : 80u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                pos += ka + ((m16 >> j) & 1u);
+                const uint32_t s = (pos <= 48u) ? (48u - pos) : (lb - pos);
+                if (pos <= 48u) hi_m |= (1u << j);
+                sh[j >> 2] |= (s << ((j & 3u) << 3));
+            }
+            std::array<uint32_t, 16> d0a{}, d1a{}, d2a{}, tail16{};
+            for (uint32_t l = 0; l < 16u; ++l) {
+                const uint32_t sb = l * n16, u0 = sb >> 5;
+                const uint32_t u1 = std::min(u0 + 1u, n32 - 1u);
+                const uint32_t u2 = std::min(u0 + 2u, n32 - 1u);
+                const uint32_t u3 = std::min(u0 + 3u, n32 - 1u);
+                const uint32_t boff = sb & 31u, rsh = (32u - boff) & 31u, nz = boff ? 0xFFFFFFFFu : 0u;
+                const uint32_t a0 = rotl16(tw[u0]), a1 = rotl16(tw[u1]), a2 = rotl16(tw[u2]);
+                const uint32_t a3 = need4 ? rotl16(tw[u3]) : 0u;
+                d0a[l] = (a0 << boff) | ((a1 >> rsh) & nz);
+                d1a[l] = (a1 << boff) | ((a2 >> rsh) & nz);
+                d2a[l] = gt64 ? ((a2 << boff) | ((a3 >> rsh) & nz)) : 0u;
+                const uint64_t tpair = gt64 ? ((uint64_t(d1a[l]) << 32) | uint64_t(d2a[l]))
+                                            : ((uint64_t(d0a[l]) << 32) | uint64_t(d1a[l]));
+                tail16[l] = static_cast<uint32_t>(tpair >> tsh) & 0xFFFFu;
+            }
+            for (uint32_t l = 0; l < 16u; ++l) {
+                const uint32_t prev16 = tail16[(l + 15u) & 15u];
+                const uint64_t hi64 = (uint64_t(prev16) << 48) | (uint64_t(d0a[l]) << 16) | uint64_t(d1a[l] >> 16);
+                const uint64_t lo64 = gt80
+                    ? ((uint64_t(d1a[l]) << 32) | uint64_t(d2a[l]))
+                    : ((uint64_t(d0a[l]) << 48) | (uint64_t(d1a[l]) << 16) | uint64_t(d2a[l] >> 16));
+                const auto ref = ref_extract_16(tw, n16, m16, l);
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const uint64_t src = (j < 8u || ((hi_m >> j) & 1u)) ? hi64 : lo64;
+                    const uint16_t got_s = static_cast<uint16_t>(src >> ((sh[j >> 2] >> ((j & 3u) << 3)) & 0x3Fu));
+                    const int8_t got_i8 = xefitq_v4_eval_3600_i8(got_s, 16);
+                    const int8_t ref_i8 = xefitq_v4_eval_3600_i8(ref[j], 16);
+                    if (got_s != ref[j] || got_i8 != ref_i8) ok_int8_even_gt48 = false;
+                }
+            }
+        }
+    }
+    check(ok_int8_even_gt48, "Wave 9A Pre-PR #9: INT8 (zeroslm_3600=1) xb_unpack_even_gt48_vnni src10..15 parity across even n16 in [50..94]");
+}
+
+void test_h2_moe_m1_and_rotl4_invariants() {
+    auto make_hdr = [](uint32_t n16, uint32_t m16, uint32_t sb = 16u) {
+        XeFitqV4Header h{};
+        h.n16 = n16; h.mask16 = m16; h.state_bits = sb;
+        return h;
+    };
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(40u, 0xAAAAu)), "H2 MoE M=1 accepts k2p5 (40, 0xAAAA)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(48u, 0u)),      "H2 MoE M=1 accepts k3 (48, 0)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(56u, 0xAAAAu)), "H2 MoE M=1 accepts k3p5 (56, 0xAAAA)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(64u, 0u)),      "H2 MoE M=1 accepts k4 (64, 0)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(68u, 0x8888u)), "H2 MoE M=1 accepts k4p25 (68, 0x8888)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(70u, 0xA4A4u)), "H2 MoE M=1 accepts k4p375 (70, 0xA4A4)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(72u, 0xAAAAu)), "H2 MoE M=1 accepts k4p5 (72, 0xAAAA)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(80u, 0u)),      "H2 MoE M=1 accepts k5 (80, 0)");
+    check(!xefitq_v4_moe_proj_h2_m1_ok(make_hdr(64u, 0u, 18u)), "H2 MoE M=1 rejects B=18");
+    check(!xefitq_v4_moe_proj_h2_m1_ok(make_hdr(72u, 0x5555u)), "H2 MoE M=1 rejects non-canonical mask16");
+    check(!xefitq_v4_moe_proj_h2_m1_ok(make_hdr(96u, 0u)),       "H2 MoE M=1 rejects unsupported n16=96");
+
+    // Verify in-register rotl4 column un-permutation used in 2-barrier H2 batch XMX kernels:
+    // lane l holds column col(l) = (l >> 1) | ((l & 1) << 3); reading from src(c) = ((c & 7) << 1) | (c >> 3)
+    // must recover natural column c for every c in [0..15].
+    bool ok_bijection = true;
+    for (int c = 0; c < 16; ++c) {
+        const int src_lane = ((c & 7) << 1) | (c >> 3);
+        const int col_at_src = (src_lane >> 1) | ((src_lane & 1) << 3);
+        if (col_at_src != c) ok_bijection = false;
+    }
+    check(ok_bijection, "H2 2-barrier batch XMX rotl4 un-permutation exact bijection [0..15]");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2512,6 +3456,12 @@ int main(int argc, char** argv) {
     test_canonical_16x16_perm_a_h128_matvec();
     test_kroq_k4a_moe_dev_meta();
     test_wave3b_5to6bpw_and_zipf_adjoint();
+    test_phase_b1_sub1bpw_and_variable_4bucket_slab();
+    test_wave4c2_zipf_lmhead_turbo_m1_and_m16();
+    test_crown22_moe_vnni_unpack_shift_parity();
+    test_wave10a_per_proj_moe_slab_and_exact_fp16_meta();
+    test_wave10a_k4p5_even_fast_and_int8_even_gt48_parity();
+    test_h2_moe_m1_and_rotl4_invariants();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

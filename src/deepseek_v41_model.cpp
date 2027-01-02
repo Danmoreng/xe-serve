@@ -1394,7 +1394,9 @@ void DeepseekV41Model::xefitq_linear_raw(const void* x, const XeFitqV4Linear& w,
     const int k_in = static_cast<int>(w.hdr.k_in);
     const int k_pad = static_cast<int>(w.hdr.k_pad);
     const bool use_h128 = (w.h_in == XeFitqV4HMode::H128);
-    const int use_suh = (w.d_suh_bf16 != nullptr) ? 1 : 0;
+    int use_suh = 0;
+    const void* d_suh = xefitq_v4_suh_ptr(w, use_suh);
+    static const bool no_dense_g128 = env_bool("XE_KROQ_NO_DENSE_G128");
     constexpr int kXfStripRows = 256;
     for (int r0 = 0; r0 < M; r0 += kXfStripRows) {
         const int rows = std::min(kXfStripRows, M - r0);
@@ -1403,18 +1405,27 @@ void DeepseekV41Model::xefitq_linear_raw(const void* x, const XeFitqV4Linear& w,
         const XeFitqV4Route route = select_xefitq_v4_route(rows, w.hdr, xefitq_->prefill_policy,
                                                            /*is_gemma4_12b=*/false, env);
         if (route == XeFitqV4Route::DecodeM1) {
-            xefitq_v4_launch_decode_m1_fused(*rt_, xefitq_->kernels, w, xr, w.d_suh_bf16, use_suh,
+            xefitq_v4_launch_decode_m1_fused(*rt_, xefitq_->kernels, w, xr, d_suh, use_suh,
                                              yr, xefitq_->d_strip, xefitq_->strip_bytes);
-        } else if (route == XeFitqV4Route::ExactFp16) {
+        } else if (xefitq_v4_route_is_fp16(route)) {
             xefitq_v4_launch_prefill_fp16_exact(
-                *rt_, xefitq_->kernels, w, xr, w.d_suh_bf16, xefitq_->d_h16, xefitq_->d_strip,
-                xefitq_->strip_bytes, nullptr, yr, rows, n_out, 0, use_suh);
+                *rt_, xefitq_->kernels, w, xr, d_suh, xefitq_->d_h16, xefitq_->d_strip,
+                xefitq_->strip_bytes, nullptr, yr, rows, n_out, 0, use_suh,
+                route == XeFitqV4Route::DirectRegBatchXmxF16);
         } else if (route == XeFitqV4Route::VerifyXmxM2_16) {
-            xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, w.d_suh_bf16,
+            xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, d_suh,
                                           xefitq_->d_a8, xefitq_->d_sx, rows, k_pad, use_h128, use_suh);
             xefitq_v4_launch_verify_m2_16(*rt_, xefitq_->kernels, w, xefitq_->d_a8, xefitq_->d_sx, yr, rows);
+        } else if (route == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 &&
+                   xefitq_->kernels.has_prefill_g128() && (k_pad & 127) == 0 &&
+                   xefitq_->sx_bytes >= static_cast<size_t>(rows) * static_cast<size_t>(k_pad >> 7) * sizeof(float)) {
+            xefitq_v4_launch_prefill_actq_g128(*rt_, xefitq_->kernels, xr, d_suh,
+                                               xefitq_->d_a8, xefitq_->d_sx, rows, k_pad, use_h128, use_suh);
+            xefitq_v4_launch_prefill_linear_g128(
+                *rt_, xefitq_->kernels, w, xefitq_->d_a8, xefitq_->d_sx, xefitq_->d_strip, xefitq_->strip_bytes,
+                nullptr, yr, rows, n_out, 0);
         } else {
-            xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, w.d_suh_bf16,
+            xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, d_suh,
                                           xefitq_->d_a8, xefitq_->d_sx, rows, k_pad, use_h128, use_suh);
             xefitq_v4_launch_prefill_linear(
                 *rt_, xefitq_->kernels, w, xefitq_->d_a8, xefitq_->d_sx, xefitq_->d_strip, xefitq_->strip_bytes,
@@ -1422,7 +1433,7 @@ void DeepseekV41Model::xefitq_linear_raw(const void* x, const XeFitqV4Linear& w,
                 /*is_gemma4_12b=*/false, env,
                 [&]() {
                     xefitq_v4_launch_prefill_fp16_exact(
-                        *rt_, xefitq_->kernels, w, xr, w.d_suh_bf16, xefitq_->d_h16, xefitq_->d_strip,
+                        *rt_, xefitq_->kernels, w, xr, d_suh, xefitq_->d_h16, xefitq_->d_strip,
                         xefitq_->strip_bytes, nullptr, yr, rows, n_out, 0, use_suh);
                 });
         }

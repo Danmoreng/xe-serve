@@ -56,7 +56,7 @@ static void test_kroq_byte_estimator_and_census() {
     const auto lin_h128 = kroq_linear_vram_bytes(2000u, 2048u, 64u, true);
     CHECK(lin_h128.payload_bytes == lin.payload_bytes, "H_128_out pads N=2000 -> 2048");
     CHECK(throws_any([&] { (void)kroq_linear_vram_bytes(0u, 256u, 64u); }), "rejects n_out=0");
-    CHECK(throws_any([&] { (void)kroq_linear_vram_bytes(256u, 256u, 20u); }), "rejects bpw_n16<24");
+    CHECK(throws_any([&] { (void)kroq_linear_vram_bytes(256u, 256u, 10u); }), "rejects bpw_n16<12");
 
     // 2. Zipf tied lm_head bytes include payload + row_scale + bit1 suh + nibble tier + prefix + inv_perm.
     const uint64_t zipf = kroq_zipf_lmhead_vram_bytes(128256u, 4096u, 8u, 48u, true, false, false, 64u);

@@ -48,10 +48,11 @@ inline constexpr const char* kroq_magic_name(uint32_t magic) noexcept {
     return "unknown";
 }
 
-inline constexpr uint32_t kXeFitqV4MinN16 = 24u;        // 1.500 bpw
+inline constexpr uint32_t kXeFitqV4MinN16 = 12u;        // 0.750 bpw (Phase B1 sub-1.0 bpw support)
 inline constexpr uint32_t kXeFitqV4MaxN16 = 96u;        // 6.000 bpw
-inline constexpr uint32_t kXeFitqV4InlineMaxN16 = 87u;  // 5.4375 bpw (6-bit inline encoding)
-inline constexpr uint32_t kXeFitqV4SentinelN16 = 0xFFu; // hdr[9] bits [23:16] sentinel for n16 in [88, 96]
+inline constexpr uint32_t kXeFitqV4InlineMinN16 = 24u;  // 1.500 bpw (6-bit inline encoding lower bound)
+inline constexpr uint32_t kXeFitqV4InlineMaxN16 = 87u;  // 5.4375 bpw (6-bit inline encoding upper bound)
+inline constexpr uint32_t kXeFitqV4SentinelN16 = 0xFFu; // hdr[9] bits [23:16] sentinel for n16 in [12, 23] or [88, 96]
 inline constexpr uint32_t kXeFitqV4PairMaxN16 = 36u;    // 2.250 bpw gate for codebook_id=3
 inline constexpr uint32_t kXeFitqV4B18MinN16 = 48u;     // 3.000 bpw gate for state_bits=18
 
@@ -208,35 +209,37 @@ inline constexpr int xefitq_v4_end_bit_at_n16(uint32_t n16, int t) noexcept {
 // 1-byte wire descriptor bijection: 4 x 64 = 256 lossless pairs for n16 in [24, 87].
 inline bool xefitq_v4_encode_xftq_byte(XeFitqV4Codebook cb, uint32_t n16, uint8_t& out) noexcept {
     const uint32_t cid = static_cast<uint32_t>(cb);
-    if (cid > 3u || n16 < kXeFitqV4MinN16 || n16 > kXeFitqV4InlineMaxN16) return false;
+    if (cid > 3u || n16 < kXeFitqV4InlineMinN16 || n16 > kXeFitqV4InlineMaxN16) return false;
     if (cb == XeFitqV4Codebook::XePairV4 && n16 > kXeFitqV4PairMaxN16) return false;
-    out = static_cast<uint8_t>((cid & 0x3u) | ((n16 - kXeFitqV4MinN16) << 2));
+    out = static_cast<uint8_t>((cid & 0x3u) | ((n16 - kXeFitqV4InlineMinN16) << 2));
     return true;
 }
 
 inline bool xefitq_v4_decode_xftq_byte(uint8_t byte, XeFitqV4Codebook& out_cb, uint32_t& out_n16) noexcept {
     const uint32_t cid = static_cast<uint32_t>(byte & 0x3u);
-    const uint32_t n16 = kXeFitqV4MinN16 + static_cast<uint32_t>(byte >> 2);
+    const uint32_t n16 = kXeFitqV4InlineMinN16 + static_cast<uint32_t>(byte >> 2);
     if (cid > 3u || n16 > kXeFitqV4InlineMaxN16) return false;
     out_cb = static_cast<XeFitqV4Codebook>(cid);
     out_n16 = n16;
     return !(out_cb == XeFitqV4Codebook::XePairV4 && n16 > kXeFitqV4PairMaxN16);
 }
 
-// Canonical KRQ1 flags packing: hdr[9] bits [23:16] = 1-byte descriptor (or 0xFF sentinel for 88..96).
+// Canonical KRQ1 flags packing: hdr[9] bits [23:16] = 1-byte descriptor (or 0xFF sentinel for [12..23] or [88..96]).
 inline uint32_t kroq_pack_v1_flags(uint32_t low_flags, XeFitqV4Codebook cb, uint32_t n16) noexcept {
     uint8_t desc = static_cast<uint8_t>(kXeFitqV4SentinelN16);
-    if (n16 <= kXeFitqV4InlineMaxN16) {
+    if (n16 >= kXeFitqV4InlineMinN16 && n16 <= kXeFitqV4InlineMaxN16) {
         if (!xefitq_v4_encode_xftq_byte(cb, n16, desc)) {
-            desc = static_cast<uint8_t>((static_cast<uint32_t>(cb) & 0x3u) | ((n16 - kXeFitqV4MinN16) << 2));
+            desc = static_cast<uint8_t>((static_cast<uint32_t>(cb) & 0x3u) | ((n16 - kXeFitqV4InlineMinN16) << 2));
         }
     }
     return (low_flags & 0xFFFFu) | (static_cast<uint32_t>(desc) << 16);
 }
 
-// Legacy XEV4 v4.1 flags packing: bits [25:24]=codebook_id and [23:16]=n16-24 (or 0xFF sentinel for 88..96).
+// Legacy XEV4 v4.1 flags packing: bits [25:24]=codebook_id and [23:16]=n16-24 (or 0xFF sentinel for [12..23] or [88..96]).
 inline uint32_t xefitq_v4_pack_v41_flags(uint32_t low_flags, XeFitqV4Codebook cb, uint32_t n16) noexcept {
-    const uint32_t enc = (n16 <= kXeFitqV4InlineMaxN16) ? (n16 - kXeFitqV4MinN16) : kXeFitqV4SentinelN16;
+    const uint32_t enc = (n16 >= kXeFitqV4InlineMinN16 && n16 <= kXeFitqV4InlineMaxN16)
+                       ? (n16 - kXeFitqV4InlineMinN16)
+                       : kXeFitqV4SentinelN16;
     return (low_flags & 0xFFFFu) | ((enc & 0xFFu) << 16) | ((static_cast<uint32_t>(cb) & 0x3u) << 24);
 }
 
@@ -287,16 +290,17 @@ inline bool parse_xefitq_v4_header(std::span<const uint32_t> raw, XeFitqV4Header
     } else {
         if (frac > 15u) return fail("KroQ p_extra out of range (0..15)");
         n16 = ka * 16u + frac;
-        if (!xefitq_v4_valid_n16_v41(n16)) return fail("KroQ n16 out of range [24, 96]");
+        if (!xefitq_v4_valid_n16_v41(n16)) return fail("KroQ n16 out of range [12, 96]");
         if (words_per_tile != n16) return fail("KroQ words_per_tile != n16");
         if ((flags >> 26) != 0u) return fail("KroQ reserved flag bits [31:26] non-zero");
 
         const uint32_t byte16 = (flags >> 16) & 0xFFu;
         const uint32_t hi2 = (flags >> 24) & 0x3u;
-        const uint32_t expect_enc = (n16 <= kXeFitqV4InlineMaxN16) ? (n16 - kXeFitqV4MinN16) : kXeFitqV4SentinelN16;
+        const bool inline_n16 = (n16 >= kXeFitqV4InlineMinN16 && n16 <= kXeFitqV4InlineMaxN16);
+        const uint32_t expect_enc = inline_n16 ? (n16 - kXeFitqV4InlineMinN16) : kXeFitqV4SentinelN16;
 
         if (hi2 == 0u) {
-            if (n16 <= kXeFitqV4InlineMaxN16) {
+            if (inline_n16) {
                 XeFitqV4Codebook desc_cb{};
                 uint32_t desc_n16 = 0u;
                 if (xefitq_v4_decode_xftq_byte(static_cast<uint8_t>(byte16), desc_cb, desc_n16) && desc_n16 == n16) {

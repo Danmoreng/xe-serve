@@ -225,6 +225,7 @@ SUITES = [
         opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
     py("test_kroq_ocl_abi_cpu"),
+    py("test_kroq_v4_abi_check"),
     cpp("test_propose_finish_pool_cpu", opt=["-O1", "-g", "-fsanitize=thread"], flags=PTHREAD),
     # Needs the tokenizer and structured-output sources.
     cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
@@ -329,7 +330,7 @@ SUITES = [
     cpp("test_nemotron_h_prefix_cache_cpu"),
     py("test_nemotron_h_cascade3_tokenizer"),
     cpp("test_nemochonk_cpu", flags=["-ffp-contract=off"]),
-    cpp("test_nemochonk_exl3_multigpu_cpu", flags=PTHREAD),
+    cpp("test_nemochonk_exl3_multigpu_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
     cpp("test_nemochonk_exl3_pack_cache_cpu"),
     cpp("test_xe_host_cache_cpu"),
     cpp("test_nemochonk_slot_rows_cpu"),

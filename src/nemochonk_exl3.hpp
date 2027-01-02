@@ -342,6 +342,35 @@ inline std::vector<NcExl3StageLayer> nc_exl3_stage_moe_layers(const NemoChonkCon
     return layers;
 }
 
+struct NcKroqStage {
+    std::vector<std::string> prefixes;
+    std::vector<int> tags;
+};
+
+inline NcKroqStage nc_kroq_stage_moe_layers(const NemoChonkConfig& c, int bb, int be, bool load_mtp) {
+    NcKroqStage stage;
+    if (load_mtp && be == c.num_blocks()) {
+        stage.prefixes.emplace_back("mtp_layers.0.");
+        stage.tags.push_back(9999);
+    }
+    for (int i = bb; i < be; ++i) {
+        const auto& b = c.blocks.at(static_cast<size_t>(i));
+        if (b.ffn != NemoChonkFfnKind::ShortcutMoe) continue;
+        stage.prefixes.push_back("layers." + std::to_string(b.ffn_sublayer) + ".");
+        stage.tags.push_back(b.block_idx);
+    }
+    return stage;
+}
+
+template<class Blocks, class Mtp>
+inline auto& nc_kroq_stage_moe(Blocks& blocks, Mtp& mtp, int bb, int tag) {
+    if (tag == 9999 && mtp.loaded) return mtp.moe;
+    if (tag < bb || tag == 9999 || static_cast<size_t>(tag - bb) >= blocks.size() ||
+        blocks[static_cast<size_t>(tag - bb)].spec.moe_idx < 0)
+        throw std::runtime_error("NemoChonk KroQ: invalid stage MoE tag");
+    return blocks[static_cast<size_t>(tag - bb)].moe;
+}
+
 inline std::vector<int> nc_exl3_owned_experts(int num_experts, int ep_rank, int ep_size) {
     std::vector<int> out;
     const int local_e = dsv41_ep_local_count(num_experts, ep_rank, ep_size);

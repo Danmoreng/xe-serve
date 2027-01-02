@@ -28,29 +28,34 @@ namespace i8tiers {
 //
 // A module stored in a W8A16 INT8 tier ships exactly two tensors and nothing else:
 //   <module>.i8_weight : I8  [N, K] row-major (routed experts: [E, N, K])
-//   <module>.i8_scale  : F32 [N, K/128] for int8_g128, F32 [N] for int8_had128
+//   <module>.i8_scale  : F32 [N, K/128] for int8_g128, F32 [N] for int8_had128,
+//                        BF16 [N, K/32] for int8_g32 (dense-only, e.g. hyper-connections)
 //                        (routed experts: F32 [E, N, K/128], int8_g128 only)
 // int8_g128:   y[m][n] = sum_g s[n][g] * sum_{k in g} x[m][k] * w[n][k]   (g = 128-wide K groups)
+// int8_g32:    y[m][n] = sum_g s_bf16[n][g] * sum_{k in g} x[m][k] * w[n][k] (g = 32-wide K groups)
 // int8_had128: one symmetric scale per row; the cutter stores w'[n] = FWHT128(signs * w[n]) per
 //              128-block and the engine feeds FWHT128(signs * x) (signs_by_k_) into the same dot product.
 // ---------------------------------------------------------------------------
 inline constexpr int kGroup = 128;    // K per int8_g128 scale, and the FWHT block of int8_had128
+inline constexpr int kGroup32 = 32;   // K per int8_g32 BF16 scale (hyper-connection W8A16 VNNI path)
 inline constexpr int kHadBlock = 128;
 inline constexpr int kColTile = 16;   // every INT8 kernel tiles N in 16-column blocks
 
 struct Meta {
-    int group_size = 0; // 128 = int8_g128, 0 = per-row scale
+    int group_size = 0; // 128 = int8_g128, 32 = int8_g32, 0 = per-row scale
     int had_block = 0;  // 128 = int8_had128 (weights FWHT-128 rotated), 0 = not rotated
 
     bool same(const Meta& o) const { return group_size == o.group_size && had_block == o.had_block; }
 };
 
 inline bool i8_is_g128(const Meta& m) { return m.group_size == kGroup && m.had_block == 0; }
+inline bool i8_is_g32(const Meta& m)  { return m.group_size == kGroup32 && m.had_block == 0; }
 inline bool i8_is_had128(const Meta& m) { return m.group_size == 0 && m.had_block == kHadBlock; }
-inline bool i8_is_known(const Meta& m) { return i8_is_g128(m) || i8_is_had128(m); }
+inline bool i8_is_known(const Meta& m) { return i8_is_g128(m) || i8_is_had128(m) || i8_is_g32(m); }
 
 inline std::string i8_describe(const Meta& m) {
     if (i8_is_g128(m)) return "int8_g128";
+    if (i8_is_g32(m)) return "int8_g32";
     if (i8_is_had128(m)) return "int8_had128";
     return "unsupported (group_size=" + std::to_string(m.group_size) +
            ", had_block=" + std::to_string(m.had_block) + ")";
@@ -81,10 +86,10 @@ struct TensorInfo {
 // Shapes a full INT8 module must have for its tier and geometry (i8_weight, then i8_scale).
 inline void i8_expected_shapes(const Meta& meta, bool is_moe, int E, int K, int N,
                                std::vector<int64_t>& w_exp, std::vector<int64_t>& s_exp) {
-    const int64_t G = K / kGroup;
     w_exp = is_moe ? std::vector<int64_t>{E, N, K} : std::vector<int64_t>{N, K};
-    if (is_moe)                s_exp = {E, N, G};
-    else if (i8_is_g128(meta)) s_exp = {N, G};
+    if (is_moe)                s_exp = {E, N, K / kGroup};
+    else if (i8_is_g128(meta)) s_exp = {N, K / kGroup};
+    else if (i8_is_g32(meta))  s_exp = {N, K / kGroup32};
     else                       s_exp.assign(1, N); // Avoid GCC 12's -Warray-bounds on a one-element initializer list.
 }
 
@@ -96,7 +101,10 @@ inline std::string i8_validate_module(const Meta& meta, const TensorInfo& w, con
     if (is_moe && !i8_is_g128(meta)) {
         return "routed experts support int8_g128 only (declared " + i8_describe(meta) + ")";
     }
-    if (K <= 0 || K % kGroup != 0) return "K=" + std::to_string(K) + " is not a positive multiple of 128";
+    const int k_req = i8_is_g32(meta) ? kGroup32 : kGroup;
+    if (K <= 0 || K % k_req != 0) {
+        return "K=" + std::to_string(K) + " is not a positive multiple of " + std::to_string(k_req);
+    }
     if (N <= 0 || N % kColTile != 0) return "N=" + std::to_string(N) + " is not a positive multiple of 16";
     if (is_moe && E <= 0) return "E must be positive (got " + std::to_string(E) + ")";
     std::vector<int64_t> w_exp, s_exp;
@@ -105,13 +113,18 @@ inline std::string i8_validate_module(const Meta& meta, const TensorInfo& w, con
     if (!i8_shape_is(w.shape, w_exp)) {
         return "i8_weight shape must be " + i8_shape_str(w_exp) + " (got " + i8_shape_str(w.shape) + ")";
     }
-    if (s.dtype != "F32") return "i8_scale dtype must be F32 (got " + s.dtype + ")";
+    const bool bf16_scales = i8_is_g32(meta);
+    const char* want_sdtype = bf16_scales ? "BF16" : "F32";
+    const size_t scale_elem_bytes = bf16_scales ? sizeof(uint16_t) : sizeof(float);
+    if (s.dtype != want_sdtype) {
+        return std::string("i8_scale dtype must be ") + want_sdtype + " (got " + s.dtype + ")";
+    }
     if (!i8_shape_is(s.shape, s_exp)) {
         return "i8_scale shape must be " + i8_shape_str(s_exp) + " for " + i8_describe(meta) +
                " (got " + i8_shape_str(s.shape) + ")";
     }
     if (w.nbytes != (size_t)i8_numel(w_exp)) return "i8_weight byte count does not match its shape";
-    if (s.nbytes != (size_t)i8_numel(s_exp) * sizeof(float)) return "i8_scale byte count does not match its shape";
+    if (s.nbytes != (size_t)i8_numel(s_exp) * scale_elem_bytes) return "i8_scale byte count does not match its shape";
     return "";
 }
 
@@ -174,7 +187,7 @@ public:
         throw std::runtime_error(
             "Fail-closed: " + module + " carries .i8_weight but config.json does not declare its INT8 tier: set "
             "quantization_config.quantized_modules[\"" + module + "\"] = {\"bits\": 8, \"group_size\": .., \"had_block\": ..} "
-            "(int8_g128 = 128/0, int8_had128 = 0/128) or a checkpoint-wide quantization_config.int8 default");
+            "(int8_g128 = 128/0, int8_g32 = 32/0, int8_had128 = 0/128) or a checkpoint-wide quantization_config.int8 default");
     }
 
     bool has_module(const std::string& module) const { return modules_.count(module) > 0; }
@@ -195,7 +208,8 @@ private:
         m.had_block = rd("had_block");
         if (!i8_is_known(m)) {
             throw std::runtime_error("Fail-closed: " + where + " declares an unsupported INT8 tier (" + i8_describe(m) +
-                                     "); need group_size 128 / had_block 0 (int8_g128) or group_size 0 / had_block 128 (int8_had128)");
+                                     "); need group_size 128 / had_block 0 (int8_g128), group_size 32 / had_block 0 (int8_g32), "
+                                     "or group_size 0 / had_block 128 (int8_had128)");
         }
         return m;
     }
@@ -414,6 +428,128 @@ inline void i8_had128_fold_weights(const float* w, int n, int k, const int8_t* s
             for (int i = 0; i < kHadBlock; ++i) t[i] = w[(size_t)r * k + b + i] * (float)signs[b + i];
             i8_fwht128(t);
             std::memcpy(out + (size_t)r * k + b, t, kHadBlock * sizeof(float));
+        }
+    }
+}
+
+inline float i8_bf16_to_f32(uint16_t b) {
+    const uint32_t u = (uint32_t)b << 16;
+    float r;
+    std::memcpy(&r, &u, 4);
+    return r;
+}
+
+// Device scale layout for int8_g32 W8A16 VNNI HC kernels:
+//   [N, K/32] row-major BF16 -> [N/16, K/32, 16] BF16 (fail-closed on NaN / Inf / negative scales).
+inline std::vector<uint16_t> i8_pack_g32_scales(const uint16_t* src_row_major, int N, int K) {
+    if ((N & 15) != 0 || (K & 31) != 0 || N <= 0 || K <= 0) {
+        throw std::runtime_error("i8_pack_g32_scales requires positive N % 16 == 0 and K % 32 == 0");
+    }
+    const int nb_tot = N >> 4;
+    const int k32 = K >> 5;
+    std::vector<uint16_t> dst((size_t)nb_tot * k32 * 16u);
+    for (int nb = 0; nb < nb_tot; ++nb) {
+        for (int kb = 0; kb < k32; ++kb) {
+            uint16_t* out = dst.data() + ((size_t)nb * k32 + kb) * 16u;
+            for (int lane = 0; lane < 16; ++lane) {
+                const uint16_t sb = src_row_major[(size_t)(nb * 16 + lane) * k32 + kb];
+                const float sf = i8_bf16_to_f32(sb);
+                if (!std::isfinite(sf) || sf < 0.0f) {
+                    throw std::runtime_error("Fail-closed: int8_g32 i8_scale contains non-finite or negative BF16 value");
+                }
+                out[lane] = sb;
+            }
+        }
+    }
+    return dst;
+}
+
+// Reference int8_g32 quantization matching KROQ_V4_ABI_CONTRACT §A.4 and runtime load-time HC quantization
+// bit-for-bit: produces row-major q [N, K] I8 and row-major s_bf16 [N, K/32] BF16.
+inline void i8_quant_g32_bf16_ref(const uint16_t* src_bf16, int N, int K,
+                                  std::vector<int8_t>& out_q, std::vector<uint16_t>& out_s_row_major) {
+    if ((N & 15) != 0 || (K & 31) != 0 || N <= 0 || K <= 0) {
+        throw std::runtime_error("i8_quant_g32_bf16_ref requires positive N % 16 == 0 and K % 32 == 0");
+    }
+    const int k32 = K >> 5;
+    out_q.resize((size_t)N * K);
+    out_s_row_major.resize((size_t)N * k32);
+    for (int r = 0; r < N; ++r) {
+        const uint16_t* row = src_bf16 + (size_t)r * K;
+        int8_t* dst = out_q.data() + (size_t)r * K;
+        for (int kb = 0; kb < k32; ++kb) {
+            const uint16_t* grp = row + (size_t)kb * 32u;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                amax = std::max(amax, std::fabs(i8_bf16_to_f32(grp[i])));
+            }
+            const float sc_f = std::max(amax, 1e-12f) / 127.0f;
+            uint16_t sc_bf16 = i8_f32_to_bf16(sc_f);
+            float sc_exact = i8_bf16_to_f32(sc_bf16);
+            if (sc_exact < 1e-12f) {
+                sc_exact = 1e-12f;
+                sc_bf16 = i8_f32_to_bf16(sc_exact);
+            }
+            out_s_row_major[(size_t)r * k32 + kb] = sc_bf16;
+            const float inv = 1.0f / sc_exact;
+            for (int i = 0; i < 32; ++i) {
+                dst[(size_t)kb * 32u + i] = i8_quantize_one(i8_bf16_to_f32(grp[i]), inv);
+            }
+        }
+    }
+}
+
+// Self-describing INT8-row embed_tokens contract (KROQ_V4_ABI_CONTRACT §B):
+//   embed_tokens.i8_weight : I8  [vocab_size, hidden_size]
+//   embed_tokens.i8_scale  : F32 [vocab_size] (strictly 1D; finite & >= 0)
+// Returns "" on valid metadata, else the fail-closed reason.
+inline std::string i8_validate_embed_tokens(const TensorInfo& w, const TensorInfo& s,
+                                            int vocab_size, int hidden_size) {
+    if (vocab_size <= 0 || hidden_size <= 0) {
+        return "invalid embed_tokens geometry (vocab_size=" + std::to_string(vocab_size) +
+               ", hidden_size=" + std::to_string(hidden_size) + ")";
+    }
+    const std::vector<int64_t> w_exp = {vocab_size, hidden_size};
+    std::vector<int64_t> s_exp;
+    s_exp.assign(1, vocab_size);
+    if (w.dtype != "I8") return "embed_tokens.i8_weight dtype must be I8 (got " + w.dtype + ")";
+    if (!i8_shape_is(w.shape, w_exp)) {
+        return "embed_tokens.i8_weight shape must be " + i8_shape_str(w_exp) + " (got " + i8_shape_str(w.shape) + ")";
+    }
+    if (w.nbytes != (size_t)vocab_size * (size_t)hidden_size) {
+        return "embed_tokens.i8_weight byte count does not match its shape";
+    }
+    if (s.dtype != "F32") return "embed_tokens.i8_scale dtype must be F32 (got " + s.dtype + ")";
+    if (!i8_shape_is(s.shape, s_exp)) {
+        return "embed_tokens.i8_scale shape must be " + i8_shape_str(s_exp) + " (got " + i8_shape_str(s.shape) + ")";
+    }
+    if (s.nbytes != (size_t)vocab_size * sizeof(float)) {
+        return "embed_tokens.i8_scale byte count does not match its shape";
+    }
+    return "";
+}
+
+// Validates all per-row scales (finite & >= 0) before dequantizing into host BF16 [vocab, hidden]:
+//   out_bf16[r, c] = bf16_rne(float(q[r, c]) * s[r])
+inline void i8_dequant_embed_tokens_bf16(const int8_t* q, const float* s,
+                                         int vocab_size, int hidden_size,
+                                         uint16_t* out_bf16) {
+    if (!q || !s || !out_bf16 || vocab_size <= 0 || hidden_size <= 0) {
+        throw std::runtime_error("Fail-closed: invalid arguments to i8_dequant_embed_tokens_bf16");
+    }
+    for (int r = 0; r < vocab_size; ++r) {
+        const float sr = s[r];
+        if (!std::isfinite(sr) || sr < 0.0f) {
+            throw std::runtime_error("Fail-closed: embed_tokens.i8_scale[" + std::to_string(r) +
+                                     "] is non-finite or negative");
+        }
+    }
+    for (int r = 0; r < vocab_size; ++r) {
+        const float sr = s[r];
+        const int8_t* qr = q + (size_t)r * (size_t)hidden_size;
+        uint16_t* dst = out_bf16 + (size_t)r * (size_t)hidden_size;
+        for (int c = 0; c < hidden_size; ++c) {
+            dst[c] = i8_f32_to_bf16(static_cast<float>(qr[c]) * sr);
         }
     }
 }

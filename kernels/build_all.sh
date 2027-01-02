@@ -366,29 +366,43 @@ TARGETS = [
      3, True, None),
     # Optional XeFITQ v4.1 decode, speculative verify, Zipf-MCKP embed gather & rotated LoRA merge
     # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    # 82 = 73 + 9 (Phase B3 Crown: solo/pair/triple SIMD32 M=1 for k3p5, k5, and gen_even [12..96]).
+    # 91 = 82 + 9 (Crown v2.1 Zipf lm_head: M=1 k4p5/k5/gen_even + batched M=2..16 XMX k4/k3p5/k4p5/k5/k6/gen_even).
+    # 92 = 91 + 1 (Crown v2.3: xefitq_v4_quad_dec_m1_s32_gen_even).
+    # 106 = 92 + 14 (H2: 1 solo k6 + 5 flattened-1D L=1024 pair/triple + 2 fused shared-expert M=1 + 6 pre-rot Zipf M=1/M=16).
     ("xefitq_v4_decode", "xefitq_v4_decode.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     73, True, None),
-    # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 fallback + 1/8 bpw Bresenham strips)
+     106, True, None),
+    # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 VNNI & fallback + 1/8 bpw Bresenham strips)
     # (kernels/xefitq_v4_prefill.cl): auto-large-GRF (eu=8 ActQ/Strip, eu=4 XMX GEMM), 0-spill gated on bmg_g21 & bmg_g31.
     # 55 = 57 - 2 dead kernels (xefitq_v4_prefill_had16_actq_s8_sat, xefitq_v4_prefill_had16_actq_s8_f16bias).
+    # 63 = 55 + 8 (Exact-FP16: rot_f16_multi{2,3} + strip_f16_vnni_{k5,k5p5,k6,generic} + gemm_f16_vnni_{32x32,128x128}).
+    # 70 = 63 + 7 (H2: multi-WG rot_f16_multi{2,3}_mwg_h2 + Muse multi4 / attn_sigmoid_gate / silu_mul rot_f16_mwg_h2 + 0-ULP had128_actq_s8_multi{2,4}).
     ("xefitq_v4_prefill", "xefitq_v4_prefill.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-enable-auto-large-GRF-mode",
-     55, True, None),
-    # Optional KroQ / XeFITQ v4.1 single-pass direct-register INT8 XMX batch/spec-verify (M=2..32, H_128_out)
+     70, True, None),
+    # Optional KroQ / XeFITQ v4.1 single-pass direct-register INT8 & Exact-FP16 XMX batch/spec-verify (M=2..32, H_128_out)
     # (kernels/xefitq_v4_batch_xmx.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    # 36 = 23 (INT8 0x3600) + 13 (Exact-FP16 Horner cubic02 m16/m32 + f16 splitk_epilogue).
+    # 40 = 36 + 4 (H2: 2-barrier mixed-even Exact-FP16 dense/pair/triple/quad m16).
     ("xefitq_v4_batch_xmx", "xefitq_v4_batch_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     23, True, None),
+     40, True, None),
     # Optional KroQ / XeFITQ v4.1 GPU-driven grouped MoE kernels (256-GRF M=128 + M=64 g128 + W10B M192 g128 + bucketed XMX)
     # (kernels/xefitq_v4_moe.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    # 75 = 66 + 5 (grp_xmx_m32_g128_{k4,k3,k3p5,k5,generic}) + 4 (pre_m64_g128_{t512,t256}{,_silu}_generic).
+    # 83 = 75 + 4 (Exact-FP16 bucket_rot_f16, bucket_rot_f16_gu, bucket_silu_rot_f16, grp_xmx_f16_m32_generic) + 4 (pre_m128_g128_{t512,t256}{,_silu}_generic).
+    # 87 = 83 + 4 (H2: pre-rot M=1 MoE rot_gu/gateup_silu/down + specialized grp_xmx_f16_m32_h2).
     ("xefitq_v4_moe", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     66, True, None),
+     87, True, None),
     # Optional 128-GRF companion for decode / small-batch / bucket-actq (row + g128 + tile_g128) / fused-actq kernels in kernels/xefitq_v4_moe.cl (2x thread occupancy).
+    # 37 = 32 + 5 (Phase B3 Crown: grp_xmx_m32_g128_{k4,k3,k3p5,k5,generic}).
+    # 41 = 37 + 4 (Exact-FP16 bucket_rot_f16, bucket_rot_f16_gu, bucket_silu_rot_f16, grp_xmx_f16_m32_generic).
+    # 45 = 41 + 4 (H2: pre-rot M=1 MoE rot_gu/gateup_silu/down + specialized grp_xmx_f16_m32_h2).
     ("xefitq_v4_moe_decode128", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXF_MOE_DECODE128_ONLY",
-     32, True, None),
+     45, True, None),
     # Optional MiniCPM-o 5.5 kernels (device-indexed INT4 g128 & BF16 MoE, 32M x 64N XMX worklist prefill,
     # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
     # 47 = 49 - 2 dead kernels (mcpo_gelu_tanh_bf16, mcpo_gelu_exact_bf16); decode128 prunes 5 prefill-only kernels (14 -> 7).

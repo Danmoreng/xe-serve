@@ -1961,6 +1961,143 @@ static void test_page_backed_cow_blocks() {
     }
 }
 
+static void test_kroq_v4_int8_g32_and_embed_row() {
+    using namespace xe2::i8tiers;
+    // 1. int8_g32 tier tags, config.json declaration (Form 1 & Form 2), dense-only enforcement.
+    const Meta g32{32, 0};
+    CHECK(i8_is_g32(g32));
+    CHECK(i8_is_known(g32));
+    CHECK(i8_describe(g32) == "int8_g32");
+    CHECK(!i8_is_known(Meta{32, 128}));
+
+    const I8TierTable form1 = I8TierTable::from_config(JsonParser::parse(
+        R"({"int8": {"group_size": 32, "had_block": 0}})"));
+    CHECK(form1.has_default());
+    CHECK(form1.resolve("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down").same(g32));
+
+    const I8TierTable form2 = I8TierTable::from_config(JsonParser::parse(
+        R"({"quantized_modules": {
+              "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down": {"bits": 8, "group_size": 32, "had_block": 0},
+              "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up":   {"bits": 8, "group_size": 32, "had_block": 0},
+              "model.language_model.layers.0.mlp.shared_expert.gate_proj": {"kroq_n16": 80}
+            }})"));
+    CHECK(form2.resolve("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down").same(g32));
+    CHECK(form2.resolve("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up").same(g32));
+    CHECK(!form2.has_module("model.language_model.layers.0.mlp.shared_expert.gate_proj"));
+
+    // 2. int8_g32 tensor validation: BF16 scales [N, K/32], dense-only (MoE rejected), K%32, N%16.
+    auto ti_bf16 = [](std::vector<int64_t> sh, bool exact = true) {
+        TensorInfo t{"BF16", std::move(sh), 0};
+        const int64_t n = i8_numel(t.shape);
+        t.nbytes = exact ? (size_t)n * sizeof(uint16_t) : (size_t)n * sizeof(uint16_t) + 7;
+        return t;
+    };
+    CHECK(i8_validate_module(g32, ti("I8", {256, 8192}), ti_bf16({256, 256}), false, 0, 8192, 256) == "");
+    CHECK(i8_validate_module(g32, ti("I8", {8192, 256}), ti_bf16({8192, 8}),  false, 0, 256, 8192) == "");
+    CHECK(i8_validate_module(g32, ti("I8", {16, 96}),    ti_bf16({16, 3}),    false, 0, 96, 16) == ""); // K=96 (%32, not %128)
+    CHECK(i8_validate_module(g32, ti("I8", {4, 64, 256}), ti_bf16({4, 64, 8}), true, 4, 256, 64).find("int8_g128 only") != std::string::npos);
+    CHECK(i8_validate_module(g32, ti("I8", {256, 8192}), ti("F32", {256, 256}), false, 0, 8192, 256).find("BF16") != std::string::npos);
+    CHECK(i8_validate_module(g32, ti("I8", {256, 8192}), ti_bf16({256, 64}), false, 0, 8192, 256).find("[256, 256]") != std::string::npos);
+    CHECK(i8_validate_module(g32, ti("I8", {256, 8192}), ti_bf16({256, 256}, false), false, 0, 8192, 256).find("byte count") != std::string::npos);
+    CHECK(i8_validate_module(g32, ti("I8", {16, 48}),    ti_bf16({16, 1}),    false, 0, 48, 16).find("multiple of 32") != std::string::npos);
+
+    // 3. Bit-exact parity between KROQ_V4_ABI_CONTRACT §A.4 pre-quantization + VNNI/scale pack
+    //    and runtime BF16->INT8-g32 load-time quantization (incl. zeros, subnormals, extreme magnitudes).
+    {
+        constexpr int N = 32, K = 256, k32 = K / 32;
+        std::mt19937 rng(20261231);
+        std::uniform_real_distribution<float> uni(-3.5f, 3.5f);
+        std::vector<uint16_t> w_bf16((size_t)N * K);
+        for (int r = 0; r < N; ++r) {
+            for (int k = 0; k < K; ++k) {
+                float v = uni(rng);
+                if (r == 0 && k < 32) v = 0.0f;           // all-zero group -> runtime 1e-12 floor
+                else if (r == 1 && k < 32) v = 1e-20f;    // sub-floor tiny magnitude
+                else if (r == 2 && k == 5) v = -64.0f;    // outlier
+                w_bf16[(size_t)r * K + k] = i8_f32_to_bf16(v);
+            }
+        }
+        // Path A: §A.4 pre-quantized on disk -> i8_pack_vnni + i8_pack_g32_scales
+        std::vector<int8_t> q_disk;
+        std::vector<uint16_t> s_disk;
+        i8_quant_g32_bf16_ref(w_bf16.data(), N, K, q_disk, s_disk);
+        const std::vector<uint32_t> vnni_disk = i8_pack_vnni(q_disk.data(), N, K);
+        const std::vector<uint16_t> sg32_disk = i8_pack_g32_scales(s_disk.data(), N, K);
+
+        // Path B: direct runtime load-time quantize_bf16_to_int8_g32 layout
+        std::vector<int8_t> q_rt((size_t)N * K);
+        std::vector<uint16_t> sg32_rt((size_t)(N / 16) * k32 * 16);
+        for (int r = 0; r < N; ++r) {
+            const int nb = r >> 4, lane = r & 15;
+            for (int kb = 0; kb < k32; ++kb) {
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    amax = std::max(amax, std::fabs(i8_bf16_to_f32(w_bf16[(size_t)r * K + kb * 32 + i])));
+                }
+                float sc_f = std::max(amax, 1e-12f) / 127.0f;
+                uint16_t sc_bf16 = i8_f32_to_bf16(sc_f);
+                float sc_exact = i8_bf16_to_f32(sc_bf16);
+                if (sc_exact < 1e-12f) { sc_exact = 1e-12f; sc_bf16 = i8_f32_to_bf16(sc_exact); }
+                sg32_rt[((size_t)nb * k32 + kb) * 16 + lane] = sc_bf16;
+                const float inv = 1.0f / sc_exact;
+                for (int i = 0; i < 32; ++i) {
+                    int q = (int)std::lrintf(i8_bf16_to_f32(w_bf16[(size_t)r * K + kb * 32 + i]) * inv);
+                    q = std::max(-127, std::min(127, q));
+                    q_rt[(size_t)r * K + kb * 32 + i] = (int8_t)q;
+                }
+            }
+        }
+        const std::vector<uint32_t> vnni_rt = i8_pack_vnni(q_rt.data(), N, K);
+        CHECK(vnni_disk == vnni_rt);
+        CHECK(sg32_disk == sg32_rt);
+
+        // Fail-closed scale validation in i8_pack_g32_scales (NaN, Inf, negative BF16 scales).
+        std::vector<uint16_t> bad_s = s_disk;
+        bad_s[3] = 0x7FC0u; // NaN BF16
+        CHECK(throws_with([&] { (void)i8_pack_g32_scales(bad_s.data(), N, K); }, "non-finite or negative"));
+        bad_s[3] = 0x7F80u; // +Inf BF16
+        CHECK(throws_with([&] { (void)i8_pack_g32_scales(bad_s.data(), N, K); }, "non-finite or negative"));
+        bad_s[3] = 0xBF80u; // -1.0 BF16
+        CHECK(throws_with([&] { (void)i8_pack_g32_scales(bad_s.data(), N, K); }, "non-finite or negative"));
+    }
+
+    // 4. INT8-row embed_tokens validation & exact dequant (KROQ_V4_ABI_CONTRACT §B).
+    {
+        constexpr int V = 8, H = 16;
+        CHECK(i8_validate_embed_tokens(ti("I8", {V, H}), ti("F32", {V}), V, H) == "");
+        // Fail-closed matrix: wrong dtype, [V, 1] 2D scale shape, wrong shape, wrong nbytes.
+        CHECK(i8_validate_embed_tokens(ti("BF16", {V, H}), ti("F32", {V}), V, H).find("must be I8") != std::string::npos);
+        CHECK(i8_validate_embed_tokens(ti("I8", {V, H}), ti("BF16", {V}), V, H).find("must be F32") != std::string::npos);
+        CHECK(i8_validate_embed_tokens(ti("I8", {V, H}), ti("F32", {V, 1}), V, H).find("shape must be [8]") != std::string::npos);
+        CHECK(i8_validate_embed_tokens(ti("I8", {V, H + 1}), ti("F32", {V}), V, H).find("shape must be [8, 16]") != std::string::npos);
+        CHECK(i8_validate_embed_tokens(ti("I8", {V, H}, false), ti("F32", {V}), V, H).find("byte count") != std::string::npos);
+        CHECK(i8_validate_embed_tokens(ti("I8", {V, H}), ti("F32", {V}, false), V, H).find("byte count") != std::string::npos);
+
+        // Exact dequant bf16_rne(float(q[r,c]) * s[r]) + fail-closed NaN / Inf / negative scales.
+        std::vector<int8_t> eq((size_t)V * H);
+        std::vector<float> es((size_t)V);
+        for (int r = 0; r < V; ++r) {
+            es[r] = (r == 0) ? 0.0f : (0.00125f * (float)(r + 1));
+            for (int c = 0; c < H; ++c) eq[(size_t)r * H + c] = (int8_t)(((r * 19 + c * 11) % 255) - 127);
+        }
+        std::vector<uint16_t> out((size_t)V * H, 0xFFFFu);
+        i8_dequant_embed_tokens_bf16(eq.data(), es.data(), V, H, out.data());
+        for (int r = 0; r < V; ++r) {
+            for (int c = 0; c < H; ++c) {
+                const uint16_t want = i8_f32_to_bf16(static_cast<float>(eq[(size_t)r * H + c]) * es[r]);
+                CHECK(out[(size_t)r * H + c] == want);
+            }
+        }
+        std::vector<float> bad_es = es;
+        bad_es[2] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(throws_with([&] { i8_dequant_embed_tokens_bf16(eq.data(), bad_es.data(), V, H, out.data()); }, "non-finite or negative"));
+        bad_es[2] = std::numeric_limits<float>::infinity();
+        CHECK(throws_with([&] { i8_dequant_embed_tokens_bf16(eq.data(), bad_es.data(), V, H, out.data()); }, "non-finite or negative"));
+        bad_es[2] = -1e-6f;
+        CHECK(throws_with([&] { i8_dequant_embed_tokens_bf16(eq.data(), bad_es.data(), V, H, out.data()); }, "non-finite or negative"));
+    }
+}
+
 int main() {
     SECTION("INT8 tier tags: int8_g128 / int8_had128, VNNI (0,0) and unknown pairs rejected", test_tags);
     SECTION("fail-closed module validation: accept matrix + one reason per contract violation", test_validation);
@@ -1986,6 +2123,8 @@ int main() {
             test_miss_inspector_names_dropped_snapshots);
     SECTION("page-backed COW blocks: zero-filled, and freed or evicted snapshots leave the resident set",
             test_page_backed_cow_blocks);
+    SECTION("KroQ v4 ABI: int8_g32 pre-quantized HC (bit-exact vs runtime) + INT8-row embed_tokens",
+            test_kroq_v4_int8_g32_and_embed_row);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;

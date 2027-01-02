@@ -219,6 +219,7 @@ private:
     void* d_xf_a8_ = nullptr;
     void* d_xf_sx_ = nullptr;
     void* d_xf_strip_ = nullptr;
+    size_t xf_sx_bytes_ = 0;
     size_t xf_strip_bytes_ = 0;
     int xf_max_rows_ = 0;
     void* d_xf_part_ = nullptr;

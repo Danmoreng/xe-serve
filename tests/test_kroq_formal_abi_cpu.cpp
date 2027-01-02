@@ -178,7 +178,8 @@ void test_n16_bresenham_and_wire_bijections() {
         }
     }
     CHECK(!xefitq_v4_valid_n16_v41(0u));
-    CHECK(!xefitq_v4_valid_n16_v41(23u));
+    CHECK(!xefitq_v4_valid_n16_v41(11u));
+    CHECK(xefitq_v4_valid_n16_v41(12u));
     CHECK(!xefitq_v4_valid_n16_v41(97u));
 
     // Exhaustive 1-byte descriptor bijection over all 256 bytes and (cb, n16) domain.
@@ -190,7 +191,7 @@ void test_n16_bresenham_and_wire_bijections() {
         if (ok) {
             ++valid_byte_count;
             CHECK(static_cast<uint32_t>(cb) <= 3u);
-            CHECK(n16 >= kXeFitqV4MinN16 && n16 <= kXeFitqV4InlineMaxN16);
+            CHECK(n16 >= kXeFitqV4InlineMinN16 && n16 <= kXeFitqV4InlineMaxN16);
             CHECK(!(cb == XeFitqV4Codebook::XePairV4 && n16 > kXeFitqV4PairMaxN16));
             uint8_t reenc = 0u;
             CHECK(xefitq_v4_encode_xftq_byte(cb, n16, reenc));
@@ -212,7 +213,7 @@ void test_n16_bresenham_and_wire_bijections() {
         const auto cb = static_cast<XeFitqV4Codebook>(cid);
         for (uint32_t n16 = 0u; n16 <= 100u; ++n16) {
             uint8_t enc = 0xAAu;
-            const bool expect_ok = (n16 >= kXeFitqV4MinN16 && n16 <= kXeFitqV4InlineMaxN16) &&
+            const bool expect_ok = (n16 >= kXeFitqV4InlineMinN16 && n16 <= kXeFitqV4InlineMaxN16) &&
                                    !(cb == XeFitqV4Codebook::XePairV4 && n16 > kXeFitqV4PairMaxN16);
             CHECK(xefitq_v4_encode_xftq_byte(cb, n16, enc) == expect_ok);
             if (expect_ok) {
@@ -233,7 +234,7 @@ void test_n16_bresenham_and_wire_bijections() {
                 const auto cb = static_cast<XeFitqV4Codebook>(cid);
                 if (cb == XeFitqV4Codebook::XePairV4 && n16 > kXeFitqV4PairMaxN16) continue;
                 if (cb == XeFitqV4Codebook::XeTrellisV4B18 && sb != 18u) continue;
-                const bool is_inline = (n16 >= kXeFitqV4MinN16 && n16 <= kXeFitqV4InlineMaxN16);
+                const bool is_inline = (n16 >= kXeFitqV4InlineMinN16 && n16 <= kXeFitqV4InlineMaxN16);
                 // Extended n16 uses sentinel 0xFF and infers cb from state_bits.
                 const auto expect_cb = is_inline ? cb
                                                  : (sb == 18u ? XeFitqV4Codebook::XeTrellisV4B18
@@ -324,7 +325,7 @@ void test_n16_bresenham_and_wire_bijections() {
     { auto w = base; w[6] = 17u; reject_krq1(w, "state_bits==17 must fail"); }
     { auto w = base; w[11] = 63u; reject_krq1(w, "n_tiles mismatch must fail"); }
     { auto w = base; w[8] = 16u; reject_krq1(w, "frac==16 must fail"); }
-    { auto w = base; w[7] = 1u; w[8] = 7u; w[10] = 23u; reject_krq1(w, "n16==23 must fail"); }
+    { auto w = base; w[7] = 0u; w[8] = 11u; w[10] = 11u; reject_krq1(w, "n16==11 must fail"); }
     { auto w = base; w[7] = 6u; w[8] = 1u; w[10] = 97u; reject_krq1(w, "n16==97 must fail"); }
     { auto w = base; w[10] = 63u; reject_krq1(w, "words_per_tile!=n16 must fail"); }
     { auto w = base; w[9] |= (1u << 26); reject_krq1(w, "reserved [31:26] non-zero must fail"); }
@@ -675,10 +676,10 @@ void test_krz1_zipf_and_m1_vs_m16_parity() {
         const auto raw8 = make_xefitq_zipf_header_words(h);
         CHECK(!parse_xefitq_zipf_header(raw8, out, &err));
 
-        // tier_bpw_n16 out of [24, 96] rejection & corrupted block_prefix rejection.
+        // tier_bpw_n16 out of [12, 96] rejection & corrupted block_prefix rejection.
         h.block_size = 64u;
         XeFitqZipfIndex idx;
-        const std::array<uint16_t, 2> bpw_lo = {23u, 64u};
+        const std::array<uint16_t, 2> bpw_lo = {11u, 64u};
         const std::array<uint16_t, 2> bpw_hi = {64u, 97u};
         const std::array<uint16_t, 2> bpw_ok = {64u, 64u};
         const std::array<uint32_t, 3> bad_off = {0u, 64u, 129u};
@@ -791,8 +792,8 @@ void test_odirect_slab_and_moe_abi() {
         check_throws([&]() { (void)validate_odirect_slab(bad_proj, 1u, 0ULL, 0ULL, false); }, "n_proj=1");
         bad_proj.n_proj = 4u;
         check_throws([&]() { (void)validate_odirect_slab(bad_proj, 1u, 0ULL, 0ULL, false); }, "n_proj=4");
-        XeFitqMoeExpertShape bad_bpw{256u, 256u, 23u, true, true, 3u};
-        check_throws([&]() { (void)validate_odirect_slab(bad_bpw, 1u, 0ULL, 0ULL, false); }, "bpw=23");
+        XeFitqMoeExpertShape bad_bpw{256u, 256u, 11u, true, true, 3u};
+        check_throws([&]() { (void)validate_odirect_slab(bad_bpw, 1u, 0ULL, 0ULL, false); }, "bpw=11");
         bad_bpw.bpw_n16 = 97u;
         check_throws([&]() { (void)validate_odirect_slab(bad_bpw, 1u, 0ULL, 0ULL, false); }, "bpw=97");
         XeFitqMoeExpertShape bad_dim{250u, 256u, 64u, true, true, 3u};

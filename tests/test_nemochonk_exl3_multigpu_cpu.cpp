@@ -15,7 +15,9 @@
 #include "../src/xefitq_v4_moe_dispatch.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -112,6 +114,43 @@ static void test_pp_stage_partitioning() {
     CHECK(s1[2].layer_tag == 6 && s1[2].hf_prefix == "model.language_model.layers.6.ffn.");
     CHECK(s1[3].layer_tag == 7 && s1[3].hf_prefix == "model.language_model.layers.7.ffn.");
     CHECK(s1_no_mtp.size() == 3 && s1_no_mtp[0].layer_tag == 5);
+
+    const auto kr = nc_kroq_stage_moe_layers(c, 4, 8, true);
+    CHECK(kr.tags == (std::vector<int>{9999,5,6,7}));
+    CHECK(kr.prefixes == (std::vector<std::string>{"mtp_layers.0.","layers.11.","layers.13.","layers.15."}));
+    SafetensorsStore st;
+    auto add = [&](const std::string& base, uint32_t n, uint32_t k) {
+        const uint32_t flags = kroq_pack_v1_flags(kXeFitqV4FlagSuhIsFp16 | kXeFitqV4FlagFracBresenham,
+                                                  XeFitqV4Codebook::XeTrellisV4B16, 48u);
+        const std::array<uint32_t,12> hdr{kKroqMagicKrq1, kKroqWireVer1, n,k,n,k,16,3,0,flags,48,n*k/256};
+        st.add_virtual(base + ".kroq_v1.header", "U32", {12}, sizeof(hdr),
+                       [hdr](void* dst) { std::memcpy(dst, hdr.data(), sizeof(hdr)); });
+    };
+    const auto one = make_nano_like_config(1, true);
+    for (const std::string prefix : {"mtp_layers.0.", "layers.11.", "layers.13.", "layers.15."}) {
+        add(prefix + "experts.0.w1", 2048, 768);
+        add(prefix + "experts.0.w2", 768, 2048);
+    }
+    CHECK(nc_xefitq_expert_layouts(st, one, kr.prefixes).size() == 4);
+    CHECK(!nc_xefitq_has_linear(st, nc_exl3_expert_base(s1[1].hf_prefix, 0) + "w1"));
+    CHECK(nc_exl3_expert_base(kr.prefixes.at(0), 0) + "w1" == "mtp_layers.0.experts.0.w1");
+    CHECK(nc_exl3_expert_base(kr.prefixes.at(1), 0) + "w1" == "layers.11.experts.0.w1");
+    CHECK(nc_kroq_stage_moe_layers(c, 4, 8, false).tags == (std::vector<int>{5,6,7}));
+    CHECK(nc_kroq_stage_moe_layers(c, 0, 4, true).tags == (std::vector<int>{2,3}));
+    CHECK(nc_kroq_stage_moe_layers(c, 0, 2, false).tags.empty());
+    struct Block { NemoChonkBlockSpec spec; int moe = 0; };
+    struct Mtp { bool loaded = true; int moe = 0; } mtp;
+    std::vector<Block> blocks;
+    for (int i = 4; i < 8; ++i) blocks.push_back({c.blocks[i]});
+    nc_kroq_stage_moe(blocks, mtp, 4, kr.tags.at(1)) = 1;
+    nc_kroq_stage_moe(blocks, mtp, 4, kr.tags.at(0)) = 2;
+    CHECK(blocks[1].moe == 1 && blocks[0].moe == 0 && mtp.moe == 2);
+    mtp.loaded = false;
+    for (int tag : {-1, 3, 4, 8, 9999}) {
+        bool rejected = false;
+        try { (void)nc_kroq_stage_moe(blocks, mtp, 4, tag); } catch (const std::runtime_error&) { rejected = true; }
+        CHECK(rejected);
+    }
 
     // Disjoint union across --pp 2 stages covers every ShortcutMoe block exactly once + MTP once.
     std::set<int> seen;

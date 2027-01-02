@@ -1176,7 +1176,7 @@ void Inkling2Engine::alloc_state_and_scratch() {
     if (cfg_.is_xefitq_v4) {
         xefitq_x_h16_    = l0_.alloc_device((size_t)max_m_ * 3072 * sizeof(uint16_t), 64);
         xefitq_a_i8_     = l0_.alloc_device((size_t)max_m_ * 3072, 64);
-        xefitq_sx_       = l0_.alloc_device((size_t)max_m_ * sizeof(float), 64);
+        xefitq_sx_       = l0_.alloc_device((size_t)max_m_ * 24u * sizeof(float), 64);
         xefitq_strip_bytes_ = 1024ULL * 3072ULL * sizeof(uint16_t);
         xefitq_strip_    = l0_.alloc_device(xefitq_strip_bytes_, 64);
         xefitq_part_out_ = l0_.alloc_device((size_t)max_m_ * 6528 * sizeof(uint16_t), 64);
@@ -1332,23 +1332,35 @@ void Inkling2Engine::launch_xefitq_linear(const XeFitqV4Linear& lin, const void*
     const int n_pad = static_cast<int>(lin.hdr.n_pad);
     const int k_pad = static_cast<int>(lin.hdr.k_pad);
     const int stride = (out_stride > 0) ? out_stride : n_pad;
-    const int use_suh = (lin.d_suh_bf16 != nullptr) ? 1 : 0;
+    int use_suh = 0;
+    const void* d_suh = xefitq_v4_suh_ptr(lin, use_suh);
     const XeFitqV4Route route = select_xefitq_v4_route(M, lin.hdr, cfg_.exl3_prefill_dtype,
                                                        /*is_gemma4_12b=*/false, env);
     if (route == XeFitqV4Route::DecodeM1) {
         void* dst = (col_off > 0) ? static_cast<void*>(static_cast<uint16_t*>(out) + col_off) : out;
-        xefitq_v4_launch_decode_m1_fused(l0_, xefitq_kernels_, lin, x, lin.d_suh_bf16, use_suh,
+        xefitq_v4_launch_decode_m1_fused(l0_, xefitq_kernels_, lin, x, d_suh, use_suh,
                                          dst, xefitq_strip_, xefitq_strip_bytes_);
         return;
     }
-    if (route == XeFitqV4Route::ExactFp16) {
+    if (xefitq_v4_route_is_fp16(route)) {
         xefitq_v4_launch_prefill_fp16_exact(
-            l0_, xefitq_kernels_, lin, x, lin.d_suh_bf16, xefitq_x_h16_, xefitq_strip_,
-            xefitq_strip_bytes_, nullptr, out, M, stride, col_off, use_suh);
+            l0_, xefitq_kernels_, lin, x, d_suh, xefitq_x_h16_, xefitq_strip_,
+            xefitq_strip_bytes_, nullptr, out, M, stride, col_off, use_suh,
+            route == XeFitqV4Route::DirectRegBatchXmxF16);
         return;
     }
     const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
-    xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, x, lin.d_suh_bf16, xefitq_a_i8_, xefitq_sx_,
+    static const bool no_dense_g128 = env_bool("XE_KROQ_NO_DENSE_G128");
+    if (route == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 &&
+        xefitq_kernels_.has_prefill_g128() && (k_pad & 127) == 0 && k_pad <= 3072 && M <= max_m_) {
+        xefitq_v4_launch_prefill_actq_g128(l0_, xefitq_kernels_, x, d_suh, xefitq_a_i8_, xefitq_sx_,
+                                           M, k_pad, use_h128, use_suh);
+        xefitq_v4_launch_prefill_linear_g128(
+            l0_, xefitq_kernels_, lin, xefitq_a_i8_, xefitq_sx_, xefitq_strip_, xefitq_strip_bytes_,
+            nullptr, out, M, stride, col_off);
+        return;
+    }
+    xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, x, d_suh, xefitq_a_i8_, xefitq_sx_,
                                   M, k_pad, use_h128, use_suh);
     if (route == XeFitqV4Route::VerifyXmxM2_16) {
         const bool need_d2d = (stride != n_pad) || (col_off != 0);
@@ -1365,7 +1377,7 @@ void Inkling2Engine::launch_xefitq_linear(const XeFitqV4Linear& lin, const void*
         nullptr, out, M, stride, col_off, cfg_.exl3_prefill_dtype, /*is_gemma4_12b=*/false, env,
         [&]() {
             xefitq_v4_launch_prefill_fp16_exact(
-                l0_, xefitq_kernels_, lin, x, lin.d_suh_bf16, xefitq_x_h16_, xefitq_strip_,
+                l0_, xefitq_kernels_, lin, x, d_suh, xefitq_x_h16_, xefitq_strip_,
                 xefitq_strip_bytes_, nullptr, out, M, stride, col_off, use_suh);
         });
 }

@@ -439,7 +439,7 @@ inline XeFitqV4SlabProjHostPrep prepare_xefitq_v4_slab_proj_meta(
 inline void finalize_xefitq_v4_slab_proj_host(
     XeFitqV4SlabProjMeta& meta, std::span<const float> s_row,
     const uint8_t* raw_suh_bytes, uint16_t* dst_suh_bf16, uint16_t* io_svh_f16,
-    bool preserve_fp16_suh = false) {
+    bool preserve_fp16_suh = true) {
     if (!raw_suh_bytes || !dst_suh_bf16 || !io_svh_f16) {
         throw std::invalid_argument("KroQ slab finalize: null host staging pointer");
     }
@@ -815,7 +815,7 @@ inline void bind_xefitq_v4_slab_view(
 // Bind a non-owning MoE projection whose payload and finalized suh/svh live in separate buffers.
 inline void bind_xefitq_v4_moe_proj_ptrs(
     XeFitqV4Linear& dst, void* d_payload, void* d_suh_bf16, void* d_svh_f16,
-    const XeFitqV4SlabProjMeta& meta, bool preserve_fp16_suh = false) {
+    const XeFitqV4SlabProjMeta& meta, bool preserve_fp16_suh = true) {
     if (dst.l0 != nullptr) {
         throw std::logic_error("bind_xefitq_v4_moe_proj_ptrs: cannot rebind an owning XeFitqV4Linear");
     }

@@ -242,7 +242,7 @@ inline std::string q4_nvme_source_tag(const std::vector<std::string>& sources,
     // Hyper-Connections feed every layer's cached state. Both quantization
     // and the projection/reduction path can affect those rows. Preserve the
     // distinction between unset and explicitly disabled (e.g. XE_HC_FAST).
-    for (const char* name : {"XE_BF16_HC", "XE_HC_W8A8", "XE_LEGACY_W8A8_HC",
+    for (const char* name : {"XE_BF16_HC", "XE_HC_W8A8", "XE_HC_G32_A8", "XE_LEGACY_W8A8_HC",
                              "XE_HC_FAST", "XE_HC_ROT_FUSE", "XE_HC_SK8", "XE_HC_SK4_M8",
                              "XE_NO_HC_SK4_M8", "XE_HC_PRE_M_SUB", "XE_HC_PRE_S16_MAX_M",
                              "XE_NO_HC_PRE_V2", "XE_HC_DOWN_N64", "XE_NO_HC_UP_V2"}) {

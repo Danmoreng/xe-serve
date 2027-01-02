@@ -1128,7 +1128,7 @@ void test_m6_route_selection_and_rollback() {
         h.n_pad = n_pad;
         h.k_in = 2048u;
         h.k_pad = 2048u;
-        h.flags = h128_out ? kXeFitqV4FlagUseH128Out : 0u;
+        h.flags = kXeFitqV4FlagZeroSlm3600V1 | (h128_out ? kXeFitqV4FlagUseH128Out : 0u);
         return h;
     };
 

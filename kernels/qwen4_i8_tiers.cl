@@ -5670,7 +5670,7 @@ kernel void qwen4_hc_down_w8g32_pre_m64_n64(
             for (int r = 0; r < 4; ++r) {
                 long b = (long)gm * 16 + r;
                 float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
-                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
             }
         }
     }
@@ -5762,7 +5762,7 @@ kernel void qwen4_hc_down_w8g32_pre_m64_n64(
                              + as_float8(intel_sub_group_block_read8((const local uint*)&red[1][sn][sk][0])) \
                              + as_float8(intel_sub_group_block_read8((const local uint*)&red[2][sn][sk][0])) \
                              + as_float8(intel_sub_group_block_read8((const local uint*)&red[3][sn][sk][0]))) * 0.25f; \
-            const float8 _y = _x * native_recip((float8)(1.0f) + native_exp(-_x)); \
+            const float8 _y = _x / ((float8)(1.0f) + native_exp(-_x)); \
             ushort _ob[8]; \
             vstore8(intel_convert_bfloat168_as_ushort8(_y), 0, _ob); \
             if (m0 + _rb + 8 <= M) { \
@@ -5898,10 +5898,10 @@ kernel void qwen4_hc_up_w8g32_pre_m64(
             intel_sub_group_2d_block_prefetch_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(1 * H + nb_h * 16, m0 + _rb)); \
             intel_sub_group_2d_block_prefetch_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(2 * H + nb_h * 16, m0 + _rb)); \
             intel_sub_group_2d_block_prefetch_16b_8r16x1c((global void*)hn, hnb, M, hnb, (int2)(3 * H + nb_h * 16, m0 + _rb)); \
-            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][0][0], as_uint8(native_recip((float8)(1.0f) + native_exp(-(A0))))); \
-            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][1][0], as_uint8(native_recip((float8)(1.0f) + native_exp(-(A1))))); \
-            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][2][0], as_uint8(native_recip((float8)(1.0f) + native_exp(-(A2))))); \
-            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][3][0], as_uint8(native_recip((float8)(1.0f) + native_exp(-(A3))))); \
+            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][0][0], as_uint8((float8)(1.0f) / ((float8)(1.0f) + native_exp(-(A0))))); \
+            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][1][0], as_uint8((float8)(1.0f) / ((float8)(1.0f) + native_exp(-(A1))))); \
+            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][2][0], as_uint8((float8)(1.0f) / ((float8)(1.0f) + native_exp(-(A2))))); \
+            intel_sub_group_block_write8((local uint*)&sig_slm[s][n_loc][3][0], as_uint8((float8)(1.0f) / ((float8)(1.0f) + native_exp(-(A3))))); \
         } \
         barrier(CLK_LOCAL_MEM_FENCE); \
         if (live) { \
@@ -5917,7 +5917,8 @@ kernel void qwen4_hc_up_w8g32_pre_m64(
             float8 acc; \
             _Pragma("unroll") \
             for (int r = 0; r < 8; ++r) { \
-                float a = g0[r] * q4t_bf16_to_f32(h0[r]); \
+                float a = 0.0f; \
+                a = fma(g0[r], q4t_bf16_to_f32(h0[r]), a); \
                 a = fma(g1[r], q4t_bf16_to_f32(h1[r]), a); \
                 a = fma(g2[r], q4t_bf16_to_f32(h2[r]), a); \
                 a = fma(g3[r], q4t_bf16_to_f32(h3[r]), a); \
@@ -5979,7 +5980,7 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n256(
             for (int r = 0; r < 4; ++r) {
                 long b = (long)gm * 16 + r;
                 float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
-                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
             }
         }
     }
@@ -6051,8 +6052,8 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n256(
         const float8 p1 = as_float8(intel_sub_group_block_read8((const local uint*)&red[1 - sk][sn][1][0]));
         const float8 x_lo = (((sk == 0) ? f0 : f2) + p0) * 0.25f;
         const float8 x_hi = (((sk == 0) ? f1 : f3) + p1) * 0.25f;
-        const float8 y_lo = x_lo * native_recip((float8)(1.0f) + native_exp(-x_lo));
-        const float8 y_hi = x_hi * native_recip((float8)(1.0f) + native_exp(-x_hi));
+        const float8 y_lo = x_lo / ((float8)(1.0f) + native_exp(-x_lo));
+        const float8 y_hi = x_hi / ((float8)(1.0f) + native_exp(-x_hi));
         ushort ob0[8], ob1[8];
         vstore8(intel_convert_bfloat168_as_ushort8(y_lo), 0, ob0);
         vstore8(intel_convert_bfloat168_as_ushort8(y_hi), 0, ob1);
@@ -6114,7 +6115,7 @@ kernel void qwen4_hc_down_w8g32_pre_m16_n160_sk2(
             for (int r = 0; r < 4; ++r) {
                 const long b = (long)gm * 16 + r;
                 const float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
-                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
             }
         }
     }
@@ -6170,7 +6171,7 @@ kernel void qwen4_hc_down_w8g32_pre_m16_n160_sk2(
     if (live) {
         const float8 p = as_float8(intel_sub_group_block_read8((const local uint*)&red[1 - sk][sn][0]));
         const float8 x = (((sk == 0) ? f0 : f1) + p) * 0.25f;
-        const float8 y = x * native_recip((float8)(1.0f) + native_exp(-x));
+        const float8 y = x / ((float8)(1.0f) + native_exp(-x));
         ushort ob[8];
         vstore8(intel_convert_bfloat168_as_ushort8(y), 0, ob);
         const int col = nb * 16 + lane;
@@ -6222,7 +6223,7 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n160_sk2(
             for (int r = 0; r < 4; ++r) {
                 const long b = (long)gm * 16 + r;
                 const float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
-                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
             }
         }
     }
@@ -6292,8 +6293,8 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n160_sk2(
         const float8 p1 = as_float8(intel_sub_group_block_read8((const local uint*)&red[1 - sk][sn][1][0]));
         const float8 x_lo = (((sk == 0) ? f0 : f2) + p0) * 0.25f;
         const float8 x_hi = (((sk == 0) ? f1 : f3) + p1) * 0.25f;
-        const float8 y_lo = x_lo * native_recip((float8)(1.0f) + native_exp(-x_lo));
-        const float8 y_hi = x_hi * native_recip((float8)(1.0f) + native_exp(-x_hi));
+        const float8 y_lo = x_lo / ((float8)(1.0f) + native_exp(-x_lo));
+        const float8 y_hi = x_hi / ((float8)(1.0f) + native_exp(-x_hi));
         ushort ob0[8], ob1[8];
         vstore8(intel_convert_bfloat168_as_ushort8(y_lo), 0, ob0);
         vstore8(intel_convert_bfloat168_as_ushort8(y_hi), 0, ob1);
@@ -6355,7 +6356,7 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n320(
             for (int r = 0; r < 4; ++r) {
                 long b = (long)gm * 16 + r;
                 float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
-                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
             }
         }
     }
@@ -6414,7 +6415,7 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n320(
     const int yb  = N * 2;
     #define Q4T_DN320_STORE8(ACC, ROFF) { \
         const float8 _x = (ACC) * 0.25f; \
-        const float8 _y = _x * native_recip((float8)(1.0f) + native_exp(-_x)); \
+        const float8 _y = _x / ((float8)(1.0f) + native_exp(-_x)); \
         ushort _ob[8]; \
         vstore8(intel_convert_bfloat168_as_ushort8(_y), 0, _ob); \
         if (m0 + (ROFF) + 8 <= M) { \
@@ -6480,7 +6481,7 @@ kernel void qwen4_hc_down_w8g32_a8_pre_m32_n256(
             for (int r = 0; r < 4; ++r) {
                 long b = (long)gm * 16 + r;
                 float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
-                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
             }
         }
     }
@@ -6630,7 +6631,7 @@ kernel void qwen4_hc_down_w8g32_a8_pre_m32_n320(
             for (int r = 0; r < 4; ++r) {
                 long b = (long)gm * 16 + r;
                 float t = partial_inj[b + 0] + partial_inj[b + 4] + partial_inj[b + 8] + partial_inj[b + 12];
-                inj_out[(long)gm * 4 + r] = 2.0f * native_recip(1.0f + native_exp(-(t * 0.25f)));
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
             }
         }
     }
@@ -6864,7 +6865,8 @@ kernel void qwen4_hc_up_w8g32_a8_pre_m64(
             float8 acc; \
             _Pragma("unroll") \
             for (int r = 0; r < 8; ++r) { \
-                float a = g0[r] * q4t_bf16_to_f32(h0[r]); \
+                float a = 0.0f; \
+                a = fma(g0[r], q4t_bf16_to_f32(h0[r]), a); \
                 a = fma(g1[r], q4t_bf16_to_f32(h1[r]), a); \
                 a = fma(g2[r], q4t_bf16_to_f32(h2[r]), a); \
                 a = fma(g3[r], q4t_bf16_to_f32(h3[r]), a); \

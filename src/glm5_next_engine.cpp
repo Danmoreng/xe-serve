@@ -1573,14 +1573,16 @@ struct Glm5NextModel::Impl {
         } else if (l.kind == G5Linear::Kind::XeFitqV4) {
             need(l.xf != nullptr && l.xf->valid(), "XeFITQ v4.1 linear is not loaded");
             const XeFitqV4Linear& lin = *l.xf;
-            need(lin.hdr.n_pad > 0u && lin.hdr.k_pad > 0u && lin.d_suh_bf16 != nullptr,
-                 "XeFITQ v4.1 linear header/d_suh_bf16 not initialized");
+            int use_suh = 0;
+            const void* d_suh = xefitq_v4_suh_ptr(lin, use_suh);
+            need(lin.hdr.n_pad > 0u && lin.hdr.k_pad > 0u && d_suh != nullptr,
+                 "XeFITQ v4.1 linear header/suh not initialized");
             const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
             const int k_pad = static_cast<int>(lin.hdr.k_pad);
             const int n_pad = static_cast<int>(lin.hdr.n_pad);
             const int max_rows = std::max(1, static_cast<int>(xf_a8_bytes_ / std::max<size_t>(1u, static_cast<size_t>(k_pad))));
             const int row_step = out_f32 ? std::min(16, max_rows) : max_rows;
-            const int use_suh = (lin.d_suh_bf16 != nullptr) ? 1 : 0;
+            static const bool no_dense_g128 = env_bool("XE_KROQ_NO_DENSE_G128");
             for (int r0 = 0; r0 < M; r0 += row_step) {
                 const int rows = std::min(row_step, M - r0);
                 const void* xr = static_cast<const uint8_t*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(l.K) * 2u;
@@ -1594,15 +1596,25 @@ struct Glm5NextModel::Impl {
                 const XeFitqV4Route route = select_xefitq_v4_route(rows, lin.hdr, xefitq_prefill_policy_,
                                                                    /*is_gemma4_12b=*/false, env);
                 if (route == XeFitqV4Route::DecodeM1) {
-                    xefitq_v4_launch_decode_m1_fused(rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, use_suh,
+                    xefitq_v4_launch_decode_m1_fused(rt, xefitq_kernels_, lin, xr, d_suh, use_suh,
                                                      yr_bf16, xf_strip_, xf_strip_bytes_);
-                } else if (route == XeFitqV4Route::ExactFp16) {
+                } else if (xefitq_v4_route_is_fp16(route)) {
                     xefitq_v4_launch_prefill_fp16_exact(
-                        rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,
-                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh);
+                        rt, xefitq_kernels_, lin, xr, d_suh, xf_h16_, xf_strip_,
+                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh,
+                        route == XeFitqV4Route::DirectRegBatchXmxF16);
+                } else if (route == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 &&
+                           xefitq_kernels_.has_prefill_g128() && (k_pad & 127) == 0 &&
+                           xf_sx_bytes_ >= static_cast<size_t>(rows) * static_cast<size_t>(k_pad >> 7) * sizeof(float)) {
+                    const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
+                    xefitq_v4_launch_prefill_actq_g128(rt, xefitq_kernels_, xr, d_suh, xf_a8_, xf_sx_,
+                                                       rows, k_pad, use_h128, use_suh);
+                    xefitq_v4_launch_prefill_linear_g128(
+                        rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_,
+                        nullptr, yr_bf16, rows, l.N, 0);
                 } else {
                     const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
-                    xefitq_v4_launch_prefill_actq(rt, xefitq_kernels_, xr, lin.d_suh_bf16, xf_a8_, xf_sx_,
+                    xefitq_v4_launch_prefill_actq(rt, xefitq_kernels_, xr, d_suh, xf_a8_, xf_sx_,
                                                   rows, k_pad, use_h128, use_suh);
                     if (route == XeFitqV4Route::VerifyXmxM2_16) {
                         xefitq_v4_launch_verify_m2_16(rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, yr_bf16, rows);
@@ -1612,7 +1624,7 @@ struct Glm5NextModel::Impl {
                             nullptr, yr_bf16, rows, l.N, 0, xefitq_prefill_policy_,
                             /*is_gemma4_12b=*/false, env, [&]() {
                                 xefitq_v4_launch_prefill_fp16_exact(
-                                    rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,
+                                    rt, xefitq_kernels_, lin, xr, d_suh, xf_h16_, xf_strip_,
                                     xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh);
                             });
                     }

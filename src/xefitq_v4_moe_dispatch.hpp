@@ -15,6 +15,7 @@ namespace xe2 {
 // Sprint K4-A: GPU-Driven Zero-Sync Grouped MoE KroQ (XeFITQ v4.1) ABI
 inline constexpr uint32_t kXeFitqMoeFlagIsB18 = (1u << 0), kXeFitqMoeFlagShareGuSuh = (1u << 7);
 inline constexpr uint32_t kXeFitqMoeFlagW2dLayout = (1u << 8);
+inline constexpr uint32_t kXeFitqMoeFlagExactFp16 = (1u << 9);
 inline constexpr uint32_t kXeFitqMoeFlagHInShift = 1u, kXeFitqMoeFlagHOutShift = 3u, kXeFitqMoeFlagUseSuhShift = 5u;
 
 // Exact 64-byte ABI matching kernels/xefitq_v4_moe.cl::XeFitqV4MoeExpertDevMeta.
@@ -34,7 +35,8 @@ inline uint32_t pack_xefitq_v4_moe_proj_flags(
     const uint32_t ho = (h_out == XeFitqV4HMode::H128) ? 2u : (h_out == XeFitqV4HMode::H16 ? 1u : 0u);
     return (hdr.state_bits == 18u ? kXeFitqMoeFlagIsB18 : 0u) | ((hi & 3u) << kXeFitqMoeFlagHInShift) |
            ((ho & 3u) << kXeFitqMoeFlagHOutShift) | ((use_suh & 3u) << kXeFitqMoeFlagUseSuhShift) |
-           (share_gu_suh ? kXeFitqMoeFlagShareGuSuh : 0u);
+           (share_gu_suh ? kXeFitqMoeFlagShareGuSuh : 0u) |
+           (!hdr.zeroslm_3600() ? kXeFitqMoeFlagExactFp16 : 0u);
 }
 
 inline XeFitqV4MoeExpertDevMeta make_xefitq_v4_moe_dev_meta(
@@ -114,7 +116,62 @@ inline void xefitq_v4_moe_repack_w2d_inplace(uint8_t* payload, int K, int N, int
     }
 }
 
+inline bool xefitq_v4_moe_proj_h2_m1_ok(const XeFitqV4Header& hdr) noexcept {
+    if (hdr.state_bits != 16u) return false;
+    switch (hdr.n16) {
+        case 40u: return hdr.mask16 == 0xAAAAu;
+        case 48u: return hdr.mask16 == 0u;
+        case 56u: return hdr.mask16 == 0xAAAAu;
+        case 64u: return hdr.mask16 == 0u;
+        case 68u: return hdr.mask16 == 0x8888u;
+        case 70u: return hdr.mask16 == 0xA4A4u;
+        case 72u: return hdr.mask16 == 0xAAAAu;
+        case 80u: return hdr.mask16 == 0u;
+        default:  return false;
+    }
+}
+
 #ifndef XE_SAFETENSORS_CPU_ONLY
+
+inline void xefitq_v4_launch_moe_rot_gu_m1_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_exp_meta, const void* d_suh_all,
+    const void* d_topk_ids, const void* d_x_bf16, void* d_x_rot_gu_f16,
+    uint32_t suh_stride, int H, int P, int E_total, int E_loc,
+    int ep_rank = 0, int ep_size = 1, int top_k = 0) {
+    if (P <= 0 || H <= 0) return;
+    if (!k.k_moe_rot_gu_m1_h2) throw std::runtime_error("missing xefitq_v4_moe_rot_gu_m1_h2");
+    const int eff_tk = (top_k > 0) ? top_k : P;
+    l0.launch(k.k_moe_rot_gu_m1_h2, static_cast<uint32_t>(H >> 7), static_cast<uint32_t>(P), 1u, 16u, 1u, 1u,
+              d_exp_meta, d_suh_all, d_topk_ids, d_x_bf16, d_x_rot_gu_f16,
+              suh_stride, H, E_total, E_loc, ep_rank, ep_size, eff_tk);
+}
+
+inline void xefitq_v4_launch_moe_grouped_m1_gateup_silu_prerot_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_slab, const void* d_exp_meta,
+    const void* d_suh_all, const void* d_svh_all, const void* d_topk_ids,
+    const void* d_x_rot_gu_f16, void* d_act_rot_f16,
+    uint64_t expert_stride_bytes, uint32_t suh_stride, uint32_t svh_stride,
+    int H, int I_local, int P, int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || I_local <= 0 || H <= 0) return;
+    if (!k.k_moe_grouped_m1_gateup_silu_prerot_h2) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_gateup_silu_prerot_h2");
+    l0.launch(k.k_moe_grouped_m1_gateup_silu_prerot_h2,
+              static_cast<uint32_t>((I_local + 127) / 128), static_cast<uint32_t>(P), 1u, 1024u, 1u, 1u,
+              d_slab, d_exp_meta, d_suh_all, d_svh_all, d_topk_ids, d_x_rot_gu_f16, d_act_rot_f16,
+              static_cast<unsigned long>(expert_stride_bytes), suh_stride, svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size);
+}
+
+inline void xefitq_v4_launch_moe_grouped_m1_down_prerot_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_slab, const void* d_exp_meta,
+    const void* d_svh_all, const void* d_topk_ids, const void* d_act_rot_f16, void* d_exp_out,
+    uint64_t expert_stride_bytes, uint32_t svh_stride,
+    int H, int I_local, int P, int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || I_local <= 0 || H <= 0) return;
+    if (!k.k_moe_grouped_m1_down_prerot_h2) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_down_prerot_h2");
+    l0.launch(k.k_moe_grouped_m1_down_prerot_h2,
+              static_cast<uint32_t>((H + 127) / 128), static_cast<uint32_t>(P), 1u, 256u, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_topk_ids, d_act_rot_f16, d_exp_out,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size);
+}
 
 inline void xefitq_v4_launch_moe_grouped_m1_gateup_silu(
     L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_slab, const void* d_exp_meta,
@@ -339,6 +396,31 @@ inline void xefitq_v4_launch_moe_grp_xmx_m32(
               P, K, N, I_local, proj_base, E_total, E_loc, ep_rank, ep_size);
 }
 
+inline void xefitq_v4_launch_moe_grp_xmx_m32_g128(
+    L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k,
+    const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
+    const void* d_tiles, const void* d_ntiles, const void* d_perm,
+    const void* d_a8_0, const void* d_sx_0, const void* d_a8_1, const void* d_sx_1,
+    void* d_out, uint64_t expert_stride_bytes, uint32_t svh_stride,
+    int P, int max_tiles, int K, int N, int I_local, int proj_base, int proj_cnt,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || max_tiles <= 0 || K <= 0 || N <= 0 || proj_cnt <= 0) return;
+    ze_kernel_handle_t kern = (eff_k == 4)  ? k.k_moe_grp_xmx_m32_g128_k4
+                            : (eff_k == 3)  ? k.k_moe_grp_xmx_m32_g128_k3
+                            : (eff_k == 35) ? (k.k_moe_grp_xmx_m32_g128_k3p5 ? k.k_moe_grp_xmx_m32_g128_k3p5 : k.k_moe_grp_xmx_m32_g128_generic)
+                            : (eff_k == 5)  ? (k.k_moe_grp_xmx_m32_g128_k5   ? k.k_moe_grp_xmx_m32_g128_k5   : k.k_moe_grp_xmx_m32_g128_generic)
+                                            : k.k_moe_grp_xmx_m32_g128_generic;
+    if (!kern) throw std::runtime_error("missing xefitq_v4_moe_grp_xmx_m32_g128 kernel");
+    const void* a8_1 = (d_a8_1 != nullptr) ? d_a8_1 : d_a8_0;
+    const void* sx_1 = (d_sx_1 != nullptr) ? d_sx_1 : d_sx_0;
+    l0.launch(kern, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>(max_tiles),
+              static_cast<uint32_t>(proj_cnt), 128u, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_tiles, d_ntiles, d_perm,
+              d_a8_0, d_sx_0, a8_1, sx_1, d_out,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride,
+              P, K, N, I_local, proj_base, E_total, E_loc, ep_rank, ep_size);
+}
+
 inline void xefitq_v4_launch_moe_pre_m128_pure(
     L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k, bool prefer_t512,
     const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
@@ -409,6 +491,18 @@ inline void xefitq_v4_launch_moe_bucket_actq_gu_tok_g128_s8(
               suh_stride, M, K, top_k, E_total, E_loc, ep_rank, ep_size);
 }
 
+inline void xefitq_v4_launch_moe_bucket_silu_actq_g128_s8(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_gate, const void* d_up,
+    const void* d_perm, const void* d_topk_ids, const void* d_exp_meta, const void* d_suh_all,
+    void* d_a8, void* d_sx, uint32_t suh_stride, int H, int I_local, int P,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || I_local <= 0) return;
+    if (!k.k_moe_bucket_silu_actq_g128_s8) throw std::runtime_error("missing xefitq_v4_moe_bucket_silu_actq_g128_s8");
+    l0.launch(k.k_moe_bucket_silu_actq_g128_s8, static_cast<uint32_t>(P), 1u, 1u, 128u, 1u, 1u,
+              d_gate, d_up, d_perm, d_topk_ids, d_exp_meta, d_suh_all, d_a8, d_sx,
+              suh_stride, H, I_local, P, E_total, E_loc, ep_rank, ep_size);
+}
+
 inline void xefitq_v4_launch_moe_pre_m64_g128_pure(
     L0Runtime& l0, const XeFitqV4Kernels& k, int eff_k, bool prefer_t512,
     const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
@@ -418,8 +512,10 @@ inline void xefitq_v4_launch_moe_pre_m64_g128_pure(
     int P, int max_tiles, int K, int N, int I_local, int proj_base, int proj_cnt,
     int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
     if (P <= 0 || max_tiles <= 0 || K <= 0 || N <= 0 || proj_cnt <= 0) return;
-    ze_kernel_handle_t kt512 = (eff_k == 4) ? k.k_moe_pre_m64_g128_t512_k4 : ((eff_k == 3) ? k.k_moe_pre_m64_g128_t512_k3 : nullptr);
-    ze_kernel_handle_t kt256 = (eff_k == 4) ? k.k_moe_pre_m64_g128_t256_k4 : ((eff_k == 3) ? k.k_moe_pre_m64_g128_t256_k3 : nullptr);
+    ze_kernel_handle_t kt512 = (eff_k == 4) ? k.k_moe_pre_m64_g128_t512_k4
+                             : ((eff_k == 3) ? k.k_moe_pre_m64_g128_t512_k3 : k.k_moe_pre_m64_g128_t512_generic);
+    ze_kernel_handle_t kt256 = (eff_k == 4) ? k.k_moe_pre_m64_g128_t256_k4
+                             : ((eff_k == 3) ? k.k_moe_pre_m64_g128_t256_k3 : k.k_moe_pre_m64_g128_t256_generic);
     const bool use_t512 = prefer_t512 && ((N & 511) == 0) && (kt512 != nullptr);
     ze_kernel_handle_t kern = use_t512 ? kt512 : (((N & 255) == 0) ? kt256 : nullptr);
     if (!kern) throw std::runtime_error("missing xefitq_v4_moe_pre_m64_g128_pure kernel");
@@ -443,10 +539,12 @@ inline void xefitq_v4_launch_moe_pre_m64_g128_silu(
     ze_kernel_handle_t kern = nullptr;
     uint32_t lx = 0u;
     if (I_local == 512) {
-        kern = (eff_k == 4) ? k.k_moe_pre_m64_g128_t512_silu_k4 : ((eff_k == 3) ? k.k_moe_pre_m64_g128_t512_silu_k3 : nullptr);
+        kern = (eff_k == 4) ? k.k_moe_pre_m64_g128_t512_silu_k4
+             : ((eff_k == 3) ? k.k_moe_pre_m64_g128_t512_silu_k3 : k.k_moe_pre_m64_g128_t512_silu_generic);
         lx = 512u;
     } else if (I_local == 256) {
-        kern = (eff_k == 4) ? k.k_moe_pre_m64_g128_t256_silu_k4 : ((eff_k == 3) ? k.k_moe_pre_m64_g128_t256_silu_k3 : nullptr);
+        kern = (eff_k == 4) ? k.k_moe_pre_m64_g128_t256_silu_k4
+             : ((eff_k == 3) ? k.k_moe_pre_m64_g128_t256_silu_k3 : k.k_moe_pre_m64_g128_t256_silu_generic);
         lx = 256u;
     }
     if (!kern) throw std::runtime_error("missing xefitq_v4_moe_pre_m64_g128_silu kernel");
@@ -599,139 +697,65 @@ inline void xefitq_v4_launch_moe_actq_triple(
               M, K, use_suh0, use_suh1, use_suh2, use_h128);
 }
 
-// ---------------------------------------------------------------------------
-// Wave 10B Rocket 1: Zero-Barrier M192 g128 (T512 / T256)
-//   + DownAtomic (opt-in) + Tile-Driven Gate+Up g128 ActQ
-// ---------------------------------------------------------------------------
-struct XeFitqV4MoeW10bKernels {
-    ze_kernel_handle_t k_actq_gu_tile_g128 = nullptr;
-    ze_kernel_handle_t k_m192_g128_t512_k4 = nullptr, k_m192_g128_t512_silu_k4 = nullptr;
-    ze_kernel_handle_t k_m192_g128_t512_down_atomic_k4 = nullptr;
-    ze_kernel_handle_t k_m192_g128_t256_k4 = nullptr, k_m192_g128_t256_k3 = nullptr;
-    ze_kernel_handle_t k_m192_g128_t256_silu_k4 = nullptr, k_m192_g128_t256_silu_k3 = nullptr;
-    ze_kernel_handle_t k_m192_g128_t256_down_atomic_k4 = nullptr, k_m192_g128_t256_down_atomic_k3 = nullptr;
-
-    void load(L0Runtime& l0, const XeFitqV4Kernels& k) {
-        ze_module_handle_t mod_moe_256 = k.mod_moe;
-        ze_module_handle_t mod_moe_128 = k.mod_moe_128 ? k.mod_moe_128 : k.mod_moe;
-        if (mod_moe_128) {
-            k_actq_gu_tile_g128 = l0.get_kernel(mod_moe_128, "xefitq_v4_moe_bucket_actq_gu_tile_g128_s8");
-        }
-        const bool is_acm = (l0.arch_tag_.rfind("acm_", 0) == 0);
-        if (mod_moe_256 && !is_acm) {
-            k_m192_g128_t512_k4      = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t512_k4");
-            k_m192_g128_t512_silu_k4 = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t512_silu_k4");
-            k_m192_g128_t512_down_atomic_k4 = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t512_down_atomic_k4");
-            k_m192_g128_t256_k4      = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t256_k4");
-            k_m192_g128_t256_k3      = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t256_k3");
-            k_m192_g128_t256_silu_k4 = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t256_silu_k4");
-            k_m192_g128_t256_silu_k3 = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t256_silu_k3");
-            k_m192_g128_t256_down_atomic_k4 = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t256_down_atomic_k4");
-            k_m192_g128_t256_down_atomic_k3 = l0.get_kernel(mod_moe_256, "xefitq_v4_moe_pre_m192_g128_t256_down_atomic_k3");
-        }
-    }
-
-    bool has_m192_g128(int fixed_k) const noexcept {
-        return (fixed_k == 4) ? (k_m192_g128_t256_k4 != nullptr && k_m192_g128_t256_silu_k4 != nullptr)
-                              : (fixed_k == 3 && k_m192_g128_t256_k3 != nullptr && k_m192_g128_t256_silu_k3 != nullptr);
-    }
-    bool has_m192_g128_down_atomic(int fixed_k) const noexcept {
-        return (fixed_k == 4) ? (k_m192_g128_t256_down_atomic_k4 != nullptr)
-                              : (fixed_k == 3 && k_m192_g128_t256_down_atomic_k3 != nullptr);
-    }
-};
-
-inline void xefitq_v4_launch_moe_bucket_actq_gu_tile_g128_s8(
-    L0Runtime& l0, const XeFitqV4MoeW10bKernels& w,
-    const void* d_x_bf16, const void* d_tiles, const void* d_ntiles, const void* d_perm,
-    const void* d_exp_meta, const void* d_suh_all,
-    void* d_a8_g, void* d_a8_u, void* d_sx_g, void* d_sx_u,
-    uint32_t suh_stride, int max_tiles, int tile_sz, int rows_per_wg,
-    int P, int K, int top_k, int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
-    if (max_tiles <= 0 || P <= 0 || K <= 0 || top_k <= 0) return;
-    if (!w.k_actq_gu_tile_g128) throw std::runtime_error("missing xefitq_v4_moe_bucket_actq_gu_tile_g128_s8");
-    const int rpw = std::max(8, std::min(tile_sz, rows_per_wg));
-    const uint32_t splits = static_cast<uint32_t>((tile_sz + rpw - 1) / rpw);
-    l0.launch(w.k_actq_gu_tile_g128, static_cast<uint32_t>(max_tiles), splits, 1u, 256u, 1u, 1u,
-              d_x_bf16, d_tiles, d_ntiles, d_perm, d_exp_meta, d_suh_all,
-              d_a8_g, d_a8_u, d_sx_g, d_sx_u, suh_stride, P, K, top_k, rpw,
-              E_total, E_loc, ep_rank, ep_size);
+inline void xefitq_v4_launch_moe_bucket_rot_f16(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_x_bf16, const void* d_perm, const void* d_topk_ids,
+    const void* d_exp_meta, const void* d_suh_all, void* d_h16,
+    uint32_t suh_stride, int K, int P, int top_k, int pj, int filter_exact_only,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || K <= 0) return;
+    if (!k.k_moe_bucket_rot_f16) throw std::runtime_error("missing xefitq_v4_moe_bucket_rot_f16");
+    l0.launch(k.k_moe_bucket_rot_f16, static_cast<uint32_t>(P), 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_perm, d_topk_ids, d_exp_meta, d_suh_all, d_h16,
+              suh_stride, K, top_k, pj, filter_exact_only, E_total, E_loc, ep_rank, ep_size);
 }
 
-// width_mode: 512 (T512) or 256 (T256)
-inline void xefitq_v4_launch_moe_pre_m192_g128_pure(
-    L0Runtime& l0, const XeFitqV4MoeW10bKernels& w, int fixed_k, int width_mode,
+inline void xefitq_v4_launch_moe_bucket_rot_f16_gu(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_x_bf16, const void* d_perm, const void* d_topk_ids,
+    const void* d_exp_meta, const void* d_suh_all, void* d_h16_g, void* d_h16_u,
+    uint32_t suh_stride, int K, int P, int top_k, int filter_exact_only,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || K <= 0) return;
+    if (!k.k_moe_bucket_rot_f16_gu) throw std::runtime_error("missing xefitq_v4_moe_bucket_rot_f16_gu");
+    l0.launch(k.k_moe_bucket_rot_f16_gu, static_cast<uint32_t>(P), 1u, 1u, 128u, 1u, 1u,
+              d_x_bf16, d_perm, d_topk_ids, d_exp_meta, d_suh_all, d_h16_g, d_h16_u,
+              suh_stride, K, top_k, filter_exact_only, E_total, E_loc, ep_rank, ep_size);
+}
+
+inline void xefitq_v4_launch_moe_bucket_silu_rot_f16(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_gate, const void* d_up,
+    const void* d_perm, const void* d_topk_ids, const void* d_exp_meta, const void* d_suh_all,
+    void* d_h16, uint32_t suh_stride, int H, int I_local, int P, int filter_exact_only,
+    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || I_local <= 0) return;
+    if (!k.k_moe_bucket_silu_rot_f16) throw std::runtime_error("missing xefitq_v4_moe_bucket_silu_rot_f16");
+    l0.launch(k.k_moe_bucket_silu_rot_f16, static_cast<uint32_t>(P), 1u, 1u, 128u, 1u, 1u,
+              d_gate, d_up, d_perm, d_topk_ids, d_exp_meta, d_suh_all, d_h16,
+              suh_stride, H, I_local, filter_exact_only, E_total, E_loc, ep_rank, ep_size);
+}
+
+inline void xefitq_v4_launch_moe_grp_xmx_f16_m32_generic(
+    L0Runtime& l0, const XeFitqV4Kernels& k,
     const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
     const void* d_tiles, const void* d_ntiles, const void* d_perm,
-    const void* d_a8, const void* d_sx, void* d_out,
-    uint64_t expert_stride_bytes, uint32_t svh_stride,
-    int P, int max_tiles, int K, int N, int I_local, int proj_base, int n_proj,
+    const void* d_h16_0, const void* d_h16_1,
+    void* d_out, uint64_t expert_stride_bytes, uint32_t svh_stride,
+    int P, int max_tiles, int K, int N, int I_local, int proj_base, int proj_cnt,
+    int filter_exact_only, int row_splits,
     int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
-    if (P <= 0 || max_tiles <= 0 || N <= 0 || K <= 0 || n_proj <= 0) return;
-    ze_kernel_handle_t fn = nullptr;
-    uint32_t tile_n = 256u, lsz = 256u;
-    if (width_mode == 512 && fixed_k == 4 && (N & 511) == 0 && w.k_m192_g128_t512_k4) {
-        fn = w.k_m192_g128_t512_k4; tile_n = 512u; lsz = 512u;
-    } else {
-        fn = (fixed_k == 4) ? w.k_m192_g128_t256_k4 : ((fixed_k == 3) ? w.k_m192_g128_t256_k3 : nullptr);
-    }
-    if (!fn) throw std::runtime_error("missing xefitq_v4_moe_pre_m192_g128 pure kernel");
-    if ((N % static_cast<int>(tile_n)) != 0) throw std::runtime_error("pre_m192_g128_pure requires N % tile_n == 0");
-    l0.launch(fn, static_cast<uint32_t>(N) / tile_n, static_cast<uint32_t>(max_tiles), static_cast<uint32_t>(n_proj),
-              lsz, 1u, 1u,
-              d_slab, d_exp_meta, d_svh_all, d_tiles, d_ntiles, d_perm, d_a8, d_sx, d_out,
-              expert_stride_bytes, svh_stride, P, K, N, I_local, proj_base, E_total, E_loc, ep_rank, ep_size);
-}
-
-inline void xefitq_v4_launch_moe_pre_m192_g128_silu(
-    L0Runtime& l0, const XeFitqV4MoeW10bKernels& w, int fixed_k, int width_mode,
-    const void* d_slab, const void* d_exp_meta, const void* d_svh_all, const void* d_suh_all,
-    const void* d_tiles, const void* d_ntiles,
-    const void* d_a8, const void* d_sx, const void* d_gate,
-    void* d_out_a8, void* d_out_sx,
-    uint64_t expert_stride_bytes, uint32_t svh_stride, uint32_t suh_stride,
-    int P, int max_tiles, int K, int N,
-    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
-    if (P <= 0 || max_tiles <= 0 || N <= 0 || K <= 0) return;
-    ze_kernel_handle_t fn = nullptr;
-    uint32_t tile_n = 256u, lsz = 256u;
-    if (width_mode == 512 && fixed_k == 4 && (N & 511) == 0 && w.k_m192_g128_t512_silu_k4) {
-        fn = w.k_m192_g128_t512_silu_k4; tile_n = 512u; lsz = 512u;
-    } else {
-        fn = (fixed_k == 4) ? w.k_m192_g128_t256_silu_k4 : ((fixed_k == 3) ? w.k_m192_g128_t256_silu_k3 : nullptr);
-    }
-    if (!fn) throw std::runtime_error("missing xefitq_v4_moe_pre_m192_g128 silu kernel");
-    if ((N % static_cast<int>(tile_n)) != 0) throw std::runtime_error("pre_m192_g128_silu requires N % tile_n == 0");
-    l0.launch(fn, static_cast<uint32_t>(N) / tile_n, static_cast<uint32_t>(max_tiles), 1u,
-              lsz, 1u, 1u,
-              d_slab, d_exp_meta, d_svh_all, d_suh_all, d_tiles, d_ntiles,
-              d_a8, d_sx, d_gate, d_out_a8, d_out_sx,
-              expert_stride_bytes, svh_stride, suh_stride, P, K, N, E_total, E_loc, ep_rank, ep_size);
-}
-
-inline void xefitq_v4_launch_moe_pre_m192_g128_down_atomic(
-    L0Runtime& l0, const XeFitqV4MoeW10bKernels& w, int fixed_k, int width_mode,
-    const void* d_slab, const void* d_exp_meta, const void* d_svh_all,
-    const void* d_tiles, const void* d_ntiles, const void* d_perm, const void* d_topk_w,
-    const void* d_a8, const void* d_sx, void* d_acc_f32,
-    uint64_t expert_stride_bytes, uint32_t svh_stride,
-    int P, int max_tiles, int K, int N, int I_local, int top_k,
-    int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
-    if (P <= 0 || max_tiles <= 0 || N <= 0 || K <= 0) return;
-    ze_kernel_handle_t fn = nullptr;
-    uint32_t tile_n = 256u, lsz = 256u;
-    if (width_mode == 512 && fixed_k == 4 && (N & 511) == 0 && w.k_m192_g128_t512_down_atomic_k4) {
-        fn = w.k_m192_g128_t512_down_atomic_k4; tile_n = 512u; lsz = 512u;
-    } else {
-        fn = (fixed_k == 4) ? w.k_m192_g128_t256_down_atomic_k4 : ((fixed_k == 3) ? w.k_m192_g128_t256_down_atomic_k3 : nullptr);
-    }
-    if (!fn) throw std::runtime_error("missing xefitq_v4_moe_pre_m192_g128 down_atomic kernel");
-    if ((N % static_cast<int>(tile_n)) != 0) throw std::runtime_error("pre_m192_g128_down_atomic requires N % tile_n == 0");
-    l0.launch(fn, static_cast<uint32_t>(N) / tile_n, static_cast<uint32_t>(max_tiles), 1u,
-              lsz, 1u, 1u,
-              d_slab, d_exp_meta, d_svh_all, d_tiles, d_ntiles, d_perm, d_topk_w, d_a8, d_sx, d_acc_f32,
-              expert_stride_bytes, svh_stride, P, K, N, I_local, top_k, E_total, E_loc, ep_rank, ep_size);
+    if (P <= 0 || max_tiles <= 0 || K <= 0 || N <= 0 || proj_cnt <= 0) return;
+    ze_kernel_handle_t fn = k.k_moe_grp_xmx_f16_m32_h2 ? k.k_moe_grp_xmx_f16_m32_h2 : k.k_moe_grp_xmx_f16_m32_generic;
+    if (!fn) throw std::runtime_error("missing xefitq_v4_moe_grp_xmx_f16_m32_generic");
+    const int rs = (row_splits > 1) ? row_splits : 1;
+    const void* h16_1 = (d_h16_1 != nullptr) ? d_h16_1 : d_h16_0;
+    l0.launch(fn, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>(max_tiles),
+              static_cast<uint32_t>(proj_cnt * rs), 128u, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_tiles, d_ntiles, d_perm,
+              d_h16_0, h16_1, d_out,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride,
+              P, K, N, I_local, proj_base, filter_exact_only, rs, E_total, E_loc, ep_rank, ep_size);
 }
 #endif // XE_SAFETENSORS_CPU_ONLY
 
 } // namespace xe2
+
+#include "xefitq_v4_moe_w10b_dispatch.hpp"

@@ -703,7 +703,7 @@ struct Gemma4XeFitqScratch {
         try {
             a_f16_bytes = max_m * max_k * sizeof(uint16_t);
             a_i8_bytes  = max_m * max_k;
-            sx_bytes    = max_m * sizeof(float);
+            sx_bytes    = max_m * std::max<size_t>(1u, (max_k + 127u) / 128u) * sizeof(float);
             strip_bytes = std::max<size_t>(16ULL << 20, 1024ULL * max_k * sizeof(uint16_t));
             d_a_f16 = rt.alloc_device(a_f16_bytes, 64);
             d_a_i8  = rt.alloc_device(a_i8_bytes, 64);
@@ -733,7 +733,7 @@ void launch_gemma4_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, 
                                  bool is_gemma4_12b, const XeFitqV4EnvFlags& env) {
     if (M != 1) sc.rot_cache.clear();
     const int use_suh = (slot.d_suh_bf16 != nullptr) ? 1 : 0;
-    const XeFitqV4RowScratch row_sc{sc.d_a_f16, sc.d_a_i8, sc.d_sx, sc.d_strip, sc.strip_bytes, sc.max_rows};
+    const XeFitqV4RowScratch row_sc{sc.d_a_f16, sc.d_a_i8, sc.d_sx, sc.d_strip, sc.strip_bytes, sc.max_rows, 0, sc.sx_bytes};
     // Gemma-4 12B under auto enforces ExactFp16 via xefitq_prefill_uses_int8(policy, is_gemma4_12b).
     xefitq_v4_launch_linear_rows_ext(l0, kernels, slot.w, d_x_bf16, slot.d_suh_bf16, use_suh,
                                      d_out_bf16, M, ldc, col_off, row_sc, policy, is_gemma4_12b, env);
